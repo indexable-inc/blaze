@@ -114,3 +114,165 @@ impl HeadNames for BodyWorld<'_, '_> {
         OwnNames(self.krate).item_kind(key)
     }
 }
+
+/// A scope read answered either from a body's freshly solved `ScopeBuilder` or from a persisted
+/// `NamesRecord`'s `ScopeView` (D189 Step 2).
+#[derive(Clone, Copy)]
+pub enum RecordBodyScopeRead<'w, 'a> {
+    Built(&'w ScopeBuilder<'w, &'a str>),
+    View(blaze_surface::ScopeView<'a>),
+}
+
+impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRead<'w, 'a> {
+    fn get(self, ns: Namespace, name: &'s str) -> Option<blaze_surface::Binding> {
+        match self {
+            RecordBodyScopeRead::Built(s) => s
+                .bindings
+                .binary_search_by(|e| e.ns.cmp(&ns).then_with(|| e.name.cmp(name)))
+                .ok()
+                .and_then(|at| s.bindings.get(at).map(|e| e.binding)),
+            RecordBodyScopeRead::View(v) => v.get(ns, name),
+        }
+    }
+
+    fn globs(self) -> blaze_surface::Globs<'w> {
+        match self {
+            RecordBodyScopeRead::Built(s) => blaze_surface::Globs::of(&s.globs),
+            RecordBodyScopeRead::View(v) => v.edges(),
+        }
+    }
+
+    fn refused(self) -> Option<(ItemKey, blaze_surface::RefusedWhy)> {
+        match self {
+            RecordBodyScopeRead::Built(s) => <&ScopeBuilder<'w, &'a str> as crate::names::ScopeRead<'w, &'a str>>::refused(s),
+            RecordBodyScopeRead::View(v) => blaze_surface::ScopeView::refused(&v),
+        }
+    }
+
+    fn textual(self, child: Option<ItemKey>, name: &'s str) -> Option<(ItemKey, blaze_surface::MacroShapes)> {
+        match self {
+            RecordBodyScopeRead::Built(s) => {
+                let end = match child {
+                    None => s.textual.len(),
+                    Some(c) => s.mark(c).map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX)),
+                };
+                s.textual.get(..end.min(s.textual.len())).unwrap_or(&[]).iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
+            }
+            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::textual(v, child, name),
+        }
+    }
+
+    fn marked(self, child: ItemKey) -> bool {
+        match self {
+            RecordBodyScopeRead::Built(s) => s.mark(child).is_some(),
+            RecordBodyScopeRead::View(v) => blaze_surface::ScopeView::mark(&v, child).is_some(),
+        }
+    }
+
+    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+        match self {
+            RecordBodyScopeRead::Built(s) => <&ScopeBuilder<'w, &'a str> as crate::names::ScopeRead<'w, &'a str>>::each_trait(s, each),
+            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::each_trait(v, each),
+        }
+    }
+}
+
+/// Persisted-record analogue of [`BodyWorld`]: answers every module/item query from
+/// `body`'s solved blocks on top of `host`'s `NamesRecord` + `ItemsRecord` (D189 Step 2).
+#[derive(Clone, Copy)]
+pub struct RecordBodyWorld<'r, 'a> {
+    pub host: &'r crate::resolve::RecordHost<'a>,
+    pub body: &'r BodyScope<'a>,
+}
+
+impl<'r, 'a> RecordBodyWorld<'r, 'a> {
+    fn own(&self, key: ItemKey) -> bool {
+        key.crate_prefix() == self.host.names.key().prefix()
+    }
+}
+
+impl<'r, 'a, 's> World<&'s str> for RecordBodyWorld<'r, 'a> {
+    type Scope<'w>
+        = RecordBodyScopeRead<'w, 'a>
+    where
+        Self: 'w;
+    type Root<'w>
+        = blaze_surface::CrateRootView<'a>
+    where
+        Self: 'w;
+
+    fn scope(&self, module: ItemKey) -> Option<Self::Scope<'_>> {
+        match self.body.scope(module) {
+            Some(s) => Some(RecordBodyScopeRead::Built(s)),
+            None => self.host.names.scope(module).map(RecordBodyScopeRead::View),
+        }
+    }
+
+    fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
+        match self.body.solved.made.get(&module) {
+            Some(m) => Some(m.chain.as_slice()),
+            None => self.host.names.chain(module),
+        }
+    }
+
+    fn root_of(&self, key: ItemKey) -> Option<Self::Root<'_>> {
+        self.own(key).then(|| self.host.names.crate_root())
+    }
+
+    fn root(&self, krate: CrateItemKey) -> Option<Self::Root<'_>> {
+        (krate == self.host.names.key()).then(|| self.host.names.crate_root())
+    }
+
+    fn variant(&self, owner: ItemKey, name: &'s str) -> Option<Option<VariantHit>> {
+        if let Some(v) = self.body.solved.tables.enums.get(&owner) {
+            return Some(
+                v.as_slice()
+                    .iter()
+                    .find(|v| v.name == name)
+                    .map(|v| VariantHit { key: v.key, record: v.record }),
+            );
+        }
+        Some(self.host.names.variants(owner)?.find(name))
+    }
+
+    fn no_implicit_prelude(&self, module: ItemKey) -> bool {
+        let Some(chain) = self.chain(module) else { return false };
+        chain.iter().any(|&m| match self.body.solved.made.get(&m) {
+            Some(made) => made.info.no_implicit_prelude,
+            None => self.host.names.no_implicit_prelude(m),
+        })
+    }
+
+    fn anonymous(&self, module: ItemKey) -> bool {
+        match self.body.solved.made.get(&module) {
+            Some(made) => made.info.name.is_some_and(crate::blocks::is_block_module),
+            None => self.host.names.anonymous(module),
+        }
+    }
+}
+
+impl HeadNames for RecordBodyWorld<'_, '_> {
+    fn type_path(&self, module: ItemKey, written: Written<'_, &str>, alloc: Alloc<'_>) -> Result<Resolved, PathError> {
+        names::path(self, module, Namespace::Types, written, alloc)
+    }
+
+    fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
+        if let Some((it, at)) = self.body.solved.tables.texts.get(&key) {
+            let outline = match *at {
+                At::Expansion(call) => match self.body.solved.expansions.get(&call).and_then(|e| e.made) {
+                    Some(made) => &made.outline,
+                    None => &self.host.expansions.get(&call)?.outline,
+                },
+                At::File(file) => &self.host.files.get(usize::try_from(file).ok()?)?.outline,
+            };
+            return Some(outline.items().get(usize::try_from(it.item.0).ok()?)?.detail.kind());
+        }
+        if let Ok(Some(row)) = self.host.items.item(key) {
+            return Some(row.kind);
+        }
+        if self.host.items.module(key).ok().flatten().is_some() {
+            return Some(ItemKind::Module);
+        }
+        None
+    }
+}

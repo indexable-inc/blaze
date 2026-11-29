@@ -95,13 +95,15 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             StmtKind::Cancelled => self.coroutine_cancelled(),
             StmtKind::InlineAsm { asm, operands, target, .. } => self.inline_asm(asm, operands, target),
             StmtKind::TailCall { callee, args } => self.tail_call(callee, args),
+            StmtKind::Do { .. } => Err(self.unsupported("effect suspension (`do`)")),
             StmtKind::Assign { .. }
             | StmtKind::StorageLive(_)
             | StmtKind::StorageDead(_)
             | StmtKind::Activate(_)
             | StmtKind::FakeRead(_)
             | StmtKind::SetDiscriminant { .. }
-            | StmtKind::Deinit(_) => Err(self.malformed("a statement as a block's terminator")),
+            | StmtKind::Deinit(_)
+            | StmtKind::Defer(_) => Err(self.malformed("a statement as a block's terminator")),
         }
     }
 
@@ -184,11 +186,9 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     /// The instance of fn item `item` at the body's arguments `args` (of the body's table),
     /// grounded.
     fn instance(&mut self, item: ItemKey, args: List) -> Result<Instance, BuildError> {
-        let from = self.from;
-        let v = self.v;
-        let tys = v.ty_list(&from, args).map_err(|_| self.malformed("a callee's arguments past the body's tables"))?;
-        let mut ground: Vec<blaze_typeck::PTy, A> = Vec::with_capacity_in(tys.len(), self.alloc);
-        for t in tys.iter() {
+        let raw = self.body_ty_list(args, "a callee's arguments past the body's tables")?;
+        let mut ground: Vec<blaze_typeck::PTy, A> = Vec::with_capacity_in(raw.len(), self.alloc);
+        for &t in raw.iter() {
             ground.push(self.ground(t)?);
         }
         let args = self.subst.ground.intern_list(&ground).map_err(|_| self.malformed("the ground table is full"))?;
@@ -318,11 +318,9 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         dest: Option<Place>,
     ) -> Result<bool, BuildError> {
         let stmt = self.row()?;
-        let from = self.from;
-        let v = self.v;
-        let generic_tys = v.ty_list(&from, fn_args).map_err(|_| self.malformed("an intrinsic's generic arguments past the body's tables"))?;
+        let generic_tys = self.body_ty_list(fn_args, "an intrinsic's generic arguments past the body's tables")?;
         let mut generics: Vec<GenericArg, A> = Vec::with_capacity_in(generic_tys.len(), self.alloc);
-        for t in generic_tys.iter() {
+        for &t in generic_tys.iter() {
             let g = self.ground(t)?;
             let arg = match self.node(g)? {
                 PNode::ConstValue { ty, bits } => match self.node(ty)? {
@@ -1109,10 +1107,15 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     fn write_call_result(&mut self, r: Value, result: ResultTo) -> Result<(), BuildError> {
         match result {
             ResultTo::Nothing => {}
-            ResultTo::Value { dest, lay } => self.write(dest, V::One(r), lay)?,
+            ResultTo::Value { dest, lay } => {
+                self.assume_layout_scalar(r, lay);
+                self.write(dest, V::One(r), lay)?;
+            }
             ResultTo::Wide { dest, lay } => {
                 let data = self.b.project(r, 0);
                 let metadata = self.b.project(r, 1);
+                let dest_ty = self.place_ty(dest)?;
+                self.assume_wide_invariants(dest_ty, lay, data, metadata)?;
                 self.write(dest, V::Two(data, metadata), lay)?;
             }
             ResultTo::Memory { temp: None, .. } => {}
@@ -1295,7 +1298,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let to = self.lir_block(target)?;
         let args = self.args_for(target)?;
         let cold = self.b.create_block(BlockKind::Cold);
-        self.b.br(Flags::NONE, holds, (to, &args), (cold, &[]));
+        self.b.br(Flags::EXPECT_TRUE, holds, (to, &args), (cold, &[]));
         self.b.begin(cold);
         let lang_name: &'static str = match kind {
             AssertKind::Overflow(op) => match op {

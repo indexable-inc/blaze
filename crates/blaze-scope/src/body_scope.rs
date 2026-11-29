@@ -50,7 +50,7 @@ mod world;
 
 pub use view::{BodyScopeReadError, BodyScopeView, ImplAt, RoundTripDiff};
 pub use impl_table::{BlockScopesVerdict, BlocksTally, DifferentialError, ImplDiff, ImplHeaders, ImplRow, ModulesSide, OneLine, bodies_impl_table, impl_diff, inside_only, modules_impl_table, written_in_a_body};
-pub use world::BodyWorld;
+pub use world::{BodyWorld, RecordBodyWorld};
 
 /// The record's version: in its key and its bytes. 4: a block's declared names hold the names
 /// its `extern crate`s bind.
@@ -170,15 +170,70 @@ impl fmt::Display for BodyScopeRefusal<'_> {
 /// The key of `body`'s `BodyScope` record (rules 21, 65: from text, before the work): the
 /// version, the strategy's byte, the crate, the body's item key and module, and its text.
 pub fn body_scope_key(krate: CrateItemKey, body: &HeldBody<'_>) -> ContentId {
+    body_scope_key_from_parts(krate, body.src.key, body.src.module, body.src.text)
+}
+
+/// [`body_scope_key`] directly from `(krate, body_key, module, body_text)` so record-backed
+/// callers do not need an in-memory [`HeldBody`].
+pub fn body_scope_key_from_parts(krate: CrateItemKey, body_key: ItemKey, module: ItemKey, text: &str) -> ContentId {
     let mut h = Hasher::new(KEY_DOMAIN);
     h.update(&BODY_SCOPE_VERSION.to_le_bytes())
         .update(&[BlockScopes::Bodies.key_byte()])
         .update(&krate.0.0)
-        .update(&body.src.key.0.0)
-        .update(&body.src.module.0.0)
-        .update(&u64::try_from(body.src.text.len()).unwrap_or(u64::MAX).to_le_bytes())
-        .update(body.src.text.as_bytes());
+        .update(&body_key.0.0)
+        .update(&module.0.0)
+        .update(&u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes())
+        .update(text.as_bytes());
     h.finish()
+}
+
+/// Record-backed analogue of [`reads_digest`]: hashes the same read list from a persisted
+/// [`crate::names_record::NamesRecord`], producing a byte-identical digest to [`reads_digest`].
+pub fn reads_digest_from_records(
+    names: &crate::names_record::NamesRecord<'_>,
+    cut: Option<u32>,
+    reads: &BodyReads<'_>,
+    alloc: Alloc<'_>,
+) -> Result<ContentId, BuildError> {
+    let mut h = Hasher::new(READS_DOMAIN);
+    match cut {
+        Some(len) => h.update(&[1]).update(&len.to_le_bytes()),
+        None => h.update(&[0]),
+    };
+    h.update(&count(reads.modules.len()));
+    for m in reads.modules.iter() {
+        h.update(&m.0.0);
+        match names.scope(*m) {
+            Some(view) => {
+                let bytes = ScopeBuilder::from(&view, alloc).write(alloc)?;
+                h.update(&[1]).update(&count(bytes.len())).update(&bytes);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    h.update(&count(reads.enums.len()));
+    for e in reads.enums.iter() {
+        h.update(&e.0.0);
+        match names.variants(*e) {
+            Some(vs) => {
+                h.update(&[1]).update(&count(vs.len()));
+                for v in vs.iter() {
+                    h.update(&v.key.0.0).update(&[u8::from(v.record)]).update(&count(v.name.len())).update(v.name.as_bytes());
+                }
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    h.update(&count(reads.macros.len()));
+    for (k, d) in reads.macros.iter() {
+        h.update(&k.0.0).update(&d.0);
+    }
+    h.update(&count(reads.deps.len())).update(&reads.deps);
+    Ok(h.finish())
 }
 
 /// The digest of a body solve's read list as today's facts answer it: each read with what it
@@ -348,7 +403,7 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
                 }
             }
         }
-        let ordinal = ordinals.binary_search_by_key(&module, |o| o.0).ok().map(|i| ordinals[i].1);
+        let ordinal = ordinals.binary_search_by_key(&module, |o| o.0).ok().and_then(|i| ordinals.get(i).map(|o| o.1));
         blocks.push(BlockRow { module, ordinal, parent: made.and_then(|m| m.info.parent), declared, scope });
     }
     blocks.sort_unstable_by_key(|b| b.module);
@@ -364,6 +419,116 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
     let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, solved };
     // Filed through the body's own blocks (BodyWorld reads `scope`), then digested.
     let rows = merged::body_rows(c, &scope, alloc).map_err(|error| BodyScopeRefusal::Rows { body: at, error })?;
+    scope.impl_rows = merged::impl_rows_digest(&scope, &rows);
+    Ok(scope)
+}
+
+/// Record-backed [`body_scope_scratch`] (D189 Step 2): solves one held body's `BodyScope` record
+/// directly from [`crate::resolve::RecordHost`] + [`crate::held_bodies_record::HeldBodyRow`]
+/// without retaining [`CrateNames`] in memory.
+#[expect(clippy::too_many_arguments, reason = "record-backed BodyScope inputs, each named")]
+pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
+    host: &crate::resolve::RecordHost<'a>,
+    row: crate::held_bodies_record::HeldBodyRow<'a>,
+    deps: &BodyDeps<'_, 'a>,
+    input: &CrateInput<'a>,
+    source: usize,
+    sources: &S,
+    prepares: &'a Prepares<'a>,
+    hook: crate::task::ScratchHook<'_>,
+    bump: Bump<'a>,
+) -> Result<BodyScope<'a>, BodyScopeRefusal<'a>> {
+    use crate::resolve::BodySolveHost as _;
+
+    let alloc = bump.alloc();
+    let krate = host.names.key();
+    let at = row.key;
+    let body_text = match row.source {
+        crate::held_bodies_record::HeldBodySource::File(file_idx) => host
+            .file_at(file_idx)
+            .and_then(|f| row.slice_text(f.text))
+            .ok_or(BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "file body slice unavailable" } })?,
+        crate::held_bodies_record::HeldBodySource::Expansion(exp_idx) => {
+            let exp_i = usize::try_from(exp_idx)
+                .map_err(|_| BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "expansion index overflow" } })?;
+            let exp_row = host
+                .items
+                .expansion_at(exp_i)
+                .ok_or(BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "expansion row missing" } })?;
+            host.expansion_at(exp_row.call)
+                .and_then(|e| row.slice_text(e.text))
+                .ok_or(BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "expansion body slice unavailable" } })?
+        }
+    };
+    let key = body_scope_key_from_parts(krate, row.key, row.module, body_text);
+    let mut solved = crate::resolve::solve_held_body_from_records(host, row, deps, input, source, sources, prepares, hook, bump)
+        .map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;
+
+    let nested = blaze_file_items::nested::scan(body_text, alloc);
+    let keys = crate::blocks::block_modules(krate, row.key, &nested, alloc);
+    let mut ordinals: AVec<'a, (ItemKey, u32)> = AVec::with_capacity_in(keys.len(), alloc);
+    let mut n: u32 = 0;
+    for k in keys.iter() {
+        if let Some(k) = *k {
+            ordinals.push((k, n));
+            n += 1;
+        }
+    }
+    if !nested.head_calls.is_empty() {
+        ordinals.push((crate::blocks::head_call_module(krate, row.key), n));
+    }
+    ordinals.sort_unstable();
+
+    let scopes = core::mem::replace(&mut solved.scopes, AVec::new_in(alloc));
+    let mut blocks: AVec<'a, BlockRow<'a>> = AVec::with_capacity_in(scopes.len(), alloc);
+    let mut locals: AVec<'a, LocalHead<'a>> = AVec::new_in(alloc);
+    for (module, scope) in scopes {
+        if let Some(d) = scope.macro_exports.first() {
+            let call = match solved.tables.texts.get(&d.def) {
+                Some((_, At::Expansion(call))) => Some(*call),
+                Some((_, At::File(_))) | None => None,
+            };
+            let call_name = call.and_then(|k| solved.tables.calls.get(&k).map(|s| s.name));
+            return Err(BodyScopeRefusal::ExportedFromExpansion { body: at, block: module, name: d.name, def: d.def, call, call_name });
+        }
+        let made = solved.made.get(&module);
+        let mut declared: AVec<'a, (Namespace, &'a str, Def)> = AVec::new_in(alloc);
+        if let Some(m) = made {
+            for it in m.decls.items.iter() {
+                declared.push((it.ns, it.name, it.def));
+                if it.ns == Namespace::Types && it.def.kind != DefKind::Module {
+                    locals.push(LocalHead { key: it.def.key, module, name: it.name });
+                }
+            }
+            for ch in m.decls.mods.iter() {
+                declared.push((Namespace::Types, ch.name, Def::module(ch.module)));
+            }
+            for ec in m.decls.extern_crates.iter() {
+                let name = match (ec.rename, ec.target) {
+                    (Rename::To(name), _) | (Rename::Same, ExternTarget::Dep(name)) => name,
+                    (Rename::Underscore, _) | (Rename::Same, ExternTarget::SelfCrate) => continue,
+                };
+                if let Some(bound) = scope.get(Namespace::Types, name) {
+                    declared.push((Namespace::Types, name, bound.def));
+                }
+            }
+        }
+        let ordinal = ordinals.binary_search_by_key(&module, |o| o.0).ok().and_then(|i| ordinals.get(i).map(|o| o.1));
+        blocks.push(BlockRow { module, ordinal, parent: made.and_then(|m| m.info.parent), declared, scope });
+    }
+    blocks.sort_unstable_by_key(|b| b.module);
+    locals.sort_unstable();
+    locals.dedup();
+
+    let mut impls: AVec<'a, BodyImpl<'a>> = AVec::with_capacity_in(solved.tables.impls.len(), alloc);
+    impls.extend(solved.tables.impls.iter().map(|i| BodyImpl { key: i.key, module: i.module, header: i.header }));
+    impls.sort_unstable();
+
+    let reads = crate::task::Scratch::run(hook, alloc, |work: Alloc<'_>| reads_digest_from_records(&host.names, row.cut, &solved.reads, work))
+        .map_err(|error| BodyScopeRefusal::Record { body: at, error })?;
+    let outermost = core::mem::replace(&mut solved.outermost, AVec::new_in(alloc));
+    let mut scope = BodyScope { key, reads, impl_rows: ContentId([0; 32]), blocks, impls, locals, outermost, solved };
+    let rows = merged::body_rows_from_records(host, &scope, alloc).map_err(|error| BodyScopeRefusal::Rows { body: at, error })?;
     scope.impl_rows = merged::impl_rows_digest(&scope, &rows);
     Ok(scope)
 }
@@ -422,13 +587,13 @@ impl<'a> BodyScope<'a> {
     /// The names block `module` declares, in text order; `None` when it is no block of this body.
     pub fn declared(&self, module: ItemKey) -> Option<&[(Namespace, &'a str, Def)]> {
         let i = self.blocks.binary_search_by_key(&module, |b| b.module).ok()?;
-        Some(&self.blocks[i].declared)
+        self.blocks.get(i).map(|b| b.declared.as_slice())
     }
 
     /// The scope of block `module`; `None` when it is no block of this body.
     pub fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'a, &'a str>> {
         let i = self.blocks.binary_search_by_key(&module, |b| b.module).ok()?;
-        Some(&self.blocks[i].scope)
+        self.blocks.get(i).map(|b| &b.scope)
     }
 }
 

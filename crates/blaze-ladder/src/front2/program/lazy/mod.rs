@@ -166,30 +166,36 @@ struct Span {
     len: u32,
 }
 
-/// The program's rows, one per fn asked about, as columns (struct of arrays; rule 11): a row
+const ROW_NOUNWIND: u8 = 1 << 0;
+const ROW_TRACK_CALLER: u8 = 1 << 1;
+const ROW_CHECKED: u8 = 1 << 2;
+
+blaze_own::soa! {
+    #[derive(Clone, Copy)]
+    struct FnRow, FnRows, FnRowRef {
+        key: ItemKey => keys / keys_mut,
+        kind: FnKind => kinds / kinds_mut,
+        abi: Abi => abis / abis_mut,
+        /// Packed flags: `ROW_NOUNWIND` (written ABI unwind category or `#[rustc_nounwind]`),
+        /// `ROW_TRACK_CALLER` (the fn's own `#[track_caller]`), and `ROW_CHECKED` (whether
+        /// `check_one` was asked of the row).
+        flags: u8 => flags / flags_mut,
+        fn_attrs: blaze_lir::func::FnAttrs => fn_attrs / fn_attrs_mut,
+        at: At => ats / ats_mut,
+        path: Span => paths / paths_mut,
+        symbol: Span => symbols / symbols_mut,
+        export: Option<Span> => exports / exports_mut,
+        intrinsic: Option<Intrinsic> => intrinsics / intrinsics_mut,
+        /// The slot of [`LazyProgram::live`] holding the row's body; `None`: no body made, or done.
+        live: Option<u32> => lives / lives_mut,
+    }
+}
+
+/// The program's rows, one per fn asked about, in one single-slab SoA (rule 11): a row
 /// is its index in every column. Nothing here is a body: a row with a live body points into
 /// [`LazyProgram::live`].
 struct Rows<'n> {
-    key: AVec<'n, ItemKey>,
-    kind: AVec<'n, FnKind>,
-    abi: AVec<'n, Abi>,
-    /// Whether the fn is nounwind ([`crate::seam::FrontEnd::nounwind`]): its written ABI's
-    /// unwind category (program/head_abi.rs `BuildAbi`, which [`Abi`] does not carry: "C" and
-    /// "C-unwind" are one calling convention) or `#[rustc_nounwind]`, as tabled.rs `row`.
-    nounwind: AVec<'n, bool>,
-    /// The fn's OWN `#[track_caller]` (program.rs `symbols_of`); the seam's answer adds its
-    /// trait's declaration's (program/seam_rules.rs `track_caller`).
-    track_caller: AVec<'n, bool>,
-    fn_attrs: AVec<'n, blaze_lir::func::FnAttrs>,
-    at: AVec<'n, At>,
-    path: AVec<'n, Span>,
-    symbol: AVec<'n, Span>,
-    export: AVec<'n, Option<Span>>,
-    intrinsic: AVec<'n, Option<Intrinsic>>,
-    /// The slot of [`LazyProgram::live`] holding the row's body; `None`: no body made, or done.
-    live: AVec<'n, Option<u32>>,
-    /// Whether `check_one` was asked of the row (each key once).
-    checked: AVec<'n, bool>,
+    cols: FnRows<Alloc<'n>>,
     /// Every row's path, symbol and export, end to end.
     text: AString<'n>,
     by_key: Map<ItemKey, u32, Alloc<'n>>,
@@ -198,26 +204,50 @@ struct Rows<'n> {
 impl<'n> Rows<'n> {
     fn new_in(alloc: Alloc<'n>) -> Rows<'n> {
         Rows {
-            key: AVec::new_in(alloc),
-            kind: AVec::new_in(alloc),
-            abi: AVec::new_in(alloc),
-            nounwind: AVec::new_in(alloc),
-            track_caller: AVec::new_in(alloc),
-            fn_attrs: AVec::new_in(alloc),
-            at: AVec::new_in(alloc),
-            path: AVec::new_in(alloc),
-            symbol: AVec::new_in(alloc),
-            export: AVec::new_in(alloc),
-            intrinsic: AVec::new_in(alloc),
-            live: AVec::new_in(alloc),
-            checked: AVec::new_in(alloc),
+            cols: FnRows::new_in(alloc),
             text: AString::new_in(alloc),
             by_key: Map::new_in(alloc),
         }
     }
 
     fn len(&self) -> usize {
-        self.key.len()
+        self.cols.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cols.is_empty()
+    }
+
+    fn flags_of(nounwind: bool, track_caller: bool, checked: bool) -> u8 {
+        let mut f = 0u8;
+        if nounwind {
+            f |= ROW_NOUNWIND;
+        }
+        if track_caller {
+            f |= ROW_TRACK_CALLER;
+        }
+        if checked {
+            f |= ROW_CHECKED;
+        }
+        f
+    }
+
+    fn is_checked(&self, i: usize) -> bool {
+        self.cols.flags().get(i).is_some_and(|&f| (f & ROW_CHECKED) != 0)
+    }
+
+    fn mark_checked(&mut self, i: usize) {
+        if let Some(f) = self.cols.flags_mut().get_mut(i) {
+            *f |= ROW_CHECKED;
+        }
+    }
+
+    fn nounwind_at(&self, i: usize) -> Option<bool> {
+        self.cols.flags().get(i).map(|&f| (f & ROW_NOUNWIND) != 0)
+    }
+
+    fn track_caller_at(&self, i: usize) -> Option<bool> {
+        self.cols.flags().get(i).map(|&f| (f & ROW_TRACK_CALLER) != 0)
     }
 
     fn put(&mut self, s: &str) -> Span {
@@ -776,7 +806,7 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// (`front.index.scope()` over solved names; `{0} ∪ lang_crates` over per-program records).
     export_roots: AVec<'n, usize>,
     /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
-    /// self-compiled wasm64 proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
+    /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
     /// take precedence over non-override crates in [`crate::front2::export_shim::bound_in`].
     export_override_crates: AVec<'n, usize>,
     /// Each foreign declaration bound to a same-program Rust export (or cached as external C
@@ -1033,7 +1063,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Row `i`'s live body, `None` when none is made or it was done.
     fn live_of(&self, i: usize) -> Option<&Live<'n>> {
-        let slot = (*self.rows.live.get(i)?)?;
+        let slot = (*self.rows.cols.lives().get(i)?)?;
         self.live.get(slot as usize)?.as_ref()
     }
 
@@ -1051,7 +1081,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// generic function's key.
     fn spec_orig(&self, key: ItemKey) -> Option<ItemKey> {
         for s in self.inline_for_specs.iter() {
-            if self.rows.key.get(s.row).copied() == Some(key) {
+            if self.rows.cols.keys().get(s.row).copied() == Some(key) {
                 return Some(s.orig);
             }
         }

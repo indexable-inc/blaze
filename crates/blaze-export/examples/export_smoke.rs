@@ -101,6 +101,7 @@ fn main() -> ExitCode {
         exports: &[],
         inits: &[],
         symbol_names: &[],
+        producer: None,
     };
     let mut file = Vec::new_in(alloc);
     let exported = match export(&program, platform, &mut file, alloc) {

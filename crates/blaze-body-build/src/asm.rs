@@ -181,11 +181,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
             }
             ConstKind::Item { key, args } => {
-                let from = self.from;
-                let v = self.v;
-                let tys = v.ty_list(&from, args).map_err(|_| self.malformed("a constant's arguments past the body's tables"))?;
-                let mut ground_args: Vec<PTy, A> = Vec::with_capacity_in(tys.len(), self.alloc);
-                for t in tys.iter() {
+                let raw = self.body_ty_list(args, "a constant's arguments past the body's tables")?;
+                let mut ground_args: Vec<PTy, A> = Vec::with_capacity_in(raw.len(), self.alloc);
+                for &t in raw.iter() {
                     ground_args.push(self.ground(t)?);
                 }
                 let record = self.adts.const_value(key, &ground_args).ok_or(BuildError::NoConstValue { stmt, item: key })?;
@@ -207,11 +205,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         let decl = self.v.konst(c);
         match decl.kind {
             ConstKind::FnItem { key, args } => {
-                let from = self.from;
-                let v = self.v;
-                let tys = v.ty_list(&from, args).map_err(|_| self.malformed("a `sym` fn's args past the body's tables"))?;
-                let mut gargs: Vec<PTy, A> = Vec::with_capacity_in(tys.len(), self.alloc);
-                for t in tys.iter() {
+                let raw = self.body_ty_list(args, "a `sym` fn's args past the body's tables")?;
+                let mut gargs: Vec<PTy, A> = Vec::with_capacity_in(raw.len(), self.alloc);
+                for &t in raw.iter() {
                     gargs.push(self.ground(t)?);
                 }
                 let list = self.subst.ground.intern_list(&gargs).map_err(|_| self.malformed("the ground table is full"))?;

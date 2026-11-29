@@ -128,6 +128,8 @@ const PRODUCERS_DOMAIN: &str = "blaze-cli run ids check producers 1";
 const BODY_PROOF_FACT_DOMAIN: &str = "blaze-cli run ids body proof fact 1";
 const BODY_PROOF_DIGEST_DOMAIN: &str = "blaze-cli run ids body proof digest 1";
 const DEP_TYPED_DOMAIN: &str = "blaze-cli dep typed body key 1";
+const DEP_BODY_IR_DOMAIN: &str = "blaze-cli dep unified body ir bzir01 key 1";
+const CONST_VALUE_DOMAIN: &str = "blaze-cli const value bzcv01 key 1";
 
 /// The kinds whose producers a body's check runs: the checker, the heads it reads, the names it
 /// resolves through, the macros it expands and the proc-macro modules it calls. A toolchain or
@@ -160,6 +162,26 @@ pub(crate) fn fact_of(name: Name) -> [u8; 32] {
     let mut h = Hasher::new(DRIVE_FACT_DOMAIN);
     h.update(&[name.kind as u8]).id(&name.subject);
     h.finish().0
+}
+
+/// Deterministic, machine-free CAS key for a `BZCV01` constant value record (Pillar #1, Rule 21
+/// & Rule 25): covers the `BZCV01` format tag/version, `producer`, `item`, `canonical_args_digest`,
+/// and the owning `body_ir_key`.
+#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog BZCV01 cache")]
+pub(crate) fn const_value_key(
+    producer: ContentId,
+    item: ItemKey,
+    canonical_args_digest: ContentId,
+    body_ir_key: blaze_cas::Key,
+) -> blaze_cas::Key {
+    let mut h = Hasher::new(CONST_VALUE_DOMAIN);
+    h.update(b"BZCV01\0\0")
+        .update(&1u32.to_le_bytes())
+        .id(&producer)
+        .update(&item.0.to_be_bytes())
+        .id(&canonical_args_digest)
+        .id(&body_ir_key.0);
+    blaze_cas::Key(h.finish())
 }
 
 /// The checker key's crate prefix: its first 8 bytes as front2 keys.rs `checker_of` made it.
@@ -2347,6 +2369,50 @@ impl IdsLookup<'_> {
         Some((Key(h.finish()), class))
     }
 
+    /// Deterministic, input-complete CAS key (rule 21) and root [`CodeClass`] for a non-local
+    /// `Toolchain` or `Dependency` (`Locked`) body's persisted `BZIR01` unified body IR record.
+    ///
+    /// Covers `UNIFIED_MAGIC`, `UNIFIED_VERSION`, `self.producers`, `self.toolchain`, `row.key`,
+    /// grain tag, coarse transitive closure digest, and `item`. Returns `None` for workspace
+    /// bodies, body-local items, unknown crates, or missing locked facts.
+    #[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog dep BZIR01 cache")]
+    pub(crate) fn dep_body_ir_key(&self, item: ItemKey) -> Option<(blaze_cas::Key, CodeClass)> {
+        if blaze_ladder::front2::program::lazy::typed::is_local(item) {
+            return None;
+        }
+        let row = self.crate_of(item)?;
+        let (grain_tag, digest, class) = match row.grain {
+            CrateGrain::Toolchain => (0u8, self.toolchain_read.digest, CodeClass::Toolchain),
+            CrateGrain::Locked(read) => {
+                let today = self.today_row(&read.fact)?;
+                (1u8, today.digest, CodeClass::Program)
+            }
+            CrateGrain::Workspace(_) => return None,
+        };
+        let mut h = Hasher::new(DEP_BODY_IR_DOMAIN);
+        h.update(&blaze_body::UNIFIED_MAGIC)
+            .update(&blaze_body::UNIFIED_VERSION.to_le_bytes())
+            .id(&self.producers)
+            .update(&self.toolchain.0)
+            .id(&row.key.0)
+            .update(&[grain_tag])
+            .update(&digest)
+            .update(&item.0.to_be_bytes());
+        Some((blaze_cas::Key(h.finish()), class))
+    }
+
+    /// Deterministic CAS key for an evaluated `BZCV01` constant value record under this command's
+    /// check producers and toolchain.
+    #[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog BZCV01 cache")]
+    pub(crate) fn const_value_key_for(
+        &self,
+        item: ItemKey,
+        canonical_args_digest: ContentId,
+        body_ir_key: blaze_cas::Key,
+    ) -> blaze_cas::Key {
+        const_value_key(self.producers, item, canonical_args_digest, body_ir_key)
+    }
+
     /// The `BodyCheck` (or `Signature`) task of the workspace body `item`'s row; `None`: no row.
     pub(crate) fn check_of(&self, item: ItemKey) -> Option<Name> {
         let n = self.bodies.len() / BODY_ROW;
@@ -3866,5 +3932,27 @@ mod delta_tests {
         assert_eq!(k_tc_1, lookup_dep_moved.dep_typed_key(tc_item_1).expect("tc unchanged").0);
         assert_ne!(k_dep_1, lookup_dep_moved.dep_typed_key(dep_item_1).expect("dep moved").0);
         assert_ne!(k_dep2_1, lookup_dep_moved.dep_typed_key(dep2_item_1).expect("transitive dep2 moved").0);
+
+        // Pillar #1 `dep_body_ir_key`: same input-completeness & exclusion invariants, distinct domain from `dep_typed_key`.
+        assert_eq!(lookup1.dep_body_ir_key(ws_item), None);
+        assert_eq!(lookup1.dep_body_ir_key(tc_local), None);
+        let (ir_tc_1, ir_tc_class) = lookup1.dep_body_ir_key(tc_item_1).expect("tc dep_body_ir_key");
+        let (ir_dep_1, ir_dep_class) = lookup1.dep_body_ir_key(dep_item_1).expect("dep dep_body_ir_key");
+        assert_eq!(ir_tc_class, CodeClass::Toolchain);
+        assert_eq!(ir_dep_class, CodeClass::Program);
+        assert_ne!(ir_tc_1.0, k_tc_1.0, "BZIR01 key must not collide with legacy typed key");
+        assert_eq!(lookup1_repeat.dep_body_ir_key(tc_item_1), Some((ir_tc_1, CodeClass::Toolchain)));
+        assert_ne!(ir_tc_1, lookup_tc2.dep_body_ir_key(tc_item_1).expect("tc2 ir").0);
+        assert_ne!(ir_dep_1, lookup_dep_moved.dep_body_ir_key(dep_item_1).expect("dep moved ir").0);
+
+        // Pillar #1 `const_value_key` (`BZCV01`): moves with every input (producer, item, args, body_ir).
+        let args_a = ContentId([0xaa; 32]);
+        let args_b = ContentId([0xbb; 32]);
+        let cv_1 = lookup1.const_value_key_for(tc_item_1, args_a, ir_tc_1);
+        assert_eq!(cv_1, lookup1_repeat.const_value_key_for(tc_item_1, args_a, ir_tc_1));
+        assert_ne!(cv_1, lookup1.const_value_key_for(tc_item_1, args_b, ir_tc_1));
+        assert_ne!(cv_1, lookup1.const_value_key_for(tc_item_2, args_a, ir_tc_1));
+        assert_ne!(cv_1, lookup1.const_value_key_for(tc_item_1, args_a, ir_dep_1));
+        assert_ne!(cv_1, lookup_tools2.const_value_key_for(tc_item_1, args_a, ir_tc_1));
     }
 }

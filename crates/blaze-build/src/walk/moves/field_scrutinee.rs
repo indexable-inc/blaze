@@ -101,7 +101,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Ok(());
         }
         if self.binds_whole_by_value(pat)? || self.moves_deep(pat)? {
-            *self.partial.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+            self.set_pat_flag(x.ix(), crate::walk::PAT_PARTIAL, true).ok_or(malformed("a local past `pats`"))?;
         }
         Ok(())
     }

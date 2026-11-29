@@ -14,8 +14,8 @@
 //! "its source makes no definition: NoDefinition { shape: FnLike, name: \"same\" }" and the body
 //! was not type checked. Now the names job gives the crate its module-identity key
 //! (crates/blaze-cli/src/proc_runner.rs) and the body's host runs the call through
-//! blaze-proc-macro's hook, `ProcMacros::run`, keyed by the module's wasm digest, the export, the
-//! edition and the input tokens, in the Wasmtime sandbox.
+//! blaze-proc-macro's hook, `ProcMacros::run`, keyed by the module's digest, the export, the
+//! edition and the input tokens, running the native shared library directly in-process.
 //!
 //! This test's home has an EMPTY module store, so the runner has the crate registered without a
 //! module: the body's call goes to the hook and is refused there (its finding names the path
@@ -113,13 +113,13 @@ fn a_body_call_of_a_fn_like_proc_macro_goes_to_the_runner() {
     workspace(&at);
     let said = check(&at, &user_home);
     assert!(!said.contains(NO_DEFINITION), "the body call was looked up as a source definition (NoDefinition):\n{said}");
-    assert!(!said.contains("error[macro-call-failed]"), "the self-compiled wasm64 proc-macro failed to expand in body position:\n{said}");
+    assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed to expand in body position:\n{said}");
     assert!(!said.contains("error[types]"), "type checking failed after expanding `mac::same!(1 + 2)`:\n{said}");
     let modules_dir = user_home.join(".blaze/v2/proc-macro/modules");
     let published: Vec<_> = std::fs::read_dir(&modules_dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", modules_dir.display()))
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("module.wasm").is_file())
+        .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
         .collect();
-    assert_eq!(published.len(), 1, "expected 1 self-compiled wasm64 proc-macro module in {}:\n{said}", modules_dir.display());
+    assert_eq!(published.len(), 1, "expected 1 self-compiled native proc-macro module in {}:\n{said}", modules_dir.display());
 }

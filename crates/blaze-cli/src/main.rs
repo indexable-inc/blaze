@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod body_types;
+mod boot_image;
 // The code index over the home's store: run_parent.rs `Lazy` finds and keeps a program's code
 // entries there across commands.
 mod code_store;
@@ -53,6 +54,7 @@ mod script_modules;
 mod scripts;
 mod sdk;
 mod not_checked;
+mod par_split;
 mod parallel_walk;
 mod peer;
 mod pgo_store;
@@ -111,7 +113,7 @@ mod test_run;
 mod toolchain;
 mod units;
 mod unused_deps;
-mod wasm64_compile;
+mod native_module_compile;
 mod work;
 mod check_command;
 mod ci_command;
@@ -436,7 +438,7 @@ struct Flags<'a> {
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
     output: Option<&'a str>,
-    /// `--target <triple>`: target backend for `blaze build` (`native` or `wasm64`).
+    /// `--target <triple>`: target backend for `blaze build` (`native`).
     target: Option<&'a str>,
     /// `--release` / `-r`: build a standalone AOT PGO-optimized release binary (`blaze build`).
     release: bool,

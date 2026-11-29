@@ -19,7 +19,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, each, filled, Item},
+    dce::{Item, NONE, copy_remapped, each, filled},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -140,11 +140,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -755,7 +750,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
 
 fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -818,130 +813,6 @@ fn push_br<A: Allocator>(func: &mut Func<A>, cond: u32, t_blk: u32, t_args: &[u3
     push_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx);
 }
 
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: &[u32],
-    func: &mut Func<A>,
-) -> u32 {
-    use crate::op::{Field, Layout};
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at(val_map, to_idx(at(view.data, inst))),
-        Layout::Data(Field::Block) => at(blk_map, to_idx(at(view.data, inst))),
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at(val_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at(blk_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(blk_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b = to_idx(at(view.extra, p));
-                        let n_u32 = at(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(at(blk_map, b));
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            let b = to_idx(at(view.extra, p));
-                            let an_u32 = at(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(at(blk_map, b));
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
-}
-
 /// Unrolls an eligible scalar integer reduction loop 4x with 4 independent accumulators.
 pub fn unroll_scalar_loops<A: Allocator + Copy>(
     view: View<'_>,
@@ -996,7 +867,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
 
         if b_u32 == plan.preheader {
             for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             let iv_init_new = at(&val_map, to_idx(plan.iv_init));
@@ -1171,7 +1042,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let u_i32 = i32::try_from(u).unwrap_or(0);
                         func.extra.push(ul.off.wrapping_add(u_i32 * stride).cast_unsigned());
                         let l_idx = to_u32(func.ops.len());
-                        func.ops.push(op_byte(Op::Load));
+                        func.ops.push(Op::Load.to_byte());
                         func.flags.push(0);
                         func.tys.push(ul.ty.0);
                         func.data.push(idx);
@@ -1216,7 +1087,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let u_i32 = i32::try_from(u).unwrap_or(0);
                         func.extra.push(ul.off.wrapping_add(u_i32 * stride).cast_unsigned());
                         let l_idx = to_u32(func.ops.len());
-                        func.ops.push(op_byte(Op::Load));
+                        func.ops.push(Op::Load.to_byte());
                         func.flags.push(0);
                         func.tys.push(ul.ty.0);
                         func.data.push(idx);
@@ -1261,7 +1132,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     }
                     for &bi in &plan.body_insts {
                         let bi_idx = to_idx(bi);
-                        let mapped = copy_remapped(&view, bi_idx, lm, &blk_map, &mut func);
+                        let mapped = copy_remapped(&view, bi_idx, lm, Some(&blk_map), &mut func);
                         set_at(lm, bi_idx, mapped);
                     }
                     for (ridx, red) in plan.reductions.iter().enumerate() {
@@ -1305,7 +1176,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let bi_idx = to_idx(bi);
                         for u in pair {
                             if let Some(lm) = local_maps.get_mut(u) {
-                                let mapped = copy_remapped(&view, bi_idx, lm, &blk_map, &mut func);
+                                let mapped = copy_remapped(&view, bi_idx, lm, Some(&blk_map), &mut func);
                                 set_at(lm, bi_idx, mapped);
                             }
                         }
@@ -1434,7 +1305,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
         {
             // Append promoted reduction updates onto the scalar tail's edge to `exit`.
             for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             let idx = to_idx(at(view.data, term));
@@ -1466,7 +1337,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // Materialize the promoted `Op::Param`s at the top of `exit` and remap their uses.
             let params_end = view.params(Block(b_u32)).end;
             for inst in range.start..params_end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             for &ridx in &plan.promoted_exits {
@@ -1476,12 +1347,12 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 }
             }
             for inst in params_end..range.end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
         } else {
             for inst in range {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
         }
@@ -1969,7 +1840,7 @@ fn rotate_one_loop<A: Allocator + Copy>(
             set_at(&mut pre_map, h_params.start + k, arg);
         }
         for hi in h_body_start..h_body_end {
-            let mapped = copy_remapped(&view, hi, &pre_map, &blk_map, func);
+            let mapped = copy_remapped(&view, hi, &pre_map, Some(&blk_map), func);
             set_at(&mut pre_map, hi, mapped);
         }
         let init_cond = at(&pre_map, to_idx(plan.cond_v));
@@ -2009,7 +1880,7 @@ fn rotate_one_loop<A: Allocator + Copy>(
 
         if bu == plan.preheader {
             for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             match plan.pre_edge {
@@ -2051,7 +1922,7 @@ fn rotate_one_loop<A: Allocator + Copy>(
             }
             if let Some(back_args_at) = latch_args_at {
                 for inst in range.start..term {
-                    let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                     set_at(&mut val_map, inst, mapped);
                 }
                 let mut back_args: Vec<u32, A> = Vec::with_capacity_in(n_params, alloc);
@@ -2066,7 +1937,7 @@ fn rotate_one_loop<A: Allocator + Copy>(
                     set_at(&mut latch_map, h_params.start + k, arg);
                 }
                 for hi in h_body_start..h_body_end {
-                    let mapped = copy_remapped(&view, hi, &latch_map, &blk_map, &mut func);
+                    let mapped = copy_remapped(&view, hi, &latch_map, Some(&blk_map), &mut func);
                     set_at(&mut latch_map, hi, mapped);
                 }
                 let next_cond = at(&latch_map, to_idx(plan.cond_v));
@@ -2085,13 +1956,13 @@ fn rotate_one_loop<A: Allocator + Copy>(
                 }
             } else {
                 for inst in range {
-                    let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                     set_at(&mut val_map, inst, mapped);
                 }
             }
         } else if let Some(back_args_at) = latch_args_at {
             for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             let mut back_args: Vec<u32, A> = Vec::with_capacity_in(n_params, alloc);
@@ -2106,7 +1977,7 @@ fn rotate_one_loop<A: Allocator + Copy>(
                 set_at(&mut latch_map, h_params.start + k, arg);
             }
             for hi in h_body_start..h_body_end {
-                let mapped = copy_remapped(&view, hi, &latch_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, hi, &latch_map, Some(&blk_map), &mut func);
                 set_at(&mut latch_map, hi, mapped);
             }
             let next_cond = at(&latch_map, to_idx(plan.cond_v));
@@ -2126,7 +1997,7 @@ fn rotate_one_loop<A: Allocator + Copy>(
         } else if bu == plan.exit && !plan.promoted_params.is_empty() {
             let ex_params_end = view.params(Block(plan.exit)).end;
             for inst in range.start..ex_params_end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             for &ppos in &plan.promoted_params {
@@ -2135,12 +2006,12 @@ fn rotate_one_loop<A: Allocator + Copy>(
                 set_at(&mut val_map, hp, np);
             }
             for inst in ex_params_end..range.end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
         } else {
             for inst in range {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
         }

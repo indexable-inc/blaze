@@ -44,6 +44,7 @@ use super::{
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
     op::{Field, Layout},
     verify,
@@ -183,11 +184,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 const fn block_kind_byte(kind: BlockKind) -> u8 {
     match kind {
         BlockKind::Normal => 0,
@@ -250,7 +246,7 @@ fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
 
 fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32, attr: u32) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -679,102 +675,6 @@ fn is_unit_scaled_iv(view: &View<'_>, off_v: u32, iv: u32) -> bool {
     }
 }
 
-/// Computes immediate dominators (`idom[b]`, `NONE` for unreachable blocks) via Cooper-Harvey-Kennedy.
-fn compute_idom<A: Allocator + Copy>(
-    view: &View<'_>,
-    succs: &[Vec<u32, A>],
-    preds: &[Vec<u32, A>],
-    alloc: &A,
-) -> Vec<u32, A> {
-    let blocks = view.blocks();
-    let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-    let mut seen = filled(blocks, false, alloc);
-    let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, *alloc);
-    set_at(&mut seen, 0, true);
-    stack.push((0, 0));
-    while let Some(top) = stack.last_mut() {
-        let (b, next) = *top;
-        if let Some(&s) = succs.get(to_idx(b)).and_then(|v| v.get(next)) {
-            top.1 += 1;
-            let si = to_idx(s);
-            if !at_bool(&seen, si) {
-                set_at(&mut seen, si, true);
-                stack.push((s, 0));
-            }
-        } else {
-            post.push(b);
-            stack.pop();
-        }
-    }
-
-    let mut order = filled(blocks, NONE, alloc);
-    let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), *alloc);
-    for (idx, &b) in post.iter().rev().enumerate() {
-        set_at(&mut order, to_idx(b), to_u32(idx));
-        rpo.push(b);
-    }
-
-    let mut idom = filled(blocks, NONE, alloc);
-    set_at(&mut idom, 0, 0);
-    for _ in 0..2 * blocks + 2 {
-        let mut changed = false;
-        for &b in rpo.iter().skip(1) {
-            let bi = to_idx(b);
-            let mut new_idom = NONE;
-            if let Some(b_preds) = preds.get(bi) {
-                for &p in b_preds.iter() {
-                    if at_u32(&idom, to_idx(p)) == NONE {
-                        continue;
-                    }
-                    new_idom = if new_idom == NONE {
-                        p
-                    } else {
-                        let mut a = p;
-                        let mut c = new_idom;
-                        for _ in 0..2 * blocks + 2 {
-                            if a == c {
-                                break;
-                            }
-                            while at_u32(&order, to_idx(a)) > at_u32(&order, to_idx(c)) {
-                                a = at_u32(&idom, to_idx(a));
-                            }
-                            while at_u32(&order, to_idx(c)) > at_u32(&order, to_idx(a)) {
-                                c = at_u32(&idom, to_idx(c));
-                            }
-                        }
-                        a
-                    };
-                }
-            }
-            if new_idom != at_u32(&idom, bi) {
-                set_at(&mut idom, bi, new_idom);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    idom
-}
-
-/// Whether reachable block `a` dominates reachable block `b`.
-fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
-    if at_u32(idom, to_idx(a)) == NONE || at_u32(idom, to_idx(b)) == NONE {
-        return false;
-    }
-    for _ in 0..idom.len() {
-        if a == b {
-            return true;
-        }
-        if b == 0 {
-            return false;
-        }
-        b = at_u32(idom, to_idx(b));
-    }
-    false
-}
-
 /// Unwraps up to 4 boolean negation/zext wrappers (`Not`, `Xor(_, 1)`, `Icmp(Eq|Ne, i1|zext(i1), 0|1)`).
 fn unwrap_bool_cond(view: &View<'_>, mut cond_val: u32) -> (u32, bool) {
     let mut flipped = false;
@@ -1191,42 +1091,23 @@ fn detect_amac_nest<A: Allocator + Copy>(
     }
 
     let mut inst_block = filled(len, 0u32, &alloc);
-    let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        succs.push(Vec::new_in(alloc));
-        preds.push(Vec::new_in(alloc));
-    }
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
             set_at(&mut inst_block, inst, b32);
         }
-        let term = view.terminator(Block(b32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                if let Some(sb) = succs.get_mut(b) {
-                    sb.push(edge.block);
-                }
-                if let Some(pb) = preds.get_mut(to_idx(edge.block))
-                    && pb.scan_for(&b32).is_none()
-                {
-                    pb.push(b32);
-                }
-            }
-        });
     }
-    let idom = compute_idom(view, &succs, &preds, &alloc);
+    let cfg = CfgAnalysis::build(view, alloc);
 
     for oh in 1..blocks {
         let outer_hdr = to_u32(oh);
-        if view.block_kind(Block(outer_hdr)) != BlockKind::Normal || at_u32(&idom, oh) == NONE {
+        if view.block_kind(Block(outer_hdr)) != BlockKind::Normal || !cfg.is_reachable(outer_hdr) {
             continue;
         }
         // Require exactly 2 predecessors: one preheader `< outer_hdr` and one latch `> outer_hdr`.
         // (This also guarantees idempotence: our scalar tail loop has 3 predecessors!)
-        let (p0, p1) = match preds.get(oh).map(Vec::as_slice) {
-            Some(&[p0, p1]) => (p0, p1),
+        let (p0, p1) = match cfg.preds(outer_hdr) {
+            &[p0, p1] => (p0, p1),
             _ => continue,
         };
         let (preheader, outer_latch) = if p0 < outer_hdr && p1 > outer_hdr {
@@ -1236,7 +1117,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
         } else {
             continue;
         };
-        if !dominates(&idom, outer_hdr, outer_latch) || view.block_kind(Block(outer_latch)) != BlockKind::Normal {
+        if !cfg.dominates(outer_hdr, outer_latch) || view.block_kind(Block(outer_latch)) != BlockKind::Normal {
             continue;
         }
 
@@ -1306,15 +1187,15 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 let t_is_body = t_blk != outer_hdr
                     && t_blk != outer_latch
                     && t_argc == 0
-                    && preds.get(to_idx(t_blk)).map(Vec::as_slice) == Some(&[outer_hdr])
+                    && cfg.preds(t_blk) == [outer_hdr]
                     && view.params(Block(t_blk)).is_empty()
-                    && dominates(&idom, t_blk, outer_latch);
+                    && cfg.dominates(t_blk, outer_latch);
                 let e_is_body = e_blk != outer_hdr
                     && e_blk != outer_latch
                     && e_argc == 0
-                    && preds.get(to_idx(e_blk)).map(Vec::as_slice) == Some(&[outer_hdr])
+                    && cfg.preds(e_blk) == [outer_hdr]
                     && view.params(Block(e_blk)).is_empty()
-                    && dominates(&idom, e_blk, outer_latch);
+                    && cfg.dominates(e_blk, outer_latch);
 
                 let (outer_body, outer_exit, cont_on_then) = if t_is_body && !e_is_body {
                     (t_blk, e_blk, true)
@@ -1398,7 +1279,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     let bound_b = at_u32(&inst_block, to_idx(bound));
                     if Ty(at_u16(view.tys, to_idx(bound))) == p_ty
                         && bound_b < outer_hdr
-                        && dominates(&idom, bound_b, outer_hdr)
+                        && cfg.dominates(bound_b, outer_hdr)
                     {
                         found_iv = Some((
                             pos,
@@ -1417,7 +1298,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 let end_b = at_u32(&inst_block, to_idx(end_ptr));
                 if Ty(at_u16(view.tys, to_idx(end_ptr))) == Ty::PTR
                     && end_b < outer_hdr
-                    && dominates(&idom, end_b, outer_hdr)
+                    && cfg.dominates(end_b, outer_hdr)
                 {
                     found_iv = Some((
                         pos,
@@ -1438,7 +1319,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
         // Helper: whether a value is strictly outer-loop-invariant and already emitted before `outer_hdr`.
         let is_pre_outer_inv = |v: u32| -> bool {
             let vb = at_u32(&inst_block, to_idx(v));
-            vb < outer_hdr && dominates(&idom, vb, outer_hdr)
+            vb < outer_hdr && cfg.dominates(vb, outer_hdr)
         };
 
         // Parse `outer_body`'s transition into the inner loop (`Jump` or outer-invariant-guarded
@@ -1488,7 +1369,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             || inner_hdr == outer_body
             || inner_hdr == outer_latch
             || view.block_kind(Block(inner_hdr)) != BlockKind::Normal
-            || !dominates(&idom, outer_body, inner_hdr)
+            || !cfg.dominates(outer_body, inner_hdr)
         {
             continue;
         }
@@ -1498,12 +1379,12 @@ fn detect_amac_nest<A: Allocator + Copy>(
         }
         // `inner_hdr` must have 2 predecessors (`[outer_body, inner_latch]`) or 3 predecessors
         // (`[outer_body, back0, back1]` for a branching inner loop jumping back to `inner_hdr`).
-        let (inner_back0, inner_back1) = match preds.get(to_idx(inner_hdr)).map(Vec::as_slice) {
-            Some(&[a, b]) if a == outer_body => (b, NONE),
-            Some(&[a, b]) if b == outer_body => (a, NONE),
-            Some(&[a, b, c]) if a == outer_body => (b, c),
-            Some(&[a, b, c]) if b == outer_body => (a, c),
-            Some(&[a, b, c]) if c == outer_body => (a, b),
+        let (inner_back0, inner_back1) = match cfg.preds(inner_hdr) {
+            &[a, b] if a == outer_body => (b, NONE),
+            &[a, b] if b == outer_body => (a, NONE),
+            &[a, b, c] if a == outer_body => (b, c),
+            &[a, b, c] if b == outer_body => (a, c),
+            &[a, b, c] if c == outer_body => (a, b),
             _ => continue,
         };
 
@@ -1580,7 +1461,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 || inner_body == outer_latch
                 || inner_body == inner_hdr
                 || view.block_kind(Block(inner_body)) != BlockKind::Normal
-                || preds.get(to_idx(inner_body)).map(Vec::as_slice) != Some(&[inner_hdr])
+                || cfg.preds(inner_body) != [inner_hdr]
                 || !view.params(Block(inner_body)).is_empty()
             {
                 continue;
@@ -1666,7 +1547,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                             || arm == inner_body
                             || arm == join_blk
                             || view.block_kind(Block(arm)) != BlockKind::Normal
-                            || preds.get(to_idx(arm)).map(Vec::as_slice) != Some(&[inner_body])
+                            || cfg.preds(arm) != [inner_body]
                             || !view.params(Block(arm)).is_empty()
                         {
                             return None;
@@ -1709,10 +1590,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
                 let back_preds_ok = if let Some(mb) = merge_blk {
                     if t_pred == e_pred {
-                        preds.get(to_idx(mb)).map(Vec::as_slice) == Some(&[t_pred])
+                        cfg.preds(mb) == [t_pred]
                     } else {
-                        match preds.get(to_idx(mb)).map(Vec::as_slice) {
-                            Some(&[a, b]) => (a == t_pred && b == e_pred) || (a == e_pred && b == t_pred),
+                        match cfg.preds(mb) {
+                            &[a, b] => (a == t_pred && b == e_pred) || (a == e_pred && b == t_pred),
                             _ => false,
                         }
                     }
@@ -1749,9 +1630,9 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
         // Verify `outer_latch` predecessors are exclusively `{inner_hdr}` (or `{inner_hdr, outer_body}` with guard).
         let ol_preds_ok = match inner_entry_guard {
-            None => preds.get(to_idx(outer_latch)).map(Vec::as_slice) == Some(&[inner_hdr]),
-            Some(_) => match preds.get(to_idx(outer_latch)).map(Vec::as_slice) {
-                Some(&[a, b]) => (a == inner_hdr && b == outer_body) || (a == outer_body && b == inner_hdr),
+            None => cfg.preds(outer_latch) == [inner_hdr],
+            Some(_) => match cfg.preds(outer_latch) {
+                &[a, b] => (a == inner_hdr && b == outer_body) || (a == outer_body && b == inner_hdr),
                 _ => false,
             },
         };

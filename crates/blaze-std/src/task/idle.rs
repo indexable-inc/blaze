@@ -74,6 +74,11 @@ pub(crate) enum IdlePlant {
     /// [`Idle::wake_one`] reads the counts without its fence: a sleeper's re-check and the
     /// spawner's look can each miss the other.
     WakeSkipsFence,
+    /// [`Idle::abort_park_at`] transitions `Parked -> Busy` (`Woke::Itself`) even when the worker
+    /// was searching before `to_park_at`: reproduces the lost-searcher starvation bug where an
+    /// aborted sleeper pops from its own queue as non-searching and leaves parked peers asleep
+    /// while stealable work remains.
+    AbortDropsSearcher,
 }
 
 /// One worker's place in the protocol.
@@ -227,6 +232,11 @@ impl Idle {
         true
     }
 
+    /// Whether no worker is currently counted as searching.
+    pub(crate) fn has_no_searchers(&self) -> bool {
+        self.searching.0.load(Ordering::SeqCst) == 0
+    }
+
     /// The worker of `mark`, parked (or about to), comes back (worker 0 shorthand for model tests).
     #[cfg(all(test, blaze_check))]
     pub(crate) fn back(&self, mark: &Mark) -> Woke {
@@ -236,10 +246,29 @@ impl Idle {
     /// Worker `at` of `mark`, parked (or about to), comes back: transitions out of `Parked` (or
     /// observes `Searching`/`Reserved`) and clears its own bit in [`Idle::parked_mask`].
     pub(crate) fn back_at(&self, at: usize, mark: &Mark) -> Woke {
-        let woke = match mark.state.compare_exchange(PARKED, BUSY, Ordering::SeqCst, Ordering::Acquire) {
+        self.leave_park_at(at, mark, false)
+    }
+
+    /// Worker `at` aborts its pending park because its post-fence `visible()` re-check saw work:
+    /// restores `Searching` (`Parked -> Searching`) when `was_searching` is true or no other
+    /// searcher exists (`searching == 0`), unless planted with [`IdlePlant::AbortDropsSearcher`].
+    /// Keeps the searcher chain intact with zero spurious wakeups and zero lost wakeups.
+    pub(crate) fn abort_park_at(&self, at: usize, mark: &Mark, was_searching: bool) -> Woke {
+        let restore_search =
+            self.plant != IdlePlant::AbortDropsSearcher && (was_searching || self.searching.0.load(Ordering::SeqCst) == 0);
+        self.leave_park_at(at, mark, restore_search)
+    }
+
+    /// Shared transition out of `Parked` for worker `at`, clearing its `parked_mask` bit.
+    fn leave_park_at(&self, at: usize, mark: &Mark, restore_search: bool) -> Woke {
+        let target = if restore_search { SEARCHING } else { BUSY };
+        let woke = match mark.state.compare_exchange(PARKED, target, Ordering::SeqCst, Ordering::Acquire) {
             Ok(_) => {
+                if restore_search {
+                    self.searching.0.fetch_add(1, Ordering::SeqCst);
+                }
                 self.parked.0.fetch_sub(1, Ordering::SeqCst);
-                Woke::Itself
+                if restore_search { Woke::Searching } else { Woke::Itself }
             }
             Err(SEARCHING) => Woke::Searching,
             Err(RESERVED) => Woke::Reserved,
@@ -265,13 +294,37 @@ impl Idle {
         if self.plant != IdlePlant::WakeSkipsFence {
             fence(Ordering::SeqCst);
         }
-        if self.searching.0.load(Ordering::SeqCst) != 0 || self.parked.0.load(Ordering::SeqCst) == 0 {
-            return None;
-        }
         let words = workers.div_ceil(64).min(BITMAP_WORDS);
         if words == 0 {
             return None;
         }
+        for _attempt in 0..4usize {
+            if self.parked.0.load(Ordering::SeqCst) == 0 {
+                return None;
+            }
+            // Claim the single searcher slot BEFORE transitioning any worker's mark to SEARCHING:
+            // prevents 128-core thundering herds (at most one waker moves searching 0->1) and
+            // ensures `searching >= 1` before the woken worker can call `found()`/`leave_search()`.
+            if self.searching.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return None;
+            }
+            if let Some(at) = self.scan_and_wake_bitmap(workers, words, near_first, near_len, &started_word, &mark_of) {
+                return Some(at);
+            }
+            self.searching.0.fetch_sub(1, Ordering::SeqCst);
+        }
+        None
+    }
+
+    fn scan_and_wake_bitmap<'m>(
+        &self,
+        workers: usize,
+        words: usize,
+        near_first: usize,
+        near_len: usize,
+        started_word: &impl Fn(usize) -> u64,
+        mark_of: &impl Fn(usize) -> Option<&'m Mark>,
+    ) -> Option<usize> {
         let mut parked = [0u64; BITMAP_WORDS];
         let mut started = [0u64; BITMAP_WORDS];
         for w in 0..words {
@@ -286,7 +339,7 @@ impl Idle {
         let near_w = (near_first / 64).min(words - 1);
 
         for pass in [WakePass::Started, WakePass::Unstarted] {
-            if let Some(at) = self.wake_in_range(words, near_first, near_end, &parked, &started, pass, &mark_of) {
+            if let Some(at) = self.wake_in_range(words, near_first, near_end, &parked, &started, pass, mark_of) {
                 return Some(at);
             }
             for step in 0..words {
@@ -297,7 +350,7 @@ impl Idle {
                     WakePass::Started => p & s,
                     WakePass::Unstarted => p & !s,
                 };
-                if let Some(at) = self.try_wake_bits(w, bits, &mark_of) {
+                if let Some(at) = self.try_wake_bits(w, bits, mark_of) {
                     return Some(at);
                 }
             }
@@ -309,7 +362,6 @@ impl Idle {
                 && mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
             {
                 self.parked.0.fetch_sub(1, Ordering::SeqCst);
-                self.searching.0.fetch_add(1, Ordering::SeqCst);
                 return Some(at);
             }
         }
@@ -367,7 +419,6 @@ impl Idle {
                 && mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
             {
                 self.parked.0.fetch_sub(1, Ordering::SeqCst);
-                self.searching.0.fetch_add(1, Ordering::SeqCst);
                 return Some(at);
             }
             bits &= bits - 1;
@@ -384,16 +435,19 @@ impl Idle {
         if self.plant != IdlePlant::WakeSkipsFence {
             fence(Ordering::SeqCst);
         }
-        if self.searching.0.load(Ordering::SeqCst) != 0 || self.parked.0.load(Ordering::SeqCst) == 0 {
+        if self.parked.0.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        if self.searching.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return None;
         }
         for (at, mark) in marks {
             if mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                 self.parked.0.fetch_sub(1, Ordering::SeqCst);
-                self.searching.0.fetch_add(1, Ordering::SeqCst);
                 return Some(at);
             }
         }
+        self.searching.0.fetch_sub(1, Ordering::SeqCst);
         None
     }
 
@@ -793,13 +847,16 @@ mod model {
                 }
                 break;
             }
-            assert!(pool.idle.to_park(mark, searching), "nothing reserves in this model");
+            let was_searching = searching;
+            assert!(pool.idle.to_park_at(at, mark, searching), "nothing reserves in this model");
             let visible = pool.taken.load(Ordering::SeqCst) < pool.published.load(Ordering::SeqCst);
-            let woke = if visible || pool.stop.load(Ordering::Acquire) {
-                pool.idle.back(mark)
+            let woke = if visible {
+                pool.idle.abort_park_at(at, mark, was_searching)
+            } else if pool.stop.load(Ordering::Acquire) {
+                pool.idle.back_at(at, mark)
             } else {
                 park_worker(pool, at);
-                pool.idle.back(mark)
+                pool.idle.back_at(at, mark)
             };
             searching = woke == Woke::Searching;
         }
@@ -899,11 +956,193 @@ mod model {
         let found = catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| sleep_and_spawn(IdlePlant::WakeSkipsFence))));
         assert!(found.is_err(), "the model must find the worker asleep with a task published");
     }
+
+    /// Two workers (worker 0 searching, worker 1 parked) and a spawner publishing two
+    /// rendezvous tasks: models the exact `to_park_at(searching = true) -> visible() ->
+    /// abort_park_at -> pop` interleaving over the real `Idle::wake_one_bitmap`.
+    struct AbortWorld {
+        idle: Idle,
+        marks: [Mark; 2],
+        tokens: [AtomicBool; 2],
+        rendezvous: [AtomicBool; 2],
+        threads: [Mutex<Option<thread::Thread>>; 2],
+        queued: AtomicU32,
+        claimed: AtomicU32,
+    }
+
+    fn unpark_abort_worker(world: &AbortWorld, at: usize) {
+        world.tokens[at].store(true, Ordering::SeqCst);
+        if let Some(t) = &*world.threads[at].lock().expect("abort worker thread") {
+            t.unpark();
+        }
+    }
+
+    fn park_abort_worker(world: &AbortWorld, at: usize) {
+        while !world.tokens[at].swap(false, Ordering::SeqCst) {
+            thread::park();
+        }
+    }
+
+    fn wake_abort_bitmap(world: &AbortWorld) {
+        if let Some(at) = world.idle.wake_one_bitmap(
+            2,
+            0,
+            2,
+            |w| if w == 0 { 0b11 } else { 0 },
+            |at| world.marks.get(at),
+        ) {
+            unpark_abort_worker(world, at);
+        }
+    }
+
+    fn pop_abort_task(world: &AbortWorld) -> bool {
+        loop {
+            let n = world.queued.load(Ordering::SeqCst);
+            if n == 0 {
+                return false;
+            }
+            if world.queued.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    fn finish_rendezvous(world: &AbortWorld, at: usize) {
+        let other = 1 - at;
+        if world.claimed.fetch_add(1, Ordering::SeqCst) == 0 {
+            while !world.rendezvous[at].swap(false, Ordering::SeqCst) {
+                if world.claimed.load(Ordering::SeqCst) >= 2 {
+                    break;
+                }
+                thread::park();
+            }
+        } else {
+            world.rendezvous[other].store(true, Ordering::SeqCst);
+            if let Some(t) = &*world.threads[other].lock().expect("other worker thread") {
+                t.unpark();
+            }
+        }
+    }
+
+    fn run_abort_worker(world: &AbortWorld, at: usize, mut searching: bool) {
+        loop {
+            if pop_abort_task(world) {
+                if searching {
+                    searching = false;
+                    let (_busy, last) = world.idle.found(&world.marks[at]);
+                    if last {
+                        wake_abort_bitmap(world);
+                    }
+                }
+                finish_rendezvous(world, at);
+                return;
+            }
+            if !searching && world.idle.begin_search(&world.marks[at]) {
+                searching = true;
+                continue;
+            }
+            let was_searching = searching;
+            assert!(world.idle.to_park_at(at, &world.marks[at], searching), "nothing reserves in this model");
+            searching = false;
+            let woke = if world.queued.load(Ordering::SeqCst) > 0 {
+                world.idle.abort_park_at(at, &world.marks[at], was_searching)
+            } else {
+                park_abort_worker(world, at);
+                world.idle.back_at(at, &world.marks[at])
+            };
+            searching = woke == Woke::Searching;
+        }
+    }
+
+    fn abort_park_starvation(plant: IdlePlant) {
+        use blaze_own::Arc as OwnArc;
+        use crate::task::Global;
+
+        let world = OwnArc::new_in(
+            AbortWorld {
+                idle: Idle::with_groups(2, 1, plant),
+                marks: [Mark::new(), Mark::new()],
+                tokens: [AtomicBool::new(false), AtomicBool::new(false)],
+                rendezvous: [AtomicBool::new(false), AtomicBool::new(false)],
+                threads: [Mutex::new(None), Mutex::new(None)],
+                queued: AtomicU32::new(0),
+                claimed: AtomicU32::new(0),
+            },
+            Global,
+        );
+        assert!(world.idle.to_park_at(1, &world.marks[1], false), "worker 1 starts parked");
+        assert!(world.idle.begin_search(&world.marks[0]), "worker 0 starts as the sole searcher");
+
+        let w1 = {
+            let world = OwnArc::clone(&world);
+            thread::spawn(move || {
+                *world.threads[1].lock().expect("worker 1 thread") = Some(thread::current());
+                park_abort_worker(&world, 1);
+                let searching = world.idle.back_at(1, &world.marks[1]) == Woke::Searching;
+                run_abort_worker(&world, 1, searching);
+            })
+        };
+        let w0 = {
+            let world = OwnArc::clone(&world);
+            thread::spawn(move || {
+                *world.threads[0].lock().expect("worker 0 thread") = Some(thread::current());
+                assert!(world.idle.to_park_at(0, &world.marks[0], true), "worker 0 begins parking");
+                let woke = if world.queued.load(Ordering::SeqCst) > 0 {
+                    world.idle.abort_park_at(0, &world.marks[0], true)
+                } else {
+                    park_abort_worker(&world, 0);
+                    world.idle.back_at(0, &world.marks[0])
+                };
+                run_abort_worker(&world, 0, woke == Woke::Searching);
+            })
+        };
+
+        for _ in 0..2 {
+            world.queued.fetch_add(1, Ordering::SeqCst);
+            wake_abort_bitmap(&world);
+        }
+        w0.join().expect("worker 0 ends");
+        w1.join().expect("worker 1 ends");
+        assert_eq!(world.claimed.load(Ordering::SeqCst), 2, "both rendezvous tasks must run");
+    }
+
+    #[test]
+    fn model_idle_abort_park_preserves_searcher_chain() {
+        blaze_check::model(|| abort_park_starvation(IdlePlant::None));
+    }
+
+    #[test]
+    fn model_idle_catches_abort_park_that_drops_searcher() {
+        let found =
+            catch_unwind(AssertUnwindSafe(|| blaze_check::model(|| abort_park_starvation(IdlePlant::AbortDropsSearcher))));
+        assert!(found.is_err(), "the model must catch lost-searcher starvation when abort_park drops Searching");
+    }
 }
 
 #[cfg(all(test, not(blaze_check)))]
 mod bitmap_tests {
     use super::{BITMAP_WORDS, Idle, IdlePlant, Mark, Woke};
+
+    #[test]
+    fn abort_park_restores_searcher_and_plant_drops_it() {
+        let clean = Idle::with_groups(4, 1, IdlePlant::None);
+        let mark = Mark::new();
+        assert!(clean.begin_search(&mark));
+        assert_eq!(clean.counts(), (1, 0));
+        assert!(clean.to_park_at(0, &mark, true));
+        assert_eq!(clean.counts(), (0, 1));
+        assert_eq!(clean.abort_park_at(0, &mark, true), Woke::Searching);
+        assert_eq!(clean.counts(), (1, 0));
+        assert_eq!(clean.found(&mark), (true, true));
+        assert_eq!(clean.counts(), (0, 0));
+
+        let planted = Idle::with_groups(4, 1, IdlePlant::AbortDropsSearcher);
+        let mark_p = Mark::new();
+        assert!(planted.begin_search(&mark_p));
+        assert!(planted.to_park_at(0, &mark_p, true));
+        assert_eq!(planted.abort_park_at(0, &mark_p, true), Woke::Itself);
+        assert_eq!(planted.counts(), (0, 0));
+    }
 
     #[test]
     fn most_searching_caps_searchers_on_128_cores() {

@@ -39,12 +39,8 @@
 
 use core::cmp::Reverse;
 
-use blaze_lir::{Block, BlockKind, Flags, Op, View};
-use blaze_own::{Alloc, Vec};
-
-/// Maximum block count for exact backward-BFS natural-loop analysis; mega-functions above this
-/// bound use the `O(V + E)` RPO-interval fallback (Rule 18).
-const EXACT_LOOP_MAX_BLOCKS: usize = 4096;
+use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
+use blaze_own::{Alloc, Vec, soa};
 
 /// Maximum hot block count for full Newell–Pupyrev Ext-TSP chain merging; mega-functions above
 /// this bound use the `O(V log V + E)` weighted-greedy trace fallback (Rule 18).
@@ -282,12 +278,23 @@ pub(crate) fn compute_block_layout_with_pgo<'a>(
         "compute_block_layout must keep entry block 0 first"
     );
 
+    let mut loop_depth: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    loop_depth.extend_from_slice(cfg.data.loop_depth());
+    let mut is_loop_hdr: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    let mut is_cold: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    let mut is_terminal_exit: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    for &fl in cfg.data.flags() {
+        is_loop_hdr.push((fl & CFG_IS_LOOP_HDR) != 0);
+        is_cold.push((fl & CFG_IS_COLD) != 0);
+        is_terminal_exit.push((fl & CFG_IS_TERMINAL_EXIT) != 0);
+    }
+
     BlockLayout {
         order,
-        loop_depth: cfg.loop_depth,
-        is_loop_hdr: cfg.is_loop_hdr,
-        is_cold: cfg.is_cold,
-        is_terminal_exit: cfg.is_terminal_exit,
+        loop_depth,
+        is_loop_hdr,
+        is_cold,
+        is_terminal_exit,
         block_freq: freq.block_freq,
         edge_off: freq.edge_off,
         edge_dst: freq.edge_dst,
@@ -343,9 +350,18 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn inc_sat_u32(s: &mut [u32], i: usize) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = slot.saturating_add(1);
+fn has_flag(flags: &[u8], i: usize, bit: u8) -> bool {
+    (at_u8(flags, i) & bit) != 0
+}
+
+#[inline]
+fn set_flag(flags: &mut [u8], i: usize, bit: u8, val: bool) {
+    if let Some(slot) = flags.get_mut(i) {
+        if val {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
     }
 }
 
@@ -454,531 +470,479 @@ fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
     }
 }
 
-/// Stage-1 CFG, loop-nest, cold/exit, and block-size analysis results (SoA).
+const CFG_REACHABLE: u8 = 1 << 0;
+const CFG_IS_COLD: u8 = 1 << 1;
+const CFG_IS_DIRECT_EXIT: u8 = 1 << 2;
+const CFG_IS_TERMINAL_EXIT: u8 = 1 << 3;
+const CFG_IS_LOOP_HDR: u8 = 1 << 4;
+const CFG_IS_CONTINUE_STUB: u8 = 1 << 5;
+const CFG_HAS_FORWARD_SUCC: u8 = 1 << 6;
+/// Set if block has a call or `material_insts > MAX_ROTATABLE_LATCH_INSTS` (ineligible for latch rotation).
+const CFG_LATCH_INELIGIBLE: u8 = 1 << 7;
+
+soa! {
+    /// Per-block Stage-1 CFG, loop-nest, cold/exit, and block-size columns in a single slab.
+    #[derive(Clone, Copy)]
+    struct CfgBlockRow, CfgBlocks, CfgBlockRef {
+        flags: u8 => flags / flags_mut,
+        entry_dist: u8 => entry_dist / entry_dist_mut,
+        rpo_rank: usize => rpo_rank / rpo_rank_mut,
+        loop_depth: u32 => loop_depth / loop_depth_mut,
+        eff_depth: u32 => eff_depth / eff_depth_mut,
+        entry_depth: u32 => entry_depth / entry_depth_mut,
+        /// For a 1-hop conditional inner-loop guard `s` (`Op::Br` with one deeper inner-loop arm and
+        /// one non-cold, non-continue-stub same-depth bypass arm), holds the bypass block index;
+        /// `usize::MAX` for all other blocks.
+        guard_bypass: usize => guard_bypass / guard_bypass_mut,
+        /// Deepest `entry_depth` guarded by 1-hop inner-loop guard `s`; `0` for all other blocks.
+        guard_deep_depth: u32 => guard_deep_depth / guard_deep_depth_mut,
+        size_bytes: u32 => size_bytes / size_bytes_mut,
+        distinct_preds: u32 => distinct_preds / distinct_preds_mut,
+        /// For a block terminating in `Op::Jump` to an in-bounds target `dst`, holds `dst`;
+        /// `usize::MAX` for all other terminators.
+        jump_target: usize => jump_target / jump_target_mut,
+        /// For a tiny, call-free, `>= 3`-pred bottom-tested `Op::Br` loop latch `l`, holds its target
+        /// loop header `h`; `usize::MAX` for all other blocks.
+        rotatable_latch_hdr: usize => rotatable_latch_hdr / rotatable_latch_hdr_mut,
+    }
+}
+
+/// Stage-1 CFG, loop-nest, cold/exit, and block-size analysis results (single-slab SoA).
 struct CfgInfo<'a> {
     blocks: usize,
     hot_reachable_count: usize,
     rpo: Vec<usize, Alloc<'a>>,
-    rpo_rank: Vec<usize, Alloc<'a>>,
-    reachable: Vec<bool, Alloc<'a>>,
-    is_cold: Vec<bool, Alloc<'a>>,
-    is_direct_exit: Vec<bool, Alloc<'a>>,
-    is_terminal_exit: Vec<bool, Alloc<'a>>,
-    loop_depth: Vec<u32, Alloc<'a>>,
-    is_loop_hdr: Vec<bool, Alloc<'a>>,
-    eff_depth: Vec<u32, Alloc<'a>>,
-    entry_depth: Vec<u32, Alloc<'a>>,
-    /// For a 1-hop conditional inner-loop guard `s` (`Op::Br` with one deeper inner-loop arm and
-    /// one non-cold, non-continue-stub same-depth bypass arm), holds the bypass block index;
-    /// `usize::MAX` for all other blocks.
-    guard_bypass: Vec<usize, Alloc<'a>>,
-    /// Deepest `entry_depth` guarded by 1-hop inner-loop guard `s`; `0` for all other blocks.
-    guard_deep_depth: Vec<u32, Alloc<'a>>,
-    /// `true` iff `b` is a reachable, non-cold, non-header in-loop block with no forward hot
-    /// successor whose terminator is an unconditional back-edge `Op::Jump` to a loop header.
-    is_continue_stub: Vec<bool, Alloc<'a>>,
-    size_bytes: Vec<u32, Alloc<'a>>,
-    distinct_preds: Vec<u32, Alloc<'a>>,
-    /// `true` iff `b` has at least one non-cold CFG successor with strictly greater RPO rank.
-    has_forward_succ: Vec<bool, Alloc<'a>>,
-    /// For a block terminating in `Op::Jump` to an in-bounds target `dst`, holds `dst`;
-    /// `usize::MAX` for all other terminators.
-    jump_target: Vec<usize, Alloc<'a>>,
-    /// For a tiny, call-free, `>= 3`-pred bottom-tested `Op::Br` loop latch `l`, holds its target
-    /// loop header `h`; `usize::MAX` for all other blocks.
-    rotatable_latch_hdr: Vec<usize, Alloc<'a>>,
+    data: CfgBlocks<Alloc<'a>>,
+}
+
+impl<'a> CfgInfo<'a> {
+    #[inline]
+    fn flag(&self, b: usize, bit: u8) -> bool {
+        has_flag(self.data.flags(), b, bit)
+    }
+
+    #[inline]
+    fn reachable(&self, b: usize) -> bool {
+        self.flag(b, CFG_REACHABLE)
+    }
+
+    #[inline]
+    fn is_cold(&self, b: usize) -> bool {
+        self.flag(b, CFG_IS_COLD)
+    }
+
+    #[inline]
+    fn is_direct_exit(&self, b: usize) -> bool {
+        self.flag(b, CFG_IS_DIRECT_EXIT)
+    }
+
+    #[inline]
+    fn is_terminal_exit(&self, b: usize) -> bool {
+        self.flag(b, CFG_IS_TERMINAL_EXIT)
+    }
+
+    #[inline]
+    fn is_loop_hdr(&self, b: usize) -> bool {
+        self.flag(b, CFG_IS_LOOP_HDR)
+    }
+
+    #[inline]
+    fn is_continue_stub(&self, b: usize) -> bool {
+        self.flag(b, CFG_IS_CONTINUE_STUB)
+    }
+
+    #[inline]
+    fn has_forward_succ(&self, b: usize) -> bool {
+        self.flag(b, CFG_HAS_FORWARD_SUCC)
+    }
+
+    #[inline]
+    fn rpo_rank(&self, b: usize) -> usize {
+        at_usize(self.data.rpo_rank(), b)
+    }
+
+    #[inline]
+    fn loop_depth(&self, b: usize) -> u32 {
+        at_u32(self.data.loop_depth(), b)
+    }
+
+    #[inline]
+    fn eff_depth(&self, b: usize) -> u32 {
+        at_u32(self.data.eff_depth(), b)
+    }
+
+    #[inline]
+    fn entry_depth(&self, b: usize) -> u32 {
+        at_u32(self.data.entry_depth(), b)
+    }
+
+    #[inline]
+    fn guard_bypass(&self, b: usize) -> usize {
+        at_usize(self.data.guard_bypass(), b)
+    }
+
+    #[inline]
+    fn guard_deep_depth(&self, b: usize) -> u32 {
+        at_u32(self.data.guard_deep_depth(), b)
+    }
+
+    #[inline]
+    fn size_bytes(&self, b: usize) -> u32 {
+        at_u32(self.data.size_bytes(), b)
+    }
+
+    #[inline]
+    fn distinct_preds(&self, b: usize) -> u32 {
+        at_u32(self.data.distinct_preds(), b)
+    }
+
+    #[inline]
+    fn jump_target(&self, b: usize) -> usize {
+        at_usize(self.data.jump_target(), b)
+    }
+
+    #[inline]
+    fn rotatable_latch_hdr(&self, b: usize) -> usize {
+        at_usize(self.data.rotatable_latch_hdr(), b)
+    }
 }
 
 /// Stage 1: Computes iterative-DFS RPO, cold/exit classification, exact natural loop headers &
-/// nesting depths (with coarse fallback above [`EXACT_LOOP_MAX_BLOCKS`]), forward `eff_depth` /
-/// `entry_depth`, estimated block byte sizes, and rotatable multi-pred latch metadata.
+/// nesting depths via `blaze_lir::cfg::CfgAnalysis`, forward `eff_depth` / `entry_depth`,
+/// estimated block byte sizes, and rotatable multi-pred latch metadata.
 fn analyze_cfg<'a>(view: &View<'_>, alloc: Alloc<'a>) -> CfgInfo<'a> {
     let blocks = view.blocks();
 
-    // 1. Iterative-DFS RPO order over `0..blocks` (entry `0` first; unreachable blocks appended).
-    let mut dfs_state: Vec<u8, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
+    // 1. Canonical flat CSR CFG, iterative-DFS RPO, and reachability (entry `0` first; unreachable appended).
+    let cfg = CfgAnalysis::build(view, alloc);
     let mut rpo: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut dfs_stack: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(1024), alloc);
-    dfs_stack.push(0);
-    while let Some(b) = dfs_stack.pop() {
-        let st = at_u8(&dfs_state, b);
-        if st == 0 {
-            set_at(&mut dfs_state, b, 1);
-            dfs_stack.push(b);
-            for_each_succ(view, b, |t| {
-                if at_u8(&dfs_state, t) == 0 {
-                    dfs_stack.push(t);
-                }
-            });
-        } else if st == 1 {
-            set_at(&mut dfs_state, b, 2);
-            rpo.push(b);
-        }
-    }
-    rpo.reverse();
-    let mut reachable: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        let is_reach = at_u8(&dfs_state, b) == 2;
-        reachable.push(is_reach);
-        if !is_reach {
-            rpo.push(b);
-        }
-    }
-    let mut rpo_rank: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    for (rank, &b) in rpo.iter().enumerate() {
-        set_at(&mut rpo_rank, b, rank);
+    for &b in cfg.rpo.iter() {
+        rpo.push(to_idx(b));
     }
 
-    // 2. Direct cold / direct exit classification + per-block material size, call flags, & jump target.
-    let mut is_cold: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut is_direct_exit: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut material_insts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut size_bytes: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut has_call: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut jump_target: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        let kind = view.block_kind(Block(u32_of(b)));
-        let term = view.terminator(Block(u32_of(b)));
-        let top = view.op(term);
-        let cold = b != 0
-            && (kind == BlockKind::Cold
-                || kind.is_landing()
-                || matches!(top, Op::Trap | Op::Unreachable | Op::Resume));
-        let direct_exit = b != 0
-            && (cold || matches!(top, Op::Return | Op::TailCall | Op::TailCallIndirect));
-        let jt = if top == Op::Jump {
+    let mut data = CfgBlocks::from_elem_in(
+        CfgBlockRow {
+            flags: 0,
+            entry_dist: 0,
+            rpo_rank: 0,
+            loop_depth: 0,
+            eff_depth: 0,
+            entry_depth: 0,
+            guard_bypass: usize::MAX,
+            guard_deep_depth: 0,
+            size_bytes: 0,
+            distinct_preds: 0,
+            jump_target: usize::MAX,
+            rotatable_latch_hdr: usize::MAX,
+        },
+        blocks,
+        alloc,
+    );
+
+    {
+        let (
+            flags,
+            entry_dist,
+            rpo_rank,
+            loop_depth,
+            eff_depth,
+            entry_depth,
+            guard_bypass,
+            guard_deep_depth,
+            size_bytes,
+            distinct_preds,
+            jump_target,
+            rotatable_latch_hdr,
+        ) = data.columns_mut();
+
+        for b in 0..blocks {
+            let is_reach = cfg.is_reachable(u32_of(b));
+            if is_reach {
+                set_flag(flags, b, CFG_REACHABLE, true);
+            } else {
+                rpo.push(b);
+            }
+        }
+        for (rank, &b) in rpo.iter().enumerate() {
+            set_at(rpo_rank, b, rank);
+        }
+
+        // 2. Direct cold / direct exit classification + per-block material size, call flags, & jump target.
+        for b in 0..blocks {
+            let kind = view.block_kind(Block(u32_of(b)));
+            let term = view.terminator(Block(u32_of(b)));
+            let top = view.op(term);
+            let cold = b != 0
+                && (kind == BlockKind::Cold
+                    || kind.is_landing()
+                    || matches!(top, Op::Trap | Op::Unreachable | Op::Resume));
+            let direct_exit = b != 0
+                && (cold || matches!(top, Op::Return | Op::TailCall | Op::TailCallIndirect));
+            let jt = if top == Op::Jump {
+                let mut ops = view.operands(term);
+                let dst = to_idx(ops.target().block.0);
+                if dst < blocks { dst } else { usize::MAX }
+            } else {
+                usize::MAX
+            };
+            let (mat, est_bytes, calls) = analyze_block_body(view, b);
+            let mut fl = at_u8(flags, b);
+            if cold {
+                fl |= CFG_IS_COLD;
+            }
+            if direct_exit {
+                fl |= CFG_IS_DIRECT_EXIT;
+            }
+            if calls || mat > MAX_ROTATABLE_LATCH_INSTS {
+                fl |= CFG_LATCH_INELIGIBLE;
+            }
+            set_at(flags, b, fl);
+            set_at(size_bytes, b, est_bytes);
+            set_at(jump_target, b, jt);
+        }
+
+        // Propagate coldness backward across acyclic blocks whose EVERY forward successor is cold.
+        for &b in rpo.iter().rev() {
+            if b == 0 || has_flag(flags, b, CFG_IS_COLD) {
+                continue;
+            }
+            let b_rank = at_usize(rpo_rank, b);
+            let succs = cfg.succs(u32_of(b));
+            let mut all_cold = !succs.is_empty();
+            for &t_u32 in succs {
+                let t = to_idx(t_u32);
+                if at_usize(rpo_rank, t) <= b_rank || !has_flag(flags, t, CFG_IS_COLD) {
+                    all_cold = false;
+                    break;
+                }
+            }
+            if all_cold {
+                set_flag(flags, b, CFG_IS_COLD | CFG_IS_DIRECT_EXIT, true);
+            }
+        }
+
+        // 3. Exact natural loop headers & depths via `CfgAnalysis::loops` (coarse fallback above 4096).
+        let loops = cfg.loops(alloc);
+        for b in 0..blocks {
+            let b_u32 = u32_of(b);
+            let direct_exit = has_flag(flags, b, CFG_IS_DIRECT_EXIT);
+            let hdr = !direct_exit && (loops.is_header(b_u32) || loops.is_irreducible(b_u32));
+            if hdr {
+                set_flag(flags, b, CFG_IS_LOOP_HDR, true);
+            }
+            if direct_exit {
+                set_flag(flags, b, CFG_IS_TERMINAL_EXIT, true);
+            }
+            let d = if direct_exit { 0 } else { at_u32(&loops.depth, b) };
+            set_at(loop_depth, b, d);
+            set_at(eff_depth, b, d);
+            set_at(entry_depth, b, d);
+        }
+
+        // 4. Direct + backward-propagated terminal exit classification.
+        for &b in rpo.iter().rev() {
+            if b == 0 || has_flag(flags, b, CFG_IS_TERMINAL_EXIT) || at_u32(loop_depth, b) > 0 {
+                continue;
+            }
+            let b_rank = at_usize(rpo_rank, b);
+            let mut has_succ = false;
+            let mut all_exit = true;
+            for_each_succ(view, b, |t| {
+                has_succ = true;
+                if at_usize(rpo_rank, t) <= b_rank || !has_flag(flags, t, CFG_IS_TERMINAL_EXIT) {
+                    all_exit = false;
+                }
+            });
+            if has_succ && all_exit {
+                set_flag(flags, b, CFG_IS_TERMINAL_EXIT, true);
+            }
+        }
+
+        // 5. Forward effective loop depth (pre-loop checks fall into loop preheaders) and
+        //    `entry_depth` (identifies conditional inner-loop preheaders like `if ml > 32 { while }`,
+        //    bounded to `MAX_ENTRY_DEPTH_DIST` forward hops from the inner loop header).
+        for &b in rpo.iter().rev() {
+            if has_flag(flags, b, CFG_IS_COLD) {
+                continue;
+            }
+            let b_depth = at_u32(loop_depth, b);
+            let b_rank = at_usize(rpo_rank, b);
+            if b_depth == 0 {
+                let mut max_d = 0u32;
+                for_each_succ(view, b, |t| {
+                    if at_usize(rpo_rank, t) > b_rank && !has_flag(flags, t, CFG_IS_COLD) {
+                        max_d = max_d.max(at_u32(eff_depth, t));
+                    }
+                });
+                set_at(eff_depth, b, max_d);
+            }
+            if !has_flag(flags, b, CFG_IS_LOOP_HDR) {
+                let mut has_hot_succ = false;
+                let mut all_enter_deeper = true;
+                let mut min_d = u32::MAX;
+                let mut max_dist = 0u8;
+                for_each_succ(view, b, |t| {
+                    if has_flag(flags, t, CFG_IS_COLD)
+                        || (b_depth > 0 && has_flag(flags, t, CFG_IS_TERMINAL_EXIT))
+                    {
+                        return;
+                    }
+                    has_hot_succ = true;
+                    let td = at_u32(entry_depth, t);
+                    let t_dist = at_u8(entry_dist, t);
+                    if at_usize(rpo_rank, t) <= b_rank
+                        || td <= b_depth
+                        || t_dist >= MAX_ENTRY_DEPTH_DIST
+                    {
+                        all_enter_deeper = false;
+                    } else {
+                        min_d = min_d.min(td);
+                        max_dist = max_dist.max(t_dist);
+                    }
+                });
+                if has_hot_succ && all_enter_deeper && min_d != u32::MAX {
+                    set_at(entry_depth, b, min_d);
+                    set_at(entry_dist, b, max_dist.saturating_add(1));
+                }
+            }
+        }
+
+        // 6. Distinct reachable predecessor counts, forward hot successor flags, 1-hop `continue;`
+        //    stubs, 1-hop conditional inner-loop guards, and rotatable multi-pred bottom-tested
+        //    `Op::Br` loop latches (`pred_count >= 3`, call-free, `material_insts <= 4`, exits loop
+        //    on other arm).
+        for b in 0..blocks {
+            let b_u32 = u32_of(b);
+            set_at(distinct_preds, b, u32_of(cfg.preds(b_u32).len()));
+            if !has_flag(flags, b, CFG_REACHABLE) {
+                continue;
+            }
+            let b_rank = at_usize(rpo_rank, b);
+            let fwd_hot = cfg.succs(b_u32).iter().any(|&t_u32| {
+                let t = to_idx(t_u32);
+                !has_flag(flags, t, CFG_IS_COLD) && at_usize(rpo_rank, t) > b_rank
+            });
+            if fwd_hot {
+                set_flag(flags, b, CFG_HAS_FORWARD_SUCC, true);
+            }
+        }
+
+        // 6a. Detect 1-hop `continue;` stubs (`ip += 1; jump outer_hdr`): reachable non-cold non-header
+        //     in-loop blocks with no forward hot successor whose terminator is an unconditional
+        //     back-edge `Op::Jump` to a loop header at the same or enclosing loop depth.
+        for b in 0..blocks {
+            if !has_flag(flags, b, CFG_REACHABLE)
+                || has_flag(flags, b, CFG_IS_COLD | CFG_IS_LOOP_HDR | CFG_HAS_FORWARD_SUCC)
+                || at_u32(loop_depth, b) == 0
+            {
+                continue;
+            }
+            let term = view.terminator(Block(u32_of(b)));
+            if view.op(term) != Op::Jump {
+                continue;
+            }
             let mut ops = view.operands(term);
             let dst = to_idx(ops.target().block.0);
-            if dst < blocks { dst } else { usize::MAX }
-        } else {
-            usize::MAX
-        };
-        let (mat, est_bytes, calls) = analyze_block_body(view, b);
-        is_cold.push(cold);
-        is_direct_exit.push(direct_exit);
-        material_insts.push(mat);
-        size_bytes.push(est_bytes);
-        has_call.push(calls);
-        jump_target.push(jt);
-    }
-
-    // Propagate coldness backward across acyclic blocks whose EVERY forward successor is cold.
-    for &b in rpo.iter().rev() {
-        if b == 0 || at_bool(&is_cold, b) {
-            continue;
-        }
-        let b_rank = at_usize(&rpo_rank, b);
-        let mut has_succ = false;
-        let mut all_cold = true;
-        for_each_succ(view, b, |t| {
-            has_succ = true;
-            if at_usize(&rpo_rank, t) <= b_rank || !at_bool(&is_cold, t) {
-                all_cold = false;
+            if dst < blocks
+                && has_flag(flags, dst, CFG_IS_LOOP_HDR)
+                && at_usize(rpo_rank, dst) <= at_usize(rpo_rank, b)
+                && at_u32(loop_depth, dst) <= at_u32(loop_depth, b)
+            {
+                set_flag(flags, b, CFG_IS_CONTINUE_STUB, true);
             }
-        });
-        if has_succ && all_cold {
-            set_at(&mut is_cold, b, true);
-            set_at(&mut is_direct_exit, b, true);
         }
-    }
 
-    // 3. Exact natural loop headers & depths (bounded to `EXACT_LOOP_MAX_BLOCKS`, coarse above).
-    let mut loop_depth: Vec<u32, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut is_loop_hdr: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
-    if blocks <= EXACT_LOOP_MAX_BLOCKS {
-        let mut pred_counts: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-        let mut latch_head: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-        let mut latch_src: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-        let mut latch_next: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-        let mut total_edges: usize = 0;
-
-        for &b in &rpo {
-            if !at_bool(&reachable, b) {
+        // 6b. Detect 1-hop conditional inner-loop guards (`if 16 < lit_len { while_loop } goto join`):
+        //     an in-loop `Op::Br` whose one arm enters a deeper loop (`entry_depth > s_depth`) and
+        //     whose other arm is a non-cold, non-continue-stub same-depth bypass (`entry_depth == s_depth`).
+        for s in 0..blocks {
+            if !has_flag(flags, s, CFG_REACHABLE) || has_flag(flags, s, CFG_IS_COLD) {
                 continue;
             }
-            let b_rank = at_usize(&rpo_rank, b);
-            for_each_succ(view, b, |t| {
-                if let Some(cnt) = pred_counts.get_mut(t) {
-                    *cnt += 1;
-                    total_edges += 1;
-                }
-                if at_usize(&rpo_rank, t) <= b_rank && !at_bool(&is_direct_exit, t) {
-                    set_at(&mut is_loop_hdr, t, true);
-                    let prev_head = at_usize(&latch_head, t);
-                    let node = latch_src.len();
-                    latch_src.push(b);
-                    latch_next.push(prev_head);
-                    set_at(&mut latch_head, t, node);
-                }
-            });
-        }
-
-        let mut pred_starts: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut pred_cursor: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-        let mut offset: usize = 0;
-        for b in 0..blocks {
-            pred_starts.push(offset);
-            pred_cursor.push(offset);
-            offset += at_usize(&pred_counts, b);
-        }
-        pred_starts.push(offset);
-
-        let mut pred_list: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, total_edges, alloc);
-        for &b in &rpo {
-            if !at_bool(&reachable, b) {
+            let s_depth = at_u32(loop_depth, s);
+            if s_depth == 0 {
                 continue;
             }
-            for_each_succ(view, b, |t| {
-                if let Some(cur) = pred_cursor.get_mut(t) {
-                    let pos = *cur;
-                    *cur += 1;
-                    set_at(&mut pred_list, pos, b);
-                }
-            });
-        }
-
-        let mut stamp: Vec<u32, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-        let mut work: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-        let mut cur_stamp: u32 = 0;
-
-        for hdr in 0..blocks {
-            let mut node = at_usize(&latch_head, hdr);
-            if node == usize::MAX {
+            let term = view.terminator(Block(u32_of(s)));
+            if view.op(term) != Op::Br {
                 continue;
             }
-            let hdr_rank = at_usize(&rpo_rank, hdr);
-            cur_stamp = cur_stamp.wrapping_add(1);
-            if cur_stamp == 0 {
-                stamp.as_mut_slice().fill(0);
-                cur_stamp = 1;
-            }
-            work.clear();
-            set_at(&mut stamp, hdr, cur_stamp);
-            if !at_bool(&is_direct_exit, hdr) {
-                inc_sat_u32(&mut loop_depth, hdr);
-            }
-            while node != usize::MAX {
-                let src = at_usize(&latch_src, node);
-                if src < blocks && at_u32(&stamp, src) != cur_stamp {
-                    set_at(&mut stamp, src, cur_stamp);
-                    if !at_bool(&is_direct_exit, src) {
-                        inc_sat_u32(&mut loop_depth, src);
-                    }
-                    work.push(src);
-                }
-                node = at_usize(&latch_next, node);
-            }
-            while let Some(u) = work.pop() {
-                let start = at_usize(&pred_starts, u);
-                let end = at_usize(&pred_starts, u + 1);
-                if let Some(preds) = pred_list.get(start..end) {
-                    for &p in preds {
-                        if p < blocks
-                            && at_usize(&rpo_rank, p) >= hdr_rank
-                            && at_u32(&stamp, p) != cur_stamp
-                        {
-                            set_at(&mut stamp, p, cur_stamp);
-                            if !at_bool(&is_direct_exit, p) {
-                                inc_sat_u32(&mut loop_depth, p);
-                            }
-                            work.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        // O(V + E) RPO-interval fallback for mega-functions (`blocks > 4096`).
-        let mut max_latch_rank: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-        for (rank, &b) in rpo.iter().enumerate() {
-            if !at_bool(&reachable, b) {
+            let mut ops = view.operands(term);
+            let _cond = ops.value();
+            let s_t = to_idx(ops.target().block.0);
+            let s_e = to_idx(ops.target().block.0);
+            if s_t == s_e || s_t >= blocks || s_e >= blocks {
                 continue;
             }
-            for_each_succ(view, b, |t| {
-                let tr = at_usize(&rpo_rank, t);
-                if tr <= rank && !at_bool(&is_direct_exit, t) {
-                    set_at(&mut is_loop_hdr, t, true);
-                    let cur = at_usize(&max_latch_rank, tr);
-                    if cur == usize::MAX || rank > cur {
-                        set_at(&mut max_latch_rank, tr, rank);
-                    }
-                }
-            });
-        }
-        let mut depth_diff: Vec<i32, Alloc<'a>> = Vec::from_elem_in(0, blocks + 1, alloc);
-        for (tr, &latch) in max_latch_rank.iter().enumerate() {
-            if latch != usize::MAX {
-                if let Some(s) = depth_diff.get_mut(tr) {
-                    *s = s.saturating_add(1);
-                }
-                if let Some(e) = depth_diff.get_mut(latch + 1) {
-                    *e = e.saturating_sub(1);
-                }
+            let st_ed = at_u32(entry_depth, s_t);
+            let se_ed = at_u32(entry_depth, s_e);
+            if st_ed > s_depth
+                && se_ed == s_depth
+                && !has_flag(flags, s_e, CFG_IS_COLD | CFG_IS_CONTINUE_STUB)
+            {
+                set_at(guard_bypass, s, s_e);
+                set_at(guard_deep_depth, s, st_ed);
+            } else if se_ed > s_depth
+                && st_ed == s_depth
+                && !has_flag(flags, s_t, CFG_IS_COLD | CFG_IS_CONTINUE_STUB)
+            {
+                set_at(guard_bypass, s, s_t);
+                set_at(guard_deep_depth, s, se_ed);
             }
         }
-        let mut cur_depth = 0i32;
-        for (rank, &b) in rpo.iter().enumerate() {
-            cur_depth = cur_depth.saturating_add(depth_diff.get(rank).copied().unwrap_or(0));
-            let d = if at_bool(&is_direct_exit, b) {
-                0
-            } else {
-                u32::try_from(cur_depth.max(0)).unwrap_or(u32::MAX)
+
+        for l in 1..blocks {
+            if !has_flag(flags, l, CFG_REACHABLE)
+                || has_flag(flags, l, CFG_IS_COLD | CFG_IS_LOOP_HDR | CFG_LATCH_INELIGIBLE)
+                || at_u32(distinct_preds, l) < MIN_ROTATABLE_LATCH_PREDS
+            {
+                continue;
+            }
+            let l_depth = at_u32(loop_depth, l);
+            if l_depth == 0 {
+                continue;
+            }
+            let term = view.terminator(Block(u32_of(l)));
+            if view.op(term) != Op::Br {
+                continue;
+            }
+            let mut ops = view.operands(term);
+            let _cond = ops.value();
+            let t_blk = to_idx(ops.target().block.0);
+            let e_blk = to_idx(ops.target().block.0);
+            if t_blk >= blocks || e_blk >= blocks || t_blk == e_blk {
+                continue;
+            }
+            let l_rank = at_usize(rpo_rank, l);
+            let is_cand_hdr = |cand: usize| -> bool {
+                cand > 0
+                    && cand != l
+                    && !has_flag(flags, cand, CFG_IS_COLD)
+                    && has_flag(flags, cand, CFG_IS_LOOP_HDR)
+                    && at_u32(loop_depth, cand) == l_depth
+                    && at_usize(rpo_rank, cand) <= l_rank
             };
-            set_at(&mut loop_depth, b, d);
-        }
-    }
-
-    // 4. Direct + backward-propagated terminal exit classification.
-    let mut is_terminal_exit: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for &direct in &is_direct_exit {
-        is_terminal_exit.push(direct);
-    }
-    for &b in rpo.iter().rev() {
-        if b == 0 || at_bool(&is_terminal_exit, b) || at_u32(&loop_depth, b) > 0 {
-            continue;
-        }
-        let b_rank = at_usize(&rpo_rank, b);
-        let mut has_succ = false;
-        let mut all_exit = true;
-        for_each_succ(view, b, |t| {
-            has_succ = true;
-            if at_usize(&rpo_rank, t) <= b_rank || !at_bool(&is_terminal_exit, t) {
-                all_exit = false;
+            let (hdr, exit_blk) = match (is_cand_hdr(t_blk), is_cand_hdr(e_blk)) {
+                (true, false) => (t_blk, e_blk),
+                (false, true) => (e_blk, t_blk),
+                _ => continue,
+            };
+            let exit_outside = at_u32(loop_depth, exit_blk) < l_depth
+                || has_flag(flags, exit_blk, CFG_IS_COLD | CFG_IS_TERMINAL_EXIT);
+            if exit_outside {
+                set_at(rotatable_latch_hdr, l, hdr);
             }
-        });
-        if has_succ && all_exit {
-            set_at(&mut is_terminal_exit, b, true);
-        }
-    }
-
-    // 5. Forward effective loop depth (pre-loop checks fall into loop preheaders) and
-    //    `entry_depth` (identifies conditional inner-loop preheaders like `if ml > 32 { while }`,
-    //    bounded to `MAX_ENTRY_DEPTH_DIST` forward hops from the inner loop header).
-    let mut eff_depth: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut entry_depth: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for &d in &loop_depth {
-        eff_depth.push(d);
-        entry_depth.push(d);
-    }
-    let mut entry_dist: Vec<u8, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    for &b in rpo.iter().rev() {
-        if at_bool(&is_cold, b) {
-            continue;
-        }
-        let b_depth = at_u32(&loop_depth, b);
-        let b_rank = at_usize(&rpo_rank, b);
-        if b_depth == 0 {
-            let mut max_d = 0u32;
-            for_each_succ(view, b, |t| {
-                if at_usize(&rpo_rank, t) > b_rank && !at_bool(&is_cold, t) {
-                    max_d = max_d.max(at_u32(&eff_depth, t));
-                }
-            });
-            set_at(&mut eff_depth, b, max_d);
-        }
-        if !at_bool(&is_loop_hdr, b) {
-            let mut has_hot_succ = false;
-            let mut all_enter_deeper = true;
-            let mut min_d = u32::MAX;
-            let mut max_dist = 0u8;
-            for_each_succ(view, b, |t| {
-                if at_bool(&is_cold, t) || (b_depth > 0 && at_bool(&is_terminal_exit, t)) {
-                    return;
-                }
-                has_hot_succ = true;
-                let td = at_u32(&entry_depth, t);
-                let t_dist = at_u8(&entry_dist, t);
-                if at_usize(&rpo_rank, t) <= b_rank
-                    || td <= b_depth
-                    || t_dist >= MAX_ENTRY_DEPTH_DIST
-                {
-                    all_enter_deeper = false;
-                } else {
-                    min_d = min_d.min(td);
-                    max_dist = max_dist.max(t_dist);
-                }
-            });
-            if has_hot_succ && all_enter_deeper && min_d != u32::MAX {
-                set_at(&mut entry_depth, b, min_d);
-                set_at(&mut entry_dist, b, max_dist.saturating_add(1));
-            }
-        }
-    }
-
-    // 6. Distinct reachable predecessor counts, forward hot successor flags, 1-hop `continue;`
-    //    stubs, 1-hop conditional inner-loop guards, and rotatable multi-pred bottom-tested
-    //    `Op::Br` loop latches (`pred_count >= 3`, call-free, `material_insts <= 4`, exits loop
-    //    on other arm).
-    let mut distinct_preds: Vec<u32, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut has_forward_succ: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
-    let mut pred_stamp: Vec<u32, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    for b in 0..blocks {
-        if !at_bool(&reachable, b) {
-            continue;
-        }
-        let mark = u32_of(b).saturating_add(1);
-        let b_rank = at_usize(&rpo_rank, b);
-        let mut fwd_hot = false;
-        for_each_succ(view, b, |t| {
-            if at_u32(&pred_stamp, t) != mark {
-                set_at(&mut pred_stamp, t, mark);
-                inc_sat_u32(&mut distinct_preds, t);
-            }
-            if !at_bool(&is_cold, t) && at_usize(&rpo_rank, t) > b_rank {
-                fwd_hot = true;
-            }
-        });
-        set_at(&mut has_forward_succ, b, fwd_hot);
-    }
-
-    // 6a. Detect 1-hop `continue;` stubs (`ip += 1; jump outer_hdr`): reachable non-cold non-header
-    //     in-loop blocks with no forward hot successor whose terminator is an unconditional
-    //     back-edge `Op::Jump` to a loop header at the same or enclosing loop depth.
-    let mut is_continue_stub: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
-    for b in 0..blocks {
-        if !at_bool(&reachable, b)
-            || at_bool(&is_cold, b)
-            || at_bool(&is_loop_hdr, b)
-            || at_u32(&loop_depth, b) == 0
-            || at_bool(&has_forward_succ, b)
-        {
-            continue;
-        }
-        let term = view.terminator(Block(u32_of(b)));
-        if view.op(term) != Op::Jump {
-            continue;
-        }
-        let mut ops = view.operands(term);
-        let dst = to_idx(ops.target().block.0);
-        if dst < blocks
-            && at_bool(&is_loop_hdr, dst)
-            && at_usize(&rpo_rank, dst) <= at_usize(&rpo_rank, b)
-            && at_u32(&loop_depth, dst) <= at_u32(&loop_depth, b)
-        {
-            set_at(&mut is_continue_stub, b, true);
-        }
-    }
-
-    // 6b. Detect 1-hop conditional inner-loop guards (`if 16 < lit_len { while_loop } goto join`):
-    //     an in-loop `Op::Br` whose one arm enters a deeper loop (`entry_depth > s_depth`) and
-    //     whose other arm is a non-cold, non-continue-stub same-depth bypass (`entry_depth == s_depth`).
-    let mut guard_bypass: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut guard_deep_depth: Vec<u32, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    for s in 0..blocks {
-        if !at_bool(&reachable, s) || at_bool(&is_cold, s) {
-            continue;
-        }
-        let s_depth = at_u32(&loop_depth, s);
-        if s_depth == 0 {
-            continue;
-        }
-        let term = view.terminator(Block(u32_of(s)));
-        if view.op(term) != Op::Br {
-            continue;
-        }
-        let mut ops = view.operands(term);
-        let _cond = ops.value();
-        let s_t = to_idx(ops.target().block.0);
-        let s_e = to_idx(ops.target().block.0);
-        if s_t == s_e || s_t >= blocks || s_e >= blocks {
-            continue;
-        }
-        let st_ed = at_u32(&entry_depth, s_t);
-        let se_ed = at_u32(&entry_depth, s_e);
-        if st_ed > s_depth
-            && se_ed == s_depth
-            && !at_bool(&is_cold, s_e)
-            && !at_bool(&is_continue_stub, s_e)
-        {
-            set_at(&mut guard_bypass, s, s_e);
-            set_at(&mut guard_deep_depth, s, st_ed);
-        } else if se_ed > s_depth
-            && st_ed == s_depth
-            && !at_bool(&is_cold, s_t)
-            && !at_bool(&is_continue_stub, s_t)
-        {
-            set_at(&mut guard_bypass, s, s_t);
-            set_at(&mut guard_deep_depth, s, se_ed);
-        }
-    }
-
-    let mut rotatable_latch_hdr: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    for l in 1..blocks {
-        if !at_bool(&reachable, l)
-            || at_bool(&is_cold, l)
-            || at_bool(&is_loop_hdr, l)
-            || at_bool(&has_call, l)
-            || at_u32(&material_insts, l) > MAX_ROTATABLE_LATCH_INSTS
-            || at_u32(&distinct_preds, l) < MIN_ROTATABLE_LATCH_PREDS
-        {
-            continue;
-        }
-        let l_depth = at_u32(&loop_depth, l);
-        if l_depth == 0 {
-            continue;
-        }
-        let term = view.terminator(Block(u32_of(l)));
-        if view.op(term) != Op::Br {
-            continue;
-        }
-        let mut ops = view.operands(term);
-        let _cond = ops.value();
-        let t_blk = to_idx(ops.target().block.0);
-        let e_blk = to_idx(ops.target().block.0);
-        if t_blk >= blocks || e_blk >= blocks || t_blk == e_blk {
-            continue;
-        }
-        let l_rank = at_usize(&rpo_rank, l);
-        let is_cand_hdr = |cand: usize| -> bool {
-            cand > 0
-                && cand != l
-                && !at_bool(&is_cold, cand)
-                && at_bool(&is_loop_hdr, cand)
-                && at_u32(&loop_depth, cand) == l_depth
-                && at_usize(&rpo_rank, cand) <= l_rank
-        };
-        let (hdr, exit_blk) = match (is_cand_hdr(t_blk), is_cand_hdr(e_blk)) {
-            (true, false) => (t_blk, e_blk),
-            (false, true) => (e_blk, t_blk),
-            _ => continue,
-        };
-        let exit_outside = at_u32(&loop_depth, exit_blk) < l_depth
-            || at_bool(&is_cold, exit_blk)
-            || at_bool(&is_terminal_exit, exit_blk);
-        if exit_outside {
-            set_at(&mut rotatable_latch_hdr, l, hdr);
         }
     }
 
     let mut hot_reachable_count = 0usize;
-    for b in 0..blocks {
-        if at_bool(&reachable, b) && !at_bool(&is_cold, b) {
+    for &fl in data.flags() {
+        if (fl & (CFG_REACHABLE | CFG_IS_COLD)) == CFG_REACHABLE {
             hot_reachable_count += 1;
         }
     }
 
-    CfgInfo {
-        blocks,
-        hot_reachable_count,
-        rpo,
-        rpo_rank,
-        reachable,
-        is_cold,
-        is_direct_exit,
-        is_terminal_exit,
-        loop_depth,
-        is_loop_hdr,
-        eff_depth,
-        entry_depth,
-        guard_bypass,
-        guard_deep_depth,
-        is_continue_stub,
-        size_bytes,
-        distinct_preds,
-        has_forward_succ,
-        jump_target,
-        rotatable_latch_hdr,
-    }
+    CfgInfo { blocks, hot_reachable_count, rpo, data }
 }
 
 /// Stage-2 solved block frequencies and flat CSR edge weights.
@@ -1021,23 +985,23 @@ fn branch_probs(
     }
 
     // 3. Cold vs non-cold.
-    let t_cold = at_bool(&cfg.is_cold, t);
-    let e_cold = at_bool(&cfg.is_cold, e);
+    let t_cold = cfg.is_cold(t);
+    let e_cold = cfg.is_cold(e);
     if t_cold != e_cold {
         return if t_cold { (10, 1014) } else { (1014, 10) };
     }
 
-    let b_depth = at_u32(&cfg.loop_depth, b);
-    let b_rank = at_usize(&cfg.rpo_rank, b);
-    let t_depth = at_u32(&cfg.loop_depth, t);
-    let e_depth = at_u32(&cfg.loop_depth, e);
-    let t_term = at_bool(&cfg.is_terminal_exit, t);
-    let e_term = at_bool(&cfg.is_terminal_exit, e);
+    let b_depth = cfg.loop_depth(b);
+    let b_rank = cfg.rpo_rank(b);
+    let t_depth = cfg.loop_depth(t);
+    let e_depth = cfg.loop_depth(e);
+    let t_term = cfg.is_terminal_exit(t);
+    let e_term = cfg.is_terminal_exit(e);
 
     // 4. Loop back-edge vs loop exit.
     let is_back = |s: usize, s_depth: u32| -> bool {
-        at_usize(&cfg.rpo_rank, s) <= b_rank
-            || (b_depth > 0 && at_bool(&cfg.is_loop_hdr, s) && s_depth == b_depth)
+        cfg.rpo_rank(s) <= b_rank
+            || (b_depth > 0 && cfg.is_loop_hdr(s) && s_depth == b_depth)
     };
     let is_exit = |s_depth: u32, s_term: bool| -> bool {
         (b_depth > 0 && s_depth < b_depth) || s_term
@@ -1060,19 +1024,19 @@ fn branch_probs(
     //     prefer the direct loop-header back-edge (`88%` vs `12%`). Never fire against a forward
     //     in-loop continuation like an early-`continue;` guard (`if !valid { continue outer_hdr }`).
     let t_hdr_back = b_depth > 0
-        && at_bool(&cfg.is_loop_hdr, t)
+        && cfg.is_loop_hdr(t)
         && t_depth >= b_depth
-        && at_usize(&cfg.rpo_rank, t) <= b_rank;
+        && cfg.rpo_rank(t) <= b_rank;
     let e_hdr_back = b_depth > 0
-        && at_bool(&cfg.is_loop_hdr, e)
+        && cfg.is_loop_hdr(e)
         && e_depth >= b_depth
-        && at_usize(&cfg.rpo_rank, e) <= b_rank;
+        && cfg.rpo_rank(e) <= b_rank;
     let is_back_or_shared_tail = |s: usize, s_depth: u32, s_back: bool| -> bool {
         s_back
             || (s_depth == b_depth
-                && !at_bool(&cfg.is_loop_hdr, s)
-                && at_u32(&cfg.distinct_preds, s) >= 2
-                && !at_bool(&cfg.has_forward_succ, s))
+                && !cfg.is_loop_hdr(s)
+                && cfg.distinct_preds(s) >= 2
+                && !cfg.has_forward_succ(s))
     };
     if t_hdr_back && !e_hdr_back && is_back_or_shared_tail(e, e_depth, e_back) {
         return (900, 124);
@@ -1097,14 +1061,12 @@ fn branch_probs(
     //    Step 5b so `if ml <= 32 { fast; continue; } else { while_loop; continue; }` always
     //    prefers the outer fast path rather than treating `fast; continue` as a cold stub.
     if b_depth > 0 {
-        let t_ed = at_u32(&cfg.entry_depth, t);
-        let e_ed = at_u32(&cfg.entry_depth, e);
+        let t_ed = cfg.entry_depth(t);
+        let e_ed = cfg.entry_depth(e);
         let t_deeper = t_ed > b_depth
-            || (at_u32(&cfg.guard_deep_depth, t) > b_depth
-                && at_usize(&cfg.guard_bypass, t) == e);
+            || (cfg.guard_deep_depth(t) > b_depth && cfg.guard_bypass(t) == e);
         let e_deeper = e_ed > b_depth
-            || (at_u32(&cfg.guard_deep_depth, e) > b_depth
-                && at_usize(&cfg.guard_bypass, e) == t);
+            || (cfg.guard_deep_depth(e) > b_depth && cfg.guard_bypass(e) == t);
         let t_spine = !t_deeper && t_ed == b_depth && !t_term;
         let e_spine = !e_deeper && e_ed == b_depth && !e_term;
         if t_deeper && e_spine {
@@ -1126,8 +1088,8 @@ fn branch_probs(
         if !e_back && t_back {
             return (320, 704);
         }
-        let t_stub = t_depth == b_depth && at_bool(&cfg.is_continue_stub, t);
-        let e_stub = e_depth == b_depth && at_bool(&cfg.is_continue_stub, e);
+        let t_stub = t_depth == b_depth && cfg.is_continue_stub(t);
+        let e_stub = e_depth == b_depth && cfg.is_continue_stub(e);
         if !t_stub && e_stub {
             return (704, 320);
         }
@@ -1138,8 +1100,8 @@ fn branch_probs(
 
     // 6. Pre-loop (`depth == 0`) enter loop vs non-loop / early exit.
     if b_depth == 0 {
-        let t_loop = (t_depth > 0 || at_u32(&cfg.eff_depth, t) > 0) && !t_term;
-        let e_loop = (e_depth > 0 || at_u32(&cfg.eff_depth, e) > 0) && !e_term;
+        let t_loop = (t_depth > 0 || cfg.eff_depth(t) > 0) && !t_term;
+        let e_loop = (e_depth > 0 || cfg.eff_depth(e) > 0) && !e_term;
         if t_loop != e_loop {
             return if t_loop { (900, 124) } else { (124, 900) };
         }
@@ -1147,8 +1109,8 @@ fn branch_probs(
 
     // 8. At depth 0, prefer continuing work over an immediate `Return`/`TailCall` early exit.
     if b_depth == 0 {
-        let t_direct = at_bool(&cfg.is_direct_exit, t);
-        let e_direct = at_bool(&cfg.is_direct_exit, e);
+        let t_direct = cfg.is_direct_exit(t);
+        let e_direct = cfg.is_direct_exit(e);
         if t_direct != e_direct {
             return if t_direct { (256, 768) } else { (768, 256) };
         }
@@ -1163,22 +1125,22 @@ fn branch_probs(
     //     post-isel insts larger — e.g. `if ml < 128 { fast_lut } else { slow_clz }`), strongly
     //     favor the compact fast-path arm (`740` vs `284`) so Ext-TSP places `H -> fast -> M`
     //     straight-through with `slow` out-of-line.
-    let jt = at_usize(&cfg.jump_target, t);
-    let je = at_usize(&cfg.jump_target, e);
+    let jt = cfg.jump_target(t);
+    let je = cfg.jump_target(e);
     if !t_cold
         && !e_cold
         && t_depth == b_depth
         && e_depth == b_depth
         && !t_exit
         && !e_exit
-        && !at_bool(&cfg.is_loop_hdr, t)
-        && !at_bool(&cfg.is_loop_hdr, e)
-        && at_bool(&cfg.has_forward_succ, t) == at_bool(&cfg.has_forward_succ, e)
+        && !cfg.is_loop_hdr(t)
+        && !cfg.is_loop_hdr(e)
+        && cfg.has_forward_succ(t) == cfg.has_forward_succ(e)
         && jt != usize::MAX
         && jt == je
     {
-        let size_t = at_u32(&cfg.size_bytes, t);
-        let size_e = at_u32(&cfg.size_bytes, e);
+        let size_t = cfg.size_bytes(t);
+        let size_e = cfg.size_bytes(e);
         if size_t <= COMPACT_FAST_PATH_MAX_BYTES
             && size_e >= COMPACT_FAST_PATH_MIN_SLOW_BYTES
             && size_e >= size_t.saturating_add(COMPACT_FAST_PATH_MIN_DIFF_BYTES)
@@ -1289,7 +1251,7 @@ fn collect_block_edge_probs<'a>(
                 let mut hot_arms: u64 = 0;
                 let mut cold_arms: u64 = 0;
                 for &dst in raw_targets.iter() {
-                    if at_bool(&cfg.is_cold, dst) {
+                    if cfg.is_cold(dst) {
                         cold_arms += 1;
                     } else {
                         hot_arms += 1;
@@ -1310,7 +1272,7 @@ fn collect_block_edge_probs<'a>(
                     let rem = hot_budget % hot_arms;
                     let mut hot_seen: u64 = 0;
                     for &dst in raw_targets.iter() {
-                        if at_bool(&cfg.is_cold, dst) {
+                        if cfg.is_cold(dst) {
                             push_prob(dst, 1, edge_slot, out);
                         } else {
                             let extra = u64::from(hot_seen < rem);
@@ -1373,10 +1335,11 @@ fn solve_frequencies_and_edges<'a>(
 ) -> FreqInfo<'a> {
     let blocks = cfg.blocks;
 
-    // 1. Build coalesced outgoing edge probabilities in CSR order `0..blocks`.
+    // 1. Build coalesced outgoing edge probabilities in CSR order `0..blocks` directly in
+    //    `edge_weight` and convert probabilities to solved weights in-place in pass 2.
     let mut edge_off: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks + 1, alloc);
     let mut edge_dst: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
-    let mut edge_prob: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
+    let mut edge_weight: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
 
     let mut edge_slot: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
     let mut raw_targets: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
@@ -1384,7 +1347,7 @@ fn solve_frequencies_and_edges<'a>(
 
     for b in 0..blocks {
         edge_off.push(edge_dst.len());
-        if !at_bool(&cfg.reachable, b) {
+        if !cfg.reachable(b) {
             continue;
         }
         collect_block_edge_probs(
@@ -1398,7 +1361,7 @@ fn solve_frequencies_and_edges<'a>(
         );
         for &(dst, prob) in &tmp_edges {
             edge_dst.push(dst);
-            edge_prob.push(prob);
+            edge_weight.push(prob);
         }
     }
     edge_off.push(edge_dst.len());
@@ -1410,21 +1373,25 @@ fn solve_frequencies_and_edges<'a>(
     //    - Forward edges propagate `(freq[u] * prob) / 1024` (at least `1` for hot edges, `0` for
     //      cold edges); back-edges record their exact `edge_weight` without re-adding to headers.
     let mut block_freq: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut edge_weight: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, edge_dst.len(), alloc);
     set_at(&mut block_freq, 0, ENTRY_FREQ);
 
     for &b in &cfg.rpo {
-        if !at_bool(&cfg.reachable, b) {
+        if !cfg.reachable(b) {
             continue;
         }
-        let b_cold = at_bool(&cfg.is_cold, b);
+        let b_cold = cfg.is_cold(b);
         let mut f = at_u64(&block_freq, b);
+        let start = at_usize(&edge_off, b);
+        let end = at_usize(&edge_off, b + 1);
         if b_cold {
             f = f.min(10);
             set_at(&mut block_freq, b, f);
+            for ei in start..end {
+                set_at(&mut edge_weight, ei, 0);
+            }
             continue;
         }
-        if at_bool(&cfg.is_loop_hdr, b) {
+        if cfg.is_loop_hdr(b) {
             f = f.max(1).saturating_mul(LOOP_TRIP_MULT).min(MAX_FREQ);
             set_at(&mut block_freq, b, f);
         } else if f > MAX_FREQ {
@@ -1432,23 +1399,21 @@ fn solve_frequencies_and_edges<'a>(
             set_at(&mut block_freq, b, f);
         }
 
-        let b_rank = at_usize(&cfg.rpo_rank, b);
-        let start = at_usize(&edge_off, b);
-        let end = at_usize(&edge_off, b + 1);
+        let b_rank = cfg.rpo_rank(b);
         for ei in start..end {
             let dst = at_usize(&edge_dst, ei);
-            if at_bool(&cfg.is_cold, dst) {
+            if cfg.is_cold(dst) {
                 set_at(&mut edge_weight, ei, 0);
                 continue;
             }
-            let prob = at_u64(&edge_prob, ei);
+            let prob = at_u64(&edge_weight, ei);
             let w_raw = u64::try_from((u128::from(f) * u128::from(prob)) / u128::from(PROB_SCALE))
                 .unwrap_or(MAX_FREQ);
             let w = w_raw.clamp(1, MAX_FREQ);
             set_at(&mut edge_weight, ei, w);
 
             // Propagate only across forward RPO edges so back-edges do not double-count headers.
-            if at_usize(&cfg.rpo_rank, dst) > b_rank {
+            if cfg.rpo_rank(dst) > b_rank {
                 if let Some(slot) = block_freq.get_mut(dst) {
                     *slot = slot.saturating_add(w).min(MAX_FREQ);
                 }
@@ -1630,7 +1595,7 @@ fn score_sequence(
     for (pos, &b) in seq.iter().enumerate() {
         set_at(block_pos, b, pos);
         set_at(block_off, b, cur_off);
-        cur_off = cur_off.saturating_add(u64::from(at_u32(&cfg.size_bytes, b)));
+        cur_off = cur_off.saturating_add(u64::from(cfg.size_bytes(b)));
     }
 
     let mut total: u128 = 0;
@@ -1638,9 +1603,9 @@ fn score_sequence(
         let start = at_usize(&freq.edge_off, u);
         let end = at_usize(&freq.edge_off, u + 1);
         let off_u = at_u64(block_off, u);
-        let end_u = off_u.saturating_add(u64::from(at_u32(&cfg.size_bytes, u)));
-        let u_rank = at_usize(&cfg.rpo_rank, u);
-        let u_rot_hdr = at_usize(&cfg.rotatable_latch_hdr, u);
+        let end_u = off_u.saturating_add(u64::from(cfg.size_bytes(u)));
+        let u_rank = cfg.rpo_rank(u);
+        let u_rot_hdr = cfg.rotatable_latch_hdr(u);
 
         for ei in start..end {
             let w = at_u64(&freq.edge_weight, ei);
@@ -1656,7 +1621,7 @@ fn score_sequence(
                 continue;
             }
             let is_non_rotatable_backedge =
-                at_bool(&cfg.is_loop_hdr, v) && at_usize(&cfg.rpo_rank, v) <= u_rank && u_rot_hdr != v;
+                cfg.is_loop_hdr(v) && cfg.rpo_rank(v) <= u_rank && u_rot_hdr != v;
             if is_non_rotatable_backedge && pos_v > pos_u {
                 // Never incentivize placing a non-rotatable loop body/latch BEFORE its loop header
                 // (neither as fallthrough nor as a forward short jump).
@@ -1730,6 +1695,27 @@ fn evaluate_edge_merge<'a>(
     (best_gain, best_mode)
 }
 
+const CHAIN_ALL_TERM_EXIT: u8 = 1 << 0;
+const CHAIN_PLACED: u8 = 1 << 1;
+
+soa! {
+    /// Per-block Ext-TSP intrusive chain state and scoring scratch in a single slab.
+    #[derive(Clone, Copy)]
+    struct ExtTspRow, ExtTspBlocks, ExtTspRef {
+        chain_head: usize => chain_head / chain_head_mut,
+        next_blk: usize => next_blk / next_blk_mut,
+        chain_of: usize => chain_of / chain_of_mut,
+        pos_in_chain: usize => pos_in_chain / pos_in_chain_mut,
+        chain_ver: u32 => chain_ver / chain_ver_mut,
+        chain_score: u128 => chain_score / chain_score_mut,
+        chain_min_rpo: usize => chain_min_rpo / chain_min_rpo_mut,
+        chain_max_freq: u64 => chain_max_freq / chain_max_freq_mut,
+        block_pos: usize => block_pos / block_pos_mut,
+        block_off: u64 => block_off / block_off_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
 /// Stage 3 (primary): Newell–Pupyrev Ext-TSP basic-block chain merging for functions with at most
 /// [`MAX_EXT_TSP_BLOCKS`] hot reachable blocks.
 fn ext_tsp_order<'a>(
@@ -1739,41 +1725,63 @@ fn ext_tsp_order<'a>(
 ) -> Vec<usize, Alloc<'a>> {
     let blocks = cfg.blocks;
 
-    // Initialize flat SoA intrusive singleton chains for every hot reachable block.
-    let mut chain_head: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut next_blk: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut chain_of: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut pos_in_chain: Vec<usize, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut chain_ver: Vec<u32, Alloc<'a>> = Vec::from_elem_in(1, blocks, alloc);
-    let mut chain_score: Vec<u128, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut chain_min_rpo: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut chain_max_freq: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
-    let mut chain_all_term_exit: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
+    // Initialize flat single-slab SoA intrusive singleton chains + scoring scratch for every block.
+    let mut tsp = ExtTspBlocks::from_elem_in(
+        ExtTspRow {
+            chain_head: usize::MAX,
+            next_blk: usize::MAX,
+            chain_of: usize::MAX,
+            pos_in_chain: 0,
+            chain_ver: 1,
+            chain_score: 0,
+            chain_min_rpo: usize::MAX,
+            chain_max_freq: 0,
+            block_pos: usize::MAX,
+            block_off: 0,
+            flags: 0,
+        },
+        blocks,
+        alloc,
+    );
+    let (
+        chain_head,
+        next_blk,
+        chain_of,
+        pos_in_chain,
+        chain_ver,
+        chain_score,
+        chain_min_rpo,
+        chain_max_freq,
+        block_pos,
+        block_off,
+        chain_flags,
+    ) = tsp.columns_mut();
 
     for b in 0..blocks {
-        if at_bool(&cfg.reachable, b) && !at_bool(&cfg.is_cold, b) {
-            set_at(&mut chain_head, b, b);
-            set_at(&mut chain_of, b, b);
-            set_at(&mut pos_in_chain, b, 0);
-            set_at(&mut chain_min_rpo, b, at_usize(&cfg.rpo_rank, b));
-            set_at(&mut chain_max_freq, b, at_u64(&freq.block_freq, b));
-            set_at(
-                &mut chain_all_term_exit,
+        if cfg.reachable(b) && !cfg.is_cold(b) {
+            set_at(chain_head, b, b);
+            set_at(chain_of, b, b);
+            set_at(pos_in_chain, b, 0);
+            set_at(chain_min_rpo, b, cfg.rpo_rank(b));
+            set_at(chain_max_freq, b, at_u64(&freq.block_freq, b));
+            set_flag(
+                chain_flags,
                 b,
-                at_u32(&cfg.loop_depth, b) == 0 && at_bool(&cfg.is_terminal_exit, b),
+                CHAIN_ALL_TERM_EXIT,
+                cfg.loop_depth(b) == 0 && cfg.is_terminal_exit(b),
             );
         }
     }
 
     // Collect active cross-chain hot edges, deferring edges into depth-0 direct function exits
     // when the function contains a loop so `ret` epilogues are never interleaved into loop bodies.
-    let has_any_loop = (0..blocks).any(|b| at_u32(&cfg.loop_depth, b) > 0);
+    let has_any_loop = (0..blocks).any(|b| cfg.loop_depth(b) > 0);
     let mut active_edges: Vec<EdgeCand, Alloc<'a>> = Vec::with_capacity_in(freq.edge_dst.len(), alloc);
     for u in 0..blocks {
-        if at_usize(&chain_of, u) == usize::MAX {
+        if at_usize(chain_of, u) == usize::MAX {
             continue;
         }
-        let u_depth = at_u32(&cfg.loop_depth, u);
+        let u_depth = cfg.loop_depth(u);
         let start = at_usize(&freq.edge_off, u);
         let end = at_usize(&freq.edge_off, u + 1);
         for ei in start..end {
@@ -1782,13 +1790,13 @@ fn ext_tsp_order<'a>(
                 continue;
             }
             let v = at_usize(&freq.edge_dst, ei);
-            if v == u || at_usize(&chain_of, v) == usize::MAX {
+            if v == u || at_usize(chain_of, v) == usize::MAX {
                 continue;
             }
             if has_any_loop
-                && !at_bool(&cfg.is_terminal_exit, u)
-                && at_u32(&cfg.loop_depth, v) == 0
-                && (u_depth > 0 && at_bool(&cfg.is_terminal_exit, v) || at_bool(&cfg.is_direct_exit, v))
+                && !cfg.is_terminal_exit(u)
+                && cfg.loop_depth(v) == 0
+                && (u_depth > 0 && cfg.is_terminal_exit(v) || cfg.is_direct_exit(v))
             {
                 continue;
             }
@@ -1808,8 +1816,6 @@ fn ext_tsp_order<'a>(
     let mut buf_x: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(128), alloc);
     let mut buf_y: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(128), alloc);
     let mut cand: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks.min(256), alloc);
-    let mut block_pos: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut block_off: Vec<u64, Alloc<'a>> = Vec::from_elem_in(0, blocks, alloc);
 
     for _round in 0..MAX_MERGES {
         let mut best_edge_idx = usize::MAX;
@@ -1821,19 +1827,19 @@ fn ext_tsp_order<'a>(
             let Some(mut edge) = active_edges.get(read).copied() else {
                 break;
             };
-            let cx = at_usize(&chain_of, edge.u);
-            let cy = at_usize(&chain_of, edge.v);
+            let cx = at_usize(chain_of, edge.u);
+            let cy = at_usize(chain_of, edge.v);
             if cx == cy || cx == usize::MAX || cy == usize::MAX {
                 continue;
             }
-            let vx = at_u32(&chain_ver, cx);
-            let vy = at_u32(&chain_ver, cy);
+            let vx = at_u32(chain_ver, cx);
+            let vy = at_u32(chain_ver, cy);
             if edge.cached_cx != cx || edge.cached_cy != cy || edge.stamp_x != vx || edge.stamp_y != vy {
-                materialize_chain(at_usize(&chain_head, cx), &next_blk, &mut buf_x);
-                materialize_chain(at_usize(&chain_head, cy), &next_blk, &mut buf_y);
-                let split_x = at_usize(&pos_in_chain, edge.u).saturating_add(1);
-                let split_y = at_usize(&pos_in_chain, edge.v);
-                let base_score = at_u128(&chain_score, cx).saturating_add(at_u128(&chain_score, cy));
+                materialize_chain(at_usize(chain_head, cx), next_blk, &mut buf_x);
+                materialize_chain(at_usize(chain_head, cy), next_blk, &mut buf_y);
+                let split_x = at_usize(pos_in_chain, edge.u).saturating_add(1);
+                let split_y = at_usize(pos_in_chain, edge.v);
+                let base_score = at_u128(chain_score, cx).saturating_add(at_u128(chain_score, cy));
                 let (gain, mode) = evaluate_edge_merge(
                     buf_x.as_slice(),
                     buf_y.as_slice(),
@@ -1843,8 +1849,8 @@ fn ext_tsp_order<'a>(
                     cfg,
                     freq,
                     &mut cand,
-                    &mut block_pos,
-                    &mut block_off,
+                    block_pos,
+                    block_off,
                 );
                 edge.cached_cx = cx;
                 edge.cached_cy = cy;
@@ -1855,8 +1861,8 @@ fn ext_tsp_order<'a>(
             }
             set_at(&mut active_edges, write, edge);
             if edge.best_gain > 0 {
-                let ru = at_usize(&cfg.rpo_rank, edge.u);
-                let rv = at_usize(&cfg.rpo_rank, edge.v);
+                let ru = cfg.rpo_rank(edge.u);
+                let rv = cfg.rpo_rank(edge.v);
                 let key = (
                     edge.best_gain,
                     Reverse(ru.min(rv)),
@@ -1881,44 +1887,45 @@ fn ext_tsp_order<'a>(
         let Some(chosen) = active_edges.get(best_edge_idx).copied() else {
             break;
         };
-        let cx = at_usize(&chain_of, chosen.u);
-        let cy = at_usize(&chain_of, chosen.v);
+        let cx = at_usize(chain_of, chosen.u);
+        let cy = at_usize(chain_of, chosen.v);
         if cx == cy || cx == usize::MAX || cy == usize::MAX {
             continue;
         }
-        materialize_chain(at_usize(&chain_head, cx), &next_blk, &mut buf_x);
-        materialize_chain(at_usize(&chain_head, cy), &next_blk, &mut buf_y);
-        let split_x = at_usize(&pos_in_chain, chosen.u).saturating_add(1);
-        let split_y = at_usize(&pos_in_chain, chosen.v);
+        materialize_chain(at_usize(chain_head, cx), next_blk, &mut buf_x);
+        materialize_chain(at_usize(chain_head, cy), next_blk, &mut buf_y);
+        let split_x = at_usize(pos_in_chain, chosen.u).saturating_add(1);
+        let split_y = at_usize(pos_in_chain, chosen.v);
         build_merge_cand(chosen.best_mode, buf_x.as_slice(), buf_y.as_slice(), split_x, split_y, &mut cand);
-        let new_score = score_sequence(cand.as_slice(), cfg, freq, &mut block_pos, &mut block_off);
+        let new_score = score_sequence(cand.as_slice(), cfg, freq, block_pos, block_off);
 
         // Keep `cx` as the merged chain identifier (or `cy` if `cy == 0` so entry stays on chain 0).
         let keep = if cy == 0 { cy } else { cx };
         let drop = if keep == cx { cy } else { cx };
 
         if let Some(&first_blk) = cand.first() {
-            set_at(&mut chain_head, keep, first_blk);
+            set_at(chain_head, keep, first_blk);
         }
-        set_at(&mut chain_score, keep, new_score);
-        let merged_min_rpo = at_usize(&chain_min_rpo, keep).min(at_usize(&chain_min_rpo, drop));
-        let merged_max_freq = at_u64(&chain_max_freq, keep).max(at_u64(&chain_max_freq, drop));
-        let merged_all_term_exit = at_bool(&chain_all_term_exit, keep) && at_bool(&chain_all_term_exit, drop);
-        set_at(&mut chain_min_rpo, keep, merged_min_rpo);
-        set_at(&mut chain_max_freq, keep, merged_max_freq);
-        set_at(&mut chain_all_term_exit, keep, merged_all_term_exit);
+        set_at(chain_score, keep, new_score);
+        let merged_min_rpo = at_usize(chain_min_rpo, keep).min(at_usize(chain_min_rpo, drop));
+        let merged_max_freq = at_u64(chain_max_freq, keep).max(at_u64(chain_max_freq, drop));
+        let merged_all_term_exit =
+            has_flag(chain_flags, keep, CHAIN_ALL_TERM_EXIT) && has_flag(chain_flags, drop, CHAIN_ALL_TERM_EXIT);
+        set_at(chain_min_rpo, keep, merged_min_rpo);
+        set_at(chain_max_freq, keep, merged_max_freq);
+        set_flag(chain_flags, keep, CHAIN_ALL_TERM_EXIT, merged_all_term_exit);
         if let Some(ver) = chain_ver.get_mut(keep) {
             *ver = ver.wrapping_add(1).max(1);
         }
 
         for (pos, &blk) in cand.iter().enumerate() {
-            set_at(&mut chain_of, blk, keep);
-            set_at(&mut pos_in_chain, blk, pos);
+            set_at(chain_of, blk, keep);
+            set_at(pos_in_chain, blk, pos);
             let nxt = cand.get(pos + 1).copied().unwrap_or(usize::MAX);
-            set_at(&mut next_blk, blk, nxt);
+            set_at(next_blk, blk, nxt);
         }
-        set_at(&mut chain_head, drop, usize::MAX);
-        set_at(&mut chain_score, drop, 0);
+        set_at(chain_head, drop, usize::MAX);
+        set_at(chain_score, drop, 0);
     }
 
     // Order final hot chains:
@@ -1927,55 +1934,54 @@ fn ext_tsp_order<'a>(
     // 3. Remaining pure terminal-exit hot chains sorted by `(Reverse(max_block_freq), min_rpo, head)`.
     // 4. Unreachable non-cold blocks in RPO order.
     // 5. Cold blocks in RPO order.
-    let entry_chain = at_usize(&chain_of, 0);
+    let entry_chain = at_usize(chain_of, 0);
     let mut rem_chains: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
     for c in 0..blocks {
-        if c != entry_chain && at_usize(&chain_head, c) != usize::MAX {
+        if c != entry_chain && at_usize(chain_head, c) != usize::MAX {
             rem_chains.push(c);
         }
     }
     rem_chains.sort_unstable_by_key(|&c| {
         (
-            at_bool(&chain_all_term_exit, c),
-            Reverse(at_u64(&chain_max_freq, c)),
-            at_usize(&chain_min_rpo, c),
+            has_flag(chain_flags, c, CHAIN_ALL_TERM_EXIT),
+            Reverse(at_u64(chain_max_freq, c)),
+            at_usize(chain_min_rpo, c),
             c,
         )
     });
 
     let mut order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    let mut placed: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, blocks, alloc);
 
     let emit_chain = |c: usize,
                       order: &mut Vec<usize, Alloc<'a>>,
-                      placed: &mut [bool]| {
-        let mut cur = at_usize(&chain_head, c);
+                      flags_col: &mut [u8]| {
+        let mut cur = at_usize(chain_head, c);
         let mut steps = 0usize;
         while cur != usize::MAX && steps < blocks {
-            if !at_bool(placed, cur) {
-                set_at(placed, cur, true);
+            if !has_flag(flags_col, cur, CHAIN_PLACED) {
+                set_flag(flags_col, cur, CHAIN_PLACED, true);
                 order.push(cur);
             }
-            cur = at_usize(&next_blk, cur);
+            cur = at_usize(next_blk, cur);
             steps += 1;
         }
     };
 
     if entry_chain != usize::MAX {
-        emit_chain(entry_chain, &mut order, &mut placed);
+        emit_chain(entry_chain, &mut order, chain_flags);
     }
     for &c in &rem_chains {
-        emit_chain(c, &mut order, &mut placed);
+        emit_chain(c, &mut order, chain_flags);
     }
     for &b in &cfg.rpo {
-        if !at_bool(&placed, b) && !at_bool(&cfg.is_cold, b) {
-            set_at(&mut placed, b, true);
+        if !has_flag(chain_flags, b, CHAIN_PLACED) && !cfg.is_cold(b) {
+            set_flag(chain_flags, b, CHAIN_PLACED, true);
             order.push(b);
         }
     }
     for &b in &cfg.rpo {
-        if !at_bool(&placed, b) {
-            set_at(&mut placed, b, true);
+        if !has_flag(chain_flags, b, CHAIN_PLACED) {
+            set_flag(chain_flags, b, CHAIN_PLACED, true);
             order.push(b);
         }
     }
@@ -1995,18 +2001,18 @@ fn greedy_trace_order<'a>(
     let mut order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
 
     let pick_next = |u: usize, placed: &[bool]| -> Option<usize> {
-        let u_depth = at_u32(&cfg.loop_depth, u);
+        let u_depth = cfg.loop_depth(u);
         let start = at_usize(&freq.edge_off, u);
         let end = at_usize(&freq.edge_off, u + 1);
         let mut best: Option<usize> = None;
         let mut best_key: Option<(u8, u64, Reverse<usize>, Reverse<usize>)> = None;
         for ei in start..end {
             let v = at_usize(&freq.edge_dst, ei);
-            if v >= blocks || v == u || at_bool(placed, v) || at_bool(&cfg.is_cold, v) {
+            if v >= blocks || v == u || at_bool(placed, v) || cfg.is_cold(v) {
                 continue;
             }
-            let v_depth = at_u32(&cfg.loop_depth, v);
-            let v_term = at_bool(&cfg.is_terminal_exit, v);
+            let v_depth = cfg.loop_depth(v);
+            let v_term = cfg.is_terminal_exit(v);
             if u_depth > 0 && v_depth == 0 && v_term {
                 continue;
             }
@@ -2015,7 +2021,7 @@ fn greedy_trace_order<'a>(
                 continue;
             }
             let same_or_deeper = u8::from(u_depth == 0 || v_depth >= u_depth);
-            let key = (same_or_deeper, w, Reverse(at_usize(&cfg.rpo_rank, v)), Reverse(v));
+            let key = (same_or_deeper, w, Reverse(cfg.rpo_rank(v)), Reverse(v));
             if best_key.is_none_or(|cur| key > cur) {
                 best_key = Some(key);
                 best = Some(v);
@@ -2042,15 +2048,15 @@ fn greedy_trace_order<'a>(
     // 2. Remaining hot reachable seeds ordered by `(is_pure_term_exit, Reverse(block_freq), rpo)`.
     let mut seeds: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(cfg.hot_reachable_count, alloc);
     for &b in &cfg.rpo {
-        if at_bool(&cfg.reachable, b) && !at_bool(&cfg.is_cold, b) && !at_bool(&placed, b) {
+        if cfg.reachable(b) && !cfg.is_cold(b) && !at_bool(&placed, b) {
             seeds.push(b);
         }
     }
     seeds.sort_unstable_by_key(|&b| {
         (
-            at_u32(&cfg.loop_depth, b) == 0 && at_bool(&cfg.is_terminal_exit, b),
+            cfg.loop_depth(b) == 0 && cfg.is_terminal_exit(b),
             Reverse(at_u64(&freq.block_freq, b)),
-            at_usize(&cfg.rpo_rank, b),
+            cfg.rpo_rank(b),
             b,
         )
     });
@@ -2062,7 +2068,7 @@ fn greedy_trace_order<'a>(
 
     // 3. Remaining unreachable non-cold blocks, then cold blocks in deterministic RPO order.
     for &b in &cfg.rpo {
-        if !at_bool(&placed, b) && !at_bool(&cfg.is_cold, b) {
+        if !at_bool(&placed, b) && !cfg.is_cold(b) {
             set_at(&mut placed, b, true);
             order.push(b);
         }
@@ -2088,11 +2094,11 @@ fn mark_rotated_multi_pred_latches(order: &[usize], cfg: &mut CfgInfo<'_>) {
         let l = at_usize(order, pos);
         let h = at_usize(order, pos + 1);
         let prev = at_usize(order, pos - 1);
-        if at_usize(&cfg.rotatable_latch_hdr, l) == h
-            && at_bool(&cfg.is_loop_hdr, h)
-            && at_u32(&cfg.loop_depth, prev) < at_u32(&cfg.loop_depth, h)
+        if cfg.rotatable_latch_hdr(l) == h
+            && cfg.is_loop_hdr(h)
+            && cfg.loop_depth(prev) < cfg.loop_depth(h)
         {
-            set_at(&mut cfg.is_loop_hdr, l, true);
+            set_flag(cfg.data.flags_mut(), l, CFG_IS_LOOP_HDR, true);
         }
     }
 }

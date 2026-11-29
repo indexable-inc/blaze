@@ -135,7 +135,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// naming the fn (the back half asks only in the body it builds, made by `check_one`).
     fn in_world<T>(&self, i: usize, f: impl FnOnce(&BodyWorld<'_, 'n, S>) -> T) -> Result<T, ResolveError> {
         let Some(live) = self.live_of(i) else {
-            let key = self.rows.key[i];
+            let key = self.rows.cols.keys()[i];
             return crate::front2::world_items::ctor_world(self.front.names, &self.front.keys, &self.front.index, &self.store, self.buckets.as_ref(), key, &self.asked, &self.asked_gaps, f);
         };
         let body = &live.made;
@@ -317,16 +317,16 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     /// `body` is `Some` while `check_one` made it and `done` has not dropped it.
     fn function(&self, i: usize) -> FnFacts<'_> {
-        let key = self.rows.key[i];
+        let key = self.rows.cols.keys()[i];
         FnFacts {
             key,
-            path: self.rows.str(self.rows.path[i]),
-            at: self.rows.at[i],
+            path: self.rows.str(self.rows.cols.paths()[i]),
+            at: self.rows.cols.ats()[i],
             text: self.store.fns.get(&key).map_or("", |h| h.text),
-            kind: self.rows.kind[i],
-            abi: self.rows.abi[i],
-            symbol: self.rows.str(self.rows.symbol[i]),
-            export: self.rows.export[i].map(|s| self.rows.str(s)),
+            kind: self.rows.cols.kinds()[i],
+            abi: self.rows.cols.abis()[i],
+            symbol: self.rows.str(self.rows.cols.symbols()[i]),
+            export: self.rows.cols.exports()[i].map(|s| self.rows.str(s)),
             body: self.live_of(i).map(|l| (&l.made.typeck, &l.lits.texts)),
             const_fn: false,
             condition: false,
@@ -364,7 +364,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         if let Some(default) = crate::front2::alloc_shim::bound(self.front.names, &self.front.index, &self.store, item, alloc) {
             return Ok((default, List::EMPTY));
         }
-        let owner = self.rows.key[i];
+        let owner = self.rows.cols.keys()[i];
         match self.bind_internal(owner, item) {
             Ok(Some(def)) => return Ok((def, List::EMPTY)),
             Ok(None) => {}
@@ -405,8 +405,8 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         }
         let fills = core::mem::replace(self.asked.get_mut(), Vec::new_in(Global));
         let mut gaps = core::mem::replace(self.asked_gaps.get_mut(), Vec::new_in(Global));
-        let owner = self.rows.key[i];
-        let function: Box<str> = Box::from(self.rows.str(self.rows.path[i]));
+        let owner = self.rows.cols.keys()[i];
+        let function: Box<str> = Box::from(self.rows.str(self.rows.cols.paths()[i]));
         if fills.is_empty() {
             // Nothing to make: a question the world refused (a refused candidate impl) is the
             // instance's refusal by name, never the bare "no answer" (rule 19); none at all is
@@ -445,7 +445,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     /// Every row has its head in the store or is a ctor: `row` makes no row otherwise.
     fn sig(&self, i: usize) -> FnSig<'_> {
-        let key = self.rows.key[i];
+        let key = self.rows.cols.keys()[i];
         let types = self.types();
         if let Some(c) = self.store.ctors.get(&key) {
             let header = tc::FnPtrHeader::RUST;
@@ -471,7 +471,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// `#[rustc_nounwind]`, as `Front2Program`'s, falling back to the signature when no row is
     /// made yet.
     fn nounwind(&self, key: ItemKey) -> Option<bool> {
-        let tabled = self.rows.by_key.get(&key).and_then(|&i| self.rows.nounwind.get(i as usize).copied());
+        let tabled = self.rows.by_key.get(&key).and_then(|&i| self.rows.nounwind_at(i as usize));
         super::seam_rules::nounwind_from(tabled, self.front.names, &self.front.keys, &self.store, key)
     }
 
@@ -479,7 +479,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         self.rows
             .by_key
             .get(&key)
-            .and_then(|&i| usize::try_from(i).ok().and_then(|idx| self.rows.fn_attrs.get(idx).copied()))
+            .and_then(|&i| usize::try_from(i).ok().and_then(|idx| self.rows.cols.fn_attrs().get(idx).copied()))
             .unwrap_or_default()
     }
 
@@ -492,14 +492,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         let key = crate::front2::alloc_shim::bound(self.front.names, &self.front.index, &self.store, key, self.store.tys.alloc())
             .or_else(|| self.bind_export(None, key).ok().flatten())
             .unwrap_or(key);
-        let tabled = self.rows.by_key.get(&key).and_then(|&i| self.rows.abi.get(i as usize).copied());
+        let tabled = self.rows.by_key.get(&key).and_then(|&i| self.rows.cols.abis().get(i as usize).copied());
         super::seam_rules::fn_abi(tabled, self.front.names, &self.store, key)
     }
 
     /// Read a filed row's attribute, or ask the shared rule for the function's signature.
     fn track_caller(&self, key: ItemKey) -> Option<bool> {
         super::seam_rules::track_caller_from(self.front.names, &self.front.keys, &self.store, key, |k| {
-            self.rows.track_caller.get(*self.rows.by_key.get(&k)? as usize).copied()
+            self.rows.track_caller_at(*self.rows.by_key.get(&k)? as usize)
         })
     }
 
@@ -558,7 +558,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         if self.inline_for_specs.is_empty() {
             return None;
         }
-        let orig = *self.rows.key.get(i)?;
+        let orig = *self.rows.cols.keys().get(i)?;
         let alloc = self.store.tys.alloc();
         for s in self.inline_for_specs.iter() {
             if s.orig == orig && crate::front2::inline_for::args_equal(ground, args, self.store.tys.view(), &s.args, alloc) {
@@ -595,7 +595,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     fn body_reads(&self, i: usize, _checked: &Checked<'static>) -> Option<crate::front2::body_reads::ReadsDigest> {
-        self.store.reads.get(self.rows.key[i])
+        self.store.reads.get(self.rows.cols.keys()[i])
     }
 
     /// Never: the lazy program checks one body at a time (`check_one`).
@@ -616,18 +616,18 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     fn intrinsic(&self, key: ItemKey) -> Option<Intrinsic> {
-        self.rows.intrinsic[*self.rows.by_key.get(&key)? as usize]
+        self.rows.cols.intrinsics()[*self.rows.by_key.get(&key)? as usize]
     }
 
     /// As `Front2Program::code_of`, its text over the source.
     fn code_of(&self, i: usize) -> ContentId {
-        let owner = self.rows.key[i];
+        let owner = self.rows.cols.keys()[i];
         let text = self.item_text(i);
         crate::front2::consts::item_code_id(owner, text)
     }
 
     fn item_text(&self, i: usize) -> Option<&str> {
-        let owner = self.rows.key[i];
+        let owner = self.rows.cols.keys()[i];
         let text = match (self.store.locals.head(owner), self.front.keys.library_in(self.front.names, owner)) {
             (Some(local), _) => Some(local.text),
             (None, Some(lib)) => self.front.names.text_of(lib).map(|t| t.text),
@@ -646,7 +646,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     fn normalize(&self, trait_: ItemKey, name: tc::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<Option<PTy>, ResolveError> {
         let i = match self.live.iter().flatten().map(|l| l.row as usize).min() {
             Some(i) => i,
-            None if !self.rows.key.is_empty() => 0,
+            None if !self.rows.is_empty() => 0,
             None => {
                 *self.projection_why.borrow_mut() = Some(Box::from("the lazy program holds no row to ask in"));
                 return Ok(None);
@@ -1051,7 +1051,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                     let &row_u32 = self.rows.by_key.get(&owner)?;
                     let row = usize::try_from(row_u32).ok()?;
                     let checked = checked_rows.get(row)?.as_ref()?;
-                    let slot = usize::try_from((*self.rows.live.get(row)?)?).ok()?;
+                    let slot = usize::try_from((*self.rows.cols.lives().get(row)?)?).ok()?;
                     let live = self.live.get(slot)?.as_ref()?;
                     Some(crate::front2::consts::PrecheckedBody { owner, body: &live.made, checked })
                 });

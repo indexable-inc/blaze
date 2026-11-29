@@ -195,132 +195,43 @@ pub enum ModelError {
     Png(PngError),
 }
 
+macro_rules! enum_from {
+    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        $(
+            impl core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+
 // `?` on a layer's error gives the model's: one error type for an author to match.
-impl From<CadError> for ModelError {
-    fn from(e: CadError) -> ModelError {
-        ModelError::Cad(e)
-    }
-}
-
-impl From<CompileError> for ModelError {
-    fn from(e: CompileError) -> ModelError {
-        ModelError::Compile(e)
-    }
-}
-
-impl From<EvalError> for ModelError {
-    fn from(e: EvalError) -> ModelError {
-        ModelError::Eval(e)
-    }
-}
-
-impl From<InspectError> for ModelError {
-    fn from(e: InspectError) -> ModelError {
-        ModelError::Inspect(e)
-    }
-}
-
-impl From<MeshError> for ModelError {
-    fn from(e: MeshError) -> ModelError {
-        ModelError::Mesh(e)
-    }
-}
-
-impl From<PictureError> for ModelError {
-    fn from(e: PictureError) -> ModelError {
-        ModelError::Picture(e)
-    }
-}
-
-impl From<DecimateError> for ModelError {
-    fn from(e: DecimateError) -> ModelError {
-        ModelError::Decimate(e)
-    }
-}
-
-impl From<CacheError> for ModelError {
-    fn from(e: CacheError) -> ModelError {
-        ModelError::Cache(e)
-    }
-}
-
-impl From<LodError> for ModelError {
-    fn from(e: LodError) -> ModelError {
-        ModelError::Lod(e)
-    }
-}
-
-impl From<HullError> for ModelError {
-    fn from(e: HullError) -> ModelError {
-        ModelError::Hull(e)
-    }
-}
-
-impl From<DecomposeError> for ModelError {
-    fn from(e: DecomposeError) -> ModelError {
-        ModelError::Decompose(e)
-    }
-}
-
-impl From<ShapeError> for ModelError {
-    fn from(e: ShapeError) -> ModelError {
-        ModelError::Shape(e)
-    }
-}
-
-impl From<UvError> for ModelError {
-    fn from(e: UvError) -> ModelError {
-        ModelError::Uv(e)
-    }
-}
-
-impl From<ProjectUvError> for ModelError {
-    fn from(e: ProjectUvError) -> ModelError {
-        ModelError::ProjectUv(e)
-    }
-}
-
-impl From<BakeError> for ModelError {
-    fn from(e: BakeError) -> ModelError {
-        ModelError::Bake(e)
-    }
-}
-
-impl From<FlecsError> for ModelError {
-    fn from(e: FlecsError) -> ModelError {
-        ModelError::Flecs(e)
-    }
-}
-
-impl From<GlbError> for ModelError {
-    fn from(e: GlbError) -> ModelError {
-        ModelError::Glb(e)
-    }
-}
-
-impl From<StlError> for ModelError {
-    fn from(e: StlError) -> ModelError {
-        ModelError::Stl(e)
-    }
-}
-
-impl From<SvgError> for ModelError {
-    fn from(e: SvgError) -> ModelError {
-        ModelError::Svg(e)
-    }
-}
-
-impl From<PngError> for ModelError {
-    fn from(e: PngError) -> ModelError {
-        ModelError::Png(e)
-    }
-}
-
-impl From<PublishFailure> for ModelError {
-    fn from(e: PublishFailure) -> ModelError {
-        ModelError::PublishRejected(e)
-    }
-}
+enum_from!(ModelError {
+    Cad(CadError),
+    Compile(CompileError),
+    Eval(EvalError),
+    Inspect(InspectError),
+    Mesh(MeshError),
+    Picture(PictureError),
+    Decimate(DecimateError),
+    Cache(CacheError),
+    Lod(LodError),
+    Hull(HullError),
+    Decompose(DecomposeError),
+    Shape(ShapeError),
+    Uv(UvError),
+    ProjectUv(ProjectUvError),
+    Bake(BakeError),
+    Flecs(FlecsError),
+    Glb(GlbError),
+    Stl(StlError),
+    Svg(SvgError),
+    Png(PngError),
+    PublishRejected(PublishFailure),
+});
 
 /// [`Part::new`]'s planted bug.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

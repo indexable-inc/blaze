@@ -312,4 +312,14 @@ unambiguous name that makes the real behavior obvious at the call site (e.g. `un
 batch (`whole-ports`). Never leave a misleading name behind with a doc comment hoping the next
 reader checks the body.
 
+## no-manual-enum-from (rule 93)
+
+Never hand-write repetitive `impl From<Inner> for Enum` boilerplate (or manual tag/variant dispatch
+tables) for enum variants. Use `bstd::define_union!` for concrete error/value union enums (which
+generates `From<Member>`, `Display`, `Error`, `narrow`, and `widen_into` in one declaration),
+`bstd::enum_from!` (`bstd::comptime`) for generic/lifetime/mixed enums, `bstd::enum_tags!` for dense
+variant tags/names, or Blaze's `#[comptime]` reflection (`inline for` over variants). For
+`#![no_std]` leaf crates below `bstd`, define a tiny local declarative `macro_rules!` helper rather
+than repeating `impl From<T> for E` blocks by hand.
+
 <!-- End of the generated rules. Hand-written notes follow. -->

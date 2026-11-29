@@ -16,7 +16,7 @@
 use core::fmt;
 use core::ops::Range;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Soa, Vec};
 use blaze_tier::{Os, RelocKind};
 
 use crate::enc::{self, Cond, Ftype, Size};
@@ -1216,11 +1216,10 @@ impl<'a> MFunc<'a> {
             return;
         }
 
-        // Map each block to its next fallthrough block in `block_order`.
-        let mut fallthrough: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(num_blocks, scratch);
-        for _ in 0..num_blocks {
-            fallthrough.push(u32::MAX);
-        }
+        // Single-slab per-block scratch: `(fallthrough, pred_count -> pred_cursor)`.
+        let mut blk_scratch: Soa<(u32, u32), Alloc<'_>> =
+            Soa::from_elem_in((u32::MAX, 0), num_blocks, scratch);
+        let (fallthrough, pred_cursor) = blk_scratch.columns_mut();
         for pair in self.block_order.windows(2) {
             if let [cur, next] = *pair {
                 let b = to_idx(cur.0);
@@ -1228,11 +1227,6 @@ impl<'a> MFunc<'a> {
                     *slot = next.0;
                 }
             }
-        }
-
-        let mut pred_counts: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(num_blocks, scratch);
-        for _ in 0..num_blocks {
-            pred_counts.push(0);
         }
 
         // Pass 1: build `block_succs_off` / `block_succs_data` and count predecessors.
@@ -1255,7 +1249,7 @@ impl<'a> MFunc<'a> {
                             && !self.block_succs_data.get(succ_start..).unwrap_or(&[]).contains(&target)
                         {
                             self.block_succs_data.push(target);
-                            if let Some(c) = pred_counts.get_mut(t_idx) {
+                            if let Some(c) = pred_cursor.get_mut(t_idx) {
                                 *c = c.saturating_add(1);
                             }
                         }
@@ -1274,7 +1268,7 @@ impl<'a> MFunc<'a> {
                         && !self.block_succs_data.get(succ_start..).unwrap_or(&[]).contains(&ft_blk)
                     {
                         self.block_succs_data.push(ft_blk);
-                        if let Some(c) = pred_counts.get_mut(ft_idx) {
+                        if let Some(c) = pred_cursor.get_mut(ft_idx) {
                             *c = c.saturating_add(1);
                         }
                     }
@@ -1283,13 +1277,13 @@ impl<'a> MFunc<'a> {
         }
         self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
 
-        // Pass 2: prefix-sum `pred_counts` into `block_preds_off` and fill `block_preds_data`.
+        // Pass 2: prefix-sum `pred_cursor` in place into `block_preds_off` and fill `block_preds_data`.
         self.block_preds_off.reserve(num_blocks + 1);
-        let mut cursor: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(num_blocks, scratch);
         let mut total: u32 = 0;
-        for &c in pred_counts.iter() {
+        for slot in pred_cursor.iter_mut() {
+            let c = *slot;
             self.block_preds_off.push(total);
-            cursor.push(total);
+            *slot = total;
             total = total.saturating_add(c);
         }
         self.block_preds_off.push(total);
@@ -1305,7 +1299,7 @@ impl<'a> MFunc<'a> {
             let se = to_idx(self.block_succs_off.get(b + 1).copied().unwrap_or(0));
             for &succ_blk in self.block_succs_data.get(ss..se).unwrap_or(&[]) {
                 let succ = to_idx(succ_blk.0);
-                if let Some(cur) = cursor.get_mut(succ) {
+                if let Some(cur) = pred_cursor.get_mut(succ) {
                     let dst = to_idx(*cur);
                     if let Some(slot) = self.block_preds_data.get_mut(dst) {
                         *slot = b_id;
@@ -2071,13 +2065,25 @@ fn verify_vec_alu(
         VecAluOp::Zero => {
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
         }
-        VecAluOp::Mov | VecAluOp::Not => {
+        VecAluOp::Mov => {
+            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
+            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
+        }
+        VecAluOp::Not => {
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
         }
-        VecAluOp::And | VecAluOp::Orr | VecAluOp::Eor | VecAluOp::Bsl | VecAluOp::Bit | VecAluOp::Bif | VecAluOp::Tbl1 => {
+        VecAluOp::And | VecAluOp::Orr | VecAluOp::Eor | VecAluOp::Bsl | VecAluOp::Bit | VecAluOp::Bif => {
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
+            let Some(m) = rm else {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            };
+            verify_reg(func, inst, m, OperandRole::Vec128)?;
+        }
+        VecAluOp::Tbl1 => {
+            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
+            verify_reg(func, inst, rn, OperandRole::FpOrVec)?;
             let Some(m) = rm else {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             };
@@ -2183,7 +2189,7 @@ fn verify_vec_alu(
             if imm4 > 15 {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
-            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
             let Some(m) = rm else {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
@@ -2204,11 +2210,18 @@ fn verify_vec_alu(
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
         }
-        VecAluOp::UshrImm { shift } | VecAluOp::SshrImm { shift } => {
+        VecAluOp::UshrImm { shift } => {
             if elem_size > 3 || shift == 0 || u32::from(shift) > (8u32 << u32::from(elem_size)) {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
             verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
+        }
+        VecAluOp::SshrImm { shift } => {
+            if elem_size > 3 || shift == 0 || u32::from(shift) > (8u32 << u32::from(elem_size)) {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::FpOrVec)?;
             verify_reg(func, inst, rn, OperandRole::Vec128)?;
         }
         VecAluOp::Rev32 => {
@@ -2381,20 +2394,15 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();
 
-    let mut relaxed: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_ops, alloc);
-    let mut inst_word_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_ops, alloc);
-    for _ in 0..n_ops {
-        relaxed.push(false);
-        inst_word_off.push(0);
-    }
+    let mut inst_enc: Soa<(bool, u32), Alloc<'a>> = Soa::from_elem_in((false, 0), n_ops, alloc);
+    let (relaxed, inst_word_off) = inst_enc.columns_mut();
     let mut block_word_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut block_ord_pos: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut is_backedge_target: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     for _ in 0..n_blocks {
         block_word_off.push(0);
-        block_ord_pos.push(u32::MAX);
-        is_backedge_target.push(false);
     }
+    let mut blk_enc: Soa<(u32, bool), Alloc<'a>> =
+        Soa::from_elem_in((u32::MAX, false), n_blocks, alloc);
+    let (block_ord_pos, is_backedge_target) = blk_enc.columns_mut();
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
         let b = to_idx(blk.0);
         if let Some(slot) = block_ord_pos.get_mut(b) {
@@ -2436,7 +2444,7 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
         let mut cursor: u32 = 0;
         for (ord_pos, &blk) in func.block_order.iter().enumerate() {
             let b = to_idx(blk.0);
-            if should_align16_block(func, is_backedge_target.as_slice(), ord_pos) {
+            if should_align16_block(func, is_backedge_target, ord_pos) {
                 let pad = (4 - (cursor & 3)) & 3;
                 cursor = cursor.checked_add(pad).ok_or(MEncodeError::CodeTooLarge)?;
             }
@@ -2520,7 +2528,7 @@ pub fn mencode<'a>(func: &MFunc<'a>, alloc: Alloc<'a>) -> Result<EncodedMFunc<'a
     // Final 1-pass emission: every block offset & displacement is exact!
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
         let b = to_idx(blk.0);
-        if should_align16_block(func, is_backedge_target.as_slice(), ord_pos) {
+        if should_align16_block(func, is_backedge_target, ord_pos) {
             let cur = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
             let pad = (4 - (cur & 3)) & 3;
             for _ in 0..pad {
@@ -3732,7 +3740,7 @@ mod tests {
     use super::{
         AddrMode, DEFAULT_RET_LIVE_GPRS, FpAluOp, MBlock, MCond, MEncodeError, MFunc, MFuncOpts,
         MInst, MInstFlags, MNoteKind, MOp, MReg, MVerifyError, MemSize, OperandRole, PReg,
-        RelocAt, TableAdrAt, TrapAt, UnwindAt, VReg, VRegClass, mencode, mverify,
+        RelocAt, TableAdrAt, TrapAt, UnwindAt, VReg, VRegClass, VecAluOp, mencode, mverify,
     };
     use crate::enc::{self, X0, X9};
 
@@ -4506,6 +4514,78 @@ mod tests {
         assert_eq!(bu_enc.words[5], enc::ret());
         assert_eq!(bu_enc.words[6], enc::movz(X0, 7, 0));
         assert_eq!(bu_enc.words[7], enc::b(-3));
+    }
+
+    #[test]
+    fn mverify_allows_fp_narrow_vec_extract_widen_and_narrow_ops() {
+        let mut ssa = new_ssa(Os::MacOs);
+        let v_src128 = ssa.alloc_vreg(VRegClass::Vec128);
+        let v_idx = ssa.alloc_vreg(VRegClass::Vec128);
+        let v_fp32 = ssa.alloc_vreg(VRegClass::Fp32);
+        let v_fp64 = ssa.alloc_vreg(VRegClass::Fp64);
+        let v_wide = ssa.alloc_vreg(VRegClass::Vec128);
+        let v_narrow = ssa.alloc_vreg(VRegClass::Fp32);
+
+        let b0 = ssa.new_block(false);
+        ssa.begin_block(b0);
+        ssa.push_inst(
+            MOp::VecAlu { op: VecAluOp::Zero, dst: MReg::V(v_src128), rn: MReg::vec(0), rm: None, elem_size: 0 },
+            MInstFlags::NONE,
+        );
+        ssa.push_inst(
+            MOp::VecAlu { op: VecAluOp::Zero, dst: MReg::V(v_idx), rn: MReg::vec(0), rm: None, elem_size: 0 },
+            MInstFlags::NONE,
+        );
+        // Lane-0 and lane-1 FP extract from Vec128 into Fp32/Fp64.
+        ssa.push_inst(
+            MOp::VecAlu { op: VecAluOp::Mov, dst: MReg::V(v_fp32), rn: MReg::V(v_src128), rm: None, elem_size: 0 },
+            MInstFlags::NONE,
+        );
+        ssa.push_inst(
+            MOp::VecAlu {
+                op: VecAluOp::Ext { imm4: 8 },
+                dst: MReg::V(v_fp64),
+                rn: MReg::V(v_src128),
+                rm: Some(MReg::V(v_src128)),
+                elem_size: 0,
+            },
+            MInstFlags::NONE,
+        );
+        // Narrow Fp32 -> Vec128 widen via Tbl1 + SshrImm and Vec128 -> Fp32 narrow via Tbl1.
+        ssa.push_inst(
+            MOp::VecAlu {
+                op: VecAluOp::Tbl1,
+                dst: MReg::V(v_wide),
+                rn: MReg::V(v_fp32),
+                rm: Some(MReg::V(v_idx)),
+                elem_size: 0,
+            },
+            MInstFlags::NONE,
+        );
+        ssa.push_inst(
+            MOp::VecAlu {
+                op: VecAluOp::SshrImm { shift: 24 },
+                dst: MReg::V(v_fp64),
+                rn: MReg::V(v_wide),
+                rm: None,
+                elem_size: 2,
+            },
+            MInstFlags::NONE,
+        );
+        ssa.push_inst(
+            MOp::VecAlu {
+                op: VecAluOp::Tbl1,
+                dst: MReg::V(v_narrow),
+                rn: MReg::V(v_wide),
+                rm: Some(MReg::V(v_idx)),
+                elem_size: 0,
+            },
+            MInstFlags::NONE,
+        );
+        ssa.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        ssa.end_block(b0);
+
+        assert_eq!(mverify(&ssa), Ok(()));
     }
 
     #[test]

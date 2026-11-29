@@ -21,10 +21,12 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{NONE, coalesce_cfg, dead, each, filled, Item},
+    value_info::{ValFact, ValueInfo, eval_icmp_facts, scalar_int_width, width_mask},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{compare, iconst_value, mask, wide_value},
+    cfg::CfgAnalysis,
     verify,
 };
 
@@ -59,15 +61,6 @@ fn to_u32(x: usize) -> u32 {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL
-        .iter()
-        .position(|&o| o == op)
-        .and_then(|i| u8::try_from(i).ok())
-        .unwrap_or(0)
-}
-
-#[inline]
 fn cond_word(cond: IntCond) -> u32 {
     IntCond::ALL
         .iter()
@@ -77,12 +70,8 @@ fn cond_word(cond: IntCond) -> u32 {
 }
 
 struct CfgInfo<'a, A: Allocator> {
-    preds: &'a [Vec<u32, A>],
+    cfg: &'a CfgAnalysis<A>,
     inst_block: &'a [u32],
-    reachable: &'a [bool],
-    idom: &'a [u32],
-    rpo_pos: &'a [u32],
-    dom_converged: bool,
 }
 
 #[inline]
@@ -911,38 +900,33 @@ fn masked_by_len_minus_one<A: Allocator>(
                 }
             }
             Op::Param => {
-                let b = to_idx(at_u32(cfg.inst_block, ci));
+                let b_u32 = at_u32(cfg.inst_block, ci);
+                let b = to_idx(b_u32);
                 if b == 0
-                    || !cfg.reachable.get(b).copied().unwrap_or(false)
-                    || view.block_kind(Block(to_u32(b))) != BlockKind::Normal
+                    || !cfg.cfg.is_reachable(b_u32)
+                    || view.block_kind(Block(b_u32)) != BlockKind::Normal
                 {
                     return BoundMaskProof::None;
                 }
                 // `len` must strictly dominate every visited `Param` block so no cycle can carry
                 // a value masked by an earlier iteration's `len` across a redefinition of `len`.
                 if !len_is_const
-                    && (!cfg.dom_converged
-                        || !strictly_dominates(len_blk, b, cfg.idom, cfg.rpo_pos, cfg.reachable))
+                    && (!cfg.cfg.dom_settled || !cfg.cfg.strictly_dominates(to_u32(len_blk), b_u32))
                 {
                     return BoundMaskProof::None;
                 }
-                let b_params = view.params(Block(to_u32(b)));
+                let b_params = view.params(Block(b_u32));
                 if ci < b_params.start || ci >= b_params.end {
                     return BoundMaskProof::None;
                 }
                 let param_pos = ci - b_params.start;
-                let Some(ps) = cfg.preds.get(b) else {
-                    return BoundMaskProof::None;
-                };
+                let ps = cfg.cfg.preds(b_u32);
                 if ps.is_empty() {
                     return BoundMaskProof::None;
                 }
                 let mut saw_edge = false;
                 let mut ok = true;
                 for &p_u32 in ps {
-                    if !cfg.reachable.get(to_idx(p_u32)).copied().unwrap_or(false) {
-                        continue;
-                    }
                     let term = view.terminator(Block(p_u32));
                     each(view, term, |item| {
                         if !ok {
@@ -1385,161 +1369,6 @@ fn push_unique_fact<A: Allocator>(dst: &mut Vec<RelFact, A>, fact: RelFact) {
     }
 }
 
-/// Computes Reverse Post-Order (`rpo`), per-block RPO index (`rpo_pos`), entry reachability
-/// (`reachable`), immediate dominators (`idom`, Cooper-Harvey-Kennedy), and convergence flag.
-fn compute_rpo_and_idom<A: Allocator + Copy>(
-    view: &View<'_>,
-    preds: &[Vec<u32, A>],
-    edge_count: usize,
-    alloc: A,
-) -> (Vec<usize, A>, Vec<u32, A>, Vec<bool, A>, Vec<u32, A>, bool) {
-    let blocks = view.blocks();
-    let mut visited = filled(blocks, false, &alloc);
-    let mut postorder: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut stack: Vec<(usize, bool), A> =
-        Vec::with_capacity_in(blocks.saturating_mul(2).min(4096), alloc);
-
-    if blocks > 0 {
-        stack.push((0, false));
-        let max_dfs = blocks.saturating_mul(2).saturating_add(edge_count).saturating_add(2);
-        let mut steps = 0usize;
-        while let Some((u, expanded)) = stack.pop() {
-            steps += 1;
-            if steps > max_dfs {
-                break;
-            }
-            if expanded {
-                postorder.push(u);
-                continue;
-            }
-            if visited.get(u).copied().unwrap_or(true) {
-                continue;
-            }
-            set_at(&mut visited, u, true);
-            stack.push((u, true));
-            let term = view.terminator(Block(to_u32(u)));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let tb = to_idx(edge.block);
-                    if tb < blocks && !visited.get(tb).copied().unwrap_or(true) {
-                        stack.push((tb, false));
-                    }
-                }
-            });
-        }
-    }
-
-    let mut rpo: Vec<usize, A> = Vec::with_capacity_in(postorder.len(), alloc);
-    while let Some(b) = postorder.pop() {
-        rpo.push(b);
-    }
-    let mut rpo_pos = filled(blocks, NONE, &alloc);
-    for (idx, &b) in rpo.iter().enumerate() {
-        set_at(&mut rpo_pos, b, to_u32(idx));
-    }
-
-    let mut idom = filled(blocks, NONE, &alloc);
-    if blocks > 0 {
-        set_at(&mut idom, 0, 0);
-    }
-
-    let intersect = |mut f1: usize, mut f2: usize, idom: &[u32], rpo_pos: &[u32]| -> usize {
-        let mut guard = 0usize;
-        while f1 != f2 && guard <= blocks {
-            guard += 1;
-            while at_u32(rpo_pos, f1) > at_u32(rpo_pos, f2) && guard <= blocks {
-                guard += 1;
-                let next = to_idx(at_u32(idom, f1));
-                if next >= blocks || next == f1 {
-                    return 0;
-                }
-                f1 = next;
-            }
-            while at_u32(rpo_pos, f2) > at_u32(rpo_pos, f1) && guard <= blocks {
-                guard += 1;
-                let next = to_idx(at_u32(idom, f2));
-                if next >= blocks || next == f2 {
-                    return 0;
-                }
-                f2 = next;
-            }
-        }
-        if f1 == f2 { f1 } else { 0 }
-    };
-
-    let max_iters = blocks.saturating_mul(2).saturating_add(4);
-    let mut converged = false;
-    for _ in 0..max_iters {
-        let mut changed = false;
-        for &b in rpo.iter() {
-            if b == 0 {
-                continue;
-            }
-            let Some(ps) = preds.get(b) else {
-                continue;
-            };
-            let mut new_idom: Option<usize> = None;
-            for &p_u32 in ps {
-                let p = to_idx(p_u32);
-                if p >= blocks || at_u32(&idom, p) == NONE {
-                    continue;
-                }
-                new_idom = Some(match new_idom {
-                    None => p,
-                    Some(cur) => intersect(p, cur, &idom, &rpo_pos),
-                });
-            }
-            if let Some(nid) = new_idom {
-                let nid_u32 = to_u32(nid);
-                if at_u32(&idom, b) != nid_u32 {
-                    set_at(&mut idom, b, nid_u32);
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            converged = true;
-            break;
-        }
-    }
-    if !converged {
-        for &b in rpo.iter() {
-            set_at(&mut idom, b, 0);
-        }
-    }
-
-    (rpo, rpo_pos, visited, idom, converged)
-}
-
-#[inline]
-fn dominates(a: usize, b: usize, idom: &[u32], rpo_pos: &[u32], reachable: &[bool]) -> bool {
-    if !reachable.get(a).copied().unwrap_or(false) || !reachable.get(b).copied().unwrap_or(false) {
-        return false;
-    }
-    let target_rpo = at_u32(rpo_pos, a);
-    let mut cur = b;
-    let limit = idom.len();
-    for _ in 0..=limit {
-        if cur == a {
-            return true;
-        }
-        if at_u32(rpo_pos, cur) <= target_rpo {
-            return false;
-        }
-        let next = to_idx(at_u32(idom, cur));
-        if next >= limit || next == cur {
-            return false;
-        }
-        cur = next;
-    }
-    false
-}
-
-#[inline]
-fn strictly_dominates(a: usize, b: usize, idom: &[u32], rpo_pos: &[u32], reachable: &[bool]) -> bool {
-    a != b && dominates(a, b, idom, rpo_pos, reachable)
-}
-
 /// If `pred`'s terminating `Op::Br` along edge `ordinal` (`0` = then, `1` = else) targets `target`
 /// and branches on an `Op::Icmp`, returns the implied [`RelFact`] along that specific edge.
 fn edge_br_rel(view: &View<'_>, pred: u32, target: u32, ordinal: u32) -> Option<RelFact> {
@@ -1750,18 +1579,18 @@ fn is_proven_ule<A: Allocator>(
                 }
             }
             Op::Param => {
-                let m = to_idx(at_u32(cfg.inst_block, vi));
-                if m == loop_hdr || !dominates(loop_hdr, m, cfg.idom, cfg.rpo_pos, cfg.reachable) {
+                let m_u32 = at_u32(cfg.inst_block, vi);
+                let m = to_idx(m_u32);
+                let hdr_u32 = to_u32(loop_hdr);
+                if m == loop_hdr || !cfg.cfg.dominates(hdr_u32, m_u32) {
                     return false;
                 }
-                let m_params = view.params(Block(to_u32(m)));
+                let m_params = view.params(Block(m_u32));
                 if vi < m_params.start || vi >= m_params.end {
                     return false;
                 }
                 let param_pos = vi - m_params.start;
-                let Some(mps) = cfg.preds.get(m) else {
-                    return false;
-                };
+                let mps = cfg.cfg.preds(m_u32);
                 if mps.is_empty() {
                     return false;
                 }
@@ -1769,10 +1598,7 @@ fn is_proven_ule<A: Allocator>(
                 let mut ok = true;
                 for &mp_u32 in mps {
                     let mp = to_idx(mp_u32);
-                    if !cfg.reachable.get(mp).copied().unwrap_or(false) {
-                        continue;
-                    }
-                    if !dominates(loop_hdr, mp, cfg.idom, cfg.rpo_pos, cfg.reachable) {
+                    if !cfg.cfg.dominates(hdr_u32, mp_u32) {
                         ok = false;
                         break;
                     }
@@ -1866,7 +1692,181 @@ fn entry_edge_proves_bound<A: Allocator>(
     false
 }
 
-/// Eliminates redundant bounds checks and dominating comparisons implied by dominating branches.
+/// Pushes `(val, truth)` into `dst` if not already present (bounded to keep lookup linear-small).
+#[inline]
+fn push_unique_bool<A: Allocator>(dst: &mut Vec<(u32, bool), A>, entry: (u32, bool)) {
+    if !dst.iter().any(|&x| x == entry) {
+        dst.push(entry);
+    }
+}
+
+/// Extracts relational (`RelFact`) and boolean facts promised by an `Op::Assume(cond_val)`
+/// instruction, unpacking up to 8 `Op::And` conjuncts and unwrapping boolean wrappers (`Not`,
+/// `Xor(_, 1)`, `Icmp(Eq|Ne, zext(i1), 0|1)`, `Freeze`) so `core::hint::assert_unchecked` and
+/// slice/pattern/NonNull assumes flow directly into BCE.
+fn extract_assume_facts<A: Allocator>(
+    view: &View<'_>,
+    cond_val: u32,
+    rel_out: &mut Vec<RelFact, A>,
+    bool_out: &mut Vec<(u32, bool), A>,
+) {
+    let len = view.len();
+    let mut work = [(NONE, true); 8];
+    let mut sp = 1usize;
+    set_at(&mut work, 0, (cond_val, true));
+
+    let mut steps = 0usize;
+    while sp > 0 && steps < 16 {
+        steps += 1;
+        sp -= 1;
+        let (cv, is_true) = work.get(sp).copied().unwrap_or((NONE, true));
+        if cv == NONE {
+            continue;
+        }
+        push_unique_bool(bool_out, (cv, is_true));
+        let (raw_cv, flipped) = unwrap_bool_cond(view, cv);
+        let eff_true = is_true ^ flipped;
+        if raw_cv != cv {
+            push_unique_bool(bool_out, (raw_cv, eff_true));
+        }
+        let cvi = to_idx(raw_cv);
+        if cvi >= len {
+            continue;
+        }
+        match view.op(cvi) {
+            Op::And if eff_true => {
+                let pos = to_idx(at_u32(view.data, cvi));
+                let lhs = at_u32(view.extra, pos);
+                let rhs = at_u32(view.extra, pos + 1);
+                if sp < work.len() {
+                    set_at(&mut work, sp, (lhs, true));
+                    sp += 1;
+                }
+                if sp < work.len() {
+                    set_at(&mut work, sp, (rhs, true));
+                    sp += 1;
+                }
+            }
+            Op::Or if !eff_true => {
+                let pos = to_idx(at_u32(view.data, cvi));
+                let lhs = at_u32(view.extra, pos);
+                let rhs = at_u32(view.extra, pos + 1);
+                if sp < work.len() {
+                    set_at(&mut work, sp, (lhs, false));
+                    sp += 1;
+                }
+                if sp < work.len() {
+                    set_at(&mut work, sp, (rhs, false));
+                    sp += 1;
+                }
+            }
+            Op::Icmp => {
+                let cat = to_idx(at_u32(view.data, cvi));
+                if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
+                    let a = at_u32(view.extra, cat + 1);
+                    let bv = at_u32(view.extra, cat + 2);
+                    let implied = if eff_true { cond } else { invert_cond(cond) };
+                    push_unique_fact(rel_out, RelFact { cond: implied, a, b: bv });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Refines a [`ValFact`] for scalar integer `val` of bit width `width` using constant-bound
+/// [`RelFact`]s from dominating branches and `Op::Assume` instructions.
+fn refine_val_fact_from_rels(
+    view: &View<'_>,
+    base: ValFact,
+    val: u32,
+    width: u32,
+    facts: &[RelFact],
+) -> ValFact {
+    let wmask = width_mask(width);
+    if wmask == 0 {
+        return base;
+    }
+    let smax = if width >= 2 && width <= 128 {
+        (1u128 << (width - 1)) - 1
+    } else {
+        0
+    };
+    let mut acc = base;
+    for &f in facts {
+        let (rel, c) = if f.a == val
+            && let Some((fc, fw)) = const_int(view, to_idx(f.b))
+            && fw == width
+        {
+            (f.cond, fc & wmask)
+        } else if f.b == val
+            && let Some((fc, fw)) = const_int(view, to_idx(f.a))
+            && fw == width
+        {
+            (swap_cond(f.cond), fc & wmask)
+        } else {
+            continue;
+        };
+        let refined = match rel {
+            IntCond::Eq => Some(ValFact::constant(c, wmask)),
+            IntCond::Ne if c == 0 => Some(ValFact::from_nonzero(wmask)),
+            IntCond::Ult if c > 0 => Some(ValFact::from_range(0, c - 1, wmask)),
+            IntCond::Ule => Some(ValFact::from_range(0, c, wmask)),
+            IntCond::Ugt if c < wmask => Some(ValFact::from_range(c + 1, wmask, wmask)),
+            IntCond::Uge => Some(ValFact::from_range(c, wmask, wmask)),
+            // Signed non-negative range when `c <= smax`: `x >=s 0` -> `x <=u smax`.
+            IntCond::Sge if c == 0 && width >= 2 => Some(ValFact::from_range(0, smax, wmask)),
+            IntCond::Sge if c <= smax && width >= 2 => Some(ValFact::from_range(c, smax, wmask)),
+            IntCond::Sgt if c < smax && width >= 2 => Some(ValFact::from_range(c + 1, smax, wmask)),
+            _ => None,
+        };
+        if let Some(rf) = refined {
+            acc = acc.refine(rf, wmask);
+        }
+    }
+    acc
+}
+
+/// Evaluates `icmp(cond, a, b)` at `block` by combining [`ValueInfo`] (`KnownBits`, unsigned
+/// `ConstRange`, dominator branch refinements) with active `Op::Assume`/branch `RelFact`s.
+fn eval_icmp_with_value_info<A: Allocator>(
+    view: &View<'_>,
+    value_info: &ValueInfo<A>,
+    block: Block,
+    facts: &[RelFact],
+    cond: IntCond,
+    a: u32,
+    b: u32,
+) -> Option<bool> {
+    let ai = to_idx(a);
+    let bi = to_idx(b);
+    if let Some(res) = value_info.eval_icmp(block, cond, ai, bi) {
+        return Some(res);
+    }
+    if facts.is_empty() {
+        return None;
+    }
+    let ty_a = Ty(at_u16(view.tys, ai));
+    let ty_b = Ty(at_u16(view.tys, bi));
+    if ty_a != ty_b {
+        return None;
+    }
+    let width = scalar_int_width(ty_a, view.head.ptr_bits);
+    if width == 0 {
+        return None;
+    }
+    let fa0 = value_info.fact_at(block, ai);
+    let fb0 = value_info.fact_at(block, bi);
+    let fa = refine_val_fact_from_rels(view, fa0, a, width, facts);
+    let fb = refine_val_fact_from_rels(view, fb0, b, width, facts);
+    if fa != fa0 || fb != fb0 {
+        return eval_icmp_facts(cond, width, fa, fb);
+    }
+    None
+}
+
+/// Eliminates redundant bounds checks and dominating comparisons implied by dominating branches,
+/// `Op::Assume` semantic invariants, and [`ValueInfo`] abstract ranges/known-bits.
 pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
@@ -1877,49 +1877,43 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         return Ok(BceOutput { func: view.to_func_in(alloc), stats: BceStats::default() });
     }
 
-    // Build predecessor lists, instruction-to-block ownership, and edge count.
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
+    // Build instruction-to-block ownership, canonical CFG/dominator analysis, and `ValueInfo`.
     let mut inst_block = filled(len, 0u32, &alloc);
-    let mut edge_count: usize = 0;
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
             set_at(&mut inst_block, inst, b32);
         }
-        let term = view.terminator(Block(b32));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                edge_count += 1;
-                let tb = to_idx(edge.block);
-                if let Some(pvec) = preds.get_mut(tb) {
-                    if pvec.scan_for(&b32).is_none() {
-                        pvec.push(b32);
-                    }
-                }
-            }
-        });
     }
 
-    let (rpo, rpo_pos, reachable, idom, dom_converged) =
-        compute_rpo_and_idom(&view, &preds, edge_count, alloc);
+    let cfg_analysis = CfgAnalysis::build(&view, alloc);
+    let dom_converged = cfg_analysis.dom_settled;
     let cfg = CfgInfo {
-        preds: &preds,
+        cfg: &cfg_analysis,
         inst_block: &inst_block,
-        reachable: &reachable,
-        idom: &idom,
-        rpo_pos: &rpo_pos,
-        dom_converged,
     };
+    let value_info = ValueInfo::analyze(view, alloc);
 
-    // Compute per-block dominating relational and boolean facts down the dominator tree.
+    // Compute per-block dominating relational and boolean facts down the dominator tree:
+    // - `block_facts[b]` / `bool_facts[b]`: valid at ENTRY of block `b`.
+    // - `block_exit_facts[b]` / `block_exit_bools[b]`: valid at EXIT of block `b` (including all
+    //   `Op::Assume` instructions executed inside `b`, which strictly dominate `b`'s dom children).
     let mut block_facts: Vec<Vec<RelFact, A>, A> = Vec::with_capacity_in(blocks, alloc);
     let mut bool_facts: Vec<Vec<(u32, bool), A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
+    let mut block_exit_facts: Vec<Vec<RelFact, A>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut block_exit_bools: Vec<Vec<(u32, bool), A>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut block_has_assume = filled(blocks, false, &alloc);
+    for b in 0..blocks {
         block_facts.push(Vec::new_in(alloc));
         bool_facts.push(Vec::new_in(alloc));
+        block_exit_facts.push(Vec::new_in(alloc));
+        block_exit_bools.push(Vec::new_in(alloc));
+        for inst in view.block(Block(to_u32(b))) {
+            if view.op(inst) == Op::Assume {
+                set_at(&mut block_has_assume, b, true);
+                break;
+            }
+        }
     }
 
     // Edge-intersection `Ult(p_a, p_b | inv_b)` on block parameters (covers rotated do-while loops
@@ -1930,18 +1924,16 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         Param(usize),
         Inv(u32),
     }
-    for &h in rpo.iter() {
+    for &h_u32 in cfg_analysis.rpo.iter() {
+        let h = to_idx(h_u32);
         if h == 0 {
             continue;
         }
-        let h_u32 = to_u32(h);
         let h_params = view.params(Block(h_u32));
         if h_params.is_empty() {
             continue;
         }
-        let Some(ps) = preds.get(h) else {
-            continue;
-        };
+        let ps = cfg_analysis.preds(h_u32);
         if ps.is_empty() {
             continue;
         }
@@ -1949,9 +1941,6 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         let mut saw_edge = false;
         let mut all_ok = true;
         for &p_u32 in ps {
-            if !reachable.get(to_idx(p_u32)).copied().unwrap_or(false) {
-                continue;
-            }
             let term = view.terminator(Block(p_u32));
             each(&view, term, |item| {
                 if !all_ok {
@@ -1996,12 +1985,9 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                             if let Some(pb) = pos_b && pa != pb {
                                 cand = Some((pa, EdgeRhs::Param(pb)));
                             } else if to_idx(rhs) < len
-                                && strictly_dominates(
-                                    to_idx(at_u32(&inst_block, to_idx(rhs))),
-                                    h,
-                                    &idom,
-                                    &rpo_pos,
-                                    &reachable,
+                                && cfg_analysis.strictly_dominates(
+                                    at_u32(&inst_block, to_idx(rhs)),
+                                    h_u32,
                                 )
                             {
                                 cand = Some((pa, EdgeRhs::Inv(rhs)));
@@ -2042,98 +2028,122 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     // - When `b` has a unique reachable predecessor `entry_p` not dominated by `b` (covering both
     //   single-predecessor blocks and natural loop headers with one entry preheader), every first
     //   entry to `b` crosses `entry_p -> b`, so `b` also inherits `entry_p`'s `Br` edge fact!
-    for &b in rpo.iter() {
-        if b == 0 {
-            continue;
-        }
-        let id = to_idx(at_u32(&idom, b));
-        if id < blocks && id != b {
-            let dfacts_len = block_facts.get(id).map_or(0, Vec::len);
-            for k in 0..dfacts_len {
-                if let Some(f) = block_facts.get(id).and_then(|v| v.get(k)).copied() {
-                    if let Some(dst) = block_facts.get_mut(b) {
-                        push_unique_fact(dst, f);
-                    }
-                }
-            }
-            let dbool_len = bool_facts.get(id).map_or(0, Vec::len);
-            for k in 0..dbool_len {
-                if let Some(bf) = bool_facts.get(id).and_then(|v| v.get(k)).copied() {
-                    if let Some(dst) = bool_facts.get_mut(b) {
-                        if !dst.iter().any(|&x| x == bf) {
-                            dst.push(bf);
+    for &b_u32 in cfg_analysis.rpo.iter() {
+        let b = to_idx(b_u32);
+        if b != 0 {
+            let id = to_idx(cfg_analysis.idom(b_u32));
+            if id < blocks && id != b {
+                let dfacts_len = block_exit_facts.get(id).map_or(0, Vec::len);
+                for k in 0..dfacts_len {
+                    if let Some(f) = block_exit_facts.get(id).and_then(|v| v.get(k)).copied() {
+                        if let Some(dst) = block_facts.get_mut(b) {
+                            push_unique_fact(dst, f);
                         }
                     }
                 }
-            }
-        }
-        let unique_entry = preds.get(b).and_then(|ps| {
-            let mut entry_p: Option<usize> = None;
-            let mut reach_count: usize = 0;
-            for &p_u32 in ps {
-                let pi = to_idx(p_u32);
-                if !reachable.get(pi).copied().unwrap_or(false) {
-                    continue;
-                }
-                reach_count += 1;
-                if !dom_converged {
-                    if reach_count > 1 {
-                        return None;
-                    }
-                    entry_p = Some(pi);
-                } else if !dominates(b, pi, &idom, &rpo_pos, &reachable) {
-                    if entry_p.is_some() {
-                        return None;
-                    }
-                    entry_p = Some(pi);
-                }
-            }
-            entry_p
-        });
-        if let Some(p) = unique_entry {
-            let term = view.terminator(Block(to_u32(p)));
-            if view.op(term) == Op::Br {
-                let at = to_idx(at_u32(view.data, term));
-                let cv = at_u32(view.extra, at);
-                let t_blk = to_idx(at_u32(view.extra, at + 1));
-                let t_argc = to_idx(at_u32(view.extra, at + 2));
-                let e_blk = to_idx(at_u32(view.extra, at + 3 + t_argc));
-                if t_blk != e_blk {
-                    let branch_val = if t_blk == b {
-                        Some(true)
-                    } else if e_blk == b {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    if let Some(is_true) = branch_val {
+                let dbool_len = block_exit_bools.get(id).map_or(0, Vec::len);
+                for k in 0..dbool_len {
+                    if let Some(bf) = block_exit_bools.get(id).and_then(|v| v.get(k)).copied() {
                         if let Some(dst) = bool_facts.get_mut(b) {
-                            if !dst.iter().any(|&x| x == (cv, is_true)) {
-                                dst.push((cv, is_true));
-                            }
+                            push_unique_bool(dst, bf);
                         }
-                        let (raw_cv, flipped) = unwrap_bool_cond(&view, cv);
-                        let eff_true = is_true ^ flipped;
-                        if raw_cv != cv {
+                    }
+                }
+            }
+            let unique_entry = {
+                let ps = cfg_analysis.preds(b_u32);
+                let mut entry_p: Option<usize> = None;
+                let mut reach_count: usize = 0;
+                for &p_u32 in ps {
+                    let pi = to_idx(p_u32);
+                    reach_count += 1;
+                    if !dom_converged {
+                        if reach_count > 1 {
+                            entry_p = None;
+                            break;
+                        }
+                        entry_p = Some(pi);
+                    } else if !cfg_analysis.dominates(b_u32, p_u32) {
+                        if entry_p.is_some() {
+                            entry_p = None;
+                            break;
+                        }
+                        entry_p = Some(pi);
+                    }
+                }
+                entry_p
+            };
+            if let Some(p) = unique_entry {
+                let term = view.terminator(Block(to_u32(p)));
+                if view.op(term) == Op::Br {
+                    let at = to_idx(at_u32(view.data, term));
+                    let cv = at_u32(view.extra, at);
+                    let t_blk = to_idx(at_u32(view.extra, at + 1));
+                    let t_argc = to_idx(at_u32(view.extra, at + 2));
+                    let e_blk = to_idx(at_u32(view.extra, at + 3 + t_argc));
+                    if t_blk != e_blk {
+                        let branch_val = if t_blk == b {
+                            Some(true)
+                        } else if e_blk == b {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        if let Some(is_true) = branch_val {
                             if let Some(dst) = bool_facts.get_mut(b) {
-                                if !dst.iter().any(|&x| x == (raw_cv, eff_true)) {
-                                    dst.push((raw_cv, eff_true));
+                                push_unique_bool(dst, (cv, is_true));
+                            }
+                            let (raw_cv, flipped) = unwrap_bool_cond(&view, cv);
+                            let eff_true = is_true ^ flipped;
+                            if raw_cv != cv {
+                                if let Some(dst) = bool_facts.get_mut(b) {
+                                    push_unique_bool(dst, (raw_cv, eff_true));
                                 }
                             }
-                        }
-                        let cvi = to_idx(raw_cv);
-                        if cvi < len && view.op(cvi) == Op::Icmp {
-                            let cat = to_idx(at_u32(view.data, cvi));
-                            if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
-                                let a = at_u32(view.extra, cat + 1);
-                                let bv = at_u32(view.extra, cat + 2);
-                                let implied = if eff_true { cond } else { invert_cond(cond) };
-                                if let Some(dst) = block_facts.get_mut(b) {
-                                    push_unique_fact(dst, RelFact { cond: implied, a, b: bv });
+                            let cvi = to_idx(raw_cv);
+                            if cvi < len && view.op(cvi) == Op::Icmp {
+                                let cat = to_idx(at_u32(view.data, cvi));
+                                if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
+                                    let a = at_u32(view.extra, cat + 1);
+                                    let bv = at_u32(view.extra, cat + 2);
+                                    let implied = if eff_true { cond } else { invert_cond(cond) };
+                                    if let Some(dst) = block_facts.get_mut(b) {
+                                        push_unique_fact(dst, RelFact { cond: implied, a, b: bv });
+                                    }
                                 }
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Populate `block_exit_facts[b]` / `block_exit_bools[b]` from entry facts + all `Op::Assume`
+        // instructions in block `b` so strictly dominated children inherit them cleanly.
+        let ef_len = block_facts.get(b).map_or(0, Vec::len);
+        for k in 0..ef_len {
+            if let Some(f) = block_facts.get(b).and_then(|v| v.get(k)).copied()
+                && let Some(dst) = block_exit_facts.get_mut(b)
+            {
+                push_unique_fact(dst, f);
+            }
+        }
+        let eb_len = bool_facts.get(b).map_or(0, Vec::len);
+        for k in 0..eb_len {
+            if let Some(bf) = bool_facts.get(b).and_then(|v| v.get(k)).copied()
+                && let Some(dst) = block_exit_bools.get_mut(b)
+            {
+                push_unique_bool(dst, bf);
+            }
+        }
+        if block_has_assume.get(b).copied().unwrap_or(false)
+            && let (Some(dst_rels), Some(dst_bools)) =
+                (block_exit_facts.get_mut(b), block_exit_bools.get_mut(b))
+        {
+            for inst in view.block(Block(b_u32)) {
+                if view.op(inst) == Op::Assume {
+                    let cv = at_u32(view.data, inst);
+                    extract_assume_facts(&view, cv, dst_rels, dst_bools);
                 }
             }
         }
@@ -2149,26 +2159,20 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     // Visiting headers in RPO order ensures outer loops propagate into inner-loop entry edges first.
     if dom_converged && blocks <= 4096 {
         let mut entry_edges: Vec<(u32, u32, u32), A> = Vec::new_in(alloc);
-        for &h in rpo.iter() {
+        for &h_u32 in cfg_analysis.rpo.iter() {
+            let h = to_idx(h_u32);
             if h == 0 {
                 continue;
             }
-            let h_u32 = to_u32(h);
             let h_params = view.params(Block(h_u32));
             if h_params.is_empty() {
                 continue;
             }
-            let Some(ps) = preds.get(h) else {
-                continue;
-            };
+            let ps = cfg_analysis.preds(h_u32);
             let mut entry_count: usize = 0;
             let mut back_count: usize = 0;
             for &p_u32 in ps {
-                let pi = to_idx(p_u32);
-                if !reachable.get(pi).copied().unwrap_or(false) {
-                    continue;
-                }
-                if dominates(h, pi, &idom, &rpo_pos, &reachable) {
+                if cfg_analysis.dominates(h_u32, p_u32) {
                     back_count += 1;
                 } else {
                     entry_count += 1;
@@ -2193,9 +2197,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                 let mut saw_back_edge = false;
                 for &bp_u32 in ps {
                     let bpi = to_idx(bp_u32);
-                    if !reachable.get(bpi).copied().unwrap_or(false)
-                        || !dominates(h, bpi, &idom, &rpo_pos, &reachable)
-                    {
+                    if !cfg_analysis.dominates(h_u32, bp_u32) {
                         continue;
                     }
                     let bterm = view.terminator(Block(bp_u32));
@@ -2211,7 +2213,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                                 if !is_proven_ule(
                                     &view,
                                     &cfg,
-                                    &block_facts,
+                                    &block_exit_facts,
                                     h,
                                     bpi,
                                     ef,
@@ -2236,10 +2238,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                 entry_edges.clear();
                 let mut entries_ok = true;
                 for &pre_u32 in ps {
-                    let pri = to_idx(pre_u32);
-                    if !reachable.get(pri).copied().unwrap_or(false)
-                        || dominates(h, pri, &idom, &rpo_pos, &reachable)
-                    {
+                    if cfg_analysis.dominates(h_u32, pre_u32) {
                         continue;
                     }
                     let pterm = view.terminator(Block(pre_u32));
@@ -2277,12 +2276,9 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                     if Ty(at_u16(view.tys, to_idx(bound))) != p_ty {
                         return;
                     }
-                    if !strictly_dominates(
-                        to_idx(at_u32(&inst_block, to_idx(bound))),
-                        h,
-                        &idom,
-                        &rpo_pos,
-                        &reachable,
+                    if !cfg_analysis.strictly_dominates(
+                        at_u32(&inst_block, to_idx(bound)),
+                        h_u32,
                     ) {
                         return;
                     }
@@ -2300,7 +2296,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                     }
                 };
 
-                let facts_0 = block_facts.get(to_idx(pre_0)).map_or(&[][..], Vec::as_slice);
+                let facts_0 = block_exit_facts.get(to_idx(pre_0)).map_or(&[][..], Vec::as_slice);
                 let ef_0 = edge_br_rel(&view, pre_0, h_u32, ord_0);
 
                 // Direct upper bound `p_inst <= init_0`.
@@ -2449,7 +2445,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                     let mut cond = orig_cond;
                     let mut all_entries_ok = true;
                     for &(pre_e, ord_e, init_e) in entry_edges.iter().skip(1) {
-                        let facts_e = block_facts.get(to_idx(pre_e)).map_or(&[][..], Vec::as_slice);
+                        let facts_e = block_exit_facts.get(to_idx(pre_e)).map_or(&[][..], Vec::as_slice);
                         let ef_e = edge_br_rel(&view, pre_e, h_u32, ord_e);
                         if !entry_edge_proves_bound(
                             &view, &cfg, facts_e, ef_e, cond, init_e, bound, p_width,
@@ -2481,12 +2477,18 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
 
                 // 5. Propagate all proven invariants to `H` and every block dominated by `H`.
                 if dlen > 0 {
-                    for &d in rpo.iter() {
-                        if dominates(h, d, &idom, &rpo_pos, &reachable)
-                            && let Some(dst) = block_facts.get_mut(d)
-                        {
-                            for f in derived.into_iter().take(dlen).flatten() {
-                                push_unique_fact(dst, f);
+                    for &d_u32 in cfg_analysis.rpo.iter() {
+                        if cfg_analysis.dominates(h_u32, d_u32) {
+                            let di = to_idx(d_u32);
+                            if let Some(dst) = block_facts.get_mut(di) {
+                                for f in derived.into_iter().take(dlen).flatten() {
+                                    push_unique_fact(dst, f);
+                                }
+                            }
+                            if let Some(dst) = block_exit_facts.get_mut(di) {
+                                for f in derived.into_iter().take(dlen).flatten() {
+                                    push_unique_fact(dst, f);
+                                }
                             }
                         }
                     }
@@ -2514,24 +2516,53 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     }
     let mut eliminated = 0u32;
 
+    let mut local_facts: Vec<RelFact, A> = Vec::new_in(alloc);
+    let mut local_bools: Vec<(u32, bool), A> = Vec::new_in(alloc);
+
     for b in 0..blocks {
-        let b_reachable = reachable.get(b).copied().unwrap_or(false);
-        let b_facts: &[RelFact] = match block_facts.get(b) {
+        let b_u32 = to_u32(b);
+        let blk = Block(b_u32);
+        let b_reachable = cfg_analysis.is_reachable(b_u32);
+        let has_local_assume = block_has_assume.get(b).copied().unwrap_or(false);
+        let entry_facts: &[RelFact] = match block_facts.get(b) {
             Some(v) => v.as_slice(),
             None => &[],
         };
-        let b_bools: &[(u32, bool)] = match bool_facts.get(b) {
+        let entry_bools: &[(u32, bool)] = match bool_facts.get(b) {
             Some(v) => v.as_slice(),
             None => &[],
         };
-        for inst in view.block(Block(to_u32(b))) {
+        if has_local_assume {
+            local_facts.clear();
+            local_facts.extend_from_slice(entry_facts);
+            local_bools.clear();
+            local_bools.extend_from_slice(entry_bools);
+        }
+
+        for inst in view.block(blk) {
             let op = view.op(inst);
+            if op == Op::Assume {
+                if has_local_assume {
+                    let cv = at_u32(view.data, inst);
+                    extract_assume_facts(&view, cv, &mut local_facts, &mut local_bools);
+                }
+                continue;
+            }
+            let b_facts: &[RelFact] = if has_local_assume { local_facts.as_slice() } else { entry_facts };
+            let b_bools: &[(u32, bool)] = if has_local_assume { local_bools.as_slice() } else { entry_bools };
             if op == Op::Icmp {
                 let cat = to_idx(at_u32(view.data, inst));
                 if let Some(cond) = IntCond::from_word(at_u32(view.extra, cat)) {
                     let a = at_u32(view.extra, cat + 1);
                     let bv = at_u32(view.extra, cat + 2);
-                    if let Some(res) = eval_fact(&view, &cfg, b_facts, cond, a, bv) {
+                    let decided = eval_fact(&view, &cfg, b_facts, cond, a, bv).or_else(|| {
+                        b_reachable
+                            .then(|| {
+                                eval_icmp_with_value_info(&view, &value_info, blk, b_facts, cond, a, bv)
+                            })
+                            .flatten()
+                    });
+                    if let Some(res) = decided {
                         set_at(&mut folded_const, inst, Some(res));
                         eliminated += 1;
                     } else if b_reachable {
@@ -2582,6 +2613,11 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
                 });
                 if let Some(res) = folded_cv
                     .or_else(|| b_bools.iter().find(|&&(v, _)| v == cv).map(|&(_, r)| r))
+                    .or_else(|| {
+                        b_reachable
+                            .then(|| value_info.fact_at(blk, to_idx(cv)).is_constant().map(|c| (c & 1) != 0))
+                            .flatten()
+                    })
                 {
                     set_at(&mut folded_const, inst, Some(res));
                     eliminated += 1;
@@ -2721,9 +2757,9 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let iconst_op = op_byte(Op::Iconst);
-    let icmp_op = op_byte(Op::Icmp);
-    let jump_op = op_byte(Op::Jump);
+    let iconst_op = Op::Iconst.to_byte();
+    let icmp_op = Op::Icmp.to_byte();
+    let jump_op = Op::Jump.to_byte();
 
     // Precompute old-inst -> new-inst mapping before emission so extra `Iconst(0)` insertions
     // stay exact across all blocks and value references.

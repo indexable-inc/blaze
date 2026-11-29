@@ -231,6 +231,7 @@ fn split(entry: &[u8]) -> Option<(&str, &str)> {
 }
 
 /// The variables a holder may read.
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Env {
     vars: Vars,

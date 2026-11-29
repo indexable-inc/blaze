@@ -688,11 +688,13 @@ pub(crate) trait Refuse {
     fn refusal(&mut self, row: u32) -> Result<Option<&str>, OneError>;
 }
 
-/// Bridges `TestCache` with the command-thread `entered_sink` so newly resolved function metadata
-/// is flushed into `TestCache` before `Answers::answer` computes the run's address.
+/// Bridges `TestCache` with the command-thread `entered_sink` and `read_sink` so newly resolved
+/// function metadata and checkout-relative reads are flushed into `TestCache` before
+/// `Answers::answer` computes the run's address.
 struct CacheAnswers<'a, 'c, 'm, D: blaze_core::Driver> {
     cache: &'c mut crate::test_cache::TestCache<'a, 'm, D>,
     sink: &'c RefCell<AVec<'a, (SuiteId, crate::test_cache::EnteredFn<'a>)>>,
+    read_sink: &'c RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>>,
 }
 
 impl<'a, D: blaze_core::Driver> CacheAnswers<'a, '_, '_, D> {
@@ -700,6 +702,10 @@ impl<'a, D: blaze_core::Driver> CacheAnswers<'a, '_, '_, D> {
         let mut drained = self.sink.borrow_mut();
         for (suite, entry) in drained.drain(..) {
             self.cache.record_entered(suite, core::slice::from_ref(&entry));
+        }
+        let mut drained_reads = self.read_sink.borrow_mut();
+        for (suite, read) in drained_reads.drain(..) {
+            self.cache.record_reads(suite, core::slice::from_ref(&read));
         }
     }
 }
@@ -723,6 +729,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
     refuse: &mut dyn Refuse,
     cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     entered_sink: &RefCell<AVec<'a, (SuiteId, crate::test_cache::EnteredFn<'a>)>>,
+    read_sink: &RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>>,
     on_run: &mut dyn FnMut(u32, &mut crate::test_cache::TestCache<'a, 'm, D>),
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
     alloc: Alloc<'a>,
@@ -780,7 +787,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
         if !runner.busy() {
             return Err(DriveError::Stalled);
         }
-        let mut answers = CacheAnswers { cache, sink: entered_sink };
+        let mut answers = CacheAnswers { cache, sink: entered_sink, read_sink };
         runner.step(machine, &mut answers, &mut out)?;
         if runner.terminated()? {
             let stopped = runner.abort()?;
@@ -820,13 +827,14 @@ impl<'o> Output<'o> {
 }
 
 /// One test's run to its end: [`OneEach`]'s seam.
-/// What one child's run produced: its exit, whether its pass is provably pure/kept, and the
-/// sorted list of walked Rust functions/statics it entered.
+/// What one child's run produced: its exit, whether its pass is provably pure/kept, the
+/// sorted list of walked Rust functions/statics it entered, and any sandbox-observed outside reads.
 pub(crate) struct RunOutcome {
     pub how: How,
     pub keep: Result<(), NotKept>,
     pub panic_text: AString<'static>,
     pub entered: AVec<'static, FnName>,
+    pub reads: AVec<'static, ReadName>,
 }
 
 pub(crate) trait RunOne {
@@ -1012,7 +1020,7 @@ async fn next_turn() {
 /// What [`OneEach`] heard, kept until the runner reads it.
 enum Item {
     Ready,
-    Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, text: AString<'static>, entered: AVec<'static, FnName>, output: Output<'static> },
+    Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, text: AString<'static>, entered: AVec<'static, FnName>, reads: AVec<'static, ReadName>, output: Output<'static> },
     CannotBuild { row: u32, test: TestId, why: InstanceRefusal },
     Closed,
     Exited(ZygoteExit),
@@ -1148,6 +1156,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
                     keep: outcome.keep,
                     text: outcome.panic_text,
                     entered: outcome.entered,
+                    reads: outcome.reads,
                     output,
                 },
                 Err(OneError::CannotBuild(why)) => Item::CannotBuild { row, test, why },
@@ -1289,7 +1298,7 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
     fn heard(&self, at: usize) -> Option<Heard<'_>> {
         Some(match self.batch.get(at)? {
             Item::Ready => Heard::Ready,
-            Item::Ended { row, test, micros, how, keep, text, entered, output } => Heard::Ended(ChildEnd {
+            Item::Ended { row, test, micros, how, keep, text, entered, reads, output } => Heard::Ended(ChildEnd {
                 row: *row,
                 test: *test,
                 micros: *micros,
@@ -1297,7 +1306,7 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
                 keep: *keep,
                 text: text.as_str(),
                 entered: entered.as_slice(),
-                reads: &[],
+                reads: reads.as_slice(),
                 output: output.captured(),
             }),
             Item::CannotBuild { row, test, why } => Heard::CannotBuild { row: *row, test: *test, why },
@@ -1348,7 +1357,7 @@ mod pool_tests {
             output.push(&row.to_le_bytes());
             next_turn().await;
             self.live.set(self.live.get() - 1);
-            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()) })
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()), reads: Vec::new_in(blaze_own::testing::heap().alloc()) })
         }
     }
 
@@ -1398,6 +1407,7 @@ mod pool_tests {
                     keep: Err(NotKept::Untraced),
                     panic_text: String::new_in(heap),
                     entered: Vec::new_in(heap),
+                    reads: Vec::new_in(heap),
                 })
             }
 
@@ -1464,7 +1474,7 @@ mod pool_tests {
             }
             signals.begin(Doing::Relaying);
             next_turn().await;
-            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()) })
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(blaze_own::testing::heap().alloc()), entered: Vec::new_in(blaze_own::testing::heap().alloc()), reads: Vec::new_in(blaze_own::testing::heap().alloc()) })
         }
     }
 
@@ -1618,6 +1628,7 @@ mod pool_tests {
                         keep: Err(NotKept::Untraced),
                         panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                         entered: Vec::new_in(blaze_own::testing::heap().alloc()),
+                        reads: Vec::new_in(blaze_own::testing::heap().alloc()),
                     });
                 }
                 // Row 0: sibling runs for two turns while row 1 stalls the command thread.
@@ -1638,6 +1649,7 @@ mod pool_tests {
                     keep: Err(NotKept::Untraced),
                     panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                     entered: Vec::new_in(blaze_own::testing::heap().alloc()),
+                    reads: Vec::new_in(blaze_own::testing::heap().alloc()),
                 })
             }
         }
@@ -1690,6 +1702,7 @@ mod pool_tests {
                             keep: Err(NotKept::Untraced),
                             panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                             entered: Vec::new_in(blaze_own::testing::heap().alloc()),
+                            reads: Vec::new_in(blaze_own::testing::heap().alloc()),
                         });
                     }
                     self.tick.set(now.saturating_add(STEP_NS));
@@ -1770,6 +1783,7 @@ mod pool_tests {
                         keep: Err(NotKept::Untraced),
                         panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                         entered: Vec::new_in(blaze_own::testing::heap().alloc()),
+                        reads: Vec::new_in(blaze_own::testing::heap().alloc()),
                     });
                 }
 
@@ -1784,6 +1798,7 @@ mod pool_tests {
                     keep: Err(NotKept::Untraced),
                     panic_text: String::new_in(blaze_own::testing::heap().alloc()),
                     entered: Vec::new_in(blaze_own::testing::heap().alloc()),
+                    reads: Vec::new_in(blaze_own::testing::heap().alloc()),
                 })
             }
         }
@@ -4073,7 +4088,7 @@ impl<'c> Launched<'c, '_, '_> {
                 sink.push((self.suite, e));
             }
         }
-        Ok(RunOutcome { how: ended, keep, panic_text, entered })
+        Ok(RunOutcome { how: ended, keep, panic_text, entered, reads: Vec::new_in(self.tables) })
     }
 
     /// Formats one signaled test child's diagnostic report (shared by `run_captured` and
@@ -4772,9 +4787,40 @@ pub(crate) fn prepare_suites_with<'a, 'm: 'a, D: blaze_core::Driver>(
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
     bump: blaze_own::Bump<'a>,
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
+    prepare_suites_with_opts(
+        specs,
+        ids,
+        certificate,
+        tools_digest,
+        config,
+        args,
+        lent,
+        crate::test_cache::OpenOpts::default(),
+        now,
+        print,
+        bump,
+    )
+}
+
+/// Sans-IO [`prepare_suites_with`] accepting explicit [`crate::test_cache::OpenOpts`] (per-checkout
+/// head identity, `O(edited_items)` `changed_items`, and checkout-relative `ReadSource`).
+#[expect(clippy::too_many_arguments, reason = "sans-IO test-cache preparation core with OpenOpts")]
+pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
+    specs: &[SuiteSpec<'a>],
+    ids: &RunIds<'_>,
+    certificate: &crate::start_list::Certificate,
+    tools_digest: [u8; 32],
+    config: LoopConfig<'a>,
+    args: &[&str],
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    opts: crate::test_cache::OpenOpts<'a>,
+    now: &dyn Fn() -> Nanos,
+    print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
+    bump: blaze_own::Bump<'a>,
+) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let alloc = bump.alloc();
     let (mut cache, heads_vec, postings_list, moved) =
-        crate::test_cache::TestCache::open(lent, specs, ids, certificate, tools_digest, alloc);
+        crate::test_cache::TestCache::open_with(lent, specs, ids, certificate, tools_digest, opts, alloc);
     let mut heads_bump: Vec<Head<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(heads_vec.len(), bump);
     for head in heads_vec {
         heads_bump.push(head);
@@ -5195,6 +5241,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     // allocated ONLY for dirty suites.
     let mut child_base = 0usize;
     let entered_sink: RefCell<AVec<'a, (SuiteId, crate::test_cache::EnteredFn<'a>)>> = RefCell::new(Vec::new_in(alloc));
+    let read_sink: RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>> = RefCell::new(Vec::new_in(alloc));
     let mut suite_caches = Vec::with_capacity_in(suites.len(), alloc);
     let mut roots_caches = Vec::with_capacity_in(suites.len(), alloc);
     for suite in suites {
@@ -5295,6 +5342,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
         &mut refuse,
         cache,
         &entered_sink,
+        &read_sink,
         &mut on_run,
         print,
         alloc,
@@ -5521,6 +5569,7 @@ mod should_panic_tests {
                 keep: Err(NotKept::Untraced),
                 panic_text: text,
                 entered: Vec::new_in(heap),
+                reads: Vec::new_in(heap),
             })
         }
     }
@@ -5916,6 +5965,7 @@ mod zero_spawn_tests {
                 keep: Ok(()),
                 panic_text: String::new_in(heap),
                 entered,
+                reads: Vec::new_in(heap),
             })
         }
     }
@@ -6017,6 +6067,7 @@ mod zero_spawn_tests {
             assert_eq!(dirty1.pending_count(), 2);
 
             let entered_sink: RefCell<AVec<'_, (SuiteId, crate::test_cache::EnteredFn<'_>)>> = RefCell::new(Vec::new_in(dirty1.alloc));
+            let read_sink: RefCell<AVec<'_, (SuiteId, crate::test_cache::RecordedRead<'_>)>> = RefCell::new(Vec::new_in(dirty1.alloc));
             {
                 let mock_runs = CountingPureRun {
                     spawns: Cell::new(0),
@@ -6040,6 +6091,7 @@ mod zero_spawn_tests {
                     &mut refuse,
                     &mut dirty1.cache,
                     &entered_sink,
+                    &read_sink,
                     &mut on_run,
                     &mut cold_print,
                     dirty1.alloc,
@@ -6213,6 +6265,7 @@ mod zero_spawn_tests {
         machine.step(Event::Checked { errors: 0 }, runner.zygotes().now(), &mut pending).expect("checked");
 
         let entered_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::EnteredFn<'static>)>> = RefCell::new(Vec::new_in(heap));
+        let read_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::RecordedRead<'static>)>> = RefCell::new(Vec::new_in(heap));
         let mut refuse = NoRefusal;
         let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
         let mut printed = String::new_in(heap);
@@ -6231,6 +6284,7 @@ mod zero_spawn_tests {
             &mut refuse,
             &mut cache,
             &entered_sink,
+            &read_sink,
             &mut on_run,
             &mut print,
             heap,
@@ -6242,5 +6296,226 @@ mod zero_spawn_tests {
         assert_eq!(runs.started.get(), WIDTH, "remaining queued tests must never start after termination signal");
         assert_eq!(runs.dropped.get(), WIDTH, "all running children must be stopped/dropped on abort");
         assert!(printed.is_empty(), "interrupted tests must not spam failure/signal reports: {printed}");
+    }
+
+    /// End-to-end driver proof through `prepare_suites_with_opts` + `drive_pending`:
+    /// 1. Suite 0 reads `fixtures/a.json` (`FileBytes`); Suite 1 is impure (`NotKept::Clock`).
+    /// 2. After cold commit, a warm repeat reuses Suite 0 with 0 runs while Suite 1 ALWAYS reruns!
+    /// 3. Editing `fixtures/a.json` invalidates Suite 0 (even with identical code `cert`); reverting
+    ///    it hits `TestCache::look` directly!
+    #[test]
+    fn read_invalidation_and_impure_clock_rerun_end_to_end_through_prepare_suites() {
+        use blaze_run::oscall::ReadKind;
+        use crate::test_cache::{CheckoutHash, OpenOpts, ReadSource, RecordedRead, TestCachePlant, digest_file_bytes};
+
+        struct FixtureSrc<'a>(&'a [u8]);
+        impl ReadSource for FixtureSrc<'_> {
+            fn eval(&self, kind: ReadKind, target: &str) -> Option<ReadDigest> {
+                if kind == ReadKind::FileBytes && target == "fixtures/a.json" {
+                    Some(digest_file_bytes(Some(self.0)))
+                } else {
+                    None
+                }
+            }
+        }
+
+        struct ReadAndClockRuns<'s, 'a> {
+            spawns: Cell<u32>,
+            syms: [FnName; 2],
+            items: [ItemKey; 2],
+            keys: [[u8; 32]; 2],
+            entered_sink: &'s RefCell<AVec<'a, (SuiteId, crate::test_cache::EnteredFn<'a>)>>,
+            read_sink: &'s RefCell<AVec<'a, (SuiteId, RecordedRead<'a>)>>,
+            alloc: Alloc<'a>,
+        }
+
+        impl RunOne for ReadAndClockRuns<'_, '_> {
+            async fn run(&self, row: u32, _budget: Nanos, _output: &mut Output<'_>, _signals: &Signals) -> Result<RunOutcome, OneError> {
+                self.spawns.set(self.spawns.get().saturating_add(1));
+                let idx = usize::try_from(row).unwrap_or(0);
+                let sym = self.syms.get(idx).copied().unwrap_or(FnName([0; 32]));
+                let tabled = self.items.get(idx).copied().unwrap_or(ItemKey(0));
+                let code_key = self.keys.get(idx).copied().unwrap_or([0; 32]);
+                let suite = SuiteId(row);
+                let mut name = Vec::with_capacity_in(20, self.alloc);
+                name.extend_from_slice(&instance_name_bytes(tabled));
+                self.entered_sink.borrow_mut().push((
+                    suite,
+                    crate::test_cache::EnteredFn { symbol: sym, code_key, tabled, name },
+                ));
+                let heap = blaze_own::testing::heap().alloc();
+                let mut entered = Vec::new_in(heap);
+                entered.push(sym);
+                let mut reads = Vec::new_in(heap);
+                let keep = if row == 0 {
+                    let rname = ReadKind::FileBytes.read_name("fixtures/a.json");
+                    reads.push(rname);
+                    self.read_sink.borrow_mut().push((
+                        suite,
+                        RecordedRead {
+                            kind: ReadKind::FileBytes,
+                            target: String::from_str_in("fixtures/a.json", self.alloc),
+                        },
+                    ));
+                    Ok(())
+                } else {
+                    Err(NotKept::Clock)
+                };
+                Ok(RunOutcome {
+                    how: How::Reported(Said::Returned),
+                    keep,
+                    panic_text: String::new_in(heap),
+                    entered,
+                    reads,
+                })
+            }
+        }
+
+        let heap = blaze_own::testing::heap().alloc();
+        let cx = test_cx();
+        let Ok(builder) = test_builder() else { panic!("builder") };
+        let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([u8::try_from(at).unwrap_or(u8::MAX); 32])));
+        let tools_digest = crate::test_cache::tools_digest(&tools);
+        let chk0 = Name::new(Kind::BodyCheck, ContentId([0x61; 32]));
+        let chk1 = Name::new(Kind::BodyCheck, ContentId([0x62; 32]));
+        let item0 = item_of(S0, 1);
+        let item1 = item_of(S1, 1);
+        let sym0 = FnName([0x91; 32]);
+        let sym1 = FnName([0x92; 32]);
+        let unit0 = TestUnit {
+            at: 0,
+            key: CrateItemKey(ContentId([S0; 32])),
+            package: "pkg_a",
+            target: "a",
+            tests: TestRows::Main(LibKey(ContentId([0x81; 32]))),
+            edition: blaze_surface::Edition::E2024,
+            expose_bins: false,
+        };
+        let unit1 = TestUnit {
+            at: 1,
+            key: CrateItemKey(ContentId([S1; 32])),
+            package: "pkg_b",
+            target: "b",
+            tests: TestRows::Main(LibKey(ContentId([0x82; 32]))),
+            edition: blaze_surface::Edition::E2024,
+            expose_bins: false,
+        };
+        let proofs = StandingProofs;
+        let asked = IdsAsked::default();
+        let Some(ids) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked, blaze_own::testing::bump()) else {
+            panic!("ids");
+        };
+        let specs = [
+            SuiteSpec { unit: unit0, builder, digests: crate::test_cache::test_suite_digests(unit0.key, &builder, &ids, tools_digest) },
+            SuiteSpec { unit: unit1, builder, digests: crate::test_cache::test_suite_digests(unit1.key, &builder, &ids, tools_digest) },
+        ];
+        let name0 = instance_name_bytes(item0);
+        let name1 = instance_name_bytes(item1);
+        let Some(code_key0) = blaze_ladder::body_ids::instance_key(blaze_code::record::Symbol(sym0.0), item0, &name0, &ids, &builder, &builder.producer, heap).map(|k| k.0.0) else { panic!("ck0") };
+        let Some(code_key1) = blaze_ladder::body_ids::instance_key(blaze_code::record::Symbol(sym1.0), item1, &name1, &ids, &builder, &builder.producer, heap).map(|k| k.0.0) else { panic!("ck1") };
+        let cert = crate::start_list::Certificate::for_tests([0xaa; 32]);
+        let checkout = CheckoutHash::of_path("/work/e2e-reads");
+        let cfg = LoopConfig {
+            plan: blaze_run::plan::Config {
+                width: 2,
+                deadline: Nanos(10_000_000_000),
+                run_all: false,
+                ignored: blaze_run::plan::Ignored::Skip,
+                benches: false,
+                filter: blaze_run::plan::Filter::All,
+                skip: &[],
+            },
+            style: blaze_run::report::Style::text(80, false),
+            list: false,
+            run: blaze_run::CheckoutKey([0xaa; 32]),
+            suites: 2,
+        };
+
+        let tick = Cell::new(0u64);
+        let clock = || {
+            let next = tick.get().saturating_add(1_000);
+            tick.set(next);
+            Nanos(next)
+        };
+        let Some(lent1) = open_sim_lent(Sim::new(301, Faults::default()), 1, heap) else { panic!("lent1") };
+
+        // 1. Cold run: both suite 0 (reads fixtures/a.json) and suite 1 (NotKept::Clock) execute.
+        let src_v1 = FixtureSrc(b"{\"v\":1}");
+        {
+            let mut out = String::new_in(heap);
+            let mut print = |bytes: &[u8]| -> Result<(), DriveError> {
+                if let Ok(s) = core::str::from_utf8(bytes) {
+                    out.push_str(s);
+                }
+                Ok(())
+            };
+            let opts = OpenOpts { checkout, changed_items: None, reads: &src_v1, plant: TestCachePlant::None };
+            let Ok(PreparedSuites::Dirty(mut dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, &[], &lent1, opts, &clock, &mut print, blaze_own::testing::bump()) else {
+                panic!("cold must be dirty");
+            };
+            let entered_sink: RefCell<AVec<'_, (SuiteId, crate::test_cache::EnteredFn<'_>)>> = RefCell::new(Vec::new_in(dirty.alloc));
+            let read_sink: RefCell<AVec<'_, (SuiteId, RecordedRead<'_>)>> = RefCell::new(Vec::new_in(dirty.alloc));
+            {
+                let runs = ReadAndClockRuns {
+                    spawns: Cell::new(0),
+                    syms: [sym0, sym1],
+                    items: [item0, item1],
+                    keys: [code_key0, code_key1],
+                    entered_sink: &entered_sink,
+                    read_sink: &read_sink,
+                    alloc: dirty.alloc,
+                };
+                let signals = Signals::default();
+                let Ok(pool) = OneEach::new(&runs, &signals, &clock, dirty.alloc, heap) else { panic!("OneEach") };
+                let mut runner = Runner::new(pool, &cfg.plan, TestHost::Macos, dirty.alloc);
+                let mut refuse = NoRefusal;
+                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
+                let res = drive_pending(&mut dirty.machine, dirty.pending_runs, dirty.steps_left, dirty.most, &mut runner, &mut refuse, &mut dirty.cache, &entered_sink, &read_sink, &mut on_run, &mut print, dirty.alloc);
+                assert!(res.is_ok(), "cold drive failed: {res:?}");
+                assert_eq!(runs.spawns.get(), 2);
+            }
+            assert!(dirty.cache.commit(&ids).is_ok());
+        }
+        assert!(after_answer(&cx, &lent1, 0).is_ok());
+
+        // 2. Warm reopen with unchanged fixture: Suite 0 is CACHED (!is_suite_dirty(0)),
+        //    Suite 1 (NotKept::Clock) ALWAYS reruns (is_suite_dirty(1) == true)!
+        let Some(lent2) = open_sim_lent(lent1.into_store().into_driver(), 2, heap) else { panic!("lent2") };
+        {
+            let mut out = String::new_in(heap);
+            let mut print = |bytes: &[u8]| -> Result<(), DriveError> {
+                if let Ok(s) = core::str::from_utf8(bytes) {
+                    out.push_str(s);
+                }
+                Ok(())
+            };
+            let opts = OpenOpts { checkout, changed_items: None, reads: &src_v1, plant: TestCachePlant::None };
+            let Ok(PreparedSuites::Dirty(dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, &[], &lent2, opts, &clock, &mut print, blaze_own::testing::bump()) else {
+                panic!("impure clock suite must keep PreparedSuites::Dirty");
+            };
+            assert!(!dirty.is_suite_dirty(0), "unchanged fixture suite 0 must hit cache");
+            assert!(dirty.is_suite_dirty(1), "NotKept::Clock suite 1 must ALWAYS rerun");
+            assert_eq!(dirty.pending_count(), 1);
+        }
+
+        // 3. Edit fixtures/a.json (identical code cert!): BOTH suite 0 (edited fixture) and
+        //    suite 1 (NotKept::Clock) are dirty!
+        let src_v2 = FixtureSrc(b"{\"v\":2}");
+        {
+            let mut out = String::new_in(heap);
+            let mut print = |bytes: &[u8]| -> Result<(), DriveError> {
+                if let Ok(s) = core::str::from_utf8(bytes) {
+                    out.push_str(s);
+                }
+                Ok(())
+            };
+            let opts = OpenOpts { checkout, changed_items: None, reads: &src_v2, plant: TestCachePlant::None };
+            let Ok(PreparedSuites::Dirty(dirty)) = prepare_suites_with_opts(&specs, &ids, &cert, tools_digest, cfg, &[], &lent2, opts, &clock, &mut print, blaze_own::testing::bump()) else {
+                panic!("edited fixture must be dirty");
+            };
+            assert!(dirty.is_suite_dirty(0), "edited fixture must invalidate reading suite 0");
+            assert!(dirty.is_suite_dirty(1), "NotKept::Clock suite 1 must still rerun");
+            assert_eq!(dirty.pending_count(), 2);
+        }
     }
 }

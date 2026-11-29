@@ -1474,7 +1474,10 @@ pub fn analyze_body<'a>(
     for c_idx in 0..body.consts() {
         let decl = body.konst(blaze_body::Const(c_idx))?;
         match decl.kind {
-            ConstKind::Scalar { .. } | ConstKind::Bytes { .. } | ConstKind::StaticAddr(_) => {
+            ConstKind::Scalar { .. }
+            | ConstKind::Bytes { .. }
+            | ConstKind::CStr { .. }
+            | ConstKind::StaticAddr(_) => {
                 cx.walk_ty(decl.ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
             }
             ConstKind::Param(p_idx) => {
@@ -1512,13 +1515,19 @@ pub fn analyze_body<'a>(
                 let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
                 cx.walk_ty(pty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
             }
-            StmtKind::Goto(_)
+            StmtKind::Defer(_)
+            | StmtKind::Goto(_)
             | StmtKind::Return
             | StmtKind::Unreachable
             | StmtKind::Resume
             | StmtKind::Terminate
             | StmtKind::Cancelled
             | StmtKind::Suspend { .. } => {}
+            StmtKind::Do { operand, dest, .. } => {
+                let eff_ty = cx.visit_operand(operand)?;
+                cx.walk_ty(eff_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                cx.visit_place(dest, PlaceUse::ByValue)?;
+            }
             StmtKind::Switch { on, .. } => {
                 cx.visit_operand(on)?;
             }
@@ -2192,6 +2201,16 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
             }
             Value::SizeOf(ty) | Value::AlignOf(ty) => {
                 self.walk_ty(ty, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
+            }
+            Value::OffsetOf { ty, .. } => {
+                self.walk_ty(ty, WalkCtx::Concrete, ParamUse::SIZE_ALIGN, ParamUse::VALUE_OP)?;
+            }
+            Value::FormatArgs { args, .. } => {
+                for op_idx in args.start..args.end {
+                    let op = self.body.operand(op_idx)?;
+                    let op_ty = self.visit_operand(op)?;
+                    self.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                }
             }
             Value::ThreadLocalAddr(_) => {}
         }

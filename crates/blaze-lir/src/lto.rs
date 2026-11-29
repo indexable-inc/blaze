@@ -22,16 +22,18 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, SharedAlloc, Vec as OwnVec};
 
 use crate::{
-    Op, View,
+    Flags, Op, Ty, View,
     body::{Bodies, BodyId, Datum, DatumId, Target},
-    func::{Func, RefId},
+    func::{Func, RefId, RefKind, RefRec, SigId},
     inline::{ImportedRef, InlineError, InlinePolicy, SiteWeights, inline_guided_with_base_cache, inline_guided_with_cache},
     pgo::PgoSiteTable,
     simplify::{
-        RegBudget, SimplifyError, SuperoptOpts, auto_vectorize_loops, dead, eliminate_redundant_checks, if_convert,
-        memopt::scalarize_small_memops, optimize_memory, propagate, scalar_replace, schedule_dag, slp_vectorize,
-        sota_optimize_fixpoint, speculative_devirt, superopt_a64, tail_duplicate_dispatch, thread_jumps,
-        unroll_scalar_loops, unswitch_loops, vectorize_memchr_loops, IndirectTarget,
+        RegBudget, SimplifyError, SuperoptOpts, auto_vectorize_loops, dead,
+        devirt::{DirectTarget, direct_devirt, find_direct_func_addr_site, sig_fingerprint},
+        eliminate_redundant_checks, if_convert, memopt::scalarize_small_memops, optimize_memory, propagate,
+        scalar_replace, schedule_dag, slp_vectorize, sota_optimize_fixpoint, speculative_devirt, superopt_a64,
+        tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops, vectorize_memchr_loops,
+        IndirectTarget,
     },
     summary::FnSummary,
 };
@@ -1281,11 +1283,6 @@ fn trunc_u32(v: u64) -> u32 {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
 }
@@ -1366,12 +1363,12 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
         if b == 0 {
             let c_idx = u32_of(func.ops.len());
             if pty.bits(64) <= 32 {
-                func.ops.push(op_byte(Op::Iconst));
+                func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
                 func.data.push(trunc_u32(const_val));
             } else if let Ok(v32) = i32::try_from(const_val.cast_signed()) {
-                func.ops.push(op_byte(Op::Iconst));
+                func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
                 func.data.push(v32.cast_unsigned());
@@ -1379,7 +1376,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
                 let extra_at = u32_of(func.extra.len());
                 func.extra.push(trunc_u32(const_val));
                 func.extra.push(trunc_u32(const_val >> 32));
-                func.ops.push(op_byte(Op::IconstWide));
+                func.ops.push(Op::IconstWide.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
                 func.data.push(extra_at);
@@ -2189,7 +2186,7 @@ fn emit_tail_jump<A: Allocator>(
             fixups.push(TceValFixup { in_extra: true, pos, old_val: old_v });
         }
     }
-    func.ops.push(op_byte(Op::Jump));
+    func.ops.push(Op::Jump.to_byte());
     func.flags.push(Flags::NONE.0);
     func.tys.push(Ty::NONE.0);
     func.data.push(extra_at);
@@ -2303,7 +2300,7 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     for k in 0..param_count {
         func.extra.push(u32_of(k));
     }
-    func.ops.push(op_byte(Op::Jump));
+    func.ops.push(Op::Jump.to_byte());
     func.flags.push(Flags::NONE.0);
     func.tys.push(Ty::NONE.0);
     func.data.push(pre_jump_extra);
@@ -2325,7 +2322,7 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     }
     for (slot_idx, &had_dead) in has_slot_dead.iter().enumerate() {
         if had_dead {
-            func.ops.push(op_byte(Op::SlotLive));
+            func.ops.push(Op::SlotLive.to_byte());
             func.flags.push(Flags::NONE.0);
             func.tys.push(Ty::NONE.0);
             func.data.push(u32_of(slot_idx));
@@ -2465,11 +2462,425 @@ impl<A: Allocator> Bodies for OptimizedBodies<'_, A> {
     }
 }
 
+/// `Bodies` overlay that resolves `ImportedRef` entries synthesized by whole-program CHA
+/// devirtualization before delegating to `external`.
+struct ChaBodiesOverlay<'a, A: Allocator> {
+    id_to_index: &'a Map<BodyId, usize, FixedState, A>,
+    cha_imports: &'a [OwnVec<ImportedRef, A>],
+    external: &'a dyn Bodies,
+}
+
+impl<A: Allocator> ChaBodiesOverlay<'_, A> {
+    fn resolve(&self, from: BodyId, reference: RefId) -> (BodyId, RefId) {
+        if let Some(&idx) = self.id_to_index.get(&from)
+            && let Some(list) = self.cha_imports.get(idx)
+            && let Ok(pos) = list.binary_search_by_key(&reference, |r| r.caller_ref)
+            && let Some(imp) = list.get(pos)
+        {
+            return (imp.source_body, imp.source_ref);
+        }
+        (from, reference)
+    }
+}
+
+impl<A: Allocator> Bodies for ChaBodiesOverlay<'_, A> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        let (orig_from, orig_ref) = self.resolve(from, reference);
+        self.external.callee(orig_from, orig_ref)
+    }
+
+    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+        let (orig_from, orig_ref) = self.resolve(from, reference);
+        self.external.target(orig_from, orig_ref)
+    }
+
+    fn datum(&self, id: DatumId) -> Option<Datum<'_>> {
+        self.external.datum(id)
+    }
+
+    fn body(&self, id: BodyId) -> Option<View<'_>> {
+        self.external.body(id)
+    }
+
+    fn position(&self, item: u128, site: u32) -> Option<(u32, u32)> {
+        self.external.position(item, site)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChaImplEntry {
+    sig_fp: u64,
+    callee_id: BodyId,
+    source_body: BodyId,
+    source_ref: RefId,
+    ref_kind: u32,
+}
+
+/// Ensures `func.refs` contains a `RefId` targeting `callee_id` (reusing an existing ref when
+/// present, or importing a fresh `RefRec` tracked in `cha_imports`).
+fn ensure_cha_callee_ref<A: Allocator>(
+    caller_id: BodyId,
+    func: &mut Func<A>,
+    entry: ChaImplEntry,
+    external: &dyn Bodies,
+    cha_imports: &mut OwnVec<ImportedRef, A>,
+) -> Option<RefId> {
+    for (idx, rec) in func.refs.iter().enumerate() {
+        if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+            continue;
+        }
+        let Ok(idx_u32) = u32::try_from(idx) else {
+            continue;
+        };
+        let rid = RefId(idx_u32);
+        if external.target(caller_id, rid) == Some(Target::Func(entry.callee_id)) {
+            return Some(rid);
+        }
+        if let Ok(pos) = cha_imports.binary_search_by_key(&rid, |r| r.caller_ref)
+            && let Some(imp) = cha_imports.get(pos)
+            && external.target(imp.source_body, imp.source_ref) == Some(Target::Func(entry.callee_id))
+        {
+            return Some(rid);
+        }
+    }
+
+    let mut next_place = 0u32;
+    for rec in func.refs.iter() {
+        if RefKind::from_word(rec.kind) == Some(RefKind::Func) {
+            next_place = next_place.max(rec.place.saturating_add(1));
+        }
+    }
+    let caller_ref = RefId(u32::try_from(func.refs.len()).ok()?);
+    let rec = RefRec { place: next_place, kind: entry.ref_kind };
+    func.refs.push(rec);
+    cha_imports.push(ImportedRef {
+        caller_ref,
+        source_body: entry.source_body,
+        source_ref: entry.source_ref,
+        rec,
+    });
+    Some(caller_ref)
+}
+
+/// Whole-program Class Hierarchy Analysis (CHA) + PGO devirtualization over `module`:
+///
+/// 1. Direct (`Op::Call`, zero guard) when `fp` is directly `Op::FuncAddr` or when the module is
+///    provably closed (no external/escaped fn-pointers, vtables, pointer loads, or inline asm)
+///    and a signature has a unique reachable address-taken implementer.
+/// 2. Explicit PGO mono/bimorphic guarded `speculative_devirt` for profiled indirect sites.
+/// 3. Guarded mono/bimorphic `speculative_devirt` (with exact `ptr_addr(fp) == ptr_addr(callee)`
+///    guard + cold `CallIndirect` fallback) for remaining unprofiled indirect sites whose
+///    signature has 1 or 2 reachable address-taken implementers in the module.
+fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
+    module: &mut [ModuleBody<A>],
+    id_to_index: &Map<BodyId, usize, FixedState, A>,
+    external: &dyn Bodies,
+    indirect: &dyn IndirectProfiles,
+    min_hit_percent: u8,
+    alloc: A,
+) -> Result<OwnVec<OwnVec<ImportedRef, A>, A>, SimplifyError> {
+    let n = module.len();
+    let mut cha_imports: OwnVec<OwnVec<ImportedRef, A>, A> = OwnVec::with_capacity_in(n, alloc);
+    for _ in 0..n {
+        cha_imports.push(OwnVec::new_in(alloc));
+    }
+    if n == 0 {
+        return Ok(cha_imports);
+    }
+
+    // 1. Collect per-body signature fingerprints and all address-taken implementers in `module`.
+    let mut body_sig_fps: OwnVec<Option<u64>, A> = OwnVec::with_capacity_in(n, alloc);
+    for mb in module.iter() {
+        let view = mb.func.view();
+        body_sig_fps.push(sig_fingerprint(view, SigId(view.head.sig)));
+    }
+
+    let mut impls: OwnVec<ChaImplEntry, A> = OwnVec::new_in(alloc);
+    let mut module_is_closed = true;
+    let mut any_indirect_call = false;
+
+    for mb in module.iter() {
+        let view = mb.func.view();
+        for r in view.refs {
+            if matches!(RefKind::from_word(r.kind), Some(RefKind::Vtable | RefKind::Static)) {
+                module_is_closed = false;
+            }
+        }
+        for inst in 0..view.len() {
+            match view.op(inst) {
+                Op::CallIndirect => {
+                    any_indirect_call = true;
+                }
+                Op::FuncAddr => {
+                    if let Some(&rw) = view.data.get(inst) {
+                        let ref_id = RefId(rw);
+                        let ref_kind = view.refs.get(ref_id.index()).map_or(0, |r| r.kind);
+                        if let Some(Target::Func(cid)) = external.target(mb.id, ref_id)
+                            && let Some(&cidx) = id_to_index.get(&cid)
+                            && let Some(Some(fp)) = body_sig_fps.get(cidx).copied()
+                        {
+                            impls.push(ChaImplEntry {
+                                sig_fp: fp,
+                                callee_id: cid,
+                                source_body: mb.id,
+                                source_ref: ref_id,
+                                ref_kind,
+                            });
+                        } else {
+                            module_is_closed = false;
+                        }
+                    }
+                }
+                Op::FromExposed | Op::Asm | Op::AsmBr => {
+                    module_is_closed = false;
+                }
+                Op::Load | Op::AtomicLoad => {
+                    if view.tys.get(inst).is_some_and(|&t| Ty(t) == Ty::PTR) {
+                        module_is_closed = false;
+                    }
+                }
+                Op::Call | Op::Invoke => {
+                    if let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok())
+                        && let Some(&rw) = view.extra.get(es)
+                    {
+                        let is_internal = external
+                            .target(mb.id, RefId(rw))
+                            .is_some_and(|t| matches!(t, Target::Func(cid) if id_to_index.contains_key(&cid)));
+                        if !is_internal {
+                            module_is_closed = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for reloc in view.data_relocs {
+            let ref_id = RefId(reloc.target);
+            if let Some(r) = view.refs.get(ref_id.index())
+                && RefKind::from_word(r.kind) == Some(RefKind::Func)
+            {
+                if let Some(Target::Func(cid)) = external.target(mb.id, ref_id)
+                    && let Some(&cidx) = id_to_index.get(&cid)
+                    && let Some(Some(fp)) = body_sig_fps.get(cidx).copied()
+                {
+                    impls.push(ChaImplEntry {
+                        sig_fp: fp,
+                        callee_id: cid,
+                        source_body: mb.id,
+                        source_ref: ref_id,
+                        ref_kind: r.kind,
+                    });
+                } else {
+                    module_is_closed = false;
+                }
+            }
+        }
+    }
+
+    if !any_indirect_call {
+        return Ok(cha_imports);
+    }
+
+    // Deduplicate implementers deterministically by `(sig_fp, callee_id)`.
+    impls.sort_unstable_by(|a, b| a.sig_fp.cmp(&b.sig_fp).then_with(|| a.callee_id.cmp(&b.callee_id)));
+    let mut iw = 0usize;
+    for ir in 0..impls.len() {
+        let Some(&cur) = impls.get(ir) else {
+            break;
+        };
+        let dup = iw
+            .checked_sub(1)
+            .and_then(|p| impls.get(p))
+            .is_some_and(|prev| prev.sig_fp == cur.sig_fp && prev.callee_id == cur.callee_id);
+        if !dup {
+            if let Some(slot) = impls.get_mut(iw) {
+                *slot = cur;
+            }
+            iw += 1;
+        }
+    }
+    impls.truncate(iw);
+
+    // Determine whether each function in `module` has any intra-module direct callers (if not, its
+    // entry pointer parameters may come from external callers, so closed-world direct CHA must
+    // keep a pointer guard for its own `Op::Param(Ty::PTR)` values).
+    let mut has_internal_caller: OwnVec<bool, A> = OwnVec::from_elem_in(false, n, alloc);
+    if module_is_closed {
+        for mb in module.iter() {
+            let view = mb.func.view();
+            for inst in 0..view.len() {
+                if matches!(view.op(inst), Op::Call | Op::Invoke | Op::TailCall)
+                    && let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok())
+                    && let Some(&rw) = view.extra.get(es)
+                    && let Some(Target::Func(cid)) = external.target(mb.id, RefId(rw))
+                    && let Some(&cidx) = id_to_index.get(&cid)
+                    && let Some(slot) = has_internal_caller.get_mut(cidx)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        // Any root function (no internal caller) taking a pointer entry param could receive an
+        // external function pointer from outside the module.
+        for (idx, mb) in module.iter().enumerate() {
+            if !has_internal_caller.get(idx).copied().unwrap_or(false) {
+                let view = mb.func.view();
+                let entry_params = view.params(crate::Block(0));
+                for p in entry_params {
+                    if view.tys.get(p).is_some_and(|&t| Ty(t) == Ty::PTR) {
+                        module_is_closed = false;
+                        break;
+                    }
+                }
+                if !module_is_closed {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Apply direct devirt (exact FuncAddr + closed-world single-implementer), then PGO
+    //    `speculative_devirt`, then guarded CHA mono/bimorphic `speculative_devirt`.
+    for idx in 0..n {
+        let Some(mb) = module.get_mut(idx) else {
+            break;
+        };
+        let Some(imps) = cha_imports.get_mut(idx) else {
+            break;
+        };
+
+        // Step 2a: Direct unguarded devirt (`FuncAddr` and closed-world single-implementer).
+        let mut direct_targets: OwnVec<DirectTarget, A> = OwnVec::new_in(alloc);
+        let mut pending_cha_direct: OwnVec<(u32, SigId, ChaImplEntry), A> = OwnVec::new_in(alloc);
+        {
+            let view = mb.func.view();
+            for inst in 0..view.len() {
+                if view.op(inst) != Op::CallIndirect {
+                    continue;
+                }
+                let Ok(inst_u32) = u32::try_from(inst) else {
+                    continue;
+                };
+                if let Some((callee_ref, sig_id)) = find_direct_func_addr_site(view, inst) {
+                    direct_targets.push(DirectTarget::new(inst_u32, callee_ref, sig_id));
+                    continue;
+                }
+                if module_is_closed
+                    && let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok())
+                    && let Some(&sig_word) = view.extra.get(es.saturating_add(1))
+                {
+                    let sig_id = SigId(sig_word);
+                    if let Some(fp) = sig_fingerprint(view, sig_id) {
+                        let start = impls.partition_point(|e| e.sig_fp < fp);
+                        let mut end = start;
+                        while impls.get(end).is_some_and(|e| e.sig_fp == fp) {
+                            end += 1;
+                        }
+                        if end.saturating_sub(start) == 1
+                            && let Some(&sole) = impls.get(start)
+                        {
+                            pending_cha_direct.push((inst_u32, sig_id, sole));
+                        }
+                    }
+                }
+            }
+        }
+        for &(inst_u32, sig_id, entry) in pending_cha_direct.iter() {
+            if let Some(callee_ref) = ensure_cha_callee_ref(mb.id, &mut mb.func, entry, external, imps) {
+                direct_targets.push(DirectTarget::new(inst_u32, callee_ref, sig_id));
+            }
+        }
+        if !direct_targets.is_empty() {
+            let dev = direct_devirt(mb.func.view(), direct_targets.as_slice(), alloc)?;
+            if dev.stats.sites_devirtualized > 0 {
+                mb.func = dev.func;
+            }
+        }
+
+        // Step 2b: Explicit PGO `speculative_devirt` (takes priority over open-world CHA guesses).
+        let pgo_targets = indirect.targets(mb.id);
+        if !pgo_targets.is_empty() {
+            let dev = speculative_devirt(mb.func.view(), pgo_targets, min_hit_percent, alloc)?;
+            if dev.stats.sites_devirtualized > 0 {
+                mb.func = dev.func;
+            }
+        }
+
+        // Step 2c: Open-world guarded CHA (1 or 2 address-taken implementers matching signature).
+        let mut pending_guarded: OwnVec<(u32, SigId, ChaImplEntry, Option<ChaImplEntry>), A> =
+            OwnVec::new_in(alloc);
+        {
+            let view = mb.func.view();
+            for inst in 0..view.len() {
+                if view.op(inst) != Op::CallIndirect
+                    || Flags(view.flags.get(inst).copied().unwrap_or(0)).contains(Flags::COLD)
+                {
+                    continue;
+                }
+                let Ok(inst_u32) = u32::try_from(inst) else {
+                    continue;
+                };
+                let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok()) else {
+                    continue;
+                };
+                let Some(&sig_word) = view.extra.get(es.saturating_add(1)) else {
+                    continue;
+                };
+                let sig_id = SigId(sig_word);
+                let Some(fp) = sig_fingerprint(view, sig_id) else {
+                    continue;
+                };
+                let start = impls.partition_point(|e| e.sig_fp < fp);
+                let mut end = start;
+                while impls.get(end).is_some_and(|e| e.sig_fp == fp) {
+                    end += 1;
+                }
+                let count = end.saturating_sub(start);
+                if count == 1
+                    && let Some(&e1) = impls.get(start)
+                {
+                    pending_guarded.push((inst_u32, sig_id, e1, None));
+                } else if count == 2
+                    && let Some(&e1) = impls.get(start)
+                    && let Some(&e2) = impls.get(start + 1)
+                {
+                    pending_guarded.push((inst_u32, sig_id, e1, Some(e2)));
+                }
+            }
+        }
+        if !pending_guarded.is_empty() {
+            let mut guarded_targets: OwnVec<IndirectTarget, A> =
+                OwnVec::with_capacity_in(pending_guarded.len(), alloc);
+            for &(inst_u32, sig_id, e1, e2_opt) in pending_guarded.iter() {
+                let Some(r1) = ensure_cha_callee_ref(mb.id, &mut mb.func, e1, external, imps) else {
+                    continue;
+                };
+                if let Some(e2) = e2_opt
+                    && let Some(r2) = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)
+                {
+                    guarded_targets.push(IndirectTarget::bimorphic(inst_u32, r1, 50, r2, 50, sig_id));
+                } else {
+                    guarded_targets.push(IndirectTarget::monomorphic(inst_u32, r1, sig_id, 100));
+                }
+            }
+            if !guarded_targets.is_empty() {
+                let dev = speculative_devirt(mb.func.view(), guarded_targets.as_slice(), 80, alloc)?;
+                if dev.stats.sites_devirtualized > 0 {
+                    mb.func = dev.func;
+                }
+            }
+        }
+    }
+
+    Ok(cha_imports)
+}
+
 /// Full SOTA Cross-Function Bottom-Up ThinLTO:
 ///
-/// 1. Runs PGO mono/bimorphic `dyn Trait` / fn-pointer [`speculative_devirt`] across the module
-///    BEFORE Tarjan SCC condensation, exposing newly direct `caller -> hot_dyn_impl` edges to the
-///    bottom-up call graph.
+/// 1. Runs whole-program CHA (direct unguarded single-implementer when closed-world proven,
+///    guarded mono/bimorphic otherwise) and PGO `dyn Trait` / fn-pointer [`speculative_devirt`]
+///    across the module BEFORE Tarjan SCC condensation, exposing newly direct
+///    `caller -> hot_dyn_impl` edges to the bottom-up call graph.
 /// 2. Condenses the enriched call graph with iterative Tarjan SCCs (callees before callers).
 /// 3. For each SCC bottom-up: simplifies callees, runs PGO-guided multi-function inlining
 ///    (`inline_guided_with_cache`, splicing chains `a -> b -> c` and devirtualized `dyn` methods),
@@ -2486,20 +2897,47 @@ pub fn lto_optimize_module_sota<A: Allocator + Copy>(
     opts: SotaLtoOpts,
     alloc: A,
 ) -> Result<ModuleLto<A>, SimplifyError> {
-    // Phase 0: Speculatively devirtualize hot `dyn Trait` / fn-pointer call sites BEFORE call-graph
-    // construction so newly direct calls enter Tarjan SCC order and get inlined bottom-up!
-    for mb in module.iter_mut() {
-        let targets = indirect.targets(mb.id);
-        if !targets.is_empty() {
-            let dev = speculative_devirt(mb.func.view(), targets, opts.min_devirt_hit_percent, alloc)?;
-            if dev.stats.sites_devirtualized > 0 {
-                mb.func = dev.func;
-            }
-        }
+    // Phase 0: Whole-program CHA + PGO devirtualization BEFORE call-graph construction so newly
+    // direct calls enter Tarjan SCC order and get inlined bottom-up!
+    let mut pre_id_to_index: Map<BodyId, usize, FixedState, A> = Map::new(MapOpts {
+        hasher: FixedState,
+        alloc,
+        capacity: Some(module.len()),
+    });
+    for (idx, mb) in module.iter().enumerate() {
+        pre_id_to_index.insert(mb.id, idx);
     }
+    let cha_imports = devirt_module_cha_and_pgo(
+        module.as_mut_slice(),
+        &pre_id_to_index,
+        external,
+        indirect,
+        opts.min_devirt_hit_percent,
+        alloc,
+    )?;
+    let cha_overlay = ChaBodiesOverlay {
+        id_to_index: &pre_id_to_index,
+        cha_imports: cha_imports.as_slice(),
+        external,
+    };
 
     // Phase 1: Bottom-up Tarjan SCC multi-function PGO inlining (reusing `lto_optimize_module`).
-    let mut lto = lto_optimize_module(module, external, weights, policy, alloc)?;
+    let mut lto = lto_optimize_module(module, &cha_overlay, weights, policy, alloc)?;
+
+    // Merge any CHA-synthesized `ImportedRef` entries into each `OptimizedBody::imported_refs`
+    // so downstream callers resolving `RefId`s see them identically to inline-imported refs.
+    for (idx, imps) in cha_imports.iter().enumerate() {
+        if !imps.is_empty()
+            && let Some(ob) = lto.bodies.get_mut(idx)
+        {
+            for &imp in imps.iter() {
+                if !ob.imported_refs.iter().any(|r| r.caller_ref == imp.caller_ref) {
+                    ob.imported_refs.push(imp);
+                }
+            }
+            ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+        }
+    }
 
     let mut id_to_index: Map<BodyId, usize, FixedState, A> = Map::new(MapOpts {
         hasher: FixedState,

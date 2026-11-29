@@ -699,7 +699,6 @@ dependencies = [
  "blaze-toolchain",
  "blaze-typeck",
  "blaze-unit-graph",
- "blaze-wasi",
  "blaze-watch",
  "blaze-world",
  "edition",
@@ -752,6 +751,16 @@ dependencies = [
  "blaze-comptime",
  "blaze-own",
  "blaze-roots",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-compute-quic"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-id",
+ "blaze-own",
  "blaze-sim",
 ]
 
@@ -1324,6 +1333,16 @@ name = "blaze-int"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-item-merkle"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-id",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-json"
 version = "0.0.0"
 dependencies = [
@@ -1650,6 +1669,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-native-macro"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-id",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-new"
 version = "0.0.0"
 dependencies = [
@@ -1760,12 +1789,10 @@ dependencies = [
  "blaze-toolchain",
  "blaze-typeck",
  "blaze-unit-graph",
- "blaze-wasi",
  "blaze-world",
  "edition",
  "libc",
  "tracing",
- "wasmtime",
 ]
 
 [[package]]
@@ -2503,13 +2530,6 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-unicode",
-]
-
-[[package]]
-name = "blaze-wasi"
-version = "0.0.0"
-dependencies = [
- "wasmtime",
 ]
 
 [[package]]
@@ -4896,42 +4916,6 @@ dependencies = [
  "anyhow",
  "termcolor",
  "wasmparser",
-]
-
-[[package]]
-name = "wasmtime"
-version = "50.0.1"
-dependencies = [
- "addr2line",
- "async-trait",
- "bitflags",
- "bumpalo",
- "cc",
- "futures",
- "libc",
- "log",
- "mach2",
- "memfd",
- "object 0.40.0",
- "once_cell",
- "postcard",
- "pulley-interpreter",
- "rustix",
- "serde",
- "serde_derive",
- "smallvec",
- "target-lexicon",
- "wasmparser",
- "wasmtime-environ",
- "wasmtime-internal-component-macro",
- "wasmtime-internal-core",
- "wasmtime-internal-cranelift",
- "wasmtime-internal-fiber",
- "wasmtime-internal-jit-debug",
- "wasmtime-internal-jit-icache-coherence",
- "wasmtime-internal-unwinder",
- "wasmtime-internal-versioned-export-macros",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1033,8 +1033,4 @@ fn hunk_matches_at<B: Allocator>(
     true
 }
 
-impl From<AllocFailure> for ApplyPatchError {
-    fn from(value: AllocFailure) -> Self {
-        ApplyPatchError::Alloc(value)
-    }
-}
+crate::enum_from!(ApplyPatchError { Alloc(AllocFailure) });

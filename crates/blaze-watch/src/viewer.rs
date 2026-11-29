@@ -240,11 +240,7 @@ impl fmt::Display for ViewerError {
 
 impl core::error::Error for ViewerError {}
 
-impl From<WindowError> for ViewerError {
-    fn from(error: WindowError) -> ViewerError {
-        ViewerError::Window(error)
-    }
-}
+crate::feed::enum_from!(ViewerError { Window(WindowError) });
 
 /// What the profile's history is asked (POST `/v1/history`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

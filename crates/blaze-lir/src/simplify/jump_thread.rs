@@ -40,6 +40,7 @@ use super::{
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{binary, compare, convert, iconst_value, mask, unary, wide_value},
+    cfg::CfgAnalysis,
     func::{MemAttrsRec, ParamFactsRec, SigId},
     op::{Field, Layout},
     verify,
@@ -87,15 +88,6 @@ fn set_at<T>(s: &mut [T], i: usize, val: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = val;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL
-        .iter()
-        .position(|&o| o == op)
-        .and_then(|i| u8::try_from(i).ok())
-        .unwrap_or(0)
 }
 
 /// Signed integer constant value of `inst` if it is a flagless scalar `iconst` / `iconst_wide`.
@@ -150,8 +142,7 @@ struct InEdge {
 
 /// Compact CFG, dominators, incoming plain edges, and instruction owners for one round.
 struct Cfg<A: Allocator> {
-    rpo: Vec<u32, A>,
-    idom: Vec<u32, A>,
+    inner: CfgAnalysis<A>,
     plain_only: Vec<bool, A>,
     /// `NONE` = 0 reachable preds; `p` = sole reachable pred `p`; `MULTI_PRED` = 2+ distinct preds.
     unique_pred: Vec<u32, A>,
@@ -166,59 +157,23 @@ impl<A: Allocator + Copy> Cfg<A> {
         let len = view.len();
 
         let mut owner = filled(len, NONE, &alloc);
-        let mut succ_start = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut succs: Vec<u32, A> = Vec::new_in(alloc);
         for b in 0..blocks {
             let b_u32 = to_u32(b);
-            let range = view.block(Block(b_u32));
-            for inst in range {
+            for inst in view.block(Block(b_u32)) {
                 set_at(&mut owner, inst, b_u32);
             }
-            succ_start.push(to_u32(succs.len()));
-            each(view, view.terminator(Block(b_u32)), |item| {
-                if let Item::Edge(edge) = item {
-                    succs.push(edge.block);
-                }
+        }
+
+        let inner = CfgAnalysis::build(view, alloc);
+        if !inner.dom_settled {
+            return Err(SimplifyError::Refused {
+                inst: 0,
+                what: "a block graph whose dominators did not settle in jump_thread",
             });
-        }
-        succ_start.push(to_u32(succs.len()));
-
-        // Iterative reverse postorder from block 0.
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut seen = filled(blocks, false, &alloc);
-        let mut stack: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, at(&succ_start, 0, 0)));
-        }
-        while let Some(top) = stack.last_mut() {
-            let (b, next) = *top;
-            let b_idx = to_idx(b);
-            let end = at(&succ_start, b_idx + 1, 0);
-            if next < end {
-                top.1 = next + 1;
-                let s = at(&succs, to_idx(next), 0);
-                let s_idx = to_idx(s);
-                if !at(&seen, s_idx, true) {
-                    set_at(&mut seen, s_idx, true);
-                    stack.push((s, at(&succ_start, s_idx, 0)));
-                }
-            } else {
-                post.push(b);
-                stack.pop();
-            }
-        }
-        let mut rpo = Vec::with_capacity_in(post.len(), alloc);
-        rpo.extend_from_slice(&post);
-        rpo.reverse();
-
-        let mut rpo_order = filled(blocks, NONE, &alloc);
-        for (idx, &b) in rpo.iter().enumerate() {
-            set_at(&mut rpo_order, to_idx(b), to_u32(idx));
         }
 
         // Collect `plain_only` across ALL blocks (including unreachable ones, since `verify` checks
-        // non-plain edges on every block), and reachable predecessor / incoming plain edge lists.
+        // non-plain edges on every block), and reachable incoming plain edge lists.
         let mut plain_only = filled(blocks, true, &alloc);
         set_at(&mut plain_only, 0, false);
         for b in 0..blocks {
@@ -231,48 +186,28 @@ impl<A: Allocator + Copy> Cfg<A> {
         }
 
         let mut unique_pred = filled(blocks, NONE, &alloc);
-        let mut pred_pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        let mut in_counts = filled(blocks + 1, 0u32, &alloc);
+        for b in 0..blocks {
+            let ps = inner.preds(to_u32(b));
+            let val = match ps {
+                [] => NONE,
+                [p] => *p,
+                _ => MULTI_PRED,
+            };
+            set_at(&mut unique_pred, b, val);
+        }
 
-        for &b in rpo.iter() {
+        let mut in_counts = filled(blocks + 1, 0u32, &alloc);
+        for &b in inner.rpo.iter() {
             let term = view.terminator(Block(b));
             each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let to = to_idx(edge.block);
-                    pred_pairs.push((edge.block, b));
-                    let cur_u = at(&unique_pred, to, NONE);
-                    if cur_u == NONE {
-                        set_at(&mut unique_pred, to, b);
-                    } else if cur_u != b {
-                        set_at(&mut unique_pred, to, MULTI_PRED);
-                    }
-                    if edge.args.is_some() {
-                        if let Some(c) = in_counts.get_mut(to + 1) {
-                            *c += 1;
-                        }
+                if let Item::Edge(edge) = item
+                    && edge.args.is_some()
+                {
+                    if let Some(c) = in_counts.get_mut(to_idx(edge.block) + 1) {
+                        *c += 1;
                     }
                 }
             });
-        }
-
-        // Build reachable predecessor CSR for dominators.
-        pred_pairs.sort_unstable();
-        pred_pairs.dedup();
-        let mut pred_start = filled(blocks + 1, 0u32, &alloc);
-        for &(to, _) in pred_pairs.iter() {
-            if let Some(c) = pred_start.get_mut(to_idx(to) + 1) {
-                *c += 1;
-            }
-        }
-        for b in 0..blocks {
-            let prev = at(&pred_start, b, 0);
-            if let Some(cur) = pred_start.get_mut(b + 1) {
-                *cur += prev;
-            }
-        }
-        let mut preds: Vec<u32, A> = Vec::with_capacity_in(pred_pairs.len(), alloc);
-        for &(_, from) in pred_pairs.iter() {
-            preds.push(from);
         }
 
         // Build plain incoming edge CSR.
@@ -287,7 +222,7 @@ impl<A: Allocator + Copy> Cfg<A> {
         let mut in_fill = filled(blocks, 0u32, &alloc);
         let dummy_edge = InEdge { pred: 0, ordinal: NONE, args_start: 0, args_len: 0 };
         let mut in_edges = filled(total_in, dummy_edge, &alloc);
-        for &b in rpo.iter() {
+        for &b in inner.rpo.iter() {
             let term = view.terminator(Block(b));
             each(view, term, |item| {
                 if let Item::Edge(Edge { block: target, args: Some((args_start, args_len)), ordinal }) = item {
@@ -301,54 +236,12 @@ impl<A: Allocator + Copy> Cfg<A> {
             });
         }
 
-        // Iterative Cooper-Harvey-Kennedy dominators.
-        let mut idom = filled(blocks, NONE, &alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        let mut settled = false;
-        let max_dom_iters = blocks.saturating_mul(2).saturating_add(2);
-        for _ in 0..max_dom_iters {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let b_idx = to_idx(b);
-                let p_s = to_idx(at(&pred_start, b_idx, 0));
-                let p_e = to_idx(at(&pred_start, b_idx + 1, 0));
-                let mut new_idom = NONE;
-                if let Some(slice) = preds.get(p_s..p_e) {
-                    for &p in slice {
-                        if at(&idom, to_idx(p), NONE) == NONE {
-                            continue;
-                        }
-                        new_idom = match new_idom {
-                            NONE => p,
-                            cur => intersect_dom(&idom, &rpo_order, p, cur),
-                        };
-                    }
-                }
-                if new_idom != at(&idom, b_idx, NONE) {
-                    set_at(&mut idom, b_idx, new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                settled = true;
-                break;
-            }
-        }
-        if !settled {
-            return Err(SimplifyError::Refused {
-                inst: 0,
-                what: "a block graph whose dominators did not settle in jump_thread",
-            });
-        }
-
-        Ok(Self { rpo, idom, plain_only, unique_pred, in_start, in_edges, owner })
+        Ok(Self { inner, plain_only, unique_pred, in_start, in_edges, owner })
     }
 
     #[inline]
     fn reachable(&self, b: u32) -> bool {
-        at(&self.idom, to_idx(b), NONE) != NONE
+        self.inner.is_reachable(b)
     }
 
     fn incoming_of(&self, b: u32) -> &[InEdge] {
@@ -358,39 +251,11 @@ impl<A: Allocator + Copy> Cfg<A> {
         self.in_edges.get(s..e).unwrap_or(&[])
     }
 
-    /// Whether `anc` dominates `b` (including `anc == b`).
-    fn is_dom(&self, mut b: u32, anc: u32) -> bool {
-        if !self.reachable(b) || !self.reachable(anc) {
-            return false;
-        }
-        let limit = self.idom.len().saturating_add(1);
-        for _ in 0..limit {
-            if b == anc {
-                return true;
-            }
-            let parent = at(&self.idom, to_idx(b), NONE);
-            if parent == NONE || parent == b {
-                return false;
-            }
-            b = parent;
-        }
-        false
+    /// O(1) dominance check: whether `anc` dominates `b` (including `anc == b`).
+    #[inline]
+    fn is_dom(&self, b: u32, anc: u32) -> bool {
+        self.inner.dominates(anc, b)
     }
-}
-
-fn intersect_dom(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    let limit = idom.len().saturating_mul(2).saturating_add(2);
-    for _ in 0..limit {
-        if a == b {
-            return a;
-        }
-        if at(order, to_idx(a), 0) > at(order, to_idx(b), 0) {
-            a = at(idom, to_idx(a), a);
-        } else {
-            b = at(idom, to_idx(b), b);
-        }
-    }
-    a
 }
 
 /// CSR mapping each instruction `v` to every reachable block `b != owner[v]` that uses `v`.
@@ -403,7 +268,7 @@ impl<A: Allocator + Copy> CrossUses<A> {
     fn build(view: &View<'_>, cfg: &Cfg<A>, alloc: A) -> Self {
         let len = view.len();
         let mut pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        for &b in cfg.rpo.iter() {
+        for &b in cfg.inner.rpo.iter() {
             for inst in view.block(Block(b)) {
                 each(view, inst, |item| match item {
                     Item::Value(v) => {
@@ -1022,7 +887,7 @@ fn collect_dom_edge_facts<A: Allocator + Copy>(
                 }
             }
         }
-        let parent = at(&cfg.idom, to_idx(cur), NONE);
+        let parent = at(&cfg.inner.idom, to_idx(cur), NONE);
         if parent == NONE || parent == cur {
             break;
         }
@@ -1591,7 +1456,7 @@ fn find_backedge_ptr_end_guard<A: Allocator + Copy>(
                 }
             }
         }
-        let parent = at(&cfg.idom, to_idx(cur), NONE);
+        let parent = at(&cfg.inner.idom, to_idx(cur), NONE);
         if parent == NONE || parent == cur {
             break;
         }
@@ -1642,7 +1507,7 @@ fn find_entry_ptr_end_guard<A: Allocator + Copy>(
                 }
             }
         }
-        let parent = at(&cfg.idom, to_idx(cur), NONE);
+        let parent = at(&cfg.inner.idom, to_idx(cur), NONE);
         if parent == NONE || parent == cur {
             break;
         }
@@ -1971,7 +1836,7 @@ fn compute_global_vals<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc
     }
 
     // Optimistically seed non-entry `plain_only` `ptr` block parameters as `PtrNonNull`.
-    for &b in cfg.rpo.iter().skip(1) {
+    for &b in cfg.inner.rpo.iter().skip(1) {
         if !at(&cfg.plain_only, to_idx(b), false) {
             continue;
         }
@@ -1992,7 +1857,7 @@ fn compute_global_vals<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc
         // Phase A: evaluate body instructions in RPO using current param facts BEFORE demoting
         // params so loop back-edge values (`p_next = ptr_add p, 8`) are computed before `hdr(p)`
         // checks its incoming back-edge!
-        for &b in cfg.rpo.iter() {
+        for &b in cfg.inner.rpo.iter() {
             let params = view.params(Block(b));
             let range = view.block(Block(b));
             for inst in params.end..range.end {
@@ -2097,7 +1962,7 @@ fn compute_global_vals<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc
 
         // Phase B: verify optimistically seeded non-entry `ptr` block parameters against all
         // reachable incoming edges, monotonically demoting any param with a non-proven argument.
-        for &b in cfg.rpo.iter().skip(1) {
+        for &b in cfg.inner.rpo.iter().skip(1) {
             if !at(&cfg.plain_only, to_idx(b), false) {
                 continue;
             }
@@ -2139,7 +2004,7 @@ fn compute_global_vals<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc
     // If the optimistic fixed point did not converge within the bound, drop optimistic param facts
     // and any values that could depend on them, keeping only locally sound base facts.
     if !converged {
-        for &b in cfg.rpo.iter() {
+        for &b in cfg.inner.rpo.iter() {
             let params = view.params(Block(b));
             if b != 0 {
                 for inst in params.start..params.end {
@@ -2524,12 +2389,12 @@ fn rewrite_two_valued_switches<A: Allocator + Copy>(
             let extra_start = to_u32(func.extra.len());
             if rew.is_jump {
                 push_target_slice(view, rew.target_t, &mut func);
-                func.ops.push(op_byte(Op::Jump));
+                func.ops.push(Op::Jump.to_byte());
             } else {
                 func.extra.push(rew.cond);
                 push_target_slice(view, rew.target_t, &mut func);
                 push_target_slice(view, rew.target_f, &mut func);
-                func.ops.push(op_byte(Op::Br));
+                func.ops.push(Op::Br.to_byte());
             }
             func.flags.push(Flags::NONE.bits());
             func.tys.push(Ty::NONE.0);
@@ -2672,245 +2537,269 @@ fn is_hoistable_const(view: &View<'_>, inst: usize) -> bool {
     }
 }
 
-/// One reachable incoming edge in the post-threading CFG `G'`.
+/// One reachable incoming edge in the local post-threading quotient CFG `Q`.
 #[derive(Clone, Copy, Debug)]
 struct PostInEdge {
     pred: u32,
     is_threaded: bool,
 }
 
-/// Post-threading CFG `G'` for a single candidate block `m_block`: immediate dominators,
-/// reachable incoming edges (tagged threaded vs normal), and dominance frontiers.
+/// Reusable round-level scratch buffers for building local `OldDom(m_block)` quotient CFGs
+/// in `O(|OldDom(m_block)|)` without per-candidate `O(blocks)` allocations or clears.
+struct PostScratch<A: Allocator> {
+    /// Maps global block id -> local node id (`1..=d_len`) in `OldDom(m_block)`, or `NONE`.
+    block_to_local: Vec<u32, A>,
+    /// `local_to_block[0] = NONE` (virtual `ROOT` contracting `V_reach(G) \ OldDom(m_block)`),
+    /// `local_to_block[1] = m_block`, `local_to_block[2..]` = remaining blocks in `OldDom(m_block)`.
+    local_to_block: Vec<u32, A>,
+    /// Reusable DFS stack for enumerating `OldDom(m_block)` from `cfg.inner.dom_children`.
+    dom_stack: Vec<u32, A>,
+}
+
+impl<A: Allocator + Copy> PostScratch<A> {
+    fn new(blocks: usize, alloc: A) -> Self {
+        Self {
+            block_to_local: filled(blocks, NONE, &alloc),
+            local_to_block: Vec::new_in(alloc),
+            dom_stack: Vec::new_in(alloc),
+        }
+    }
+
+    fn clear_locals(&mut self) {
+        for &b in self.local_to_block.iter().skip(1) {
+            set_at(&mut self.block_to_local, to_idx(b), NONE);
+        }
+        self.local_to_block.clear();
+        self.dom_stack.clear();
+    }
+}
+
+/// Local quotient post-threading CFG `Q` restricted to `D = OldDom(m_block)` plus a virtual root
+/// node `0` contracting all reachable blocks outside `D` (`local_id 1` = `m_block`).
+///
+/// Because every block outside `D` remains reachable in `G'` without entering `D`, reachability,
+/// immediate dominators inside `D`, and dominance frontiers restricted to `D` in `Q` are 100%
+/// isomorphic to the full-function post-threading CFG `G'`, computed in `O(|D| + |E(D)| + |T|)`.
 struct PostCfg<A: Allocator> {
-    idom: Vec<u32, A>,
+    cfg: CfgAnalysis<A>,
     in_start: Vec<u32, A>,
     in_edges: Vec<PostInEdge, A>,
+    df_built: bool,
     df_start: Vec<u32, A>,
     df_blocks: Vec<u32, A>,
 }
 
 impl<A: Allocator + Copy> PostCfg<A> {
-    fn build(view: &View<'_>, threaded: &[ThreadedEdge], alloc: A) -> Option<Self> {
-        let blocks = view.blocks();
-        let mut succ_start = Vec::with_capacity_in(blocks + 1, alloc);
+    /// Builds `Q` on `D = OldDom(m_block)` (pre-populated in `scratch`), with `threaded` sorted by
+    /// `(pred, ordinal)` for `O(log |threaded|)` lookup. Dominance frontiers are computed lazily
+    /// only when a parameter of `m_block` actually requires SSA promotion.
+    fn build_dom_subgraph(
+        view: &View<'_>,
+        cfg: &Cfg<A>,
+        m_block: u32,
+        threaded: &[ThreadedEdge],
+        scratch: &PostScratch<A>,
+        alloc: A,
+    ) -> Option<Self> {
+        let q_nodes = scratch.local_to_block.len();
+        let mut succ_start = Vec::with_capacity_in(q_nodes + 1, alloc);
         let mut succs: Vec<(u32, bool), A> = Vec::new_in(alloc);
-        for b in 0..blocks {
-            let b_u32 = to_u32(b);
+
+        // Local node 0 (`ROOT`): edges entering `D` from reachable blocks outside `D`.
+        succ_start.push(0);
+        let mut root_reaches_m = false;
+        for &ie in cfg.incoming_of(m_block) {
+            if at(&scratch.block_to_local, to_idx(ie.pred), NONE) == NONE
+                && threaded.binary_search_by_key(&(ie.pred, ie.ordinal), |e| (e.pred, e.ordinal)).is_err()
+            {
+                root_reaches_m = true;
+                break;
+            }
+        }
+        if !root_reaches_m {
+            for &p in cfg.inner.preds(m_block) {
+                if at(&scratch.block_to_local, to_idx(p), NONE) == NONE {
+                    let op = view.op(view.terminator(Block(p)));
+                    if !matches!(op, Op::Jump | Op::Br | Op::Switch) {
+                        root_reaches_m = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if root_reaches_m {
+            succs.push((1u32, false));
+        }
+        for te in threaded.iter() {
+            if at(&scratch.block_to_local, to_idx(te.pred), NONE) == NONE {
+                let to_local = at(&scratch.block_to_local, to_idx(te.target.block), NONE);
+                if to_local != NONE {
+                    succs.push((to_local, true));
+                }
+            }
+        }
+
+        // Local nodes `1..q_nodes`: blocks inside `D = OldDom(m_block)`.
+        for local_id in 1..q_nodes {
+            let b_u32 = at(&scratch.local_to_block, local_id, NONE);
             succ_start.push(to_u32(succs.len()));
             each(view, view.terminator(Block(b_u32)), |item| {
                 if let Item::Edge(edge) = item {
-                    if edge.args.is_some() {
-                        if let Some(te) = threaded.iter().find(|e| e.pred == b_u32 && e.ordinal == edge.ordinal) {
-                            succs.push((te.target.block, true));
+                    if edge.block == m_block && edge.args.is_some() {
+                        if let Ok(idx) =
+                            threaded.binary_search_by_key(&(b_u32, edge.ordinal), |e| (e.pred, e.ordinal))
+                            && let Some(te) = threaded.get(idx)
+                        {
+                            let to_local = at(&scratch.block_to_local, to_idx(te.target.block), NONE);
+                            if to_local != NONE {
+                                succs.push((to_local, true));
+                            }
                             return;
                         }
                     }
-                    succs.push((edge.block, false));
+                    let to_local = at(&scratch.block_to_local, to_idx(edge.block), NONE);
+                    if to_local != NONE {
+                        succs.push((to_local, false));
+                    }
                 }
             });
         }
         succ_start.push(to_u32(succs.len()));
 
-        // Iterative reverse postorder from block 0 in `G'`.
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut seen = filled(blocks, false, &alloc);
-        let mut stack: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, at(&succ_start, 0, 0)));
-        }
-        while let Some(top) = stack.last_mut() {
-            let (b, next) = *top;
-            let b_idx = to_idx(b);
-            let end = at(&succ_start, b_idx + 1, 0);
-            if next < end {
-                top.1 = next + 1;
-                let s = at(&succs, to_idx(next), (0, false)).0;
-                let s_idx = to_idx(s);
-                if !at(&seen, s_idx, true) {
-                    set_at(&mut seen, s_idx, true);
-                    stack.push((s, at(&succ_start, s_idx, 0)));
-                }
-            } else {
-                post.push(b);
-                stack.pop();
-            }
-        }
-        let mut rpo = Vec::with_capacity_in(post.len(), alloc);
-        rpo.extend_from_slice(&post);
-        rpo.reverse();
-
-        let mut rpo_order = filled(blocks, NONE, &alloc);
-        for (idx, &b) in rpo.iter().enumerate() {
-            set_at(&mut rpo_order, to_idx(b), to_u32(idx));
-        }
-
-        // Collect reachable predecessor pairs (for idom/DF) and tagged incoming edges (for Need).
-        let mut pred_pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        let mut in_counts = filled(blocks + 1, 0u32, &alloc);
-        for &b in rpo.iter() {
-            let b_idx = to_idx(b);
-            let s_s = to_idx(at(&succ_start, b_idx, 0));
-            let s_e = to_idx(at(&succ_start, b_idx + 1, 0));
-            if let Some(slice) = succs.get(s_s..s_e) {
-                for &(to, _) in slice {
-                    pred_pairs.push((to, b));
-                    if let Some(c) = in_counts.get_mut(to_idx(to) + 1) {
-                        *c += 1;
+        let post_cfg = CfgAnalysis::build_from_edges(
+            q_nodes,
+            0,
+            |u_local, emit| {
+                let ui = to_idx(u_local);
+                let s_s = to_idx(at(&succ_start, ui, 0));
+                let s_e = to_idx(at(&succ_start, ui + 1, 0));
+                if let Some(slice) = succs.get(s_s..s_e) {
+                    for &(to_local, _) in slice {
+                        emit(to_local);
                     }
                 }
-            }
-        }
-
-        // Deduplicated reachable predecessor CSR.
-        pred_pairs.sort_unstable();
-        pred_pairs.dedup();
-        let mut pred_start = filled(blocks + 1, 0u32, &alloc);
-        for &(to, _) in pred_pairs.iter() {
-            if let Some(c) = pred_start.get_mut(to_idx(to) + 1) {
-                *c += 1;
-            }
-        }
-        for b in 0..blocks {
-            let prev = at(&pred_start, b, 0);
-            if let Some(cur) = pred_start.get_mut(b + 1) {
-                *cur += prev;
-            }
-        }
-        let mut preds: Vec<u32, A> = Vec::with_capacity_in(pred_pairs.len(), alloc);
-        for &(_, from) in pred_pairs.iter() {
-            preds.push(from);
-        }
-
-        // Tagged reachable incoming edge CSR (preserving parallel threaded + normal edges).
-        for b in 0..blocks {
-            let prev = at(&in_counts, b, 0);
-            if let Some(cur) = in_counts.get_mut(b + 1) {
-                *cur += prev;
-            }
-        }
-        let in_start = in_counts;
-        let total_in = to_idx(at(&in_start, blocks, 0));
-        let mut in_fill = filled(blocks, 0u32, &alloc);
-        let mut in_edges = filled(total_in, PostInEdge { pred: 0, is_threaded: false }, &alloc);
-        for &b in rpo.iter() {
-            let b_idx = to_idx(b);
-            let s_s = to_idx(at(&succ_start, b_idx, 0));
-            let s_e = to_idx(at(&succ_start, b_idx + 1, 0));
-            if let Some(slice) = succs.get(s_s..s_e) {
-                for &(to, is_threaded) in slice {
-                    let to_idx_v = to_idx(to);
-                    let pos = to_idx(at(&in_start, to_idx_v, 0)) + to_idx(at(&in_fill, to_idx_v, 0));
-                    set_at(&mut in_edges, pos, PostInEdge { pred: b, is_threaded });
-                    if let Some(f) = in_fill.get_mut(to_idx_v) {
-                        *f += 1;
-                    }
-                }
-            }
-        }
-
-        // Iterative Cooper-Harvey-Kennedy dominators on `G'`.
-        let mut idom = filled(blocks, NONE, &alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        let mut settled = false;
-        let max_dom_iters = blocks.saturating_mul(2).saturating_add(2);
-        for _ in 0..max_dom_iters {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let b_idx = to_idx(b);
-                let p_s = to_idx(at(&pred_start, b_idx, 0));
-                let p_e = to_idx(at(&pred_start, b_idx + 1, 0));
-                let mut new_idom = NONE;
-                if let Some(slice) = preds.get(p_s..p_e) {
-                    for &p in slice {
-                        if at(&idom, to_idx(p), NONE) == NONE {
-                            continue;
-                        }
-                        new_idom = match new_idom {
-                            NONE => p,
-                            cur => intersect_dom(&idom, &rpo_order, p, cur),
-                        };
-                    }
-                }
-                if new_idom != at(&idom, b_idx, NONE) {
-                    set_at(&mut idom, b_idx, new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                settled = true;
-                break;
-            }
-        }
-        if !settled {
+            },
+            alloc,
+        );
+        if !post_cfg.dom_settled {
             return None;
         }
 
-        // Dominance frontiers `DF'(b)` via Cooper-Harvey-Kennedy.
+        // Tagged reachable incoming edge CSR on `Q` (preserving parallel threaded + normal edges).
+        let mut in_counts = filled(q_nodes + 1, 0u32, &alloc);
+        for &u_local in post_cfg.rpo.iter() {
+            let ui = to_idx(u_local);
+            let s_s = to_idx(at(&succ_start, ui, 0));
+            let s_e = to_idx(at(&succ_start, ui + 1, 0));
+            if let Some(slice) = succs.get(s_s..s_e) {
+                for &(to_local, _) in slice {
+                    if let Some(c) = in_counts.get_mut(to_idx(to_local) + 1) {
+                        *c = c.saturating_add(1);
+                    }
+                }
+            }
+        }
+        for i in 0..q_nodes {
+            let prev = at(&in_counts, i, 0);
+            if let Some(cur) = in_counts.get_mut(i + 1) {
+                *cur = cur.saturating_add(prev);
+            }
+        }
+        let in_start = in_counts;
+        let total_in = to_idx(at(&in_start, q_nodes, 0));
+        let mut in_fill = filled(q_nodes, 0u32, &alloc);
+        let mut in_edges = filled(total_in, PostInEdge { pred: 0, is_threaded: false }, &alloc);
+        for &u_local in post_cfg.rpo.iter() {
+            let ui = to_idx(u_local);
+            let s_s = to_idx(at(&succ_start, ui, 0));
+            let s_e = to_idx(at(&succ_start, ui + 1, 0));
+            if let Some(slice) = succs.get(s_s..s_e) {
+                for &(to_local, is_threaded) in slice {
+                    let ti = to_idx(to_local);
+                    let pos = to_idx(at(&in_start, ti, 0)) + to_idx(at(&in_fill, ti, 0));
+                    set_at(&mut in_edges, pos, PostInEdge { pred: u_local, is_threaded });
+                    if let Some(f) = in_fill.get_mut(ti) {
+                        *f = f.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            cfg: post_cfg,
+            in_start,
+            in_edges,
+            df_built: false,
+            df_start: Vec::new_in(alloc),
+            df_blocks: Vec::new_in(alloc),
+        })
+    }
+
+    /// Lazily computes Cooper-Harvey-Kennedy dominance frontiers `DF'(b)` on `Q` once per candidate.
+    fn ensure_df(&mut self, alloc: A) {
+        if self.df_built {
+            return;
+        }
+        self.df_built = true;
+        let q_nodes = self.cfg.blocks;
         let mut df_pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        for &b in rpo.iter() {
-            let b_idx = to_idx(b);
-            let p_s = to_idx(at(&pred_start, b_idx, 0));
-            let p_e = to_idx(at(&pred_start, b_idx + 1, 0));
-            if p_e.saturating_sub(p_s) < 2 {
+        for &b_local in self.cfg.rpo.iter() {
+            let ps = self.cfg.preds(b_local);
+            if ps.len() < 2 {
                 continue;
             }
-            let b_idom = at(&idom, b_idx, NONE);
-            if let Some(slice) = preds.get(p_s..p_e) {
-                for &p in slice {
-                    let mut runner = p;
-                    for _ in 0..=blocks {
-                        if runner == b_idom || runner == NONE {
-                            break;
-                        }
-                        df_pairs.push((runner, b));
-                        let parent = at(&idom, to_idx(runner), NONE);
-                        if parent == runner {
-                            break;
-                        }
-                        runner = parent;
+            let b_idom = self.cfg.idom(b_local);
+            for &p_local in ps {
+                let mut runner = p_local;
+                for _ in 0..=q_nodes {
+                    if runner == b_idom || runner == NONE {
+                        break;
                     }
+                    df_pairs.push((runner, b_local));
+                    let parent = self.cfg.idom(runner);
+                    if parent == runner {
+                        break;
+                    }
+                    runner = parent;
                 }
             }
         }
         df_pairs.sort_unstable();
         df_pairs.dedup();
-        let mut df_start = filled(blocks + 1, 0u32, &alloc);
+        let mut df_start = filled(q_nodes + 1, 0u32, &alloc);
         for &(runner, _) in df_pairs.iter() {
             if let Some(c) = df_start.get_mut(to_idx(runner) + 1) {
-                *c += 1;
+                *c = c.saturating_add(1);
             }
         }
-        for b in 0..blocks {
-            let prev = at(&df_start, b, 0);
-            if let Some(cur) = df_start.get_mut(b + 1) {
-                *cur += prev;
+        for i in 0..q_nodes {
+            let prev = at(&df_start, i, 0);
+            if let Some(cur) = df_start.get_mut(i + 1) {
+                *cur = cur.saturating_add(prev);
             }
         }
         let mut df_blocks: Vec<u32, A> = Vec::with_capacity_in(df_pairs.len(), alloc);
         for &(_, target) in df_pairs.iter() {
             df_blocks.push(target);
         }
-
-        Some(Self { idom, in_start, in_edges, df_start, df_blocks })
+        self.df_start = df_start;
+        self.df_blocks = df_blocks;
     }
 
     #[inline]
-    fn reachable(&self, b: u32) -> bool {
-        at(&self.idom, to_idx(b), NONE) != NONE
+    fn reachable(&self, local_id: u32) -> bool {
+        self.cfg.is_reachable(local_id)
     }
 
-    fn incoming_of(&self, b: u32) -> &[PostInEdge] {
-        let idx = to_idx(b);
+    fn incoming_of(&self, local_id: u32) -> &[PostInEdge] {
+        let idx = to_idx(local_id);
         let s = to_idx(at(&self.in_start, idx, 0));
         let e = to_idx(at(&self.in_start, idx + 1, 0));
         self.in_edges.get(s..e).unwrap_or(&[])
     }
 
-    fn df_of(&self, b: u32) -> &[u32] {
-        let idx = to_idx(b);
+    fn df_of(&self, local_id: u32) -> &[u32] {
+        let idx = to_idx(local_id);
         let s = to_idx(at(&self.df_start, idx, 0));
         let e = to_idx(at(&self.df_start, idx + 1, 0));
         self.df_blocks.get(s..e).unwrap_or(&[])
@@ -2943,14 +2832,22 @@ struct BlockPlan<A: Allocator> {
 }
 
 /// Plans threading for candidate block `m_block`, checking pureness and reconstructing SSA via
-/// iterated dominance frontiers on the post-threading CFG for externally used parameters of `M`.
+/// iterated dominance frontiers on the local `OldDom(m_block)` quotient post-threading CFG for
+/// externally used parameters of `M`.
+///
+/// When `allow_promotions` is `false` (another block already contributed edges to the current
+/// round), any block that requires hoisting or cross-block SSA reconstruction is skipped
+/// immediately without building `PostCfg`.
+#[allow(clippy::too_many_arguments)]
 fn plan_block_threading<A: Allocator + Copy>(
     view: &View<'_>,
     cfg: &Cfg<A>,
     cross: &CrossUses<A>,
     global_vals: &[EvalVal],
     m_block: u32,
+    allow_promotions: bool,
     local_buf: &mut Vec<EvalVal, A>,
+    post_scratch: &mut PostScratch<A>,
     alloc: A,
 ) -> Option<BlockPlan<A>> {
     if m_block == 0 || !cfg.reachable(m_block) || view.block_kind(Block(m_block)).is_landing() {
@@ -3023,7 +2920,13 @@ fn plan_block_threading<A: Allocator + Copy>(
         return None;
     }
 
-    // Fast path: if no instruction or parameter of `M` is used outside `M`, zero SSA
+    // If forwarding arguments already require hoisting constants into entry block `0`, this block
+    // must run in its own round (`allow_promotions == true`).
+    if !allow_promotions && !hoisted.is_empty() {
+        return None;
+    }
+
+    // Fast path 1: if no instruction or parameter of `M` is used outside `M`, zero SSA
     // reconstruction is needed.
     let mut any_ext = false;
     for inst in range.start..term {
@@ -3032,7 +2935,12 @@ fn plan_block_threading<A: Allocator + Copy>(
             break;
         }
     }
-    if !any_ext {
+    // Fast path 2: every external use of `M` lies strictly inside `OldDom(M)`, so if NO threaded
+    // edge targets a block inside `OldDom(M)`, no threaded edge can enter `Need(inst)` and zero
+    // SSA reconstruction is needed.
+    let any_threaded_into_dom =
+        any_ext && threaded.iter().any(|te| cfg.is_dom(te.target.block, m_block));
+    if !any_ext || !any_threaded_into_dom {
         hoisted.sort_unstable();
         hoisted.dedup();
         return Some(BlockPlan {
@@ -3044,110 +2952,223 @@ fn plan_block_threading<A: Allocator + Copy>(
         });
     }
 
-    // Build the post-threading CFG `G'` and reconstruct SSA for every value of `M` whose
-    // reachable external uses can be reached past a threaded edge.
-    let post = PostCfg::build(view, &threaded, alloc)?;
-    let blocks = view.blocks();
-    let mut in_need = filled(blocks, false, &alloc);
+    // Guard before building `PostCfg`: when earlier blocks already populated `round_edges`, defer
+    // blocks with cross-block uses into `OldDom(M)` to the next round instead of building `PostCfg`
+    // and discarding the result.
+    if !allow_promotions {
+        return None;
+    }
+
+    // Cheap O(|cross| * |ext_targets|) preconditions before constructing `PostCfg`:
+    // any threaded edge from outside `OldDom(M)` targeting `s` inside `OldDom(M)` stays
+    // unconditionally reachable in `G'`, and every `ub` dominated by `s` in `G` is guaranteed to
+    // have `s` in `Need(inst)` with a reachable threaded incoming edge.
+    let mut ext_threaded_targets: Vec<u32, A> = Vec::new_in(alloc);
+    for te in threaded.iter() {
+        if cfg.is_dom(te.target.block, m_block) && !cfg.is_dom(te.pred, m_block) {
+            ext_threaded_targets.push(te.target.block);
+        }
+    }
+    ext_threaded_targets.sort_unstable();
+    ext_threaded_targets.dedup();
+    if !ext_threaded_targets.is_empty() {
+        for inst in params.end..term {
+            if is_hoistable_const(view, inst) {
+                continue;
+            }
+            for &ub in cross.of(inst) {
+                for &s in ext_threaded_targets.iter() {
+                    if cfg.is_dom(ub, s) {
+                        return None;
+                    }
+                }
+            }
+        }
+        for inst in params.start..params.end {
+            for &ub in cross.of(inst) {
+                for &s in ext_threaded_targets.iter() {
+                    if cfg.is_dom(ub, s)
+                        && (s == 0
+                            || s == m_block
+                            || !at(&cfg.plain_only, to_idx(s), false)
+                            || view.block_kind(Block(s)).is_landing())
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Populate `post_scratch` with `D = OldDom(m_block)` in `O(|D|)` and always clear `block_to_local`
+    // in `O(|D|)` on exit regardless of whether planning succeeds or fails.
+    post_scratch.local_to_block.clear();
+    post_scratch.local_to_block.push(NONE);
+    post_scratch.dom_stack.clear();
+    post_scratch.dom_stack.push(m_block);
+    while let Some(b) = post_scratch.dom_stack.pop() {
+        let local_id = to_u32(post_scratch.local_to_block.len());
+        set_at(&mut post_scratch.block_to_local, to_idx(b), local_id);
+        post_scratch.local_to_block.push(b);
+        for &child in cfg.inner.dom_children(b) {
+            post_scratch.dom_stack.push(child);
+        }
+    }
+
+    threaded.sort_unstable_by_key(|e| (e.pred, e.ordinal));
+    let plan = plan_block_with_dom_post(
+        view,
+        cfg,
+        cross,
+        m_block,
+        params,
+        term,
+        threaded,
+        hoisted,
+        post_scratch,
+        alloc,
+    );
+    post_scratch.clear_locals();
+    plan
+}
+
+/// Completes SSA reconstruction for candidate `m_block` using the local quotient CFG `Q` over
+/// `D = OldDom(m_block)` stored in `scratch`.
+#[allow(clippy::too_many_arguments)]
+fn plan_block_with_dom_post<A: Allocator + Copy>(
+    view: &View<'_>,
+    cfg: &Cfg<A>,
+    cross: &CrossUses<A>,
+    m_block: u32,
+    params: core::ops::Range<usize>,
+    term: usize,
+    threaded: Vec<ThreadedEdge, A>,
+    mut hoisted: Vec<u32, A>,
+    scratch: &PostScratch<A>,
+    alloc: A,
+) -> Option<BlockPlan<A>> {
+    let mut post = PostCfg::build_dom_subgraph(view, cfg, m_block, &threaded, scratch, alloc)?;
+    let q_nodes = scratch.local_to_block.len();
+    let m_local: u32 = 1;
+
+    let mut in_need = filled(q_nodes, false, &alloc);
     let mut need_list: Vec<u32, A> = Vec::new_in(alloc);
-    let mut in_phi = filled(blocks, false, &alloc);
+    let mut in_phi = filled(q_nodes, false, &alloc);
     let mut phi_list: Vec<u32, A> = Vec::new_in(alloc);
     let mut phi_work: Vec<u32, A> = Vec::new_in(alloc);
     let mut promotions: Vec<Promotion, A> = Vec::new_in(alloc);
 
-    for inst in range.start..term {
-        let ext_blocks = cross.of(inst);
-        if ext_blocks.is_empty() {
-            continue;
-        }
-
-        // Clear previous iteration's scratch markers in O(|Need| + |Phi|).
-        for &b in need_list.iter() {
-            set_at(&mut in_need, to_idx(b), false);
+    // Helper closure for computing `Need(inst)` in local `Q` indices and checking whether any
+    // reachable threaded edge enters `Need(inst)`.
+    let collect_need = |ext_blocks: &[u32],
+                        post: &PostCfg<A>,
+                        in_need: &mut [bool],
+                        need_list: &mut Vec<u32, A>|
+     -> bool {
+        for &b_local in need_list.iter() {
+            set_at(in_need, to_idx(b_local), false);
         }
         need_list.clear();
-        for &b in phi_list.iter() {
-            set_at(&mut in_phi, to_idx(b), false);
-        }
-        phi_list.clear();
 
-        // Walk backwards in `G'` from every reachable external use along non-threaded edges
-        // without crossing `m_block` to collect the exact region `Need(inst)` inside `OldDom(M)`.
         for &ub in ext_blocks {
-            if post.reachable(ub) && !at(&in_need, to_idx(ub), true) {
-                set_at(&mut in_need, to_idx(ub), true);
-                need_list.push(ub);
+            let u_local = at(&scratch.block_to_local, to_idx(ub), NONE);
+            if u_local != NONE && post.reachable(u_local) && !at(in_need, to_idx(u_local), true) {
+                set_at(in_need, to_idx(u_local), true);
+                need_list.push(u_local);
             }
         }
         if need_list.is_empty() {
-            continue;
+            return false;
         }
 
         let mut has_threaded_entry = false;
         let mut head = 0usize;
         while head < need_list.len() {
-            let cur = at(&need_list, head, NONE);
+            let cur_local = at(need_list, head, NONE);
             head += 1;
-            for &ie in post.incoming_of(cur) {
+            for &ie in post.incoming_of(cur_local) {
                 if ie.is_threaded {
                     has_threaded_entry = true;
-                } else if ie.pred != m_block && post.reachable(ie.pred) {
+                } else if ie.pred != m_local && ie.pred != 0 && post.reachable(ie.pred) {
                     let p_idx = to_idx(ie.pred);
-                    if !at(&in_need, p_idx, true) {
-                        set_at(&mut in_need, p_idx, true);
+                    if !at(in_need, p_idx, true) {
+                        set_at(in_need, p_idx, true);
                         need_list.push(ie.pred);
                     }
                 }
             }
         }
+        has_threaded_entry
+    };
 
-        // If no threaded edge enters `Need(inst)`, every dynamic path to any reachable use still
-        // executes `m_block` last, so `m_block` dominates all uses and no rewrite is needed.
-        if !has_threaded_entry {
+    // Pass 1: check non-param body instructions first so non-hoistable escapes bail out before
+    // computing dominance frontiers.
+    for inst in params.end..term {
+        let ext_blocks = cross.of(inst);
+        if ext_blocks.is_empty() {
+            continue;
+        }
+        if !collect_need(ext_blocks, &post, &mut in_need, &mut need_list) {
+            continue;
+        }
+        if is_hoistable_const(view, inst) {
+            hoisted.push(to_u32(inst));
+            continue;
+        }
+        return None;
+    }
+
+    // Pass 2: reconstruct SSA via iterated dominance frontiers on `Q` for externally used params.
+    for inst in params.start..params.end {
+        let ext_blocks = cross.of(inst);
+        if ext_blocks.is_empty() {
+            continue;
+        }
+        if !collect_need(ext_blocks, &post, &mut in_need, &mut need_list) {
             continue;
         }
 
-        if inst >= params.end {
-            if is_hoistable_const(view, inst) {
-                hoisted.push(to_u32(inst));
-                continue;
-            }
-            return None;
+        post.ensure_df(alloc);
+
+        for &b_local in phi_list.iter() {
+            set_at(&mut in_phi, to_idx(b_local), false);
         }
+        phi_list.clear();
+        phi_work.clear();
 
         // Parameter `p_k` of `M`: place new block parameters at every block in `Need(p_k)` that
         // receives a reachable threaded edge, then close under `DF'` restricted to `Need(p_k)`.
-        phi_work.clear();
-        for &b in need_list.iter() {
-            if post.incoming_of(b).iter().any(|ie| ie.is_threaded) {
-                let b_idx = to_idx(b);
+        for &b_local in need_list.iter() {
+            if post.incoming_of(b_local).iter().any(|ie| ie.is_threaded) {
+                let b_idx = to_idx(b_local);
                 if !at(&in_phi, b_idx, true) {
                     set_at(&mut in_phi, b_idx, true);
-                    phi_list.push(b);
-                    phi_work.push(b);
+                    phi_list.push(b_local);
+                    phi_work.push(b_local);
                 }
             }
         }
-        if post.reachable(m_block) {
-            phi_work.push(m_block);
+        if post.reachable(m_local) {
+            phi_work.push(m_local);
         }
 
         let mut w_head = 0usize;
         while w_head < phi_work.len() {
-            let d = at(&phi_work, w_head, NONE);
+            let d_local = at(&phi_work, w_head, NONE);
             w_head += 1;
-            for &y in post.df_of(d) {
-                let y_idx = to_idx(y);
+            for &y_local in post.df_of(d_local) {
+                let y_idx = to_idx(y_local);
                 if at(&in_need, y_idx, false) && !at(&in_phi, y_idx, true) {
                     set_at(&mut in_phi, y_idx, true);
-                    phi_list.push(y);
-                    phi_work.push(y);
+                    phi_list.push(y_local);
+                    phi_work.push(y_local);
                 }
             }
         }
 
         // Every block receiving a promoted parameter must accept plain block-param arguments.
-        for &b in phi_list.iter() {
+        for &b_local in phi_list.iter() {
+            let b = at(&scratch.local_to_block, to_idx(b_local), NONE);
             let b_idx = to_idx(b);
             if b == 0
                 || b == m_block
@@ -3160,16 +3181,16 @@ fn plan_block_threading<A: Allocator + Copy>(
 
         // Belt-and-suspenders SSA check: every block in `Need(p_k)` must be dominated in `G'` by
         // either a block in `phi_list` or `m_block`.
-        for &b in need_list.iter() {
-            let mut cur = b;
+        for &b_local in need_list.iter() {
+            let mut cur = b_local;
             let mut found_def = false;
-            for _ in 0..=blocks {
-                if cur == m_block || at(&in_phi, to_idx(cur), false) {
+            for _ in 0..=q_nodes {
+                if cur == m_local || at(&in_phi, to_idx(cur), false) {
                     found_def = true;
                     break;
                 }
-                let parent = at(&post.idom, to_idx(cur), NONE);
-                if parent == NONE || parent == cur {
+                let parent = post.cfg.idom(cur);
+                if parent == NONE || parent == cur || parent == 0 {
                     break;
                 }
                 cur = parent;
@@ -3181,8 +3202,9 @@ fn plan_block_threading<A: Allocator + Copy>(
 
         let m_param_inst = to_u32(inst);
         let m_param_idx = to_u32(inst - params.start);
-        for &b in phi_list.iter() {
-            promotions.push(Promotion { succ: b, m_param_inst, m_param_idx });
+        for &b_local in phi_list.iter() {
+            let succ = at(&scratch.local_to_block, to_idx(b_local), NONE);
+            promotions.push(Promotion { succ, m_param_inst, m_param_idx });
         }
     }
 
@@ -3191,10 +3213,26 @@ fn plan_block_threading<A: Allocator + Copy>(
     hoisted.sort_unstable();
     hoisted.dedup();
 
+    // Expand local `idom` to global block indices ONLY when promotions succeeded (at most once per round).
     let post_idom = if promotions.is_empty() {
         Vec::new_in(alloc)
     } else {
-        post.idom
+        let blocks = view.blocks();
+        let mut gid = filled(blocks, NONE, &alloc);
+        set_at(&mut gid, 0, 0);
+        for local_id in 1..q_nodes {
+            let b = at(&scratch.local_to_block, local_id, NONE);
+            let p_local = post.cfg.idom(to_u32(local_id));
+            if p_local != NONE {
+                let p_global = if p_local == 0 {
+                    0
+                } else {
+                    at(&scratch.local_to_block, to_idx(p_local), NONE)
+                };
+                set_at(&mut gid, to_idx(b), p_global);
+            }
+        }
+        gid
     };
 
     Some(BlockPlan { m_block, edges: threaded, promotions, hoisted, post_idom })
@@ -3303,7 +3341,7 @@ fn apply_round<A: Allocator + Copy>(
             }
             let new_idx = to_u32(func.ops.len());
             let src_ty = at(view.tys, to_idx(promo.m_param_inst), 0);
-            func.ops.push(op_byte(Op::Param));
+            func.ops.push(Op::Param.to_byte());
             func.flags.push(0);
             func.tys.push(src_ty);
             func.data.push(0);
@@ -3597,7 +3635,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         // outcome is statically decided by `global_vals` or dominating single-edge branch facts.
         let mut fold_jumps = filled(v.len(), NONE, &alloc);
         let mut any_fold = false;
-        for &b in cfg.rpo.iter() {
+        for &b in cfg.inner.rpo.iter() {
             let term = v.terminator(Block(b));
             if !matches!(v.op(term), Op::Br | Op::Switch) {
                 continue;
@@ -3620,7 +3658,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         // both resolved targets and argument lists match), immediately cleaning up dead `Select`s
         // and unreachable trap blocks.
         let mut switch_rewrites: Vec<(usize, SwitchRewrite), A> = Vec::new_in(alloc);
-        for &b in cfg.rpo.iter() {
+        for &b in cfg.inner.rpo.iter() {
             let term = v.terminator(Block(b));
             if v.op(term) != Op::Switch {
                 continue;
@@ -3640,6 +3678,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
 
         // Phase 2: phi-discriminant & forwarding-block edge threading (Patterns A & B).
         let cross = CrossUses::build(&v, &cfg, alloc);
+        let mut post_scratch = PostScratch::new(blocks, alloc);
         let mut round_edges: Vec<ThreadedEdge, A> = Vec::new_in(alloc);
         let mut round_promos: Vec<Promotion, A> = Vec::new_in(alloc);
         let mut round_hoisted: Vec<u32, A> = Vec::new_in(alloc);
@@ -3654,8 +3693,18 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
             if at(&claimed_m, m, false) || at(&claimed_ep, m, false) {
                 continue;
             }
-            let Some(plan) = plan_block_threading(&v, &cfg, &cross, &global_vals, to_u32(m), &mut local_buf, alloc)
-            else {
+            let allow_promotions = round_edges.is_empty();
+            let Some(plan) = plan_block_threading(
+                &v,
+                &cfg,
+                &cross,
+                &global_vals,
+                to_u32(m),
+                allow_promotions,
+                &mut local_buf,
+                &mut post_scratch,
+                alloc,
+            ) else {
                 continue;
             };
             if !plan.promotions.is_empty() || !plan.hoisted.is_empty() {
@@ -5576,6 +5625,154 @@ mod tests {
                 let after = run_in(out.view(), &args, FUEL, alloc).expect("eval output tree");
                 assert_eq!(before, after, "tree semantics diverged for sample={sample:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn threads_large_cfg_with_cross_block_uses_and_deferred_promotions() {
+        const PROMO_STAGES: usize = 20;
+        const ZERO_PROMO_STAGES: usize = 20;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(256, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        let mut fwds: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        let mut checks: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        let mut somes: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        let mut nones: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        let mut merges: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        let mut traps: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        let mut bodies: Vec<Block, _> = Vec::with_capacity_in(PROMO_STAGES, alloc);
+        for _ in 0..PROMO_STAGES {
+            fwds.push(b.create_block(BlockKind::Normal));
+            checks.push(b.create_block(BlockKind::Normal));
+            somes.push(b.create_block(BlockKind::Normal));
+            nones.push(b.create_block(BlockKind::Normal));
+            merges.push(b.create_block(BlockKind::Normal));
+            traps.push(b.create_block(BlockKind::Normal));
+            bodies.push(b.create_block(BlockKind::Normal));
+        }
+
+        let mut z_checks: Vec<Block, _> = Vec::with_capacity_in(ZERO_PROMO_STAGES, alloc);
+        let mut z_somes: Vec<Block, _> = Vec::with_capacity_in(ZERO_PROMO_STAGES, alloc);
+        let mut z_nones: Vec<Block, _> = Vec::with_capacity_in(ZERO_PROMO_STAGES, alloc);
+        let mut z_merges: Vec<Block, _> = Vec::with_capacity_in(ZERO_PROMO_STAGES, alloc);
+        let mut z_traps: Vec<Block, _> = Vec::with_capacity_in(ZERO_PROMO_STAGES, alloc);
+        let mut z_bodies: Vec<Block, _> = Vec::with_capacity_in(ZERO_PROMO_STAGES, alloc);
+        for _ in 0..ZERO_PROMO_STAGES {
+            z_checks.push(b.create_block(BlockKind::Normal));
+            z_somes.push(b.create_block(BlockKind::Normal));
+            z_nones.push(b.create_block(BlockKind::Normal));
+            z_merges.push(b.create_block(BlockKind::Normal));
+            z_traps.push(b.create_block(BlockKind::Normal));
+            z_bodies.push(b.create_block(BlockKind::Normal));
+        }
+
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        b.jump((fwds[0], &[]));
+
+        let mut acc = zero;
+        for i in 0..PROMO_STAGES {
+            b.begin(fwds[i]);
+            let bumped = b.binary(Op::Add, Flags::NONE, acc, one);
+            b.jump((checks[i], &[]));
+
+            b.begin(checks[i]);
+            let sh = b.iconst(Ty::I64, u128::try_from(i).unwrap_or(0));
+            let shifted = b.binary(Op::Lshr, Flags::NONE, x, sh);
+            let bit = b.binary(Op::And, Flags::NONE, shifted, one);
+            let cond = b.icmp(IntCond::Ne, bit, zero);
+            b.br(Flags::NONE, cond, (somes[i], &[]), (nones[i], &[]));
+
+            b.begin(somes[i]);
+            b.jump((merges[i], &[one, bumped]));
+
+            b.begin(nones[i]);
+            b.jump((merges[i], &[zero, zero]));
+
+            b.begin(merges[i]);
+            let tag = b.param(Ty::I64);
+            let payload = b.param(Ty::I64);
+            b.switch(tag, (traps[i], &[]), &[(0, (exit, &[bumped])), (1, (bodies[i], &[]))]);
+
+            b.begin(traps[i]);
+            b.trap(1);
+
+            b.begin(bodies[i]);
+            acc = b.binary(Op::Add, Flags::NONE, payload, one);
+            if i + 1 < PROMO_STAGES {
+                b.jump((fwds[i + 1], &[]));
+            } else {
+                b.jump((z_checks[0], &[]));
+            }
+        }
+
+        for j in 0..ZERO_PROMO_STAGES {
+            b.begin(z_checks[j]);
+            let sh = b.iconst(Ty::I64, u128::try_from(PROMO_STAGES + j).unwrap_or(0));
+            let shifted = b.binary(Op::Lshr, Flags::NONE, x, sh);
+            let bit = b.binary(Op::And, Flags::NONE, shifted, one);
+            let cond = b.icmp(IntCond::Ne, bit, zero);
+            b.br(Flags::NONE, cond, (z_somes[j], &[]), (z_nones[j], &[]));
+
+            b.begin(z_somes[j]);
+            b.jump((z_merges[j], &[one]));
+
+            b.begin(z_nones[j]);
+            b.jump((z_merges[j], &[zero]));
+
+            b.begin(z_merges[j]);
+            let tag = b.param(Ty::I64);
+            b.switch(tag, (z_traps[j], &[]), &[(0, (exit, &[acc])), (1, (z_bodies[j], &[]))]);
+
+            b.begin(z_traps[j]);
+            b.trap(2);
+
+            b.begin(z_bodies[j]);
+            acc = b.binary(Op::Add, Flags::NONE, acc, one);
+            if j + 1 < ZERO_PROMO_STAGES {
+                b.jump((z_checks[j + 1], &[]));
+            } else {
+                b.jump((exit, &[acc]));
+            }
+        }
+
+        b.begin(exit);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+
+        let Ok(input) = b.finish_checked() else {
+            panic!("valid mixed promotion/zero-promotion CFG");
+        };
+        let Ok(out) = thread_jumps(input.view(), alloc) else {
+            panic!("thread_jumps failed on mixed large CFG");
+        };
+        if let Err(err) = verify(out.view()) {
+            panic!("threaded large CFG failed verify: {err}");
+        }
+        assert_eq!(
+            count_op(out.view(), Op::Switch),
+            0,
+            "all discriminant switches must thread cleanly:\n{}",
+            print(out.view())
+        );
+
+        for sample in [0u128, 1, 0x3f, 0x000f_ffff, 0x00ff_ffff_ffff] {
+            let args = [Val::Int(sample)];
+            let Ok(before) = run_in(input.view(), &args, FUEL, alloc) else {
+                panic!("eval input failed for sample={sample:#x}");
+            };
+            let Ok(after) = run_in(out.view(), &args, FUEL, alloc) else {
+                panic!("eval output failed for sample={sample:#x}");
+            };
+            assert_eq!(before, after, "semantics diverged for sample={sample:#x}");
         }
     }
 }

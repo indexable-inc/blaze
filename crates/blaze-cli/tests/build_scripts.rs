@@ -62,85 +62,28 @@ fn workspace(dir: &Path) {
     }
 }
 
-fn uleb(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
-    out.push(id);
-    uleb(body.len() as u64, out);
-    out.extend_from_slice(body);
-}
-
-fn name(text: &str, out: &mut Vec<u8>) {
-    uleb(text.len() as u64, out);
-    out.extend_from_slice(text.as_bytes());
-}
-
-/// A WASI command module: `_start` calls `fd_write(1, iovs = 16, 1, nwritten = 32)`, the iovec
-/// at 16 pointing at `line` stored at 64. One page of memory, exported as `memory`.
-fn module(line: &[u8]) -> Vec<u8> {
-    let mut out = b"\0asm\x01\0\0\0".to_vec();
-    // Types: 0 = (i32, i32, i32, i32) -> i32 (fd_write), 1 = () -> () (`_start`).
-    section(1, &[2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0], &mut out);
-    let mut imports = vec![1];
-    name("wasi_snapshot_preview1", &mut imports);
-    name("fd_write", &mut imports);
-    imports.extend_from_slice(&[0x00, 0]);
-    section(2, &imports, &mut out);
-    section(3, &[1, 1], &mut out);
-    section(5, &[1, 0x00, 1], &mut out);
-    let mut exports = vec![2];
-    name("memory", &mut exports);
-    exports.extend_from_slice(&[0x02, 0]);
-    name("_start", &mut exports);
-    exports.extend_from_slice(&[0x00, 1]);
-    section(7, &exports, &mut out);
-    // i32.const 1; i32.const 16; i32.const 1; i32.const 32; call 0; drop; end.
-    let body = [0x00, 0x41, 1, 0x41, 16, 0x41, 1, 0x41, 32, 0x10, 0, 0x1a, 0x0b];
-    let mut code = vec![1];
-    uleb(body.len() as u64, &mut code);
-    code.extend_from_slice(&body);
-    section(10, &code, &mut out);
-    let mut data = vec![2];
-    // At 16: the iovec { buf: 64, len }.
-    data.extend_from_slice(&[0x00, 0x41, 16, 0x0b, 8]);
-    data.extend_from_slice(&64u32.to_le_bytes());
-    data.extend_from_slice(&(line.len() as u32).to_le_bytes());
-    // At 64 (`i32.const 64` is 0xc0 0x00 in signed LEB128): the line.
-    data.extend_from_slice(&[0x00, 0x41, 0xc0, 0x00, 0x0b]);
-    uleb(line.len() as u64, &mut data);
-    data.extend_from_slice(line);
-    section(11, &data, &mut out);
-    out
-}
-
-/// The module record of `app 0.1.0` with no features in `home`'s module store.
+/// The native module record of `app 0.1.0` with no features in `home`'s module store.
 fn put_module(home: &Path, app_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
     let record = home.join(".blaze/v2/build-script/modules/app-0.1.0-test");
     std::fs::create_dir_all(&record).unwrap_or_else(|error| panic!("making {}: {error}", record.display()));
-    // A wasm module names the process shim it was built with and (for path packages) its
-    // `files <sha256>` digest (rule 21); the host runs only its own.
     let files = blaze_proc_macro::script_unit::script_files_digest(app_dir, "build.rs").expect("script files digest");
+    let host = if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
     let identity = format!(
-        "{}\nname app\nversion 0.1.0\nfeatures \nfiles {files}\n{}\n",
-        blaze_proc_macro::script_unit::WASM_MODULE_HEADER,
-        blaze_proc_macro::script_unit::shim_line()
+        "{}\nname app\nversion 0.1.0\nfeatures \ntarget {host}\nfiles {files}\nbuilder test\n",
+        blaze_proc_macro::script_unit::NATIVE_BOOTSTRAP_HEADER,
     );
     std::fs::write(record.join("identity"), identity).expect("the module's identity");
-    let bytes = module(LINE);
-    // The record's digest (script_modules.rs reads it as the lookup's out): the module's SHA-256.
+    let bytes = format!("#!/bin/sh\nprintf '{}'\n", std::str::from_utf8(LINE).expect("utf-8")).into_bytes();
     let digest: String = blaze_sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::write(record.join("wasm-sha256"), format!("{digest}\n")).expect("the module's digest");
-    std::fs::write(record.join("module.wasm"), bytes).expect("the module's bytes");
+    std::fs::write(record.join("bin-sha256"), format!("{digest}\n")).expect("the module's digest");
+    let script_path = record.join("script.bin");
+    std::fs::write(&script_path, bytes).expect("the module's bytes");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod script.bin");
 }
 
 /// `blaze check` in `dir` with the home `home`: whether it exited 0, and its output.
@@ -218,7 +161,7 @@ fn a_scripts_cfg_reaches_a_cfg_item() {
     println!("cfg reached");
 }
 
-/// When `app`'s build script fails to compile to `wasm64`, the check fails: one finding naming
+/// When `app`'s build script fails to self-compile natively, the check fails: one finding naming
 /// the script and its package, and the unit that reads it named as not checked (rule 20: the rest
 /// goes on). Prints "failed by name".
 #[test]
@@ -231,7 +174,7 @@ fn a_failed_script_is_a_finding_naming_it_and_its_unit() {
     let (ok, said) = check(&at, &home);
     assert!(!ok, "a check whose build script failed exited 0:\n{said}");
     assert!(said.contains("the build script of app 0.1.0"), "the failed script is not named:\n{said}");
-    assert!(said.contains("wasm64 self-compilation failed"), "the script's own failure is not said:\n{said}");
+    assert!(said.contains("native self-compilation failed"), "the script's own failure is not said:\n{said}");
     // Ruling D115 (6), one shape for every cause (blaze-cli not_checked.rs).
     assert!(
         // Since d115-6 (piece 2c) the cause is the module's lookup, named by its script.
@@ -297,8 +240,8 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     println!("engine scripts: {phases:?}");
 }
 
-/// With no prebuilt module in the store, `engine-check` self-compiles `build.rs` to `wasm64`,
-/// runs it in Wasmtime `memory64`, and checks `#[cfg(from_script)]` with zero errors.
+/// With no prebuilt binary in the store, `engine-check` self-compiles `build.rs` to a native host
+/// executable (`script.bin`), runs it confined, and checks `#[cfg(from_script)]` with zero errors.
 /// And when `build.rs` fails to compile, the lookup's failure names the script's package and its
 /// crate waits on it.
 #[test]
@@ -318,8 +261,8 @@ fn engine_check_names_a_missing_script_module() {
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .any(|e| e.path().join("module.wasm").is_file()),
-        "expected self-compiled wasm64 build-script module in {}",
+            .any(|e| e.path().join("script.bin").is_file()),
+        "expected self-compiled native build-script binary in {}",
         published.display()
     );
 

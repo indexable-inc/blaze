@@ -414,8 +414,8 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
 /// Searches `crates` (already filtered to non-proc-macro crates in the program's link closure)
 /// for a strong Rust `#[no_mangle]` / `#[export_name]` function exporting `symbol`.
 ///
-/// When `override_crates` is non-empty (explicitly injected host runtime shim crates such as
-/// `blaze_wasm64_pm_shim` for self-compiled wasm64 proc-macros), strong definitions in
+/// When `override_crates` is non-empty (explicitly injected host runtime shim crates for
+/// self-compiled proc-macros), strong definitions in
 /// `override_crates` take precedence over non-override crates. Duplicate strong definitions
 /// *within* `override_crates` or *within* non-override `crates` are still refused with
 /// [`ExportRefused::DefinedTwice`].

@@ -25,7 +25,7 @@ use std::{
 
 use blaze_expand::ProcLimit;
 use blaze_ids::ContentId;
-use blaze_wasi::{Answer, Dirent, Errno, Fdstat, Filestat, Filetype, Open, ROOT_FD, Stop, System};
+use crate::vfs::{Answer, Dirent, Errno, Fdstat, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 use crate::package_env::{EnvAnswer, EnvRefused, PackageEnv};
 
@@ -1099,20 +1099,20 @@ mod seen_tests {
         assert_eq!(dependency.cwd(), "/package");
         let mut sandbox = wrap(member);
         assert_eq!(
-            sandbox.resolve_at(blaze_wasi::ROOT_FD, b"/workspace/crates/m/Cargo.toml", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
+            sandbox.resolve_at(crate::vfs::ROOT_FD, b"/workspace/crates/m/Cargo.toml", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
             Some(PathBuf::from("crates/m/Cargo.toml"))
         );
         assert_eq!(
-            sandbox.resolve_at(blaze_wasi::ROOT_FD, b"workspace/Cargo.toml", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
+            sandbox.resolve_at(crate::vfs::ROOT_FD, b"workspace/Cargo.toml", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
             Some(PathBuf::from("Cargo.toml"))
         );
-        assert!(sandbox.resolve_at(blaze_wasi::ROOT_FD, b"/package/Cargo.toml", super::RIGHT_PATH_OPEN, None).is_err(), "a member's macro is not served /package");
+        assert!(sandbox.resolve_at(crate::vfs::ROOT_FD, b"/package/Cargo.toml", super::RIGHT_PATH_OPEN, None).is_err(), "a member's macro is not served /package");
         let mut dep = wrap(dependency);
         assert_eq!(
-            dep.resolve_at(blaze_wasi::ROOT_FD, b"/package/src/lib.rs", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
+            dep.resolve_at(crate::vfs::ROOT_FD, b"/package/src/lib.rs", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),
             Some(PathBuf::from("src/lib.rs"))
         );
-        assert!(dep.resolve_at(blaze_wasi::ROOT_FD, b"/workspace/x", super::RIGHT_PATH_OPEN, None).is_err());
+        assert!(dep.resolve_at(crate::vfs::ROOT_FD, b"/workspace/x", super::RIGHT_PATH_OPEN, None).is_err());
 
         // Package-local submodules in `Files::Listed` appear as directories in parent listings
         // and fail closed on find/bytes/listing.
@@ -1123,7 +1123,7 @@ mod seen_tests {
         ]));
         assert!(with_sub.bytes(Path::new("Cargo.toml")).expect("manifest").is_some());
         let (_, root_list) = with_sub.listing(Path::new("")).expect("root listing");
-        assert!(root_list.iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == blaze_wasi::Filetype::Directory));
+        assert!(root_list.iter().any(|(name, ft)| name.as_slice() == b"v8" && *ft == crate::vfs::Filetype::Directory));
         for bad in ["v8", "v8/include/v8.h"] {
             let bad_p = Path::new(bad);
             assert!(with_sub.find(bad_p, true).is_err(), "{bad} find must fail closed");
@@ -1160,7 +1160,7 @@ mod seen_tests {
     /// `test sandbox::seen_tests::a_member_of_a_checkout_named_here_is_entered_and_read ... ok`.
     #[test]
     fn a_member_of_a_checkout_named_here_is_entered_and_read() {
-        use blaze_wasi::{Filetype, Open, ROOT_FD, System};
+        use crate::vfs::{Filetype, Open, ROOT_FD, System};
         let root = ScriptRoot::member("src").unwrap_or_else(|e| panic!("{e}"));
         let member = Package::new(Files::Member { workspace: PathBuf::new(), root }, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(member.cwd(), "/workspace/src");
@@ -1198,7 +1198,7 @@ mod dir_fd_tests {
 
     use blaze_expand::ProcLimit;
     use blaze_own::{Alloc, Vec as OwnVec};
-    use blaze_wasi::{Errno, Filetype, Open, ROOT_FD, System};
+    use crate::vfs::{Errno, Filetype, Open, ROOT_FD, System};
 
     #[cfg(unix)]
     use super::{OsStr, OsStrExt};

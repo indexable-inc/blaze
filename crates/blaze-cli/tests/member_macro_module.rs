@@ -110,12 +110,12 @@ fn check(dir: &Path, home: &Path) -> String {
 /// The published module key(s) under `<home>/.blaze/v2/proc-macro/modules` (64 hex chars each).
 fn published_keys(home: &Path, said: &str, at: &Path) -> Vec<String> {
     assert!(!said.contains(NOT_GIVEN), "the folder of a member macro crate was not given ({}):\n{said}", at.display());
-    assert!(!said.contains("error[macro-call-failed]"), "the self-compiled wasm64 proc-macro failed ({}):\n{said}", at.display());
+    assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed ({}):\n{said}", at.display());
     let dir = home.join(".blaze/v2/proc-macro/modules");
     let mut keys: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|error| panic!("reading {} after check ({}): {error}\n{said}", dir.display(), at.display()))
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("module.wasm").is_file())
+        .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
     keys.sort();

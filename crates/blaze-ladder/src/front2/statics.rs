@@ -217,7 +217,7 @@ pub(crate) fn one_static<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: 
 /// evaluated (it has no initializer: the Reference, "External blocks", "Statics"). A foreign
 /// `#[thread_local]` is refused on multi-threaded targets (no foreign TLS is built), while on
 /// single-threaded WebAssembly targets (`target_family = "wasm"` without `target_feature = "atomics"`)
-/// thread-locals are plain statics (e.g. `wasi_rt`'s `errno`).
+/// thread-locals are plain statics.
 pub(crate) fn foreign_kind<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -> Result<StaticItem, Box<str>> {
     let Some(&m) = r.store.statics.get(&k) else {
         return Err(Box::from("no static head in the store (heads.rs `Store::statics`)"));

@@ -357,7 +357,7 @@ pub struct Ask<'a> {
 }
 
 /// Which host-executed target of a package to resolve for a specific execution platform
-/// (e.g. `wasm64-blaze-wasip1` for self-compiled build scripts and proc macros).
+/// (e.g. the native host platform for self-compiled build scripts and proc macros).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum HostUnitKind {
     BuildScript,

@@ -31,7 +31,7 @@ use blaze_lir::{
     lto::tarjan_sccs,
     ty::Form,
 };
-use blaze_own::Vec;
+use blaze_own::{Soa, Vec};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 /// AAPCS64 C-ABI argument GPR cap (`x0..x7`).
@@ -257,6 +257,21 @@ pub fn is_internal_fast_eligible(input: &AbiFnInput<'_>, gpr_args: u8, fp_args: 
     gpr_args > C_ABI_MAX_GPR_ARGS || fp_args > C_ABI_MAX_FP_ARGS
 }
 
+/// Single-slab SoA backing per-function ABI planning state in [`plan_module_abi`].
+///
+/// Length is `n + 1`: indices `0..n` hold per-function data, and index `n` holds the trailing
+/// CSR sentinel offsets for `adj_offset` / `rev_offset` (with an empty `Vec` for `pinned`).
+type FnAbiRow<A> = (
+    CallConvKind,      // 0: base_conv
+    u32,               // 1: adj_offset (CSR, len n + 1)
+    usize,             // 2: rev_offset (CSR, len n + 1)
+    usize,             // 3: rev_cursor (holds caller_count during Phase 2a, write cursor in 2b)
+    usize,             // 4: fn_scc
+    Vec<PinnedReg, A>, // 5: pinned_per_fn
+    [u8; 16],          // 6: scratch_gpr
+    [u8; 24],          // 7: scratch_fp
+);
+
 /// Plans whole-module AArch64 calling conventions, interprocedural register-avoidance ordering,
 /// global SCC pointer pinning, and cold `preserve_all` preservation sets.
 pub fn plan_module_abi<A: Allocator + Copy>(
@@ -276,8 +291,10 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     let max_fast_fp = opts.max_fast_fp_args.min(MAX_HW_FAST_FP_ARGS);
     let max_fast_ret = opts.max_fast_returns.min(MAX_HW_FAST_RETS);
 
+    // Single-slab per-function table (`n + 1` rows so CSR offset columns have length `n + 1`).
+    let mut fn_abi: Soa<FnAbiRow<A>, A> = Soa::with_capacity_in(n + 1, alloc);
+
     // Phase 1: Classify baseline convention per function (Rule 1 ABI safety + Rule 2 ColdPreserveAll).
-    let mut base_convs: Vec<CallConvKind, A> = Vec::with_capacity_in(n, alloc);
     for input in fns {
         let conv = if input.is_exported
             || input.address_taken
@@ -289,19 +306,34 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         } else {
             CallConvKind::InternalFast
         };
-        base_convs.push(conv);
+        fn_abi.push((
+            conv,
+            0,
+            0,
+            0,
+            0,
+            Vec::new_in(alloc),
+            DEFAULT_SCRATCH_GPR_ORDER,
+            DEFAULT_SCRATCH_FP_ORDER,
+        ));
     }
+    fn_abi.push((
+        CallConvKind::CAbi,
+        0,
+        0,
+        0,
+        0,
+        Vec::new_in(alloc),
+        DEFAULT_SCRATCH_GPR_ORDER,
+        DEFAULT_SCRATCH_FP_ORDER,
+    ));
 
     // Phase 2: Build deterministic CSR forward call graph, reverse caller lists, and Tarjan SCCs.
-    let mut adj_offsets: Vec<u32, A> = Vec::with_capacity_in(n + 1, alloc);
     let mut adj: Vec<u32, A> = Vec::with_capacity_in(n.saturating_mul(2), alloc);
-    let mut caller_counts: Vec<usize, A> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        caller_counts.push(0);
-    }
-    adj_offsets.push(0);
+    let (base_convs, adj_offsets, rev_offsets, rev_cursor, fn_scc, pinned_per_fn, scratch_gprs, scratch_fps) =
+        fn_abi.columns_mut();
 
-    for input in fns {
+    for (caller_idx, input) in fns.iter().enumerate() {
         let edge_start = adj.len();
         for &callee in input.direct_callees {
             if callee < n
@@ -313,30 +345,34 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         dedup_sorted_tail(&mut adj, edge_start);
         for &callee_u32 in adj.get(edge_start..).unwrap_or(&[]) {
             if let Ok(cidx) = usize::try_from(callee_u32)
-                && let Some(cnt) = caller_counts.get_mut(cidx)
+                && let Some(cnt) = rev_cursor.get_mut(cidx)
             {
                 *cnt += 1;
             }
         }
         let next_off = u32::try_from(adj.len()).unwrap_or(u32::MAX);
-        adj_offsets.push(next_off);
+        if let Some(slot) = adj_offsets.get_mut(caller_idx + 1) {
+            *slot = next_off;
+        }
     }
 
     // Reverse adjacency (callers of each callee) in CSR form.
-    let mut rev_offsets: Vec<usize, A> = Vec::with_capacity_in(n + 1, alloc);
+    // `rev_cursor[0..n]` currently holds caller counts; prefix-sum into `rev_offsets[0..=n]`
+    // and initialize `rev_cursor[i] = rev_offsets[i]` in one pass.
     let mut total_edges = 0usize;
-    rev_offsets.push(0);
-    for &cnt in caller_counts.iter() {
+    for i in 0..n {
+        let cnt = rev_cursor.get(i).copied().unwrap_or(0);
+        if let Some(cur) = rev_cursor.get_mut(i) {
+            *cur = total_edges;
+        }
         total_edges += cnt;
-        rev_offsets.push(total_edges);
+        if let Some(off) = rev_offsets.get_mut(i + 1) {
+            *off = total_edges;
+        }
     }
     let mut rev_adj: Vec<usize, A> = Vec::with_capacity_in(total_edges, alloc);
     for _ in 0..total_edges {
         rev_adj.push(0);
-    }
-    let mut rev_cursor: Vec<usize, A> = Vec::with_capacity_in(n, alloc);
-    for i in 0..n {
-        rev_cursor.push(rev_offsets.get(i).copied().unwrap_or(0));
     }
     for caller in 0..n {
         let start = adj_offsets.get(caller).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
@@ -355,11 +391,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     }
 
     // Compute Tarjan SCC ID per function (deterministic reverse topological order).
-    let sccs = tarjan_sccs(n, &adj_offsets, &adj, alloc);
-    let mut fn_scc: Vec<usize, A> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        fn_scc.push(0);
-    }
+    let sccs = tarjan_sccs(n, adj_offsets, &adj, alloc);
     let scc_count = sccs.offsets.len().saturating_sub(1);
     for scc_id in 0..scc_count {
         let start = sccs.offsets.get(scc_id).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
@@ -374,26 +406,23 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     }
 
     // Phase 3: Rule 5 — Global SCC / call-chain pass-through pointer pinning.
-    let mut pinned_per_fn: Vec<Vec<PinnedReg, A>, A> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        pinned_per_fn.push(Vec::new_in(alloc));
-    }
     let mut stats = ZeroAbiStats::default();
     if opts.enable_scc_pinning {
+        let base_convs_n = base_convs.get(..n).unwrap_or(&[]);
+        let fn_scc_n = fn_scc.get(..n).unwrap_or(&[]);
+        let pinned_n = pinned_per_fn.get_mut(..n).unwrap_or(&mut []);
         stats.pinned_scc_params = compute_scc_pinned_params(
             fns,
-            &base_convs,
-            &rev_offsets,
+            base_convs_n,
+            rev_offsets,
             &rev_adj,
-            &fn_scc,
-            &mut pinned_per_fn,
+            fn_scc_n,
+            pinned_n,
             alloc,
         );
     }
 
     // Phase 4: Rule 4 — Interprocedural register-avoidance ordering per callee.
-    let mut scratch_gprs: Vec<[u8; 16], A> = Vec::with_capacity_in(n, alloc);
-    let mut scratch_fps: Vec<[u8; 24], A> = Vec::with_capacity_in(n, alloc);
     for callee in 0..n {
         let rev_start = rev_offsets.get(callee).copied().unwrap_or(0);
         let rev_end = rev_offsets.get(callee + 1).copied().unwrap_or(rev_start);
@@ -401,8 +430,12 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         let (gpr_order, avoided_gpr) = compute_gpr_avoidance_order(fns, callers);
         let (fp_order, avoided_fp) = compute_fp_avoidance_order(fns, callers);
         stats.avoided_clobber_regs += avoided_gpr + avoided_fp;
-        scratch_gprs.push(gpr_order);
-        scratch_fps.push(fp_order);
+        if let Some(slot) = scratch_gprs.get_mut(callee) {
+            *slot = gpr_order;
+        }
+        if let Some(slot) = scratch_fps.get_mut(callee) {
+            *slot = fp_order;
+        }
     }
 
     // Phase 5: Rule 1/2/3 — Assemble parameter slots, return slots, preserved sets, and stats.
@@ -424,7 +457,8 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         };
 
         let (gpr_args, fp_args) = count_sig_arg_classes(input.view);
-        let has_internal_caller = caller_counts.get(idx).copied().unwrap_or(0) > 0;
+        let has_internal_caller =
+            rev_offsets.get(idx + 1).copied().unwrap_or(0) > rev_offsets.get(idx).copied().unwrap_or(0);
         match conv {
             CallConvKind::CAbi => {}
             CallConvKind::InternalFast | CallConvKind::PinnedScc => {
@@ -1265,6 +1299,43 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
+/// Bit-packed per-node and per-component boolean flags for [`compute_scc_pinned_params`].
+#[derive(Clone, Copy)]
+struct PinFlags(u8);
+
+impl PinFlags {
+    const VALID: u8 = 1 << 0;
+    const HAS_SCC_OR_CHAIN_EDGE: u8 = 1 << 1;
+    const NODE_IN_CYCLE: u8 = 1 << 2;
+    const COMP_HAS_EDGE: u8 = 1 << 3;
+    const COMP_IN_CYCLE: u8 = 1 << 4;
+    const COMP_CONFLICT: u8 = 1 << 5;
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    fn clear(&mut self, bit: u8) {
+        self.0 &= !bit;
+    }
+}
+
+blaze_own::soa! {
+    #[derive(Clone, Copy)]
+    struct PinNodeRow, PinNodeSoa, PinNodeRef {
+        parent: usize => parents / parents_mut,
+        comp_root: usize => comp_roots / comp_roots_mut,
+        flags: PinFlags => flags / flags_mut,
+    }
+}
+
 /// Rule 5: Detects invariant `Ty::PTR` parameters passed unchanged across internal SCCs and call
 /// chains and assigns dedicated callee-preserved registers (`x28`, `x27`, `x26`, `x25`).
 ///
@@ -1315,15 +1386,19 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         None
     };
 
-    // Validate each candidate node: EVERY caller of `fn_idx` must pass a consistent entry
-    // `Op::Param` of type `Ty::PTR` into `param_index`. Collect verified internal edges.
-    let mut valid: Vec<bool, A> = Vec::with_capacity_in(node_count, alloc);
-    let mut has_scc_or_chain_edge: Vec<bool, A> = Vec::with_capacity_in(node_count, alloc);
-    for _ in 0..node_count {
-        valid.push(true);
-        has_scc_or_chain_edge.push(false);
+    // Single-slab per-node table: union-find parent, normalized root, and 6 packed boolean flags.
+    let mut pin_nodes = PinNodeSoa::from_elem_in(
+        PinNodeRow { parent: 0, comp_root: 0, flags: PinFlags(PinFlags::VALID) },
+        node_count,
+        alloc,
+    );
+    let (parents, comp_roots, flags) = pin_nodes.columns_mut();
+    for (i, slot) in parents.iter_mut().enumerate() {
+        *slot = i;
     }
 
+    // Validate each candidate node: EVERY caller of `fn_idx` must pass a consistent entry
+    // `Op::Param` of type `Ty::PTR` into `param_index`. Collect verified internal edges.
     let mut edges: Vec<(usize, usize, bool), A> = Vec::with_capacity_in(node_count * 2, alloc);
 
     for node_id in 0..node_count {
@@ -1362,36 +1437,28 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
 
         if !all_callers_ok {
             edges.truncate(edge_mark);
-            if let Some(v) = valid.get_mut(node_id) {
-                *v = false;
+            if let Some(f) = flags.get_mut(node_id) {
+                f.clear(PinFlags::VALID);
             }
         }
     }
 
     // Union all valid internal pass-through edges into equivalence classes.
-    let mut parent: Vec<usize, A> = Vec::with_capacity_in(node_count, alloc);
-    let mut node_in_cycle: Vec<bool, A> = Vec::with_capacity_in(node_count, alloc);
-    for i in 0..node_count {
-        parent.push(i);
-        node_in_cycle.push(false);
-    }
     for &(src_node, dst_node, same_scc) in edges.iter() {
-        let src_ok = valid.get(src_node).copied().unwrap_or(false);
-        let dst_ok = valid.get(dst_node).copied().unwrap_or(false);
+        let src_ok = flags.get(src_node).is_some_and(|f| f.has(PinFlags::VALID));
+        let dst_ok = flags.get(dst_node).is_some_and(|f| f.has(PinFlags::VALID));
         if src_ok && dst_ok {
-            uf_union(&mut parent, src_node, dst_node);
-            if let Some(flag) = has_scc_or_chain_edge.get_mut(src_node) {
-                *flag = true;
-            }
-            if let Some(flag) = has_scc_or_chain_edge.get_mut(dst_node) {
-                *flag = true;
-            }
-            if same_scc {
-                if let Some(flag) = node_in_cycle.get_mut(src_node) {
-                    *flag = true;
+            uf_union(parents, src_node, dst_node);
+            if let Some(f) = flags.get_mut(src_node) {
+                f.set(PinFlags::HAS_SCC_OR_CHAIN_EDGE);
+                if same_scc {
+                    f.set(PinFlags::NODE_IN_CYCLE);
                 }
-                if let Some(flag) = node_in_cycle.get_mut(dst_node) {
-                    *flag = true;
+            }
+            if let Some(f) = flags.get_mut(dst_node) {
+                f.set(PinFlags::HAS_SCC_OR_CHAIN_EDGE);
+                if same_scc {
+                    f.set(PinFlags::NODE_IN_CYCLE);
                 }
             }
         }
@@ -1399,30 +1466,19 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
 
     // Normalize component roots and check per-component eligibility (must have >= 1 internal
     // pass-through edge and must not map two different parameters of the same function to one reg).
-    let mut comp_has_edge: Vec<bool, A> = Vec::with_capacity_in(node_count, alloc);
-    let mut comp_in_cycle: Vec<bool, A> = Vec::with_capacity_in(node_count, alloc);
-    let mut comp_conflict: Vec<bool, A> = Vec::with_capacity_in(node_count, alloc);
-    let mut comp_roots: Vec<usize, A> = Vec::with_capacity_in(node_count, alloc);
-    for _ in 0..node_count {
-        comp_has_edge.push(false);
-        comp_in_cycle.push(false);
-        comp_conflict.push(false);
-        comp_roots.push(0);
-    }
     for node_id in 0..node_count {
-        let root = uf_find(&mut parent, node_id);
+        let root = uf_find(parents, node_id);
         if let Some(dst) = comp_roots.get_mut(node_id) {
             *dst = root;
         }
-        if has_scc_or_chain_edge.get(node_id).copied().unwrap_or(false)
-            && let Some(flag) = comp_has_edge.get_mut(root)
-        {
-            *flag = true;
-        }
-        if node_in_cycle.get(node_id).copied().unwrap_or(false)
-            && let Some(flag) = comp_in_cycle.get_mut(root)
-        {
-            *flag = true;
+        let node_flags = flags.get(node_id).copied().unwrap_or(PinFlags(0));
+        if let Some(rf) = flags.get_mut(root) {
+            if node_flags.has(PinFlags::HAS_SCC_OR_CHAIN_EDGE) {
+                rf.set(PinFlags::COMP_HAS_EDGE);
+            }
+            if node_flags.has(PinFlags::NODE_IN_CYCLE) {
+                rf.set(PinFlags::COMP_IN_CYCLE);
+            }
         }
     }
 
@@ -1435,9 +1491,9 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
             for b in (a + 1)..end {
                 let rb = comp_roots.get(b).copied().unwrap_or(b);
                 if ra == rb
-                    && let Some(c) = comp_conflict.get_mut(ra)
+                    && let Some(rf) = flags.get_mut(ra)
                 {
-                    *c = true;
+                    rf.set(PinFlags::COMP_CONFLICT);
                 }
             }
         }
@@ -1456,9 +1512,10 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
             if comp_roots.get(root).copied() != Some(root) {
                 continue;
             }
-            if !comp_has_edge.get(root).copied().unwrap_or(false)
-                || comp_conflict.get(root).copied().unwrap_or(false)
-                || comp_in_cycle.get(root).copied().unwrap_or(false) != want_cycle
+            let rf = flags.get(root).copied().unwrap_or(PinFlags(0));
+            if !rf.has(PinFlags::COMP_HAS_EDGE)
+                || rf.has(PinFlags::COMP_CONFLICT)
+                || rf.has(PinFlags::COMP_IN_CYCLE) != want_cycle
             {
                 continue;
             }

@@ -1,6 +1,6 @@
 ---
 name: compiler-correctness
-description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, proc macros and pure-Rust build scripts on wasm64 under Wasmtime, sandboxed build scripts and proc macros. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
+description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, proc macros and pure-Rust build scripts compiled natively to in-process ARM64 JIT/SOTA code, sandboxed build scripts and proc macros. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
 ---
 
 # Compiler correctness
@@ -67,22 +67,24 @@ See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
 
 ## sandbox-everything (rule 9)
 
-Build scripts and proc macros always run sandboxed, on every platform; where no sandbox can be made,
-blaze stops. Sandboxed tests are an opt-in experiment. The only ways out are the documented manifest
-opt-outs and `BLAZE_SANDBOX=off`; nothing new that runs user code runs outside by default.
+Pure-Rust proc macros and pure-Rust build scripts compile directly with blaze's own native backend
+and run in-process (`dlopen` + pinned `std` / `bstd` capability hooks + `blaze::process_static`,
+zero Wasm/Wasmtime/LFI/child processes). Only build scripts that spawn external host commands
+(`cc`/`clang`/`cmake`) or link native C run inside the hermetic/micro-VM sandbox (fail if no sandbox
+can be made). Sandboxed tests are an opt-in experiment; the only opt-outs are documented manifest
+opt-outs and `BLAZE_SANDBOX=off`.
 
 See [docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 
 ## proc-macros-on-wasm (rule 10)
 
-A proc macro or a pure-Rust build script runs as a WebAssembly module: blaze compiles the crate to
-`wasm64` (`memory64`, `wasm64-blaze-wasip1`) with its own front end and `blaze-lir`
-(`crates/blaze-cli/src/wasm64_compile.rs`; never rustc), and Wasmtime runs it in process, sandboxed,
-behind the `proc_macro` bridge, whose shims are its only imports. A build script that spawns native
-tools or links C is the remaining gap: it goes to the hypervisor micro-VM sandbox, and until then it
-fails with a typed error naming the crate. Cranelift's code generator runs only inside Wasmtime;
-native code comes from blaze's own back end. The constant evaluator stays for const eval and as the
-reference a macro's wasm output is tested against; nothing hand-rolls a wasm-style sandbox.
+A proc macro or a pure-Rust build script runs natively in-process (`ExecTier::InProcessNative`):
+blaze compiles the crate directly to native ARM64 machine code with its own front end, `blaze-lir`,
+and SOTA/JIT back end (never rustc, never WebAssembly or Wasmtime), and runs it behind the
+`blaze-native-macro` / `blaze-comptime` read-tracing bridge. A build script that spawns native tools
+or links C runs inside the hypervisor micro-VM sandbox, and until then fails with a typed error
+naming the crate. Native code comes solely from blaze's own back end. The constant evaluator stays
+for const eval and as the reference a macro's output is tested against.
 
 See [docs/v2/plan/design/proc-macros.md](../../../docs/v2/plan/design/proc-macros.md).
 
@@ -141,27 +143,30 @@ See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#whe
 ## own-the-language (rule 55)
 
 blaze owns its front end, its pinned nightly (`std`/`core`/`alloc`), and `bstd`, so the limits of
-stable Rust, upstream `std`, and rustc's unfinished features are NEVER blaze's limits. Whenever code
-gets ugly, janky, slow, or duplicated because Rust, `std`, or `bstd` lacks a primitive (compile-time
-reflection, `inline for`, const-generic arithmetic, zero-copy layout/codec generation, SIMD
-intrinsics, `#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core` internals that can
-leverage blaze's comptime features), DO NOT write a clunky workaround: extend the language, modify
-pinned `std`/`core`/`alloc` or `bstd`, and delete the jank/boilerplate completely
-(`one-concept-one-home`, `whole-ports`). Use opt-in extensions that change no plain Rust program
-that does not use them (`superset-of-rust`), and dogfood them across blaze's own crates
-(`blaze-uses-its-extensions`). Any abstraction paying runtime cost (`dyn`, clone, heap box, lock,
-duplicate solver/IR) or manual boilerplate solely because the language or stdlib cannot express it
-statically is a bug to fix at the language/stdlib layer (`guard-the-cause`). The same holds for the
-whole tree: a design that says "this would use X, but X is not in the tree" is not finished. The
-missing piece (a language or reflection feature, an intrinsic, a bstd module, a SIMD primitive, a
-harness check, a debugging command) is part of the work: specify it, build it in its right home and
-use it, in the same lane or one started at once, with a decision row so it is tracked. An interim
-form is allowed only while the piece is being built: it is marked at the spot (`// when <piece>
-lands: <what changes>`), listed in the lane's report and its decision row, and removed when the
-piece lands. Never leave the weaker design standing with a note that the tree lacked something (a
-scalar loop where the design is vectorized, a hand-written impl where reflection should derive it, a
-guessed number where a measurement tool should exist). If the piece is large, say so
-(`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope it out.
+stable Rust, upstream `std`, and rustc's unfinished features are NEVER blaze's limits. Never default
+to heavy external-world runtime indirections — second ISAs (Wasm/LFI), extra JITs
+(Wasmtime/Cranelift), child-process IPC, fragile `libc` interposition, or stored allocator fields in
+`#![blaze::sans_io]` ADTs — when the compiler, pinned `std` overlay, `bstd`, linear typestates
+(`Boot`, `#[blaze::linear]`), contextual teardown (`DropWith<C>` + `Brand<'id>` + `UnmanagedVec`),
+or capability/effect types (`#[blaze::capability]`, `SyscallSet`, `blaze::process_static`) we own
+can solve it directly in-process at compile time. Whenever code gets ugly, janky, slow, or
+duplicated because Rust, `std`, or `bstd` lacks a primitive (compile-time reflection, `inline for`,
+const-generic arithmetic, zero-copy layout/codec generation, SIMD intrinsics,
+`#[blaze::pure]`/effects, allocator/SoA hooks, or `std`/`core` internals), DO NOT write a clunky
+workaround: extend the language, modify pinned `std`/`core`/`alloc` or `bstd`, and delete the
+jank/boilerplate completely (`one-concept-one-home`, `whole-ports`). Use opt-in extensions that
+change no plain Rust program that does not use them (`superset-of-rust`), and dogfood them across
+blaze's own crates (`blaze-uses-its-extensions`). Any abstraction paying runtime cost (`dyn`, clone,
+heap box, lock, duplicate solver/IR) or manual boilerplate solely because the language or stdlib
+cannot express it statically is a bug to fix at the language/stdlib layer (`guard-the-cause`). The
+same holds for the whole tree: a design that says "this would use X, but X is not in the tree" is
+not finished. The missing piece is part of the work: specify it, build it in its right home and use
+it, in the same lane or one started at once, with a decision row so it is tracked. An interim form
+is allowed only while the piece is being built: it is marked at the spot (`// when <piece> lands:
+<what changes>`), listed in the lane's report and its decision row, and removed when the piece
+lands. Never leave the weaker design standing with a note that the tree lacked something. If the
+piece is large, say so (`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope
+it out.
 
 See [docs/v2/plan/design/edition.md](../../../docs/v2/plan/design/edition.md).
 

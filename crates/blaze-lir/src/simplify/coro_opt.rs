@@ -37,6 +37,7 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Func, Op, Ty, View,
+    cfg::CfgAnalysis,
     func::{
         AsmOperandKind, AsmOperandRec, AsmRec, CompoundRec, DataRec, DataRelocRec, IntrinsicRec,
         MemAttrsRec, ParamFactsRec, ParamRec, RefKind, RefRec, SigId, SigRec,
@@ -100,15 +101,6 @@ fn to_u32(x: usize) -> u32 {
 #[inline]
 fn try_u32(x: usize, inst: usize, what: &'static str) -> Result<u32, SimplifyError> {
     u32::try_from(x).map_err(|_| SimplifyError::Refused { inst, what })
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL
-        .iter()
-        .position(|&o| o == op)
-        .and_then(|i| u8::try_from(i).ok())
-        .unwrap_or(0)
 }
 
 #[inline]
@@ -232,166 +224,14 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
     }
 }
 
-/// Dominator tree + CFG adjacency for exact cross-suspend liveness.
-struct CfgDom<A: Allocator> {
-    succs: Vec<Vec<u32, A>, A>,
-    idom: Vec<u32, A>,
-}
-
-impl<A: Allocator + Copy> CfgDom<A> {
-    fn build(view: &View<'_>, alloc: &A) -> Self {
-        let blocks = view.blocks();
-        let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-        let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-        for _ in 0..blocks {
-            preds.push(Vec::new_in(*alloc));
-            succs.push(Vec::new_in(*alloc));
-        }
-        for b in 0..blocks {
-            let b_u32 = to_u32(b);
-            let term = view.terminator(Block(b_u32));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let tb = to_idx(edge.block);
-                    if let Some(sb) = succs.get_mut(b)
-                        && !sb.iter().any(|&s| s == edge.block)
-                    {
-                        sb.push(edge.block);
-                    }
-                    if let Some(pb) = preds.get_mut(tb)
-                        && !pb.iter().any(|&p| p == b_u32)
-                    {
-                        pb.push(b_u32);
-                    }
-                }
-            });
-        }
-
-        let mut seen = filled(blocks, false, alloc);
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-        let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, *alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, 0));
-        }
-        while let Some(top) = stack.last_mut() {
-            let b_u32 = top.0;
-            let b = to_idx(b_u32);
-            let idx = top.1;
-            let next_s = succs.get(b).and_then(|sb| sb.get(idx).copied());
-            if let Some(s) = next_s {
-                top.1 += 1;
-                let si = to_idx(s);
-                if !at_bool(&seen, si) {
-                    set_at(&mut seen, si, true);
-                    stack.push((s, 0));
-                }
-            } else {
-                post.push(b_u32);
-                stack.pop();
-            }
-        }
-
-        let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), *alloc);
-        for &b in post.iter().rev() {
-            rpo.push(b);
-        }
-        let mut order = filled(blocks, NONE, alloc);
-        for (i, &b) in rpo.iter().enumerate() {
-            set_at(&mut order, to_idx(b), to_u32(i));
-        }
-
-        let mut idom = filled(blocks, NONE, alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        for _ in 0..2 * blocks + 2 {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let bi = to_idx(b);
-                let mut new_idom = NONE;
-                if let Some(pb) = preds.get(bi) {
-                    for &p in pb {
-                        if at_u32_or(&idom, to_idx(p), NONE) == NONE {
-                            continue;
-                        }
-                        new_idom = match new_idom {
-                            NONE => p,
-                            cur => intersect_dom(&idom, &order, p, cur),
-                        };
-                    }
-                }
-                if new_idom != at_u32_or(&idom, bi, NONE) {
-                    set_at(&mut idom, bi, new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        Self { succs, idom }
-    }
-
-    #[inline]
-    fn reachable(&self, b: u32) -> bool {
-        at_u32_or(&self.idom, to_idx(b), NONE) != NONE
-    }
-
-    #[inline]
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        if !self.reachable(a) || !self.reachable(b) {
-            return false;
-        }
-        for _ in 0..self.idom.len() {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = at_u32_or(&self.idom, to_idx(b), NONE);
-            if b == NONE {
-                return false;
-            }
-        }
-        false
-    }
-}
-
-#[inline]
-fn intersect_dom(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    for _ in 0..2 * idom.len() + 2 {
-        if a == b {
-            return a;
-        }
-        while at_u32_or(order, to_idx(a), NONE) > at_u32_or(order, to_idx(b), NONE) {
-            let next = at_u32_or(idom, to_idx(a), a);
-            if next == a {
-                break;
-            }
-            a = next;
-        }
-        while at_u32_or(order, to_idx(b), NONE) > at_u32_or(order, to_idx(a), NONE) {
-            let next = at_u32_or(idom, to_idx(b), b);
-            if next == b {
-                break;
-            }
-            b = next;
-        }
-    }
-    a
-}
-
 /// Computes blocks reachable from `roots`, optionally forbidding entry into `blocked`.
 fn reachable_from<A: Allocator + Copy>(
-    succs: &[Vec<u32, A>],
+    dom: &CfgAnalysis<A>,
     roots: &[u32],
     blocked: u32,
     alloc: &A,
 ) -> Vec<bool, A> {
-    let blocks = succs.len();
+    let blocks = dom.blocks;
     let mut seen = filled(blocks, false, alloc);
     let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
     for &r in roots {
@@ -402,13 +242,11 @@ fn reachable_from<A: Allocator + Copy>(
         }
     }
     while let Some(b) = work.pop() {
-        if let Some(sb) = succs.get(to_idx(b)) {
-            for &s in sb {
-                let si = to_idx(s);
-                if s != blocked && si < blocks && !at_bool(&seen, si) {
-                    set_at(&mut seen, si, true);
-                    work.push(s);
-                }
+        for &s in dom.succs(b) {
+            let si = to_idx(s);
+            if s != blocked && si < blocks && !at_bool(&seen, si) {
+                set_at(&mut seen, si, true);
+                work.push(s);
             }
         }
     }
@@ -449,7 +287,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         });
     }
 
-    let dom = CfgDom::build(&view, &alloc);
+    let dom = CfgAnalysis::build(&view, alloc);
 
     // 1. Check `can_sync_complete`: path from entry block 0 to `Op::Return` visiting zero `Op::Suspend`.
     let mut can_sync_complete = false;
@@ -467,13 +305,11 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
                 }
                 Op::Suspend => {}
                 _ => {
-                    if let Some(sb) = dom.succs.get(to_idx(b)) {
-                        for &s in sb {
-                            let si = to_idx(s);
-                            if !at_bool(&seen, si) {
-                                set_at(&mut seen, si, true);
-                                work.push(s);
-                            }
+                    for &s in dom.succs(b) {
+                        let si = to_idx(s);
+                        if !at_bool(&seen, si) {
+                            set_at(&mut seen, si, true);
+                            work.push(s);
                         }
                     }
                 }
@@ -497,7 +333,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     }
     for b in 0..blocks {
         let b_u32 = to_u32(b);
-        if !dom.reachable(b_u32) {
+        if !dom.is_reachable(b_u32) {
             continue;
         }
         for inst in view.block(Block(b_u32)) {
@@ -538,7 +374,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
             continue;
         }
         let def_blk = def_block_of(&view, &block_of, v);
-        if !dom.reachable(def_blk) {
+        if !dom.is_reachable(def_blk) {
             continue;
         }
         candidates.push(to_u32(v));
@@ -550,7 +386,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
 
     for sb in 0..blocks {
         let sb_u32 = to_u32(sb);
-        if !dom.reachable(sb_u32) {
+        if !dom.is_reachable(sb_u32) {
             continue;
         }
         let term = view.terminator(Block(sb_u32));
@@ -561,7 +397,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
         let resume_blk = at_u32(view.extra, at + 1);
         let cancel_blk = at_u32(view.extra, at + 2);
         let roots = [resume_blk, cancel_blk];
-        let post_all = reachable_from(&dom.succs, &roots, NONE, &alloc);
+        let post_all = reachable_from(&dom, &roots, NONE, &alloc);
 
         let mut live_here: Vec<u32, A> = Vec::new_in(alloc);
         for &v in &candidates {
@@ -579,7 +415,7 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
                 ub_list.iter().any(|&ub| at_bool(&post_all, to_idx(ub)))
             } else {
                 // Loop path: walk from `{resume_blk, cancel_blk}` without entering `def_blk`.
-                let post_without_def = reachable_from(&dom.succs, &roots, def_blk, &alloc);
+                let post_without_def = reachable_from(&dom, &roots, def_blk, &alloc);
                 ub_list.iter().any(|&ub| at_bool(&post_without_def, to_idx(ub)))
             };
             if live_across {
@@ -1137,7 +973,7 @@ fn emit_default_pending_val<A: Allocator>(
 ) -> Result<u32, SimplifyError> {
     let idx = try_u32(out.ops.len(), inst, "fused coroutine ops overflow")?;
     if ty.is_scalar() && ty.is_int() {
-        out.ops.push(op_byte(Op::Iconst));
+        out.ops.push(Op::Iconst.to_byte());
         out.flags.push(0);
         out.tys.push(ty.0);
         out.data.push(0);
@@ -1145,7 +981,7 @@ fn emit_default_pending_val<A: Allocator>(
         out.locs.push(0);
         Ok(idx)
     } else if ty == Ty::PTR {
-        out.ops.push(op_byte(Op::Null));
+        out.ops.push(Op::Null.to_byte());
         out.flags.push(0);
         out.tys.push(Ty::PTR.0);
         out.data.push(0);
@@ -1153,7 +989,7 @@ fn emit_default_pending_val<A: Allocator>(
         out.locs.push(0);
         Ok(idx)
     } else if ty == Ty::F16 || ty == Ty::F32 {
-        out.ops.push(op_byte(Op::Fconst));
+        out.ops.push(Op::Fconst.to_byte());
         out.flags.push(0);
         out.tys.push(ty.0);
         out.data.push(0);
@@ -1166,7 +1002,7 @@ fn emit_default_pending_val<A: Allocator>(
         for _ in 0..words {
             out.extra.push(0);
         }
-        out.ops.push(op_byte(Op::FconstWide));
+        out.ops.push(Op::FconstWide.to_byte());
         out.flags.push(0);
         out.tys.push(ty.0);
         out.data.push(dst);
@@ -1607,7 +1443,7 @@ pub fn fuse_nested_coroutines<A: Allocator + Copy>(
             } else {
                 out.extra.push(0);
             }
-            out.ops.push(op_byte(Op::Jump));
+            out.ops.push(Op::Jump.to_byte());
             out.flags.push(0);
             out.tys.push(Ty::NONE.0);
             out.data.push(jat);
@@ -1664,7 +1500,7 @@ pub fn fuse_nested_coroutines<A: Allocator + Copy>(
                                 out.extra.push(mv);
                             }
                             let idx = try_u32(out.ops.len(), c_inst, "fused ops overflow")?;
-                            out.ops.push(op_byte(Op::Jump));
+                            out.ops.push(Op::Jump.to_byte());
                             out.flags.push(0);
                             out.tys.push(Ty::NONE.0);
                             out.data.push(dst);
@@ -1751,7 +1587,7 @@ pub fn fuse_nested_coroutines<A: Allocator + Copy>(
                             }
 
                             let idx = try_u32(out.ops.len(), c_inst, "fused ops overflow")?;
-                            out.ops.push(op_byte(Op::Suspend));
+                            out.ops.push(Op::Suspend.to_byte());
                             out.flags.push(0);
                             out.tys.push(Ty::NONE.0);
                             out.data.push(dst);
@@ -1798,7 +1634,7 @@ pub fn fuse_nested_coroutines<A: Allocator + Copy>(
             out.block_kinds.push(block_kind_byte(BlockKind::Normal));
             if !child_ret_ty.is_none() {
                 let param_idx = try_u32(out.ops.len(), call_inst, "fused ops overflow")?;
-                out.ops.push(op_byte(Op::Param));
+                out.ops.push(Op::Param.to_byte());
                 out.flags.push(0);
                 out.tys.push(child_ret_ty.0);
                 out.data.push(0);

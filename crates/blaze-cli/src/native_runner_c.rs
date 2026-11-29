@@ -24,7 +24,7 @@
 //! record never reaches the link.
 //!
 //! Checkout packages (`Place::Checkout`, `Place::CheckoutDep`, such as workspace members and
-//! vendored path dependencies like `vendor/wasmtime`) are walked deterministically in sorted
+//! vendored path dependencies like `vendor/dep`) are walked deterministically in sorted
 //! relative-path order (skipping `.git`, `target`, and `.blaze`, refusing escaping symlinks and
 //! invalid paths) to compute a content-addressed BLAKE3 digest (`Pinned { source: d, files: d }`).
 //! On a built-record hit nothing is copied or compiled; on a miss an immutable snapshot of those
@@ -359,7 +359,7 @@ enum PkgSource<'s, 'l, 'a> {
     Checkout {
         /// Canonical host path of the package directory on disk.
         host_dir: &'s str,
-        /// Checkout-relative package directory (`""` for workspace root, e.g. `"vendor/wasmtime"`).
+        /// Checkout-relative package directory (`""` for workspace root, e.g. `"vendor/dep"`).
         rel_dir: &'l str,
         /// Sorted file list and content-addressed BLAKE3 digest of the package folder.
         walk: CheckoutWalk<'a>,
@@ -915,7 +915,7 @@ fn validate_rel_path(path: &str) -> Result<(), &'static str> {
 }
 
 /// Extracts the validated checkout-relative package directory from a tree-0 `shown_from` spelling
-/// (`"/0/"` or `"/0"` -> `""`, `"/0/vendor/wasmtime/"` -> `"vendor/wasmtime"`).
+/// (`"/0/"` or `"/0"` -> `""`, `"/0/vendor/dep/"` -> `"vendor/dep"`).
 fn checkout_rel_dir(shown_from: &str) -> Result<&str, &'static str> {
     let rest = shown_from.strip_prefix("/0").ok_or("its shown_from does not start with `/0`")?;
     let rel = match rest {
@@ -1511,7 +1511,7 @@ mod checkout_tests {
         // Valid tree-0 `shown_from` spellings.
         assert_eq!(checkout_rel_dir("/0"), Ok(""));
         assert_eq!(checkout_rel_dir("/0/"), Ok(""));
-        assert_eq!(checkout_rel_dir("/0/vendor/wasmtime/"), Ok("vendor/wasmtime"));
+        assert_eq!(checkout_rel_dir("/0/vendor/dep/"), Ok("vendor/dep"));
         assert_eq!(checkout_rel_dir("/0/crates/foo"), Ok("crates/foo"));
 
         // Invalid `shown_from` spellings: non-tree-0, traversal, backslashes, NUL, empty parts.

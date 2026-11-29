@@ -16,12 +16,13 @@
 use core::alloc::Allocator;
 use core::mem::swap;
 
-use blaze_own::Vec;
+use blaze_own::{Soa, Vec, soa};
 
 use super::dce::{Edge, Item, NONE, each, filled};
 use crate::{
     Block, BlockKind, Flags, IntCond, Op, Ty, View,
     arith::{compare, iconst_value, sext, wide_value},
+    cfg::CfgAnalysis,
 };
 
 /// Maximum block count analyzed with full dominator + branch-refinement tracking.
@@ -35,14 +36,16 @@ const MAX_STABILIZE_ROUNDS: usize = 4;
 const MAX_EDGE_REFS: usize = 8;
 /// Maximum condition conjuncts unpacked on a single branch edge.
 const MAX_COND_WORK: usize = 8;
-/// Maximum dominator-tree hops inspected when querying block-local refinements.
+/// Maximum dominator-tree refinement-bearing hops inspected during analysis.
 const MAX_DOM_WALK: usize = 32;
 /// Maximum expression depth re-evaluated during [`ValueInfo::fact_at`].
 const MAX_EVAL_DEPTH: usize = 6;
 /// Maximum expression nodes visited during a single [`ValueInfo::fact_at`] query.
 const MAX_EVAL_STEPS: usize = 64;
-/// Maximum `Op::Switch` cases scanned to locate a case's constant scrutinee value.
-const MAX_SWITCH_CASES: usize = 64;
+/// Fixed stack-allocated DAG memoization capacity for bounded expression evaluation.
+const MEMO_SLOTS: usize = 16;
+/// Maximum incoming edge count on a merge block for multi-predecessor refinement intersection.
+const MAX_MULTI_PRED_REF_EDGES: usize = 64;
 
 #[inline]
 fn to_idx(v: u32) -> usize {
@@ -1090,11 +1093,27 @@ impl ExprKind {
     }
 }
 
-/// One sparse refinement entry `(val, fact)` stored in `block_ref_entries`.
+/// One sparse refinement entry `(val, fact)` stored in per-block scratch buffers during analysis.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct RefEntry {
     val: u32,
     fact: ValFact,
+}
+
+/// Inverted value-indexed refinement entry ordered by dominator DFS entry time `tin`.
+///
+/// `fact` is pre-accumulated along the virtual dominator chain of its value (`parent_rel`),
+/// so a single binary search plus ancestor jump yields the exact combined refinement at any block.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ValRefEntry {
+    tin: u32,
+    tout: u32,
+    parent_rel: u32,
+    fact: ValFact,
+}
+
+impl ValRefEntry {
+    const EMPTY: Self = Self { tin: NONE, tout: 0, parent_rel: NONE, fact: ValFact::UNKNOWN_ANY };
 }
 
 /// Fixed-capacity stack table of refinements holding along one edge or block entry.
@@ -1110,6 +1129,11 @@ impl EdgeRefinements {
     #[inline]
     const fn empty() -> Self {
         Self { items: [Self::EMPTY_ENTRY; MAX_EDGE_REFS], len: 0 }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     #[inline]
@@ -1153,76 +1177,21 @@ struct InEdge {
     args_start: u32,
 }
 
-/// Compact reachable CFG, dominators, incoming plain edges, and instruction owners.
+/// Compact reachable CFG, dominators with O(1) Euler-tour timestamps, and incoming plain edges.
 struct CompactCfg<A: Allocator> {
-    rpo: Vec<u32, A>,
-    rpo_order: Vec<u32, A>,
-    idom: Vec<u32, A>,
+    inner: CfgAnalysis<A>,
+    dom_preorder: Vec<u32, A>,
     in_start: Vec<u32, A>,
     in_edges: Vec<InEdge, A>,
     targets_only: Vec<bool, A>,
-    owner: Vec<u32, A>,
-    dom_settled: bool,
 }
 
 impl<A: Allocator + Copy> CompactCfg<A> {
     fn build(view: &View<'_>, alloc: A) -> Self {
         let blocks = view.blocks();
-        let len = view.len();
 
-        let mut owner = filled(len, NONE, &alloc);
-        let mut succ_start = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut succs: Vec<u32, A> = Vec::new_in(alloc);
-        for b in 0..blocks {
-            let b_u32 = to_u32(b);
-            for inst in view.block(Block(b_u32)) {
-                set_at(&mut owner, inst, b_u32);
-            }
-            succ_start.push(to_u32(succs.len()));
-            each(view, view.terminator(Block(b_u32)), |item| {
-                if let Item::Edge(edge) = item {
-                    succs.push(edge.block);
-                }
-            });
-        }
-        succ_start.push(to_u32(succs.len()));
+        let inner = CfgAnalysis::build(view, alloc);
 
-        // Iterative reverse postorder from block 0.
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut seen = filled(blocks, false, &alloc);
-        let mut stack: Vec<(u32, u32), A> = Vec::new_in(alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, at(&succ_start, 0, 0)));
-        }
-        while let Some(top) = stack.last_mut() {
-            let (b, next) = *top;
-            let b_idx = to_idx(b);
-            let end = at(&succ_start, b_idx + 1, 0);
-            if next < end {
-                top.1 = next + 1;
-                let s = at(&succs, to_idx(next), 0);
-                let s_idx = to_idx(s);
-                if s_idx < blocks && !at(&seen, s_idx, true) {
-                    set_at(&mut seen, s_idx, true);
-                    stack.push((s, at(&succ_start, s_idx, 0)));
-                }
-            } else {
-                post.push(b);
-                stack.pop();
-            }
-        }
-        let mut rpo = Vec::with_capacity_in(post.len(), alloc);
-        rpo.extend_from_slice(&post);
-        rpo.reverse();
-
-        let mut rpo_order = filled(blocks, NONE, &alloc);
-        for (idx, &b) in rpo.iter().enumerate() {
-            set_at(&mut rpo_order, to_idx(b), to_u32(idx));
-        }
-
-        // Collect reachable predecessor pairs, targets_only flags, and plain incoming edges.
-        let mut pred_pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
         let mut in_counts = filled(blocks + 1, 0u32, &alloc);
         let mut targets_only = filled(blocks, true, &alloc);
         set_at(&mut targets_only, 0, false);
@@ -1238,14 +1207,13 @@ impl<A: Allocator + Copy> CompactCfg<A> {
             }
         }
 
-        for &b in rpo.iter() {
+        for &b in inner.rpo.iter() {
             each(view, view.terminator(Block(b)), |item| {
                 if let Item::Edge(edge) = item {
                     let to = to_idx(edge.block);
                     if to >= blocks {
                         return;
                     }
-                    pred_pairs.push((edge.block, b));
                     let param_len = view.params(Block(edge.block)).len();
                     match edge.args {
                         Some((_, argc)) if argc == param_len => {
@@ -1261,25 +1229,6 @@ impl<A: Allocator + Copy> CompactCfg<A> {
             });
         }
 
-        pred_pairs.sort_unstable();
-        pred_pairs.dedup();
-        let mut pred_start = filled(blocks + 1, 0u32, &alloc);
-        for &(to, _) in pred_pairs.iter() {
-            if let Some(c) = pred_start.get_mut(to_idx(to) + 1) {
-                *c += 1;
-            }
-        }
-        for b in 0..blocks {
-            let prev = at(&pred_start, b, 0);
-            if let Some(cur) = pred_start.get_mut(b + 1) {
-                *cur += prev;
-            }
-        }
-        let mut preds: Vec<u32, A> = Vec::with_capacity_in(pred_pairs.len(), alloc);
-        for &(_, from) in pred_pairs.iter() {
-            preds.push(from);
-        }
-
         for b in 0..blocks {
             let prev = at(&in_counts, b, 0);
             if let Some(cur) = in_counts.get_mut(b + 1) {
@@ -1291,7 +1240,7 @@ impl<A: Allocator + Copy> CompactCfg<A> {
         let mut in_fill = filled(blocks, 0u32, &alloc);
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0 };
         let mut in_edges = filled(total_in, dummy, &alloc);
-        for &b in rpo.iter() {
+        for &b in inner.rpo.iter() {
             each(view, view.terminator(Block(b)), |item| {
                 if let Item::Edge(Edge { block: target, args: Some((args_start, argc)), ordinal }) = item {
                     let to = to_idx(target);
@@ -1311,43 +1260,24 @@ impl<A: Allocator + Copy> CompactCfg<A> {
             });
         }
 
-        // Iterative Cooper-Harvey-Kennedy dominators.
-        let mut idom = filled(blocks, NONE, &alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        let mut dom_settled = false;
-        let max_dom_iters = blocks.saturating_mul(2).saturating_add(2);
-        for _ in 0..max_dom_iters {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let b_idx = to_idx(b);
-                let p_s = to_idx(at(&pred_start, b_idx, 0));
-                let p_e = to_idx(at(&pred_start, b_idx + 1, 0));
-                let mut new_idom = NONE;
-                if let Some(slice) = preds.get(p_s..p_e) {
-                    for &p in slice {
-                        if at(&idom, to_idx(p), NONE) == NONE {
-                            continue;
-                        }
-                        new_idom = match new_idom {
-                            NONE => p,
-                            cur => intersect_dom(&idom, &rpo_order, p, cur),
-                        };
-                    }
+        let mut dom_preorder = Vec::new_in(alloc);
+        if inner.dom_settled && blocks > 0 {
+            dom_preorder = filled(inner.rpo.len(), NONE, &alloc);
+            for &b in inner.rpo.iter() {
+                let t = inner.dom_tin(b);
+                if t != NONE {
+                    set_at(&mut dom_preorder, to_idx(t), b);
                 }
-                if new_idom != at(&idom, b_idx, NONE) {
-                    set_at(&mut idom, b_idx, new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                dom_settled = true;
-                break;
             }
         }
 
-        Self { rpo, rpo_order, idom, in_start, in_edges, targets_only, owner, dom_settled }
+        Self {
+            inner,
+            dom_preorder,
+            in_start,
+            in_edges,
+            targets_only,
+        }
     }
 
     #[inline]
@@ -1358,35 +1288,11 @@ impl<A: Allocator + Copy> CompactCfg<A> {
         self.in_edges.get(s..e).unwrap_or(&[])
     }
 
-    fn is_dom(&self, mut b: u32, anc: u32) -> bool {
-        let limit = self.idom.len().saturating_add(1);
-        for _ in 0..limit {
-            if b == anc {
-                return true;
-            }
-            let parent = at(&self.idom, to_idx(b), NONE);
-            if parent == NONE || parent == b {
-                return false;
-            }
-            b = parent;
-        }
-        false
+    /// O(1) dominance test: `true` when reachable block `anc` dominates reachable block `b`.
+    #[inline]
+    fn is_dom(&self, b: u32, anc: u32) -> bool {
+        self.inner.dominates(anc, b)
     }
-}
-
-fn intersect_dom(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    let limit = idom.len().saturating_mul(2).saturating_add(2);
-    for _ in 0..limit {
-        if a == b {
-            return a;
-        }
-        if at(order, to_idx(a), 0) > at(order, to_idx(b), 0) {
-            a = at(idom, to_idx(a), a);
-        } else {
-            b = at(idom, to_idx(b), b);
-        }
-    }
-    a
 }
 
 /// Reads an integer constant from `Op::Iconst` or `Op::IconstWide`.
@@ -1487,36 +1393,131 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
     }
 }
 
+soa! {
+    /// Per-instruction facts, scalar integer widths, stability, compact expression operands, and
+    /// defining block packed into one single-slab SoA.
+    #[derive(Clone, Copy, Debug)]
+    struct InstExprRow, InstExprSoa, InstExprRef {
+        base_fact: ValFact => base_facts / base_facts_mut,
+        op0: u32 => op0s / op0s_mut,
+        op1: u32 => op1s / op1s_mut,
+        op2: u32 => op2s / op2s_mut,
+        owner: u32 => owners / owners_mut,
+        expr_kind: ExprKind => expr_kinds / expr_kinds_mut,
+        width: u8 => widths / widths_mut,
+        stable: bool => stables / stables_mut,
+    }
+}
+
+soa! {
+    /// Per-block dominator Euler-tour timestamps and nearest-refinement dominator in one SoA slab.
+    #[derive(Clone, Copy, Debug)]
+    struct BlockDomRow, BlockDomSoa, BlockDomRef {
+        dom_tin: u32 => dom_tins / dom_tins_mut,
+        dom_tout: u32 => dom_touts / dom_touts_mut,
+        nearest_ref_dom: u32 => nearest_ref_doms / nearest_ref_doms_mut,
+    }
+}
+
+const INST_VISITED: u8 = 1 << 0;
+const INST_WIDENED: u8 = 1 << 1;
+const INST_PARAM_CHANGED: u8 = 1 << 2;
+
+soa! {
+    /// Per-instruction scratch state during [`ValueInfo::analyze`] (visited/widened/param_changed
+    /// flags + refinement stamp in one SoA slab).
+    #[derive(Clone, Copy, Debug)]
+    struct AnalyzeInstRow, AnalyzeInstSoa, AnalyzeInstRef {
+        ref_stamp: u32 => ref_stamps / ref_stamps_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
+const BLK_COMPUTED: u8 = 1 << 0;
+
+soa! {
+    /// Per-block scratch refinement spans & nearest-dominator links during [`ValueInfo::analyze`].
+    #[derive(Clone, Copy, Debug)]
+    struct AnalyzeBlockRow, AnalyzeBlockSoa, AnalyzeBlockRef {
+        cur_span: (u32, u32) => cur_spans / cur_spans_mut,
+        cur_nearest_ref_dom: u32 => cur_nearest_ref_doms / cur_nearest_ref_doms_mut,
+        next_span: (u32, u32) => next_spans / next_spans_mut,
+        next_nearest_ref_dom: u32 => next_nearest_ref_doms / next_nearest_ref_doms_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
 /// Unified, SoA, dominator-scoped abstract-interpretation results for one LIR function.
 ///
 /// Memory is `O(insts + blocks + sparse_refinements)`. Every query is non-recursive, bounded,
-/// and deterministic.
+/// and deterministic:
+/// - `dominates`: O(1) via dominator-tree DFS Euler-tour timestamps (`dom_tin` / `dom_tout`).
+/// - `dom_ref`: O(1) reject via `has_ref` bitset, else O(log K) virtual dom-tree lookup over
+///   value-indexed inverted CSR `val_ref_off` / `val_ref_entries`.
+/// - `fact_at`: O(1) `nearest_ref_dom` early-stop + fixed 16-slot stack DAG memo.
 #[derive(Debug)]
 pub struct ValueInfo<A: Allocator> {
     inst_count: usize,
     block_count: usize,
-    /// Global sound fact for every instruction (holds at definition and every dominated use).
-    base_fact: Vec<ValFact, A>,
-    /// Scalar integer width in bits (`0` for non-scalar-integer instructions).
-    widths: Vec<u8, A>,
-    /// `false` for `Op::Uninit` (whose bits may vary between uses); `true` otherwise.
-    stable: Vec<bool, A>,
-    /// Compact SoA expression columns for bounded local re-evaluation in [`Self::fact_at`].
-    expr_kind: Vec<ExprKind, A>,
-    op0: Vec<u32, A>,
-    op1: Vec<u32, A>,
-    op2: Vec<u32, A>,
-    /// Immediate dominator per block (`NONE` for unreachable blocks, `0` for entry).
-    idom: Vec<u32, A>,
-    /// Sparse per-block refinement CSR offsets (length `block_count + 1`, or empty if skipped).
-    block_ref_off: Vec<u32, A>,
-    /// Sparse per-block refinement entries grouped by block id.
-    block_ref_entries: Vec<RefEntry, A>,
+    /// Per-instruction global sound facts, scalar widths, stability, expression columns, and owner.
+    insts: InstExprSoa<A>,
+    /// Per-block dominator Euler-tour timestamps and nearest-refinement dominator (empty if skipped).
+    block_dom: BlockDomSoa<A>,
+    /// Bitset over instructions: bit `v` is set iff `v` has at least one refinement.
+    has_ref: Vec<u64, A>,
+    /// Inverted CSR offsets keyed by instruction id (`inst_count + 1`, or empty if no refs).
+    val_ref_off: Vec<u32, A>,
+    /// Inverted refinement entries grouped by `val`, sorted by ascending `tin`.
+    val_ref_entries: Vec<ValRefEntry, A>,
+    /// Deterministic analysis work counter for complexity regression tests.
+    #[cfg(test)]
+    analyze_work: u64,
+}
+
+/// Fixed 16-slot stack-allocated DAG memoization table for [`eval_expr_at`] (zero heap alloc).
+struct EvalMemo {
+    keys: [u32; MEMO_SLOTS],
+    vals: [ValFact; MEMO_SLOTS],
+    len: usize,
+}
+
+impl EvalMemo {
+    #[inline]
+    const fn new() -> Self {
+        Self { keys: [NONE; MEMO_SLOTS], vals: [ValFact::UNKNOWN_ANY; MEMO_SLOTS], len: 0 }
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<ValFact> {
+        for i in 0..self.len {
+            if at(&self.keys, i, NONE) == key {
+                return Some(at(&self.vals, i, ValFact::UNKNOWN_ANY));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, val: ValFact) {
+        if key == NONE || self.len >= MEMO_SLOTS {
+            return;
+        }
+        for i in 0..self.len {
+            if at(&self.keys, i, NONE) == key {
+                set_at(&mut self.vals, i, val);
+                return;
+            }
+        }
+        set_at(&mut self.keys, self.len, key);
+        set_at(&mut self.vals, self.len, val);
+        self.len += 1;
+    }
 }
 
 /// Stack frame for iterative bounded-depth expression re-evaluation.
 #[derive(Clone, Copy)]
 struct EvalFrame {
+    inst: u32,
     kind: ExprKind,
     width: u32,
     mask: u128,
@@ -1529,6 +1530,7 @@ struct EvalFrame {
 
 impl EvalFrame {
     const EMPTY: Self = Self {
+        inst: NONE,
         kind: ExprKind::None,
         width: 0,
         mask: 0,
@@ -1541,18 +1543,18 @@ impl EvalFrame {
 }
 
 /// Shared non-recursive, bounded-depth (`<= MAX_EVAL_DEPTH`, `<= MAX_EVAL_STEPS`) expression
-/// evaluator over the SoA instruction columns, parameterized by `direct(inst)` which returns the
-/// block-refined base fact of `inst`.
-fn eval_expr_at(
-    widths: &[u8],
-    stable: &[bool],
-    expr_kind: &[ExprKind],
-    op0: &[u32],
-    op1: &[u32],
-    op2: &[u32],
+/// evaluator over the SoA instruction columns, using a stack-allocated 16-slot DAG memo.
+///
+/// `direct(inst, work)` returns `(fact, early_stop)` where `early_stop == true` guarantees
+/// `fact` already incorporates every active dominator refinement and needs no child expansion.
+fn eval_expr_at<A: Allocator>(
+    insts: &InstExprSoa<A>,
     root: usize,
-    direct: impl Fn(usize) -> ValFact,
+    memo: &mut EvalMemo,
+    work: &mut u64,
+    mut direct: impl FnMut(usize, &mut u64) -> (ValFact, bool),
 ) -> ValFact {
+    let (_, op0, op1, op2, _, expr_kind, widths, stable) = insts.columns();
     let mut stack = [EvalFrame::EMPTY; MAX_EVAL_DEPTH];
     let mut sp: usize = 0;
     let mut steps: usize = 0;
@@ -1561,19 +1563,26 @@ fn eval_expr_at(
 
     loop {
         if let Some(v) = next_inst.take() {
+            let v_u32 = to_u32(v);
+            if let Some(memo_v) = memo.get(v_u32) {
+                cur_val = memo_v;
+                continue;
+            }
             steps += 1;
+            *work += 1;
             let w = u32::from(at(widths, v, 0));
             if w == 0 {
                 cur_val = ValFact::UNKNOWN_ANY;
                 continue;
             }
             let m = width_mask(w);
-            let cached = direct(v);
-            if cached.is_constant().is_some()
-                || !at(stable, v, false)
-                || sp >= MAX_EVAL_DEPTH
-                || steps >= MAX_EVAL_STEPS
-            {
+            let (cached, early_stop) = direct(v, work);
+            if early_stop || cached.is_constant().is_some() || !at(stable, v, false) {
+                cur_val = cached;
+                memo.insert(v_u32, cur_val);
+                continue;
+            }
+            if sp >= MAX_EVAL_DEPTH || steps >= MAX_EVAL_STEPS {
                 cur_val = cached;
                 continue;
             }
@@ -1581,17 +1590,20 @@ fn eval_expr_at(
             match kind {
                 ExprKind::None => {
                     cur_val = cached;
+                    memo.insert(v_u32, cur_val);
                 }
                 ExprKind::Freeze | ExprKind::Not | ExprKind::Zext | ExprKind::Sext | ExprKind::Trunc => {
                     let src = to_idx(at(op0, v, NONE));
                     let src_w = u32::from(at(widths, src, 0));
                     if src_w == 0 {
                         cur_val = cached;
+                        memo.insert(v_u32, cur_val);
                     } else {
                         set_at(
                             &mut stack,
                             sp,
                             EvalFrame {
+                                inst: v_u32,
                                 kind,
                                 width: w,
                                 mask: m,
@@ -1610,12 +1622,14 @@ fn eval_expr_at(
                     let cond = to_idx(at(op2, v, NONE));
                     let t = at(op0, v, NONE);
                     let f = at(op1, v, NONE);
-                    if let Some(cv) = direct(cond).is_constant() {
+                    let (cond_fact, _) = direct(cond, work);
+                    if let Some(cv) = cond_fact.is_constant() {
                         let chosen = if (cv & 1) != 0 { t } else { f };
                         set_at(
                             &mut stack,
                             sp,
                             EvalFrame {
+                                inst: v_u32,
                                 kind: ExprKind::Freeze,
                                 width: w,
                                 mask: m,
@@ -1633,6 +1647,7 @@ fn eval_expr_at(
                             &mut stack,
                             sp,
                             EvalFrame {
+                                inst: v_u32,
                                 kind: ExprKind::Select,
                                 width: w,
                                 mask: m,
@@ -1652,12 +1667,14 @@ fn eval_expr_at(
                     let a1 = at(op1, v, NONE);
                     if a0 == NONE {
                         cur_val = cached;
+                        memo.insert(v_u32, cur_val);
                     } else {
                         let eff = if a1 == NONE { ExprKind::Freeze } else { ExprKind::AcyclicParam };
                         set_at(
                             &mut stack,
                             sp,
                             EvalFrame {
+                                inst: v_u32,
                                 kind: eff,
                                 width: w,
                                 mask: m,
@@ -1678,17 +1695,20 @@ fn eval_expr_at(
                     let op_w = u32::from(at(widths, to_idx(lhs), 0));
                     if op_w == 0 {
                         cur_val = cached;
+                        memo.insert(v_u32, cur_val);
                     } else if lhs == rhs && at(stable, to_idx(lhs), false) {
                         let truth = matches!(
                             ic,
                             IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
                         );
                         cur_val = cached.refine(ValFact::constant(u128::from(truth), 1), 1);
+                        memo.insert(v_u32, cur_val);
                     } else {
                         set_at(
                             &mut stack,
                             sp,
                             EvalFrame {
+                                inst: v_u32,
                                 kind,
                                 width: w,
                                 mask: m,
@@ -1724,6 +1744,7 @@ fn eval_expr_at(
                         &mut stack,
                         sp,
                         EvalFrame {
+                            inst: v_u32,
                             kind,
                             width: w,
                             mask: m,
@@ -1771,6 +1792,7 @@ fn eval_expr_at(
             other => eval_op_fact(other.to_op(), frame.width, frame.src_width, frame.first_val, cur_val, None),
         };
         cur_val = frame.cached.refine(computed, frame.mask);
+        memo.insert(frame.inst, cur_val);
     }
 }
 
@@ -1778,78 +1800,115 @@ fn eval_expr_at(
 struct Analyzer<'v, 'a, A: Allocator> {
     view: &'a View<'v>,
     cfg: &'a CompactCfg<A>,
-    widths: &'a [u8],
-    stable: &'a [bool],
-    expr_kind: &'a [ExprKind],
-    op0: &'a [u32],
-    op1: &'a [u32],
-    op2: &'a [u32],
-    base_fact: Vec<ValFact, A>,
-    visited: Vec<bool, A>,
-    widened: Vec<bool, A>,
-    /// Previous round's sparse refinements per block: `(start, len)` into `cur_entries`.
-    cur_span: Vec<(u32, u32), A>,
+    insts: InstExprSoa<A>,
+    inst_state: AnalyzeInstSoa<A>,
+    block_state: AnalyzeBlockSoa<A>,
     cur_entries: Vec<RefEntry, A>,
-    /// Current round's sparse refinements per block: `(start, len)` into `next_entries`.
-    next_span: Vec<(u32, u32), A>,
     next_entries: Vec<RefEntry, A>,
-    /// Which blocks have already populated `next_span` in the current round.
-    block_computed: Vec<bool, A>,
+    /// Current monotonic round id (incremented at the start of every `run_round`).
+    cur_round_id: u32,
+    /// Minimum stamp that may still exist in `cur_entries` or `next_entries`.
+    min_active_round: u32,
+    /// Accumulated analysis work steps (for complexity regression tests).
+    work: u64,
 }
 
 impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
     #[inline]
     fn width_of(&self, inst: usize) -> u32 {
-        u32::from(at(self.widths, inst, 0))
+        u32::from(at(self.insts.widths(), inst, 0))
     }
 
     #[inline]
     fn is_stable(&self, inst: usize) -> bool {
-        at(self.stable, inst, false)
+        at(self.insts.stables(), inst, false)
+    }
+
+    #[inline]
+    fn inst_flag(&self, inst: usize, bit: u8) -> bool {
+        (at(self.inst_state.flags(), inst, 0) & bit) != 0
+    }
+
+    #[inline]
+    fn set_inst_flag(&mut self, inst: usize, bit: u8, val: bool) {
+        if let Some(slot) = self.inst_state.flags_mut().get_mut(inst) {
+            if val {
+                *slot |= bit;
+            } else {
+                *slot &= !bit;
+            }
+        }
+    }
+
+    #[inline]
+    fn block_computed(&self, idx: usize) -> bool {
+        (at(self.block_state.flags(), idx, 0) & BLK_COMPUTED) != 0
     }
 
     #[inline]
     fn block_refs_slice(&self, b: u32) -> &[RefEntry] {
         let idx = to_idx(b);
-        let (span, entries) = if at(&self.block_computed, idx, false) {
-            (at(&self.next_span, idx, (0, 0)), self.next_entries.as_slice())
+        let (span, entries) = if self.block_computed(idx) {
+            (at(self.block_state.next_spans(), idx, (0, 0)), self.next_entries.as_slice())
         } else {
-            (at(&self.cur_span, idx, (0, 0)), self.cur_entries.as_slice())
+            (at(self.block_state.cur_spans(), idx, (0, 0)), self.cur_entries.as_slice())
         };
         let s = to_idx(span.0);
         let l = to_idx(span.1);
         entries.get(s..s.saturating_add(l)).unwrap_or(&[])
     }
 
-    /// Dominator-tree lookup of branch refinements for `val` at block `b`.
-    fn dom_ref(&self, mut b: u32, val: u32, mask: u128) -> ValFact {
+    #[inline]
+    fn nearest_ref_dom_of(&self, b: u32) -> u32 {
+        let idx = to_idx(b);
+        if self.block_computed(idx) {
+            at(self.block_state.next_nearest_ref_doms(), idx, NONE)
+        } else {
+            at(self.block_state.cur_nearest_ref_doms(), idx, NONE)
+        }
+    }
+
+    /// Dominator-tree-guided lookup of branch refinements for `val` at block `b`.
+    /// Rejects unrefined values in O(1) via `ref_stamp` and jumps directly across
+    /// `nearest_ref_dom` links without visiting unrefined intermediate blocks.
+    fn dom_ref(&self, b: u32, val: u32, mask: u128, work: &mut u64) -> ValFact {
+        if at(self.inst_state.ref_stamps(), to_idx(val), 0) < self.min_active_round {
+            return ValFact::unknown(mask);
+        }
         let mut acc = ValFact::unknown(mask);
         let mut has_any = false;
-        let limit = self.cfg.idom.len().min(MAX_DOM_WALK).saturating_add(1);
+        let mut cur = self.nearest_ref_dom_of(b);
+        let limit = self.cfg.inner.idom.len().min(MAX_DOM_WALK).saturating_add(1);
         for _ in 0..limit {
-            if b == NONE {
+            if cur == NONE {
                 break;
             }
-            for entry in self.block_refs_slice(b) {
+            *work += 1;
+            for entry in self.block_refs_slice(cur) {
+                *work += 1;
                 if entry.val == val {
                     acc = if has_any { acc.refine(entry.fact, mask) } else { entry.fact.tighten(mask) };
                     has_any = true;
                 }
             }
-            if b == 0 {
+            if cur == 0 {
                 break;
             }
-            let parent = at(&self.cfg.idom, to_idx(b), NONE);
-            if parent == NONE || parent == b {
+            let parent = at(&self.cfg.inner.idom, to_idx(cur), NONE);
+            if parent == NONE || parent == cur {
                 break;
             }
-            b = parent;
+            let next = self.nearest_ref_dom_of(parent);
+            if next == cur {
+                break;
+            }
+            cur = next;
         }
         acc
     }
 
     #[inline]
-    fn direct_fact(&self, b: u32, extra_refs: Option<&EdgeRefinements>, inst: usize) -> ValFact {
+    fn direct_fact(&self, b: u32, extra_refs: Option<&EdgeRefinements>, inst: usize, work: &mut u64) -> ValFact {
         let w = self.width_of(inst);
         if w == 0 {
             return ValFact::UNKNOWN_ANY;
@@ -1858,13 +1917,13 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         if !self.is_stable(inst) {
             return ValFact::unknown(m);
         }
-        let base = if at(&self.visited, inst, false) {
-            at(&self.base_fact, inst, ValFact::unknown(m))
+        let base = if self.inst_flag(inst, INST_VISITED) {
+            at(self.insts.base_facts(), inst, ValFact::unknown(m))
         } else {
             ValFact::unknown(m)
         };
         let v_u32 = to_u32(inst);
-        let mut f = base.refine(self.dom_ref(b, v_u32, m), m);
+        let mut f = base.refine(self.dom_ref(b, v_u32, m, work), m);
         if let Some(er) = extra_refs
             && let Some(ef) = er.get(v_u32)
         {
@@ -1874,23 +1933,35 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
     }
 
     /// Iterative bounded-depth expression evaluation at block `b` (optionally with extra edge
-    /// refinements `extra_refs` holding along an outgoing edge out of `b`).
+    /// refinements `extra_refs` holding along an outgoing edge out of `b`), using a fixed
+    /// 16-slot stack DAG memo and exact `nearest_ref_dom` early-stop.
     #[inline]
-    fn fact_at_block(&self, b: u32, extra_refs: Option<&EdgeRefinements>, root: usize) -> ValFact {
+    fn fact_at_block(&self, b: u32, extra_refs: Option<&EdgeRefinements>, root: usize, work: &mut u64) -> ValFact {
+        let b_idx = to_idx(b);
+        let can_nrd = extra_refs.is_none() && self.block_computed(b_idx);
+        let b_nrd = if can_nrd { at(self.block_state.next_nearest_ref_doms(), b_idx, NONE) } else { NONE };
+        let mut memo = EvalMemo::new();
         eval_expr_at(
-            self.widths,
-            self.stable,
-            self.expr_kind,
-            self.op0,
-            self.op1,
-            self.op2,
+            &self.insts,
             root,
-            |v| self.direct_fact(b, extra_refs, v),
+            &mut memo,
+            work,
+            |v, w| {
+                let fact = self.direct_fact(b, extra_refs, v, w);
+                let owner_v = at(self.insts.owners(), v, NONE);
+                let early_stop = can_nrd
+                    && self.inst_flag(v, INST_VISITED)
+                    && owner_v != NONE
+                    && self.block_computed(to_idx(owner_v))
+                    && at(self.block_state.next_nearest_ref_doms(), to_idx(owner_v), NONE) == b_nrd;
+                (fact, early_stop)
+            },
         )
     }
 
     /// Evaluates one non-`Param` instruction in block `b`.
-    fn eval_inst_in_block(&self, b: u32, inst: usize) -> ValFact {
+    fn eval_inst_in_block(&self, b: u32, inst: usize, work: &mut u64) -> ValFact {
+        *work += 1;
         let w = self.width_of(inst);
         if w == 0 {
             return ValFact::UNKNOWN_ANY;
@@ -1903,33 +1974,33 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
             return ValFact::constant(c, m);
         }
         let op = self.view.op(inst);
-        let kind = at(self.expr_kind, inst, ExprKind::None);
+        let kind = at(self.insts.expr_kinds(), inst, ExprKind::None);
         match kind {
             ExprKind::None | ExprKind::AcyclicParam => match op {
                 Op::Clz | Op::Ctz | Op::Popcnt => ValFact::from_range(0, u128::from(w), m),
                 _ => ValFact::unknown(m),
             },
             ExprKind::Freeze | ExprKind::Not | ExprKind::Zext | ExprKind::Sext | ExprKind::Trunc => {
-                let src = to_idx(at(self.op0, inst, NONE));
+                let src = to_idx(at(self.insts.op0s(), inst, NONE));
                 let src_w = self.width_of(src);
                 if src_w == 0 {
                     return ValFact::unknown(m);
                 }
-                let fa = self.fact_at_block(b, None, src);
+                let fa = self.fact_at_block(b, None, src, work);
                 eval_op_fact(op, w, src_w, fa, ValFact::UNKNOWN_ANY, None)
             }
             ExprKind::Select => {
-                let cond = to_idx(at(self.op2, inst, NONE));
-                let t = to_idx(at(self.op0, inst, NONE));
-                let f = to_idx(at(self.op1, inst, NONE));
-                let fc = self.fact_at_block(b, None, cond);
-                let ft = self.fact_at_block(b, None, t);
-                let ff = self.fact_at_block(b, None, f);
+                let cond = to_idx(at(self.insts.op2s(), inst, NONE));
+                let t = to_idx(at(self.insts.op0s(), inst, NONE));
+                let f = to_idx(at(self.insts.op1s(), inst, NONE));
+                let fc = self.fact_at_block(b, None, cond, work);
+                let ft = self.fact_at_block(b, None, t, work);
+                let ff = self.fact_at_block(b, None, f, work);
                 eval_op_fact(Op::Select, w, w, ft, ff, Some(fc))
             }
             ExprKind::Icmp(ic) => {
-                let lhs = at(self.op0, inst, NONE);
-                let rhs = at(self.op1, inst, NONE);
+                let lhs = at(self.insts.op0s(), inst, NONE);
+                let rhs = at(self.insts.op1s(), inst, NONE);
                 let op_w = self.width_of(to_idx(lhs));
                 if op_w == 0 {
                     return ValFact::unknown(1);
@@ -1941,18 +2012,18 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     );
                     return ValFact::constant(u128::from(truth), 1);
                 }
-                let fl = self.fact_at_block(b, None, to_idx(lhs));
-                let fr = self.fact_at_block(b, None, to_idx(rhs));
+                let fl = self.fact_at_block(b, None, to_idx(lhs), work);
+                let fr = self.fact_at_block(b, None, to_idx(rhs), work);
                 match eval_icmp_facts(ic, op_w, fl, fr) {
                     Some(truth) => ValFact::constant(u128::from(truth), 1),
                     None => ValFact::unknown(1),
                 }
             }
             _ => {
-                let lhs = to_idx(at(self.op0, inst, NONE));
-                let rhs = to_idx(at(self.op1, inst, NONE));
-                let fa = self.fact_at_block(b, None, lhs);
-                let fb = self.fact_at_block(b, None, rhs);
+                let lhs = to_idx(at(self.insts.op0s(), inst, NONE));
+                let rhs = to_idx(at(self.insts.op1s(), inst, NONE));
+                let fa = self.fact_at_block(b, None, lhs, work);
+                let fb = self.fact_at_block(b, None, rhs, work);
                 eval_op_fact(op, w, w, fa, fb, None)
             }
         }
@@ -2065,7 +2136,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
 
     /// Unwraps up to 4 boolean wrapper layers (`Freeze`, `Not`, `Xor(_, 1)`, `Icmp(Eq|Ne, i1, 0|1)`,
     /// `Trunc(Zext(i1)|Select(c, 0|1, 1|0))`).
-    fn unwrap_bool_cond(&self, pred: u32, mut cond_v: u32, mut want_true: bool) -> (u32, bool) {
+    fn unwrap_bool_cond(&self, pred: u32, mut cond_v: u32, mut want_true: bool, work: &mut u64) -> (u32, bool) {
         for _ in 0..4 {
             let idx = to_idx(cond_v);
             if idx >= self.view.len() {
@@ -2085,12 +2156,12 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     let pos = to_idx(at(self.view.data, idx, 0));
                     let a = at(self.view.extra, pos, NONE);
                     let b = at(self.view.extra, pos.saturating_add(1), NONE);
-                    if let Some(av) = self.fact_at_block(pred, None, to_idx(a)).is_constant() {
+                    if let Some(av) = self.fact_at_block(pred, None, to_idx(a), work).is_constant() {
                         cond_v = b;
                         if (av & 1) != 0 {
                             want_true = !want_true;
                         }
-                    } else if let Some(bv) = self.fact_at_block(pred, None, to_idx(b)).is_constant() {
+                    } else if let Some(bv) = self.fact_at_block(pred, None, to_idx(b), work).is_constant() {
                         cond_v = a;
                         if (bv & 1) != 0 {
                             want_true = !want_true;
@@ -2110,11 +2181,11 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     let lhs = at(self.view.extra, pos.saturating_add(1), NONE);
                     let rhs = at(self.view.extra, pos.saturating_add(2), NONE);
                     let (val, c) = if let Some(k) =
-                        self.fact_at_block(pred, None, to_idx(rhs)).is_constant().filter(|&k| k <= 1)
+                        self.fact_at_block(pred, None, to_idx(rhs), work).is_constant().filter(|&k| k <= 1)
                     {
                         (lhs, k)
                     } else if let Some(k) =
-                        self.fact_at_block(pred, None, to_idx(lhs)).is_constant().filter(|&k| k <= 1)
+                        self.fact_at_block(pred, None, to_idx(lhs), work).is_constant().filter(|&k| k <= 1)
                     {
                         (rhs, k)
                     } else {
@@ -2157,8 +2228,8 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                         let cv = at(self.view.extra, sat, NONE);
                         let tv = at(self.view.extra, sat.saturating_add(1), NONE);
                         let fv = at(self.view.extra, sat.saturating_add(2), NONE);
-                        let tc = self.fact_at_block(pred, None, to_idx(tv)).is_constant();
-                        let fc = self.fact_at_block(pred, None, to_idx(fv)).is_constant();
+                        let tc = self.fact_at_block(pred, None, to_idx(tv), work).is_constant();
+                        let fc = self.fact_at_block(pred, None, to_idx(fv), work).is_constant();
                         if tc == Some(1) && fc == Some(0) {
                             cond_v = cv;
                         } else if tc == Some(0) && fc == Some(1) {
@@ -2177,15 +2248,18 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         (cond_v, want_true)
     }
 
-    /// Derives sound [`ValFact`] refinements implied by taking outgoing edge `ordinal` out of `pred`.
-    fn derive_edge_refinements(&self, pred: u32, ordinal: u32) -> EdgeRefinements {
+    /// Derives sound [`ValFact`] refinements implied by taking outgoing edge `edge`.
+    fn derive_edge_refinements(&self, edge: &InEdge, work: &mut u64) -> EdgeRefinements {
+        *work += 1;
         let mut out = EdgeRefinements::empty();
+        let pred = edge.pred;
+        let ordinal = edge.ordinal;
         let term = self.view.terminator(Block(pred));
         let term_op = self.view.op(term);
 
         if term_op == Op::Switch {
-            if ordinal >= 1 {
-                self.derive_switch_case_refinement(term, ordinal - 1, &mut out);
+            if ordinal >= 1 && ordinal != NONE {
+                self.derive_switch_case_refinement(term, edge, &mut out);
             }
             return out;
         }
@@ -2194,15 +2268,15 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         }
 
         let br_cond = at(self.view.extra, to_idx(at(self.view.data, term, 0)), NONE);
-        let mut work = [(NONE, false); MAX_COND_WORK];
-        set_at(&mut work, 0, (br_cond, ordinal == 0));
+        let mut work_q = [(NONE, false); MAX_COND_WORK];
+        set_at(&mut work_q, 0, (br_cond, ordinal == 0));
         let mut wlen: usize = 1;
         let mut wi: usize = 0;
 
         while wi < wlen && wi < MAX_COND_WORK {
-            let (raw_c, raw_true) = at(&work, wi, (NONE, false));
+            let (raw_c, raw_true) = at(&work_q, wi, (NONE, false));
             wi += 1;
-            let (cond_v, want_true) = self.unwrap_bool_cond(pred, raw_c, raw_true);
+            let (cond_v, want_true) = self.unwrap_bool_cond(pred, raw_c, raw_true, work);
             let idx = to_idx(cond_v);
             if idx >= self.view.len() {
                 continue;
@@ -2221,11 +2295,11 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                 let a = at(self.view.extra, pos, NONE);
                 let b = at(self.view.extra, pos.saturating_add(1), NONE);
                 if wlen < MAX_COND_WORK {
-                    set_at(&mut work, wlen, (a, want_true));
+                    set_at(&mut work_q, wlen, (a, want_true));
                     wlen += 1;
                 }
                 if wlen < MAX_COND_WORK {
-                    set_at(&mut work, wlen, (b, want_true));
+                    set_at(&mut work_q, wlen, (b, want_true));
                     wlen += 1;
                 }
                 continue;
@@ -2233,14 +2307,15 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
             if op != Op::Icmp || !flagless {
                 continue;
             }
-            self.derive_icmp_refinements(pred, idx, want_true, &mut out);
+            self.derive_icmp_refinements(pred, idx, want_true, &mut out, work);
         }
         out
     }
 
-    fn derive_switch_case_refinement(&self, term: usize, target_case: u32, out: &mut EdgeRefinements) {
-        let target_k = to_idx(target_case);
-        if target_k >= MAX_SWITCH_CASES {
+    /// O(1) switch-case scrutinee refinement using the case's `edge.args_start` offset in
+    /// `view.extra` (case constant words sit immediately before `[target_block, argc, args...]`).
+    fn derive_switch_case_refinement(&self, term: usize, edge: &InEdge, out: &mut EdgeRefinements) {
+        if edge.ordinal == 0 || edge.ordinal == NONE {
             return;
         }
         let start = to_idx(at(self.view.data, term, 0));
@@ -2256,23 +2331,19 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
             return;
         }
         let def_argc = to_idx(at(self.view.extra, start.saturating_add(2), 0));
-        let cases_at = start.saturating_add(3).saturating_add(def_argc);
-        let n_cases = to_idx(at(self.view.extra, cases_at, 0));
-        if target_k >= n_cases {
+        let cases_start = start.saturating_add(4).saturating_add(def_argc);
+        let Some(val_end) = to_idx(edge.args_start).checked_sub(2) else {
+            return;
+        };
+        let Some(val_start) = val_end.checked_sub(w_words) else {
+            return;
+        };
+        if val_start < cases_start {
             return;
         }
-        let mut pos = cases_at.saturating_add(1);
-        for k in 0..=target_k {
-            if k == target_k {
-                if let Some(words) = self.view.extra.get(pos..pos.saturating_add(w_words)) {
-                    let c = wide_value(words, w);
-                    self.push_refined_value(scrutinee, ValFact::constant(c, width_mask(w)), out);
-                }
-                return;
-            }
-            pos = pos.saturating_add(w_words);
-            let argc = to_idx(at(self.view.extra, pos.saturating_add(1), 0));
-            pos = pos.saturating_add(2).saturating_add(argc);
+        if let Some(words) = self.view.extra.get(val_start..val_end) {
+            let c = wide_value(words, w);
+            self.push_refined_value(scrutinee, ValFact::constant(c, width_mask(w)), out);
         }
     }
 
@@ -2282,6 +2353,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         icmp_idx: usize,
         want_true: bool,
         out: &mut EdgeRefinements,
+        work: &mut u64,
     ) {
         let pos = to_idx(at(self.view.data, icmp_idx, 0));
         let Some(raw_cond) = IntCond::from_word(at(self.view.extra, pos, u32::MAX)) else {
@@ -2296,8 +2368,8 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         let wmask = width_mask(w);
         let eff = if want_true { raw_cond } else { invert_cond(raw_cond) };
 
-        let fl = self.fact_at_block(pred, None, to_idx(lhs));
-        let fr = self.fact_at_block(pred, None, to_idx(rhs));
+        let fl = self.fact_at_block(pred, None, to_idx(lhs), work);
+        let fr = self.fact_at_block(pred, None, to_idx(rhs), work);
 
         let (expr, rel, c) = if let Some(rc) = fr.is_constant() {
             (lhs, eff, rc & wmask)
@@ -2381,7 +2453,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let sl = at(self.view.extra, epos, NONE);
                     let sr = at(self.view.extra, epos.saturating_add(1), NONE);
-                    if let Some(sub_c) = self.fact_at_block(pred, None, to_idx(sr)).is_constant()
+                    if let Some(sub_c) = self.fact_at_block(pred, None, to_idx(sr), work).is_constant()
                         && let Some(hi) = sub_c.checked_add(upper)
                         && hi <= wmask
                     {
@@ -2392,10 +2464,10 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let al = at(self.view.extra, epos, NONE);
                     let ar = at(self.view.extra, epos.saturating_add(1), NONE);
-                    let pair = if let Some(k) = self.fact_at_block(pred, None, to_idx(ar)).is_constant() {
+                    let pair = if let Some(k) = self.fact_at_block(pred, None, to_idx(ar), work).is_constant() {
                         Some((al, k))
                     } else {
-                        self.fact_at_block(pred, None, to_idx(al)).is_constant().map(|k| (ar, k))
+                        self.fact_at_block(pred, None, to_idx(al), work).is_constant().map(|k| (ar, k))
                     };
                     if let Some((inner_x, c_neg)) = pair
                         && c_neg != 0
@@ -2440,7 +2512,7 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                 let inner_idx = to_idx(inner);
                 if inner_idx < self.view.len()
                     && self.view.op(inner_idx) == Op::Xor
-                    && let Some(sc) = self.fact_at_block(pred, None, to_idx(shift)).is_constant()
+                    && let Some(sc) = self.fact_at_block(pred, None, to_idx(shift), work).is_constant()
                 {
                     let amount = u32::try_from(sc % u128::from(w)).unwrap_or(0);
                     let eq_mask = if amount == 0 { wmask } else { wmask & !width_mask(amount) };
@@ -2456,9 +2528,9 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                 let epos = to_idx(at(self.view.data, expr_idx, 0));
                 let x0 = at(self.view.extra, epos, NONE);
                 let x1 = at(self.view.extra, epos.saturating_add(1), NONE);
-                let (xor_v, mask_c) = if let Some(mc) = self.fact_at_block(pred, None, to_idx(x1)).is_constant() {
+                let (xor_v, mask_c) = if let Some(mc) = self.fact_at_block(pred, None, to_idx(x1), work).is_constant() {
                     (x0, mc & wmask)
-                } else if let Some(mc) = self.fact_at_block(pred, None, to_idx(x0)).is_constant() {
+                } else if let Some(mc) = self.fact_at_block(pred, None, to_idx(x0), work).is_constant() {
                     (x1, mc & wmask)
                 } else {
                     (NONE, 0)
@@ -2477,8 +2549,8 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         };
 
         if let Some((a, b, eq_mask, flip_mask)) = xor_masks {
-            let fa = self.fact_at_block(pred, None, to_idx(a));
-            let fb = self.fact_at_block(pred, None, to_idx(b));
+            let fa = self.fact_at_block(pred, None, to_idx(a), work);
+            let fb = self.fact_at_block(pred, None, to_idx(b), work);
 
             let a_ones = ((fb.bits.ones & eq_mask) | (fb.bits.zeros & flip_mask)) & wmask;
             let a_zeros = (((fb.bits.zeros & eq_mask) | (fb.bits.ones & flip_mask)) & wmask) | !wmask;
@@ -2494,31 +2566,67 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
         }
     }
 
-    /// Runs one full RPO pass over reachable blocks, recomputing `block_refs` and `base_fact`.
+    /// Runs one full RPO pass over reachable blocks, recomputing `block_refs` and `base_fact`
+    /// in strictly `O(V + E + N)` time by hoisting per-edge refinements out of inner candidate
+    /// and block-parameter loops.
     /// Returns `true` if any `base_fact` or block refinement changed.
-    fn run_round(&mut self, widen_changed_params: bool, param_changed: &mut [bool], alloc: A) -> bool {
-        let blocks = self.view.blocks();
+    fn run_round(&mut self, widen_changed_params: bool, alloc: A) -> bool {
         let mut changed = false;
+        let mut work: u64 = 0;
+        self.cur_round_id = self.cur_round_id.saturating_add(1);
+        self.min_active_round = if self.cur_entries.is_empty() {
+            self.cur_round_id
+        } else {
+            self.cur_round_id.saturating_sub(1)
+        };
+        for f in self.inst_state.flags_mut().iter_mut() {
+            *f &= !INST_PARAM_CHANGED;
+        }
         self.next_entries.clear();
-        for b in 0..blocks {
-            set_at(&mut self.next_span, b, (0, 0));
-            set_at(&mut self.block_computed, b, false);
+        {
+            let (_, _, next_spans, next_nrds, blk_flags) = self.block_state.columns_mut();
+            next_spans.fill((0, 0));
+            next_nrds.fill(NONE);
+            blk_flags.fill(0);
         }
 
         let mut param_acc: Vec<(ValFact, bool), A> = Vec::new_in(alloc);
+        // Reusable per-block buffer holding edge refinements computed ONCE per incoming edge.
+        let mut edge_refs_buf: Vec<EdgeRefinements, A> = Vec::new_in(alloc);
 
-        for &b in self.cfg.rpo.iter() {
+        for &b in self.cfg.inner.rpo.iter() {
+            work += 1;
             let b_idx = to_idx(b);
             let mut refs = EdgeRefinements::empty();
+            let targets_only_b = at(&self.cfg.targets_only, b_idx, false);
+            let edges = if targets_only_b { self.cfg.incoming_of(b) } else { &[] };
+            let params = self.view.params(Block(b));
+            let has_params = params.start < params.end;
+            let do_multi_pred_refs = edges.len() > 1 && edges.len() <= MAX_MULTI_PRED_REF_EDGES;
+            let need_edge_refs =
+                targets_only_b && !edges.is_empty() && (edges.len() == 1 || do_multi_pred_refs || has_params);
 
-            if at(&self.cfg.targets_only, b_idx, false) {
-                let edges = self.cfg.incoming_of(b);
+            edge_refs_buf.clear();
+            if need_edge_refs {
+                for edge in edges {
+                    let er = if edges.len() == 1 && edge.pred == b && !has_params {
+                        EdgeRefinements::empty()
+                    } else {
+                        self.derive_edge_refinements(edge, &mut work)
+                    };
+                    edge_refs_buf.push(er);
+                }
+            }
+
+            if targets_only_b {
                 if let [sole] = edges {
-                    if sole.pred != b {
-                        refs = self.derive_edge_refinements(sole.pred, sole.ordinal);
+                    if sole.pred != b
+                        && let Some(&er) = edge_refs_buf.first()
+                    {
+                        refs = er;
                     }
-                } else if let Some((&first, rest)) = edges.split_first() {
-                    let first_er = self.derive_edge_refinements(first.pred, first.ordinal);
+                } else if do_multi_pred_refs && let Some((&first, rest)) = edges.split_first() {
+                    let first_er_opt = edge_refs_buf.first().filter(|er| !er.is_empty());
                     let mut cands = [NONE; MAX_EDGE_REFS * 2];
                     let mut n_cands: usize = 0;
                     let mut add_cand = |v: u32| {
@@ -2533,13 +2641,15 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                         set_at(&mut cands, n_cands, v);
                         n_cands += 1;
                     };
-                    for entry in first_er.entries() {
-                        add_cand(entry.val);
+                    if let Some(first_er) = first_er_opt {
+                        for entry in first_er.entries() {
+                            add_cand(entry.val);
+                        }
                     }
-                    let idom_b = at(&self.cfg.idom, b_idx, NONE);
-                    let mut walk_p = first.pred;
+                    let idom_b = at(&self.cfg.inner.idom, b_idx, NONE);
+                    let mut walk_p = self.nearest_ref_dom_of(first.pred);
                     for _ in 0..4 {
-                        if walk_p == NONE || walk_p == idom_b {
+                        if walk_p == NONE || (idom_b != NONE && self.cfg.is_dom(idom_b, walk_p)) {
                             break;
                         }
                         for entry in self.block_refs_slice(walk_p) {
@@ -2548,7 +2658,11 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                         if walk_p == 0 {
                             break;
                         }
-                        let next_p = at(&self.cfg.idom, to_idx(walk_p), NONE);
+                        let parent_p = at(&self.cfg.inner.idom, to_idx(walk_p), NONE);
+                        if parent_p == NONE || parent_p == walk_p {
+                            break;
+                        }
+                        let next_p = self.nearest_ref_dom_of(parent_p);
                         if next_p == walk_p {
                             break;
                         }
@@ -2562,18 +2676,18 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                         if w == 0 || !self.is_stable(cv_idx) {
                             continue;
                         }
-                        let def_b = at(&self.cfg.owner, cv_idx, NONE);
+                        let def_b = at(self.insts.owners(), cv_idx, NONE);
                         if def_b == NONE || def_b == b || !self.cfg.is_dom(b, def_b) {
                             continue;
                         }
                         let m = width_mask(w);
-                        let mut acc = self.fact_at_block(first.pred, Some(&first_er), cv_idx);
+                        let mut acc = self.fact_at_block(first.pred, first_er_opt, cv_idx, &mut work);
                         if acc.is_unknown(m) {
                             continue;
                         }
-                        for edge in rest {
-                            let er = self.derive_edge_refinements(edge.pred, edge.ordinal);
-                            let ef = self.fact_at_block(edge.pred, Some(&er), cv_idx);
+                        for (ei, edge) in rest.iter().enumerate() {
+                            let er_opt = edge_refs_buf.get(ei + 1).filter(|er| !er.is_empty());
+                            let ef = self.fact_at_block(edge.pred, er_opt, cv_idx, &mut work);
                             acc = acc.meet(ef, m);
                             if acc.is_unknown(m) {
                                 break;
@@ -2582,9 +2696,9 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                         if !acc.is_unknown(m) {
                             // Only store if tighter than what `idom[b]` already knows.
                             let parent_f = if idom_b != NONE {
-                                self.direct_fact(idom_b, None, cv_idx)
+                                self.direct_fact(idom_b, None, cv_idx, &mut work)
                             } else {
-                                at(&self.base_fact, cv_idx, ValFact::unknown(m))
+                                at(self.insts.base_facts(), cv_idx, ValFact::unknown(m))
                             };
                             if parent_f.refine(acc, m) != parent_f {
                                 refs.push(cv, acc, m);
@@ -2594,8 +2708,8 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                 }
             }
 
-            // Record block `b`'s sparse refinements and compare with previous round.
-            let prev_span = at(&self.cur_span, b_idx, (0, 0));
+            // Record block `b`'s sparse refinements, stamp refined values, and update `nearest_ref_dom`.
+            let prev_span = at(self.block_state.cur_spans(), b_idx, (0, 0));
             let prev_slice = self
                 .cur_entries
                 .get(to_idx(prev_span.0)..to_idx(prev_span.0).saturating_add(to_idx(prev_span.1)))
@@ -2604,22 +2718,42 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                 changed = true;
             }
             let start = to_u32(self.next_entries.len());
+            {
+                let ref_stamps = self.inst_state.ref_stamps_mut();
+                for entry in refs.entries() {
+                    set_at(ref_stamps, to_idx(entry.val), self.cur_round_id);
+                }
+            }
             self.next_entries.extend_from_slice(refs.entries());
             let rlen = to_u32(refs.entries().len());
-            set_at(&mut self.next_span, b_idx, (start, rlen));
-            set_at(&mut self.block_computed, b_idx, true);
+            let nrd = if rlen > 0 {
+                b
+            } else if b == 0 {
+                NONE
+            } else {
+                let idom_b = at(&self.cfg.inner.idom, b_idx, NONE);
+                if idom_b != NONE { self.nearest_ref_dom_of(idom_b) } else { NONE }
+            };
+            {
+                let (_, _, next_spans, next_nrds, blk_flags) = self.block_state.columns_mut();
+                set_at(next_spans, b_idx, (start, rlen));
+                set_at(next_nrds, b_idx, nrd);
+                if let Some(slot) = blk_flags.get_mut(b_idx) {
+                    *slot |= BLK_COMPUTED;
+                }
+            }
 
             // Update `Op::Param`s of block `b`.
-            let params = self.view.params(Block(b));
-            if params.start < params.end {
-                let edges = self.cfg.incoming_of(b);
-                if !at(&self.cfg.targets_only, b_idx, false) || edges.is_empty() {
+            if has_params {
+                if !targets_only_b || edges.is_empty() {
                     for param in params.start..params.end {
                         let w = self.width_of(param);
                         let next_f = if w == 0 { ValFact::UNKNOWN_ANY } else { ValFact::unknown(width_mask(w)) };
-                        if !at(&self.visited, param, false) || at(&self.base_fact, param, ValFact::UNKNOWN_ANY) != next_f {
-                            set_at(&mut self.base_fact, param, next_f);
-                            set_at(&mut self.visited, param, true);
+                        if !self.inst_flag(param, INST_VISITED)
+                            || at(self.insts.base_facts(), param, ValFact::UNKNOWN_ANY) != next_f
+                        {
+                            set_at(self.insts.base_facts_mut(), param, next_f);
+                            self.set_inst_flag(param, INST_VISITED, true);
                             changed = true;
                         }
                     }
@@ -2629,11 +2763,11 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     for _ in 0..n_params {
                         param_acc.push((ValFact::UNKNOWN_ANY, false));
                     }
-                    for edge in edges {
-                        let er = self.derive_edge_refinements(edge.pred, edge.ordinal);
+                    for (ei, edge) in edges.iter().enumerate() {
+                        let er_opt = edge_refs_buf.get(ei).filter(|er| !er.is_empty());
                         let args_start = to_idx(edge.args_start);
                         for (k, param) in (params.start..params.end).enumerate() {
-                            if at(&self.widened, param, false) {
+                            if self.inst_flag(param, INST_WIDENED) {
                                 continue;
                             }
                             let w = self.width_of(param);
@@ -2651,12 +2785,12 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                                 // Self-copy edge adds no new values to the param's concrete set.
                                 continue;
                             }
-                            if !at(&self.visited, arg_idx, false) {
+                            if !self.inst_flag(arg_idx, INST_VISITED) {
                                 // Optimistically skip unvisited back-edge arg until visited in a
                                 // subsequent round (verified by true fixpoint convergence).
                                 continue;
                             }
-                            let edge_f = self.fact_at_block(edge.pred, Some(&er), arg_idx);
+                            let edge_f = self.fact_at_block(edge.pred, er_opt, arg_idx, &mut work);
                             if let Some(slot) = param_acc.get_mut(k) {
                                 if !slot.1 {
                                     *slot = (edge_f, true);
@@ -2669,32 +2803,31 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
                     for (k, param) in (params.start..params.end).enumerate() {
                         let w = self.width_of(param);
                         if w == 0 {
-                            set_at(&mut self.visited, param, true);
+                            self.set_inst_flag(param, INST_VISITED, true);
                             continue;
                         }
                         let m = width_mask(w);
-                        let next_f = if at(&self.widened, param, false) {
+                        let next_f = if self.inst_flag(param, INST_WIDENED) {
                             ValFact::unknown(m)
                         } else if let Some(&(acc_f, true)) = param_acc.get(k) {
                             acc_f.tighten(m)
                         } else {
                             ValFact::unknown(m)
                         };
-                        let prev_f = at(&self.base_fact, param, ValFact::unknown(m));
-                        let was_visited = at(&self.visited, param, false);
+                        let prev_f = at(self.insts.base_facts(), param, ValFact::unknown(m));
+                        let was_visited = self.inst_flag(param, INST_VISITED);
                         if !was_visited || next_f != prev_f {
                             if was_visited && next_f != prev_f {
-                                set_at(param_changed, param, true);
+                                self.set_inst_flag(param, INST_PARAM_CHANGED, true);
                                 if widen_changed_params {
-                                    set_at(&mut self.widened, param, true);
-                                    set_at(&mut self.base_fact, param, ValFact::unknown(m));
-                                    set_at(&mut self.visited, param, true);
+                                    self.set_inst_flag(param, INST_WIDENED | INST_VISITED, true);
+                                    set_at(self.insts.base_facts_mut(), param, ValFact::unknown(m));
                                     changed = true;
                                     continue;
                                 }
                             }
-                            set_at(&mut self.base_fact, param, next_f);
-                            set_at(&mut self.visited, param, true);
+                            set_at(self.insts.base_facts_mut(), param, next_f);
+                            self.set_inst_flag(param, INST_VISITED, true);
                             changed = true;
                         }
                     }
@@ -2704,18 +2837,27 @@ impl<'v, 'a, A: Allocator + Copy> Analyzer<'v, 'a, A> {
             // Update non-param instructions of block `b`.
             let block_end = self.view.block(Block(b)).end;
             for inst in params.end..block_end {
-                let next_f = self.eval_inst_in_block(b, inst);
-                let prev_f = at(&self.base_fact, inst, ValFact::UNKNOWN_ANY);
-                if !at(&self.visited, inst, false) || next_f != prev_f {
-                    set_at(&mut self.base_fact, inst, next_f);
-                    set_at(&mut self.visited, inst, true);
+                let next_f = self.eval_inst_in_block(b, inst, &mut work);
+                let prev_f = at(self.insts.base_facts(), inst, ValFact::UNKNOWN_ANY);
+                if !self.inst_flag(inst, INST_VISITED) || next_f != prev_f {
+                    set_at(self.insts.base_facts_mut(), inst, next_f);
+                    self.set_inst_flag(inst, INST_VISITED, true);
                     changed = true;
                 }
             }
         }
 
-        swap(&mut self.cur_span, &mut self.next_span);
+        {
+            let (cur_spans, cur_nrds, next_spans, next_nrds, _) = self.block_state.columns_mut();
+            for (dst, &src) in cur_spans.iter_mut().zip(next_spans.iter()) {
+                *dst = src;
+            }
+            for (dst, &src) in cur_nrds.iter_mut().zip(next_nrds.iter()) {
+                *dst = src;
+            }
+        }
         swap(&mut self.cur_entries, &mut self.next_entries);
+        self.work = self.work.saturating_add(work);
         changed
     }
 }
@@ -2726,37 +2868,47 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         let len = view.len();
         let blocks = view.blocks();
 
-        let mut widths = filled(len, 0u8, &alloc);
-        let mut stable = filled(len, true, &alloc);
-        let mut expr_kind = filled(len, ExprKind::None, &alloc);
-        let mut op0 = filled(len, NONE, &alloc);
-        let mut op1 = filled(len, NONE, &alloc);
-        let mut op2 = filled(len, NONE, &alloc);
-        let mut base_fact = filled(len, ValFact::UNKNOWN_ANY, &alloc);
+        let mut insts = InstExprSoa::from_elem_in(
+            InstExprRow {
+                base_fact: ValFact::UNKNOWN_ANY,
+                op0: NONE,
+                op1: NONE,
+                op2: NONE,
+                owner: NONE,
+                expr_kind: ExprKind::None,
+                width: 0,
+                stable: true,
+            },
+            len,
+            alloc,
+        );
 
-        for inst in 0..len {
-            let op = view.op(inst);
-            if op == Op::Uninit {
-                set_at(&mut stable, inst, false);
-            }
-            let ty = Ty(at(view.tys, inst, 0));
-            let w = scalar_int_width(ty, view.head.ptr_bits);
-            set_at(&mut widths, inst, to_u8(w));
-            if w == 0 {
-                continue;
-            }
-            let m = width_mask(w);
-            if let Some((c, _)) = read_iconst(&view, inst) {
-                set_at(&mut base_fact, inst, ValFact::constant(c, m));
-            } else {
-                set_at(&mut base_fact, inst, ValFact::unknown(m));
-            }
-            if op != Op::Uninit {
-                let (kind, a, b, c) = extract_expr(&view, inst, w);
-                set_at(&mut expr_kind, inst, kind);
-                set_at(&mut op0, inst, a);
-                set_at(&mut op1, inst, b);
-                set_at(&mut op2, inst, c);
+        {
+            let (base_fact, op0, op1, op2, _, expr_kind, widths, stable) = insts.columns_mut();
+            for inst in 0..len {
+                let op = view.op(inst);
+                if op == Op::Uninit {
+                    set_at(stable, inst, false);
+                }
+                let ty = Ty(at(view.tys, inst, 0));
+                let w = scalar_int_width(ty, view.head.ptr_bits);
+                set_at(widths, inst, to_u8(w));
+                if w == 0 {
+                    continue;
+                }
+                let m = width_mask(w);
+                if let Some((c, _)) = read_iconst(&view, inst) {
+                    set_at(base_fact, inst, ValFact::constant(c, m));
+                } else {
+                    set_at(base_fact, inst, ValFact::unknown(m));
+                }
+                if op != Op::Uninit {
+                    let (kind, a, b, c) = extract_expr(&view, inst, w);
+                    set_at(expr_kind, inst, kind);
+                    set_at(op0, inst, a);
+                    set_at(op1, inst, b);
+                    set_at(op2, inst, c);
+                }
             }
         }
 
@@ -2765,68 +2917,75 @@ impl<A: Allocator + Copy> ValueInfo<A> {
             return ValueInfo {
                 inst_count: len,
                 block_count: blocks,
-                base_fact,
-                widths,
-                stable,
-                expr_kind,
-                op0,
-                op1,
-                op2,
-                idom: Vec::new_in(alloc),
-                block_ref_off: Vec::new_in(alloc),
-                block_ref_entries: Vec::new_in(alloc),
+                insts,
+                block_dom: BlockDomSoa::new_in(alloc),
+                has_ref: Vec::new_in(alloc),
+                val_ref_off: Vec::new_in(alloc),
+                val_ref_entries: Vec::new_in(alloc),
+                #[cfg(test)]
+                analyze_work: 0,
             };
         }
 
         let cfg = CompactCfg::build(&view, alloc);
-        if !cfg.dom_settled {
+        if !cfg.inner.dom_settled {
             return ValueInfo {
                 inst_count: len,
                 block_count: blocks,
-                base_fact,
-                widths,
-                stable,
-                expr_kind,
-                op0,
-                op1,
-                op2,
-                idom: Vec::new_in(alloc),
-                block_ref_off: Vec::new_in(alloc),
-                block_ref_entries: Vec::new_in(alloc),
+                insts,
+                block_dom: BlockDomSoa::new_in(alloc),
+                has_ref: Vec::new_in(alloc),
+                val_ref_off: Vec::new_in(alloc),
+                val_ref_entries: Vec::new_in(alloc),
+                #[cfg(test)]
+                analyze_work: 0,
             };
         }
 
+        {
+            let owners = insts.owners_mut();
+            for b in 0..blocks {
+                let b_u32 = to_u32(b);
+                for inst in view.block(Block(b_u32)) {
+                    set_at(owners, inst, b_u32);
+                }
+            }
+        }
+
         // Mark strictly-acyclic 1- or 2-predecessor block parameters for local re-evaluation.
-        for &b in cfg.rpo.iter() {
-            let b_idx = to_idx(b);
-            if !at(&cfg.targets_only, b_idx, false) {
-                continue;
-            }
-            let edges = cfg.incoming_of(b);
-            if edges.is_empty() || edges.len() > 2 {
-                continue;
-            }
-            let b_ord = at(&cfg.rpo_order, b_idx, NONE);
-            let all_earlier = edges.iter().all(|e| at(&cfg.rpo_order, to_idx(e.pred), NONE) < b_ord);
-            if !all_earlier {
-                continue;
-            }
-            let params = view.params(Block(b));
-            for (k, param) in (params.start..params.end).enumerate() {
-                if at(&widths, param, 0) == 0 {
+        {
+            let (_, op0, op1, _, _, expr_kind, widths, _) = insts.columns_mut();
+            for &b in cfg.inner.rpo.iter() {
+                let b_idx = to_idx(b);
+                if !at(&cfg.targets_only, b_idx, false) {
                     continue;
                 }
-                let p_u32 = to_u32(param);
-                let a0 = edges
-                    .first()
-                    .map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
-                let a1 = edges
-                    .get(1)
-                    .map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
-                if a0 != NONE && a0 != p_u32 && a1 != p_u32 {
-                    set_at(&mut expr_kind, param, ExprKind::AcyclicParam);
-                    set_at(&mut op0, param, a0);
-                    set_at(&mut op1, param, a1);
+                let edges = cfg.incoming_of(b);
+                if edges.is_empty() || edges.len() > 2 {
+                    continue;
+                }
+                let b_ord = cfg.inner.rpo_num(b);
+                let all_earlier = edges.iter().all(|e| cfg.inner.rpo_num(e.pred) < b_ord);
+                if !all_earlier {
+                    continue;
+                }
+                let params = view.params(Block(b));
+                for (k, param) in (params.start..params.end).enumerate() {
+                    if at(widths, param, 0) == 0 {
+                        continue;
+                    }
+                    let p_u32 = to_u32(param);
+                    let a0 = edges
+                        .first()
+                        .map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
+                    let a1 = edges
+                        .get(1)
+                        .map_or(NONE, |e| at(view.extra, to_idx(e.args_start).saturating_add(k), NONE));
+                    if a0 != NONE && a0 != p_u32 && a1 != p_u32 {
+                        set_at(expr_kind, param, ExprKind::AcyclicParam);
+                        set_at(op0, param, a0);
+                        set_at(op1, param, a1);
+                    }
                 }
             }
         }
@@ -2834,36 +2993,40 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         let mut analyzer = Analyzer {
             view: &view,
             cfg: &cfg,
-            widths: &widths,
-            stable: &stable,
-            expr_kind: &expr_kind,
-            op0: &op0,
-            op1: &op1,
-            op2: &op2,
-            base_fact,
-            visited: filled(len, false, &alloc),
-            widened: filled(len, false, &alloc),
-            cur_span: filled(blocks, (0u32, 0u32), &alloc),
+            insts,
+            inst_state: AnalyzeInstSoa::from_elem_in(
+                AnalyzeInstRow { ref_stamp: 0, flags: 0 },
+                len,
+                alloc,
+            ),
+            block_state: AnalyzeBlockSoa::from_elem_in(
+                AnalyzeBlockRow {
+                    cur_span: (0u32, 0u32),
+                    cur_nearest_ref_dom: NONE,
+                    next_span: (0u32, 0u32),
+                    next_nearest_ref_dom: NONE,
+                    flags: 0,
+                },
+                blocks,
+                alloc,
+            ),
             cur_entries: Vec::new_in(alloc),
-            next_span: filled(blocks, (0u32, 0u32), &alloc),
             next_entries: Vec::new_in(alloc),
-            block_computed: filled(blocks, false, &alloc),
+            cur_round_id: 0,
+            min_active_round: 1,
+            work: 0,
         };
 
         // Constants are immediately visited; entry params & non-target params are visited at unknown.
         for inst in 0..len {
             if read_iconst(&view, inst).is_some() {
-                set_at(&mut analyzer.visited, inst, true);
+                analyzer.set_inst_flag(inst, INST_VISITED, true);
             }
         }
 
-        let mut param_changed = filled(len, false, &alloc);
         let mut converged = false;
         for _ in 0..MAX_ROUNDS {
-            for p in param_changed.iter_mut() {
-                *p = false;
-            }
-            if !analyzer.run_round(false, &mut param_changed, alloc) {
+            if !analyzer.run_round(false, alloc) {
                 converged = true;
                 break;
             }
@@ -2873,19 +3036,16 @@ impl<A: Allocator + Copy> ValueInfo<A> {
         // non-converged `Op::Param` to `unknown(mask)` and stabilize to true fixpoint.
         if !converged {
             for inst in 0..len {
-                if at(&param_changed, inst, false) {
+                if analyzer.inst_flag(inst, INST_PARAM_CHANGED) {
                     let w = analyzer.width_of(inst);
-                    set_at(&mut analyzer.widened, inst, true);
+                    analyzer.set_inst_flag(inst, INST_WIDENED, true);
                     if w > 0 {
-                        set_at(&mut analyzer.base_fact, inst, ValFact::unknown(width_mask(w)));
+                        set_at(analyzer.insts.base_facts_mut(), inst, ValFact::unknown(width_mask(w)));
                     }
                 }
             }
             for _ in 0..MAX_STABILIZE_ROUNDS {
-                for p in param_changed.iter_mut() {
-                    *p = false;
-                }
-                if !analyzer.run_round(true, &mut param_changed, alloc) {
+                if !analyzer.run_round(true, alloc) {
                     converged = true;
                     break;
                 }
@@ -2899,52 +3059,161 @@ impl<A: Allocator + Copy> ValueInfo<A> {
                 let w = analyzer.width_of(inst);
                 let is_const = read_iconst(&view, inst).is_some();
                 if view.op(inst) == Op::Param {
-                    set_at(&mut analyzer.widened, inst, true);
-                    set_at(&mut analyzer.visited, inst, true);
+                    analyzer.set_inst_flag(inst, INST_WIDENED | INST_VISITED, true);
                     if w > 0 {
-                        set_at(&mut analyzer.base_fact, inst, ValFact::unknown(width_mask(w)));
+                        set_at(analyzer.insts.base_facts_mut(), inst, ValFact::unknown(width_mask(w)));
                     }
                 } else if !is_const {
-                    set_at(&mut analyzer.visited, inst, false);
+                    analyzer.set_inst_flag(inst, INST_VISITED, false);
                     if w > 0 {
-                        set_at(&mut analyzer.base_fact, inst, ValFact::unknown(width_mask(w)));
+                        set_at(analyzer.insts.base_facts_mut(), inst, ValFact::unknown(width_mask(w)));
                     }
                 }
             }
-            for b in 0..blocks {
-                set_at(&mut analyzer.cur_span, b, (0, 0));
+            {
+                let (cur_spans, cur_nrds, _, _, _) = analyzer.block_state.columns_mut();
+                cur_spans.fill((0, 0));
+                cur_nrds.fill(NONE);
             }
             analyzer.cur_entries.clear();
-            let _ = analyzer.run_round(true, &mut param_changed, alloc);
+            let _ = analyzer.run_round(true, alloc);
         }
 
-        // Pack sparse per-block refinements into contiguous CSR `block_ref_off` / `block_ref_entries`.
-        let mut block_ref_off = Vec::with_capacity_in(blocks + 1, alloc);
-        let mut block_ref_entries = Vec::with_capacity_in(analyzer.cur_entries.len(), alloc);
-        for b in 0..blocks {
-            block_ref_off.push(to_u32(block_ref_entries.len()));
-            let (s, l) = at(&analyzer.cur_span, b, (0, 0));
-            let s_idx = to_idx(s);
-            let e_idx = s_idx.saturating_add(to_idx(l));
-            if let Some(slice) = analyzer.cur_entries.get(s_idx..e_idx) {
-                block_ref_entries.extend_from_slice(slice);
+        // Compute `block_dom` (`dom_tin`, `dom_tout`, `nearest_ref_dom`) in one O(B) RPO pass.
+        let mut block_dom = BlockDomSoa::from_elem_in(
+            BlockDomRow { dom_tin: NONE, dom_tout: NONE, nearest_ref_dom: NONE },
+            blocks,
+            alloc,
+        );
+        {
+            let (dom_tins, dom_touts, nearest_ref_doms) = block_dom.columns_mut();
+            for (dst, &src) in dom_tins.iter_mut().zip(cfg.inner.dom_tins().iter()) {
+                *dst = src;
+            }
+            for (dst, &src) in dom_touts.iter_mut().zip(cfg.inner.dom_touts().iter()) {
+                *dst = src;
+            }
+            let cur_spans = analyzer.block_state.cur_spans();
+            for &b in cfg.inner.rpo.iter() {
+                let b_idx = to_idx(b);
+                let (_, rlen) = at(cur_spans, b_idx, (0, 0));
+                let nrd = if rlen > 0 {
+                    b
+                } else if b == 0 {
+                    NONE
+                } else {
+                    let idom_b = cfg.inner.idom(b);
+                    if idom_b != NONE { at(nearest_ref_doms, to_idx(idom_b), NONE) } else { NONE }
+                };
+                set_at(nearest_ref_doms, b_idx, nrd);
             }
         }
-        block_ref_off.push(to_u32(block_ref_entries.len()));
+
+        // Pack sparse refinements into an inverted value-indexed CSR ordered by dominator DFS
+        // preorder (`dom_tin` strictly increasing per value), with `has_ref` bitset and
+        // pre-accumulated virtual dom-tree ancestor links (`parent_rel`).
+        let mut has_ref = Vec::new_in(alloc);
+        let mut val_ref_off = Vec::new_in(alloc);
+        let mut val_ref_entries = Vec::new_in(alloc);
+        if !analyzer.cur_entries.is_empty() {
+            has_ref = filled(len.div_ceil(64), 0u64, &alloc);
+            val_ref_off = filled(len + 1, 0u32, &alloc);
+            let cur_spans = analyzer.block_state.cur_spans();
+            for &b in cfg.dom_preorder.iter() {
+                let (s, l) = at(cur_spans, to_idx(b), (0, 0));
+                let s_idx = to_idx(s);
+                let e_idx = s_idx.saturating_add(to_idx(l));
+                if let Some(slice) = analyzer.cur_entries.get(s_idx..e_idx) {
+                    for entry in slice {
+                        let v = to_idx(entry.val);
+                        if v < len {
+                            if let Some(c) = val_ref_off.get_mut(v + 1) {
+                                *c += 1;
+                            }
+                            if let Some(word) = has_ref.get_mut(v >> 6) {
+                                *word |= 1u64 << (v & 63);
+                            }
+                        }
+                    }
+                }
+            }
+            for v in 0..len {
+                let prev = at(&val_ref_off, v, 0);
+                if let Some(cur) = val_ref_off.get_mut(v + 1) {
+                    *cur += prev;
+                }
+            }
+            let total_refs = to_idx(at(&val_ref_off, len, 0));
+            val_ref_entries = filled(total_refs, ValRefEntry::EMPTY, &alloc);
+            let mut val_csr: Soa<(u32, u32), A> = Soa::from_elem_in((0u32, NONE), len, alloc);
+            let (val_fill, val_top) = val_csr.columns_mut();
+            let widths = analyzer.insts.widths();
+
+            for &b in cfg.dom_preorder.iter() {
+                let b_idx = to_idx(b);
+                let b_tin = cfg.inner.dom_tin(b);
+                let b_tout = at(cfg.inner.dom_touts(), b_idx, 0);
+                if b_tin == NONE {
+                    continue;
+                }
+                let (s, l) = at(cur_spans, b_idx, (0, 0));
+                let s_idx = to_idx(s);
+                let e_idx = s_idx.saturating_add(to_idx(l));
+                if let Some(slice) = analyzer.cur_entries.get(s_idx..e_idx) {
+                    for entry in slice {
+                        let v = to_idx(entry.val);
+                        if v >= len {
+                            continue;
+                        }
+                        let start = to_idx(at(&val_ref_off, v, 0));
+                        let count = to_idx(at(val_fill, v, 0));
+                        let mut p = at(val_top, v, NONE);
+                        while p != NONE {
+                            let pe = at(&val_ref_entries, start + to_idx(p), ValRefEntry::EMPTY);
+                            if pe.tout >= b_tout {
+                                break;
+                            }
+                            let next_p = pe.parent_rel;
+                            if next_p == p {
+                                p = NONE;
+                                break;
+                            }
+                            p = next_p;
+                        }
+                        let m = width_mask(u32::from(at(widths, v, 0)));
+                        let cum_fact = if p != NONE {
+                            let pe = at(&val_ref_entries, start + to_idx(p), ValRefEntry::EMPTY);
+                            pe.fact.refine(entry.fact, m)
+                        } else {
+                            entry.fact.tighten(m)
+                        };
+                        set_at(
+                            &mut val_ref_entries,
+                            start + count,
+                            ValRefEntry { tin: b_tin, tout: b_tout, parent_rel: p, fact: cum_fact },
+                        );
+                        set_at(val_top, v, to_u32(count));
+                        set_at(val_fill, v, to_u32(count + 1));
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        let analyze_work = analyzer.work;
+        #[cfg(not(test))]
+        let _ = analyzer.work;
 
         ValueInfo {
             inst_count: len,
             block_count: blocks,
-            base_fact: analyzer.base_fact,
-            widths,
-            stable,
-            expr_kind,
-            op0,
-            op1,
-            op2,
-            idom: cfg.idom,
-            block_ref_off,
-            block_ref_entries,
+            insts: analyzer.insts,
+            block_dom,
+            has_ref,
+            val_ref_off,
+            val_ref_entries,
+            #[cfg(test)]
+            analyze_work,
         }
     }
 }
@@ -2952,53 +3221,86 @@ impl<A: Allocator + Copy> ValueInfo<A> {
 impl<A: Allocator> ValueInfo<A> {
     #[inline]
     fn width_of(&self, inst: usize) -> u32 {
-        u32::from(at(&self.widths, inst, 0))
+        u32::from(at(self.insts.widths(), inst, 0))
     }
 
     #[inline]
     fn is_stable(&self, inst: usize) -> bool {
-        at(&self.stable, inst, false)
+        at(self.insts.stables(), inst, false)
     }
 
     #[inline]
-    fn block_refs(&self, b: u32) -> &[RefEntry] {
-        let idx = to_idx(b);
-        if idx >= self.block_count || self.block_ref_off.len() <= idx + 1 {
-            return &[];
-        }
-        let s = to_idx(at(&self.block_ref_off, idx, 0));
-        let e = to_idx(at(&self.block_ref_off, idx + 1, 0));
-        self.block_ref_entries.get(s..e).unwrap_or(&[])
+    fn value_has_ref(&self, val: usize) -> bool {
+        let word = at(&self.has_ref, val >> 6, 0u64);
+        (word & (1u64 << (val & 63))) != 0
     }
 
-    fn dom_ref(&self, mut b: u32, val: u32, mask: u128) -> ValFact {
-        let mut acc = ValFact::unknown(mask);
-        let mut has_any = false;
-        let limit = self.idom.len().min(MAX_DOM_WALK).saturating_add(1);
-        for _ in 0..limit {
-            if b == NONE {
-                break;
-            }
-            for entry in self.block_refs(b) {
-                if entry.val == val {
-                    acc = if has_any { acc.refine(entry.fact, mask) } else { entry.fact.tighten(mask) };
-                    has_any = true;
-                }
-            }
-            if b == 0 {
-                break;
-            }
-            let parent = at(&self.idom, to_idx(b), NONE);
-            if parent == NONE || parent == b {
-                break;
-            }
-            b = parent;
+    /// `true` when full dominator + abstract-interpretation analysis ran (i.e., `base_fact`
+    /// already incorporates each instruction's defining-block facts and refinements).
+    #[inline]
+    pub(crate) fn has_dom_analysis(&self) -> bool {
+        !self.block_dom.is_empty()
+    }
+
+    /// Accumulated work steps performed during [`Self::analyze`], for complexity tests.
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn analyze_work(&self) -> u64 {
+        self.analyze_work
+    }
+
+    /// O(1) reject via `has_ref` bitset, else O(log K) virtual dom-tree lookup over `val`'s
+    /// inverted CSR refinements (`val_ref_off` / `val_ref_entries`).
+    fn dom_ref(&self, b: u32, val: u32, mask: u128, work: &mut u64) -> ValFact {
+        let v_idx = to_idx(val);
+        if !self.value_has_ref(v_idx) {
+            return ValFact::unknown(mask);
         }
-        acc
+        let b_idx = to_idx(b);
+        let b_tin = at(self.block_dom.dom_tins(), b_idx, NONE);
+        if b_tin == NONE {
+            return ValFact::unknown(mask);
+        }
+        let b_tout = at(self.block_dom.dom_touts(), b_idx, 0);
+        let s = to_idx(at(&self.val_ref_off, v_idx, 0));
+        let e = to_idx(at(&self.val_ref_off, v_idx + 1, 0));
+        let Some(slice) = self.val_ref_entries.get(s..e) else {
+            return ValFact::unknown(mask);
+        };
+        if slice.is_empty() {
+            return ValFact::unknown(mask);
+        }
+        let pos = slice.partition_point(|entry| {
+            *work += 1;
+            entry.tin <= b_tin
+        });
+        if pos == 0 {
+            return ValFact::unknown(mask);
+        }
+        let mut idx = pos - 1;
+        for _ in 0..slice.len() {
+            *work += 1;
+            let Some(entry) = slice.get(idx) else {
+                break;
+            };
+            if entry.tout >= b_tout {
+                return entry.fact;
+            }
+            let parent = entry.parent_rel;
+            if parent == NONE {
+                break;
+            }
+            let p_idx = to_idx(parent);
+            if p_idx >= idx {
+                break;
+            }
+            idx = p_idx;
+        }
+        ValFact::unknown(mask)
     }
 
     #[inline]
-    fn direct_fact(&self, b: u32, inst: usize) -> ValFact {
+    fn direct_fact(&self, b: u32, inst: usize, work: &mut u64) -> ValFact {
         let w = self.width_of(inst);
         if w == 0 {
             return ValFact::UNKNOWN_ANY;
@@ -3007,17 +3309,17 @@ impl<A: Allocator> ValueInfo<A> {
         if !self.is_stable(inst) {
             return ValFact::unknown(m);
         }
-        let base = at(&self.base_fact, inst, ValFact::unknown(m));
-        if self.idom.is_empty() || to_idx(b) >= self.block_count {
+        let base = at(self.insts.base_facts(), inst, ValFact::unknown(m));
+        if self.block_dom.is_empty() || to_idx(b) >= self.block_count {
             return base;
         }
-        base.refine(self.dom_ref(b, to_u32(inst), m), m)
+        base.refine(self.dom_ref(b, to_u32(inst), m, work), m)
     }
 
     /// Global flow-insensitive fact of `inst` (O(1) lookup, without dominator-branch walk).
     #[inline]
     pub fn base_fact(&self, inst: usize) -> ValFact {
-        at(&self.base_fact, inst, ValFact::UNKNOWN_ANY)
+        at(self.insts.base_facts(), inst, ValFact::UNKNOWN_ANY)
     }
 
     /// `true` when `inst` is globally provably in `{0, 1}` (O(1), suitable for `egraph.rs`).
@@ -3026,44 +3328,67 @@ impl<A: Allocator> ValueInfo<A> {
         self.width_of(inst) > 0 && self.base_fact(inst).is_bool_01()
     }
 
-    /// `true` when block `anc` dominates `block` in the reachable CFG.
+    /// `true` when block `anc` dominates `block` in the reachable CFG (O(1) Euler-tour test).
+    #[inline]
     pub fn dominates(&self, anc: Block, block: Block) -> bool {
-        let target = anc.0;
-        let mut cur = block.0;
-        let limit = self.idom.len().saturating_add(1);
-        for _ in 0..limit {
-            if cur == target {
-                return true;
-            }
-            let parent = at(&self.idom, to_idx(cur), NONE);
-            if parent == NONE || parent == cur {
-                return false;
-            }
-            cur = parent;
+        if self.block_dom.is_empty() {
+            return anc == block && to_idx(anc.0) < self.block_count;
         }
-        false
+        let a_idx = to_idx(anc.0);
+        let b_idx = to_idx(block.0);
+        let tins = self.block_dom.dom_tins();
+        let touts = self.block_dom.dom_touts();
+        let a_tin = at(tins, a_idx, NONE);
+        let b_tin = at(tins, b_idx, NONE);
+        a_tin != NONE
+            && b_tin != NONE
+            && a_tin <= b_tin
+            && at(touts, b_idx, 0) <= at(touts, a_idx, 0)
+    }
+
+    fn fact_at_with_memo(&self, block: Block, inst: usize, memo: &mut EvalMemo, work: &mut u64) -> ValFact {
+        if inst >= self.inst_count {
+            return ValFact::UNKNOWN_ANY;
+        }
+        let b = block.0;
+        let b_idx = to_idx(b);
+        let tins = self.block_dom.dom_tins();
+        let nrds = self.block_dom.nearest_ref_doms();
+        let owners = self.insts.owners();
+        let has_dom = !self.block_dom.is_empty() && at(tins, b_idx, NONE) != NONE;
+        let b_nrd = if has_dom { at(nrds, b_idx, NONE) } else { NONE };
+        eval_expr_at(
+            &self.insts,
+            inst,
+            memo,
+            work,
+            |v, w| {
+                let fact = self.direct_fact(b, v, w);
+                let owner_v = at(owners, v, NONE);
+                let early_stop = has_dom
+                    && owner_v != NONE
+                    && at(tins, to_idx(owner_v), NONE) != NONE
+                    && at(nrds, to_idx(owner_v), NONE) == b_nrd;
+                (fact, early_stop)
+            },
+        )
     }
 
     /// Sound [`ValFact`] of `inst` when observed inside `block`.
     ///
     /// Re-evaluates local scalar expressions up to depth `<= 6` using `block`'s dominator-scoped
-    /// refinements, so expressions defined above a dominating guard (such as
-    /// `select(off == 3, 9, off << 1)` under `off < 8`) immediately reflect the tightened bounds.
+    /// refinements, a 16-slot stack DAG memo, and O(1) `nearest_ref_dom` early-stop.
     pub fn fact_at(&self, block: Block, inst: usize) -> ValFact {
-        if inst >= self.inst_count {
-            return ValFact::UNKNOWN_ANY;
-        }
-        let b = block.0;
-        eval_expr_at(
-            &self.widths,
-            &self.stable,
-            &self.expr_kind,
-            &self.op0,
-            &self.op1,
-            &self.op2,
-            inst,
-            |v| self.direct_fact(b, v),
-        )
+        let mut memo = EvalMemo::new();
+        let mut work = 0u64;
+        self.fact_at_with_memo(block, inst, &mut memo, &mut work)
+    }
+
+    /// [`Self::fact_at`] accumulating exact evaluation + lookup steps into `work` (test-only).
+    #[cfg(test)]
+    pub(super) fn fact_at_counted(&self, block: Block, inst: usize, work: &mut u64) -> ValFact {
+        let mut memo = EvalMemo::new();
+        self.fact_at_with_memo(block, inst, &mut memo, work)
     }
 
     /// Provable [`KnownBits`] of `inst` inside `block`.
@@ -3101,6 +3426,7 @@ impl<A: Allocator> ValueInfo<A> {
 
     /// Evaluates `icmp(cond, lhs, rhs)` inside `block`, returning `Some(true)` / `Some(false)`
     /// whenever the comparison is statically decided by [`KnownBits`] or [`ConstRange`].
+    /// Shares one 16-slot stack DAG memo across both operands.
     pub fn eval_icmp(&self, block: Block, cond: IntCond, lhs: usize, rhs: usize) -> Option<bool> {
         let w = self.width_of(lhs);
         if w == 0 || w != self.width_of(rhs) {
@@ -3112,8 +3438,10 @@ impl<A: Allocator> ValueInfo<A> {
                 IntCond::Eq | IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge
             ));
         }
-        let fa = self.fact_at(block, lhs);
-        let fb = self.fact_at(block, rhs);
+        let mut memo = EvalMemo::new();
+        let mut work = 0u64;
+        let fa = self.fact_at_with_memo(block, lhs, &mut memo, &mut work);
+        let fb = self.fact_at_with_memo(block, rhs, &mut memo, &mut work);
         eval_icmp_facts(cond, w, fa, fb)
     }
 }
@@ -3624,5 +3952,241 @@ mod tests {
         let info = ValueInfo::analyze(f.view(), TestHeap);
         assert!(info.dominates(Block(0), Block(0)));
         assert_eq!(info.max_u64(Block(0), c.index()), Some(5));
+    }
+
+    #[test]
+    fn linear_work_on_256_way_switch_and_deep_diamond_cfg() {
+        use crate::{Func, Value};
+
+        fn build_switch_cfg(k: usize) -> (Func<TestHeap>, Block, blaze_own::Vec<Block, TestHeap>, Value, Value, Value) {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I32)],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let default_blk = b.create_block(BlockKind::Normal);
+            let merge = b.create_block(BlockKind::Normal);
+            let mut case_blks = blaze_own::Vec::with_capacity_in(k, TestHeap);
+            for _ in 0..k {
+                case_blks.push(b.create_block(BlockKind::Normal));
+            }
+
+            b.begin(entry);
+            let scrutinee = b.param(Ty::I32);
+            let y = b.param(Ty::I32);
+            let mask255 = b.iconst(Ty::I32, 0xff);
+            // Depth-5 Fibonacci-like diamond DAG: `d5 = 13 * (scrutinee & 0xff)`.
+            // Without the 16-slot stack memo, expanding `d5` would blow up exponentially.
+            let d0 = b.binary(Op::And, Flags::NONE, scrutinee, mask255);
+            let d1 = b.binary(Op::Add, Flags::NONE, d0, d0);
+            let d2 = b.binary(Op::Add, Flags::NONE, d1, d0);
+            let d3 = b.binary(Op::Add, Flags::NONE, d2, d1);
+            let d4 = b.binary(Op::Add, Flags::NONE, d3, d2);
+            let d5 = b.binary(Op::Add, Flags::NONE, d4, d3);
+            let mut cases = blaze_own::Vec::with_capacity_in(k, TestHeap);
+            for (i, &cb) in case_blks.iter().enumerate() {
+                let cv = u128::try_from(i).unwrap_or(0);
+                cases.push((cv, (cb, &[][..])));
+            }
+            b.switch(scrutinee, (default_blk, &[]), &cases);
+
+            for (i, &cb) in case_blks.iter().enumerate() {
+                b.begin(cb);
+                let ci = b.iconst(Ty::I32, u128::try_from(i).unwrap_or(0));
+                let _eq = b.icmp(IntCond::Eq, scrutinee, ci);
+                let sum = b.binary(Op::Add, Flags::NONE, d5, y);
+                b.jump((merge, &[sum]));
+            }
+
+            b.begin(default_blk);
+            let zero = b.iconst(Ty::I32, 0);
+            b.jump((merge, &[zero]));
+
+            b.begin(merge);
+            let merged = b.param(Ty::I32);
+            b.ret(&[merged]);
+
+            let Ok(func) = b.finish_checked() else {
+                panic!("synthetic switch CFG failed verification");
+            };
+            (func, entry, case_blks, scrutinee, d5, y)
+        }
+
+        fn build_deep_diamond_cfg(depth: usize) -> (Func<TestHeap>, Block, Block, Block, Value, Value, Value) {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I1)],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let cold = b.create_block(BlockKind::Normal);
+            let mut heads = blaze_own::Vec::with_capacity_in(depth + 1, TestHeap);
+            let mut lefts = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+            let mut rights = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+            for _ in 0..=depth {
+                heads.push(b.create_block(BlockKind::Normal));
+            }
+            for _ in 0..depth {
+                lefts.push(b.create_block(BlockKind::Normal));
+                rights.push(b.create_block(BlockKind::Normal));
+            }
+
+            b.begin(entry);
+            let x = b.param(Ty::I32);
+            let flag = b.param(Ty::I1);
+            let c100 = b.iconst(Ty::I32, 100);
+            let c1 = b.iconst(Ty::I32, 1);
+            // Depth-5 diamond DAG above the guard.
+            let g0 = b.binary(Op::Add, Flags::NONE, x, c1);
+            let g1 = b.binary(Op::Add, Flags::NONE, g0, g0);
+            let g2 = b.binary(Op::Add, Flags::NONE, g1, g0);
+            let g3 = b.binary(Op::Add, Flags::NONE, g2, g1);
+            let guard = b.icmp(IntCond::Ult, x, c100);
+            let Some(&h0) = heads.first() else {
+                panic!("missing diamond head 0");
+            };
+            b.br(Flags::NONE, guard, (h0, &[x]), (cold, &[]));
+
+            for i in 0..depth {
+                let Some(&hi) = heads.get(i) else {
+                    panic!("missing diamond head");
+                };
+                let Some(&li) = lefts.get(i) else {
+                    panic!("missing diamond left");
+                };
+                let Some(&ri) = rights.get(i) else {
+                    panic!("missing diamond right");
+                };
+                let Some(&hnext) = heads.get(i + 1) else {
+                    panic!("missing diamond next head");
+                };
+                b.begin(hi);
+                let acc = b.param(Ty::I32);
+                b.br(Flags::NONE, flag, (li, &[]), (ri, &[]));
+
+                b.begin(li);
+                let lv = b.binary(Op::Xor, Flags::NONE, acc, c1);
+                b.jump((hnext, &[lv]));
+
+                b.begin(ri);
+                let rv = b.binary(Op::Or, Flags::NONE, acc, c1);
+                b.jump((hnext, &[rv]));
+            }
+
+            let Some(&hlast) = heads.get(depth) else {
+                panic!("missing final diamond head");
+            };
+            b.begin(hlast);
+            let last_acc = b.param(Ty::I32);
+            let _still_lt = b.icmp(IntCond::Ult, x, c100);
+            let out = b.binary(Op::Add, Flags::NONE, last_acc, g3);
+            b.ret(&[out]);
+
+            b.begin(cold);
+            let z = b.iconst(Ty::I32, 0);
+            b.ret(&[z]);
+
+            let Ok(func) = b.finish_checked() else {
+                panic!("synthetic deep diamond CFG failed verification");
+            };
+            let Some(&l0) = lefts.first() else {
+                panic!("missing left 0");
+            };
+            (func, h0, l0, hlast, x, c100, g3)
+        }
+
+        // Measure 64-way vs 256-way switch (4x scale).
+        let (f_sw64, _, _, _, _, _) = build_switch_cfg(64);
+        let vi_sw64 = ValueInfo::analyze(f_sw64.view(), TestHeap);
+        let mut q_sw64 = 0u64;
+        for blk in 0..f_sw64.view().blocks() {
+            let block = Block(u32::try_from(blk).unwrap_or(0));
+            for inst in f_sw64.view().block(block) {
+                let _ = vi_sw64.fact_at_counted(block, inst, &mut q_sw64);
+            }
+        }
+        let work_sw64 = vi_sw64.analyze_work().saturating_add(q_sw64);
+
+        let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256);
+        let vi_sw256 = ValueInfo::analyze(f_sw256.view(), TestHeap);
+        let mut q_sw256 = 0u64;
+        for blk in 0..f_sw256.view().blocks() {
+            let block = Block(u32::try_from(blk).unwrap_or(0));
+            for inst in f_sw256.view().block(block) {
+                let _ = vi_sw256.fact_at_counted(block, inst, &mut q_sw256);
+            }
+        }
+        let work_sw256 = vi_sw256.analyze_work().saturating_add(q_sw256);
+
+        // Correctness on 256-way switch: O(1) dominance, case >= 64 refinement, and DAG memo.
+        let Some(&case0) = cases_sw.first() else { panic!("missing case 0") };
+        let Some(&case127) = cases_sw.get(127) else { panic!("missing case 127") };
+        let Some(&case255) = cases_sw.get(255) else { panic!("missing case 255") };
+        assert!(vi_sw256.dominates(entry_sw, case255));
+        assert!(!vi_sw256.dominates(case0, case255));
+        assert_eq!(vi_sw256.fact_at(case0, scrut_sw.index()).is_constant(), Some(0));
+        assert_eq!(vi_sw256.fact_at(case127, scrut_sw.index()).is_constant(), Some(127));
+        assert_eq!(vi_sw256.fact_at(case255, scrut_sw.index()).is_constant(), Some(255));
+        assert_eq!(vi_sw256.fact_at(case255, d5_sw.index()).is_constant(), Some(13 * 255));
+
+        // Hard linear-time assertions (quadratic 4x scale would be ~16x; linear is ~4x).
+        assert!(
+            work_sw256 <= work_sw64.saturating_mul(6),
+            "256-way switch work grew superlinearly: work_sw64={work_sw64}, work_sw256={work_sw256}"
+        );
+        let sw256_insts = u64::try_from(f_sw256.view().len()).unwrap_or(1);
+        assert!(
+            work_sw256 <= sw256_insts.saturating_mul(64),
+            "256-way switch work exceeded linear budget: work_sw256={work_sw256}, insts={sw256_insts}"
+        );
+
+        // Measure 64-deep vs 256-deep diamond CFG (4x scale; 256-deep has ~770 blocks, depth > 256).
+        let (f_d64, _, _, _, _, _, _) = build_deep_diamond_cfg(64);
+        let vi_d64 = ValueInfo::analyze(f_d64.view(), TestHeap);
+        let mut q_d64 = 0u64;
+        for blk in 0..f_d64.view().blocks() {
+            let block = Block(u32::try_from(blk).unwrap_or(0));
+            for inst in f_d64.view().block(block) {
+                let _ = vi_d64.fact_at_counted(block, inst, &mut q_d64);
+            }
+        }
+        let work_d64 = vi_d64.analyze_work().saturating_add(q_d64);
+
+        let (f_d256, h0, l0, h256, x_d, c100_d, g3_d) = build_deep_diamond_cfg(256);
+        let vi_d256 = ValueInfo::analyze(f_d256.view(), TestHeap);
+        let mut q_d256 = 0u64;
+        for blk in 0..f_d256.view().blocks() {
+            let block = Block(u32::try_from(blk).unwrap_or(0));
+            for inst in f_d256.view().block(block) {
+                let _ = vi_d256.fact_at_counted(block, inst, &mut q_d256);
+            }
+        }
+        let work_d256 = vi_d256.analyze_work().saturating_add(q_d256);
+
+        // Correctness at dom depth 256+ (no MAX_DOM_WALK=32 truncation!).
+        assert!(vi_d256.dominates(h0, h256));
+        assert!(!vi_d256.dominates(l0, h256));
+        assert_eq!(vi_d256.max_u64(h256, x_d.index()), Some(99));
+        assert_eq!(vi_d256.eval_icmp(h256, IntCond::Ult, x_d.index(), c100_d.index()), Some(true));
+        // `g3 = 5 * (x + 1)` with `x in [0, 99]` => `g3 in [5, 500]`.
+        assert_eq!(vi_d256.max_u64(h256, g3_d.index()), Some(500));
+
+        // Hard linear-time assertions for deep diamond CFG.
+        assert!(
+            work_d256 <= work_d64.saturating_mul(6),
+            "deep diamond work grew superlinearly: work_d64={work_d64}, work_d256={work_d256}"
+        );
+        let d256_insts = u64::try_from(f_d256.view().len()).unwrap_or(1);
+        assert!(
+            work_d256 <= d256_insts.saturating_mul(64),
+            "deep diamond work exceeded linear budget: work_d256={work_d256}, insts={d256_insts}"
+        );
     }
 }

@@ -222,7 +222,7 @@ fn board_separates_build_rs_fetch_proc_macro_and_blaze_in_live_and_periodic_outp
         0,
         118_200_000_000,
     );
-    // Live Wasmtime proc-macro expansion via `show_activity` must appear without changing stage counts.
+    // Live proc-macro expansion via `show_activity` must appear without changing stage counts.
     let _proc = board.show_activity(
         blaze_screen::WorkKind::ProcMacro,
         Label::of("serde_derive"),

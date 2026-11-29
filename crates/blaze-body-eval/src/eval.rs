@@ -16,7 +16,7 @@ use core::cmp::Ordering;
 
 use blaze_body::{
     AggregateKind, AssertKind, BinOp, Block, Callee, CalleeId, CastKind, Const, ConstKind, Local, Operand, Ops,
-    Place, Proj, Stmt, StmtKind, UnOp, Value, Verified,
+    PTysView, Place, Proj, Stmt, StmtKind, UnOp, Value, Verified, VerifiedUnified,
 };
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{BuildError, FnTrait, Instance, InstanceKey, closure_method_key_args, ground, instance_key};
@@ -87,6 +87,56 @@ pub fn eval_body<'w, 'a, W: BodyWorld, L: Layout>(
     }
 }
 
+/// Evaluates the root body of a verified `BZIR01` unified record (`VerifiedUnified`) directly
+/// over its zero-copy [`PTysView`] with zero `Vec<PNode>` table decode.
+pub fn eval_unified<'w, 'a, W: BodyWorld, L: Layout>(
+    world: &'w W,
+    layout: &mut L,
+    ground: &mut PortableTys<'_>,
+    ir: VerifiedUnified<'w>,
+    args: List,
+    limits: Limits,
+    alloc: Alloc<'a>,
+) -> Result<Answer<DataRecord<Alloc<'a>>>, EvalError<'a>> {
+    let item = ir.owner();
+    let mut m = Machine {
+        world,
+        layout,
+        ground,
+        mem: Memory::new_in(limits.memory, alloc),
+        frames: Vec::new_in(alloc),
+        consts: Vec::new_in(alloc),
+        promoted: Vec::new_in(alloc),
+        anons: Vec::new_in(alloc),
+        statics: Vec::new_in(alloc),
+        fns: Vec::new_in(alloc),
+        vtables: Vec::new_in(alloc),
+        type_names: Vec::new_in(alloc),
+        type_ids: Vec::new_in(alloc),
+        bytes_consts: Vec::new_in(alloc),
+        proj_scratch: Vec::new_in(alloc),
+        body_live: Vec::new_in(alloc),
+        live_bits: Vec::new_in(alloc),
+        inst_tys: Vec::new_in(alloc),
+        cached_tys: Vec::new_in(alloc),
+        min_align: Vec::new_in(alloc),
+        limits,
+        steps: 0,
+        alloc,
+        at: None,
+    };
+    match m.run_unified(ir, args) {
+        Ok(rec) => Ok(Answer::Done(rec)),
+        Err(Stop::Need(n)) => Ok(Answer::Need(n)),
+        Err(Stop::Fault(fault)) => Err(EvalError { constant: item, at: m.at, fault }),
+        Err(Stop::SubFrame) => Err(EvalError {
+            constant: item,
+            at: m.at,
+            fault: Fault::Refused(malformed("unhandled sub-body frame transition")),
+        }),
+    }
+}
+
 /// How a step stopped the run.
 pub(crate) enum Stop<'a> {
     Fault(Fault<'a>),
@@ -130,24 +180,53 @@ pub(crate) fn build_refusal(e: BuildError) -> Refusal<'static> {
 /// How many of a body's own types [`ground_in`] nests through before it refuses (rule 18).
 const OWN_TY_DEPTH: u32 = 256;
 
+/// How a frame's portable type table is accessed: borrowed `PTys` or zero-copy `BZIR01` `PTysView`.
+#[derive(Clone, Copy)]
+pub(crate) enum TySource<'w> {
+    Borrowed(PTys<'w>),
+    Unified(PTysView<'w>),
+}
+
 /// What [`ground_in`] reads: the body (its type overlay), the record's table it was built
 /// against, the frame's ground arguments, and where it grounds.
 struct GroundCx<'c, 'w, 't> {
     body: Verified<'w>,
-    from: PTys<'w>,
+    from: TySource<'w>,
     args: &'c [PTy],
     g: &'c mut PortableTys<'t>,
     scratch: Alloc<'c>,
     facts: &'c dyn LayoutFacts,
 }
 
+impl<'c, 'w> GroundCx<'c, 'w, '_> {
+    fn list_entries(&self, l: List) -> Result<Vec<PTy, Alloc<'c>>, Refusal<'static>> {
+        let mut out: Vec<PTy, Alloc<'c>> = Vec::with_capacity_in(usize::try_from(l.len).unwrap_or(0), self.scratch);
+        match self.from {
+            TySource::Borrowed(from) => {
+                let src = self.body.ty_list(&from, l).map_err(|_| malformed("a list past the body's type table"))?;
+                for i in 0..src.len() {
+                    let t = src.get(i).ok_or(malformed("a list entry past its list"))?;
+                    out.push(t);
+                }
+            }
+            TySource::Unified(view) => {
+                let src = view.resolve_list(self.body.body(), l).map_err(|_| malformed("a list past the unified type table"))?;
+                for &w in src {
+                    out.push(PTy(w));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// `ty`, a handle the body names (the record's table `from` below the body's overlay, the
 /// overlay's from `Verified::ty_base` on), at `args` (types of `g`), as a type of `g`. A record
-/// type goes to `blaze_build::ground`; an overlay node is rebuilt in `g` over its grounded
-/// children.
+/// type goes to `blaze_build::ground`; an overlay or zero-copy `BZIR01` node is rebuilt in `g`
+/// over its grounded children.
 fn ground_in(
     body: Verified<'_>,
-    from: PTys<'_>,
+    from: TySource<'_>,
     args: &[PTy],
     ty: PTy,
     g: &mut PortableTys<'_>,
@@ -170,11 +249,16 @@ fn ground_own(cx: &mut GroundCx<'_, '_, '_>, ty: PTy, depth: u32) -> Result<PTy,
         match step {
             Step::Visit(cur, cur_depth) => {
                 let node = match cx.body.own_ty(cur) {
-                    Ok(None) => {
-                        let g = ground(cx.from, cur, cx.args, cx.g, cx.scratch, cx.facts).map_err(build_refusal)?;
-                        vals.push(g);
-                        continue;
-                    }
+                    Ok(None) => match cx.from {
+                        TySource::Borrowed(from) => {
+                            let g = ground(from, cur, cx.args, cx.g, cx.scratch, cx.facts).map_err(build_refusal)?;
+                            vals.push(g);
+                            continue;
+                        }
+                        TySource::Unified(view) => {
+                            view.node(cur).map_err(|_| malformed("a type handle past the unified type table"))?
+                        }
+                    },
                     Ok(Some(n)) => n,
                     Err(_) => return Err(malformed("a type handle past the body's overlay")),
                 };
@@ -219,31 +303,25 @@ fn ground_own(cx: &mut GroundCx<'_, '_, '_>, ty: PTy, depth: u32) -> Result<PTy,
                     | PNode::Coroutine { args: l, .. }
                     | PNode::Dynamic(l)
                     | PNode::ExTrait(_, l) => {
-                        let src = cx.body.ty_list(&cx.from, l).map_err(|_| malformed("a list past the body's type table"))?;
-                        let len = src.len();
-                        work.push(Step::Finish { node, list_len: len });
-                        for i in (0..len).rev() {
-                            let t = src.get(i).ok_or(malformed("a list entry past its list"))?;
+                        let src = cx.list_entries(l)?;
+                        work.push(Step::Finish { node, list_len: src.len() });
+                        for &t in src.iter().rev() {
                             work.push(Step::Visit(t, d));
                         }
                     }
                     PNode::Pat(t, l) => {
-                        let src = cx.body.ty_list(&cx.from, l).map_err(|_| malformed("a list past the body's type table"))?;
-                        let len = src.len();
-                        work.push(Step::Finish { node, list_len: len });
-                        for i in (0..len).rev() {
-                            let item = src.get(i).ok_or(malformed("a list entry past its list"))?;
+                        let src = cx.list_entries(l)?;
+                        work.push(Step::Finish { node, list_len: src.len() });
+                        for &item in src.iter().rev() {
                             work.push(Step::Visit(item, d));
                         }
                         work.push(Step::Visit(t, d));
                     }
                     PNode::ExProj { args, term, .. } => {
-                        let src = cx.body.ty_list(&cx.from, args).map_err(|_| malformed("a list past the body's type table"))?;
-                        let len = src.len();
-                        work.push(Step::Finish { node, list_len: len });
+                        let src = cx.list_entries(args)?;
+                        work.push(Step::Finish { node, list_len: src.len() });
                         work.push(Step::Visit(term, d));
-                        for i in (0..len).rev() {
-                            let item = src.get(i).ok_or(malformed("a list entry past its list"))?;
+                        for &item in src.iter().rev() {
                             work.push(Step::Visit(item, d));
                         }
                     }
@@ -312,10 +390,9 @@ fn ground_own(cx: &mut GroundCx<'_, '_, '_>, ty: PTy, depth: u32) -> Result<PTy,
 
 /// The list `l` the body names, each entry grounded, interned in `g`.
 fn ground_own_list(cx: &mut GroundCx<'_, '_, '_>, l: List, depth: u32) -> Result<List, Refusal<'static>> {
-    let src = cx.body.ty_list(&cx.from, l).map_err(|_| malformed("a list past the body's type table"))?;
+    let src = cx.list_entries(l)?;
     let mut out: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(src.len(), cx.scratch);
-    for i in 0..src.len() {
-        let t = src.get(i).ok_or(malformed("a list entry past its list"))?;
+    for &t in src.iter() {
         out.push(ground_own(cx, t, depth)?);
     }
     cx.g.intern_list(&out).map_err(|_| malformed("a ground list the table cannot hold"))
@@ -341,7 +418,7 @@ enum Ret {
 pub(crate) struct Frame<'w, 'a> {
     pub(crate) item: ItemKey,
     pub(crate) body: Verified<'w>,
-    pub(crate) types: PTys<'w>,
+    pub(crate) types: TySource<'w>,
     /// The ground arguments list handle in `ground`.
     pub(crate) args_list: List,
     /// The ground arguments, a copy of the list `ground` holds.
@@ -442,6 +519,22 @@ pub(crate) struct Machine<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> {
 impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
     fn run(&mut self, item: ItemKey, args: List) -> R<'a, DataRecord<Alloc<'a>>> {
         let root = self.frame(item, args, Ret::Call { dest: None, target: None })?;
+        self.run_root_frame(root)
+    }
+
+    fn run_unified(&mut self, ir: VerifiedUnified<'w>, args: List) -> R<'a, DataRecord<Alloc<'a>>> {
+        let root = self.frame_from_parts(
+            BodyId::Item(ir.owner()),
+            ir.owner(),
+            ir.root_body(),
+            TySource::Unified(ir.tys()),
+            args,
+            Ret::Call { dest: None, target: None },
+        )?;
+        self.run_root_frame(root)
+    }
+
+    fn run_root_frame(&mut self, root: Frame<'w, 'a>) -> R<'a, DataRecord<Alloc<'a>>> {
         if root.body.args() != 0 {
             return Err(malformed("a constant's body that takes arguments").into());
         }
@@ -628,9 +721,10 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
             StmtKind::Unreachable => return Err(Refusal::Unreachable.into()),
             StmtKind::Resume => return Err(malformed("`resume` reached: the evaluator follows no unwind edge").into()),
             StmtKind::Terminate => return Err(Stop::Fault(Fault::Abort)),
-            StmtKind::Suspend { .. } | StmtKind::Cancelled => {
-                return Err(unsupported("a suspension (a coroutine's) in a constant").into());
+            StmtKind::Suspend { .. } | StmtKind::Cancelled | StmtKind::Do { .. } => {
+                return Err(unsupported("a suspension (a coroutine's or effect's) in a constant").into());
             }
+            StmtKind::Defer(_) => return Err(unsupported("`defer` in a constant").into()),
             StmtKind::InlineAsm { .. } => return Err(unsupported("inline assembly in a constant").into()),
         }
         Ok(None)
@@ -693,20 +787,32 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
     }
 
     fn frame_from_bodied(&mut self, body_id: BodyId, b: Bodied<'w>, args: List, ret: Ret) -> R<'a, Frame<'w, 'a>> {
+        self.frame_from_parts(body_id, b.item, b.body, TySource::Borrowed(b.types), args, ret)
+    }
+
+    fn frame_from_parts(
+        &mut self,
+        body_id: BodyId,
+        item: ItemKey,
+        body: Verified<'w>,
+        types: TySource<'w>,
+        args: List,
+        ret: Ret,
+    ) -> R<'a, Frame<'w, 'a>> {
         if self.frames.len() >= usize::try_from(self.limits.depth).unwrap_or(usize::MAX) {
             return Err(Refusal::CallDepth { limit: self.limits.depth }.into());
         }
         let mut argv: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
         argv.extend_from_slice(self.ground.view().list(args).map_err(|_| malformed("a call's arguments past the ground table"))?);
-        let n = usize::try_from(b.body.locals()).map_err(|_| malformed("local count overflow"))?;
+        let n = usize::try_from(body.locals()).map_err(|_| malformed("local count overflow"))?;
         // Scan StorageLive statements once per body (avoids O(stmts) scan on every recursive call).
         let (live_start, live_len) = match self.body_live.iter().find(|&&(k, _, _)| k == body_id) {
             Some(&(_, s, l)) => (usize::try_from(s).unwrap_or(0), usize::try_from(l).unwrap_or(0)),
             None => {
                 let s = self.live_bits.len();
                 self.live_bits.resize(s + n, false);
-                for st in 0..b.body.stmts() {
-                    if let StmtKind::StorageLive(l) = b.body.stmt(Stmt(st)).kind
+                for st in 0..body.stmts() {
+                    if let StmtKind::StorageLive(l) = body.stmt(Stmt(st)).kind
                         && let Ok(li) = usize::try_from(l.0)
                         && let Some(bit) = self.live_bits.get_mut(s + li)
                     {
@@ -724,12 +830,12 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
             Some(&(_, _, s, l)) => (s, l),
             None => {
                 let s = u32::try_from(self.cached_tys.len()).map_err(|_| malformed("cached_tys overflow"))?;
-                for l in 0..b.body.locals() {
-                    let decl = b.body.local(Local(l));
-                    let gty = ground_in(b.body, b.types, &argv, decl.ty, &mut *self.ground, self.alloc, self.world)?;
+                for l in 0..body.locals() {
+                    let decl = body.local(Local(l));
+                    let gty = ground_in(body, types, &argv, decl.ty, &mut *self.ground, self.alloc, self.world)?;
                     self.cached_tys.push(gty);
                 }
-                let n32 = b.body.locals();
+                let n32 = body.locals();
                 self.inst_tys.push((body_id, args, s, n32));
                 (s, n32)
             }
@@ -756,14 +862,14 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
             }
         }
         Ok(Frame {
-            item: b.item,
-            body: b.body,
-            types: b.types,
+            item,
+            body,
+            types,
             args_list: args,
             args: argv,
             tys: (tys_start, tys_len),
             locals,
-            at: b.body.entry(),
+            at: body.entry(),
             ret,
         })
     }
@@ -1335,7 +1441,7 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                     _ => return Err(malformed("a const parameter whose argument is no value").into()),
                 }
             }
-            ConstKind::Bytes { .. } => {
+            ConstKind::Bytes { .. } | ConstKind::CStr { .. } => {
                 let bytes = body.bytes(c).ok_or(Stop::from(malformed("a bytes constant with no bytes")))?;
                 let data = match self.bytes_consts.iter().find(|&&(it, kc, _)| it == owner && kc == c) {
                     Some(&(_, _, id)) => id,
@@ -1347,7 +1453,17 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                         id
                     }
                 };
-                self.ptr_or_data(data, ty, None)?
+                if matches!(decl.kind, ConstKind::CStr { .. }) {
+                    // `&CStr` (a wide pointer whose metadata is the byte length including trailing NUL).
+                    let tmp = self.mem.allocate(2 * PTR, 3, true, Origin::Data)?;
+                    let at = Pointer { alloc: tmp, offset: 0 };
+                    self.mem.write(at, PTR, Scalar::Ptr(Pointer { alloc: data, offset: 0 }))?;
+                    let byte_len = self.alloc_len(data)?;
+                    self.mem.write(at.at(PTR), PTR, Scalar::Int(u128::from(byte_len)))?;
+                    Src::Temp(tmp)
+                } else {
+                    self.ptr_or_data(data, ty, None)?
+                }
             }
             ConstKind::Item { key, args } => {
                 let args = self.ground_list(args)?;
@@ -1800,7 +1916,102 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
                 self.put(d, 1u128 << align)
             }
             Value::ThreadLocalAddr(_) => Err(unsupported("a thread-local's address in a constant").into()),
+            Value::OffsetOf { ty, fields_start, fields_len } => {
+                let off = self.eval_offset_of(ty, fields_start, fields_len)?;
+                self.put(d, u128::from(off))
+            }
+            Value::FormatArgs { .. } => Err(unsupported("`format_args!` in a constant").into()),
         }
+    }
+
+    fn eval_offset_of(&mut self, ty: PTy, fields_start: u32, fields_len: u32) -> R<'a, u64> {
+        let body = self.top()?.body;
+        let mut cur_ty = self.ground_ty(ty)?;
+        let mut total: u64 = 0;
+        let mut pending_variant: Option<u32> = None;
+        for step in 0..fields_len {
+            let name = body.offset_of_field(fields_start, fields_len, step);
+            match self.node(cur_ty)? {
+                PNode::Tuple(l) => {
+                    let fields = self
+                        .ground
+                        .view()
+                        .list(l)
+                        .map_err(|_| malformed("a tuple's fields past the ground table"))?;
+                    let mut found: Option<(u32, PTy)> = None;
+                    for (idx, &fty) in fields.iter().enumerate() {
+                        let idx_u32 = u32::try_from(idx).map_err(|_| malformed("tuple field index overflow"))?;
+                        if blaze_typeck::Name::of_index(idx_u32) == name {
+                            found = Some((idx_u32, fty));
+                            break;
+                        }
+                    }
+                    let (fi, fty) = found.ok_or(Stop::from(malformed("`offset_of!` tuple field not found")))?;
+                    let off = self.field_offset(cur_ty, 0, fi)?;
+                    total = total.checked_add(off).ok_or(Stop::from(malformed("`offset_of!` byte offset overflow")))?;
+                    cur_ty = fty;
+                }
+                PNode::Record(schema, l) => {
+                    let idx = self
+                        .ground
+                        .view()
+                        .record_field_index(schema, name)
+                        .ok_or(Stop::from(malformed("`offset_of!` record field not found")))?;
+                    let fields = self
+                        .ground
+                        .view()
+                        .list(l)
+                        .map_err(|_| malformed("a record's fields past the ground table"))?;
+                    let fty = *fields
+                        .get(usize::try_from(idx).unwrap_or(usize::MAX))
+                        .ok_or(Stop::from(malformed("`offset_of!` record field past list")))?;
+                    let off = self.field_offset(cur_ty, 0, idx)?;
+                    total = total.checked_add(off).ok_or(Stop::from(malformed("`offset_of!` byte offset overflow")))?;
+                    cur_ty = fty;
+                }
+                PNode::Adt(adt_key, _) => {
+                    let adt = self
+                        .world
+                        .adt(adt_key)
+                        .ok_or(Stop::from(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
+                    if adt.kind == AdtKind::Enum && pending_variant.is_none() {
+                        let vi = adt
+                            .variants
+                            .iter()
+                            .position(|v| v.name == name)
+                            .and_then(|i| u32::try_from(i).ok())
+                            .ok_or(Stop::from(malformed("`offset_of!` enum variant not found")))?;
+                        pending_variant = Some(vi);
+                        continue;
+                    }
+                    let vi = pending_variant.take().unwrap_or(0);
+                    let variant = adt
+                        .variants
+                        .get(usize::try_from(vi).unwrap_or(usize::MAX))
+                        .ok_or(Stop::from(malformed("`offset_of!` variant past ADT")))?;
+                    let vfields = adt
+                        .fields
+                        .get(variant.fields.range())
+                        .ok_or(Stop::from(malformed("`offset_of!` variant fields past ADT")))?;
+                    let fi = vfields
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, f)| {
+                            let i_u32 = u32::try_from(i).ok()?;
+                            (f.name == name || blaze_typeck::Name::of_index(i_u32) == name).then_some(i_u32)
+                        })
+                        .ok_or(Stop::from(malformed("`offset_of!` ADT field not found")))?;
+                    let off = self.field_offset(cur_ty, vi, fi)?;
+                    total = total.checked_add(off).ok_or(Stop::from(malformed("`offset_of!` byte offset overflow")))?;
+                    cur_ty = self.field_ty(cur_ty, vi, fi)?;
+                }
+                _ => return Err(malformed("`offset_of!` on a type without fields").into()),
+            }
+        }
+        if pending_variant.is_some() {
+            return Err(malformed("`offset_of!` ended on an enum variant without a field").into());
+        }
+        Ok(total)
     }
 
     fn write_union(&mut self, d: Pl, field_idx: u32, mut ops: impl Iterator<Item = Operand>) -> R<'a, ()> {
@@ -2372,15 +2583,15 @@ impl<'w, 'g, 't, 'a, W: BodyWorld, L: Layout> Machine<'w, 'g, 't, 'a, W, L> {
         order.push(root);
         // blaze-build's data form holds the standard vector (data.rs), so the record is built in
         // it directly, in the same allocator: no copy from blaze-own's.
-        let mut allocs: alloc::vec::Vec<DataAlloc<Alloc<'a>>, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
+        let mut allocs = crate::data_vec::<DataAlloc<Alloc<'a>>, _>(0, self.alloc);
         let mut k = 0;
         while let Some(&id) = order.get(k) {
             k += 1;
             let align = self.effective_align_log2(id)?;
-            let mut bytes: alloc::vec::Vec<u8, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
+            let mut bytes = crate::data_vec::<u8, _>(0, self.alloc);
             bytes.extend_from_slice(self.mem.bytes(id)?);
             self.mem.zero_unwritten(id, &mut bytes);
-            let mut relocs: alloc::vec::Vec<DataReloc, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
+            let mut relocs = crate::data_vec::<DataReloc, _>(0, self.alloc);
             for &(offset, to) in self.mem.relocs(id)? {
                 let target_alloc = self.mem.get(to)?;
                 let target = match target_alloc.origin {

@@ -92,7 +92,7 @@ const BUILD_FLAGS: &[ArgSpec] = &[
     flag_value("bin", "bin", None, "<name>", "Binary target to build", false),
     flag_bool("release", "release", Some('r'), "Build a standalone AOT PGO-optimized release binary", false),
     flag_bool("standalone", "standalone", None, "Build a standalone AOT binary instead of JIT-on-call", false),
-    flag_value("target", "target", None, "<triple>", "Build target (native or wasm64)", false),
+    flag_value("target", "target", None, "<triple>", "Build target triple (native)", false),
     flag_value("output", "output", Some('o'), "<path>", "Destination executable path", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
     flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),

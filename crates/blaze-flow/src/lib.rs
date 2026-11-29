@@ -8,6 +8,8 @@
 //! - [`loans`]: the borrow check: accesses and their conflicts, liveness, two-phase activation,
 //!   tier one (location-insensitive) and tier two (the Polonius rules, as stated).
 //! - [`record`]: one body's record: findings, and the [`record::Checked`] proof the builder takes.
+//! - [`view_borrows`]: field-level split-borrow view loan checker for partial-borrow views
+//!   (`&mut S.{a, b}` + `&S.{c}`) and `Soa<T>` split-column borrows.
 //!
 //! Every analysis is a sans-IO function of a flow and an allocator the caller names; every loop
 //! over a graph is bounded. Tier two counts deterministic work and refuses the body
@@ -27,6 +29,7 @@ pub mod loans;
 pub mod moves;
 pub mod record;
 pub mod suspend;
+pub mod view_borrows;
 
 #[cfg(test)]
 mod operand_order_tests;
@@ -45,3 +48,4 @@ pub use loans::{BorrowFinding, Kept, LoanParts, TierOne};
 pub use moves::{DropKind, MoveFinding, MoveFindingKind, MoveOut};
 pub use record::{Checked, Record, check, check_named};
 pub use suspend::{Saved, SavedPlan, saved, saved_plan};
+pub use view_borrows::{FieldMask, ViewLoan, ViewLoanConflict, ViewLoanKind, ViewLoanSet};

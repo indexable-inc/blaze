@@ -180,7 +180,7 @@ pub fn of(value: Option<&std::ffi::OsStr>, machine: NonZero<usize>) -> Result<Co
 ///
 /// When the OS can't say, naming the call.
 pub fn machine() -> Result<NonZero<usize>, CoresError> {
-    // A target without threads (the wasm64 seed) runs on its one thread, as its worker pool
+    // A target without threads runs on its one thread, as its worker pool
     // does (`blaze_graph::topology`): std has no count to give there.
     if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
         return Ok(NonZero::<usize>::MIN);

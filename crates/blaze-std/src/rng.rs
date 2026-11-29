@@ -15,6 +15,7 @@ pub mod req;
 
 /// A generator of its own. Not `Clone`: a copy would draw the same numbers; [`Rng::fork`]
 /// makes another that draws others.
+#[blaze::capability]
 pub struct Rng {
     draws: SplitMix64,
 }

@@ -66,7 +66,9 @@ const fn min_non_zero_cap<T>() -> usize {
 ///
 /// There is intentionally no `reset(&mut self)` reusing `'id`, because previously handed-out
 /// [`Ref32<'id, T>`] handles would otherwise become dangling or type-confused. To reclaim memory,
-/// drop `ArenaBase` and enter a fresh [`with_brand`](crate::with_brand) scope.
+/// drop `ArenaBase` and enter a fresh [`with_brand`](crate::with_brand) scope. Marked
+/// `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store an arena directly.
+#[blaze::capability]
 pub struct ArenaBase<'id, A: Allocator> {
     base: NonNull<u8>,
     /// Total allocated slab bytes (including the 8-byte reserved slot 0), or `0` if empty.

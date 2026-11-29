@@ -72,7 +72,7 @@
 //! StoreBeforeRegister caught".
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use blaze_code::datum::{self, DatumError, DatumView, FillError, Place as DatumPlace};
 use blaze_code::eh::{self, EhError, Entry, Placed};
@@ -81,7 +81,8 @@ use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{CodeView, DecodeError, Space, Symbol as CodeSymbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_launch::observe::{Kind as ObserveKind, Observe, ObserveWrite, Slotword};
-use blaze_launch::wire::run::{Declared, Down, Failure, HookKind, Needed, Symbol as WireSymbol, Up};
+use blaze_launch::wire::run::{BYTES_HELD_MOST, Declared, Down, Failure, HookKind, Needed, Symbol as WireSymbol, Up};
+use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpRequest, TierUpUp, is_tier_up_frame};
 use blaze_launch::wire::{RecordId, WireError, split};
 use blaze_launch::{Slot, Thread, Tier};
 use blaze_own::{ADeque, AVec, Alloc, Vec, VecDeque};
@@ -111,6 +112,46 @@ pub const ASK_BOUND: Nanos = Nanos(300_000_000_000);
 /// The reader thread's wait for the parent's bytes: each one that passes gives the control
 /// thread a tick, so its own wait is bounded by this.
 pub const TICK_MS: i32 = 250;
+/// Call count threshold at which a `-O0` JIT'd function queues a non-blocking SOTA tier-up.
+pub const TIER_UP_CALL_THRESHOLD: u32 = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
+/// Hard bound on concurrent in-flight background SOTA tier-up requests (Rule 18).
+pub const MAX_INFLIGHT_TIERUP: usize = blaze_launch::wire::tier_up::MAX_INFLIGHT_TIERUP;
+/// Hard bound on hot slots deferred while `inflight == MAX_INFLIGHT_TIERUP` (Rule 18).
+const MAX_PENDING_TIERUP: usize = 256;
+/// Hard bound on active count stubs armed for cold functions in one process (Rule 18).
+const MAX_COUNTED_SLOTS: usize = 16_384;
+/// Hard bound on pre-armed count stubs when `TierUpDown::Enable` arrives on a cold boot image.
+const MAX_PREARM_COUNT_STUBS: usize = 512;
+
+/// Per-symbol JIT tiering lifecycle state (`Cold -> Queued -> Sota`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum TierState {
+    /// Executing `-O0` fast-tier code.
+    Cold = 0,
+    /// Threshold reached; non-blocking `TierUpRequest` sent to parent.
+    Queued = 1,
+    /// Promoted to SOTA optimized machine code; slot word atomically swapped.
+    Sota = 2,
+}
+
+impl TierState {
+    const fn as_u8(self) -> u8 {
+        match self {
+            TierState::Cold => 0,
+            TierState::Queued => 1,
+            TierState::Sota => 2,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> TierState {
+        match raw {
+            1 => TierState::Queued,
+            2 => TierState::Sota,
+            _ => TierState::Cold,
+        }
+    }
+}
 
 /// Where code records come from when the parent files them: the store's folder the parent wrote
 /// them into, read in place (today's control). A run whose parent sends them inline
@@ -320,6 +361,10 @@ pub trait Memory {
         let _ = (slot, target);
         Ok(())
     }
+    /// Sets the countdown threshold used when emitting new `ObserveKind::Count` stubs.
+    fn set_count_threshold(&mut self, _threshold: u32) {}
+    /// Drains slots whose `ObserveKind::Count` stubs hit zero (`Counter::queued != 0`) into `hot`.
+    fn drain_hot_counters(&mut self, _hot: &mut AVec<'_, SlotId>) {}
 }
 
 /// Where a static's datum lies (blaze-code datum.rs `Place`): never written, in the code area
@@ -430,6 +475,8 @@ pub enum RunModeError {
     Sent { record: RecordId, why: SentRefused },
     /// An uncaught guest exception unwound out of the program's entry under [`End::Return`].
     Unwound,
+    /// The warm boot image (`BZBI01`, `BLAZE_LAUNCH_IMAGE`) could not be opened, mapped, or validated.
+    BootImage { why: &'static str },
 }
 
 impl From<WireError> for RunModeError {
@@ -560,6 +607,9 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::Unwound => {
                 write!(f, "an uncaught panic unwound out of the program's entry")
+            }
+            RunModeError::BootImage { why } => {
+                write!(f, "warm boot image (BLAZE_LAUNCH_IMAGE, BZBI01) failed: {why}")
             }
         }
     }
@@ -719,6 +769,146 @@ impl<'a> Numbering<'a> {
     }
 }
 
+/// Bounded sans-IO tracker for per-slot JIT tiering (`Cold -> Queued -> Sota`).
+struct TierUpTracker<'a> {
+    enabled: bool,
+    config_dirty: bool,
+    threshold: u32,
+    max_inflight: usize,
+    inflight: usize,
+    counted: usize,
+    states: AVec<'a, AtomicU8>,
+    pending: ADeque<'a, SlotId>,
+}
+
+impl<'a> TierUpTracker<'a> {
+    fn new(alloc: Alloc<'a>) -> TierUpTracker<'a> {
+        TierUpTracker {
+            enabled: false,
+            config_dirty: false,
+            threshold: TIER_UP_CALL_THRESHOLD,
+            max_inflight: MAX_INFLIGHT_TIERUP,
+            inflight: 0,
+            counted: 0,
+            states: Vec::new_in(alloc),
+            pending: VecDeque::new_in(alloc),
+        }
+    }
+
+    fn enable(&mut self, threshold: u32, max_inflight: u32) {
+        self.enabled = true;
+        self.config_dirty = true;
+        self.threshold = threshold.max(1);
+        let cap = usize::try_from(max_inflight).unwrap_or(MAX_INFLIGHT_TIERUP);
+        self.max_inflight = cap.clamp(1, MAX_INFLIGHT_TIERUP);
+    }
+
+    fn ensure_slot(&mut self, slot: SlotId) {
+        let want = slot.index().saturating_add(1);
+        while self.states.len() < want {
+            self.states.push(AtomicU8::new(TierState::Cold.as_u8()));
+        }
+    }
+
+    fn state(&self, slot: SlotId) -> TierState {
+        match self.states.get(slot.index()) {
+            Some(cell) => TierState::from_u8(cell.load(Ordering::Acquire)),
+            None => TierState::Cold,
+        }
+    }
+
+    fn try_queue(&mut self, slot: SlotId) -> bool {
+        if !self.enabled || self.inflight >= self.max_inflight {
+            return false;
+        }
+        self.ensure_slot(slot);
+        let Some(cell) = self.states.get(slot.index()) else {
+            return false;
+        };
+        if cell
+            .compare_exchange(
+                TierState::Cold.as_u8(),
+                TierState::Queued.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.inflight += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn defer_hot(&mut self, slot: SlotId) {
+        if self.state(slot) != TierState::Cold || self.pending.len() >= MAX_PENDING_TIERUP {
+            return;
+        }
+        if !self.pending.iter().any(|&queued| queued == slot) {
+            self.pending.push_back(slot);
+        }
+    }
+
+    fn mark_sota(&mut self, slot: SlotId) -> TierState {
+        self.ensure_slot(slot);
+        let Some(cell) = self.states.get(slot.index()) else {
+            return TierState::Cold;
+        };
+        let prev = TierState::from_u8(cell.swap(TierState::Sota.as_u8(), Ordering::AcqRel));
+        if prev == TierState::Queued {
+            self.inflight = self.inflight.saturating_sub(1);
+        }
+        prev
+    }
+
+    fn can_arm_counter(&self) -> bool {
+        self.enabled && self.counted < MAX_COUNTED_SLOTS
+    }
+}
+
+/// Verified SOTA `CodeRecord` bytes delivered via `TierUpDown::Ready`, held under `BYTES_HELD_MOST`.
+struct TierUpRecords<'a> {
+    held: HashIndexMap<'a, AVec<'a, u8>>,
+    counted: u64,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> TierUpRecords<'a> {
+    fn new(alloc: Alloc<'a>) -> TierUpRecords<'a> {
+        TierUpRecords { held: HashIndexMap::new_in(alloc), counted: 0, alloc }
+    }
+
+    fn insert_verified(&mut self, record: RecordId, bytes: &[u8]) -> Result<(), RunModeError> {
+        if self.held.contains_key(&record.0) {
+            return Ok(());
+        }
+        let got = blaze_blake3::hash(bytes);
+        if got != record.0 {
+            return Err(RunModeError::Sent { record, why: SentRefused::Digest { got } });
+        }
+        let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if total > BYTES_HELD_MOST.saturating_sub(self.counted) {
+            return Err(RunModeError::Sent {
+                record,
+                why: SentRefused::HeldFull { total, held: self.counted },
+            });
+        }
+        let mut owned: AVec<'a, u8> = Vec::new_in(self.alloc);
+        owned
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| RunModeError::Sent { record, why: SentRefused::NoRoom { total } })?;
+        owned.extend_from_slice(bytes);
+        self.counted = self.counted.saturating_add(total);
+        self.held.insert(record.0, owned);
+        Ok(())
+    }
+
+    fn get(&self, record: RecordId) -> Option<&[u8]> {
+        self.held.get(&record.0).map(AVec::as_slice)
+    }
+}
+
 /// The run mode's state. See the module's documentation.
 pub struct RunMode<'a> {
     slots: Numbering<'a>,
@@ -754,6 +944,12 @@ pub struct RunMode<'a> {
     /// The records the parent sent inline, assembled, checked and held for the run
     /// (run_mode/received.rs, which says where they live and when they are freed).
     received: received::Received<'a>,
+    /// Per-slot tiering state and bounded inflight queue for background SOTA tier-up.
+    tier_up: TierUpTracker<'a>,
+    /// Verified SOTA `CodeRecord` bytes delivered inline via `TierUpDown::Ready`.
+    tier_up_records: TierUpRecords<'a>,
+    /// Whether the loaded `BZBI01` image already contains SOTA-promoted functions.
+    boot_image_has_sota: bool,
     alloc: Alloc<'a>,
 }
 
@@ -795,8 +991,26 @@ impl<'a> RunMode<'a> {
             told: Vec::new_in(alloc),
             thread_locals: thread_locals::ThreadLocals::new(),
             received: received::Received::new(alloc),
+            tier_up: TierUpTracker::new(alloc),
+            tier_up_records: TierUpRecords::new(alloc),
+            boot_image_has_sota: false,
             alloc,
         }
+    }
+
+    /// Current tiering state of `slot` (`Cold`, `Queued`, or `Sota`).
+    pub fn tier_state(&self, slot: SlotId) -> TierState {
+        self.tier_up.state(slot)
+    }
+
+    /// Number of currently in-flight background SOTA tier-up requests.
+    pub fn inflight_tierup(&self) -> usize {
+        self.tier_up.inflight
+    }
+
+    /// Enables tiered JIT-on-call with the given call threshold and inflight cap.
+    pub fn enable_tier_up(&mut self, threshold: u32, max_inflight: u32) {
+        self.tier_up.enable(threshold, max_inflight);
     }
 
     /// Numbers the entry's slot (slot 0: nothing is numbered before it) and asks for its stub.
@@ -860,7 +1074,13 @@ impl<'a> RunMode<'a> {
                     match split(&inbox[used..]) {
                         Ok(Some((item, took))) => {
                             used += took;
-                            result = Down::decode(item).map_err(RunModeError::from).and_then(|(_, down)| self.down(down, out));
+                            if is_tier_up_frame(item) {
+                                result = TierUpDown::decode(item)
+                                    .map_err(RunModeError::from)
+                                    .and_then(|(_, msg)| self.on_tier_up_down(msg, out));
+                            } else {
+                                result = Down::decode(item).map_err(RunModeError::from).and_then(|(_, down)| self.down(down, out));
+                            }
                         }
                         Ok(None) => break,
                         Err(why) => result = Err(why.into()),
@@ -871,6 +1091,33 @@ impl<'a> RunMode<'a> {
                 self.inbox.copy_within(used.., 0);
                 self.inbox.truncate(left);
                 result
+            }
+        }
+    }
+
+    fn on_tier_up_down(&mut self, msg: TierUpDown<'_>, out: &mut AVec<'_, Act>) -> Result<(), RunModeError> {
+        if let Some(cut) = self.received.assembling() {
+            return Err(cut);
+        }
+        match msg {
+            TierUpDown::Enable { threshold, max_inflight } => {
+                self.tier_up.enable(threshold, max_inflight);
+                Ok(())
+            }
+            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
+                let local = self.slots.local(slot)?;
+                if self.slots.symbol(local).0 != symbol.0 {
+                    return Err(RunModeError::Redeclared { slot, symbol });
+                }
+                let state = self.slots.first.state(local)?;
+                if !matches!(state, first_call::State::Bound(_)) {
+                    return Err(RunModeError::NotBuilt {
+                        what: "a record at the optimized tier for a slot whose fast code is not bound yet",
+                    });
+                }
+                self.tier_up_records.insert_verified(record, code_record)?;
+                self.queue_placement(Act::Promote { slot: local, record }, values, out);
+                Ok(())
             }
         }
     }
@@ -1099,7 +1346,16 @@ impl<'a> RunMode<'a> {
         self.lay(slot, record, source, memory, plant, Region::Area)?;
         let mut dos: AVec<'_, Do> = Vec::new_in(self.alloc);
         self.slots.first.published(slot, &mut dos)?;
-        self.carry_dos(&dos, None, &[], out)
+        self.carry_dos(&dos, None, &[], out)?;
+        if self.tier_up.can_arm_counter()
+            && self.tier_up.state(slot) == TierState::Cold
+            && slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Body(_))
+        {
+            self.hook(slot, HookKind::Count, memory)?;
+            self.tier_up.counted += 1;
+        }
+        Ok(())
     }
 
     /// Carries [`Act::Promote`]: places `record` in the hot region and publishes it in
@@ -1114,7 +1370,88 @@ impl<'a> RunMode<'a> {
         memory: &mut impl Memory,
         plant: Plant,
     ) -> Result<(), RunModeError> {
-        self.lay(slot, record, source, memory, plant, Region::Hot)
+        self.lay(slot, record, source, memory, plant, Region::Hot)?;
+        let _ = self.tier_up.mark_sota(slot);
+        Ok(())
+    }
+
+    /// Marks `slot` hot when it crossed `TIER_UP_CALL_THRESHOLD`: transitions `Cold -> Queued`
+    /// atomically (under `MAX_INFLIGHT_TIERUP`), removes any active `Count` stub so the function
+    /// pays zero counting overhead while waiting for SOTA, and enqueues a non-blocking
+    /// `TierUpUp::Request` onto the outbox. Returns `Ok(true)` if queued now, `Ok(false)` if
+    /// already queued/SOTA or deferred by the inflight cap.
+    pub fn notify_hot(&mut self, slot: SlotId, memory: &mut impl Memory) -> Result<bool, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(false);
+        }
+        if self.tier_up.state(slot) != TierState::Cold {
+            return Ok(false);
+        }
+        let Some(wire_slot) = self.slots.wire(slot) else {
+            return Ok(false);
+        };
+        if self.tier_up.inflight >= self.tier_up.max_inflight {
+            self.tier_up.defer_hot(slot);
+            return Ok(false);
+        }
+        if !self.tier_up.try_queue(slot) {
+            return Ok(false);
+        }
+        if slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
+        {
+            self.hook(slot, HookKind::Plain, memory)?;
+        }
+        let symbol = WireSymbol(self.slots.symbol(slot).0);
+        let mut frame_buf: AVec<'_, u8> = Vec::new_in(self.alloc);
+        TierUpUp::Request(TierUpRequest { slot: wire_slot, symbol }).encode(self.next_id, &mut frame_buf)?;
+        self.next_id += 1;
+        self.outbox.extend_from_slice(frame_buf.as_slice());
+        Ok(true)
+    }
+
+    /// Drains hot count stubs from `memory`, drains deferred hot slots whenever inflight capacity
+    /// opens up, and enqueues non-blocking `TierUpUp::Request` frames without stalling mutators.
+    pub fn poll_hot_counters(&mut self, memory: &mut impl Memory) -> Result<usize, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(0);
+        }
+        if self.tier_up.config_dirty {
+            self.tier_up.config_dirty = false;
+            memory.set_count_threshold(self.tier_up.threshold);
+            if !self.boot_image_has_sota {
+                let bound_slots = self.observe.len().min(u32::try_from(MAX_PREARM_COUNT_STUBS).unwrap_or(u32::MAX));
+                for idx in 0..bound_slots {
+                    if !self.tier_up.can_arm_counter() {
+                        break;
+                    }
+                    let slot = SlotId(idx);
+                    if self.tier_up.state(slot) == TierState::Cold
+                        && matches!(self.observe.word(Slot(idx)), Slotword::Body(_))
+                    {
+                        self.hook(slot, HookKind::Count, memory)?;
+                        self.tier_up.counted += 1;
+                    }
+                }
+            }
+        }
+        let mut queued = 0usize;
+        while self.tier_up.inflight < self.tier_up.max_inflight {
+            let Some(slot) = self.tier_up.pending.pop_front() else {
+                break;
+            };
+            if self.notify_hot(slot, memory)? {
+                queued += 1;
+            }
+        }
+        let mut hot: AVec<'_, SlotId> = Vec::new_in(self.alloc);
+        memory.drain_hot_counters(&mut hot);
+        for &slot in hot.iter() {
+            if self.notify_hot(slot, memory)? {
+                queued += 1;
+            }
+        }
+        Ok(queued)
     }
 
     /// Carries [`Act::Statics`]: every static told since the last one, placed together (the
@@ -1180,7 +1517,7 @@ impl<'a> RunMode<'a> {
     /// inlined read list includes `slot`.
     pub fn hook(&mut self, slot: SlotId, kind: HookKind, memory: &mut impl Memory) -> Result<(), RunModeError> {
         let obs_slot = Slot(slot.0);
-        let mut writes = std::vec::Vec::new_in(self.alloc);
+        let mut writes = empty_obs_writes(self.alloc);
         match kind {
             HookKind::Plain => {
                 self.observe.plain(&[obs_slot], &mut writes);
@@ -1223,7 +1560,13 @@ impl<'a> RunMode<'a> {
         }
         let (_, values, inlined) = self.position_inputs.pop_front().expect("the placement at the front was just checked");
         let mut scratch = std::vec::Vec::new();
-        let bytes = self.received.bytes_of(record, source, &mut scratch)?;
+        let bytes = match region {
+            Region::Hot => match self.tier_up_records.get(record) {
+                Some(bytes) => bytes,
+                None => self.received.bytes_of(record, source, &mut scratch)?,
+            },
+            Region::Area => self.received.bytes_of(record, source, &mut scratch)?,
+        };
         let view = CodeView::read(bytes).map_err(|why| RunModeError::Decode { record, why })?;
         let unwind = blaze_code::unwind::read(view).map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = match region {
@@ -1279,7 +1622,7 @@ impl<'a> RunMode<'a> {
         // Decide the exact body-word / slot-word stores through the unified Observe overlay
         // (preserving active observe stubs and keeping callers on fast tier while any inlined
         // callee is observed).
-        let mut obs_writes = std::vec::Vec::new_in(self.alloc);
+        let mut obs_writes = empty_obs_writes(self.alloc);
         match region {
             Region::Area => self.observe.publish(Slot(slot.0), code_at, &mut obs_writes),
             Region::Hot => self.observe.publish_optimized(Slot(slot.0), code_at, inlined.as_slice(), &mut obs_writes),
@@ -1842,6 +2185,10 @@ struct NativeMemory<'a, B: Bind> {
     /// Emitted observe stubs per `(slot, kind)` with their run-view address (each emitted once;
     /// its trailing `.quad body` is updated atomically by `store_body_word`).
     observe_stubs: AVec<'a, (SlotId, ObserveKind, u64)>,
+    /// Active per-slot `ObserveKind::Count` counter addresses in `data_base` (`16`-byte aligned).
+    count_counters: AVec<'a, (SlotId, u64)>,
+    /// Call threshold used when allocating new `ObserveKind::Count` stubs.
+    tier_up_threshold: u32,
 }
 
 /// The writable data area's length: address space only, each page backed by the kernel on its
@@ -1934,6 +2281,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             span_veneer,
             alloc_veneer,
             observe_stubs: Vec::new_in(alloc),
+            count_counters: Vec::new_in(alloc),
+            tier_up_threshold: TIER_UP_CALL_THRESHOLD,
         })
     }
 
@@ -2054,9 +2403,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         match step {
             Step::Copy => {
                 self.code.copy(self.offset(placing.code_at), placing.code).map_err(RunModeError::Sys)?;
-                self.code.copy(self.offset(placing.relro_at), placing.relro).map_err(RunModeError::Sys)?;
+                // `relro` and `.eh_frame` are read-only data (never executed), so they need no
+                // per-write instruction-cache invalidation (`copy_raw`).
+                self.code.copy_raw(self.offset(placing.relro_at), placing.relro).map_err(RunModeError::Sys)?;
                 if let Some((at, bytes, _)) = placing.entry {
-                    self.code.copy(self.offset(at), bytes).map_err(RunModeError::Sys)?;
+                    self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)?;
                 }
             }
             Step::Flush => self.code.settle().map_err(RunModeError::Sys)?,
@@ -2096,9 +2447,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             return Err(RunModeError::StaticsFull);
         }
         match room {
-            // Through the write view (the area is read-only in the run view, as a relro part
-            // is).
-            Room::Code => self.code.copy(self.offset(at), bytes).map_err(RunModeError::Sys)?,
+            // Through the write view (read-only data in the run view, never executed: no icache flush).
+            Room::Code => self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)?,
             Room::Data => {
                 let inside = at.checked_sub(self.data_base).and_then(|off| off.checked_add(bytes.len() as u64)).is_some_and(|end| end <= self.data_next as u64);
                 if !inside {
@@ -2120,8 +2470,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), RunModeError> {
-        // Through the write view: the area is read-only in the run view.
-        self.code.copy(self.offset(at), bytes).map_err(RunModeError::Sys)
+        // Through the write view: read-only data in the run view (TLS descriptor/index words), never executed.
+        self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)
     }
 
     fn note(&mut self, row: fault_report::Row) {
@@ -2134,34 +2484,53 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let (stub_bytes, at) = match kind {
+            match kind {
+                ObserveKind::Count => {
+                    let counter_at = self.reserve_data(core::mem::size_of::<crate::observe::Counter>(), 16)?;
+                    let initial = crate::observe::Counter::new(self.tier_up_threshold);
+                    let counter_ptr = usize::try_from(counter_at)
+                        .map_err(|_| RunModeError::DataPast { at: counter_at, len: 16 })?
+                        as *mut crate::observe::Counter;
+                    // SAFETY: `counter_at` is 16-byte aligned inside `data_base..data_base + DATA_BYTES`
+                    // allocated via `reserve_data`, unaliased until the count stub is published below.
+                    unsafe { core::ptr::write(counter_ptr, initial) };
+                    let at = self.reserve(crate::observe::COUNT_STUB, 8)?;
+                    let stub_bytes = crate::observe::count(at, counter_at, 0).map_err(RunModeError::Reach)?;
+                    let off = self.offset(at);
+                    self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
+                    self.code.flush_range(off, stub_bytes.len()).map_err(RunModeError::Sys)?;
+                    self.count_counters.push((slot, counter_at));
+                    self.observe_stubs.push((slot, kind, at));
+                    Ok(at)
+                }
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
-                    (bytes, at)
+                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    self.observe_stubs.push((slot, kind, at));
+                    Ok(at)
                 }
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
-                    (bytes, at)
+                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    self.observe_stubs.push((slot, kind, at));
+                    Ok(at)
                 }
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
                         .map_err(RunModeError::Reach)?;
-                    (bytes, at)
+                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    self.observe_stubs.push((slot, kind, at));
+                    Ok(at)
                 }
-                ObserveKind::Count | ObserveKind::Mark => {
-                    return Err(RunModeError::NotBuilt {
-                        what: "count/mark observe stubs in run_mode (use Hook, Span, or Alloc)",
-                    });
-                }
-            };
-            self.code.write(self.offset(at), &stub_bytes).map_err(RunModeError::Sys)?;
-            self.observe_stubs.push((slot, kind, at));
-            Ok(at)
+                ObserveKind::Mark => Err(RunModeError::NotBuilt {
+                    what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
+                }),
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -2195,6 +2564,30 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
 
     fn store_slot_word(&mut self, slot: SlotId, target: u64) -> Result<(), RunModeError> {
         self.code.store(self.layout.words + slot.index() * 8, target).map_err(RunModeError::Sys)
+    }
+
+    fn set_count_threshold(&mut self, threshold: u32) {
+        self.tier_up_threshold = threshold.max(1);
+    }
+
+    fn drain_hot_counters(&mut self, hot: &mut AVec<'_, SlotId>) {
+        let mut idx = self.count_counters.len();
+        while idx > 0 {
+            idx -= 1;
+            let Some(&(slot, counter_at)) = self.count_counters.get(idx) else {
+                continue;
+            };
+            let Ok(ptr_addr) = usize::try_from(counter_at) else {
+                continue;
+            };
+            let ptr = ptr_addr as *mut crate::observe::Counter;
+            // SAFETY: every address in `self.count_counters` came from `reserve_data(..., 16)` in
+            // this `NativeMemory` (writable, 16-byte aligned, never unmapped for process lifetime).
+            if unsafe { crate::observe::Counter::take_queued(ptr) } {
+                hot.push(slot);
+                let _ = self.count_counters.swap_remove(idx);
+            }
+        }
     }
 }
 
@@ -2393,6 +2786,34 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             }
         }
     };
+    let mut boot_image_buf = [0u8; PATH_MOST];
+    let boot_image_len: Option<usize> = if matches!(handed, Handed::Comptime(_)) {
+        None
+    } else {
+        // SAFETY: `"BLAZE_LAUNCH_IMAGE"` is a static NUL-terminated C string; called on the
+        // single initial thread before spawning any launcher thread or running any guest code.
+        let ptr = unsafe { libc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `ptr` is a non-null NUL-terminated C string returned by `getenv`.
+            let raw_bytes = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
+            let copied = if raw_bytes.len() < PATH_MOST {
+                if let Some(dst) = boot_image_buf.get_mut(..raw_bytes.len()) {
+                    dst.copy_from_slice(raw_bytes);
+                }
+                raw_bytes.len()
+            } else {
+                0
+            };
+            // SAFETY: called on the single initial thread before spawning any launcher thread or
+            // running any guest code; removes the internal launcher variable so guest code never
+            // observes it.
+            unsafe { libc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+            Some(copied)
+        }
+    };
+    let boot_image_path: Option<&[u8]> = boot_image_len.and_then(|len| boot_image_buf.get(..len));
     let eager_native = matches!(native, Some(NativeStart::Eager(_)));
     let open_ask: crate::sys::Handoff<Option<RecordId>> = crate::sys::Handoff::new();
     let open_ans: crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>> = crate::sys::Handoff::new();
@@ -2401,7 +2822,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     std::thread::scope(|scope| {
         let control = std::thread::Builder::new()
             .name("blaze-run-control".to_owned())
-            .spawn_scoped(scope, || control(raw, source, entry, native, bind, alloc, open_bridge, &ready));
+            .spawn_scoped(scope, || control(raw, source, entry, native, boot_image_path, bind, alloc, open_bridge, &ready));
         let Ok(control) = control else {
             return Err(RunModeError::Thread { what: "control" });
         };
@@ -2663,12 +3084,13 @@ impl Drop for EagerOpenGate<'_> {
 /// The control thread: maps the run's memory (its tables are in the run's allocator, which
 /// stays on this thread), starts the socket's reader, writes the entry's stub, then is the one
 /// writer of code and words for the life of the process.
-#[expect(clippy::too_many_arguments, reason = "receives the run's handoffs and eager native open bridge")]
+#[expect(clippy::too_many_arguments, reason = "receives the run's handoffs, optional boot image path, and eager native open bridge")]
 fn control<S: RecordSource + RecordFiles, B: Bind>(
     fd: i32,
     source: &S,
     entry: CodeSymbol,
     native: Option<NativeStart>,
+    boot_image: Option<&[u8]>,
     bind: B,
     alloc: blaze_own::SharedAlloc<'static>,
     open_bridge: Option<(&crate::sys::Handoff<Option<RecordId>>, &crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>>)>,
@@ -2701,17 +3123,29 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     }
     let mut mode = RunMode::new(alloc);
     let mut acts: AVec<'_, Act> = Vec::new_in(alloc);
-    let entry = match mode.start(entry, &mut acts) {
+    let entry_symbol = entry;
+    let entry = match mode.start(entry_symbol, &mut acts) {
         Ok(entry) => entry,
         Err(why) => return ready.put(Err(why)),
     };
-    for index in 0..acts.len() {
-        let Act::Stub { slot } = acts[index] else { continue };
-        if let Err(why) = memory.stub(slot) {
+    if let Some(image_path) = boot_image
+        && native.is_none()
+    {
+        // Fast path: mmap content-addressed `BZBI01` image, 1 memcpy per slab, 1 linear rebase
+        // pass, batched `flush_range` (<=3 icache flushes total), and bulk monotonic unwind registration.
+        acts.clear();
+        if let Err(why) = boot_image_rt::load_boot_image(image_path, entry_symbol, &mut mode, &mut memory) {
             return ready.put(Err(why));
         }
+    } else {
+        for index in 0..acts.len() {
+            let Act::Stub { slot } = acts[index] else { continue };
+            if let Err(why) = memory.stub(slot) {
+                return ready.put(Err(why));
+            }
+        }
+        acts.clear();
     }
-    acts.clear();
     // The entry's thunk goes to the first thread now (for `None` or `NativeStart::Lazy`), or,
     // under `NativeStart::Eager`, once that library is loaded (`Act::Native` below; bounded by
     // `NATIVE_WAIT_MS`, rule 18).
@@ -2847,6 +3281,9 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
             return ready.put(Err(RunModeError::Native(NativeError::NotSent { bound_ms: NATIVE_WAIT_MS })));
         }
         acts.clear();
+        if let Err(why) = mode.poll_hot_counters(&mut memory) {
+            stop_with(format_args!("blaze: the program stopped: tier-up counter poll failed: {why}"));
+        }
         if !mode.outbox().is_empty() {
             if let Err(why) = send(fd, mode.outbox()) {
                 stop_with(format_args!("blaze: the program stopped: {why}"));
@@ -3364,5 +3801,854 @@ mod weak_outside_tests {
         assert!(binder.word(Target { space: Space::WeakOutside, symbol: missing_sym }, false).is_ok());
         assert!(binder.value(Target { space: Space::Outside, symbol: strong_missing_sym }).is_err());
         assert!(matches!(binder.refused, Some(RunModeError::Outside { symbol, .. }) if symbol == strong_missing_sym));
+    }
+}
+
+/// Allocates an empty `ObserveWrite` buffer for `blaze_launch::observe::Observe` in `alloc`.
+fn empty_obs_writes<'a>(alloc: Alloc<'a>) -> std::vec::Vec<ObserveWrite, Alloc<'a>> {
+    std::vec::Vec::new_in(alloc)
+}
+
+/// Runtime mmap loader for content-addressed `BZBI01` `WarmBootImage`s (`BLAZE_LAUNCH_IMAGE`).
+///
+/// Format invariants match `crates/blaze-cli/src/boot_image.rs` byte-for-byte.
+mod boot_image_rt {
+    use super::*;
+
+    const MAGIC: [u8; 8] = *b"BZBI01\0\0";
+    const VERSION: u32 = 1;
+    const HEADER_LEN: usize = 176;
+    const NONE_U32: u32 = u32::MAX;
+    const FLAG_HAS_TLS: u32 = 1 << 0;
+    const FLAG_CLOSED_PREFIX: u32 = 1 << 1;
+    const FLAG_SOTA_PROMOTED: u32 = 1 << 2;
+
+    const MOST_IMAGE_BYTES: usize = 512 << 20;
+    const MOST_OUTSIDE_TEXT: usize = 4 << 20;
+    const MOST_FIXES: usize = 1 << 22;
+    const MOST_UNWIND_SPANS: usize = 1 << 20;
+
+    const SLOT_ROW_LEN: usize = 80;
+    const STATIC_ROW_LEN: usize = 48;
+    const OUTSIDE_ROW_LEN: usize = 44;
+    const TLS_VAR_ROW_LEN: usize = 48;
+    const FIX_ROW_LEN: usize = 12;
+    const UNWIND_ROW_LEN: usize = 24;
+    const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
+
+    /// RAII guard for the read-only `mmap` of a `.bzbi` file.
+    struct MmapGuard {
+        ptr: *mut core::ffi::c_void,
+        len: usize,
+    }
+
+    impl Drop for MmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` and `self.len` came from a successful `libc::mmap` in
+            // `map_file` and are unmapped exactly once when `MmapGuard` drops.
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+
+    fn err(why: &'static str) -> RunModeError {
+        RunModeError::BootImage { why }
+    }
+
+    fn read_u32(bytes: &[u8], at: usize) -> Result<u32, RunModeError> {
+        let end = at.checked_add(4).ok_or_else(|| err("u32 offset overflow"))?;
+        let slice = bytes.get(at..end).ok_or_else(|| err("truncated u32 field"))?;
+        let raw: [u8; 4] = slice.try_into().map_err(|_| err("truncated u32 field"))?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    fn map_file(raw_bytes: &[u8]) -> Result<MmapGuard, RunModeError> {
+        if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
+            return Err(err("image path invalid or too long"));
+        }
+        let mut cpath = [0u8; PATH_MOST];
+        cpath
+            .get_mut(..raw_bytes.len())
+            .ok_or_else(|| err("image path invalid or too long"))?
+            .copy_from_slice(raw_bytes);
+        // SAFETY: `cpath` is a NUL-terminated C string (zero-initialized past `raw_bytes.len()`).
+        let fd = unsafe { libc::open(cpath.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(err("open failed for BLAZE_LAUNCH_IMAGE"));
+        }
+        // SAFETY: an all-zero `libc::stat` is valid for `fstat` to fill.
+        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `fd` is an open file descriptor and `stat` is a live local.
+        let statted = unsafe { libc::fstat(fd, &mut stat) };
+        let size = usize::try_from(stat.st_size).unwrap_or(0);
+        let mapped = if statted != 0 || size < HEADER_LEN || size > MOST_IMAGE_BYTES {
+            Err(err("image file size invalid or past cap"))
+        } else {
+            // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
+            // a fresh unaliased address.
+            let at = unsafe { libc::mmap(core::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) };
+            if at == libc::MAP_FAILED {
+                Err(err("mmap failed for BLAZE_LAUNCH_IMAGE"))
+            } else {
+                Ok(MmapGuard { ptr: at, len: size })
+            }
+        };
+        // SAFETY: closes the descriptor opened above; the mapping outlives `fd`.
+        unsafe { libc::close(fd) };
+        mapped
+    }
+
+    pub(super) struct ParsedImage<'b> {
+        pub(super) flags: u32,
+        pub(super) area_start: usize,
+        pub(super) personality_slot: u32,
+        pub(super) tls_ender_slot: u32,
+        pub(super) tls_desc_static_index: u32,
+        pub(super) tls_desc_area_off: usize,
+        pub(super) code_exec_len: usize,
+        pub(super) area_reserved_len: usize,
+        pub(super) data_reserved_len: usize,
+        pub(super) area_bytes: &'b [u8],
+        pub(super) data_bytes: &'b [u8],
+        pub(super) slots: &'b [u8],
+        pub(super) statics: &'b [u8],
+        pub(super) outside: &'b [u8],
+        pub(super) outside_text: &'b [u8],
+        pub(super) tls_vars: &'b [u8],
+        pub(super) fixes: &'b [u8],
+        pub(super) unwind_spans: &'b [u8],
+    }
+
+    pub(super) fn parse_image<'b>(
+        bytes: &'b [u8],
+        expected_entry: CodeSymbol,
+        page_size: usize,
+        layout: &Layout,
+    ) -> Result<ParsedImage<'b>, RunModeError> {
+        if bytes.len() < HEADER_LEN || bytes.len() > MOST_IMAGE_BYTES {
+            return Err(err("image length out of bounds"));
+        }
+        if bytes[..8] != MAGIC {
+            return Err(err("bad BZBI01 magic"));
+        }
+        if read_u32(bytes, 8)? != VERSION {
+            return Err(err("unsupported BZBI01 version"));
+        }
+        let flags = read_u32(bytes, 12)?;
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_SOTA_PROMOTED) != 0 {
+            return Err(err("unknown BZBI01 header flags"));
+        }
+        if bytes[48..80] != expected_entry.0 {
+            return Err(err("entry symbol does not match BLAZE_LAUNCH_ENTRY"));
+        }
+        let img_page = usize::try_from(read_u32(bytes, 80)?).map_err(|_| err("page_size overflow"))?;
+        let area_start = usize::try_from(read_u32(bytes, 84)?).map_err(|_| err("area_start overflow"))?;
+        let personality_slot = read_u32(bytes, 88)?;
+        let tls_ender_slot = read_u32(bytes, 92)?;
+        let tls_desc_static_index = read_u32(bytes, 96)?;
+        let tls_desc_area_off = usize::try_from(read_u32(bytes, 100)?).map_err(|_| err("tls_desc_area_off overflow"))?;
+        let code_exec_len = usize::try_from(read_u32(bytes, 104)?).map_err(|_| err("code_exec_len overflow"))?;
+        let area_bytes_len = usize::try_from(read_u32(bytes, 108)?).map_err(|_| err("area_bytes_len overflow"))?;
+        let area_reserved_len = usize::try_from(read_u32(bytes, 112)?).map_err(|_| err("area_reserved_len overflow"))?;
+        let data_bytes_len = usize::try_from(read_u32(bytes, 116)?).map_err(|_| err("data_bytes_len overflow"))?;
+        let data_reserved_len = usize::try_from(read_u32(bytes, 120)?).map_err(|_| err("data_reserved_len overflow"))?;
+        let slot_count = usize::try_from(read_u32(bytes, 124)?).map_err(|_| err("slot_count overflow"))?;
+        let static_count = usize::try_from(read_u32(bytes, 128)?).map_err(|_| err("static_count overflow"))?;
+        let outside_count = usize::try_from(read_u32(bytes, 132)?).map_err(|_| err("outside_count overflow"))?;
+        let outside_text_len = usize::try_from(read_u32(bytes, 136)?).map_err(|_| err("outside_text_len overflow"))?;
+        let tls_var_count = usize::try_from(read_u32(bytes, 140)?).map_err(|_| err("tls_var_count overflow"))?;
+        let fix_count = usize::try_from(read_u32(bytes, 144)?).map_err(|_| err("fix_count overflow"))?;
+        let unwind_count = usize::try_from(read_u32(bytes, 148)?).map_err(|_| err("unwind_count overflow"))?;
+
+        let words = usize::try_from(read_u32(bytes, 152)?).map_err(|_| err("words overflow"))?;
+        let address_words = usize::try_from(read_u32(bytes, 156)?).map_err(|_| err("address_words overflow"))?;
+        let outside = usize::try_from(read_u32(bytes, 160)?).map_err(|_| err("outside overflow"))?;
+        let statics = usize::try_from(read_u32(bytes, 164)?).map_err(|_| err("statics overflow"))?;
+        let stubs = usize::try_from(read_u32(bytes, 168)?).map_err(|_| err("stubs overflow"))?;
+        let thunks = usize::try_from(read_u32(bytes, 172)?).map_err(|_| err("thunks overflow"))?;
+
+        let expected_area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+        if img_page != page_size
+            || words != layout.words
+            || address_words != layout.address_words
+            || outside != layout.outside
+            || statics != layout.statics
+            || stubs != layout.stubs
+            || thunks != layout.thunks
+            || area_start != expected_area_start
+        {
+            return Err(err("image geometry does not match launcher reservation layout"));
+        }
+
+        let max_slots = usize::try_from(MOST_SLOTS).unwrap_or(0);
+        let max_statics = usize::try_from(MOST_STATICS).unwrap_or(0);
+        let max_outside = usize::try_from(MOST_OUTSIDE).unwrap_or(0);
+        let max_tls = usize::try_from(blaze_code::tls::CAP).unwrap_or(0);
+        if slot_count == 0
+            || slot_count > max_slots
+            || static_count > max_statics
+            || outside_count > max_outside
+            || outside_text_len > MOST_OUTSIDE_TEXT
+            || tls_var_count > max_tls
+            || fix_count > MOST_FIXES
+            || unwind_count > MOST_UNWIND_SPANS
+        {
+            return Err(err("section count exceeds launcher bounds"));
+        }
+        if code_exec_len > area_bytes_len || area_bytes_len > area_reserved_len {
+            return Err(err("invalid area length ordering"));
+        }
+        if area_start.checked_add(area_reserved_len).is_none_or(|end| end > layout.hot) {
+            return Err(err("image area exceeds code reservation"));
+        }
+        if data_bytes_len > data_reserved_len || data_reserved_len > DATA_BYTES {
+            return Err(err("image data exceeds data reservation"));
+        }
+        if personality_slot != NONE_U32 && usize::try_from(personality_slot).unwrap_or(usize::MAX) >= slot_count {
+            return Err(err("personality_slot out of range"));
+        }
+        let has_tls = (flags & FLAG_HAS_TLS) != 0;
+        if has_tls {
+            if usize::try_from(tls_ender_slot).unwrap_or(usize::MAX) >= slot_count
+                || static_count == 0
+                || usize::try_from(tls_desc_static_index).unwrap_or(usize::MAX) != static_count - 1
+                || tls_desc_area_off < area_bytes_len
+                || !tls_desc_area_off.is_multiple_of(16)
+            {
+                return Err(err("invalid TLS metadata in BZBI01 header"));
+            }
+        } else if tls_ender_slot != NONE_U32 || tls_desc_static_index != NONE_U32 || tls_var_count != 0 {
+            return Err(err("TLS fields set without FLAG_HAS_TLS"));
+        }
+
+        let mut cursor = HEADER_LEN;
+        let take_padded = |cur: &mut usize, raw_len: usize| -> Result<&'b [u8], RunModeError> {
+            let end = cur.checked_add(raw_len).ok_or_else(|| err("section offset overflow"))?;
+            let padded = end.checked_next_multiple_of(8).ok_or_else(|| err("section padding overflow"))?;
+            let pad = bytes.get(end..padded).ok_or_else(|| err("truncated BZBI01 section"))?;
+            if pad.iter().any(|&b| b != 0) {
+                return Err(err("non-zero BZBI01 alignment padding"));
+            }
+            let slice = bytes.get(*cur..end).ok_or_else(|| err("truncated BZBI01 section"))?;
+            *cur = padded;
+            Ok(slice)
+        };
+
+        let area_bytes = take_padded(&mut cursor, area_bytes_len)?;
+        let data_bytes = take_padded(&mut cursor, data_bytes_len)?;
+        let slots = take_padded(&mut cursor, slot_count.checked_mul(SLOT_ROW_LEN).ok_or_else(|| err("slots size overflow"))?)?;
+        let statics_sec = take_padded(&mut cursor, static_count.checked_mul(STATIC_ROW_LEN).ok_or_else(|| err("statics size overflow"))?)?;
+        let outside_sec = take_padded(&mut cursor, outside_count.checked_mul(OUTSIDE_ROW_LEN).ok_or_else(|| err("outside size overflow"))?)?;
+        let outside_text = take_padded(&mut cursor, outside_text_len)?;
+        let tls_vars = take_padded(&mut cursor, tls_var_count.checked_mul(TLS_VAR_ROW_LEN).ok_or_else(|| err("tls_vars size overflow"))?)?;
+        let fixes = take_padded(&mut cursor, fix_count.checked_mul(FIX_ROW_LEN).ok_or_else(|| err("fixes size overflow"))?)?;
+        let unwind_spans = take_padded(&mut cursor, unwind_count.checked_mul(UNWIND_ROW_LEN).ok_or_else(|| err("unwind size overflow"))?)?;
+        if cursor != bytes.len() {
+            return Err(err("trailing bytes after final BZBI01 section"));
+        }
+
+        Ok(ParsedImage {
+            flags,
+            area_start,
+            personality_slot,
+            tls_ender_slot,
+            tls_desc_static_index,
+            tls_desc_area_off,
+            code_exec_len,
+            area_reserved_len,
+            data_reserved_len,
+            area_bytes,
+            data_bytes,
+            slots,
+            statics: statics_sec,
+            outside: outside_sec,
+            outside_text,
+            tls_vars,
+            fixes,
+            unwind_spans,
+        })
+    }
+
+    /// Maps `path`, copies executable/read-only/writable slabs in 1 memcpy each, binds deduplicated
+    /// external C symbols, applies compact flat rebase fixes in 1 pass, populates runtime tables in
+    /// O(N), issues <=3 batched `flush_range` calls, and registers pre-sorted unwind spans in O(N).
+    pub(super) fn load_boot_image<B: Bind>(
+        path: &[u8],
+        expected_entry: CodeSymbol,
+        mode: &mut RunMode<'_>,
+        memory: &mut NativeMemory<'_, B>,
+    ) -> Result<(), RunModeError> {
+        let guard = map_file(path)?;
+        // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
+        // until `guard` drops at the end of this function.
+        let raw = unsafe { core::slice::from_raw_parts(guard.ptr.cast::<u8>(), guard.len) };
+        let page = crate::sys::page().map_err(RunModeError::Sys)?;
+        let img = parse_image(raw, expected_entry, page, &memory.layout)?;
+
+        if img.area_start < memory.next {
+            return Err(err("area_start overlaps observe veneers"));
+        }
+
+        // 1. Single memcpy for area slab (executable code + RO statics + relro + .eh_frame).
+        memory.code.copy_raw(img.area_start, img.area_bytes).map_err(RunModeError::Sys)?;
+
+        // 2. Single memcpy for initialized writable data; tail up to `data_reserved_len` is already zero.
+        if !img.data_bytes.is_empty() {
+            // SAFETY: `memory.data_base..memory.data_base + DATA_BYTES` is a live writable
+            // anonymous mapping (`map_data`), and `img.data_bytes.len() <= img.data_reserved_len <= DATA_BYTES`
+            // was verified in `parse_image`. No guest code has started yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    img.data_bytes.as_ptr(),
+                    memory.data_base as *mut u8,
+                    img.data_bytes.len(),
+                );
+            }
+        }
+        memory.data_next = img.data_reserved_len;
+
+        // 3. Bind every deduplicated external C symbol once and capture its runtime address.
+        let outside_count = img.outside.len() / OUTSIDE_ROW_LEN;
+        let mut outside_addrs: AVec<'_, u64> = Vec::with_capacity_in(outside_count, mode.alloc);
+        for (i, row) in img.outside.chunks_exact(OUTSIDE_ROW_LEN).enumerate() {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(&row[0..32]);
+            let name_off = usize::try_from(read_u32(row, 32)?).map_err(|_| err("outside name_off"))?;
+            let name_len = usize::try_from(read_u32(row, 36)?).map_err(|_| err("outside name_len"))?;
+            let weak = match row[40] {
+                0 => false,
+                1 => true,
+                _ => return Err(err("invalid outside weak byte")),
+            };
+            let name_end = name_off.checked_add(name_len).ok_or_else(|| err("outside name overflow"))?;
+            let name_bytes = img.outside_text.get(name_off..name_end).ok_or_else(|| err("outside name out of range"))?;
+            let name = core::str::from_utf8(name_bytes).map_err(|_| err("outside name not UTF-8"))?;
+            let bound = memory.outside(RecordId([0; 32]), CodeSymbol(sym), name, weak)?;
+            if bound.word != memory.at(memory.layout.outside + i * 8) {
+                return Err(err("outside word index mismatch"));
+            }
+            mode.slots.bound_outside.insert(sym, ());
+            outside_addrs.push(bound.value);
+        }
+
+        // 4. Apply compact flat rebase table in a single linear pass.
+        for row in img.fixes.chunks_exact(FIX_ROW_LEN) {
+            let offset = usize::try_from(read_u32(row, 0)?).map_err(|_| err("fix offset"))?;
+            let index = usize::try_from(read_u32(row, 4)?).map_err(|_| err("fix index"))?;
+            let slab = row[8];
+            let kind = row[9];
+            let delta = match kind {
+                0 => memory.base,
+                1 => memory.data_base,
+                2 => *outside_addrs.get(index).ok_or_else(|| err("fix outside index out of range"))?,
+                _ => return Err(err("invalid fix kind")),
+            };
+            match slab {
+                0 => {
+                    let end = offset.checked_add(8).ok_or_else(|| err("area fix overflow"))?;
+                    if end > img.area_bytes.len() {
+                        return Err(err("area fix past area_bytes"));
+                    }
+                    memory.code.add_u64_raw(img.area_start + offset, delta).map_err(RunModeError::Sys)?;
+                }
+                1 => {
+                    let end = offset.checked_add(8).ok_or_else(|| err("data fix overflow"))?;
+                    if end > img.data_bytes.len() {
+                        return Err(err("data fix past data_bytes"));
+                    }
+                    // SAFETY: `offset + 8 <= img.data_bytes.len() <= DATA_BYTES`, pointing inside
+                    // the live writable data mapping before any guest thread runs.
+                    unsafe {
+                        let ptr = (memory.data_base as *mut u8).add(offset);
+                        let mut raw_word = [0u8; 8];
+                        core::ptr::copy_nonoverlapping(ptr, raw_word.as_mut_ptr(), 8);
+                        let updated = u64::from_le_bytes(raw_word).wrapping_add(delta).to_le_bytes();
+                        core::ptr::copy_nonoverlapping(updated.as_ptr(), ptr, 8);
+                    }
+                }
+                _ => return Err(err("invalid fix slab")),
+            }
+        }
+
+        // 5. Populate all slots `0..slot_count` in O(N) using `copy_raw` (no per-slot icache flush).
+        let slot_count = img.slots.len() / SLOT_ROW_LEN;
+        mode.slots.to_local.resize(slot_count, NONE);
+        let mut any_stubbed = false;
+        let mut dos: AVec<'_, Do> = Vec::new_in(mode.alloc);
+        let mut obs_writes = empty_obs_writes(mode.alloc);
+        for (i, row) in img.slots.chunks_exact(SLOT_ROW_LEN).enumerate() {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(&row[0..32]);
+            let mut rec_id = [0u8; 32];
+            rec_id.copy_from_slice(&row[32..64]);
+            let code_off = read_u32(row, 64)?;
+            let code_len = read_u32(row, 68)?;
+            let relro_off = read_u32(row, 72)?;
+            let relro_len = read_u32(row, 76)?;
+
+            let slot_u32 = u32::try_from(i).map_err(|_| err("slot index overflow"))?;
+            let local = if i == 0 {
+                if mode.slots.symbol(SlotId(0)).0 != sym {
+                    return Err(err("slot 0 symbol mismatch"));
+                }
+                SlotId(0)
+            } else {
+                let (numbered, new) = mode.slots.number(CodeSymbol(sym))?;
+                if !new || numbered.0 != slot_u32 {
+                    return Err(err("duplicate or misordered slot symbol in BZBI01"));
+                }
+                numbered
+            };
+            *mode.slots.to_local.get_mut(i).ok_or_else(|| err("slot to_local out of bounds"))? = slot_u32;
+            *mode.slots.to_wire.get_mut(i).ok_or_else(|| err("slot to_wire out of bounds"))? = slot_u32;
+            mode.slots.declared.insert(sym, local);
+
+            // Emit entry thunk and address word for every slot.
+            let thunk_off = memory.layout.thunks + i * crate::arch::THUNK;
+            let thunk_bytes = crate::arch::thunk(memory.at(thunk_off), memory.word(local)).map_err(RunModeError::Reach)?;
+            memory.code.copy_raw(thunk_off, &thunk_bytes).map_err(RunModeError::Sys)?;
+            memory.code.store(memory.layout.address_words + i * 8, memory.at(thunk_off)).map_err(RunModeError::Sys)?;
+
+            if code_off != NONE_U32 {
+                let code_off_usize = usize::try_from(code_off).map_err(|_| err("code_off"))?;
+                let code_len_usize = usize::try_from(code_len).map_err(|_| err("code_len"))?;
+                if code_off_usize.checked_add(code_len_usize).is_none_or(|end| end > img.code_exec_len) {
+                    return Err(err("slot code range past code_exec_len"));
+                }
+                let code_at = memory.at(img.area_start + code_off_usize);
+                memory.code.store(memory.layout.words + i * 8, code_at).map_err(RunModeError::Sys)?;
+
+                dos.clear();
+                mode.slots.first.know(first_call::Symbol(sym), CodeRef(rec_id), true, &mut dos)?;
+                dos.clear();
+                mode.slots.first.published(local, &mut dos)?;
+
+                obs_writes.clear();
+                mode.observe.publish(Slot(local.0), code_at, &mut obs_writes);
+
+                memory.note(fault_report::Row::new(
+                    fault_report::Kind::Code,
+                    code_at,
+                    u64::from(code_len),
+                    CodeSymbol(sym),
+                    RecordId(rec_id),
+                ));
+                if relro_len > 0 {
+                    let relro_off_usize = usize::try_from(relro_off).map_err(|_| err("relro_off"))?;
+                    let relro_len_usize = usize::try_from(relro_len).map_err(|_| err("relro_len"))?;
+                    if relro_off_usize.checked_add(relro_len_usize).is_none_or(|end| end > img.area_bytes.len()) {
+                        return Err(err("slot relro range past area_bytes"));
+                    }
+                    let relro_at = memory.at(img.area_start + relro_off_usize);
+                    memory.note(fault_report::Row::new(
+                        fault_report::Kind::Relro,
+                        relro_at,
+                        u64::from(relro_len),
+                        CodeSymbol(sym),
+                        RecordId(rec_id),
+                    ));
+                }
+            } else {
+                any_stubbed = true;
+                let stub_off = memory.layout.stubs + crate::arch::STUB_HEAD + i * crate::arch::STUB;
+                let stub_bytes = crate::arch::stub(local.0).map_err(RunModeError::Reach)?;
+                memory.code.copy_raw(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
+                memory.code.store(memory.layout.words + i * 8, memory.at(stub_off)).map_err(RunModeError::Sys)?;
+            }
+        }
+
+        // 6. Personality routine slot (if present).
+        if img.personality_slot != NONE_U32 {
+            mode.personality = Some(SlotId(img.personality_slot));
+        }
+
+        // 7. Register all non-TLS-descriptor statics and store their static words.
+        let has_tls = (img.flags & FLAG_HAS_TLS) != 0;
+        let static_count = img.statics.len() / STATIC_ROW_LEN;
+        let non_tls_statics = if has_tls { static_count - 1 } else { static_count };
+        for (i, row) in img.statics.chunks_exact(STATIC_ROW_LEN).take(non_tls_statics).enumerate() {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(&row[0..32]);
+            let off = usize::try_from(read_u32(row, 32)?).map_err(|_| err("static off"))?;
+            let len = read_u32(row, 36)?;
+            let align = read_u32(row, 40)?;
+            let room = row[44];
+            let (at, kind) = match room {
+                0 => {
+                    let end = off.checked_add(usize::try_from(len).map_err(|_| err("static len"))?)
+                        .ok_or_else(|| err("ro static overflow"))?;
+                    if end > img.area_reserved_len {
+                        return Err(err("ro static past area_reserved_len"));
+                    }
+                    (memory.at(img.area_start + off), fault_report::Kind::ReadOnlyDatum)
+                }
+                1 => {
+                    let end = off.checked_add(usize::try_from(len).map_err(|_| err("static len"))?)
+                        .ok_or_else(|| err("rw static overflow"))?;
+                    if end > img.data_reserved_len {
+                        return Err(err("rw static past data_reserved_len"));
+                    }
+                    (memory.data_base + u64::try_from(off).map_err(|_| err("rw static off"))?, fault_report::Kind::WritableDatum)
+                }
+                _ => return Err(err("invalid static room byte")),
+            };
+            memory.code.store(memory.layout.statics + i * 8, at).map_err(RunModeError::Sys)?;
+            let idx_u32 = u32::try_from(i).map_err(|_| err("static index overflow"))?;
+            if !mode.statics.insert(sym, StaticAt { index: idx_u32, at, len: u64::from(len), align: u64::from(align) }) {
+                return Err(err("duplicate static in BZBI01"));
+            }
+            memory.note(fault_report::Row::new(kind, at, u64::from(len), CodeSymbol(sym), RecordId([0; 32])));
+        }
+
+        // 8. Thread-locals (if present): initialize descriptor and index words through the
+        //    existing `thread_locals` API at exact precomputed offsets in the virtual tail.
+        if has_tls {
+            let desc_row = img
+                .statics
+                .get(non_tls_statics * STATIC_ROW_LEN..(non_tls_statics + 1) * STATIC_ROW_LEN)
+                .ok_or_else(|| err("missing TLS descriptor static row"))?;
+            let mut desc_sym = [0u8; 32];
+            desc_sym.copy_from_slice(&desc_row[0..32]);
+            let ender_idx = usize::try_from(img.tls_ender_slot).map_err(|_| err("tls_ender_slot"))?;
+            let ender_row = img
+                .slots
+                .get(ender_idx * SLOT_ROW_LEN..(ender_idx + 1) * SLOT_ROW_LEN)
+                .ok_or_else(|| err("missing TLS ender slot row"))?;
+            let mut ender_sym = [0u8; 32];
+            ender_sym.copy_from_slice(&ender_row[0..32]);
+
+            memory.next = img.area_start + img.tls_desc_area_off;
+            let mut dummy_acts: AVec<'_, Act> = Vec::new_in(mode.alloc);
+            mode.tell_thread_locals(WireSymbol(desc_sym), WireSymbol(ender_sym), &mut dummy_acts)?;
+            mode.make_thread_locals(memory)?;
+            let expected_desc_at = memory.at(img.area_start + img.tls_desc_area_off);
+            let desc_matches = mode
+                .statics
+                .get(&desc_sym)
+                .is_some_and(|st| st.index == img.tls_desc_static_index && st.at == expected_desc_at);
+            if !desc_matches {
+                return Err(err("TLS descriptor placement mismatch"));
+            }
+
+            for (i, row) in img.tls_vars.chunks_exact(TLS_VAR_ROW_LEN).enumerate() {
+                let mut tv_sym = [0u8; 32];
+                tv_sym.copy_from_slice(&row[0..32]);
+                let tpl_idx = usize::try_from(read_u32(row, 32)?).map_err(|_| err("tls tpl idx"))?;
+                let word_off = usize::try_from(read_u32(row, 36)?).map_err(|_| err("tls word off"))?;
+                let var_index = read_u32(row, 40)?;
+                if usize::try_from(var_index).unwrap_or(usize::MAX) != i || tpl_idx >= non_tls_statics {
+                    return Err(err("invalid TLS variable row"));
+                }
+                let tpl_row = img
+                    .statics
+                    .get(tpl_idx * STATIC_ROW_LEN..(tpl_idx + 1) * STATIC_ROW_LEN)
+                    .ok_or_else(|| err("missing TLS template static row"))?;
+                let mut tpl_sym = [0u8; 32];
+                tpl_sym.copy_from_slice(&tpl_row[0..32]);
+                let tpl = *mode.statics.get(&tpl_sym).ok_or_else(|| err("missing TLS template static"))?;
+                let made = thread_locals::made(&mut mode.thread_locals, RecordId([0; 32]), CodeSymbol(tv_sym))?;
+                let word_at = made.index_word(CodeSymbol(tv_sym), Ok(tpl), memory)?;
+                if word_at != memory.at(img.area_start + word_off) {
+                    return Err(err("TLS index word offset mismatch"));
+                }
+            }
+        }
+        memory.next = img.area_start + img.area_reserved_len;
+
+        // 9. Batched icache invalidation: ONE call for executable code, ONE for thunks, and
+        //    at most ONE for stubs (if any slot stays stubbed).
+        memory.code.flush_range(img.area_start, img.code_exec_len).map_err(RunModeError::Sys)?;
+        memory.code.flush_range(memory.layout.thunks, slot_count * crate::arch::THUNK).map_err(RunModeError::Sys)?;
+        if any_stubbed {
+            memory
+                .code
+                .flush_range(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB)
+                .map_err(RunModeError::Sys)?;
+        }
+
+        // 10. Bulk-register pre-sorted unwind spans (O(1) monotonic append in `unwind_reg::Writer::add`).
+        let mut prev_hi = 0usize;
+        for (i, row) in img.unwind_spans.chunks_exact(UNWIND_ROW_LEN).enumerate() {
+            let code_lo_off = usize::try_from(read_u32(row, 0)?).map_err(|_| err("unwind code_lo"))?;
+            let code_hi_off = usize::try_from(read_u32(row, 4)?).map_err(|_| err("unwind code_hi"))?;
+            let eh_at_off = usize::try_from(read_u32(row, 8)?).map_err(|_| err("unwind eh_at"))?;
+            let eh_len = read_u32(row, 12)?;
+            let slot = read_u32(row, 16)?;
+            if code_lo_off >= code_hi_off
+                || code_hi_off > img.code_exec_len
+                || (i > 0 && code_lo_off < prev_hi)
+                || eh_len == 0
+                || eh_at_off.checked_add(usize::try_from(eh_len).map_err(|_| err("unwind eh_len"))?).is_none_or(|end| end > img.area_bytes.len())
+            {
+                return Err(err("invalid or unsorted unwind span in BZBI01"));
+            }
+            prev_hi = code_hi_off;
+            let span = crate::unwind_reg::Span {
+                code_lo: memory.at(img.area_start + code_lo_off),
+                code_hi: memory.at(img.area_start + code_hi_off),
+                eh_at: memory.at(img.area_start + eh_at_off),
+                eh_len: u64::from(eh_len),
+                id: u64::from(slot),
+            };
+            // SAFETY: every `.eh_frame` entry and machine-code span was copied into the code
+            // mapping and rebased by step 4; the code mapping is never rewritten or unmapped in
+            // run mode, and spans are validated monotonically disjoint above.
+            unsafe { memory.unwind.add(span) }.map_err(RunModeError::Unwinder)?;
+        }
+        mode.boot_image_has_sota = (img.flags & FLAG_SOTA_PROMOTED) != 0;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod boot_image_rt_tests {
+    use super::*;
+
+    #[test]
+    fn parse_image_refuses_bad_magic_and_geometry_mismatch() {
+        let layout = Layout::of(16_384).expect("layout");
+        let entry = CodeSymbol([0x11u8; 32]);
+        let bad = [0u8; 176];
+        assert!(matches!(
+            boot_image_rt::parse_image(&bad, entry, 16_384, &layout),
+            Err(RunModeError::BootImage { .. })
+        ));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn code_copy_raw_and_batched_flush_range_executes() {
+        let page = crate::sys::page().expect("page");
+        let mut code = crate::sys::Code::map(page).expect("map");
+        // mov x0, #42; ret
+        let insts: [u32; 2] = [0xd280_0540, 0xd65f_03c0];
+        let mut bytes = [0u8; 8];
+        bytes[0..4].copy_from_slice(&insts[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&insts[1].to_le_bytes());
+        code.copy_raw(0, &bytes).expect("copy_raw");
+        code.flush_range(0, bytes.len()).expect("flush_range");
+        // SAFETY: `code.base()` holds two valid AArch64 instructions (`mov x0, #42; ret`)
+        // copied and flushed through `flush_range`.
+        let func: extern "C" fn() -> u64 = unsafe { core::mem::transmute(code.base()) };
+        assert_eq!(func(), 42);
+    }
+}
+
+#[cfg(test)]
+mod tier_up_tests {
+    use super::*;
+    use blaze_code::record::CodeRecord;
+    use blaze_launch::wire::List;
+    use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame};
+
+    struct EmptySource;
+
+    impl RecordSource for EmptySource {
+        fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
+            Err(RunModeError::Missing { record: id, errno: 2 })
+        }
+    }
+
+    struct TierMem {
+        area_next: u64,
+        hot_next: u64,
+        stub_next: u64,
+        slot_words: std::vec::Vec<(SlotId, u64)>,
+        body_words: std::vec::Vec<(SlotId, u64)>,
+        hot_queue: std::vec::Vec<SlotId>,
+        threshold: u32,
+    }
+
+    impl TierMem {
+        fn new() -> TierMem {
+            TierMem {
+                area_next: 0x1000_0000,
+                hot_next: 0x5000_0000,
+                stub_next: 0x2000_0000,
+                slot_words: std::vec::Vec::new(),
+                body_words: std::vec::Vec::new(),
+                hot_queue: std::vec::Vec::new(),
+                threshold: TIER_UP_CALL_THRESHOLD,
+            }
+        }
+    }
+
+    impl Memory for TierMem {
+        fn stub(&mut self, _: SlotId) -> Result<(), RunModeError> { Ok(()) }
+        fn word(&self, s: SlotId) -> u64 { 0x0100_0000 + u64::from(s.0) * 8 }
+        fn address_word(&self, s: SlotId) -> u64 { 0x0200_0000 + u64::from(s.0) * 8 }
+        fn thunk(&self, s: SlotId) -> u64 { 0x0300_0000 + u64::from(s.0) * 16 }
+        fn outside(&mut self, _: RecordId, _: CodeSymbol, _: &str, _: bool) -> Result<Outside, RunModeError> {
+            unreachable!("no C names")
+        }
+        fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
+            let at = self.area_next.next_multiple_of(align as u64);
+            self.area_next = at + len as u64;
+            Ok(at)
+        }
+        fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
+            let at = self.hot_next.next_multiple_of(align as u64);
+            self.hot_next = at + len as u64;
+            Ok(at)
+        }
+        fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
+            if step == Step::Store {
+                self.slot_words.push((placing.slot, placing.code_at));
+            }
+            Ok(())
+        }
+        fn reserve_data(&mut self, _: usize, _: usize) -> Result<u64, RunModeError> { unreachable!("no data") }
+        fn static_word(&self, _: u32) -> u64 { unreachable!("no statics") }
+        fn publish_static(&mut self, _: u32, _: u64, _: &[u8], _: Room) -> Result<(), RunModeError> { unreachable!("no statics") }
+        fn thread_key(&mut self, _: u64) -> Result<ThreadKey, RunModeError> { unreachable!("no tls") }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RunModeError> { unreachable!("no write") }
+        fn ensure_observe_stub(&mut self, _: SlotId, _: ObserveKind) -> Result<u64, RunModeError> {
+            let at = self.stub_next;
+            self.stub_next += 64;
+            Ok(at)
+        }
+        fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
+            self.body_words.push((slot, body));
+            Ok(())
+        }
+        fn store_slot_word(&mut self, slot: SlotId, target: u64) -> Result<(), RunModeError> {
+            self.slot_words.push((slot, target));
+            Ok(())
+        }
+        fn set_count_threshold(&mut self, threshold: u32) {
+            self.threshold = threshold;
+        }
+        fn drain_hot_counters(&mut self, hot: &mut AVec<'_, SlotId>) {
+            for slot in self.hot_queue.drain(..) {
+                hot.push(slot);
+            }
+        }
+    }
+
+    fn ret_record(alloc: Alloc<'static>, tag_inst: u32) -> (RecordId, AVec<'static, u8>) {
+        let mut rec = CodeRecord::new_in(alloc);
+        rec.code.extend_from_slice(&tag_inst.to_le_bytes());
+        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        let mut out = Vec::new_in(alloc);
+        rec.seal().expect("seal").encode(&mut out);
+        let id = RecordId(blaze_blake3::hash(&out));
+        (id, out)
+    }
+
+    #[test]
+    fn tier_up_transitions_cold_queued_sota_and_enforces_max_inflight() {
+        let alloc = Alloc::global();
+        let mut mode = RunMode::new(alloc);
+        let mut acts = Vec::new_in(alloc);
+        let mut mem = TierMem::new();
+
+        // Enable tier-up with inflight cap = MAX_INFLIGHT_TIERUP (32).
+        let mut enable_buf = Vec::new_in(alloc);
+        TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: MAX_INFLIGHT_TIERUP as u32 }
+            .encode(1, &mut enable_buf)
+            .expect("encode enable");
+        mode.on(Event::Frame(enable_buf.as_slice()), &mut acts).expect("enable");
+        assert!(acts.is_empty());
+
+        // Declare and place MAX_INFLIGHT_TIERUP + 4 cold functions inline.
+        let total_fns = MAX_INFLIGHT_TIERUP + 4;
+        let (cold_id, cold_bytes) = ret_record(alloc, 0xd280_0000); // mov x0, #0
+        let (sota_id, sota_bytes) = ret_record(alloc, 0xd280_0020); // mov x0, #1
+        assert_ne!(cold_id, sota_id);
+
+        let mut pairs = std::vec::Vec::new();
+        for i in 0..total_fns {
+            let mut sym = [0u8; 32];
+            sym[0] = (i + 1) as u8;
+            pairs.push(Declared { symbol: WireSymbol(sym), slot: Slot(i as u32) });
+        }
+        let mut down = std::vec::Vec::new();
+        Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut down).expect("declare");
+        Down::Bytes {
+            record: cold_id,
+            at: 0,
+            total: cold_bytes.len() as u64,
+            part: cold_bytes.as_slice(),
+        }
+        .encode(3, &mut down)
+        .expect("bytes");
+        for i in 0..total_fns {
+            Down::Publish { slot: Slot(i as u32), tier: Tier::Zero, record: cold_id }
+                .encode(10 + i as u64, &mut down)
+                .expect("publish");
+        }
+        mode.on(Event::Frame(&down), &mut acts).expect("frame");
+        let mut next = 0;
+        while next < acts.len() {
+            match acts[next] {
+                Act::Stub { slot } => mem.stub(slot).expect("stub"),
+                Act::Place { slot, record } => mode.place(slot, record, &EmptySource, &mut mem, Plant::None, &mut acts).expect("place"),
+                other => panic!("unexpected act {other:?}"),
+            }
+            next += 1;
+        }
+        acts.clear();
+
+        // Mark ALL total_fns hot at once: strictly bounded at MAX_INFLIGHT_TIERUP.
+        for i in 0..total_fns {
+            assert_eq!(mode.tier_state(SlotId(i as u32)), TierState::Cold);
+            mem.hot_queue.push(SlotId(i as u32));
+        }
+        let queued = mode.poll_hot_counters(&mut mem).expect("poll");
+        assert_eq!(queued, MAX_INFLIGHT_TIERUP);
+        assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP);
+        assert_eq!(mem.threshold, TIER_UP_CALL_THRESHOLD);
+
+        // First 32 are Queued, remaining 4 stay Cold (deferred, never dropped).
+        for i in 0..MAX_INFLIGHT_TIERUP {
+            assert_eq!(mode.tier_state(SlotId(i as u32)), TierState::Queued);
+            // Repeated hot notifications on an already-Queued slot are idempotent.
+            assert!(!mode.notify_hot(SlotId(i as u32), &mut mem).expect("idempotent"));
+        }
+        for i in MAX_INFLIGHT_TIERUP..total_fns {
+            assert_eq!(mode.tier_state(SlotId(i as u32)), TierState::Cold);
+        }
+
+        // Verify outbox carries exactly MAX_INFLIGHT_TIERUP canonical TierUpRequest frames.
+        let mut up = mode.outbox();
+        let mut req_count = 0usize;
+        while let Some((item, took)) = split(up).expect("split up") {
+            assert!(is_tier_up_frame(item));
+            let (_, TierUpUp::Request(req)) = TierUpUp::decode(item).expect("decode req");
+            assert_eq!(req.slot, Slot(req_count as u32));
+            req_count += 1;
+            up = &up[took..];
+        }
+        assert_eq!(req_count, MAX_INFLIGHT_TIERUP);
+        mode.sent();
+
+        // Deliver SOTA TierUpReady for slot 0: must place in hot region, swap slot word, and
+        // transition slot 0 Queued -> Sota while freeing 1 inflight slot for deferred slot 32.
+        let mut ready_buf = Vec::new_in(alloc);
+        TierUpDown::Ready(TierUpReady {
+            slot: Slot(0),
+            symbol: pairs[0].symbol,
+            record: sota_id,
+            code_record: sota_bytes.as_slice(),
+            values: &[],
+        })
+        .encode(100, &mut ready_buf)
+        .expect("encode ready");
+        mode.on(Event::Frame(ready_buf.as_slice()), &mut acts).expect("ready frame");
+        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: sota_id }]);
+        mode.promote(SlotId(0), sota_id, &EmptySource, &mut mem, Plant::None).expect("promote");
+        acts.clear();
+
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Sota);
+        assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP - 1);
+        let last_slot_store = mem.slot_words.iter().rev().find(|&&(s, _)| s == SlotId(0)).expect("slot 0 stored");
+        assert!(last_slot_store.1 >= 0x5000_0000, "SOTA code must be placed in hot region");
+
+        // Next poll drains 1 deferred hot slot (slot 32) up to MAX_INFLIGHT_TIERUP again.
+        let queued_next = mode.poll_hot_counters(&mut mem).expect("poll deferred");
+        assert_eq!(queued_next, 1);
+        assert_eq!(mode.tier_state(SlotId(MAX_INFLIGHT_TIERUP as u32)), TierState::Queued);
+        assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP);
     }
 }

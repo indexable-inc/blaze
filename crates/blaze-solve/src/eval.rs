@@ -254,10 +254,11 @@ pub struct Solver<'a, E = NoDerivation> {
     /// Whether [`Solver::why_maybe`] is running: every hook of its rows tests this one flag.
     maybe_on: bool,
     /// The plain-goal memo: a goal whose shallow-resolved top-level terms hold no bindable
-    /// inference variable, keyed by its resolved handles (mode, env id, bound count, resolved
-    /// predicate), to its interned canonical input. Such a goal's canonical words are a function
-    /// of those handles alone (`goal_input` reads `tys` only to resolve variables), so a hit
-    /// skips the canonical walk. Only goals whose canonical form has no variable are kept; at
+    /// inference variable — or a ground `Projection`/`NormalizesTo` whose term is a single fresh
+    /// unconstrained inference variable — keyed by its resolved handles (mode, env id, bound
+    /// count, resolved predicate), to its interned canonical input. Such a goal's canonical
+    /// words are a function of those handles alone (`goal_input` reads `tys` only to resolve
+    /// variables), so a hit skips the canonical walk and restores `canon.orig` directly; at
     /// most [`MAX_PLAIN`] entries.
     plain: Map<PlainKey, u32, FixedState, Alloc<'a>>,
     /// Whether the root being solved shares its goals (its source hands a table:
@@ -532,45 +533,67 @@ enum PlainPred {
     Trait3(Def, Polarity, Ty, Ty, Ty),
     WellFormed(Ty),
     NormalizesTo(Ty, Ty),
+    /// Ground alias (no bindable infer vars) with a single fresh unconstrained infer var term.
+    NormalizesToFresh(Ty, VarKind),
     Projection(Ty, Ty),
+    /// Ground alias (no bindable infer vars) with a single fresh unconstrained infer var term.
+    ProjectFresh(Ty, VarKind),
     Other(Pred),
 }
 
-fn plain_key<T: Tys>(tys: &T, mode: TypingMode, goal: Goal) -> Result<Option<PlainKey>, Stop> {
+fn plain_key<T: Tys>(tys: &T, mode: TypingMode, goal: Goal) -> Result<Option<(PlainKey, Option<Ty>)>, Stop> {
     let infer_flags = if T::REGIONS_BIND { Flags::HAS_INFER | Flags::HAS_RE_INFER } else { Flags::HAS_INFER };
     let resolve_plain = |t: Ty| -> Option<Ty> {
         let r = tys.shallow_resolve(t);
         (!tys.flags(r).has(infer_flags)).then_some(r)
     };
-    let pred = match goal.pred {
+    let (pred, single_orig) = match goal.pred {
         Pred::Trait { trait_, args, polarity } if args.len == 1 => {
             let Some(a0) = resolve_plain(tys.list_get(args, 0)) else { return Ok(None) };
-            PlainPred::Trait1(trait_, polarity, a0)
+            (PlainPred::Trait1(trait_, polarity, a0), None)
         }
         Pred::Trait { trait_, args, polarity } if args.len == 2 => {
             let Some(a0) = resolve_plain(tys.list_get(args, 0)) else { return Ok(None) };
             let Some(a1) = resolve_plain(tys.list_get(args, 1)) else { return Ok(None) };
-            PlainPred::Trait2(trait_, polarity, a0, a1)
+            (PlainPred::Trait2(trait_, polarity, a0, a1), None)
         }
         Pred::Trait { trait_, args, polarity } if args.len == 3 => {
             let Some(a0) = resolve_plain(tys.list_get(args, 0)) else { return Ok(None) };
             let Some(a1) = resolve_plain(tys.list_get(args, 1)) else { return Ok(None) };
             let Some(a2) = resolve_plain(tys.list_get(args, 2)) else { return Ok(None) };
-            PlainPred::Trait3(trait_, polarity, a0, a1, a2)
+            (PlainPred::Trait3(trait_, polarity, a0, a1, a2), None)
         }
         Pred::WellFormed(t) => {
             let Some(r) = resolve_plain(t) else { return Ok(None) };
-            PlainPred::WellFormed(r)
+            (PlainPred::WellFormed(r), None)
         }
         Pred::NormalizesTo { alias, term } => {
             let Some(a) = resolve_plain(alias) else { return Ok(None) };
-            let Some(t) = resolve_plain(term) else { return Ok(None) };
-            PlainPred::NormalizesTo(a, t)
+            if let Some(t) = resolve_plain(term) {
+                (PlainPred::NormalizesTo(a, t), None)
+            } else {
+                let r = tys.shallow_resolve(term);
+                match tys.kind(r) {
+                    TyKind::Infer(v) if v.kind != VarKind::Region => {
+                        (PlainPred::NormalizesToFresh(a, v.kind), Some(r))
+                    }
+                    _ => return Ok(None),
+                }
+            }
         }
         Pred::Projection { alias, term } => {
             let Some(a) = resolve_plain(alias) else { return Ok(None) };
-            let Some(t) = resolve_plain(term) else { return Ok(None) };
-            PlainPred::Projection(a, t)
+            if let Some(t) = resolve_plain(term) {
+                (PlainPred::Projection(a, t), None)
+            } else {
+                let r = tys.shallow_resolve(term);
+                match tys.kind(r) {
+                    TyKind::Infer(v) if v.kind != VarKind::Region => {
+                        (PlainPred::ProjectFresh(a, v.kind), Some(r))
+                    }
+                    _ => return Ok(None),
+                }
+            }
         }
         other => {
             let mut ok = true;
@@ -581,10 +604,10 @@ fn plain_key<T: Tys>(tys: &T, mode: TypingMode, goal: Goal) -> Result<Option<Pla
             if !ok {
                 return Ok(None);
             }
-            PlainPred::Other(other)
+            (PlainPred::Other(other), None)
         }
     };
-    Ok(Some(PlainKey { mode, env: goal.env, bound: goal.bound, pred }))
+    Ok(Some((PlainKey { mode, env: goal.env, bound: goal.bound, pred }, single_orig)))
 }
 
 impl<'a, E: Emit> Solver<'a, E> {
@@ -1205,16 +1228,20 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     /// The goal's interned canonical input; `canon.orig` holds its original values after. A
-    /// goal with no inference variable is found by its own identity in the plain memo when it
-    /// was seen before (no canonical walk: `canon_skipped`); any other goal is canonicalized
-    /// (`canonicalized`). `self.words` holds the canonical words only after a walk: read them
-    /// back by `Inputs::words_of`.
+    /// goal with no inference variable — or a ground `Projection`/`NormalizesTo` whose term is
+    /// a single fresh unconstrained inference variable — is found by its own identity in the
+    /// plain memo when it was seen before (no canonical walk: `canon_skipped`); any other goal
+    /// is canonicalized (`canonicalized`). `self.words` holds the canonical words only after a
+    /// walk: read them back by `Inputs::words_of`.
     fn input_of<T: Tys>(&mut self, tys: &T, mode: TypingMode, goal: Goal) -> Result<u32, Stop> {
         let key = if !self.scratch.off.memo { plain_key(tys, mode, goal)? } else { None };
-        if let Some(k) = key
+        if let Some((k, single_orig)) = key
             && let Some(&input) = self.plain.get(&k)
         {
             self.canon.clear();
+            if let Some(orig) = single_orig {
+                self.canon.orig.push(orig);
+            }
             self.scratch.stats.canon_skipped += 1;
             return Ok(input);
         }
@@ -1222,8 +1249,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.scratch.stats.canonicalized += 1;
         self.scratch.stats.canon_words += self.words.len() as u64;
         let input = self.inputs.intern(&self.words)?;
-        if let Some(k) = key
-            && self.canon.orig.is_empty()
+        if let Some((k, single_orig)) = key
+            && self.canon.orig.len() == usize::from(single_orig.is_some())
             && self.plain.len() < MAX_PLAIN
         {
             let _ = self.plain.insert(k, input);
@@ -3175,4 +3202,59 @@ fn bad_pred_of<T: Tys>(tys: &T, p: Pred) -> crate::error::BadPred {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod project_fresh_tests {
+    use super::{EnvId, Goal, PlainPred, Pred, Solver, TypingMode, plain_key};
+    use crate::term::{AliasKind, Def, Rigid, TyKind, VarKind};
+    use crate::testing::tys::TestTys;
+    use crate::tys::Tys;
+
+    #[test]
+    fn ground_projection_with_fresh_var_hits_plain_memo() {
+        let mut tys = TestTys::new();
+        let Ok(bool_ty) = tys.mk(TyKind::Bool) else { panic!("mk bool failed") };
+        let Ok(args) = tys.mk_list(&[bool_ty]) else { panic!("mk_list failed") };
+        let Ok(alias) = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(7), args)) else { panic!("mk alias failed") };
+        let Ok(v1) = tys.fresh(VarKind::Ty) else { panic!("fresh v1 failed") };
+        let Ok(v2) = tys.fresh(VarKind::Ty) else { panic!("fresh v2 failed") };
+        let Ok(vc) = tys.fresh(VarKind::Const) else { panic!("fresh vc failed") };
+
+        let g1 = Goal { env: EnvId(0), pred: Pred::Projection { alias, term: v1 }, bound: 0 };
+        let g2 = Goal { env: EnvId(0), pred: Pred::Projection { alias, term: v2 }, bound: 0 };
+        let g_const = Goal { env: EnvId(0), pred: Pred::Projection { alias, term: vc }, bound: 0 };
+        let g_env1 = Goal { env: EnvId(1), pred: Pred::Projection { alias, term: v2 }, bound: 0 };
+
+        let Ok(Some((k1, o1))) = plain_key(&tys, TypingMode::Analysis, g1) else { panic!("expected ProjectFresh key for g1") };
+        let Ok(Some((k2, o2))) = plain_key(&tys, TypingMode::Analysis, g2) else { panic!("expected ProjectFresh key for g2") };
+        let Ok(Some((kc, oc))) = plain_key(&tys, TypingMode::Analysis, g_const) else { panic!("expected ProjectFresh key for g_const") };
+        let Ok(Some((ke, _))) = plain_key(&tys, TypingMode::Analysis, g_env1) else { panic!("expected ProjectFresh key for g_env1") };
+
+        assert_eq!(k1, k2);
+        assert!(matches!(k1.pred, PlainPred::ProjectFresh(_, VarKind::Ty)));
+        assert_eq!(o1, Some(v1));
+        assert_eq!(o2, Some(v2));
+        assert_ne!(k1, kc);
+        assert_eq!(oc, Some(vc));
+        assert_ne!(k1, ke);
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut solver = Solver::new_in(alloc);
+        let Ok(in1) = solver.input_of(&tys, TypingMode::Analysis, g1) else { panic!("input_of g1 failed") };
+        assert_eq!(solver.canon.orig.as_slice(), &[v1]);
+        let skipped_before = solver.scratch.stats.canon_skipped;
+        let Ok(in2) = solver.input_of(&tys, TypingMode::Analysis, g2) else { panic!("input_of g2 failed") };
+        assert_eq!(in1, in2);
+        assert_eq!(solver.canon.orig.as_slice(), &[v2]);
+        assert_eq!(solver.scratch.stats.canon_skipped, skipped_before + 1);
+
+        // Non-ground alias (contains an infer var) must never enter the plain memo.
+        let Ok(v_arg) = tys.fresh(VarKind::Ty) else { panic!("fresh v_arg failed") };
+        let Ok(ng_args) = tys.mk_list(&[v_arg]) else { panic!("mk_list ng failed") };
+        let Ok(ng_alias) = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(7), ng_args)) else { panic!("mk ng_alias failed") };
+        let g_ng = Goal { env: EnvId(0), pred: Pred::Projection { alias: ng_alias, term: v1 }, bound: 0 };
+        let Ok(ng_key) = plain_key(&tys, TypingMode::Analysis, g_ng) else { panic!("plain_key ng failed") };
+        assert!(ng_key.is_none());
+    }
 }

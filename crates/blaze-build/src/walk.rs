@@ -513,6 +513,38 @@ enum Task {
     AsmJoin(Block),
 }
 
+/// Packed per-pattern boolean flags stored in [`PatStateSoa`].
+const PAT_NEEDS_FLAG: u8 = 1 << 0;
+const PAT_PARTIAL: u8 = 1 << 1;
+const PAT_ASSIGNED: u8 = 1 << 2;
+const PAT_INIT: u8 = 1 << 3;
+const PAT_BODY_BOUND: u8 = 1 << 4;
+
+blaze_own::soa! {
+    /// Per-pattern walk state packed into one single-slab SoA (4 columns replacing 8 `Vec`s).
+    #[derive(Clone, Copy)]
+    struct PatStateRow, PatStateSoa, PatStateRef {
+        slot: Option<(Home, Repr)> => slots / slots_mut,
+        owned: LocalOwn => owned / owned_mut,
+        ssa: Option<V> => ssa_locals / ssa_locals_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
+/// Packed per-expression boolean flags stored in [`ExprStateSoa`].
+const EXPR_BREAK_TARGET: u8 = 1 << 0;
+const EXPR_PARENT_COND: u8 = 1 << 1;
+
+blaze_own::soa! {
+    /// Per-expression walk state packed into one single-slab SoA (`parent`, `temp_here`, flags).
+    #[derive(Clone, Copy)]
+    struct ExprStateRow, ExprStateSoa, ExprStateRef {
+        parent: u32 => parents / parents_mut,
+        temp_here: u8 => temp_heres / temp_heres_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
 /// A pre-allocated aggregate destination slot for an expression constructed directly in place,
 /// keyed by the exact [`ExprId`] so nested sub-expressions can never consume it.
 #[derive(Clone, Copy)]
@@ -567,8 +599,9 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// The rows of `layouts` that are a struct or tuple whose last field is unsized (a slice
     /// or `str` tail: walk/unsized_tail.rs); never held by value.
     unsized_tails: Vec<u32, A>,
-    /// Per pattern: the binding's home and how its value is held.
-    slots: Vec<Option<(Home, Repr)>, A>,
+    /// Per pattern: `slots`, `owned`, `ssa_locals`, and packed `flags` (`PAT_NEEDS_FLAG`,
+    /// `PAT_PARTIAL`, `PAT_ASSIGNED`, `PAT_INIT`, `PAT_BODY_BOUND`) in one SoA slab.
+    pat_state: PatStateSoa<A>,
     /// Pending in-place destination slots for fresh aggregate initializers (LIFO stack, keyed by
     /// the exact `ExprId` of the constructor expression).
     dest_slots: blaze_own::Vec<DestSlot, A>,
@@ -579,8 +612,11 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Whether this function is `#[unsafe(naked)]`: no parameter slot setup, no `TrapSource` on
     /// trailing `unreachable` (`naked_asm!` is the entire machine-code body).
     is_naked: bool,
-    /// Per expression: whether it is a block some `break` leaves.
-    break_target: Vec<bool, A>,
+    /// Per expression: `parent`, `temp_here`, and packed `flags` (`EXPR_BREAK_TARGET`,
+    /// `EXPR_PARENT_COND`) in one SoA slab.
+    expr_state: ExprStateSoa<A>,
+    /// Whether `scan_flags` has populated `expr_state`'s parent links.
+    expr_parent_scanned: bool,
     work: Vec<Task, A>,
     vals: Vec<V, A>,
     /// Beside each of `vals`, pushed and popped with it (walk/val_stack.rs): what the walk owns
@@ -601,26 +637,11 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// as outgoing `Pass::Ref` argument buffers in `Op::TailCall` / `Op::TailCallIndirect` once
     /// the current frame's locals have been dropped.
     ref_params: blaze_own::Vec<(Value, u32, u8), A>,
-    /// Per pattern: the binding's state changes under a branch or loop of its scope, so it
-    /// gets a drop flag if its type needs drop (`scan_flags`).
-    needs_flag: Vec<bool, A>,
-    /// Per pattern: a `match` on the binding may move fields out of it, so it gets field
-    /// flags if its type needs drop (`scan_flags`).
-    partial: Vec<bool, A>,
-    /// Per pattern: whether the binding appears on the left-hand side of any `Expr::Assign` /
-    /// `Expr::AssignOp` in the body (`scan_flags`), so a loop back-edge could re-initialize it.
-    assigned: Vec<bool, A>,
-    /// Per expression: its parent (`NO_EXPR` for none) and whether the edge to it is
-    /// conditional, from `scan_flags` (walk/temps.rs finds a temporary's scope by it).
-    expr_parent: Vec<(u32, bool), A>,
     /// Per statement being built: where its temporaries start in `scope_pats`.
     temp_marks: Vec<u32, A>,
     /// A `let`-`else` statement's own entries of `scope_pats` (its temporaries, its bindings),
     /// set aside while its `else` block is built (walk/lets.rs `let_else_test`), innermost last.
     let_else_held: Vec<Held, A>,
-    /// Per expression: whether it is a temporary scope of its own, and entered
-    /// (walk/temps.rs `scan_temp_scopes`).
-    temp_here: Vec<u8, A>,
     /// Per open temporary scope, beside `temp_marks`: the expression it is of and how many
     /// drop scopes were open when it began (walk/temps.rs).
     temp_scopes: Vec<(u32, u32), A>,
@@ -638,25 +659,21 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// `super let` bindings owned by a temporary scope (not extended): `temp_end` drops them
     /// (walk/super_let.rs).
     super_temps: Vec<PatId, A>,
-    /// Per pattern: ownership state of the binding (`Drop` when its type needs drop, `Kept*`
-    /// when owned by this body without needing drop).
-    owned: Vec<LocalOwn, A>,
-    /// Per pattern: whether a binding without a flag is initialized here.
-    init: Vec<bool, A>,
-    /// Per pattern: whether a flagged binding is definitely uninitialized on every path reaching
-    /// the current block (path-sensitively saved/restored/intersected across branches, matches,
-    /// short-circuits, `let`-`else`, and break targets, and cleared at loop headers), so
-    /// subsequent drops and `.await`s skip redundant flag checks and end dead slots.
-    definitely_uninit: blaze_own::Vec<bool, A>,
-    /// Flat LIFO backing pool for path-sensitive `definitely_uninit` snapshots.
-    du_pool: blaze_own::Vec<bool, A>,
+    /// Packed 64-bit word bitset per pattern: whether a flagged binding is definitely uninitialized
+    /// on every path reaching the current block (path-sensitively saved/restored/intersected
+    /// across branches, matches, short-circuits, `let`-`else`, and break targets, and cleared at
+    /// loop headers), so subsequent drops and `.await`s skip redundant flag checks and end dead
+    /// slots.
+    definitely_uninit: blaze_own::Vec<u64, A>,
+    /// Flat LIFO backing pool of packed `u64` words for path-sensitive `definitely_uninit` snapshots.
+    du_pool: blaze_own::Vec<u64, A>,
     if_du: blaze_own::Vec<BranchDu, A>,
     match_du: blaze_own::Vec<BranchDu, A>,
     short_du: blaze_own::Vec<usize, A>,
     let_else_du: blaze_own::Vec<(usize, usize), A>,
-    /// Parallel to `targets`: running intersection of `definitely_uninit` across `break` edges
-    /// reaching `targets[i].exit` (`None` until a live `break` jumps to that target).
-    target_du: blaze_own::Vec<Option<blaze_own::Vec<bool, A>>, A>,
+    /// Parallel to `targets`: running word-wise `&=` intersection of `definitely_uninit` across
+    /// `break` edges reaching `targets[i].exit` (`None` until a live `break` jumps to that target).
+    target_du: blaze_own::Vec<Option<blaze_own::Vec<u64, A>>, A>,
     /// What needs drop, in declaration order, of every open drop scope.
     scope_pats: Vec<Held, A>,
     /// Per open drop scope (a fn's parameters first, then each block): where its bindings
@@ -676,18 +693,13 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// capture's home ([`Walk::bind_capture_at`]): a binding of an enclosing body, which this
     /// body owns only when `own` says so (a by-value capture of an `FnOnce` body).
     captured: Vec<PatId, A>,
-    /// The closure or `async` block whose body is being built (`None` for a fn body or drop glue),
-    /// and the patterns bound anywhere inside it (walk/uncaptured.rs `mark_owner_bound`).
+    /// The closure or `async` block whose body is being built (`None` for a fn body or drop glue);
+    /// patterns bound inside it are marked via `PAT_BODY_BOUND` in `pat_state.flags`.
     owner_expr: Option<ExprId>,
-    body_bound: blaze_own::Vec<bool, A>,
     /// `Some` while a coroutine's body is built (coroutine.rs `run_coroutine`).
     co: Option<coroutine::Co>,
     /// `Some` while a one-shot lexical `.do` machine body is built (coroutine.rs `run_do_machine`).
     do_co: Option<coroutine::DoCo>,
-    /// In a zero-`Pin` `.do` machine body (`do_co.is_some()`): immutable non-address-taken scalar
-    /// and ZST locals held directly as SSA values instead of stack slots so no `Op::SlotAddr`
-    /// crosses an `Op::Suspend`.
-    ssa_locals: blaze_own::Vec<Option<V>, A>,
     /// `true` while emitting a coroutine cancel block (refuses nested `.do` suspension).
     in_cancel: bool,
     /// `Some` while a coroutine's body is built into a state laid from types: the flow's table
@@ -928,27 +940,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn new(body: &'x BodyView<'x>, checked: &'x Checked<'c>, subst: &'x mut Subst<'_, 't>, adts: &'x dyn Adts, alloc: A) -> Self {
     let mut grounded = Vec::with_capacity_in(checked.types.len(), alloc);
     grounded.resize(checked.types.len(), UNGROUNDED);
-    let mut break_target = Vec::with_capacity_in(body.exprs.len(), alloc);
-    break_target.resize(body.exprs.len(), false);
+    let mut expr_state = ExprStateSoa::from_elem_in(
+        ExprStateRow { parent: NO_EXPR, temp_here: temps::NOT_SCOPE, flags: 0 },
+        body.exprs.len(),
+        alloc,
+    );
     for e in body.exprs {
         if let Expr::Break { target, .. } = *e
             && let Some(Expr::Block { .. }) = body.exprs.get(target.ix())
+            && let Some(flag) = expr_state.flags_mut().get_mut(target.ix())
         {
-            break_target[target.ix()] = true;
+            *flag |= EXPR_BREAK_TARGET;
         }
     }
-    let mut slots = Vec::with_capacity_in(body.pats.len(), alloc);
-    slots.resize(body.pats.len(), None);
-    let mut needs_flag = Vec::with_capacity_in(body.pats.len(), alloc);
-    needs_flag.resize(body.pats.len(), false);
-    let mut partial = Vec::with_capacity_in(body.pats.len(), alloc);
-    partial.resize(body.pats.len(), false);
-    let mut assigned = Vec::with_capacity_in(body.pats.len(), alloc);
-    assigned.resize(body.pats.len(), false);
-    let mut owned = Vec::with_capacity_in(body.pats.len(), alloc);
-    owned.resize(body.pats.len(), LocalOwn::None);
-    let mut init = Vec::with_capacity_in(body.pats.len(), alloc);
-    init.resize(body.pats.len(), false);
+    let pat_state = PatStateSoa::from_elem_in(
+        PatStateRow { slot: None, owned: LocalOwn::None, ssa: None, flags: 0 },
+        body.pats.len(),
+        alloc,
+    );
+    let du_words = body.pats.len().div_ceil(64);
+    let mut definitely_uninit = blaze_own::Vec::with_capacity_in(du_words, alloc);
+    definitely_uninit.resize(du_words, 0u64);
     Walk {
         body,
         checked,
@@ -973,12 +985,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         layout_field_tys: Vec::new_in(alloc),
         layout_variants: Vec::new_in(alloc),
         unsized_tails: Vec::new_in(alloc),
-        slots,
+        pat_state,
         dest_slots: blaze_own::Vec::new_in(alloc),
         reached: Vec::new_in(alloc),
         live: true,
         is_naked: false,
-        break_target,
+        expr_state,
+        expr_parent_scanned: false,
         work: Vec::new_in(alloc),
         vals: Vec::new_in(alloc),
         val_tys: Vec::new_in(alloc),
@@ -990,29 +1003,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         ret_pass: Pass::Ignore,
         sret: None,
         ref_params: blaze_own::Vec::new_in(alloc),
-        needs_flag,
-        partial,
-        assigned,
-        expr_parent: Vec::new_in(alloc),
         temp_marks: Vec::new_in(alloc),
         let_else_held: Vec::new_in(alloc),
-        temp_here: {
-            let mut here = Vec::with_capacity_in(body.exprs.len(), alloc);
-            here.resize(body.exprs.len(), temps::NOT_SCOPE);
-            here
-        },
         temp_scopes: Vec::new_in(alloc),
         temp_slots: blaze_own::Vec::new_in(alloc),
         scope_slots: blaze_own::Vec::new_in(alloc),
         ext_flags: Vec::new_in(alloc),
         super_temps: Vec::new_in(alloc),
-        owned,
-        init,
-        definitely_uninit: {
-            let mut du = blaze_own::Vec::with_capacity_in(body.pats.len(), alloc);
-            du.resize(body.pats.len(), false);
-            du
-        },
+        definitely_uninit,
         du_pool: blaze_own::Vec::new_in(alloc),
         if_du: blaze_own::Vec::new_in(alloc),
         match_du: blaze_own::Vec::new_in(alloc),
@@ -1026,14 +1024,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         env_places: moves::env_places::EnvPlaces::new_in(alloc),
         captured: Vec::new_in(alloc),
         owner_expr: None,
-        body_bound: blaze_own::Vec::new_in(alloc),
         co: None,
         do_co: None,
-        ssa_locals: {
-            let mut ssa = blaze_own::Vec::with_capacity_in(body.pats.len(), alloc);
-            ssa.resize(body.pats.len(), None);
-            ssa
-        },
         in_cancel: false,
         names: None,
         cleanup: false,
@@ -2203,6 +2195,56 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
     }
 
+    #[inline]
+    fn pat_flag(&self, ix: usize, bit: u8) -> Option<bool> {
+        self.pat_state.flags().get(ix).map(|&f| (f & bit) != 0)
+    }
+
+    #[inline]
+    fn set_pat_flag(&mut self, ix: usize, bit: u8, val: bool) -> Option<()> {
+        let f = self.pat_state.flags_mut().get_mut(ix)?;
+        if val {
+            *f |= bit;
+        } else {
+            *f &= !bit;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn is_du(&self, ix: usize) -> bool {
+        self.definitely_uninit
+            .get(ix >> 6)
+            .is_some_and(|&w| ((w >> (ix & 63)) & 1) != 0)
+    }
+
+    #[inline]
+    fn set_du(&mut self, ix: usize, val: bool) {
+        if let Some(w) = self.definitely_uninit.get_mut(ix >> 6) {
+            let mask = 1u64 << (ix & 63);
+            if val {
+                *w |= mask;
+            } else {
+                *w &= !mask;
+            }
+        }
+    }
+
+    #[inline]
+    fn expr_parent_of(&self, ix: usize) -> Option<(u32, bool)> {
+        if !self.expr_parent_scanned {
+            return None;
+        }
+        let &up = self.expr_state.parents().get(ix)?;
+        let &flags = self.expr_state.flags().get(ix)?;
+        Some((up, (flags & EXPR_PARENT_COND) != 0))
+    }
+
+    #[inline]
+    fn is_break_target(&self, ix: usize) -> bool {
+        self.expr_state.flags().get(ix).is_some_and(|&f| (f & EXPR_BREAK_TARGET) != 0)
+    }
+
     /// Pre-allocates the named local slot for a fresh uninitialized `Stmt::Let` binding `pat` and
     /// registers it as the in-place destination for `init` when `init` is a supported direct
     /// constructor, eliminating the intermediate `SlotKind::Temp` and `Op::Memcpy`.
@@ -2216,7 +2258,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if ann.by_ref.is_some() {
             return Ok(());
         }
-        if self.slots.get(pat.ix()).copied().flatten().is_some() {
+        if self.pat_state.slots().get(pat.ix()).copied().flatten().is_some() {
             return Ok(());
         }
         let local_repr = self.local_repr(pat)?;
@@ -2323,7 +2365,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Binding pattern `p` lives at `at`, memory it owns (a caller's copy, a temporary).
     fn bind_at(&mut self, p: PatId, at: (Value, i32)) -> Result<(), BuildError> {
         self.plain_binding(p)?;
-        if self.slots[p.ix()].is_some() {
+        if self.pat_state.slots()[p.ix()].is_some() {
             return Err(malformed("a binding bound twice"));
         }
         let repr = self.local_repr(p)?;
@@ -2331,7 +2373,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Some(slot) => Home::Slot(slot),
             None => Home::At(at.0, at.1),
         };
-        if let Some(entry) = self.slots.get_mut(p.ix()) {
+        if let Some(entry) = self.pat_state.slots_mut().get_mut(p.ix()) {
             *entry = Some((home, repr));
         }
         self.name_at(at, blaze_flow_lower::identity::Identity::Binding(p));
@@ -2346,11 +2388,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !matches!(self.pat(p)?, Pat::Bind { .. }) {
             return Err(malformed("a capture of other than a binding"));
         }
-        if self.slots[p.ix()].is_some() {
+        if self.pat_state.slots()[p.ix()].is_some() {
             return Err(malformed("a binding bound twice"));
         }
         let repr = self.local_repr(p)?;
-        self.slots[p.ix()] = Some((Home::At(at.0, at.1), repr));
+        self.pat_state.slots_mut()[p.ix()] = Some((Home::At(at.0, at.1), repr));
         self.captured.push(p);
         Ok(())
     }
@@ -2362,11 +2404,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !matches!(self.pat(p)?, Pat::Bind { .. }) {
             return Err(malformed("a capture of other than a binding"));
         }
-        if self.slots.get(p.ix()).copied().flatten().is_some() {
+        if self.pat_state.slots().get(p.ix()).copied().flatten().is_some() {
             return Err(malformed("a binding bound twice"));
         }
         let repr = self.local_repr(p)?;
-        let Some(slot) = self.slots.get_mut(p.ix()) else {
+        let Some(slot) = self.pat_state.slots_mut().get_mut(p.ix()) else {
             return Err(malformed("a capture past `slots`"));
         };
         *slot = Some((Home::Indirect(at.0, at.1), repr));
@@ -2377,14 +2419,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// The slot of binding pattern `p`, made on first use.
     fn bind(&mut self, p: PatId) -> Result<(Home, Repr), BuildError> {
         self.plain_binding(p)?;
-        if let Some(found) = self.slots[p.ix()] {
+        if let Some(found) = self.pat_state.slots()[p.ix()] {
             return Ok(found);
         }
         let repr = self.local_repr(p)?;
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Named);
         self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
-        self.slots[p.ix()] = Some((Home::Slot(slot), repr));
+        self.pat_state.slots_mut()[p.ix()] = Some((Home::Slot(slot), repr));
         self.track_local_slot(p);
         Ok((Home::Slot(slot), repr))
     }
@@ -2422,10 +2464,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Ok(false);
         };
         if ann.by_ref.is_some()
-            || self.slots.get(p.ix()).copied().flatten().is_some()
-            || self.assigned.get(p.ix()).copied().unwrap_or(true)
-            || self.needs_flag.get(p.ix()).copied().unwrap_or(true)
-            || self.partial.get(p.ix()).copied().unwrap_or(true)
+            || self.pat_state.slots().get(p.ix()).copied().flatten().is_some()
+            || self.pat_state.flags().get(p.ix()).map_or(true, |&f| {
+                (f & (PAT_ASSIGNED | PAT_NEEDS_FLAG | PAT_PARTIAL)) != 0
+            })
         {
             return Ok(false);
         }
@@ -2452,7 +2494,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 return Ok(false);
             }
             let mut cur = eid.0;
-            while let Some(&(up, _)) = usize::try_from(cur).ok().and_then(|ix| self.expr_parent.get(ix)) {
+            while let Some((up, _)) = usize::try_from(cur).ok().and_then(|ix| self.expr_parent_of(ix)) {
                 if up == NO_EXPR {
                     break;
                 }
@@ -2510,7 +2552,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         && matches!(v, V::Scalar(_) | V::None)
                         && self.can_ssa_local(p)?
                     {
-                        let slot = self.ssa_locals.get_mut(p.ix()).ok_or(malformed("a pattern index past `ssa_locals`"))?;
+                        let slot = self.pat_state.ssa_locals_mut().get_mut(p.ix()).ok_or(malformed("a pattern index past `ssa_locals`"))?;
                         *slot = Some(v);
                         continue;
                     }
@@ -2723,15 +2765,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.own_kept(p, init);
             return Ok(());
         }
-        let (_, repr) = self.slots[p.ix()].ok_or(malformed("a binding owned before it has a home"))?;
+        let (_, repr) = self.pat_state.slots()[p.ix()].ok_or(malformed("a binding owned before it has a home"))?;
         // `repr` holds every type that needs drop in memory (`Layout::placed`), whatever its size.
         if repr == Repr::None {
             return Err(malformed("a binding whose type needs drop held as no value"));
         }
-        if self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some() {
+        if self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some() {
             return Err(malformed("a binding owned twice"));
         }
-        let flag = if self.needs_flag[p.ix()] {
+        let flag = if self.pat_flag(p.ix(), PAT_NEEDS_FLAG).unwrap_or(false) {
             let slot = self.b.slot(1, 0, SlotKind::Named);
             self.name_flag(slot, blaze_flow_lower::identity::Identity::Binding(p));
             let at = self.b.slot_addr(slot);
@@ -2741,7 +2783,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         } else {
             None
         };
-        let rest = if self.partial[p.ix()] {
+        let rest = if self.pat_flag(p.ix(), PAT_PARTIAL).unwrap_or(false) {
             let slot = self.alloc_mask_slot();
             self.name_rest(slot, blaze_flow_lower::identity::Identity::Binding(p));
             self.record_mask_decl_loop(slot);
@@ -2749,15 +2791,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         } else {
             None
         };
-        self.owned[p.ix()] = LocalOwn::Drop(Owned { ty: g, flag, rest });
+        self.pat_state.owned_mut()[p.ix()] = LocalOwn::Drop(Owned { ty: g, flag, rest });
         if let Some(slot) = rest {
             self.preregister_local_parts(p, g, slot);
         }
         self.hold_all(p);
-        self.init[p.ix()] = init;
-        if let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
-            *du = !init;
-        }
+        self.set_pat_flag(p.ix(), PAT_INIT, init);
+        self.set_du(p.ix(), !init);
         self.scope_pats.push(Held::Pat(p));
         Ok(())
     }
@@ -2772,7 +2812,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if depth == 0 {
             return;
         }
-        let Some((home, _)) = self.slots.get(p.ix()).copied().flatten() else { return };
+        let Some((home, _)) = self.pat_state.slots().get(p.ix()).copied().flatten() else { return };
         let slot = match home {
             Home::Slot(s) => Some(s),
             Home::At(v, off) => self.whole_slot((v, off)),
@@ -2789,16 +2829,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// allocating its field-flags word when a dropping part moves out of it (`partial`).
     fn own_kept(&mut self, p: PatId, init: bool) {
         self.track_local_slot(p);
-        let Some(&existing) = self.owned.get(p.ix()) else { return };
-        if !self.partial.get(p.ix()).copied().unwrap_or(false) {
-            self.owned[p.ix()] = LocalOwn::Kept;
+        let Some(&existing) = self.pat_state.owned().get(p.ix()) else { return };
+        if !self.pat_flag(p.ix(), PAT_PARTIAL).unwrap_or(false) {
+            self.pat_state.owned_mut()[p.ix()] = LocalOwn::Kept;
             return;
         }
         let slot = match existing {
             LocalOwn::KeptFlags(slot) => slot,
             LocalOwn::None | LocalOwn::Kept | LocalOwn::Drop(_) => {
                 let slot = self.alloc_mask_slot();
-                self.owned[p.ix()] = LocalOwn::KeptFlags(slot);
+                self.pat_state.owned_mut()[p.ix()] = LocalOwn::KeptFlags(slot);
                 self.record_mask_decl_loop(slot);
                 slot
             }
@@ -2816,7 +2856,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// The field-flags word of binding `p`, whether its type needs drop (`Owned::rest`) or not
     /// (`LocalOwn::KeptFlags`, e.g. `ManuallyDrop<T>`).
     fn field_mask(&self, p: PatId) -> Option<SlotId> {
-        match self.owned.get(p.ix()).copied() {
+        match self.pat_state.owned().get(p.ix()).copied() {
             Some(LocalOwn::Drop(o)) => o.rest,
             Some(LocalOwn::KeptFlags(slot)) => Some(slot),
             Some(LocalOwn::None | LocalOwn::Kept) | None => None,
@@ -2826,12 +2866,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Whether binding `p` is owned by this body (not a borrowed or non-`FnOnce` capture),
     /// whether its own type needs drop or not (`ManuallyDrop<T>`).
     fn local_is_owned(&self, p: PatId) -> bool {
-        !matches!(self.owned.get(p.ix()).copied(), None | Some(LocalOwn::None))
+        !matches!(self.pat_state.owned().get(p.ix()).copied(), None | Some(LocalOwn::None))
     }
 
     /// Whether binding `p` is owned by this body and its type needs drop.
     fn local_drops(&self, p: PatId) -> bool {
-        self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some()
+        self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some()
     }
 
     /// Sets every field flag of binding `p`, if it has them: it holds all of its value again
@@ -2985,7 +3025,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         while let Some(p) = todo.pop() {
             let subs = match self.pat(p)? {
                 Pat::Bind { sub, .. } => {
-                    if let Some((home, _)) = self.slots.get(p.ix()).copied().flatten() {
+                    if let Some((home, _)) = self.pat_state.slots().get(p.ix()).copied().flatten() {
                         let slot = match home {
                             Home::Slot(s) => Some(s),
                             Home::At(val, off) => self.whole_slot((val, off)),
@@ -3019,15 +3059,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Whether binding `p` is owned by this body, needs drop, and has a runtime drop flag slot.
     fn has_drop_flag(&self, p: PatId) -> bool {
-        matches!(self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop), Some(Owned { flag: Some(_), .. }))
+        matches!(self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop), Some(Owned { flag: Some(_), .. }))
     }
 
     /// Stores `on` into binding `p`'s flag, if it has one.
     fn set_flag(&mut self, p: PatId, on: bool) {
-        if on && let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
-            *du = false;
+        if on {
+            self.set_du(p.ix(), false);
         }
-        if let Some(Owned { flag: Some(slot), .. }) = self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop) {
+        if let Some(Owned { flag: Some(slot), .. }) = self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop) {
             let at = self.b.slot_addr(slot);
             let v = self.b.iconst(Ty::I8, u128::from(on));
             self.b.store(Flags::NONE, v, at, 0, MemAttrs::aligned(0));
@@ -3038,20 +3078,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// so a scope entered again starts clean). `kill`: its scope ends, it is not initialized
     /// after (an early exit leaves the state of the code that follows it as it was).
     fn drop_local(&mut self, p: PatId, kill: bool) -> Result<(), BuildError> {
-        let Some(o) = self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
-        let (home, _) = self.slots[p.ix()].ok_or(malformed("an owned binding without a home"))?;
+        let Some(o) = self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
+        let (home, _) = self.pat_state.slots()[p.ix()].ok_or(malformed("an owned binding without a home"))?;
         match o.flag {
             None => {
-                if self.init[p.ix()] {
+                if self.pat_flag(p.ix(), PAT_INIT).unwrap_or(false) {
                     let at = self.home(home);
                     self.drop_owned(o.ty, at, o.rest)?;
                 }
                 if kill {
-                    self.init[p.ix()] = false;
+                    self.set_pat_flag(p.ix(), PAT_INIT, false);
                 }
             }
             Some(slot) => {
-                if self.definitely_uninit.get(p.ix()).copied().unwrap_or(false) {
+                if self.is_du(p.ix()) {
                     return Ok(());
                 }
                 let fa = self.b.slot_addr(slot);
@@ -3067,8 +3107,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.set_flag(p, false);
                 self.jump(join, &[]);
                 self.begin(join);
-                if kill && let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
-                    *du = true;
+                if kill {
+                    self.set_du(p.ix(), true);
                 }
             }
         }
@@ -3163,12 +3203,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if let Some(tail) = self.defer_scopes.get(keep..) {
             saved_defers.extend_from_slice(tail);
         }
-        let mut saved_init: blaze_own::Vec<bool, A> = blaze_own::Vec::with_capacity_in(self.init.len(), self.alloc);
-        saved_init.extend_from_slice(&self.init);
+        let mut saved_init: blaze_own::Vec<u8, A> = blaze_own::Vec::with_capacity_in(self.pat_state.len(), self.alloc);
+        saved_init.extend_from_slice(self.pat_state.flags());
         let result = self.run_defers_closing(min_depth);
         self.defer_scopes.truncate(keep);
         self.defer_scopes.extend_from_slice(&saved_defers);
-        self.init.copy_from_slice(&saved_init);
+        for (dst, &src) in self.pat_state.flags_mut().iter_mut().zip(saved_init.iter()) {
+            *dst = (*dst & !PAT_INIT) | (src & PAT_INIT);
+        }
         result
     }
 
@@ -3195,7 +3237,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     self.scope_slots.iter().any(|&(d, x, _)| d >= depth && x == s)
                         || self.scope_pats.get(mark..).is_some_and(|held| {
                             held.iter().any(|&h| match h {
-                                Held::Pat(pat) => match self.slots.get(pat.ix()).copied().flatten() {
+                                Held::Pat(pat) => match self.pat_state.slots().get(pat.ix()).copied().flatten() {
                                     Some((Home::Slot(x), _)) => x == s,
                                     Some((Home::At(val, off), _)) => self.whole_slot((val, off)) == Some(s),
                                     Some((Home::Indirect(..), _)) | None => false,
@@ -3257,11 +3299,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         start
     }
 
-    /// Pushes an all-`true` identity slice (the top of the `&&` meet lattice) onto `self.du_pool`.
+    /// Pushes an all-ones identity slice (the top of the `&` meet lattice) onto `self.du_pool`.
     fn du_push_true(&mut self) -> usize {
         let start = self.du_pool.len();
         let n = self.definitely_uninit.len();
-        self.du_pool.resize(start + n, true);
+        self.du_pool.resize(start + n, u64::MAX);
         start
     }
 
@@ -3329,20 +3371,18 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Binding `p` is used by value: a move, when its type needs drop.
     fn moved(&mut self, e: ExprId, p: PatId) -> Result<(), BuildError> {
-        let Some(o) = self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
+        let Some(o) = self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
         if o.flag.is_some() {
             self.set_flag(p, false);
-            if self.live
-                && let Some(du) = self.definitely_uninit.get_mut(p.ix())
-            {
-                *du = true;
+            if self.live {
+                self.set_du(p.ix(), true);
             }
             return Ok(());
         }
-        if !self.init[p.ix()] && self.live {
+        if !self.pat_flag(p.ix(), PAT_INIT).unwrap_or(false) && self.live {
             return Err(unsupported(e, "a use of a value already moved or never assigned (borrowck's E0382)"));
         }
-        self.init[p.ix()] = false;
+        self.set_pat_flag(p.ix(), PAT_INIT, false);
         Ok(())
     }
 
@@ -3387,10 +3427,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// known to be a place's counts, so the scan errs toward a flag, never away from one.
     fn scan_flags(&mut self) -> Result<(), BuildError> {
         let body = self.body;
-        let n = body.exprs.len();
-        // Per expression: its parent and whether the edge to it is conditional.
-        let mut parent: Vec<(u32, bool), A> = Vec::with_capacity_in(n, self.alloc);
-        parent.resize(n, (NO_EXPR, false));
+        // Per expression: reset parent links and conditional-edge flags in `expr_state`.
+        self.expr_state.parents_mut().fill(NO_EXPR);
+        for f in self.expr_state.flags_mut() {
+            *f &= !EXPR_PARENT_COND;
+        }
         let mut decl: blaze_own::Vec<u32, A> = blaze_own::Vec::with_capacity_in(body.pats.len(), self.alloc);
         decl.resize(body.pats.len(), NO_EXPR);
         let mut kids: Vec<(ExprId, bool), A> = Vec::new_in(self.alloc);
@@ -3458,7 +3499,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         if let Some(x) = local {
                             let by_value = |p: PatId| matches!(body.pats.get(p.ix()), Some(Pat::Bind { ann, .. }) if ann.by_ref.is_none());
                             if self.binds_whole_by_value(arm.pat)? {
-                                self.needs_flag[x.ix()] = true;
+                                self.set_pat_flag(x.ix(), PAT_NEEDS_FLAG, true);
                             }
                             let subs: &[PatId] = match body.pats.get(arm.pat.ix()) {
                                 Some(&Pat::TupleStruct { elems, .. }) => {
@@ -3478,7 +3519,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             // A deeper by-value binding moves through a match by tests
                             // (walk/moves.rs), by the same field flags.
                             if fields_by_value || subs.iter().any(|&p| by_value(p)) || self.moves_deep(arm.pat)? {
-                                self.partial[x.ix()] = true;
+                                self.set_pat_flag(x.ix(), PAT_PARTIAL, true);
                             }
                         }
                         // A field of a local (`match self.failed`): field flags when an arm
@@ -3532,13 +3573,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // An inline constant is its own body: its value, not its code, is this one's.
                 Expr::ConstBlock { .. } => {}
             }
-            for &(c, cond) in kids.iter() {
-                *parent.get_mut(c.ix()).ok_or(malformed("an expression past `exprs`"))? = (i as u32, cond);
+            {
+                let (parents, _, flags) = self.expr_state.columns_mut();
+                for &(c, cond) in kids.iter() {
+                    let ix = c.ix();
+                    *parents.get_mut(ix).ok_or(malformed("an expression past `exprs`"))? = i as u32;
+                    if cond {
+                        *flags.get_mut(ix).ok_or(malformed("an expression past `exprs`"))? |= EXPR_PARENT_COND;
+                    }
+                }
             }
             for &p in pats.iter() {
                 self.mark_decl(p, i as u32, &mut decl)?;
             }
         }
+        self.expr_parent_scanned = true;
         for (i, x) in body.exprs.iter().enumerate() {
             let Expr::Local(p) = *x else { continue };
             // Mark any local reachable on the LHS of an assignment so loop headers conservatively
@@ -3546,7 +3595,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // preserving `definitely_uninit[p]` across loops for move-once bindings like `on_ready`.
             if let Ok(mut cur) = u32::try_from(i) {
                 while cur != NO_EXPR {
-                    let Some(&(up, _)) = usize::try_from(cur).ok().and_then(|ix| parent.get(ix)) else {
+                    let Some((up, _)) = usize::try_from(cur).ok().and_then(|ix| self.expr_parent_of(ix)) else {
                         break;
                     };
                     if up == NO_EXPR {
@@ -3557,9 +3606,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     };
                     match *up_expr {
                         Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } if lhs.0 == cur => {
-                            if let Some(a) = self.assigned.get_mut(p.ix()) {
-                                *a = true;
-                            }
+                            self.set_pat_flag(p.ix(), PAT_ASSIGNED, true);
                             break;
                         }
                         Expr::Paren(_) | Expr::Field { .. } | Expr::Tuple { .. } | Expr::Struct { .. } | Expr::Array { .. } => {
@@ -3571,22 +3618,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             // The context: the parent of the outermost parenthesis around the use.
             let mut c = i as u32;
-            while let (up, _) = parent[c as usize]
+            while let Some((up, _)) = self.expr_parent_of(c as usize)
                 && up != NO_EXPR
                 && let Expr::Paren(_) = body.exprs[up as usize]
             {
                 c = up;
             }
-            let up = parent[c as usize].0;
+            let up = self.expr_state.parents()[c as usize];
             if self.use_keeps_state(c, up) {
                 continue;
             }
             let home = *decl.get(p.ix()).ok_or(malformed("a local past `pats`"))?;
             let mut c = i as u32;
             while c != home {
-                let (up, cond) = parent[c as usize];
+                let (up, cond) = self.expr_parent_of(c as usize).unwrap_or((NO_EXPR, false));
                 if cond {
-                    self.needs_flag[p.ix()] = true;
+                    self.set_pat_flag(p.ix(), PAT_NEEDS_FLAG, true);
                     break;
                 }
                 if up == NO_EXPR {
@@ -3597,14 +3644,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         // A part moved out by a place expression (a field, a box's contents) gives its local
         // field flags (walk/moves/boxes.rs).
-        self.scan_part_moves(&parent)?;
+        self.scan_part_moves()?;
         // A binding or part moved out by a closure's / async block's by-value capture gives its
         // local a drop flag (whole binding under a branch/loop) or field flags (partial place)
         // (walk/moves/env_places.rs).
-        self.scan_env_moves(&parent, &decl)?;
+        self.scan_env_moves(&decl)?;
         // A field taken out of a struct update's base likewise (walk/moves/struct_update.rs).
         self.scan_update_moves()?;
-        self.expr_parent = parent;
         self.scan_temp_scopes()
     }
 
@@ -4495,7 +4541,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.end_scope_slots(mark, depth, v);
                 for i in mark..self.scope_pats.len() {
                     if let Held::Pat(p) = self.scope_pats[i] {
-                        self.owned[p.ix()] = LocalOwn::None;
+                        self.pat_state.owned_mut()[p.ix()] = LocalOwn::None;
                     }
                 }
                 self.scope_pats.truncate(mark);
@@ -4519,7 +4565,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     None => false,
                 };
                 let borrows_value = !borrows_place && init.is_some() && self.pat_has_ref_bind(p)?;
-                let prebound_slot = match self.slots.get(p.ix()).copied().flatten() {
+                let prebound_slot = match self.pat_state.slots().get(p.ix()).copied().flatten() {
                     Some((Home::Slot(slot), _)) => Some(slot),
                     _ => None,
                 };
@@ -4584,7 +4630,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     }
                     (true, None) => {}
                     (false, Some(acc)) => self.definitely_uninit.copy_from_slice(&acc),
-                    (false, None) => self.definitely_uninit.fill(false),
+                    (false, None) => self.definitely_uninit.fill(0),
                 }
                 let v = self.join_value(t.repr, t.res);
                 self.push_val(v, None);
@@ -4635,7 +4681,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             if top.any_live {
                                 self.du_restore(top.join);
                             } else {
-                                self.definitely_uninit.fill(false);
+                                self.definitely_uninit.fill(0);
                             }
                             self.du_pool.truncate(top.entry);
                         }
@@ -4658,7 +4704,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     if top.any_live {
                         self.du_restore(top.join);
                     } else {
-                        self.definitely_uninit.fill(false);
+                        self.definitely_uninit.fill(0);
                     }
                     self.du_pool.truncate(top.entry);
                 } else {
@@ -4703,7 +4749,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 if let Some(acc) = exit_du {
                     self.definitely_uninit.copy_from_slice(&acc);
                 } else {
-                    self.definitely_uninit.fill(false);
+                    self.definitely_uninit.fill(0);
                 }
                 let v = self.join_value(t.repr, t.res);
                 self.push_val(v, None);
@@ -4842,7 +4888,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     if top.any_live {
                         self.du_restore(top.join);
                     } else {
-                        self.definitely_uninit.fill(false);
+                        self.definitely_uninit.fill(0);
                     }
                     self.du_pool.truncate(top.entry);
                 }
@@ -4970,7 +5016,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             self.store(v, repr, at)?;
                             self.set_flag(p, true);
                             self.hold_all(p);
-                            self.init[p.ix()] = true;
+                            self.set_pat_flag(p.ix(), PAT_INIT, true);
                         }
                         // A whole binding this closure captures and does not own: by reference
                         // (its home is the enclosing body's binding, behind the field's pointer:
@@ -6750,7 +6796,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Ok(());
         }
         match self.expr(e)? {
-            Expr::Local(p) => match self.slots.get(p.ix()).copied().flatten() {
+            Expr::Local(p) => match self.pat_state.slots().get(p.ix()).copied().flatten() {
                 Some((home, _)) => {
                     let at = self.home(home);
                     self.push_val(V::Place(at.0, at.1), None);
@@ -6854,10 +6900,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Missing => return Err(unsupported(e, "a missing expression")),
             Expr::Lit(lit) => self.lit(e, lit)?,
             Expr::Local(p) => {
-                if let Some(v) = self.ssa_locals.get(p.ix()).copied().flatten() {
+                if let Some(v) = self.pat_state.ssa_locals().get(p.ix()).copied().flatten() {
                     self.push_val(v, None);
                 } else {
-                    match self.slots.get(p.ix()).copied().flatten() {
+                    match self.pat_state.slots().get(p.ix()).copied().flatten() {
                         Some((home, repr)) => {
                             // A use by value: a move, when its type needs drop (its memory is read where
                             // the value lands, before anything else runs that could drop it).
@@ -6940,7 +6986,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let list = self.body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
                 let depth = self.scope_marks.len() as u32;
                 let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
-                if self.break_target[e.ix()] {
+                if self.is_break_target(e.ix()) {
                     let repr = self.expr_repr(e)?;
                     let res = self.join_slot(repr);
                     let exit = self.create();
@@ -7057,9 +7103,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // A back-edge may re-initialize any outer flagged binding that is assigned in the
                 // body; bindings never assigned stay `definitely_uninit` across the loop so
                 // already-moved parameters/locals never emit dead drop-flag reads after `.await`.
-                for (du, &is_assigned) in self.definitely_uninit.iter_mut().zip(self.assigned.iter()) {
-                    if is_assigned {
-                        *du = false;
+                for (ix, &flags) in self.pat_state.flags().iter().enumerate() {
+                    if (flags & PAT_ASSIGNED) != 0
+                        && let Some(w) = self.definitely_uninit.get_mut(ix >> 6)
+                    {
+                        *w &= !(1u64 << (ix & 63));
                     }
                 }
                 let depth = self.scope_marks.len() as u32;

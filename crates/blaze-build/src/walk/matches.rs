@@ -781,14 +781,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     /// Stores `v` into binding `p`'s slot, made on first use.
     fn bind_slot(&mut self, p: PatId, v: V) -> Result<(), BuildError> {
-        let (home, repr) = match self.slots[p.ix()] {
+        let (home, repr) = match self.pat_state.slots()[p.ix()] {
             Some(found) => found,
             None => {
                 let repr = self.local_repr(p)?;
                 let (size, align) = self.size_align(repr);
                 let slot = self.b.slot(size, align, SlotKind::Named);
                 self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
-                self.slots[p.ix()] = Some((Home::Slot(slot), repr));
+                self.pat_state.slots_mut()[p.ix()] = Some((Home::Slot(slot), repr));
                 (Home::Slot(slot), repr)
             }
         };

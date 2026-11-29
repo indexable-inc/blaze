@@ -1421,3 +1421,390 @@ fn beginning_by_record(items: &ItemsRecord<'_>, first: [u8; 16]) -> Result<Optio
     }
     Ok(any.then(|| h.finish()))
 }
+
+// ---------------------------------------------------------------------------------------------
+// Pillar #4: interface-grain cell primitives (`ModNames`, `ModExports`, `CrateMeta`) and
+// 128-bit Bloom-mask module binding diffing.
+
+/// Domain for the 128-bit `(ns, ident)` Bloom mask used by [`diff_module_bindings`].
+pub const BLOOM_DOMAIN: &str = "blaze v2 interface bloom 1";
+
+/// Interface-grain cell kinds (Pillar #4): module-level name/export digests and crate-level
+/// metadata digest. Kept alongside [`NameCell`] with disjoint key tags (`22..=24`) so existing
+/// `NameCell` consumers compile untouched while engine wiring migrates to interface grain.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum InterfaceCell {
+    /// Full resolved scope of `module` (chain, flags, globs, traits, refused call, textual macros
+    /// and marks, and every binding) as a single module-grain cell.
+    ModNames { module: ItemKey },
+    /// Public / exported surface of `module` (bindings and globs visible outside `module`, plus
+    /// exported traits) as a single module-grain cell.
+    ModExports { module: ItemKey },
+    /// Crate-level metadata (`Root`, and when `ItemsRecord` is provided: `Lang`, `Incoherent`,
+    /// `InternalSymbols`, `Links`, `Files`, `Extensions`, `CfgAtoms`, `Exports`) as one
+    /// crate-grain cell.
+    CrateMeta { krate: [u8; 8] },
+}
+
+impl InterfaceCell {
+    /// The cell's 16-byte key in [`KEY_DOMAIN`], using tags `22..=24` (disjoint from [`NameCell`]).
+    pub fn key(self) -> [u8; 16] {
+        let mut h = Hasher::of(&KEYS);
+        match self {
+            InterfaceCell::ModNames { module } => h.update(&[22]).id(&module.0),
+            InterfaceCell::ModExports { module } => h.update(&[23]).id(&module.0),
+            InterfaceCell::CrateMeta { krate } => h.update(&[24]).update(&krate),
+        };
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&h.finish().0[..16]);
+        key
+    }
+
+    /// The first 8 bytes of every key of the crate this cell belongs to.
+    pub fn crate_prefix(self) -> [u8; 8] {
+        match self {
+            InterfaceCell::ModNames { module } | InterfaceCell::ModExports { module } => module.crate_prefix(),
+            InterfaceCell::CrateMeta { krate } => krate,
+        }
+    }
+}
+
+fn ns_bloom_tag(ns: Namespace) -> u8 {
+    match ns {
+        Namespace::Types => 0,
+        Namespace::Values => 1,
+        Namespace::Macros => 2,
+    }
+}
+
+/// Maps `(ns, name)` to a deterministic 2-bit mask inside a 128-bit Bloom filter (`u128`).
+#[inline]
+pub fn name_bloom_bits(ns: Namespace, name: &str) -> u128 {
+    let digest = Hasher::new(BLOOM_DOMAIN).update(&[ns_bloom_tag(ns)]).update(name.as_bytes()).finish();
+    let b0 = u32::from(digest.0[0] & 127);
+    let b1 = u32::from(digest.0[1] & 127);
+    (1u128 << b0) | (1u128 << b1)
+}
+
+/// Returns `true` if `mask` may contain `(ns, name)` (zero false negatives).
+#[inline]
+pub fn bloom_may_contain(mask: u128, ns: Namespace, name: &str) -> bool {
+    let bits = name_bloom_bits(ns, name);
+    (mask & bits) == bits
+}
+
+/// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a
+/// chain nor a scope for `module`.
+pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
+    let mod_part = module_digest(record, module)?;
+    let mut h = Hasher::of(&DIGESTS);
+    h.update(&[22]).id(&mod_part);
+    match textual_cell_digest(record, module) {
+        Some(t) => h.update(&[1]).id(&t),
+        None => h.update(&[0]),
+    };
+    match record.scope(module) {
+        None => {
+            h.update(&[0]);
+        }
+        Some(view) => {
+            h.update(&[1]);
+            for entry in view.bindings() {
+                h.update(&[ns_bloom_tag(entry.ns)]).part(entry.name.as_bytes()).std(&entry.binding);
+            }
+        }
+    }
+    Some(norm_digest(h.finish()))
+}
+
+/// Digest of [`InterfaceCell::ModExports`] for `module`: every binding and glob edge visible
+/// outside `module` (`vis != Visibility::Restricted(module)`), or `None` when `record` holds no
+/// scope for `module`.
+pub fn mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
+    let view = record.scope(module)?;
+    let mut h = Hasher::of(&DIGESTS);
+    h.update(&[23]);
+    let is_exported = |vis: blaze_surface::Visibility| vis != blaze_surface::Visibility::Restricted(module);
+    for edge in ScopeView::globs(&view) {
+        if is_exported(edge.vis) {
+            h.std(&edge);
+        }
+    }
+    h.update(&[0xfe]);
+    for entry in view.bindings() {
+        if is_exported(entry.binding.vis) {
+            h.update(&[ns_bloom_tag(entry.ns)]).part(entry.name.as_bytes()).std(&entry.binding);
+        }
+    }
+    Some(norm_digest(h.finish()))
+}
+
+/// Digest of [`InterfaceCell::CrateMeta`] for `record`'s crate: combines `Root` and, when `items`
+/// is supplied, every crate-level metadata cell (`Lang`, `Incoherent`, `InternalSymbols`, `Links`,
+/// `Files`, `Extensions`, `CfgAtoms`, `Exports`).
+pub fn crate_meta_digest<'a>(
+    record: &NamesRecord<'_>,
+    items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>,
+) -> Result<ContentId, CellsError> {
+    let mut h = Hasher::of(&DIGESTS);
+    h.update(&[24]).id(&root_digest(record));
+    if let Some((items, read)) = items {
+        h.update(&[1]);
+        let mut hash_opt = |tag: u8, opt: Option<ContentId>| match opt {
+            Some(id) => {
+                h.update(&[tag, 1]).id(&id);
+            }
+            None => {
+                h.update(&[tag, 0]);
+            }
+        };
+        hash_opt(12, lang_digest(items).map_err(CellsError::Items)?);
+        hash_opt(13, incoherent_digest(items));
+        hash_opt(15, internal_symbols_digest(items, read).map_err(CellsError::Items)?);
+        hash_opt(16, Some(links_digest(record, items).map_err(CellsError::Items)?));
+        hash_opt(18, files_digest(items).map_err(CellsError::Items)?);
+        hash_opt(19, extensions_digest(items, read).map_err(CellsError::Items)?);
+        hash_opt(20, cfg_atoms_digest(items).map_err(CellsError::Items)?);
+        hash_opt(21, exports_digest(items, read).map_err(CellsError::Items)?);
+    } else {
+        h.update(&[0]);
+    }
+    Ok(norm_digest(h.finish()))
+}
+
+/// Builds a sorted 32-byte-row interface-grain cell table ([`InterfaceCell::ModNames`],
+/// [`InterfaceCell::ModExports`], [`InterfaceCell::CrateMeta`]), searchable via [`seen_in`].
+pub fn interface_table<'a, 'b>(
+    record: &NamesRecord<'_>,
+    items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>,
+    alloc: Alloc<'b>,
+) -> Result<AVec<'b, u8>, CellsError> {
+    let krate = record.key().prefix();
+    let est = record.modules().len().saturating_mul(2).saturating_add(1);
+    let mut rows: AVec<'b, ([u8; 16], [u8; 16])> = AVec::with_capacity_in(est, alloc);
+    let meta = crate_meta_digest(record, items)?;
+    rows.push((InterfaceCell::CrateMeta { krate }.key(), cell_digest(meta)));
+    for module in record.modules() {
+        if let Some(d) = mod_names_digest(record, module) {
+            rows.push((InterfaceCell::ModNames { module }.key(), cell_digest(d)));
+        }
+        if let Some(d) = mod_exports_digest(record, module) {
+            rows.push((InterfaceCell::ModExports { module }.key(), cell_digest(d)));
+        }
+    }
+    if rows.len() > MAX_ROWS {
+        return Err(CellsError::TooManyRows { rows: rows.len() });
+    }
+    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut bytes = AVec::with_capacity_in(rows.len().saturating_mul(TABLE_ROW), alloc);
+    for (i, (key, digest)) in rows.iter().enumerate() {
+        if i > 0 && rows[i - 1].0 == *key {
+            return Err(CellsError::TwoUnderOneKey { key: *key });
+        }
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(digest);
+    }
+    Ok(bytes)
+}
+
+/// Diffs one module's old and new [`ScopeView`]s into `(globs_or_traits_changed, changed_name_bits)`.
+///
+/// - `globs_or_traits_changed`: `true` if the module was added/removed, any glob edge changed,
+///   any anonymous trait import (`use Tr as _`) changed, any trait-kind binding changed, or the
+///   module's first refused call changed.
+/// - `changed_name_bits`: 128-bit Bloom mask over `(ns, ident)` for every binding added, removed,
+///   or altered between `old` and `new` (zero false negatives).
+pub fn diff_module_scope(old: Option<&ScopeView<'_>>, new: Option<&ScopeView<'_>>) -> (bool, u128) {
+    match (old, new) {
+        (None, None) => (false, 0),
+        (Some(v), None) | (None, Some(v)) => {
+            let mut bits = 0u128;
+            for entry in v.bindings() {
+                bits |= name_bloom_bits(entry.ns, entry.name);
+            }
+            (true, bits)
+        }
+        (Some(a), Some(b)) => {
+            let mut globs_or_traits = ScopeView::refused(a) != ScopeView::refused(b)
+                || !ScopeView::globs(a).eq(ScopeView::globs(b))
+                || !a.traits().eq(b.traits());
+            let mut bits = 0u128;
+            for entry in a.bindings() {
+                if b.get(entry.ns, entry.name) != Some(entry.binding) {
+                    bits |= name_bloom_bits(entry.ns, entry.name);
+                    if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
+                        globs_or_traits = true;
+                    }
+                }
+            }
+            for entry in b.bindings() {
+                if a.get(entry.ns, entry.name) != Some(entry.binding) {
+                    bits |= name_bloom_bits(entry.ns, entry.name);
+                    if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
+                        globs_or_traits = true;
+                    }
+                }
+            }
+            (globs_or_traits, bits)
+        }
+    }
+}
+
+/// Diffs all module bindings between `old` and `new` [`NamesRecord`]s, returning a deterministic,
+/// module-key-sorted list of `(module_key, globs_or_traits_changed, changed_name_bits: u128)`
+/// tuples for every module whose bindings, globs, traits, chain, or flags changed. Unchanged
+/// modules are omitted.
+pub fn diff_module_bindings<'b>(
+    old: &NamesRecord<'_>,
+    new: &NamesRecord<'_>,
+    alloc: Alloc<'b>,
+) -> AVec<'b, (ItemKey, bool, u128)> {
+    let mut out: AVec<'b, (ItemKey, bool, u128)> = AVec::new_in(alloc);
+    let mut old_it = old.modules().peekable();
+    let mut new_it = new.modules().peekable();
+    loop {
+        let module = match (old_it.peek().copied(), new_it.peek().copied()) {
+            (Some(a), Some(b)) => match a.cmp(&b) {
+                core::cmp::Ordering::Less => {
+                    old_it.next();
+                    a
+                }
+                core::cmp::Ordering::Greater => {
+                    new_it.next();
+                    b
+                }
+                core::cmp::Ordering::Equal => {
+                    old_it.next();
+                    new_it.next();
+                    a
+                }
+            },
+            (Some(a), None) => {
+                old_it.next();
+                a
+            }
+            (None, Some(b)) => {
+                new_it.next();
+                b
+            }
+            (None, None) => break,
+        };
+        let (mut globs_or_traits, bits) = diff_module_scope(old.scope(module).as_ref(), new.scope(module).as_ref());
+        if old.chain(module) != new.chain(module)
+            || old.no_implicit_prelude(module) != new.no_implicit_prelude(module)
+            || old.anonymous(module) != new.anonymous(module)
+        {
+            globs_or_traits = true;
+        }
+        if globs_or_traits || bits != 0 {
+            out.push((module, globs_or_traits, bits));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+    use blaze_surface::{BindingState, Def, Origin, ScopeBuilder, Visibility};
+
+    fn key(tag: &str) -> ItemKey {
+        ItemKey(ContentId::of("interface cell test key", tag.as_bytes()))
+    }
+
+    fn make_scope<'a>(
+        module: ItemKey,
+        bindings: &[(Namespace, &'a str, Def, Visibility)],
+        globs: &[blaze_surface::GlobEdge],
+        alloc: Alloc<'a>,
+    ) -> blaze_surface::RecordBytes<'a> {
+        let mut sb = ScopeBuilder::new_in(module, alloc);
+        for &(ns, name, def, vis) in bindings {
+            let _ = sb.bind(ns, name, Binding { def, vis, origin: Origin::Declared, expansion: 0, state: BindingState::Determined });
+        }
+        for &g in globs {
+            sb.globs.push(g);
+        }
+        sb.write(alloc).expect("write scope")
+    }
+
+    #[test]
+    fn interface_cell_keys_are_disjoint_from_name_cells() {
+        let m = key("mod_a");
+        let k = m.crate_prefix();
+        let mod_names = InterfaceCell::ModNames { module: m }.key();
+        let mod_exports = InterfaceCell::ModExports { module: m }.key();
+        let crate_meta = InterfaceCell::CrateMeta { krate: k }.key();
+        assert_ne!(mod_names, mod_exports);
+        assert_ne!(mod_names, crate_meta);
+        assert_ne!(mod_exports, crate_meta);
+        assert_ne!(mod_names, NameCell::Module { module: m }.key());
+        assert_ne!(mod_exports, NameCell::Module { module: m }.key());
+        assert_ne!(crate_meta, NameCell::Root { krate: k }.key());
+        assert_eq!(InterfaceCell::ModNames { module: m }.crate_prefix(), k);
+        assert_eq!(InterfaceCell::ModExports { module: m }.crate_prefix(), k);
+        assert_eq!(InterfaceCell::CrateMeta { krate: k }.crate_prefix(), k);
+    }
+
+    #[test]
+    fn diff_module_scope_detects_bindings_traits_and_globs() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let bump = Bump::new(heap);
+        let m = key("mod_x");
+        let fn_a = Def { key: key("fn_a"), kind: DefKind::Other };
+        let fn_b = Def { key: key("fn_b"), kind: DefKind::Other };
+        let tr_t = Def { key: key("trait_t"), kind: DefKind::Trait };
+        let src_g = key("glob_src");
+
+        let s1_bytes = make_scope(m, &[(Namespace::Values, "alpha", fn_a, Visibility::Public)], &[], alloc);
+        let s2_bytes = make_scope(
+            m,
+            &[
+                (Namespace::Values, "alpha", fn_a, Visibility::Public),
+                (Namespace::Values, "beta", fn_b, Visibility::Restricted(m)),
+            ],
+            &[],
+            alloc,
+        );
+        let s3_bytes = make_scope(
+            m,
+            &[
+                (Namespace::Values, "alpha", fn_a, Visibility::Public),
+                (Namespace::Types, "MyTrait", tr_t, Visibility::Public),
+            ],
+            &[],
+            alloc,
+        );
+        let s4_bytes = make_scope(
+            m,
+            &[(Namespace::Values, "alpha", fn_a, Visibility::Public)],
+            &[blaze_surface::GlobEdge { source: src_g, vis: Visibility::Public, expansion: 0 }],
+            alloc,
+        );
+
+        let v1 = ScopeView::read(aligned(&s1_bytes, bump)).expect("v1");
+        let v2 = ScopeView::read(aligned(&s2_bytes, bump)).expect("v2");
+        let v3 = ScopeView::read(aligned(&s3_bytes, bump)).expect("v3");
+        let v4 = ScopeView::read(aligned(&s4_bytes, bump)).expect("v4");
+
+        // Identical scopes: zero diff.
+        assert_eq!(diff_module_scope(Some(&v1), Some(&v1)), (false, 0));
+
+        // Adding a non-trait value `beta`: globs_or_traits == false, Bloom contains (Values, "beta").
+        let (gt, bits) = diff_module_scope(Some(&v1), Some(&v2));
+        assert!(!gt, "adding a value must not flip globs_or_traits");
+        assert!(bloom_may_contain(bits, Namespace::Values, "beta"));
+        assert_eq!(bits, name_bloom_bits(Namespace::Values, "beta"));
+
+        // Adding a trait binding sets both globs_or_traits and its Bloom bits.
+        let (gt_t, bits_t) = diff_module_scope(Some(&v1), Some(&v3));
+        assert!(gt_t, "adding a trait binding must set globs_or_traits");
+        assert!(bloom_may_contain(bits_t, Namespace::Types, "MyTrait"));
+
+        // Adding a glob edge sets globs_or_traits with zero binding bits changed.
+        let (gt_g, bits_g) = diff_module_scope(Some(&v1), Some(&v4));
+        assert!(gt_g, "adding a glob edge must set globs_or_traits");
+        assert_eq!(bits_g, 0);
+    }
+}

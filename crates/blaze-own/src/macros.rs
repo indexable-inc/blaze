@@ -32,3 +32,83 @@ macro_rules! format_into {
         $crate::text::format_into($out, ::core::format_args!($($arg)*))
     };
 }
+
+/// Zero-proc-macro declarative macro that generates `From<Inner>` for each single-payload
+/// variant of an enum without hand-writing repetitive `impl From<...> for ...` blocks.
+///
+/// Lives in `blaze-own` so every leaf crate can use `blaze_own::enum_from!` without depending on
+/// `blaze-std` (which re-exports it as `bstd::enum_from!`).
+///
+/// # Examples
+/// ```ignore
+/// blaze_own::enum_from!(AppError { Io(IoErr), Parse(ParseErr) });
+/// blaze_own::enum_from!(<'a, T: Copy> GenericErr<'a, T> { Borrowed(&'a str), Val(T) });
+/// ```
+#[macro_export]
+macro_rules! enum_from {
+    (
+        $name:ident {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl ::core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$($gen:tt)+> $name:ty $(where $($wc:tt)+)? {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$($gen)+> ::core::convert::From<$ty> for $name $(where $($wc)+)? {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+
+#[cfg(test)]
+mod enum_from_tests {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Alpha(u32);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Beta(u8);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Simple {
+        A(Alpha),
+        B(Beta),
+        Unit,
+    }
+    enum_from!(Simple { A(Alpha), B(Beta) });
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Generic<'a, T> {
+        Text(&'a str),
+        Owned(T),
+    }
+    enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(T) });
+
+    #[test]
+    fn enum_from_generates_concrete_and_generic_impls() {
+        let a: Simple = Alpha(7).into();
+        let b: Simple = Beta(3).into();
+        assert_eq!(a, Simple::A(Alpha(7)));
+        assert_eq!(b, Simple::B(Beta(3)));
+        assert_ne!(a, Simple::Unit);
+
+        let t: Generic<'_, u64> = "hi".into();
+        let o: Generic<'_, u64> = 42u64.into();
+        assert_eq!(t, Generic::Text("hi"));
+        assert_eq!(o, Generic::Owned(42));
+    }
+}

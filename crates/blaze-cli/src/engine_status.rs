@@ -279,7 +279,7 @@ pub(crate) struct Running<'b> {
     from_ns: u64,
 }
 
-/// A live sub-activity on the board (such as a Wasmtime proc-macro expansion running inside a
+/// A live sub-activity on the board (such as a proc-macro expansion running inside a
 /// `Names` or `Bodies` task): frees its slot on drop without altering stage task counts.
 pub(crate) struct ActivityGuard<'b> {
     board: &'b Board<'b>,
@@ -488,7 +488,7 @@ impl<'r> Board<'r> {
         Running { board: self, stage, slot, ticket, from_ns: now }
     }
 
-    /// A live sub-activity (e.g. Wasmtime proc-macro expansion) starts now: shown in the live TUI
+    /// A live sub-activity (e.g. proc-macro expansion) starts now: shown in the live TUI
     /// and status dumps without modifying stage task counters.
     pub(crate) fn show_activity(
         &self,
@@ -856,6 +856,33 @@ pub(crate) fn put(cx: &Cx, root: &Dir<ReadWrite>, err: &Out, text: &[u8]) -> Res
     Ok(())
 }
 
+/// Computes the phase-aware upper bound (`0..=10` bar segments) for `blaze check` so the live
+/// progress bar never prematurely hits `[██████████]` (100%) before `Bodies` and `Lints` are
+/// planned.
+fn check_progress_cap(board: &Board<'_>) -> u8 {
+    let bodies_known = board.counts.get(Stage::Bodies.index()).map_or(0, |c| c.known.load(Ordering::Acquire));
+    let lints_known = board.counts.get(Stage::Lints.index()).map_or(0, |c| c.known.load(Ordering::Acquire));
+    if bodies_known == 0 {
+        let mut highest = board.stage().map_or(0, Stage::index);
+        for stage in Stage::ALL {
+            if board.counts.get(stage.index()).is_some_and(|c| c.known.load(Ordering::Acquire) > 0) {
+                highest = highest.max(stage.index());
+            }
+        }
+        return match highest {
+            0 => 1, // Units
+            1 => 3, // Scripts
+            2 => 5, // Outlines
+            3 => 6, // Names
+            _ => 7, // Heads (before Bodies is planned)
+        };
+    }
+    if lints_known == 0 {
+        return 9; // Bodies planned/running; Lints not yet planned
+    }
+    10
+}
+
 /// Publish the board's live grouped activity (`build.rs`, `fetch`, `proc-macro`, Blaze checking)
 /// and aggregate progress counts to `live`.
 pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen::Watch + Sync)) {
@@ -871,13 +898,15 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
     if known_sum == 0 && grouped.active == 0 && board.stage().is_none() {
         return;
     }
+    let progress_cap = check_progress_cap(board);
     let progress = (known_sum > 0).then(|| {
         let done = u32::try_from(done_sum).unwrap_or(u32::MAX);
         let total = u32::try_from(known_sum).unwrap_or(u32::MAX);
         (done, total)
     });
 
-    // Build concise Blaze sub-stage hint (e.g. `names / bodies`).
+    // Build concise Blaze sub-stage hint (e.g. `names / bodies`), falling back to the latest
+    // phase's stage name between phases so transitions before `Bodies`/`Lints` stay informative.
     let mut hint_buf = FixedString::<{ blaze_screen::HINT_BYTES }>::new();
     let mut hint_parts = 0u8;
     for stage in Stage::ALL {
@@ -889,6 +918,9 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
             let _ = hint_buf.write_str(stage_hint_name(stage));
             hint_parts += 1;
         }
+    }
+    if hint_parts == 0 && let Some(stage) = board.stage() {
+        let _ = hint_buf.write_str(stage_hint_name(stage));
     }
     let hint = (!hint_buf.as_str().is_empty()).then_some(hint_buf.as_str());
 
@@ -938,6 +970,7 @@ pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen:
     }
 
     let groups = groups_buf.get(..group_count).unwrap_or(&[]);
+    live.see(blaze_screen::Step::ProgressCap(progress_cap));
     live.see(blaze_screen::Step::Activity(blaze_screen::Activity {
         verb: "checking",
         progress,
@@ -1356,5 +1389,32 @@ mod board_fast_path_tests {
             "tokio_macros · linking"
         );
         drop(reused);
+    }
+
+    #[test]
+    fn check_progress_cap_stays_below_full_until_bodies_and_lints_are_planned() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+
+        // Units + Scripts + Outlines + Names + Heads all finish (`174332/174332`),
+        // while `Bodies` and `Lints` are still unplanned (`known == 0`).
+        let heads_mark = board.phase_began(Stage::Heads, 174_332, 1_000_000_000);
+        board.phase_ended(heads_mark, 174_332, 2_000_000_000);
+        assert!(
+            check_progress_cap(&board) < 10,
+            "bar cap must stay below 100% before Bodies/Lints are planned, got {}",
+            check_progress_cap(&board)
+        );
+        assert_eq!(check_progress_cap(&board), 7);
+
+        // Once Bodies is planned (even if all bodies finish), Lints is still unplanned -> cap at 9.
+        let bodies_mark = board.phase_began(Stage::Bodies, 500, 3_000_000_000);
+        board.phase_ended(bodies_mark, 500, 4_000_000_000);
+        assert_eq!(check_progress_cap(&board), 9);
+
+        // Once Lints is planned too, cap lifts to 10 (100% allowed when finished).
+        let lints_mark = board.phase_began(Stage::Lints, 100, 5_000_000_000);
+        assert_eq!(check_progress_cap(&board), 10);
+        board.phase_ended(lints_mark, 100, 6_000_000_000);
+        assert_eq!(check_progress_cap(&board), 10);
     }
 }

@@ -301,7 +301,7 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, A> {
             let root = self.path_steps(base, 0)?;
             self.moves.steps.truncate(mark);
             if let Some((x, _)) = root {
-                *self.partial.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+                self.set_pat_flag(x.ix(), crate::walk::PAT_PARTIAL, true).ok_or(malformed("a local past `pats`"))?;
             }
         }
         Ok(())

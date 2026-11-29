@@ -26,6 +26,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod bundle;
 mod closure;
 mod control;
 mod coroutine;
@@ -39,17 +40,19 @@ mod tests;
 use core::alloc::Allocator;
 use core::cell::Cell;
 
-use blaze_body::{Block, BlockKind, Body, BodyBuilder, BuildError, Local, LocalDecl, LocalKind, Loan, NONE, Place, Span, StmtKind};
+use blaze_body::{Block, BlockKind, Body, BodyBuilder, BuildError, FmtTemplateRow, Local, LocalDecl, LocalKind, Loan, NONE, Place, Span, StmtKind};
 use blaze_flow_lower::{
     AdtCopyArgs, ClosureCopy, ClosureDrop, CopyWalk, CopyWalkError, DropWalk, DropWalkError, Facts, index_rows,
     pty_is_copy, pty_needs_drop,
 };
 use blaze_own::Vec;
+use blaze_typeck::env_fields::EnvField;
 use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, Expr, ExprId, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, Pat, PatId, Range,
     UintTy,
 };
 
+pub use bundle::{BundleKeys, DefaultKeys, UnifiedBundle, lower_bundle};
 pub use closure::lower_closure;
 pub use coroutine::{AsyncBodyItems, lower_coroutine};
 
@@ -335,6 +338,18 @@ pub(crate) struct Lower<'b, 'v, 'c, F, A: Allocator + Copy> {
     pub(crate) in_coroutine: bool,
     /// Cached `[Param(0), .., Param(n - 1)]` list for canonical `PNode::Coroutine` types.
     pub(crate) owner_params: Option<List>,
+    /// RFC 2229 projected captures in the current closure/coroutine frame, parallel with
+    /// `env_places` (deref'd place) and `env_raw_places` (raw field place, for `Cover::RefOf`).
+    pub(crate) env_fields: Vec<EnvField, A>,
+    pub(crate) env_places: Vec<Place, A>,
+    pub(crate) env_raw_places: Vec<Place, A>,
+    /// Registered `defer { expr }` cleanups: `(sched_len_at_defer, body_expr)`.
+    pub(crate) defers: Vec<(usize, ExprId), A>,
+    /// Re-entrancy guard while emitting a `defer` body on scope exit.
+    pub(crate) in_defer: bool,
+    /// `format_args!` template metadata rows and serialized piece/use payload.
+    pub(crate) fmt_templates: Vec<FmtTemplateRow, A>,
+    pub(crate) fmt_data: Vec<u8, A>,
     pub(crate) depth: u32,
 }
 
@@ -386,6 +401,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             has_async_blocks,
             in_coroutine: false,
             owner_params: None,
+            env_fields: Vec::new_in(alloc),
+            env_places: Vec::new_in(alloc),
+            env_raw_places: Vec::new_in(alloc),
+            defers: Vec::new_in(alloc),
+            in_defer: false,
+            fmt_templates: Vec::new_in(alloc),
+            fmt_data: Vec::new_in(alloc),
             depth: 0,
             alloc,
         }

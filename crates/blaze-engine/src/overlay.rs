@@ -93,6 +93,135 @@ use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Plann
 use crate::last::{Found, LastAnswer, LastError, LastRow, Touched};
 use crate::readers::ReaderEdits;
 
+/// 128-bit Bloom filter over looked-up `(namespace, ident)` hashes inside a `ModNames` or
+/// `ModExports` module cell.
+///
+/// Stored sparsely alongside `(ModNames/ModExports cell, reader)` edges so a module binding
+/// change wakes `reader` iff `mask.is_none() || (reader_bloom & mask) != 0` (0% false negatives,
+/// ~96.5% filtering of unrelated private-item edits in the same module).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct ModBloom(pub u128);
+
+impl ModBloom {
+    /// Empty filter (matches no masked delta unless `mask` is `None`).
+    pub const EMPTY: ModBloom = ModBloom(0);
+    /// Wildcard filter (matches every non-zero mask: conservative fallback with 0% false negatives).
+    pub const ALL: ModBloom = ModBloom(u128::MAX);
+
+    #[inline]
+    pub const fn new(bits: u128) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Maps an arbitrary 64-bit `(namespace, ident)` hash into one well-mixed bit in `0..128`
+    /// using the splitmix64 finalizer (zero `as`-casts, 100% deterministic across platforms).
+    #[inline]
+    pub const fn bit_for_hash(mut hash: u64) -> Self {
+        hash ^= hash >> 30;
+        hash = hash.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash ^= hash >> 27;
+        hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+        hash ^= hash >> 31;
+        let shift = u32::from(hash.to_le_bytes()[0] & 127);
+        Self(1u128 << shift)
+    }
+
+    /// Maps a domain-separated identifier payload into one bit in `0..128`.
+    #[inline]
+    pub fn from_bytes(domain: &'static str, bytes: &[u8]) -> Self {
+        let digest = ContentId::of(domain, bytes);
+        let shift = u32::from(digest.0[0] & 127);
+        Self(1u128 << shift)
+    }
+
+    /// Bitwise union of two filters.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Adds a single bit or sub-filter into `self`.
+    #[inline]
+    pub fn insert(&mut self, bit: Self) {
+        self.0 |= bit.0;
+    }
+
+    /// Adds a 64-bit `(namespace, ident)` hash into `self`.
+    #[inline]
+    pub fn insert_hash(&mut self, hash: u64) {
+        self.0 |= Self::bit_for_hash(hash).0;
+    }
+
+    /// Whether `self` shares at least one bit with `mask`.
+    #[inline]
+    pub const fn intersects(self, mask: u128) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    /// Evaluates the Bloom wake predicate: `mask.is_none() || (self.0 & mask) != 0`.
+    #[inline]
+    pub const fn matches_delta(self, mask: Option<u128>) -> bool {
+        match mask {
+            None => true,
+            Some(bits) => (self.0 & bits) != 0,
+        }
+    }
+}
+
+/// A moved cell together with an optional 128-bit `ModBloom` change mask for Bloom-filtered
+/// forward wake (`ModNames` / `ModExports`).
+///
+/// - `mask: None` wakes EVERY reader of `id` (e.g., globs/traits changed, or non-Bloom cell).
+/// - `mask: Some(bits)` wakes a Bloom reader iff `(reader_bloom & bits) != 0`, and always wakes
+///   any reader without an attached Bloom (0% false negatives).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CellDelta {
+    pub id: CellId,
+    pub mask: Option<u128>,
+}
+
+impl CellDelta {
+    /// Unfiltered delta: wakes every reader of `id`.
+    #[inline]
+    pub const fn all(id: CellId) -> Self {
+        Self { id, mask: None }
+    }
+
+    /// Bloom-filtered delta: wakes readers whose `ModBloom` intersects `mask`.
+    #[inline]
+    pub const fn masked(id: CellId, mask: u128) -> Self {
+        Self { id, mask: Some(mask) }
+    }
+
+    /// Whether a reader with optional filter `bloom` must be woken by `self`.
+    #[inline]
+    pub const fn wakes_bloom(&self, bloom: Option<ModBloom>) -> bool {
+        match (self.mask, bloom) {
+            (None, _) => true,
+            (Some(_), None) => true,
+            (Some(bits), Some(reader_bloom)) => (reader_bloom.0 & bits) != 0,
+        }
+    }
+
+    /// Applies [`Plant::DropBloomBit`] for Rule-43 DST controls: clears the lowest set bit of
+    /// `mask` so a genuinely affected reader can be missed and caught by the oracle.
+    #[inline]
+    pub(crate) const fn with_plant(self, plant: Plant) -> Self {
+        match (self.mask, plant) {
+            (Some(bits), Plant::DropBloomBit) => Self {
+                id: self.id,
+                mask: Some(bits & bits.wrapping_sub(1)),
+            },
+            _ => self,
+        }
+    }
+}
+
 /// A row's fixed fields as the engine asks for them, from this request's row or the last
 /// answer's: what a worker's view and the engine's walk read without the row's lists.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -411,6 +540,7 @@ impl<'a> Answer<'a> {
         // Keep the newest membership for an edge across requests. Each column is
         // sorted and contains each (cell,reader) at most once.
         prior.readers = ReaderEdits::merge_newer(prior.readers, next.readers, next.alloc);
+        prior.reader_blooms.append(&mut next.reader_blooms);
         self.work = Some(prior);
     }
 
@@ -477,6 +607,9 @@ pub struct Work<'a> {
     /// The net additions and removals since the base, sorted by cell then reader.
     /// Filled by the engine at finish. Changes reversed in a later wave are absent.
     pub readers: ReaderEdits<'a>,
+    /// Optional 128-bit `ModBloom` additions (`Some`) or removals (`None`) attached to
+    /// `(ModNames/ModExports cell, reader)` edges in this request.
+    pub reader_blooms: SMap<'a, (CellId, Name), Option<ModBloom>>,
     /// The file plans this request replaced (`Some`, sorted) or took (`None`).
     pub by_file: SMap<'a, Name, Option<SVec<'a, Name>>>,
     /// Whether each row this request touched is one with findings or failed, from now on.
@@ -512,8 +645,13 @@ impl<'a> Generations<'_, 'a> {
     /// row put this request saw another digest of. `Plant::GenIdenticalMoves`: every cell touched
     /// and every cell a row put this request defines, equal bytes or not.
     pub fn moved(&self, before: impl Fn(&CellId) -> CellDigest) -> SVec<'a, CellId> {
-        let planted = self.work.plant == Plant::GenIdenticalMoves;
         let mut out: SVec<'a, CellId> = Vec::new_in(self.work.alloc);
+        if self.work.plant == Plant::SkipGenerationBump {
+            // Planted bug for Rule-43 DST control: drop moved cells so their `moved_at`
+            // generation does not advance and generation-checked readers falsely stand.
+            return out;
+        }
+        let planted = self.work.plant == Plant::GenIdenticalMoves;
         for (id, now) in self.work.cells.iter() {
             let end = CellDigest::of(&now.map_or(ABSENT, |(digest, _)| digest));
             if planted || end != before(id) || self.stale.contains(id) {
@@ -598,6 +736,11 @@ impl<'a> Work<'a> {
             }
             answer.cells = self.cells.into_present();
             answer.readers.apply_edits(&self.readers);
+            for (edge, bloom) in self.reader_blooms.into_iter() {
+                if let Some(bloom) = bloom {
+                    answer.reader_blooms.insert(edge, bloom);
+                }
+            }
             for (file, names) in self.by_file.into_iter() {
                 if let Some(names) = names {
                     answer.by_file.insert(file, names);
@@ -631,6 +774,16 @@ impl<'a> Work<'a> {
             }
             drop(self.cells);
             answer.readers.apply_edits(&self.readers);
+            for (edge, bloom) in self.reader_blooms.into_iter() {
+                match bloom {
+                    Some(bloom) => {
+                        answer.reader_blooms.insert(edge, bloom);
+                    }
+                    None => {
+                        answer.reader_blooms.remove(&edge);
+                    }
+                }
+            }
             for (file, names) in self.by_file.into_iter() {
                 match names {
                     Some(names) => {
@@ -737,6 +890,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             rows: BTreeMap::new_in(alloc),
             cells: CellTable::new_in(alloc),
             readers: ReaderEdits::new_in(alloc),
+            reader_blooms: BTreeMap::new_in(alloc),
             by_file: BTreeMap::new_in(alloc),
             findings: BTreeMap::new_in(alloc),
             owed_tasks,
@@ -1126,6 +1280,64 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         Ok(())
     }
 
+    /// Attaches a 128-bit [`ModBloom`] filter to the `(id, reader)` edge for this request.
+    pub fn set_reader_bloom(&mut self, id: CellId, reader: Name, bloom: ModBloom) {
+        self.work.reader_blooms.insert((id, reader), Some(bloom));
+    }
+
+    /// Removes any [`ModBloom`] filter attached to `(id, reader)` for this request.
+    pub fn clear_reader_bloom(&mut self, id: CellId, reader: Name) {
+        self.work.reader_blooms.insert((id, reader), None);
+    }
+
+    /// Returns the effective [`ModBloom`] attached to `(id, reader)` (shadowing rule: this
+    /// request's writes first, then the last answer's).
+    pub fn reader_bloom(&self, id: &CellId, reader: Name) -> Option<ModBloom> {
+        if let Some(slot) = self.work.reader_blooms.get(&(*id, reader)) {
+            return *slot;
+        }
+        let cell = self.last.cell(id)?;
+        let task = self.last.task(&reader)?;
+        self.last.reader_bloom(cell, task)
+    }
+
+    /// Filters a slice of candidate readers of `delta.id` using `ModBloom`, pushing every reader
+    /// for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (or which has no Bloom
+    /// filter attached) onto `out`.
+    pub fn wake_with_mask_from_readers(&self, delta: CellDelta, candidates: &[Name], out: &mut SVec<'a, Name>) {
+        let effective = delta.with_plant(self.plant);
+        for &reader in candidates.iter() {
+            let bloom = self.reader_bloom(&effective.id, reader);
+            if effective.wakes_bloom(bloom) {
+                out.push(reader);
+            }
+        }
+    }
+
+    /// Bloom-filtered forward wake over the last answer's readers of `delta.id` (combined with
+    /// any finalized `work.readers` delta under shadowing rule 3): appends to `out` every live
+    /// reader for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (0% false negatives,
+    /// ~96.5% filtering on unrelated module binding changes).
+    pub fn wake_with_mask(&self, delta: CellDelta, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+        let effective = delta.with_plant(self.plant);
+        let mut readers: SVec<'a, Name> = Vec::new_in(self.work.alloc);
+        self.last_readers_into(effective.id, &mut readers)?;
+        if let Some(edits) = self.work.readers.edits_of(effective.id) {
+            if self.plant != Plant::ReadersStale {
+                readers.retain(|reader| edits.get(reader).is_none());
+            }
+            for (reader, added) in edits.iter() {
+                if added {
+                    readers.push(reader);
+                }
+            }
+            readers.sort_unstable();
+            readers.dedup();
+        }
+        self.wake_with_mask_from_readers(delta, &readers, out);
+        Ok(())
+    }
+
     /// The request's writes to the reverse index, at its end (the engine's finish).
     pub fn put_readers(&mut self, mut edits: ReaderEdits<'a>) -> Result<(), EngineError> {
         // Within a phase and across waves the live index always answers with the latest
@@ -1441,6 +1653,7 @@ mod cold_apply_tests {
             rows,
             cells,
             readers,
+            reader_blooms: BTreeMap::new_in(alloc),
             by_file,
             findings,
             owed_tasks: BTreeMap::new_in(alloc),

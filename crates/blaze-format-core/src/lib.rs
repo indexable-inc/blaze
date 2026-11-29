@@ -1,7 +1,7 @@
 //! blaze v2's data format (docs/v2/plan/design/bottom.md section 13): **the bytes in memory are the
-//! bytes on disk**. This crate is the part that defines and reads records, on `core` alone;
-//! blaze-format adds the tiers, the cursor and the codecs, and re-exports all of this at the
-//! paths it always had.
+//! bytes on disk**. This crate is the part that defines and reads records, the checked
+//! little-endian [`cursor`] and the [`leb`] codec, on `core` alone; blaze-format adds `hex` and
+//! the span side table and re-exports all of this at the paths it always had.
 //!
 //! A long-lived structure (a query's result, a pack of the store, the daemon's image) is a
 //! tree of [`Record`]s in one byte buffer: no pointer, no `Arc`, aligned, little-endian, and
@@ -64,7 +64,10 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod cursor;
 pub mod declared;
+pub mod derive_record;
+pub mod leb;
 mod offset;
 mod placed;
 mod planted;
@@ -78,8 +81,8 @@ mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     fmt,
     marker::PhantomData,
     mem::{align_of, offset_of, size_of},

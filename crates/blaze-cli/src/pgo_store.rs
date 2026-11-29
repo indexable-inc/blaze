@@ -6,7 +6,7 @@
 //!   under `pgo_ptr_key(program_shape)` using exponential decay (`7/8`), keeping both the pointer
 //!   and record rooted under the program's CAS root.
 //! - `blaze build --release` / `--standalone` loads the persisted `BPG1` record under that same
-//!   checkout-path-free key and hands it to `export_lto::optimize_export_workspace_par`.
+//!   checkout-path-free key and hands it to `export_lto::optimize_export_all_par_with_calls`.
 
 use core::fmt;
 

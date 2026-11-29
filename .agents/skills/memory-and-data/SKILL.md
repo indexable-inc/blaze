@@ -172,6 +172,18 @@ interp_search_by_prefix}` on hot paths so one code path scales from Macs to 128-
 
 See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md).
 
+## soa-for-parallel-vecs (rule 95)
+
+Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
+indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
+parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
+power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
+columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
+`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
+`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
+append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
+(`narrow-collection-views`).
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## The model

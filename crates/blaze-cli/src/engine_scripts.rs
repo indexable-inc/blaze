@@ -22,7 +22,7 @@
 use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, SharedAlloc, Soa, Vec};
 use blaze_unit_graph::UnitId;
 use blaze_world::Side;
 use bstd::cx::Cx;
@@ -119,14 +119,14 @@ enum ModuleJob<'a> {
     Build {
         wanted: crate::script_modules::Wanted<'a>,
         home: Option<&'a str>,
-        compile: Option<crate::wasm64_compile::CompileInputs<'a>>,
+        compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     Proc {
         crates: Option<std::sync::Arc<crate::macros::MacroCrates>>,
         home: Option<&'a str>,
         checkout: &'a str,
         graph: Option<Input>,
-        compile: Option<crate::wasm64_compile::CompileInputs<'a>>,
+        compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     #[cfg(test)]
     Fixture,
@@ -321,7 +321,7 @@ pub(crate) struct ScriptQueue<'s> {
     slots: &'s PoolSlots,
     width: usize,
     native_running: usize,
-    compile_inputs: Option<crate::wasm64_compile::CompileInputs<'s>>,
+    compile_inputs: Option<crate::native_module_compile::CompileInputs<'s>>,
     order: BTreeMap<(bool, Name), EngineTask, &'s Frame>,
     waiting: BTreeMap<(ScriptLane, bool, Name), EngineTask, &'s Frame>,
     running: BTreeMap<Name, Running<'s>, &'s Frame>,
@@ -351,7 +351,7 @@ impl<'s> ScriptQueue<'s> {
         }
     }
 
-    /// Lazily prepares immutable inputs for on-demand `wasm64` self-compilation of missing
+    /// Lazily prepares immutable inputs for on-demand native self-compilation of missing
     /// build-script or proc-macro modules (only when running against an on-disk checkout).
     fn ensure_compile_inputs<'f>(
         &mut self,
@@ -359,7 +359,7 @@ impl<'s> ScriptQueue<'s> {
         store: &mut dyn crate::store::Store<'_>,
         graph_key: Option<Key>,
         handles: &Handles<'s, 'f>,
-    ) -> Result<Option<crate::wasm64_compile::CompileInputs<'s>>, CliError>
+    ) -> Result<Option<crate::native_module_compile::CompileInputs<'s>>, CliError>
     where
         'f: 's,
     {
@@ -371,7 +371,7 @@ impl<'s> ScriptQueue<'s> {
         else {
             return Ok(None);
         };
-        let mut bytes = bstd::mem::Bytes::new_in(self.jobs, "unit graph for wasm64 self-compile");
+        let mut bytes = bstd::mem::Bytes::new_in(self.jobs, "unit graph for native module self-compile");
         if !store.get_into(cx, graph_key, &mut bytes)? {
             return Ok(None);
         }
@@ -388,9 +388,8 @@ impl<'s> ScriptQueue<'s> {
                 members.push((entry.id, work::held_str(entry.dir.as_str(), self.jobs), entry.kind));
             }
         }
-        let built = crate::wasm64_compile::CompileInputs {
+        let built = crate::native_module_compile::CompileInputs {
             graph: sections.graph,
-            wasm_graph: sections.wasm_graph,
             lock: side.lock.text,
             checkout: Some(root),
             members: members.into_bump_slice(),
@@ -515,7 +514,7 @@ pub(crate) struct ScriptsStage<'f> {
     /// dropped with the stage, which ends the native runner's jobserver.
     scripts: Option<Result<crate::scripts::Scripts<'f>, &'f str>>,
     /// The graph's proc-macro crates with their identities, listed once before dispatching
-    /// proc-macro lookups so every lookup and wasm64 self-compile runs concurrently.
+    /// proc-macro lookups so every lookup and native self-compile runs concurrently.
     macros: Option<std::sync::Arc<crate::macros::MacroCrates>>,
     /// Planned dependency-probe identities bound during `plan_dep_probe_tags`:
     /// - `planned_macro_probes` is keyed by exact `UnitId` for `macros::list` so duplicate
@@ -653,15 +652,15 @@ pub(crate) fn with_runner<R>(runner: &'static dyn ScriptRunner, work: impl FnOnc
 /// and on-miss compilation bind strictly to the planned digest (or report the planned refusal)
 /// instead of silently filing a drifted live result under the planned task key (Rule 21).
 pub(crate) enum PlannedProbe {
-    Digest(crate::wasm64_compile::Hex64),
+    Digest(crate::native_module_compile::Hex64),
     Failed(crate::scripts::ProbeSetupError),
 }
 
 impl PlannedProbe {
-    pub(crate) fn source_hex(&self) -> crate::wasm64_compile::Hex64 {
+    pub(crate) fn source_hex(&self) -> crate::native_module_compile::Hex64 {
         match self {
             PlannedProbe::Digest(hex) => *hex,
-            PlannedProbe::Failed(err) => crate::wasm64_compile::probe_error_hex(err.kind),
+            PlannedProbe::Failed(err) => crate::native_module_compile::probe_error_hex(err.kind),
         }
     }
 }
@@ -689,7 +688,7 @@ impl<'f> PlannedDepProbes<'f> {
     /// Returns the verified 64-hex probe identity when this command planned at least one
     /// probe-dependent `MacroModule` with a live digest (excluding `PlannedProbe::Failed`),
     /// or `None` when no unit has a verified dependency-probe digest.
-    pub(crate) fn digest(&self) -> Option<crate::wasm64_compile::Hex64> {
+    pub(crate) fn digest(&self) -> Option<crate::native_module_compile::Hex64> {
         for (_, entry) in self.proc_macros.iter().chain(self.script_modules.iter()) {
             if let PlannedProbe::Digest(hex) = entry {
                 return Some(*hex);
@@ -766,22 +765,21 @@ fn scoped_module_sets<'f>(
     ScopedModuleSets { script_modules, macro_modules }
 }
 
-/// Classifies in-scope proc-macro and `RanAs::Wasm` build-script units in `(graph, wasm_graph)`
-/// against `scoped_sets`, lazily computing `probes.dep_probe_identity_hex` ONLY when an in-scope
-/// unit has dependency build scripts.
-#[expect(clippy::too_many_arguments, reason = "pure dep-probe classification over cx, graphs, flags, script units, scope, probes, and frame")]
+/// Classifies in-scope proc-macro and build-script units in `graph` against `scoped_sets`,
+/// lazily computing `probes.dep_probe_identity_hex` ONLY when an in-scope unit has dependency
+/// build scripts.
+#[expect(clippy::too_many_arguments, reason = "pure dep-probe classification over cx, graph, flags, script units, scope, probes, and frame")]
 pub(crate) fn classify_dep_probe_tags<'f>(
     cx: &Cx,
     graph: &blaze_unit_graph::UnitGraph<'_>,
-    wasm_graph: Option<&blaze_unit_graph::UnitGraph<'_>>,
     has_proc_macros: bool,
-    wasm_script_units: &[(ContentId, blaze_unit_graph::UnitId)],
+    script_units: &[(ContentId, blaze_unit_graph::UnitId)],
     scoped_sets: Option<&ScopedModuleSets<'_>>,
     probes: crate::scripts::CommandProbes<'_>,
     frame: &'f Frame,
 ) -> PlannedDepProbes<'f> {
     let mut planned = PlannedDepProbes::empty(frame);
-    let mut cached_probe: Option<Result<crate::wasm64_compile::Hex64, crate::scripts::ProbeSetupError>> = None;
+    let mut cached_probe: Option<Result<crate::native_module_compile::Hex64, crate::scripts::ProbeSetupError>> = None;
     let mut get_planned_probe = || -> PlannedProbe {
         let res = cached_probe.get_or_insert_with(|| probes.dep_probe_identity_hex(cx));
         match res {
@@ -817,7 +815,7 @@ pub(crate) fn classify_dep_probe_tags<'f>(
             }
             let Ok(uid) = u32::try_from(idx) else { continue };
             let unit_id = blaze_unit_graph::UnitId(uid);
-            match crate::wasm64_compile::unit_has_dep_build_scripts(graph, wasm_graph, unit_id, true, probes.shared()) {
+            match crate::native_module_compile::unit_has_dep_build_scripts(graph, unit_id, true, probes.shared()) {
                 Ok(true) => {
                     let entry = get_planned_probe();
                     let unit_entry = match &entry {
@@ -836,14 +834,14 @@ pub(crate) fn classify_dep_probe_tags<'f>(
         }
     }
 
-    // 2. Build-script `MacroModule` tasks (`RanAs::Wasm` subjects, filtered to `scoped_sets`).
-    for &(subject, script_unit) in wasm_script_units {
+    // 2. Build-script `MacroModule` tasks (filtered to `scoped_sets`).
+    for &(subject, script_unit) in script_units {
         if let Some(sets) = scoped_sets
             && sets.script_modules.binary_search(&subject).is_err()
         {
             continue;
         }
-        match crate::wasm64_compile::unit_has_dep_build_scripts(graph, wasm_graph, script_unit, false, probes.shared()) {
+        match crate::native_module_compile::unit_has_dep_build_scripts(graph, script_unit, false, probes.shared()) {
             Ok(true) => planned.script_modules.push((subject, get_planned_probe())),
             Ok(false) => {}
             Err(error) => planned.script_modules.push((subject, PlannedProbe::Failed(error))),
@@ -855,12 +853,12 @@ pub(crate) fn classify_dep_probe_tags<'f>(
     planned
 }
 
-/// Computes deterministic dependency-probe tables for every proc-macro and `RanAs::Wasm`
-/// build-script unit in `scoped` (or the whole workspace when `scoped` is `None`) whose
-/// `wasm64-blaze-wasip1` closure executes dependency build scripts (shared between both
-/// `ready_preflight` and phase setup in `engine_check.rs`, Rule 21):
-/// - Workspaces (or scoped closures) with zero in-scope proc-macro or `RanAs::Wasm` build-script
-///   modules return immediately with zero store reads, zero graph decodes, and zero probe I/O.
+/// Computes deterministic dependency-probe tables for every proc-macro and build-script unit in
+/// `scoped` (or the whole workspace when `scoped` is `None`) whose host-unit closure executes
+/// dependency build scripts (shared between both `ready_preflight` and phase setup in
+/// `engine_check.rs`, Rule 21):
+/// - Workspaces (or scoped closures) with zero in-scope proc-macro or build-script modules return
+///   immediately with zero store reads, zero graph decodes, and zero probe I/O.
 /// - Out-of-scope proc-macros and build scripts are skipped before dep-script classification, so
 ///   unrelated packages never trigger probe initialization or record `LeafKind::DepProbes`.
 /// - Units whose closure has no dependency build scripts never call `dep_probe_identity_hex`.
@@ -889,16 +887,15 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
             (0..list.len()).any(|at| list.proc_macro(at))
         }
     };
-    let has_wasm_scripts = world.script_module_subjects().any(|s| {
+    let has_scripts = world.script_module_subjects().any(|s| {
         scoped_sets.as_ref().is_none_or(|sets| sets.script_modules.binary_search(&s).is_ok())
-            && world.script_module(s).is_some_and(|m| m.ran_as == crate::scripts::RanAs::Wasm)
     });
-    if !has_proc_macros && !has_wasm_scripts {
+    if !has_proc_macros && !has_scripts {
         return Ok(planned);
     }
 
-    // Obtain `(graph, wasm_graph)`: reuse the already-made world when present, else decode only
-    // the graph sections from the store (without making `NamesWorld` or opening toolchain shelves).
+    // Obtain `graph`: reuse the already-made world when present, else decode only the graph
+    // section from the store (without making `NamesWorld` or opening toolchain shelves).
     // Propagate any `BackRefused` error cleanly instead of silently planning with empty probe tags.
     let decode_frame = if world.made().is_none() {
         Some(Frame::with_reserve(64 << 20, bstd::mem::Tag::Other).map_err(|_| CliError::Text {
@@ -908,21 +905,13 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
         None
     };
     let decode_erased = decode_frame.as_ref().map(blaze_own::Erased::new);
-    let decoded_pair = if let Some(erased) = &decode_erased {
+    let decoded = if let Some(erased) = &decode_erased {
         let alloc = erased.handle();
         match crate::engine_units::stored_graph_at(cx, store, graph_key)? {
             Ok((_view, sections)) => {
                 let g = blaze_unit_graph::record::decode(sections.graph, alloc)
                     .map_err(|_| CliError::Text { what: "stored unit graph refused during MacroModule planning" })?;
-                let wg = if sections.wasm_graph.is_empty() {
-                    None
-                } else {
-                    Some(
-                        blaze_unit_graph::record::decode(sections.wasm_graph, alloc)
-                            .map_err(|_| CliError::Text { what: "stored wasm64 unit graph refused during MacroModule planning" })?,
-                    )
-                };
-                Some((g, wg))
+                Some(g)
             }
             Err(why) => {
                 return Err(EngineCheckError::NamesWorld(crate::names::WorldRefused {
@@ -935,14 +924,14 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     } else {
         None
     };
-    let (graph, wasm_graph) = match (world.made(), &decoded_pair) {
-        (Some(made), _) => (made.graph(), made.wasm_graph()),
-        (None, Some((g, wg))) => (&g.graph, wg.as_ref().map(|d| &d.graph)),
+    let graph = match (world.made(), &decoded) {
+        (Some(made), _) => made.graph(),
+        (None, Some(g)) => &g.graph,
         (None, None) => return Ok(planned),
     };
 
-    let mut wasm_script_units: Vec<(ContentId, blaze_unit_graph::UnitId), &'f Frame> = Vec::new_in(frame);
-    if has_wasm_scripts {
+    let mut script_units: Vec<(ContentId, blaze_unit_graph::UnitId), &'f Frame> = Vec::new_in(frame);
+    if has_scripts {
         let mut last = None;
         for subject in world.script_module_subjects() {
             if last == Some(subject) {
@@ -955,20 +944,16 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
                 continue;
             }
             let Some(module) = world.script_module(subject) else { continue };
-            if module.ran_as != crate::scripts::RanAs::Wasm {
-                continue;
-            }
             let Some(script_name) = world.script_of(module.crate_at) else { continue };
             let Some(run) = world.script_run(script_name.subject) else { continue };
-            wasm_script_units.push((subject, blaze_unit_graph::UnitId(run.unit)));
+            script_units.push((subject, blaze_unit_graph::UnitId(run.unit)));
         }
     }
     Ok(classify_dep_probe_tags(
         cx,
         graph,
-        wasm_graph,
         has_proc_macros,
-        wasm_script_units.as_slice(),
+        script_units.as_slice(),
         scoped_sets.as_ref(),
         probes,
         frame,
@@ -1891,7 +1876,7 @@ impl<'f> ScriptsStage<'f> {
     /// Freeze all borrowed inputs before giving the lookup to a worker. Build-script
     /// module metadata already belongs to the plan. Proc-macro lookups share a single
     /// immutable identity table (`Arc<MacroCrates>`) populated once on the coordinator
-    /// so every lookup and wasm64 proc-macro self-compilation runs concurrently.
+    /// so every lookup and native proc-macro self-compilation runs concurrently.
     #[expect(clippy::too_many_arguments, reason = "coordinator preparation takes stage, store, handles, names, task, queue, and request frame")]
     fn prepare_lookup<'s>(
         &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
@@ -1919,68 +1904,64 @@ impl<'f> ScriptsStage<'f> {
                 .ok()
                 .and_then(|at| self.planned_script_probes.get(at))
                 .map(|(_, entry)| entry);
-            let (deps, expected_probes) = if module.ran_as == crate::scripts::RanAs::Wasm {
-                match (
-                    crate::wasm64_compile::unit_has_dep_build_scripts(made.graph(), made.wasm_graph(), module.script_unit, false, handles.env.heap.shared()),
-                    planned_entry,
-                ) {
-                    (_, Some(PlannedProbe::Failed(error))) => {
+            let (deps, expected_probes) = match (
+                crate::native_module_compile::unit_has_dep_build_scripts(made.graph(), module.script_unit, false, handles.env.heap.shared()),
+                planned_entry,
+            ) {
+                (_, Some(PlannedProbe::Failed(error))) => {
+                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
+                    let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
+                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
+                }
+                (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
+                    Ok(live_hex) if live_hex == *planned_hex => (
+                        Some(crate::native_module_compile::fold_dep_probes_opt(module.deps, planned_hex.as_str(), queue.jobs)),
+                        Some(*planned_hex),
+                    ),
+                    Ok(live_hex) => {
+                        let failed = TaskFailure { name, why: Why::Refused { what: "the live C-probe or derived-fact pin identity drifted after planning", rule: crate::script_modules::RULE } };
+                        let words = bstd::mem::format_in!(
+                            frame,
+                            "the build script of {} {}: live probe identity drifted after planning (planned {}, now {}); refusing to file under planned task key",
+                            module.package,
+                            module.version,
+                            planned_hex.as_str(),
+                            live_hex.as_str()
+                        );
+                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
+                    }
+                    Err(error) => {
                         let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
                         let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
                         return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                     }
-                    (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
-                        Ok(live_hex) if live_hex == *planned_hex => (
-                            Some(crate::wasm64_compile::fold_dep_probes_opt(module.deps, planned_hex.as_str(), queue.jobs)),
-                            Some(*planned_hex),
-                        ),
-                        Ok(live_hex) => {
-                            let failed = TaskFailure { name, why: Why::Refused { what: "the live C-probe or derived-fact pin identity drifted after planning", rule: crate::script_modules::RULE } };
-                            let words = bstd::mem::format_in!(
-                                frame,
-                                "the build script of {} {}: live probe identity drifted after planning (planned {}, now {}); refusing to file under planned task key",
-                                module.package,
-                                module.version,
-                                planned_hex.as_str(),
-                                live_hex.as_str()
-                            );
-                            return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                        }
-                        Err(error) => {
-                            let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
-                            let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                            return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                        }
-                    },
-                    (Ok(true), None) => {
-                        let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity was not planned", rule: crate::script_modules::RULE } };
-                        let words = bstd::mem::format_in!(
-                            frame,
-                            "the build script of {} {}: dependency build scripts found at lookup without a planned probe identity",
-                            module.package,
-                            module.version
-                        );
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                    }
-                    (Ok(false), Some(PlannedProbe::Digest(_))) => {
-                        let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity drifted after planning", rule: crate::script_modules::RULE } };
-                        let words = bstd::mem::format_in!(
-                            frame,
-                            "the build script of {} {}: planned with dependency-probe identity but has no dependency build scripts at lookup",
-                            module.package,
-                            module.version
-                        );
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                    }
-                    (Ok(false), None) => (module.deps, None),
-                    (Err(error), _) => {
-                        let failed = TaskFailure { name, why: Why::Refused { what: "the build-script wasm64 dependency graph lookup failed", rule: crate::script_modules::RULE } };
-                        let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
-                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
-                    }
+                },
+                (Ok(true), None) => {
+                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity was not planned", rule: crate::script_modules::RULE } };
+                    let words = bstd::mem::format_in!(
+                        frame,
+                        "the build script of {} {}: dependency build scripts found at lookup without a planned probe identity",
+                        module.package,
+                        module.version
+                    );
+                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                 }
-            } else {
-                (module.deps, None)
+                (Ok(false), Some(PlannedProbe::Digest(_))) => {
+                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity drifted after planning", rule: crate::script_modules::RULE } };
+                    let words = bstd::mem::format_in!(
+                        frame,
+                        "the build script of {} {}: planned with dependency-probe identity but has no dependency build scripts at lookup",
+                        module.package,
+                        module.version
+                    );
+                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
+                }
+                (Ok(false), None) => (module.deps, None),
+                (Err(error), _) => {
+                    let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency graph lookup failed", rule: crate::script_modules::RULE } };
+                    let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
+                    return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
+                }
             };
             let wanted = crate::script_modules::Wanted {
                 script_unit: module.script_unit,
@@ -2066,16 +2047,18 @@ fn refusal(name: Name, what: &'static str) -> Failure<'static> {
     Failure { failure: TaskFailure { name, why: Why::Refused { what, rule: RULE } }, words: None }
 }
 
+const NR_SELF_UNSETTLED: u8 = 1 << 0;
+const NR_IN_FLIGHT: u8 = 1 << 1;
+const NR_UNSETTLED: u8 = 1 << 2;
+
 /// O(out_degree) incremental readiness tracker for `Stage::Names` backed by
 /// [`crate::engine_names::NamesDag`]: tracks each crate's remaining unsettled producer count
 /// (`deps_left`) and cascades finished crates/scripts through reverse CSR `dependents` so
 /// `Pipeline::admit` avoids `O(N^2 * W)` transitive `producers_ready`/`unsettled` scans.
 struct NamesReadiness<'s> {
     initialized: bool,
-    deps_left: Vec<u32, &'s Frame>,
-    self_unsettled: Vec<bool, &'s Frame>,
-    in_flight: Vec<bool, &'s Frame>,
-    unsettled: Vec<bool, &'s Frame>,
+    /// Per-crate `(deps_left, flags)` in one SoA slab (`NR_SELF_UNSETTLED | NR_IN_FLIGHT | NR_UNSETTLED`).
+    states: Soa<(u32, u8), &'s Frame>,
     /// Each `(crate_idx, producer_name)` where `producer_name` is `Kind::Script` or `Kind::MacroModule`.
     script_blocked: Vec<(usize, Name), &'s Frame>,
     just_finished: Vec<usize, &'s Frame>,
@@ -2090,10 +2073,7 @@ impl<'s> NamesReadiness<'s> {
     fn new(frame: &'s Frame) -> Self {
         Self {
             initialized: false,
-            deps_left: Vec::new_in(frame),
-            self_unsettled: Vec::new_in(frame),
-            in_flight: Vec::new_in(frame),
-            unsettled: Vec::new_in(frame),
+            states: Soa::new_in(frame),
             script_blocked: Vec::new_in(frame),
             just_finished: Vec::new_in(frame),
             need_check: Vec::new_in(frame),
@@ -2113,7 +2093,7 @@ impl<'s> NamesReadiness<'s> {
     }
 
     fn is_ready(&self, at: usize) -> bool {
-        self.deps_left.get(at).copied().unwrap_or(0) == 0
+        self.states.get(at).map_or(0, |(&left, _)| left) == 0
     }
 
     fn needs_engine_scan(&self) -> bool {
@@ -2131,29 +2111,24 @@ impl<'s> NamesReadiness<'s> {
         }
         self.cascade.clear();
         for u in self.just_finished.drain(..) {
-            if let Some(slot) = self.in_flight.get_mut(u) {
-                *slot = false;
-            }
-            if let Some(slot) = self.self_unsettled.get_mut(u) {
-                *slot = false;
-            }
-            if self.unsettled.get(u).copied().unwrap_or(false) && self.deps_left.get(u).copied().unwrap_or(0) == 0 {
-                if let Some(slot) = self.unsettled.get_mut(u) {
-                    *slot = false;
+            if let Some((left, flags)) = self.states.get_mut(u) {
+                *flags &= !(NR_IN_FLIGHT | NR_SELF_UNSETTLED);
+                if (*flags & NR_UNSETTLED) != 0 && *left == 0 {
+                    *flags &= !NR_UNSETTLED;
+                    self.cascade.push(u);
                 }
-                self.cascade.push(u);
             }
         }
         while let Some(u) = self.cascade.pop() {
             for &v_u32 in dag.dependents_of(u) {
                 let Ok(v) = usize::try_from(v_u32) else { continue };
-                if let Some(left) = self.deps_left.get_mut(v)
+                if let Some((left, flags)) = self.states.get_mut(v)
                     && *left > 0
                 {
                     *left -= 1;
-                    if *left == 0 && self.unsettled.get(v).copied().unwrap_or(false) {
-                        if self.self_unsettled.get(v).copied().unwrap_or(false) {
-                            if !self.in_flight.get(v).copied().unwrap_or(false) {
+                    if *left == 0 && (*flags & NR_UNSETTLED) != 0 {
+                        if (*flags & NR_SELF_UNSETTLED) != 0 {
+                            if (*flags & NR_IN_FLIGHT) == 0 {
                                 self.ready_pending = self.ready_pending.saturating_add(1);
                             }
                         } else {
@@ -2181,17 +2156,18 @@ impl<'s> NamesReadiness<'s> {
 
         if !self.initialized {
             let count = dag.len();
-            self.deps_left.resize(count, 0);
-            self.self_unsettled.resize(count, false);
-            self.in_flight.resize(count, false);
-            self.unsettled.resize(count, false);
+            self.states.resize(count, (0, 0));
             self.script_blocked.clear();
             self.ready_pending = 0;
             for u in 0..count {
                 if let Some(name) = names.crate_name(u)
-                    && let Some(slot) = self.self_unsettled.get_mut(u)
+                    && let Some((_, flags)) = self.states.get_mut(u)
                 {
-                    *slot = unsettled_fn(name);
+                    if unsettled_fn(name) {
+                        *flags |= NR_SELF_UNSETTLED;
+                    } else {
+                        *flags &= !NR_SELF_UNSETTLED;
+                    }
                 }
                 if !drop_scripts
                     && let Some(world) = names.names.as_ref()
@@ -2199,7 +2175,7 @@ impl<'s> NamesReadiness<'s> {
                     if let Some(script) = world.script_of(u)
                         && (unsettled_fn(script) || !scripts.producers_ready(script, unsettled_fn, script_reads))
                     {
-                        if let Some(left) = self.deps_left.get_mut(u) {
+                        if let Some((left, _)) = self.states.get_mut(u) {
                             *left = left.saturating_add(1);
                         }
                         self.script_blocked.push((u, script));
@@ -2207,7 +2183,7 @@ impl<'s> NamesReadiness<'s> {
                     if let Some(mm) = crate::engine_names::macro_module_of(world.list(), u)
                         && (unsettled_fn(mm) || !scripts.producers_ready(mm, unsettled_fn, script_reads))
                     {
-                        if let Some(left) = self.deps_left.get_mut(u) {
+                        if let Some((left, _)) = self.states.get_mut(u) {
                             *left = left.saturating_add(1);
                         }
                         self.script_blocked.push((u, mm));
@@ -2216,23 +2192,25 @@ impl<'s> NamesReadiness<'s> {
             }
             for &u_u32 in dag.topo() {
                 let Ok(u) = usize::try_from(u_u32) else { continue };
-                let mut left = self.deps_left.get(u).copied().unwrap_or(0);
+                let mut left = self.states.get(u).map_or(0, |(&l, _)| l);
                 for &g_u32 in dag.deps_of(u) {
                     if let Ok(g) = usize::try_from(g_u32)
-                        && self.unsettled.get(g).copied().unwrap_or(false)
+                        && self.states.get(g).is_some_and(|(_, &f)| (f & NR_UNSETTLED) != 0)
                     {
                         left = left.saturating_add(1);
                     }
                 }
-                if let Some(slot) = self.deps_left.get_mut(u) {
-                    *slot = left;
-                }
-                let self_u = self.self_unsettled.get(u).copied().unwrap_or(false);
-                if let Some(slot) = self.unsettled.get_mut(u) {
-                    *slot = self_u || left > 0;
-                }
-                if self_u && left == 0 {
-                    self.ready_pending = self.ready_pending.saturating_add(1);
+                if let Some((slot_left, flags)) = self.states.get_mut(u) {
+                    *slot_left = left;
+                    let self_u = (*flags & NR_SELF_UNSETTLED) != 0;
+                    if self_u || left > 0 {
+                        *flags |= NR_UNSETTLED;
+                    } else {
+                        *flags &= !NR_UNSETTLED;
+                    }
+                    if self_u && left == 0 {
+                        self.ready_pending = self.ready_pending.saturating_add(1);
+                    }
                 }
             }
             self.initialized = true;
@@ -2247,34 +2225,32 @@ impl<'s> NamesReadiness<'s> {
         }
 
         while let Some(v) = self.need_check.pop() {
-            if !self.unsettled.get(v).copied().unwrap_or(false) {
-                continue;
-            }
-            if self.deps_left.get(v).copied().unwrap_or(0) != 0 {
+            let Some((&left, &flags)) = self.states.get(v) else { continue };
+            if (flags & NR_UNSETTLED) == 0 || left != 0 {
                 continue;
             }
             let is_pending = names.crate_name(v).is_some_and(unsettled_fn);
             if is_pending {
-                if let Some(slot) = self.self_unsettled.get_mut(v) {
-                    *slot = true;
-                }
-                if !self.in_flight.get(v).copied().unwrap_or(false) {
-                    self.ready_pending = self.ready_pending.saturating_add(1);
+                if let Some((_, flags)) = self.states.get_mut(v) {
+                    *flags |= NR_SELF_UNSETTLED;
+                    if (*flags & NR_IN_FLIGHT) == 0 {
+                        self.ready_pending = self.ready_pending.saturating_add(1);
+                    }
                 }
             } else {
                 // Early cutoff: `v` stood unrun and all its producers settled; cascade to its dependents.
-                if let Some(slot) = self.unsettled.get_mut(v) {
-                    *slot = false;
+                if let Some((_, flags)) = self.states.get_mut(v) {
+                    *flags &= !NR_UNSETTLED;
                 }
                 for &w_u32 in dag.dependents_of(v) {
                     let Ok(w) = usize::try_from(w_u32) else { continue };
-                    if let Some(left) = self.deps_left.get_mut(w)
+                    if let Some((left, flags)) = self.states.get_mut(w)
                         && *left > 0
                     {
                         *left -= 1;
-                        if *left == 0 && self.unsettled.get(w).copied().unwrap_or(false) {
-                            if self.self_unsettled.get(w).copied().unwrap_or(false) {
-                                if !self.in_flight.get(w).copied().unwrap_or(false) {
+                        if *left == 0 && (*flags & NR_UNSETTLED) != 0 {
+                            if (*flags & NR_SELF_UNSETTLED) != 0 {
+                                if (*flags & NR_IN_FLIGHT) == 0 {
                                     self.ready_pending = self.ready_pending.saturating_add(1);
                                 }
                             } else {
@@ -2307,13 +2283,13 @@ impl<'s> NamesReadiness<'s> {
                     *dst = (u, producer);
                 }
                 kept = kept.saturating_add(1);
-            } else if let Some(left) = self.deps_left.get_mut(u)
+            } else if let Some((left, flags)) = self.states.get_mut(u)
                 && *left > 0
             {
                 *left -= 1;
-                if *left == 0 && self.unsettled.get(u).copied().unwrap_or(false) {
-                    if self.self_unsettled.get(u).copied().unwrap_or(false) {
-                        if !self.in_flight.get(u).copied().unwrap_or(false) {
+                if *left == 0 && (*flags & NR_UNSETTLED) != 0 {
+                    if (*flags & NR_SELF_UNSETTLED) != 0 {
+                        if (*flags & NR_IN_FLIGHT) == 0 {
                             self.ready_pending = self.ready_pending.saturating_add(1);
                         }
                     } else {
@@ -2334,16 +2310,16 @@ impl<'s> NamesReadiness<'s> {
         }
         for task in entered {
             if let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(task.planned.name.subject))
-                && let Some(slot) = self.in_flight.get_mut(at)
-                && !*slot
+                && let Some((_, flags)) = self.states.get_mut(at)
+                && (*flags & NR_IN_FLIGHT) == 0
             {
-                *slot = true;
+                *flags |= NR_IN_FLIGHT;
                 self.ready_pending = self.ready_pending.saturating_sub(1);
             }
         }
         let mut stood_any = false;
         for at in self.asked_ready.drain(..) {
-            if !self.in_flight.get(at).copied().unwrap_or(false) {
+            if !self.states.get(at).is_some_and(|(_, &f)| (f & NR_IN_FLIGHT) != 0) {
                 self.ready_pending = self.ready_pending.saturating_sub(1);
                 self.just_finished.push(at);
                 stood_any = true;

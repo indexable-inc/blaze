@@ -46,8 +46,6 @@
 //! invariant holds and where it is upheld (docs/v2/plan/design/unsafe.md).
 
 #![feature(allocator_ext)]
-// `memory.grow` on wasm64 (`os.rs`), whose intrinsics are not stable there yet.
-#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 // blaze's lints (`blaze::process_static`, ...) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -68,6 +66,7 @@ pub mod frame;
 pub mod handle;
 pub mod host;
 pub mod huge;
+pub mod lexical_region;
 mod os;
 pub mod pool;
 // A 32-bit offset of 8-byte units reaches 32 GiB: only where an address is 64 bits.

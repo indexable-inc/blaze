@@ -445,6 +445,13 @@ fn section_slice<'p>(payload: &'p [u8], places: &[(usize, usize); sections::SECT
         .unwrap_or(&[])
 }
 
+/// Outlier threshold above which a parallel section or zstd-chunk scratch frame trims excess
+/// committed pages back to [`SECTION_SCRATCH_KEEP`] before dropping; normal crates stay below
+/// this and return their hot 2 MiB chunk(s) warm to the chunk cache on drop with zero `madvise`
+/// syscalls.
+const SECTION_SCRATCH_TRIM_AT: usize = 16 << 20;
+const SECTION_SCRATCH_KEEP: usize = 4 << 20;
+
 fn encode_expansions_section<'a>(
     cx: &Cx,
     workers: core::num::NonZeroU32,
@@ -475,7 +482,9 @@ fn encode_expansions_section<'a>(
                     .map_err(|error| unwritten(blaze_own::format_in!(local_alloc, "{error}").as_str()))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         };
         let mut flat = blaze_own::Vec::with_capacity_in(n_rec, g);
@@ -603,8 +612,9 @@ fn scope_record<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope:
 #[expect(clippy::too_many_arguments, reason = "section encoder inputs, each named")]
 fn scope_record_mode<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_scope::crate_scope::CrateScope<'a>, crate_name: &str, member: bool, has_surface: bool, waits: &blaze_scope::waits_on::WaitsOn<'_, 'a>, metered: &metered::Metered<'_>, kept: blaze_own::SharedAlloc<'static>, force_par: bool) -> Result<ScopeRecord, Unwritten> {
     // Match the serial path's `CALL_SCRATCH` ceiling (4 GiB): `Frame::with_reserve` only sets a
-    // logical byte limit (zero VA/RSS committed until used, and every chunk/span is trimmed cold
-    // back to 0 immediately after copying the section out), so giant generated crates such as
+    // logical byte limit (zero VA/RSS committed until used; outlier frames past
+    // `SECTION_SCRATCH_TRIM_AT` trim excess back to `SECTION_SCRATCH_KEEP` while normal crates
+    // return warm chunks to the chunk cache on drop), so giant generated crates such as
     // `aws_sdk_ec2` never hit an artificial 256 MiB cap in parallel section workers.
     scope_record_with_scratch(cx, workers, done, crate_name, member, has_surface, waits, metered, kept, force_par, scope::CALL_SCRATCH)
 }
@@ -624,9 +634,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         scope.narrow_workers(workers, bstd::task::Class::Foreground);
 
         // Sections 2 (`names`), 3 (`items`), 4 (`tests`), and 6 (`links`) encode concurrently on
-        // worker threads (each in its own scratch Frame, immediately trimmed cold to 0 after
-        // copying out), while the calling thread computes `unresolved` findings and Section 5
-        // (`expansions` + inner parallel zstd).
+        // worker threads (each in its own scratch Frame, reset and returning warm chunks on drop
+        // with only >16 MiB outliers trimmed back to 4 MiB), while the calling thread computes
+        // `unresolved` findings and Section 5 (`expansions` + inner parallel zstd).
         let sec2_job = scope.may_overlap("names: encode section 2 (names)", 64 << 10, move |_| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
@@ -638,7 +648,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
         let sec3_job = scope.may_overlap("names: encode section 3 (items)", 64 << 10, move |_| {
@@ -652,7 +664,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
         let sec4_job = scope.may_overlap("names: encode section 4 (tests)", 64 << 10, move |_| {
@@ -663,7 +677,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>(encode_tests_section(names_ref.get(), member, crate_name, erased.bump().alloc(), kept))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
         let sec6_job = scope.may_overlap("names: encode section 6 (links)", 64 << 10, move |_| {
@@ -678,7 +694,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 Ok::<_, Unwritten>(copy_to_kept(&links, kept))
             };
             local.reset();
-            local.trim(0);
+            if local.committed() > SECTION_SCRATCH_TRIM_AT {
+                local.trim(SECTION_SCRATCH_KEEP);
+            }
             result
         });
 
@@ -686,7 +704,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             .unwrap_or(u32::MAX)
             .saturating_add(unresolved(done.names, member, waits, &mut findings));
         let sec5_res = encode_expansions_section(cx, workers, done.names, crate_name, metered, kept);
-        metered.trim_scratch();
 
         let sec2_res = sec2_job.join(cx);
         let sec3_res = sec3_job.join(cx);
@@ -764,7 +781,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             .unwrap_or(u32::MAX)
             .saturating_add(unresolved(done.names, member, waits, &mut findings));
         // Serial streaming path: stream each section directly into `payload` from rolled-back
-        // scratch scopes (rule 11), trimming scratch after each large section.
+        // scratch scopes (rule 11), trimming scratch once after all sections finish.
         let initial_cap = sections::HEAD.saturating_add(done.record.len().saturating_mul(4));
         let mut payload = blaze_own::Vec::with_capacity_in(initial_cap, Global);
         payload.resize(sections::HEAD, 0);
@@ -779,7 +796,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             append_section(&mut payload, &mut places, 2, &bytes);
             Ok(digest)
         })?;
-        metered.trim_scratch();
         // Section 3: Items.
         let items_out = metered.with_scratch(|scratch| {
             let bytes = blaze_scope::items_record::encode_for(done.names, has_surface, scratch.alloc())
@@ -788,7 +804,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             append_section(&mut payload, &mut places, 3, &bytes);
             Ok(digest)
         })?;
-        metered.trim_scratch();
         // Section 4: Tests.
         let (tests_refused, test_marks) = metered.with_scratch(|scratch| {
             let TestsSection { bytes, refused, marks } = encode_tests_section(done.names, member, crate_name, scratch.alloc(), kept);
@@ -799,7 +814,6 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let (dir_bytes, extras, expansions_out) = encode_expansions_section(cx, workers, done.names, crate_name, metered, kept)?;
         append_section(&mut payload, &mut places, 5, dir_bytes.as_slice());
         drop(dir_bytes);
-        metered.trim_scratch();
         // Section 6: Link table.
         metered.with_scratch(|scratch| {
             let mut links = blaze_own::AVec::new_in(scratch.alloc());
@@ -1173,10 +1187,6 @@ pub(crate) struct NamesWorld<'f> {
     /// The unit graph the world was made from (leaked with it): a proc-macro crate's unit, whose
     /// module identity the runner keys it by (proc_runner.rs).
     graph: &'static blaze_unit_graph::UnitGraph<'static>,
-    /// Optional resolved `wasm64-blaze-wasip1` host-unit graph carried alongside `graph` in the
-    /// `UnitGraph` record payload, used by `proc_runner::make` and `script_deps_digest` so
-    /// WASI-side unified dependency features enter module identities (Rule 21, Rule 30).
-    wasm_graph: Option<&'static blaze_unit_graph::UnitGraph<'static>>,
     /// Where the world placed each locked package (proc_callers.rs): populated on the eager
     /// discovery path (`make_world`), empty on the lazy standing-list path (`make_world_from_list`).
     placed: &'static [(LockId, blaze_world::Place<'static>)],
@@ -1218,11 +1228,6 @@ impl<'f> NamesWorld<'f> {
     /// The unit graph the world was made from.
     pub(crate) fn graph(&self) -> &'static blaze_unit_graph::UnitGraph<'static> {
         self.graph
-    }
-
-    /// Optional resolved `wasm64-blaze-wasip1` host-unit graph carried beside `graph`.
-    pub(crate) fn wasm_graph(&self) -> Option<&'static blaze_unit_graph::UnitGraph<'static>> {
-        self.wasm_graph
     }
 
     /// What making the world did: its graph decodes, fetched records mapped and packages placed.
@@ -1386,7 +1391,7 @@ impl<'f> Names<'f> {
         if view.out != maker.out {
             return refused(WorldWhy::Back(crate::engine_units::BackRefused::Out { key: maker.record }));
         }
-        let made = match make_world(&cx, root, sections.graph, sections.wasm_graph, maker.lock, maker.members, &[], &[], env, Some(self.list)) {
+        let made = match make_world(&cx, root, sections.graph, maker.lock, maker.members, &[], &[], env, Some(self.list)) {
             Ok(made) => made,
             Err(why) => return refused(WorldWhy::Make(why)),
         };
@@ -1659,12 +1664,11 @@ pub(crate) fn world<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     graph_record: &[u8],
-    wasm_graph_record: &[u8],
     lock: Option<&'f Lock<'static>>,
     members: Option<&[crate::graph::CheckoutDir]>,
     env: &FetchEnv<'_>,
 ) -> Result<Names<'f>, NamesError> {
-    world_with_mapped(cx, root, graph_record, wasm_graph_record, lock, members, &[], &[], env)
+    world_with_mapped(cx, root, graph_record, lock, members, &[], &[], env)
 }
 
 /// As [`world`], reusing fetched source records already mapped during unit-graph discovery
@@ -1675,7 +1679,6 @@ pub(crate) fn world_with_mapped<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     graph_record: &[u8],
-    wasm_graph_record: &[u8],
     lock: Option<&'f Lock<'static>>,
     members: Option<&[crate::graph::CheckoutDir]>,
     pre_mapped: &[(ContentId, &'static [u8])],
@@ -1687,7 +1690,7 @@ pub(crate) fn world_with_mapped<'f>(
     let heap: Alloc<'static> = env.heap.alloc();
     let mut dirs: blaze_own::Vec<blaze_world::CheckoutPath<'_>, Alloc<'static>> = blaze_own::Vec::with_capacity_in(members.len(), heap);
     dirs.extend(members.iter().map(|entry| blaze_world::CheckoutPath { id: entry.id, dir: entry.dir.as_str(), kind: entry.kind }));
-    let made = make_world(cx, root, graph_record, wasm_graph_record, lock, &dirs, pre_mapped, pre_dirs, env, None)?;
+    let made = make_world(cx, root, graph_record, lock, &dirs, pre_mapped, pre_dirs, env, None)?;
     let list: &'static [u8] = {
         let _cx = cx.span("names: the crate list written");
         blaze_world::crate_list::encode_with(&made.world, &made, heap).map_err(NamesError::List)?.leak_static()
@@ -1734,7 +1737,6 @@ fn make_world<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     graph_record: &[u8],
-    wasm_graph_record: &[u8],
     lock_whole: &'f Lock<'static>,
     members: &[blaze_world::CheckoutPath<'_>],
     pre_mapped: &[(ContentId, &'static [u8])],
@@ -1755,13 +1757,6 @@ fn make_world<'f>(
     };
     let decoded: &'static blaze_unit_graph::record::Decoded<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(decoded, frame));
     let graph = &decoded.graph;
-    let wasm_graph: Option<&'static blaze_unit_graph::UnitGraph<'static>> = if wasm_graph_record.is_empty() {
-        None
-    } else {
-        let wd = blaze_unit_graph::record::decode(wasm_graph_record, frame_alloc).map_err(NamesError::Graph)?;
-        let wd: &'static blaze_unit_graph::record::Decoded<'static> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(wd, frame));
-        Some(&wd.graph)
-    };
     let cx: &'static Cx = std::boxed::Box::leak(std::boxed::Box::new(cx.until(cx.deadline())));
     let mut shelf = {
         let _cx = cx.span("names: the toolchain's shelf opened");
@@ -1891,7 +1886,7 @@ fn make_world<'f>(
             io_scratch.reset();
             let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
                 graph,
-                crate::scripts::deps_wasm_graph(ran_as, wasm_graph),
+                None,
                 lock,
                 script_id,
                 |dep_pkg| {
@@ -1949,7 +1944,7 @@ fn make_world<'f>(
     // Decommit any over-committed span tail pages past the cursor in `NAMES_FRAME` while keeping
     // all live world allocations intact for the remainder of the command.
     frame.trim_tail();
-    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, graph, wasm_graph, placed, lazy_trees, frame, opened })
+    Ok(NamesWorld { world, crate_public, heap, scripts, script_roots, script_modules, graph, placed, lazy_trees, frame, opened })
 }
 
 #[derive(Clone, Copy)]
@@ -2450,7 +2445,7 @@ mod unresolved_tests {
     }
 
     #[test]
-    fn native_script_deps_digest_covers_host_only_path_build_dep_absent_from_wasm_graph() {
+    fn native_script_deps_digest_covers_host_only_path_build_dep() {
         use blaze_manifest::lock::{Lock, LockId};
         use blaze_own::Vec as OwnVec;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
@@ -2485,25 +2480,19 @@ mod unresolved_tests {
             }
         };
 
-        // Host graph has host-only path build-dep `unix_host_helper`; wasm_graph has NO build-deps.
+        // Host graph has host-only path build-dep `unix_host_helper`.
         let mut host_units = OwnVec::new_in(alloc);
         host_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[("unix_host_helper", 1)]));
         host_units.push(mk_unit(1, "unix_host_helper", UnitKind::Lib, &[]));
         let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
-        let mut wasm_units = OwnVec::new_in(alloc);
-        wasm_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[]));
-        let wasm_graph = UnitGraph { units: wasm_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-
-        // Native placement uses `deps_wasm_graph(RanAs::Native, Some(&wasm_graph)) == None`,
-        // so editing the host-only path build-dep invalidates `deps_digest` and the module subject.
-        let native_wg = crate::scripts::deps_wasm_graph(crate::scripts::RanAs::Native, Some(&wasm_graph));
-        assert!(native_wg.is_none());
-        let d_v1 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, native_wg, &lock, UnitId(0), |id| {
+        // Native placement walks `host_graph` directly, so editing the host-only path build-dep
+        // invalidates `deps_digest` and the module subject.
+        let d_v1 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, None, &lock, UnitId(0), |id| {
             (id == LockId(1)).then(|| std::string::String::from("helper-v1"))
         })
         .expect("ok");
-        let d_v2 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, native_wg, &lock, UnitId(0), |id| {
+        let d_v2 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, None, &lock, UnitId(0), |id| {
             (id == LockId(1)).then(|| std::string::String::from("helper-v2"))
         })
         .expect("ok");
@@ -2514,15 +2503,6 @@ mod unresolved_tests {
             crate::script_modules::subject(crate::scripts::RanAs::Native, "app", "0.1.0", &[], None, d_v2.as_deref()),
             "native script module subject must change when host-only path build-dep changes"
         );
-
-        // Control: Wasm placement uses `Some(&wasm_graph)`, returning None when wasm closure has zero build-deps.
-        let wasm_wg = crate::scripts::deps_wasm_graph(crate::scripts::RanAs::Wasm, Some(&wasm_graph));
-        assert!(wasm_wg.is_some());
-        let d_wasm = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, wasm_wg, &lock, UnitId(0), |_| {
-            panic!("wasm closure has zero build-deps and must not hash host-only deps")
-        })
-        .expect("ok");
-        assert_eq!(d_wasm, None);
     }
 }
 

@@ -106,13 +106,13 @@ pub const WARM_ALL: usize = 512 << 20;
 /// at [`ShelfSize::MOST`] (160 MiB), scaling down to 2 chunks + 2 spans (8 MiB) by 16 workers.
 const SHELF_TARGET: usize = 8 * WARM;
 
-/// Total span-pool committed-byte cap in units of [`SPAN_WARM`]: 24 (48 MiB ceiling across all
+/// Total span-pool committed-byte cap in units of [`SPAN_WARM`]: 48 (96 MiB ceiling across all
 /// [`SPAN_POOL_SHARDS`] shards including cold granules even on 64 KiB Linux pages), while active
-/// warm spans are globally capped at [`SPAN_POOL_WARM_CAP`] (4 × 2 MiB = 8 MiB) so non-task
-/// spans never hoard hundreds of MiB dirty while still reusing virtual reservations cold without
-/// `munmap`/`mmap_lock` storms. Chunks have the process's cache behind them already
-/// ([`chunks::WARM_KEEP`]); a span past this goes to the kernel.
-pub const SPAN_POOL: usize = 24;
+/// warm spans are globally capped at [`SPAN_POOL_WARM_CAP`] (32 × 2 MiB = 64 MiB) so all workers
+/// on 18–32+ core hosts keep warm spans without cold-tier churn while still reusing virtual
+/// reservations cold without `munmap`/`mmap_lock` storms. Chunks have the per-worker magazines and
+/// process cache behind them already ([`chunks::WARM_KEEP`]); a span past this goes to the kernel.
+pub const SPAN_POOL: usize = 48;
 
 /// How many blocks one thread's shelf keeps warm, from the machine it is on (rule 75: the pool
 /// that starts the thread hands it in, [`size_shelf`]; one code path, sized by the machine).
@@ -277,6 +277,59 @@ unsafe impl Send for Frame {}
 pub struct Marker {
     frame: u32,
     at: usize,
+}
+
+/// RAII guard that resets a reusable [`Frame`] and trims excess committed bytes down to
+/// `keep_committed` on drop (including unwinds).
+///
+/// Created by [`Frame::reset_guard`]. Dereferences to [`Frame`] so callers can allocate from the
+/// frame while holding the guard, with the borrow checker guaranteeing no frame allocation
+/// outlives the reset on drop.
+#[must_use = "dropping a ResetGuard immediately resets the frame"]
+pub struct ResetGuard<'f> {
+    frame: &'f mut Frame,
+    keep_committed: usize,
+}
+
+impl ResetGuard<'_> {
+    /// The underlying frame for allocations within this guarded cycle.
+    #[inline]
+    pub fn frame(&self) -> &Frame {
+        self.frame
+    }
+
+    /// Committed-byte watermark kept after [`Frame::reset`] on drop.
+    #[inline]
+    pub const fn keep_committed(&self) -> usize {
+        self.keep_committed
+    }
+}
+
+impl core::ops::Deref for ResetGuard<'_> {
+    type Target = Frame;
+
+    #[inline]
+    fn deref(&self) -> &Frame {
+        self.frame
+    }
+}
+
+impl core::fmt::Debug for ResetGuard<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ResetGuard")
+            .field("frame", &*self.frame)
+            .field("keep_committed", &self.keep_committed)
+            .finish()
+    }
+}
+
+impl Drop for ResetGuard<'_> {
+    fn drop(&mut self) {
+        self.frame.reset();
+        if self.frame.committed() > self.keep_committed {
+            self.frame.trim(self.keep_committed);
+        }
+    }
 }
 
 impl Frame {
@@ -854,6 +907,23 @@ impl Frame {
         self.exhaustion.set(None);
     }
 
+    /// Returns an RAII [`ResetGuard`] that borrows this frame for one allocation cycle and, on
+    /// drop (including unwinds), calls [`Frame::reset`] and trims committed bytes down to
+    /// `keep_committed` whenever [`Frame::committed`] exceeds `keep_committed`.
+    #[inline]
+    pub fn reset_guard(&mut self, keep_committed: usize) -> ResetGuard<'_> {
+        ResetGuard { frame: self, keep_committed }
+    }
+
+    /// Runs `f` with this frame, then resets it and trims committed bytes down to `keep_committed`
+    /// whenever [`Frame::committed`] exceeds `keep_committed` (on both normal return and unwind).
+    /// What `f` returns cannot borrow the frame.
+    #[inline]
+    pub fn with_reset<R>(&mut self, keep_committed: usize, f: impl FnOnce(&Frame) -> R) -> R {
+        let guard = self.reset_guard(keep_committed);
+        f(&guard)
+    }
+
     /// Runs `f` with this frame and frees what it allocated once it returns. What `f` returns
     /// cannot borrow the frame, so nothing it allocated outlives the rollback.
     pub fn scope<R>(&mut self, f: impl FnOnce(&Frame) -> R) -> R {
@@ -871,8 +941,13 @@ impl Frame {
         f(back.frame)
     }
 
-    /// Gives back to the kernel the blocks ahead of the cursor and the current span's pages
-    /// past it, until it holds at most `keep` bytes (or what is in use, if more).
+    /// Releases the blocks ahead of the cursor and discards the current span's pages past it,
+    /// until the frame holds at most `keep` bytes (or what is in use, if more).
+    ///
+    /// Excess chunks return **warm** (`cold = false`) to this worker's per-worker chunk magazine
+    /// and the process's warm chunk cache so hot-loop `ResetGuard` / `with_reset` trims never
+    /// issue per-chunk `madvise` syscalls; global resident RAM stays bounded by the chunk space's
+    /// warm high-water mark (which purges excess in coalesced batches).
     pub fn trim(&mut self, keep: usize) {
         let current = self.current.get();
         let mut last = if current.is_null() { self.first.get() } else { header(current).next };
@@ -885,15 +960,15 @@ impl Frame {
                 true => self.first.set(ptr::null_mut()),
                 false => header_mut(prev).next = ptr::null_mut(),
             }
-            self.release(last, true);
+            self.release(last, false);
             last = prev;
         }
         if current.is_null() || self.held.get() <= keep {
             return;
         }
         // When the frame is completely empty (`used() == 0`), `current == first` and nothing in it
-        // is live: release `current` too on `trim(0)`, resetting the frame to empty so even a
-        // single 2 MiB chunk goes back cold to the OS immediately.
+        // is live: release `current` warm too on `trim(0)`, resetting the frame to empty so its
+        // chunk returns to the per-worker magazine without a hot-loop purge syscall.
         if keep == 0
             && self.used() == 0
             && !self.lent.get()
@@ -906,24 +981,25 @@ impl Frame {
             self.end.set(EMPTY);
             self.floor.set(usize::MAX);
             self.bias.set(0usize.wrapping_sub(EMPTY));
-            self.release(current, true);
+            self.release(current, false);
             return;
         }
         let head = header_mut(current);
         if let Some(region) = head.span.as_deref_mut() {
             let before = region.committed();
             let in_use = self.cursor.get().addr() - region.base().addr().get();
-            // A refused decommit leaves the pages committed: memory held, nothing broken.
-            _ = region.decommit_after(in_use.max(HEADER));
-            let freed = before - region.committed();
+            // Discard tail pages without `MAP_FIXED` remap; a refused discard leaves pages
+            // committed with nothing broken.
+            _ = region.discard_after(in_use.max(HEADER));
+            let freed = before.saturating_sub(region.committed());
             self.held.set(self.held.get() - freed);
             self.end.set(self.usable_end(current, head.before));
         }
     }
 
-    /// Decommits committed pages strictly past the cursor in the current span, keeping every live
-    /// allocation before the cursor intact. Safe through `&Frame` because `Frame` is `!Sync` and
-    /// no allocation is live at or past `cursor`.
+    /// Discards committed pages strictly past the cursor in the current span without `MAP_FIXED`,
+    /// keeping every live allocation before the cursor intact. Safe through `&Frame` because
+    /// `Frame` is `!Sync` and no allocation is live at or past `cursor`.
     pub fn trim_tail(&self) {
         let current = self.current.get();
         if current.is_null() || self.lent.get() {
@@ -933,9 +1009,10 @@ impl Frame {
         if let Some(region) = head.span.as_deref_mut() {
             let before = region.committed();
             let in_use = self.cursor.get().addr() - region.base().addr().get();
-            // A refused decommit leaves the pages committed: memory held, nothing broken.
-            _ = region.decommit_after(in_use.max(HEADER));
-            let freed = before - region.committed();
+            // Discard tail pages without `MAP_FIXED` remap; a refused discard leaves pages
+            // committed with nothing broken.
+            _ = region.discard_after(in_use.max(HEADER));
+            let freed = before.saturating_sub(region.committed());
             self.held.set(self.held.get() - freed);
             self.end.set(self.usable_end(current, head.before));
         }
@@ -1141,23 +1218,30 @@ struct Shelf {
 /// contention on concurrent non-task `Frame::with_reserve` releases.
 const SPAN_POOL_SHARDS: usize = 128;
 /// Warm slots per shard.
-const SPAN_POOL_WARM_PER_SHARD: usize = 1;
-/// Global cap on warm spans held across all shards: 4 × 2 MiB = 8 MiB dirty max, while excess
-/// spans move straight to the cold tier (decommitted to one granule) to preserve virtual
+const SPAN_POOL_WARM_PER_SHARD: usize = 2;
+/// Global cap on warm spans held across all shards: 32 × 2 MiB = 64 MiB dirty max, so all
+/// active workers on 18–32+ core hosts reuse warm spans without cold-tier thrashing, while excess
+/// spans move straight to the cold tier (discarded down to one granule) to preserve virtual
 /// reservations without `mmap`/`munmap` churn.
-const SPAN_POOL_WARM_CAP: u32 = 4;
-/// Cold slots per shard: 4 × 128 = 512 cold spans (decommitted down to one granule, 8 MiB max on
-/// 16 KiB macOS pages), reusing virtual reservations without `mmap`/`munmap` churn.
+const SPAN_POOL_WARM_CAP: u32 = 32;
+/// Cold slots per shard: 4 × 128 = 512 cold spans (discarded down to one granule, 32 MiB max even
+/// on 64 KiB granules), reusing virtual reservations without `mmap`/`munmap` churn.
 const SPAN_POOL_COLD_PER_SHARD: usize = 4;
-/// Total committed-byte ceiling across all shards (`SPAN_POOL * SPAN_WARM` = 48 MiB).
+/// Total committed-byte ceiling across all shards (`SPAN_POOL * SPAN_WARM` = 96 MiB).
 const SPAN_POOL_BUDGET: usize = SPAN_POOL * SPAN_WARM;
-/// Committed-byte budget per shard (1 warm span + 4 cold granules even on 64 KiB pages).
-const SPAN_POOL_SHARD_BUDGET: usize = SPAN_WARM + SPAN_POOL_COLD_PER_SHARD * (64 << 10);
+/// Committed-byte budget per shard (2 warm spans + 4 cold granules even on 64 KiB pages).
+const SPAN_POOL_SHARD_BUDGET: usize =
+    SPAN_POOL_WARM_PER_SHARD * SPAN_WARM + SPAN_POOL_COLD_PER_SHARD * (64 << 10);
 /// 64-bit bitmap words covering [`SPAN_POOL_SHARDS`].
 const SPAN_POOL_MASK_WORDS: usize = SPAN_POOL_SHARDS / 64;
 
 const _: () = assert!(SPAN_POOL_SHARDS == 128 && SPAN_POOL_SHARDS.is_power_of_two());
 const _: () = assert!(SPAN_POOL_WARM_CAP as usize * SPAN_WARM <= SPAN_POOL_BUDGET);
+const _: () = assert!(
+    SPAN_POOL_WARM_CAP as usize * SPAN_WARM
+        + SPAN_POOL_SHARDS * SPAN_POOL_COLD_PER_SHARD * (64 << 10)
+        <= SPAN_POOL_BUDGET
+);
 const _: () = assert!(SPAN_POOL_SHARD_BUDGET >= SPAN_WARM);
 const _: () = assert!(SPAN_POOL_MASK_WORDS * 64 == SPAN_POOL_SHARDS);
 
@@ -1364,12 +1448,13 @@ fn span_pool_shard(idx: usize) -> MutexGuard<'static, SpanPool> {
 fn pool_or_drop_span(span: *mut Block) {
     let home = thread_span_shard();
     if try_acquire_warm_span() {
-        // Decommit past `SPAN_WARM` outside the pool lock so threads never serialize on syscalls.
+        // Discard past `SPAN_WARM` outside the pool lock without `MAP_FIXED` so threads never
+        // serialize on syscalls or `mmap_lock`.
         if let Some(region) = header_mut(span).span.as_deref_mut()
             && region.committed() > SPAN_WARM
         {
-            // A refused decommit leaves the pages committed: memory held, nothing broken.
-            _ = region.decommit_after(SPAN_WARM);
+            // A refused discard leaves the pages committed: memory held, nothing broken.
+            _ = region.discard_after(SPAN_WARM);
         }
         let committed = header(span).span.as_deref().map_or(0, Region::committed);
         {
@@ -1391,16 +1476,16 @@ fn pool_or_drop_span(span: *mut Block) {
     pool_cold_or_drop_span_in(home, span);
 }
 
-/// Decommits `span` down to its header granule (`HEADER`) and keeps its virtual reservation in
-/// the cold tier of the calling thread's shard in [`SPANS_POOLED`], or releases it to the kernel
-/// if the cold tier or shard budget is full.
+/// Discards `span` down to its header granule (`HEADER`) without `MAP_FIXED` and keeps its
+/// virtual reservation in the cold tier of the calling thread's shard in [`SPANS_POOLED`], or
+/// releases it to the kernel if the cold tier or shard budget is full.
 fn pool_cold_or_drop_span(span: *mut Block) {
     pool_cold_or_drop_span_in(thread_span_shard(), span);
 }
 
 fn pool_cold_or_drop_span_in(shard: usize, span: *mut Block) {
     if let Some(region) = header_mut(span).span.as_deref_mut() {
-        _ = region.decommit_after(HEADER);
+        _ = region.discard_after(HEADER);
     }
     let committed = header(span).span.as_deref().map_or(0, Region::committed);
     let mut pool = span_pool_shard(shard);
@@ -1477,58 +1562,85 @@ pub fn pooled_span_bytes() -> usize {
     total
 }
 
-/// Moves every warm pooled span across all shards to the cold tier (decommitted down to one
+/// The bytes one shard of the sharded span pool keeps committed.
+#[cfg(test)]
+pub(crate) fn pooled_span_bytes_shard(shard: usize) -> usize {
+    span_pool_shard(shard).committed_bytes()
+}
+
+/// Moves every warm pooled span in `shard` to the cold tier (discarded down to one granule)
+/// without unmapping its virtual reservation: sheds resident RAM for one worker's shard in a
+/// single uncontended lock (or zero locks when empty via [`SPAN_POOL_NONEMPTY`]).
+pub fn cool_span_pool_shard(shard: usize) {
+    let idx = shard & (SPAN_POOL_SHARDS - 1);
+    if !span_shard_has_any(idx) {
+        return;
+    }
+    let (warm, warm_len) = {
+        let mut pool = span_pool_shard(idx);
+        let len = pool.warm_len;
+        pool.warm_len = 0;
+        let spans = pool.warm;
+        for slot in pool.warm.iter_mut().take(len) {
+            *slot = ptr::null_mut();
+        }
+        if pool.cold_len == 0 {
+            set_span_shard_nonempty(idx, false);
+        }
+        (spans, len)
+    };
+    release_warm_spans(warm_len);
+    for &span in warm.iter().take(warm_len) {
+        pool_cold_or_drop_span_in(idx, span);
+    }
+}
+
+/// Moves every warm pooled span across all shards to the cold tier (discarded down to one
 /// granule) without unmapping its virtual reservation: sheds resident RAM between phases without
 /// `munmap` churn.
 pub fn cool_span_pool() {
     for i in 0..SPAN_POOL_SHARDS {
-        let (warm, warm_len) = {
-            let mut pool = span_pool_shard(i);
-            let len = pool.warm_len;
-            pool.warm_len = 0;
-            let spans = pool.warm;
-            for slot in pool.warm.iter_mut().take(len) {
-                *slot = ptr::null_mut();
-            }
-            if pool.cold_len == 0 {
-                set_span_shard_nonempty(i, false);
-            }
-            (spans, len)
-        };
-        release_warm_spans(warm_len);
-        for &span in warm.iter().take(warm_len) {
-            pool_cold_or_drop_span_in(i, span);
+        cool_span_pool_shard(i);
+    }
+}
+
+/// Gives every pooled span in `shard` back to the kernel in a single uncontended lock (or zero
+/// locks when empty).
+pub fn trim_span_pool_shard(shard: usize) {
+    let idx = shard & (SPAN_POOL_SHARDS - 1);
+    if !span_shard_has_any(idx) {
+        return;
+    }
+    let (warm, warm_len, cold, cold_len) = {
+        let mut pool = span_pool_shard(idx);
+        let wlen = pool.warm_len;
+        let clen = pool.cold_len;
+        pool.warm_len = 0;
+        pool.cold_len = 0;
+        let warm = pool.warm;
+        let cold = pool.cold;
+        for slot in pool.warm.iter_mut().take(wlen) {
+            *slot = ptr::null_mut();
         }
+        for slot in pool.cold.iter_mut().take(clen) {
+            *slot = ptr::null_mut();
+        }
+        set_span_shard_nonempty(idx, false);
+        (warm, wlen, cold, clen)
+    };
+    release_warm_spans(warm_len);
+    for &span in warm.iter().take(warm_len) {
+        drop_span(span);
+    }
+    for &span in cold.iter().take(cold_len) {
+        drop_span(span);
     }
 }
 
 /// Gives every pooled span across all shards to the kernel: with [`trim_spare`], after a burst.
 pub fn trim_span_pool() {
     for i in 0..SPAN_POOL_SHARDS {
-        let (warm, warm_len, cold, cold_len) = {
-            let mut pool = span_pool_shard(i);
-            let wlen = pool.warm_len;
-            let clen = pool.cold_len;
-            pool.warm_len = 0;
-            pool.cold_len = 0;
-            let warm = pool.warm;
-            let cold = pool.cold;
-            for slot in pool.warm.iter_mut().take(wlen) {
-                *slot = ptr::null_mut();
-            }
-            for slot in pool.cold.iter_mut().take(clen) {
-                *slot = ptr::null_mut();
-            }
-            set_span_shard_nonempty(i, false);
-            (warm, wlen, cold, clen)
-        };
-        release_warm_spans(warm_len);
-        for &span in warm.iter().take(warm_len) {
-            drop_span(span);
-        }
-        for &span in cold.iter().take(cold_len) {
-            drop_span(span);
-        }
+        trim_span_pool_shard(i);
     }
 }
 
@@ -1548,7 +1660,9 @@ impl Shelf {
             let len = self.len.get() - 1;
             self.len.set(len);
             // Past the new most, so to the process's cache warm (`give_chunk`'s other arm).
-            self.give_chunk(Chunk::from_index(self.chunks[len].get()), false);
+            if let Some(slot) = self.chunks.get(len) {
+                self.give_chunk(Chunk::from_index(slot.get()), false);
+            }
         }
         while self.span_count.get() > self.most_spans.get() {
             let span = self.spans.get();
@@ -1565,7 +1679,7 @@ impl Shelf {
             return None;
         }
         self.len.set(len - 1);
-        Some(Chunk::from_index(self.chunks[len - 1].get()))
+        self.chunks.get(len - 1).map(|slot| Chunk::from_index(slot.get()))
     }
 
     /// Keeps a chunk a task's frame gave up, or gives it to the cache when the shelf is full
@@ -1573,9 +1687,11 @@ impl Shelf {
     fn give_chunk(&self, chunk: Chunk, cold: bool) {
         let len = self.len.get();
         if len < self.most_chunks.get() && !cold {
-            self.chunks[len].set(chunk.index());
-            self.len.set(len + 1);
-            return;
+            if let Some(slot) = self.chunks.get(len) {
+                slot.set(chunk.index());
+                self.len.set(len + 1);
+                return;
+            }
         }
         match cold {
             true => chunks::give_cold(chunk, Tag::Frames),
@@ -1604,9 +1720,9 @@ impl Shelf {
         take_pooled_span(need)
     }
 
-    /// Keeps a span a task's frame gave up, its pages past [`SPAN_WARM`] given to the kernel,
-    /// or gives it to the process's pool when the shelf is full (whole to the kernel when that
-    /// is full too).
+    /// Keeps a span a task's frame gave up, its pages past [`SPAN_WARM`] discarded without
+    /// `MAP_FIXED`, or gives it to the process's pool when the shelf is full (whole to the kernel
+    /// when that is full too).
     fn give_span(&self, span: *mut Block) {
         if self.span_count.get() >= self.most_spans.get() {
             pool_or_drop_span(span);
@@ -1614,8 +1730,8 @@ impl Shelf {
         }
         let head = header_mut(span);
         if let Some(region) = head.span.as_deref_mut() {
-            // A refused decommit leaves the pages committed: memory held, nothing broken.
-            _ = region.decommit_after(SPAN_WARM);
+            // A refused discard leaves the pages committed: memory held, nothing broken.
+            _ = region.discard_after(SPAN_WARM);
         }
         head.prev = ptr::null_mut();
         head.next = self.spans.get();
@@ -1623,16 +1739,25 @@ impl Shelf {
         self.span_count.set(self.span_count.get() + 1);
     }
 
-    /// Keeps at most `keep` bytes: the chunks past it go to the cache with their pages given
-    /// to the kernel, the spans past it go to the kernel, and the last span kept is decommitted
-    /// down to what is left of `keep`.
+    /// Keeps at most `keep` bytes: the chunks past it go to the cache cold in one coalesced
+    /// batch, the spans past it go to the kernel, and the last span kept is discarded down to
+    /// what is left of `keep` without `MAP_FIXED`.
     fn trim(&self, keep: usize) {
         let keep_chunks = (keep / CHUNK).min(SHELF);
+        let mut excess = [0u32; SHELF];
+        let mut excess_len = 0usize;
         while self.len.get() > keep_chunks {
             let len = self.len.get() - 1;
             self.len.set(len);
-            let chunk = Chunk::from_index(self.chunks[len].get());
-            self.give_chunk(chunk, true);
+            if let (Some(dst), Some(src)) = (excess.get_mut(excess_len), self.chunks.get(len)) {
+                *dst = src.get();
+                excess_len += 1;
+            }
+        }
+        if excess_len > 0 {
+            if let Some(slice) = excess.get(..excess_len) {
+                chunks::give_cold_all(slice, Tag::Frames);
+            }
         }
         let mut left = keep - keep_chunks * CHUNK;
         let mut prev: *mut Block = ptr::null_mut();
@@ -1646,8 +1771,8 @@ impl Shelf {
                 prev = span;
             } else if left >= HEADER {
                 if let Some(region) = head.span.as_deref_mut() {
-                    // A refused decommit leaves the pages committed: memory held, nothing broken.
-                    _ = region.decommit_after(left);
+                    // A refused discard leaves the pages committed: memory held, nothing broken.
+                    _ = region.discard_after(left);
                 }
                 left = 0;
                 prev = span;
@@ -1663,13 +1788,21 @@ impl Shelf {
         }
     }
 
-    /// Gives all chunks on this shelf to the chunk cache cold and moves all spans to the
-    /// process's cold span pool (decommitted down to one granule) without `munmap`.
+    /// Gives all chunks on this shelf to the chunk cache cold in one coalesced batch and moves
+    /// all spans to the process's cold span pool (discarded down to one granule) without `munmap`.
     fn cool(&self) {
+        let mut excess = [0u32; SHELF];
+        let mut excess_len = 0usize;
         while let Some(len) = self.len.get().checked_sub(1) {
             self.len.set(len);
-            if let Some(slot) = self.chunks.get(len) {
-                self.give_chunk(Chunk::from_index(slot.get()), true);
+            if let (Some(dst), Some(slot)) = (excess.get_mut(excess_len), self.chunks.get(len)) {
+                *dst = slot.get();
+                excess_len += 1;
+            }
+        }
+        if excess_len > 0 {
+            if let Some(slice) = excess.get(..excess_len) {
+                chunks::give_cold_all(slice, Tag::Frames);
             }
         }
         let mut span = self.spans.get();
@@ -1701,10 +1834,17 @@ impl Shelf {
 
 impl Drop for Shelf {
     fn drop(&mut self) {
-        for at in 0..self.len.get() {
-            chunks::give(Chunk::from_index(self.chunks[at].get()), Tag::Frames);
+        let len = self.len.get();
+        if len > 0 {
+            let mut buf = [0u32; SHELF];
+            for (dst, slot) in buf.iter_mut().zip(&self.chunks).take(len) {
+                *dst = slot.get();
+            }
+            self.len.set(0);
+            if let Some(slice) = buf.get(..len) {
+                chunks::give_all(slice, Tag::Frames);
+            }
         }
-        self.len.set(0);
         let mut span = self.spans.get();
         self.spans.set(ptr::null_mut());
         while !span.is_null() {
@@ -2210,14 +2350,16 @@ pub fn cool_spare() {
 }
 
 /// Settles any pending process-wide trim/cool request ([`settle_spare`]) and then cools this
-/// thread's remaining warm shelf chunks and spans ([`cool_spare`]) right before an OS park
+/// thread's remaining warm shelf chunks, spans, and home span shard right before an OS park
 /// syscall so parked workers never hold dirty shelves across phases even if [`ask_spare_cool`]
 /// arrives after the worker has already parked.
 ///
-/// Fast path when the shelf is already empty (e.g. repeated idle wakeups): zero syscalls.
+/// Fast path when the shelf and home shard are already empty: zero syscalls and zero locks.
 pub fn cool_before_park() {
     let _ = settle_spare();
     cool_spare();
+    chunks::drain_thread_magazine_warm();
+    cool_span_pool_shard(thread_span_shard());
 }
 
 /// Packed trim/cool generation counter: high 32 bits count hard trims ([`ask_spare_trim`]) and
@@ -2239,7 +2381,7 @@ pub fn ask_spare_trim() {
 }
 
 /// Asks every thread to shed resident pages of its warm frame memory between phases without
-/// unmapping span reservations ([`cool_spare`] + [`cool_span_pool`]).
+/// unmapping span reservations ([`cool_spare`] + [`cool_span_pool_shard`]).
 pub fn ask_spare_cool() {
     // Wrapping increment of the low 32-bit cool counter without carrying into the high 32 bits.
     let _ = SPARE_TRIMS.fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
@@ -2250,8 +2392,9 @@ pub fn ask_spare_cool() {
 }
 
 /// Gives the calling thread's warm frame memory back if [`ask_spare_trim`] or [`ask_spare_cool`]
-/// was called since it last did; one load and a thread-local compare otherwise. What a pool
-/// worker does as it goes idle, outside any task. Whether it trimmed or cooled.
+/// was called since it last did; one load and a thread-local compare otherwise. Cools/trims ONLY
+/// this worker's own span shard (`thread_span_shard()`) instead of scanning all 128 shards
+/// (`16,384` locks -> `1` uncontended lock per worker). Whether it trimmed or cooled.
 pub fn settle_spare() -> bool {
     let asked = SPARE_TRIMS.load(Ordering::Acquire);
     let prev = match SPARE_TRIMMED.try_with(|done| done.replace(asked)) {
@@ -2261,12 +2404,15 @@ pub fn settle_spare() -> bool {
     if prev == asked {
         return false;
     }
+    let home = thread_span_shard();
     if (prev >> 32) != (asked >> 32) {
         trim_spare(0);
-        trim_span_pool();
+        chunks::drain_thread_magazine_cold();
+        trim_span_pool_shard(home);
     } else {
         cool_spare();
-        cool_span_pool();
+        chunks::drain_thread_magazine_warm();
+        cool_span_pool_shard(home);
     }
     true
 }
@@ -2466,5 +2612,49 @@ mod tests {
         assert_eq!(wide, ShelfSize { chunks: 2, spans: 2 });
         let huge = ShelfSize::for_threads(256);
         assert!(huge.chunks >= 2 && huge.spans >= 2, "256 cores got {huge:?}");
+    }
+
+    #[test]
+    fn reset_guard_and_with_reset_trim_and_survive_unwind() {
+        let Ok(mut frame) = Frame::with_reserve(16 << 20, Tag::Other) else {
+            panic!("failed to reserve test frame");
+        };
+
+        // Keeping one warm chunk avoids trimming when committed <= keep_committed.
+        let sum = frame.with_reset(CHUNK, |f| {
+            let vals = f.alloc_slice_copy(&[10u64, 20, 30]);
+            assert!(f.used() > 0);
+            vals.iter().sum::<u64>()
+        });
+        assert_eq!(sum, 60);
+        assert_eq!(frame.used(), 0);
+        assert_eq!(frame.committed(), CHUNK);
+
+        // Bursting past keep_committed trims back down on drop of ResetGuard.
+        {
+            let guard = frame.reset_guard(CHUNK);
+            assert_eq!(guard.keep_committed(), CHUNK);
+            let big = guard.alloc_slice_fill_with(3 << 20, |i| u8::try_from(i & 0xff).unwrap_or(0));
+            assert_eq!(big.len(), 3 << 20);
+            assert!(guard.committed() > CHUNK);
+        }
+        assert_eq!(frame.used(), 0);
+        assert!(
+            frame.committed() <= CHUNK,
+            "expected committed <= {CHUNK}, got {}",
+            frame.committed()
+        );
+
+        // Unwinding inside `with_reset` still resets and trims down to 0.
+        let unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            frame.with_reset(0, |f| {
+                let _ = f.alloc_slice_fill_with(3 << 20, |_| 0x5au8);
+                assert!(f.used() > 0);
+                panic!("simulated failure inside with_reset");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(frame.used(), 0);
+        assert_eq!(frame.committed(), 0);
     }
 }

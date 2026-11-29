@@ -23,6 +23,7 @@ use super::{
 use crate::{
     Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
     arith::{binary, compare, iconst_value, sext, unary, wide_value},
+    cfg::CfgAnalysis,
     op::{Field, Layout},
     verify,
 };
@@ -202,11 +203,6 @@ fn unary_stand(view: &View<'_>, stands: &[u32], v: u32, expect_op: Op) -> Option
     } else {
         None
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -924,112 +920,11 @@ fn select_evaluates_to(
     false
 }
 
-/// Computes immediate dominators for all reachable blocks using Cooper-Harvey-Kennedy in RPO.
-fn compute_dom_tree<A: Allocator + Copy>(
-    view: &View<'_>,
-    reached: &[bool],
-    alloc: &A,
-) -> (Vec<u32, A>, Vec<Vec<u32, A>, A>) {
-    let blocks = view.blocks();
-    // Build predecessor lists and DFS postorder from entry block 0.
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(*alloc));
-        succs.push(Vec::new_in(*alloc));
-    }
-    for b in 0..blocks {
-        if !reached[b] {
-            continue;
-        }
-        let term = view.terminator(Block(b as u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let to = edge.block as usize;
-                if to < blocks && reached[to] {
-                    succs[b].push(edge.block);
-                    preds[to].push(b as u32);
-                }
-            }
-        });
-    }
-
-    // Iterative DFS for RPO numbering.
-    let mut visited = filled(blocks, false, alloc);
-    let mut postorder: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-    let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, *alloc);
-    if blocks > 0 && reached[0] {
-        visited[0] = true;
-        stack.push((0, 0));
-        while let Some((b, next_i)) = stack.pop() {
-            if next_i < succs[b as usize].len() {
-                stack.push((b, next_i + 1));
-                let s = succs[b as usize][next_i];
-                if !visited[s as usize] {
-                    visited[s as usize] = true;
-                    stack.push((s, 0));
-                }
-            } else {
-                postorder.push(b);
-            }
-        }
-    }
-    postorder.reverse(); // Now RPO.
-
-    let mut rpo_num = filled(blocks, NONE, alloc);
-    for (rank, &b) in postorder.iter().enumerate() {
-        rpo_num[b as usize] = rank as u32;
-    }
-
-    let mut idom = filled(blocks, NONE, alloc);
-    if !postorder.is_empty() {
-        idom[0] = 0;
-    }
-
-    let intersect = |mut a: u32, mut b: u32, idom: &[u32], rpo_num: &[u32]| -> u32 {
-        while a != b {
-            while rpo_num[a as usize] > rpo_num[b as usize] {
-                a = idom[a as usize];
-            }
-            while rpo_num[b as usize] > rpo_num[a as usize] {
-                b = idom[b as usize];
-            }
-        }
-        a
-    };
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in postorder.iter().skip(1) {
-            let mut new_idom = NONE;
-            for &p in &preds[b as usize] {
-                if idom[p as usize] != NONE {
-                    new_idom = if new_idom == NONE {
-                        p
-                    } else {
-                        intersect(p, new_idom, &idom, &rpo_num)
-                    };
-                }
-            }
-            if new_idom != NONE && idom[b as usize] != new_idom {
-                idom[b as usize] = new_idom;
-                changed = true;
-            }
-        }
-    }
-
-    let mut children: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    for _ in 0..blocks {
-        children.push(Vec::new_in(*alloc));
-    }
-    for &b in postorder.iter().skip(1) {
-        let d = idom[b as usize];
-        if d != NONE && d != b {
-            children[d as usize].push(b);
-        }
-    }
-    (idom, children)
+#[inline]
+fn csr_slice<'a>(off: &[u32], data: &'a [u32], idx: usize) -> &'a [u32] {
+    let start = get_u32(off, idx).map(u32_ix).unwrap_or(0);
+    let end = get_u32(off, idx.saturating_add(1)).map(u32_ix).unwrap_or(start);
+    data.get(start..end).unwrap_or(&[])
 }
 
 #[inline]
@@ -1062,187 +957,131 @@ fn inst_writes_mem(op: Op, flags: Flags) -> bool {
 }
 
 /// Computes, for every block `b`, whether `b` can soundly inherit `idom[b]`'s end-of-block
-/// `mem_known` table.
+/// `mem_known` table in exact `O(V + E)` time via Sreedhar & Gao (POPL 1995) DJ-graph `IDF^+(W)`.
 ///
-/// A reachable non-entry block `b` with `d = idom[b]` can inherit `d`'s `mem_known` iff no path
-/// from the end of `d` to the start of `b` (without revisiting `d`) passes through a block that
-/// writes memory or synchronizes. Direct single-predecessor edges pass in O(1); multi-predecessor
-/// blocks (read-only loops with cold trap exits, write-free diamonds) use a bounded backward walk
-/// over a flat CSR predecessor table.
+/// **Exact equivalence:** Let `W` be the set of reachable non-dead-end blocks that may write
+/// memory or synchronize. A reachable non-entry block `b` with `d = idom[b]` has a path from
+/// the end of `d` to the start of `b` (without revisiting `d`) passing through some `w in W`
+/// iff `b in IDF^+(W)`. Thus `can_inherit_idom_mem[b] == (b != 0 && reached[b] && !preds[b].is_empty()
+/// && idom[b] != NONE && !in_idf[b])`, with zero visit-cap truncation.
 fn compute_can_inherit_idom_mem<A: Allocator + Copy>(
     view: &View<'_>,
     reached: &[bool],
-    idom: &[u32],
+    dom: &CfgAnalysis<A>,
     alloc: &A,
 ) -> Vec<bool, A> {
-    const MAX_MEM_PATH_VISITS: usize = 64;
-
     let blocks = view.blocks();
-    let mut pred_deg: Vec<u32, A> = filled(blocks, 0, alloc);
-    let mut only_idom_pred = filled(blocks, true, alloc);
-    if let Some(slot) = only_idom_pred.first_mut() {
-        *slot = false;
+    if blocks <= 1 {
+        return filled(blocks, false, alloc);
     }
 
-    // Pass 1: count reachable predecessor edges per block and detect the single-idom fast path.
-    let mut total_edges: usize = 0;
-    for pred in 0..blocks {
-        if !reached.get(pred).copied().unwrap_or(false) {
-            continue;
+    // 1. Identify memory-writing blocks `W` and find the maximum dominator-tree level.
+    let mut max_level: usize = 0;
+    for &b in dom.rpo.iter() {
+        let lvl = u32_ix(dom.dom_level(b));
+        if lvl > max_level {
+            max_level = lvl;
         }
-        let pred_u32 = usize_u32(pred);
-        let term = view.terminator(Block(pred_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let to = u32_ix(edge.block);
-                if to < blocks && reached.get(to).copied().unwrap_or(false) {
-                    if let Some(deg) = pred_deg.get_mut(to) {
-                        *deg = deg.saturating_add(1);
-                    }
-                    total_edges = total_edges.saturating_add(1);
-                    if idom.get(to).copied() != Some(pred_u32) {
-                        set_at(&mut only_idom_pred, to, false);
-                    }
-                }
-            }
-        });
     }
 
-    // Pass 2: populate flat CSR predecessor table (`pred_offsets` + `pred_list`) in `alloc`.
-    let mut pred_offsets: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), *alloc);
-    let mut pred_cursor: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-    let mut acc: u32 = 0;
-    pred_offsets.push(0);
-    for b in 0..blocks {
-        pred_cursor.push(acc);
-        acc = acc.saturating_add(get_u32(&pred_deg, b).unwrap_or(0));
-        pred_offsets.push(acc);
-    }
-    let mut pred_list: Vec<u32, A> = filled(total_edges, NONE, alloc);
-    for pred in 0..blocks {
-        if !reached.get(pred).copied().unwrap_or(false) {
-            continue;
-        }
-        let pred_u32 = usize_u32(pred);
-        let term = view.terminator(Block(pred_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let to = u32_ix(edge.block);
-                if to < blocks
-                    && reached.get(to).copied().unwrap_or(false)
-                    && let Some(cur) = pred_cursor.get_mut(to)
-                {
-                    let pos = u32_ix(*cur);
-                    *cur = cur.saturating_add(1);
-                    set_at(&mut pred_list, pos, pred_u32);
-                }
-            }
-        });
-    }
+    // Intrusive level-bucket piggybank (`bucket_head[level]`, `bucket_next[node]`).
+    let mut bucket_head = filled(max_level.saturating_add(1), NONE, alloc);
+    let mut bucket_next = filled(blocks, NONE, alloc);
+    let mut queued = filled(blocks, false, alloc);
 
-    // Classify reachable blocks that may write memory or synchronize.
-    // Dead-end trap/unreachable blocks have no outgoing CFG edges and can never appear on any
-    // path from `idom[b]` to `b`.
-    let mut writes_mem = filled(blocks, false, alloc);
-    for blk in 0..blocks {
-        if !reached.get(blk).copied().unwrap_or(false) {
-            continue;
-        }
-        let blk_u32 = usize_u32(blk);
-        let term_op = view.op(view.terminator(Block(blk_u32)));
+    for &blk in dom.rpo.iter() {
+        let bi = u32_ix(blk);
+        let term_op = view.op(view.terminator(Block(blk)));
         if matches!(term_op, Op::Trap | Op::Unreachable) {
             continue;
         }
-        for inst in view.block(Block(blk_u32)) {
+        let mut writes = false;
+        for inst in view.block(Block(blk)) {
             let op = view.op(inst);
             let flags = Flags(get_u8(view.flags, inst).unwrap_or(0));
             if inst_writes_mem(op, flags) {
-                set_at(&mut writes_mem, blk, true);
+                writes = true;
                 break;
+            }
+        }
+        if writes {
+            let lvl = u32_ix(dom.dom_level(blk));
+            if let Some(head) = bucket_head.get_mut(lvl) {
+                set_at(&mut bucket_next, bi, *head);
+                *head = blk;
+                set_at(&mut queued, bi, true);
             }
         }
     }
 
-    // Determine `can_inherit_idom_mem[b]` for every reachable non-entry block `b`.
-    let mut can_inherit = filled(blocks, false, alloc);
-    let mut seen_stamp: Vec<u32, A> = filled(blocks, 0, alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(MAX_MEM_PATH_VISITS, *alloc);
-    let mut stamp: u32 = 0;
+    // 2. Sreedhar-Gao (POPL 1995) linear-time `IDF^+(W)` over the DJ-graph.
+    //    Processing levels from `max_level` down to `0` with a single global `visited` array
+    //    guarantees every node and every deduplicated CFG edge is inspected at most once.
+    //    For any D-edge `u -> z` inside `dom_subtree(root)`, `dom.dom_level(z) = dom.dom_level(u) + 1
+    //    > cur_level`, so testing `z != 0 && dom.dom_level(z) <= cur_level` over `dom.succs(u)`
+    //    selects exactly the qualifying J-edges without a separate J-edge CSR.
+    let mut in_idf = filled(blocks, false, alloc);
+    let mut visited = filled(blocks, false, alloc);
+    let mut dfs_stack: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
 
+    for cur_level in (0..=max_level).rev() {
+        let cur_level_u32 = usize_u32(cur_level);
+        loop {
+            let root = get_u32(&bucket_head, cur_level).unwrap_or(NONE);
+            if root == NONE {
+                break;
+            }
+            let root_i = u32_ix(root);
+            let next = get_u32(&bucket_next, root_i).unwrap_or(NONE);
+            set_at(&mut bucket_head, cur_level, next);
+
+            if visited.get(root_i).copied().unwrap_or(true) {
+                continue;
+            }
+            set_at(&mut visited, root_i, true);
+            dfs_stack.push(root);
+
+            while let Some(u) = dfs_stack.pop() {
+                for &z in dom.succs(u) {
+                    if z == 0 {
+                        continue;
+                    }
+                    let zi = u32_ix(z);
+                    if dom.dom_level(z) <= cur_level_u32
+                        && !in_idf.get(zi).copied().unwrap_or(true)
+                    {
+                        set_at(&mut in_idf, zi, true);
+                        if !queued.get(zi).copied().unwrap_or(true) {
+                            set_at(&mut queued, zi, true);
+                            let z_lvl = u32_ix(dom.dom_level(z));
+                            if let Some(head) = bucket_head.get_mut(z_lvl) {
+                                set_at(&mut bucket_next, zi, *head);
+                                *head = z;
+                            }
+                        }
+                    }
+                }
+                for &c in dom.dom_children(u) {
+                    let ci = u32_ix(c);
+                    if !visited.get(ci).copied().unwrap_or(true) {
+                        set_at(&mut visited, ci, true);
+                        dfs_stack.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut can_inherit = filled(blocks, false, alloc);
     for b in 1..blocks {
         if !reached.get(b).copied().unwrap_or(false) {
             continue;
         }
-        let d = get_u32(idom, b).unwrap_or(NONE);
-        if get_u32(&pred_deg, b).unwrap_or(0) == 0 || d == NONE {
-            continue;
-        }
-        if only_idom_pred.get(b).copied().unwrap_or(false) {
-            set_at(&mut can_inherit, b, true);
-            continue;
-        }
-
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            for s in seen_stamp.iter_mut() {
-                *s = 0;
-            }
-            stamp = 1;
-        }
-        work.clear();
-
-        let mut visited: usize = 0;
-        let mut write_free = true;
-
-        let b_start = get_u32(&pred_offsets, b).map(u32_ix).unwrap_or(0);
-        let b_end = get_u32(&pred_offsets, b.saturating_add(1)).map(u32_ix).unwrap_or(b_start);
-        for &p in pred_list.get(b_start..b_end).unwrap_or(&[]) {
-            if p == d {
-                continue;
-            }
-            let pi = u32_ix(p);
-            if get_u32(&seen_stamp, pi) == Some(stamp) {
-                continue;
-            }
-            visited = visited.saturating_add(1);
-            if visited > MAX_MEM_PATH_VISITS {
-                write_free = false;
-                break;
-            }
-            set_at(&mut seen_stamp, pi, stamp);
-            work.push(p);
-        }
-
-        if write_free {
-            'walk: while let Some(u) = work.pop() {
-                let ui = u32_ix(u);
-                if writes_mem.get(ui).copied().unwrap_or(true) {
-                    write_free = false;
-                    break;
-                }
-                let u_start = get_u32(&pred_offsets, ui).map(u32_ix).unwrap_or(0);
-                let u_end =
-                    get_u32(&pred_offsets, ui.saturating_add(1)).map(u32_ix).unwrap_or(u_start);
-                for &q in pred_list.get(u_start..u_end).unwrap_or(&[]) {
-                    if q == d {
-                        continue;
-                    }
-                    let qi = u32_ix(q);
-                    if get_u32(&seen_stamp, qi) == Some(stamp) {
-                        continue;
-                    }
-                    visited = visited.saturating_add(1);
-                    if visited > MAX_MEM_PATH_VISITS {
-                        write_free = false;
-                        break 'walk;
-                    }
-                    set_at(&mut seen_stamp, qi, stamp);
-                    work.push(q);
-                }
-            }
-        }
-
-        if write_free {
+        let b_u32 = usize_u32(b);
+        if dom.idom(b_u32) != NONE
+            && !dom.preds(b_u32).is_empty()
+            && !in_idf.get(b).copied().unwrap_or(true)
+        {
             set_at(&mut can_inherit, b, true);
         }
     }
@@ -1273,18 +1112,18 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
 
     let no_jumps = filled(len, NONE, &alloc);
     let reached = reachable(&view, &no_jumps, &alloc);
-    let (idom, dom_children) = compute_dom_tree(&view, &reached, &alloc);
-    let (loop_summary, _block_depths) = analyze_loops(&view, &reached, &idom, &alloc);
+    let dom = CfgAnalysis::build(&view, alloc);
+    let (loop_summary, _block_depths) = analyze_loops(&view, &reached, &dom, &alloc);
 
     let mut stands: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
     for i in 0..len {
-        stands.push(i as u32);
+        stands.push(usize_u32(i));
     }
     let mut known_const: Vec<Option<u128>, A> = filled(len, None, &alloc);
     let mut edit_const: Vec<Option<u128>, A> = filled(len, None, &alloc);
     let mut fma_fuse: Vec<Option<[u32; 3]>, A> = filled(len, None, &alloc);
     let mut stats = AegraphStats {
-        insts_before: len as u32,
+        insts_before: usize_u32(len),
         loops: loop_summary,
         ..AegraphStats::default()
     };
@@ -1294,15 +1133,15 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
     let mut mem_known: Vec<(u32, i32, u16, u8, u32), A> = Vec::new_in(alloc);
     let mut mem_saved: Vec<(u32, i32, u16, u8, u32), A> = Vec::new_in(alloc);
 
-    let can_inherit_idom_mem = compute_can_inherit_idom_mem(&view, &reached, &idom, &alloc);
+    let can_inherit_idom_mem = compute_can_inherit_idom_mem(&view, &reached, &dom, &alloc);
 
     // Explicit DFS over the dominator tree with scoped hash-consing and memory-state rollback.
     enum Frame {
         Enter(u32),
         Exit { table_mark: usize, mem_mark: usize },
     }
-    let mut dfs: Vec<Frame, A> = Vec::with_capacity_in(blocks * 2, alloc);
-    if reached[0] {
+    let mut dfs: Vec<Frame, A> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
+    if reached.first().copied().unwrap_or(false) {
         dfs.push(Frame::Enter(0));
     }
 
@@ -1322,7 +1161,7 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                 mem_saved.extend_from_slice(&mem_known);
                 dfs.push(Frame::Exit { table_mark, mem_mark });
                 // Push children in reverse so they visit in forward order.
-                for &child in dom_children[b as usize].iter().rev() {
+                for &child in dom.dom_children(b).iter().rev() {
                     dfs.push(Frame::Enter(child));
                 }
 
@@ -1434,7 +1273,7 @@ fn aegraph_optimize_inner<A: Allocator + Copy>(
                             known_const[inst] = Some(v);
                             if v <= u128::from(u64::MAX) {
                                 let key = ENodeKey {
-                                    op: op_byte(Op::Iconst),
+                                    op: Op::Iconst.to_byte(),
                                     ty: ty.0,
                                     cond: 0,
                                     a: low_u32(v),
@@ -2491,51 +2330,63 @@ pub const fn op_latency_cycles(op: Op) -> u32 {
     }
 }
 
-/// Computes exact SSA liveness and chordal-graph register pressure across `view`.
+/// Computes exact SSA liveness and chordal-graph register pressure across `view` in `O(N log B + E)`
+/// time using a reverse-block monotone interval stack for transitive back-edge extension.
 pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
     alloc: A,
 ) -> SsaRegPlan {
     let len = view.len();
-    if len == 0 {
+    let blocks = view.blocks();
+    if len == 0 || blocks == 0 {
         return SsaRegPlan::default();
     }
 
-    // Approximate conservative SSA intervals `[def, last_use]` per value across layout order,
-    // extending intervals across backward branches so loop-carried values stay live through the loop.
-    let mut last_use = Vec::with_capacity_in(len, alloc);
+    // Pass 1 (`O(N + E)`): compute direct `last_use[v]`, accumulate instruction latency, and
+    // record the maximum backward-edge latch instruction targeting each block header `tb`.
+    let mut last_use: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
     for i in 0..len {
         last_use.push(i);
     }
+    let mut max_latch = filled(blocks, NONE, &alloc);
 
     let mut total_cycles = 0u32;
-    for b in 0..view.blocks() {
-        let range = view.block(Block(b as u32));
+    for b in 0..blocks {
+        let range = view.block(Block(usize_u32(b)));
         for inst in range.start..range.end {
             total_cycles = total_cycles.saturating_add(op_latency_cycles(view.op(inst)));
             each(&view, inst, |item| match item {
                 Item::Value(v) => {
-                    let vi = v as usize;
-                    if vi < len && inst > last_use[vi] {
-                        last_use[vi] = inst;
+                    let vi = u32_ix(v);
+                    if let Some(lu) = last_use.get_mut(vi)
+                        && inst > *lu
+                    {
+                        *lu = inst;
                     }
                 }
                 Item::Edge(edge) => {
                     if let Some((start, count)) = edge.args {
                         for k in 0..count {
-                            let vi = view.extra[start + k] as usize;
-                            if vi < len && inst > last_use[vi] {
-                                last_use[vi] = inst;
+                            if let Some(v) = get_u32(view.extra, start.saturating_add(k)) {
+                                let vi = u32_ix(v);
+                                if let Some(lu) = last_use.get_mut(vi)
+                                    && inst > *lu
+                                {
+                                    *lu = inst;
+                                }
                             }
                         }
                     }
-                    // Back-edge: extend values defined before target header through the latch.
-                    let target_start = view.block(Block(edge.block)).start;
-                    if target_start <= inst {
-                        for v in 0..target_start {
-                            if last_use[v] >= target_start && last_use[v] < inst {
-                                last_use[v] = inst;
+                    let tb = u32_ix(edge.block);
+                    if tb < blocks {
+                        let target_start = view.block(Block(edge.block)).start;
+                        if target_start <= inst {
+                            let inst_u32 = usize_u32(inst);
+                            if let Some(slot) = max_latch.get_mut(tb)
+                                && (*slot == NONE || inst_u32 > *slot)
+                            {
+                                *slot = inst_u32;
                             }
                         }
                     }
@@ -2544,33 +2395,90 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
         }
     }
 
-    // Sweep-line over `[def, last_use]` intervals for peak GPR and FPR chromatic pressure.
-    let mut gpr_delta = filled(len + 1, 0i32, &alloc);
-    let mut fpr_delta = filled(len + 1, 0i32, &alloc);
+    // Pass 2 (`O(N log B)`): sweep blocks from `blocks - 1` down to `0`, maintaining a monotone
+    // stack of disjoint merged back-edge intervals `(header_start, latch_end)` in strictly
+    // descending `header_start` order (`s_0 > s_1 > ...` and `e_{i+1} < s_i`).
+    // Every value `v` in block `b` satisfies `v < block_start[tb]` iff `tb > b`, so binary
+    // searching the active stack applies the exact transitive back-edge extension in `O(log B)`.
+    let mut stack: Vec<(usize, usize), A> = Vec::new_in(alloc);
+    for b in (0..blocks).rev() {
+        if let Some(tb) = b.checked_add(1)
+            && tb < blocks
+        {
+            let ml = get_u32(&max_latch, tb).unwrap_or(NONE);
+            if ml != NONE {
+                let h = view.block(Block(usize_u32(tb))).start;
+                let mut l = u32_ix(ml);
+                while let Some(&(s, e)) = stack.last() {
+                    if s <= l {
+                        if e > l {
+                            l = e;
+                        }
+                        stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+                stack.push((h, l));
+            }
+        }
+        if !stack.is_empty() {
+            let range = view.block(Block(usize_u32(b)));
+            for v in range.start..range.end {
+                let Some(lu) = last_use.get(v).copied() else {
+                    continue;
+                };
+                let idx = stack.partition_point(|&(s, _)| s > lu);
+                if let Some(&(_s, e)) = stack.get(idx)
+                    && e > lu
+                {
+                    set_at(&mut last_use, v, e);
+                }
+            }
+        }
+    }
+
+    // Pass 3 (`O(N)`): sweep-line over `[def, last_use]` intervals for peak GPR and FPR pressure.
+    let mut gpr_delta = filled(len.saturating_add(1), 0i32, &alloc);
+    let mut fpr_delta = filled(len.saturating_add(1), 0i32, &alloc);
     for inst in 0..len {
-        let ty = Ty(view.tys[inst]);
-        if ty == Ty::NONE || last_use[inst] <= inst {
+        let Some(ty_bits) = get_u16(view.tys, inst) else {
+            continue;
+        };
+        let ty = Ty(ty_bits);
+        let Some(lu) = last_use.get(inst).copied() else {
+            continue;
+        };
+        if ty == Ty::NONE || lu <= inst {
             continue;
         }
         if ty.is_float() {
-            fpr_delta[inst] += 1;
-            fpr_delta[last_use[inst]] -= 1;
+            if let Some(d) = fpr_delta.get_mut(inst) {
+                *d = d.saturating_add(1);
+            }
+            if let Some(d) = fpr_delta.get_mut(lu) {
+                *d = d.saturating_sub(1);
+            }
         } else {
-            gpr_delta[inst] += 1;
-            gpr_delta[last_use[inst]] -= 1;
+            if let Some(d) = gpr_delta.get_mut(inst) {
+                *d = d.saturating_add(1);
+            }
+            if let Some(d) = gpr_delta.get_mut(lu) {
+                *d = d.saturating_sub(1);
+            }
         }
     }
 
     let (mut cur_gpr, mut cur_fpr) = (0i32, 0i32);
     let (mut peak_gpr, mut peak_fpr) = (0u16, 0u16);
     for i in 0..len {
-        cur_gpr += gpr_delta[i];
-        cur_fpr += fpr_delta[i];
+        cur_gpr = cur_gpr.saturating_add(gpr_delta.get(i).copied().unwrap_or(0));
+        cur_fpr = cur_fpr.saturating_add(fpr_delta.get(i).copied().unwrap_or(0));
         if cur_gpr > i32::from(peak_gpr) {
-            peak_gpr = cur_gpr.min(i32::from(u16::MAX)) as u16;
+            peak_gpr = u16::try_from(cur_gpr).unwrap_or(u16::MAX);
         }
         if cur_fpr > i32::from(peak_fpr) {
-            peak_fpr = cur_fpr.min(i32::from(u16::MAX)) as u16;
+            peak_fpr = u16::try_from(cur_fpr).unwrap_or(u16::MAX);
         }
     }
 
@@ -2583,24 +2491,116 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     }
 }
 
-/// Returns `true` if block `a` dominates block `b` using the `idom` array.
-#[inline]
-fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
-    if a == b {
-        return true;
-    }
-    let limit = idom.len();
-    for _ in 0..limit {
-        let next = idom[b as usize];
-        if next == a {
-            return true;
+/// Unique natural loop headers (sorted outermost-first by ascending `rpo_num`) with their
+/// deduplicated back-edge latches packed into flat CSR.
+struct HeaderGroupedLoops<A: Allocator> {
+    headers: Vec<u32, A>,
+    latch_off: Vec<u32, A>,
+    latch_data: Vec<u32, A>,
+}
+
+impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
+    fn build(blocks: usize, dom: &CfgAnalysis<A>, alloc: &A) -> Self {
+        let mut latch_deg = filled(blocks, 0u32, alloc);
+        let mut total_back_edges: usize = 0;
+
+        for &b in dom.rpo.iter() {
+            for &to in dom.succs(b) {
+                if dom.dominates(to, b) {
+                    let ti = u32_ix(to);
+                    if let Some(d) = latch_deg.get_mut(ti) {
+                        *d = d.saturating_add(1);
+                    }
+                    total_back_edges = total_back_edges.saturating_add(1);
+                }
+            }
         }
-        if next == NONE || next == b {
-            return false;
+
+        let mut headers: Vec<u32, A> = Vec::new_in(*alloc);
+        if total_back_edges == 0 {
+            let mut latch_off: Vec<u32, A> = Vec::with_capacity_in(1, *alloc);
+            latch_off.push(0);
+            return Self { headers, latch_off, latch_data: Vec::new_in(*alloc) };
         }
-        b = next;
+
+        // Collect unique headers in ascending RPO order (outermost headers strictly before inner).
+        let mut header_slot = filled(blocks, NONE, alloc);
+        for &b in dom.rpo.iter() {
+            let bi = u32_ix(b);
+            if get_u32(&latch_deg, bi).unwrap_or(0) > 0 {
+                set_at(&mut header_slot, bi, usize_u32(headers.len()));
+                headers.push(b);
+            }
+        }
+
+        let n_headers = headers.len();
+        let mut latch_off: Vec<u32, A> = Vec::with_capacity_in(n_headers.saturating_add(1), *alloc);
+        let mut latch_cur: Vec<u32, A> = Vec::with_capacity_in(n_headers, *alloc);
+        let mut acc = 0u32;
+        latch_off.push(0);
+        for &h in headers.iter() {
+            latch_cur.push(acc);
+            acc = acc.saturating_add(get_u32(&latch_deg, u32_ix(h)).unwrap_or(0));
+            latch_off.push(acc);
+        }
+
+        let mut latch_data = filled(total_back_edges, NONE, alloc);
+        for &b in dom.rpo.iter() {
+            for &to in dom.succs(b) {
+                if dom.dominates(to, b) {
+                    let slot = get_u32(&header_slot, u32_ix(to)).unwrap_or(NONE);
+                    if slot != NONE
+                        && let Some(cur) = latch_cur.get_mut(u32_ix(slot))
+                    {
+                        let pos = u32_ix(*cur);
+                        *cur = cur.saturating_add(1);
+                        set_at(&mut latch_data, pos, b);
+                    }
+                }
+            }
+        }
+
+        Self { headers, latch_off, latch_data }
     }
-    false
+
+    #[inline]
+    fn latches(&self, header_idx: usize) -> &[u32] {
+        csr_slice(&self.latch_off, &self.latch_data, header_idx)
+    }
+
+    /// Collects all blocks in the natural loop headed by `header` (union across all `latches`)
+    /// into `body_blocks` in one backward DFS over deduplicated CSR `dom.preds`.
+    fn collect_body(
+        header: u32,
+        latches: &[u32],
+        dom: &CfgAnalysis<A>,
+        in_loop: &mut [bool],
+        work: &mut Vec<u32, A>,
+        body_blocks: &mut Vec<u32, A>,
+    ) {
+        body_blocks.clear();
+        work.clear();
+        set_at(in_loop, u32_ix(header), true);
+        body_blocks.push(header);
+        for &latch in latches {
+            let li = u32_ix(latch);
+            if !in_loop.get(li).copied().unwrap_or(true) {
+                set_at(in_loop, li, true);
+                body_blocks.push(latch);
+                work.push(latch);
+            }
+        }
+        while let Some(cur) = work.pop() {
+            for &p in dom.preds(cur) {
+                let pi = u32_ix(p);
+                if !in_loop.get(pi).copied().unwrap_or(true) {
+                    set_at(in_loop, pi, true);
+                    body_blocks.push(p);
+                    work.push(p);
+                }
+            }
+        }
+    }
 }
 
 /// Returns `true` if `op` is a pure, trap-free arithmetic/logic op safe to hoist out of loops (LICM).
@@ -2662,12 +2662,13 @@ const fn is_licm_pure(op: Op) -> bool {
     )
 }
 
-/// Discovers natural loops, per-block nesting depth, LICM-hoistable pure instructions, and basic
-/// induction variables (`header_param` incremented by a loop-invariant stride on the back-edge).
+/// Discovers natural loops (grouped by unique header), per-block nesting depth, LICM-hoistable
+/// pure instructions, and basic induction variables (`header_param` incremented by a loop-invariant
+/// stride on a back-edge).
 fn analyze_loops<A: Allocator + Copy>(
     view: &View<'_>,
-    reached: &[bool],
-    idom: &[u32],
+    _reached: &[bool],
+    dom: &CfgAnalysis<A>,
     alloc: &A,
 ) -> (LoopSummary, Vec<u32, A>) {
     let blocks = view.blocks();
@@ -2678,75 +2679,53 @@ fn analyze_loops<A: Allocator + Copy>(
         return (summary, block_depth);
     }
 
-    // Build reverse edges and map each instruction -> owning block.
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(*alloc));
+    let loops = HeaderGroupedLoops::build(blocks, dom, alloc);
+    if loops.headers.is_empty() {
+        return (summary, block_depth);
     }
+
     let mut inst_block = filled(len, 0u32, alloc);
-    let mut back_edges: Vec<(u32, u32), A> = Vec::new_in(*alloc);
-
     for b in 0..blocks {
-        let range = view.block(Block(b as u32));
-        for inst in range {
-            inst_block[inst] = b as u32;
+        let b_u32 = usize_u32(b);
+        for inst in view.block(Block(b_u32)) {
+            set_at(&mut inst_block, inst, b_u32);
         }
-        if !reached[b] {
-            continue;
-        }
-        let term = view.terminator(Block(b as u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let to = edge.block as usize;
-                if to < blocks && reached[to] {
-                    preds[to].push(b as u32);
-                    if dominates(idom, edge.block, b as u32) {
-                        back_edges.push((b as u32, edge.block));
-                    }
-                }
-            }
-        });
     }
 
-    // For each natural loop (latch -> header), collect loop body via backward DFS from latch.
+    // For each unique loop header, collect its natural loop body ONCE via backward DFS.
     let mut in_loop = filled(blocks, false, alloc);
     let mut work: Vec<u32, A> = Vec::new_in(*alloc);
     let mut body_blocks: Vec<u32, A> = Vec::new_in(*alloc);
+    let mut iv_param_seen: Vec<bool, A> = Vec::new_in(*alloc);
 
-    for &(latch, header) in &back_edges {
-        summary.natural_loops += 1;
-        body_blocks.clear();
-        work.clear();
-        in_loop[header as usize] = true;
-        body_blocks.push(header);
-        if !in_loop[latch as usize] {
-            in_loop[latch as usize] = true;
-            body_blocks.push(latch);
-            work.push(latch);
-        }
-        while let Some(cur) = work.pop() {
-            for &p in &preds[cur as usize] {
-                if !in_loop[p as usize] {
-                    in_loop[p as usize] = true;
-                    body_blocks.push(p);
-                    work.push(p);
+    for (hi, &header) in loops.headers.iter().enumerate() {
+        let latches = loops.latches(hi);
+        summary.natural_loops = summary.natural_loops.saturating_add(1);
+        HeaderGroupedLoops::collect_body(
+            header,
+            latches,
+            dom,
+            &mut in_loop,
+            &mut work,
+            &mut body_blocks,
+        );
+
+        // Increment nesting depth once per unique natural loop.
+        for &bb in &body_blocks {
+            let bbi = u32_ix(bb);
+            if let Some(d) = block_depth.get_mut(bbi) {
+                *d = d.saturating_add(1);
+                if *d > summary.max_depth {
+                    summary.max_depth = *d;
                 }
             }
         }
 
-        // Increment nesting depth for every block in this natural loop.
-        for &bb in &body_blocks {
-            block_depth[bb as usize] += 1;
-            if block_depth[bb as usize] > summary.max_depth {
-                summary.max_depth = block_depth[bb as usize];
-            }
-        }
-
-        // Detect LICM-hoistable pure instructions inside the loop body (all operands defined outside).
+        // Detect LICM-hoistable pure instructions inside the loop body (all operands outside).
         for &bb in &body_blocks {
             for inst in view.block(Block(bb)) {
                 let op = view.op(inst);
-                if op == Op::Param || Flags(view.flags[inst]).0 != 0 || !is_licm_pure(op) {
+                if op == Op::Param || !inst_flags_zero(view, inst) || !is_licm_pure(op) {
                     continue;
                 }
                 let mut all_invariant = true;
@@ -2754,55 +2733,72 @@ fn analyze_loops<A: Allocator + Copy>(
                 each(view, inst, |item| {
                     if let Item::Value(v) = item {
                         has_value_operand = true;
-                        let def_b = inst_block[v as usize] as usize;
-                        if in_loop[def_b] {
+                        let def_b = get_u32(&inst_block, u32_ix(v)).map(u32_ix).unwrap_or(0);
+                        if in_loop.get(def_b).copied().unwrap_or(false) {
                             all_invariant = false;
                         }
                     }
                 });
                 if has_value_operand && all_invariant {
-                    summary.licm_candidates += 1;
+                    summary.licm_candidates = summary.licm_candidates.saturating_add(1);
                 }
             }
         }
 
-        // Detect basic induction variables: header param `p` whose back-edge argument from `latch`
-        // is `add/sub(p, invariant)` where `invariant` is defined outside the loop (or an iconst).
+        // Detect basic induction variables across the unique latches of `header`.
         let header_params = view.params(Block(header));
-        let latch_term = view.terminator(Block(latch));
-        each(view, latch_term, |item| {
-            if let Item::Edge(edge) = item {
-                if edge.block == header {
-                    if let Some((arg_start, arg_len)) = edge.args {
-                        let n = arg_len.min(header_params.len());
+        let n_params = header_params.len();
+        if n_params > 0 {
+            iv_param_seen.clear();
+            for _ in 0..n_params {
+                iv_param_seen.push(false);
+            }
+            for &latch in latches {
+                let latch_term = view.terminator(Block(latch));
+                each(view, latch_term, |item| {
+                    if let Item::Edge(edge) = item
+                        && edge.block == header
+                        && let Some((arg_start, arg_len)) = edge.args
+                    {
+                        let n = arg_len.min(n_params);
                         for k in 0..n {
-                            let param_v = (header_params.start + k) as u32;
-                            let step_v = view.extra[arg_start + k] as usize;
+                            if iv_param_seen.get(k).copied().unwrap_or(true) {
+                                continue;
+                            }
+                            let param_v = usize_u32(header_params.start.saturating_add(k));
+                            let Some(step_v) =
+                                get_u32(view.extra, arg_start.saturating_add(k)).map(u32_ix)
+                            else {
+                                continue;
+                            };
                             let step_op = view.op(step_v);
-                            if matches!(step_op, Op::Add | Op::Sub) {
-                                let at = view.data[step_v] as usize;
-                                let lhs = view.extra[at];
-                                let rhs = view.extra[at + 1];
+                            if matches!(step_op, Op::Add | Op::Sub)
+                                && let Some(at) = get_u32(view.data, step_v).map(u32_ix)
+                                && let Some((lhs, rhs)) = extra_pair(view, at)
+                            {
                                 let is_inv = |v: u32| -> bool {
-                                    let vi = v as usize;
+                                    let vi = u32_ix(v);
+                                    let def_b = get_u32(&inst_block, vi).map(u32_ix).unwrap_or(0);
                                     matches!(view.op(vi), Op::Iconst | Op::IconstWide)
-                                        || !in_loop[inst_block[vi] as usize]
+                                        || !in_loop.get(def_b).copied().unwrap_or(true)
                                 };
                                 if (lhs == param_v && is_inv(rhs))
                                     || (step_op == Op::Add && rhs == param_v && is_inv(lhs))
                                 {
-                                    summary.induction_vars += 1;
+                                    set_at(&mut iv_param_seen, k, true);
+                                    summary.induction_vars =
+                                        summary.induction_vars.saturating_add(1);
                                 }
                             }
                         }
                     }
-                }
+                });
             }
-        });
+        }
 
-        // Clear loop membership bitset for next back-edge.
+        // Clear loop membership bitset for next unique header.
         for &bb in &body_blocks {
-            in_loop[bb as usize] = false;
+            set_at(&mut in_loop, u32_ix(bb), false);
         }
     }
 
@@ -2831,8 +2827,8 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
 
     let no_jumps = filled(len, NONE, &alloc);
     let reached = reachable(&view, &no_jumps, &alloc);
-    let (idom, _) = compute_dom_tree(&view, &reached, &alloc);
-    let (_loop_summary, block_depths) = analyze_loops(&view, &reached, &idom, &alloc);
+    let dom = CfgAnalysis::build(&view, alloc);
+    let (_loop_summary, block_depths) = analyze_loops(&view, &reached, &dom, &alloc);
 
     // Register headroom factor: full budget when >= 6 GPRs free; scaled down near saturation to
     // prevent over-inlining from causing hot-loop spills.
@@ -3155,7 +3151,7 @@ fn push_unary_inst<A: Allocator + Copy>(
     loc: u32,
 ) -> u32 {
     let idx = usize_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(0);
     func.tys.push(ty.0);
     func.data.push(operand);
@@ -3177,7 +3173,7 @@ fn push_icmp_inst<A: Allocator + Copy>(
     func.extra.push(lhs);
     func.extra.push(rhs);
     let idx = usize_u32(func.ops.len());
-    func.ops.push(op_byte(Op::Icmp));
+    func.ops.push(Op::Icmp.to_byte());
     func.flags.push(0);
     func.tys.push(Ty::I1.0);
     func.data.push(start);
@@ -3201,7 +3197,7 @@ fn push_select_inst<A: Allocator + Copy>(
     func.extra.push(t_val);
     func.extra.push(f_val);
     let idx = usize_u32(func.ops.len());
-    func.ops.push(op_byte(Op::Select));
+    func.ops.push(Op::Select.to_byte());
     func.flags.push(flags);
     func.tys.push(ty.0);
     func.data.push(start);
@@ -3277,7 +3273,7 @@ fn compute_loop_recurrence_params<A: Allocator + Copy>(
     }
     let no_jumps = filled(len, NONE, alloc);
     let reached = reachable(view, &no_jumps, alloc);
-    let (idom, _) = compute_dom_tree(view, &reached, alloc);
+    let dom = CfgAnalysis::build(view, *alloc);
 
     let mut chain: Vec<usize, A> = Vec::with_capacity_in(MAX_CHAIN, *alloc);
     let mut dep: Vec<bool, A> = Vec::with_capacity_in(MAX_CHAIN, *alloc);
@@ -3295,7 +3291,7 @@ fn compute_loop_recurrence_params<A: Allocator + Copy>(
             let header_ix = u32_ix(header);
             if header_ix >= blocks
                 || !reached.get(header_ix).copied().unwrap_or(false)
-                || !dominates(&idom, header, b_u32)
+                || !dom.dominates(header, b_u32)
             {
                 return;
             }
@@ -3321,7 +3317,7 @@ fn compute_loop_recurrence_params<A: Allocator + Copy>(
                         continue;
                     }
                     let ub = get_u32(inst_block, u).unwrap_or(NONE);
-                    if ub == NONE || !dominates(&idom, header, ub) {
+                    if ub == NONE || !dom.dominates(header, ub) {
                         continue;
                     }
                     if chain.iter().any(|&x| x == u) {
@@ -3541,9 +3537,9 @@ fn func_scalar_const<A: Allocator>(func: &Func<A>, val: u32, ty: Ty, bits: u32) 
         return None;
     }
     let op_b = get_u8(&func.ops, vi)?;
-    if op_b == op_byte(Op::Iconst) {
+    if op_b == Op::Iconst.to_byte() {
         Some(iconst_value(get_u32(&func.data, vi)?, bits))
-    } else if op_b == op_byte(Op::IconstWide) {
+    } else if op_b == Op::IconstWide.to_byte() {
         let at = u32_ix(get_u32(&func.data, vi)?);
         let words = u32_ix(ty.const_words());
         let end = at.checked_add(words)?;
@@ -3575,9 +3571,9 @@ impl<A: Allocator> InnerInspect<'_, '_, A> {
             }
             let fi = u32_ix(b_val);
             let op_b = get_u8(&self.func.ops, fi)?;
-            let inner_op = if op_b == op_byte(Op::Sub) {
+            let inner_op = if op_b == Op::Sub.to_byte() {
                 Op::Sub
-            } else if op_b == op_byte(Op::Add) {
+            } else if op_b == Op::Add.to_byte() {
                 Op::Add
             } else {
                 return None;
@@ -3696,7 +3692,7 @@ impl<A: Allocator> InnerInspect<'_, '_, A> {
                 return None;
             }
             let fi = u32_ix(cond_m);
-            if get_u8(&self.func.ops, fi) != Some(op_byte(Op::Icmp))
+            if get_u8(&self.func.ops, fi) != Some(Op::Icmp.to_byte())
                 || get_u8(&self.func.flags, fi) != Some(0)
             {
                 return None;
@@ -3745,7 +3741,7 @@ impl<A: Allocator> InnerInspect<'_, '_, A> {
                 return None;
             }
             let fi = u32_ix(mapped);
-            if get_u8(&self.func.ops, fi) != Some(op_byte(Op::Select))
+            if get_u8(&self.func.ops, fi) != Some(Op::Select.to_byte())
                 || self.func.tys.get(fi).copied().map(Ty) != Some(ty)
                 || Op::Select
                     .info()
@@ -4285,7 +4281,7 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
                                     func.extra.push(mx);
                                     func.extra.push(my);
                                     let icmp_idx = usize_u32(func.ops.len());
-                                    func.ops.push(op_byte(Op::Icmp));
+                                    func.ops.push(Op::Icmp.to_byte());
                                     func.flags.push(0);
                                     func.tys.push(Ty::I1.0);
                                     func.data.push(start);
@@ -5065,7 +5061,7 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
                                             }
                                             let inner_mapped = get_u32(&val_map, ii)?;
                                             if inner_mapped == NONE
-                                                || get_u8(&func.ops, u32_ix(inner_mapped)) != Some(op_byte(Op::Add))
+                                                || get_u8(&func.ops, u32_ix(inner_mapped)) != Some(Op::Add.to_byte())
                                             {
                                                 return None;
                                             }
@@ -5352,7 +5348,7 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
                                     // `x ^ !0 -> not(x)` (enables AArch64 `bic`/`orn`/`eon` fusion).
                                     let src = if cb == Some(mask) { a } else { b_val };
                                     let out_idx = usize_u32(func.ops.len());
-                                    func.ops.push(op_byte(Op::Not));
+                                    func.ops.push(Op::Not.to_byte());
                                     func.flags.push(0);
                                     func.tys.push(ty.0);
                                     func.data.push(src);
@@ -5714,38 +5710,18 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
 
     let no_jumps = filled(len, NONE, &alloc);
     let reached = reachable(&view, &no_jumps, &alloc);
-    let (idom, _) = compute_dom_tree(&view, &reached, &alloc);
-
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut back_edges: Vec<(u32, u32), A> = Vec::new_in(alloc);
-
-    for b in 0..blocks {
-        for inst in view.block(Block(b as u32)) {
-            inst_block[inst] = b as u32;
-        }
-        if !reached[b] {
-            continue;
-        }
-        let term = view.terminator(Block(b as u32));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let to = edge.block as usize;
-                if to < blocks && reached[to] {
-                    preds[to].push(b as u32);
-                    if dominates(&idom, edge.block, b as u32) {
-                        back_edges.push((b as u32, edge.block));
-                    }
-                }
-            }
-        });
-    }
-
-    if back_edges.is_empty() {
+    let dom = CfgAnalysis::build(&view, alloc);
+    let loops = HeaderGroupedLoops::build(blocks, &dom, &alloc);
+    if loops.headers.is_empty() {
         return Ok((view.to_func_in(alloc), 0));
+    }
+
+    let mut inst_block = filled(len, 0u32, &alloc);
+    for b in 0..blocks {
+        let b_u32 = usize_u32(b);
+        for inst in view.block(Block(b_u32)) {
+            set_at(&mut inst_block, inst, b_u32);
+        }
     }
 
     // `hoist_to[inst]` = target preheader block index, or `NONE`.
@@ -5757,59 +5733,90 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     let mut total_hoisted = 0u32;
 
     let mut in_loop = filled(blocks, false, &alloc);
+    let mut in_any_loop = filled(blocks, false, &alloc);
     let mut work: Vec<u32, A> = Vec::new_in(alloc);
     let mut body_blocks: Vec<u32, A> = Vec::new_in(alloc);
 
-    // 1. Mark all blocks inside any natural loop (`in_any_loop`), then hoist expensive 3–4-chunk
-    //    64-bit `Op::IconstWide` constants (e.g. hash multipliers like `0x9e37_79b1_85eb_ca87`)
-    //    out of ALL enclosing loops — including multi-back-edge outer loops where single-preheader
-    //    LICM does not apply — to the nearest dominating non-loop block (`!in_any_loop[target]`).
-    //    Cheap 1–2-inst constants and logical bitmasks stay in place so live ranges are not inflated.
-    let mut in_any_loop = filled(blocks, false, &alloc);
-    for &(latch, header) in &back_edges {
-        body_blocks.clear();
-        work.clear();
-        set_at(&mut in_loop, u32_ix(header), true);
-        body_blocks.push(header);
-        if !in_loop.get(u32_ix(latch)).copied().unwrap_or(false) {
-            set_at(&mut in_loop, u32_ix(latch), true);
-            body_blocks.push(latch);
-            work.push(latch);
-        }
-        while let Some(cur) = work.pop() {
-            if let Some(cur_preds) = preds.get(u32_ix(cur)) {
-                for &p in cur_preds {
-                    if !in_loop.get(u32_ix(p)).copied().unwrap_or(false) {
-                        set_at(&mut in_loop, u32_ix(p), true);
-                        body_blocks.push(p);
-                        work.push(p);
-                    }
-                }
-            }
-        }
+    // 1. Collect each unique natural loop body ONCE (in outermost-first RPO order), marking
+    //    `in_any_loop` and recording candidate `(preheader, body_range)` for valid single-preheader
+    //    loops so Pass 2 never re-runs backward DFS.
+    struct CandidateLoop {
+        preheader: u32,
+        body_start: usize,
+        body_end: usize,
+    }
+    let mut cand_loops: Vec<CandidateLoop, A> = Vec::new_in(alloc);
+    let mut cand_bodies: Vec<u32, A> = Vec::new_in(alloc);
+
+    for (hi, &header) in loops.headers.iter().enumerate() {
+        let latches = loops.latches(hi);
+        HeaderGroupedLoops::collect_body(
+            header,
+            latches,
+            &dom,
+            &mut in_loop,
+            &mut work,
+            &mut body_blocks,
+        );
         for &bb in &body_blocks {
             set_at(&mut in_any_loop, u32_ix(bb), true);
+        }
+
+        // Find unique outside preheader dominating `header` and ending in `Op::Jump`/`Op::Br`
+        // (appearing before `header` in layout order so single-pass emission stays ordered).
+        let mut outside_preds = 0u32;
+        let mut preheader = NONE;
+        for &p in dom.preds(header) {
+            if !in_loop.get(u32_ix(p)).copied().unwrap_or(false) {
+                outside_preds = outside_preds.saturating_add(1);
+                preheader = p;
+            }
+        }
+        let valid_preheader = outside_preds == 1
+            && preheader != NONE
+            && preheader < header
+            && dom.dominates(preheader, header)
+            && matches!(view.op(view.terminator(Block(preheader))), Op::Jump | Op::Br);
+
+        if valid_preheader {
+            // Sort loop blocks in ascending RPO order: every pure SSA def inside the loop
+            // strictly dominates its uses and therefore precedes them in RPO, enabling single-pass
+            // transitive LICM hoisting without a fixed-point loop!
+            body_blocks.sort_unstable_by_key(|&bb| dom.rpo_num(bb));
+            let body_start = cand_bodies.len();
+            cand_bodies.extend_from_slice(body_blocks.as_slice());
+            let body_end = cand_bodies.len();
+            cand_loops.push(CandidateLoop { preheader, body_start, body_end });
+        }
+
+        for &bb in &body_blocks {
             set_at(&mut in_loop, u32_ix(bb), false);
         }
     }
 
+    // 2. Hoist expensive 3-4-chunk 64-bit `Op::IconstWide` constants out of ALL enclosing loops
+    //    to the nearest dominating non-loop block (computed in one `O(B)` RPO pass).
     if !in_any_loop.first().copied().unwrap_or(true) {
+        let mut outer_non_loop = filled(blocks, NONE, &alloc);
+        for &b in dom.rpo.iter() {
+            let bi = u32_ix(b);
+            if !in_any_loop.get(bi).copied().unwrap_or(true) {
+                set_at(&mut outer_non_loop, bi, b);
+            } else if b != 0 {
+                let d = dom.idom(b);
+                if d != NONE {
+                    let t = get_u32(&outer_non_loop, u32_ix(d)).unwrap_or(NONE);
+                    set_at(&mut outer_non_loop, bi, t);
+                }
+            }
+        }
+
         let ptr_bits = view.head.ptr_bits;
         for b in 1..blocks {
             if !in_any_loop.get(b).copied().unwrap_or(false) {
                 continue;
             }
-            let mut target = usize_u32(b);
-            let mut steps = 0usize;
-            while steps < blocks && in_any_loop.get(u32_ix(target)).copied().unwrap_or(false) {
-                let next = get_u32(&idom, u32_ix(target)).unwrap_or(NONE);
-                if next == NONE || next == target {
-                    target = NONE;
-                    break;
-                }
-                target = next;
-                steps += 1;
-            }
+            let target = get_u32(&outer_non_loop, b).unwrap_or(NONE);
             if target == NONE {
                 continue;
             }
@@ -5829,100 +5836,67 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let Some(at) = get_u32(view.data, inst).map(u32_ix) else { continue };
-                let Some(words) = view.extra.get(at..at + 2) else { continue };
+                let Some(words) = view.extra.get(at..at.saturating_add(2)) else { continue };
                 let v64 = low_u64(wide_value(words, 64));
                 if is_expensive_wide_const(v64) {
                     set_at(&mut hoist_to, inst, target);
                     if let Some(list) = hoisted_by_preheader.get_mut(u32_ix(target)) {
                         list.push(inst);
                     }
-                    total_hoisted += 1;
+                    total_hoisted = total_hoisted.saturating_add(1);
                 }
             }
         }
     }
 
-    for &(latch, header) in &back_edges {
-        body_blocks.clear();
-        work.clear();
-        in_loop[header as usize] = true;
-        body_blocks.push(header);
-        if !in_loop[latch as usize] {
-            in_loop[latch as usize] = true;
-            body_blocks.push(latch);
-            work.push(latch);
+    // 3. Single-pass RPO transitive LICM hoisting per candidate natural loop (outermost first).
+    for cand in cand_loops.iter() {
+        let Some(loop_body) = cand_bodies.get(cand.body_start..cand.body_end) else {
+            continue;
+        };
+        let preheader = cand.preheader;
+        for &bb in loop_body {
+            set_at(&mut in_loop, u32_ix(bb), true);
         }
-        while let Some(cur) = work.pop() {
-            for &p in &preds[cur as usize] {
-                if !in_loop[p as usize] {
-                    in_loop[p as usize] = true;
-                    body_blocks.push(p);
-                    work.push(p);
+
+        for &bb in loop_body {
+            for inst in view.block(Block(bb)) {
+                if get_u32(&hoist_to, inst) != Some(NONE) {
+                    continue;
                 }
-            }
-        }
-
-        // Find unique outside preheader dominating `header` and ending in `Op::Jump` (and appearing
-        // before `header` in layout order so single-pass emission stays ordered).
-        let mut outside_preds = 0u32;
-        let mut preheader = NONE;
-        for &p in &preds[header as usize] {
-            if !in_loop[p as usize] {
-                outside_preds += 1;
-                preheader = p;
-            }
-        }
-
-        let valid_preheader = outside_preds == 1
-            && preheader != NONE
-            && preheader < header
-            && dominates(&idom, preheader, header)
-            && matches!(view.op(view.terminator(Block(preheader))), Op::Jump | Op::Br);
-
-        if valid_preheader {
-            // Sort loop blocks in layout order so hoisting preserves def-before-use order.
-            body_blocks.sort_unstable();
-            // Fixed-point mark pure invariant instructions (including transitively invariant ones).
-            let mut progressed = true;
-            while progressed {
-                progressed = false;
-                for &bb in &body_blocks {
-                    for inst in view.block(Block(bb)) {
-                        if hoist_to[inst] != NONE {
-                            continue;
-                        }
-                        let op = view.op(inst);
-                        if op == Op::Param || Flags(view.flags[inst]).0 != 0 || !is_licm_pure(op) {
-                            continue;
-                        }
-                        let mut all_ok = true;
-                        each(&view, inst, |item| {
-                            if let Item::Value(v) = item {
-                                let vi = v as usize;
-                                let def_b = inst_block[vi];
-                                let defined_outside = !in_loop[def_b as usize] && dominates(&idom, def_b, preheader);
-                                let h_blk = hoist_to.get(vi).copied().unwrap_or(NONE);
-                                let already_hoisted_here = h_blk != NONE
-                                    && h_blk <= preheader
-                                    && dominates(&idom, h_blk, preheader);
-                                if !defined_outside && !already_hoisted_here {
-                                    all_ok = false;
-                                }
-                            }
-                        });
-                        if all_ok {
-                            hoist_to[inst] = preheader;
-                            hoisted_by_preheader[preheader as usize].push(inst);
-                            total_hoisted += 1;
-                            progressed = true;
+                let op = view.op(inst);
+                if op == Op::Param || !inst_flags_zero(&view, inst) || !is_licm_pure(op) {
+                    continue;
+                }
+                let mut all_ok = true;
+                each(&view, inst, |item| {
+                    if let Item::Value(v) = item {
+                        let vi = u32_ix(v);
+                        let def_b = get_u32(&inst_block, vi).unwrap_or(NONE);
+                        let defined_outside = def_b != NONE
+                            && !in_loop.get(u32_ix(def_b)).copied().unwrap_or(true)
+                            && dom.dominates(def_b, preheader);
+                        let h_blk = get_u32(&hoist_to, vi).unwrap_or(NONE);
+                        let already_hoisted_here = h_blk != NONE
+                            && h_blk <= preheader
+                            && dom.dominates(h_blk, preheader);
+                        if !defined_outside && !already_hoisted_here {
+                            all_ok = false;
                         }
                     }
+                });
+                if all_ok {
+                    set_at(&mut hoist_to, inst, preheader);
+                    if let Some(list) = hoisted_by_preheader.get_mut(u32_ix(preheader)) {
+                        list.push(inst);
+                    }
+                    total_hoisted = total_hoisted.saturating_add(1);
                 }
             }
         }
 
-        for &bb in &body_blocks {
-            in_loop[bb as usize] = false;
+        for &bb in loop_body {
+            set_at(&mut in_loop, u32_ix(bb), false);
         }
     }
 
@@ -5945,22 +5919,24 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
-        func.block_starts.push(func.ops.len() as u32);
-        func.block_kinds.push(view.block_kinds[b]);
-        let range = view.block(Block(b as u32));
-        let term = range.end - 1;
+        func.block_starts.push(usize_u32(func.ops.len()));
+        func.block_kinds.push(get_u8(view.block_kinds, b).unwrap_or(0));
+        let range = view.block(Block(usize_u32(b)));
+        let term = range.end.saturating_sub(1);
 
         for inst in range.start..term {
-            if hoist_to[inst] != NONE {
+            if get_u32(&hoist_to, inst) != Some(NONE) {
                 continue;
             }
             let mapped = copy_inst_remapped(&view, inst, &val_map, &mut fixups, &mut func);
             set_at(&mut val_map, inst, mapped);
         }
-        // Insert any instructions hoisted into this preheader right before its `Jump` terminator.
-        for &h_inst in &hoisted_by_preheader[b] {
-            let mapped = copy_inst_remapped(&view, h_inst, &val_map, &mut fixups, &mut func);
-            set_at(&mut val_map, h_inst, mapped);
+        // Insert any instructions hoisted into this preheader right before its terminator.
+        if let Some(hoisted) = hoisted_by_preheader.get(b) {
+            for &h_inst in hoisted.iter() {
+                let mapped = copy_inst_remapped(&view, h_inst, &val_map, &mut fixups, &mut func);
+                set_at(&mut val_map, h_inst, mapped);
+            }
         }
         // Emit block terminator.
         let mapped = copy_inst_remapped(&view, term, &val_map, &mut fixups, &mut func);
@@ -5972,24 +5948,24 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     Ok((func, total_hoisted))
 }
 
-/// Runs the iterative SOTA optimization feedback loop:
+/// Runs the core iterative SOTA optimization fixpoint:
 /// `[aegraph (GVN + identities + const-fold)] -> [strength reduction] -> [LICM hoist] ->
-/// [propagate] -> [dead]` up to `max_rounds` until fixed point, then computes chordal-SSA register
-/// pressure and feeds that back into PGO + loop-guided opportunistic JIT inlining decisions.
-pub fn sota_optimize_fixpoint<A: Allocator + Copy>(
+/// [propagate] -> [dead]` up to `max_rounds` until fixed point, without computing discarded
+/// chordal-SSA regalloc or opportunistic inlining plans.
+pub fn sota_optimize_fixpoint_core<A: Allocator + Copy>(
     view: View<'_>,
     budget: RegBudget,
     max_rounds: u32,
-    mut site_pgo_weight: impl FnMut(usize) -> u64,
     alloc: A,
-) -> Result<SotaFeedbackOutput<A>, SimplifyError> {
+) -> Result<(Func<A>, AegraphStats, u32), SimplifyError> {
     let rounds = max_rounds.max(1);
     let mut cur = view.to_func_in(alloc);
-    let mut total_stats = AegraphStats { insts_before: view.len() as u32, ..AegraphStats::default() };
+    let mut total_stats =
+        AegraphStats { insts_before: usize_u32(view.len()), ..AegraphStats::default() };
     let mut rounds_run = 0u32;
 
     for _ in 0..rounds {
-        rounds_run += 1;
+        rounds_run = rounds_run.saturating_add(1);
         let step = aegraph_optimize_inner(cur.view(), budget.hardware_fma, alloc)?;
         let (sr_func, sr_count) = materialize_strength_reduction(step.func.view(), alloc)?;
         let (licm_func, hoisted_count) = if step.stats.loops.natural_loops > 0 {
@@ -5998,13 +5974,16 @@ pub fn sota_optimize_fixpoint<A: Allocator + Copy>(
             (sr_func, 0)
         };
 
-        total_stats.gvn_hits += step.stats.gvn_hits;
-        total_stats.identities_folded += step.stats.identities_folded;
-        total_stats.constants_folded += step.stats.constants_folded;
-        total_stats.strength_reductions += sr_count;
+        total_stats.gvn_hits = total_stats.gvn_hits.saturating_add(step.stats.gvn_hits);
+        total_stats.identities_folded =
+            total_stats.identities_folded.saturating_add(step.stats.identities_folded);
+        total_stats.constants_folded =
+            total_stats.constants_folded.saturating_add(step.stats.constants_folded);
+        total_stats.strength_reductions =
+            total_stats.strength_reductions.saturating_add(sr_count);
         let prev_hoisted = total_stats.loops.licm_candidates;
         total_stats.loops = step.stats.loops;
-        total_stats.loops.licm_candidates = prev_hoisted + hoisted_count;
+        total_stats.loops.licm_candidates = prev_hoisted.saturating_add(hoisted_count);
 
         let mid_changed = step.stats.gvn_hits > 0
             || step.stats.identities_folded > 0
@@ -6026,7 +6005,23 @@ pub fn sota_optimize_fixpoint<A: Allocator + Copy>(
             break;
         }
     }
-    total_stats.insts_after = cur.ops.len() as u32;
+    total_stats.insts_after = usize_u32(cur.ops.len());
+    Ok((cur, total_stats, rounds_run))
+}
+
+/// Runs the iterative SOTA optimization feedback loop:
+/// `[aegraph (GVN + identities + const-fold)] -> [strength reduction] -> [LICM hoist] ->
+/// [propagate] -> [dead]` up to `max_rounds` until fixed point, then computes chordal-SSA register
+/// pressure and feeds that back into PGO + loop-guided opportunistic JIT inlining decisions.
+pub fn sota_optimize_fixpoint<A: Allocator + Copy>(
+    view: View<'_>,
+    budget: RegBudget,
+    max_rounds: u32,
+    mut site_pgo_weight: impl FnMut(usize) -> u64,
+    alloc: A,
+) -> Result<SotaFeedbackOutput<A>, SimplifyError> {
+    let (cur, total_stats, rounds_run) =
+        sota_optimize_fixpoint_core(view, budget, max_rounds, alloc)?;
 
     let reg_plan = plan_ssa_regalloc(cur.view(), budget, alloc);
     let inline_sites = plan_opportunistic_inlining(
@@ -10389,5 +10384,452 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Reference uncapped backward-BFS oracle for `can_inherit_idom_mem`:
+    /// exact semantics with zero visit limit, used for differential testing against Sreedhar-Gao
+    /// DJ-graph `IDF^+(W)`.
+    fn ref_can_inherit_idom_mem(view: &View<'_>, reached: &[bool], dom: &CfgAnalysis<TestHeap>) -> Vec<bool, TestHeap> {
+        let alloc = TestHeap;
+        let blocks = view.blocks();
+        let mut writes_mem = filled(blocks, false, &alloc);
+        for blk in 0..blocks {
+            if !reached[blk] {
+                continue;
+            }
+            let term_op = view.op(view.terminator(Block(usize_u32(blk))));
+            if matches!(term_op, Op::Trap | Op::Unreachable) {
+                continue;
+            }
+            for inst in view.block(Block(usize_u32(blk))) {
+                let op = view.op(inst);
+                let flags = Flags(get_u8(view.flags, inst).unwrap_or(0));
+                if inst_writes_mem(op, flags) {
+                    writes_mem[blk] = true;
+                    break;
+                }
+            }
+        }
+
+        let mut out = filled(blocks, false, &alloc);
+        for b in 1..blocks {
+            if !reached[b] {
+                continue;
+            }
+            let b_u32 = usize_u32(b);
+            let d = dom.idom(b_u32);
+            if d == NONE || dom.preds(b_u32).is_empty() {
+                continue;
+            }
+            let mut seen = filled(blocks, false, &alloc);
+            let mut work: Vec<u32, TestHeap> = Vec::new_in(alloc);
+            for &p in dom.preds(b_u32) {
+                if p != d && !seen[u32_ix(p)] {
+                    seen[u32_ix(p)] = true;
+                    work.push(p);
+                }
+            }
+            let mut write_free = true;
+            while let Some(u) = work.pop() {
+                let ui = u32_ix(u);
+                if writes_mem[ui] {
+                    write_free = false;
+                    break;
+                }
+                for &q in dom.preds(u) {
+                    if q != d && !seen[u32_ix(q)] {
+                        seen[u32_ix(q)] = true;
+                        work.push(q);
+                    }
+                }
+            }
+            out[b] = write_free;
+        }
+        out
+    }
+
+    /// Reference `O(E_back * N)` `plan_ssa_regalloc` oracle matching the original quadratic scan.
+    fn ref_plan_ssa_regalloc(view: View<'_>, budget: RegBudget) -> SsaRegPlan {
+        let alloc = TestHeap;
+        let len = view.len();
+        if len == 0 {
+            return SsaRegPlan::default();
+        }
+        let mut last_use: Vec<usize, TestHeap> = Vec::with_capacity_in(len, alloc);
+        for i in 0..len {
+            last_use.push(i);
+        }
+        let mut total_cycles = 0u32;
+        for b in 0..view.blocks() {
+            let range = view.block(Block(usize_u32(b)));
+            for inst in range.start..range.end {
+                total_cycles = total_cycles.saturating_add(op_latency_cycles(view.op(inst)));
+                each(&view, inst, |item| match item {
+                    Item::Value(v) => {
+                        let vi = u32_ix(v);
+                        if vi < len && inst > last_use[vi] {
+                            last_use[vi] = inst;
+                        }
+                    }
+                    Item::Edge(edge) => {
+                        if let Some((start, count)) = edge.args {
+                            for k in 0..count {
+                                let vi = u32_ix(view.extra[start + k]);
+                                if vi < len && inst > last_use[vi] {
+                                    last_use[vi] = inst;
+                                }
+                            }
+                        }
+                        let target_start = view.block(Block(edge.block)).start;
+                        if target_start <= inst {
+                            for v in 0..target_start {
+                                if last_use[v] >= target_start && last_use[v] < inst {
+                                    last_use[v] = inst;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        let mut gpr_delta = filled(len + 1, 0i32, &alloc);
+        let mut fpr_delta = filled(len + 1, 0i32, &alloc);
+        for inst in 0..len {
+            let ty = Ty(view.tys[inst]);
+            if ty == Ty::NONE || last_use[inst] <= inst {
+                continue;
+            }
+            if ty.is_float() {
+                fpr_delta[inst] += 1;
+                fpr_delta[last_use[inst]] -= 1;
+            } else {
+                gpr_delta[inst] += 1;
+                gpr_delta[last_use[inst]] -= 1;
+            }
+        }
+        let (mut cur_gpr, mut cur_fpr) = (0i32, 0i32);
+        let (mut peak_gpr, mut peak_fpr) = (0u16, 0u16);
+        for i in 0..len {
+            cur_gpr += gpr_delta[i];
+            cur_fpr += fpr_delta[i];
+            if cur_gpr > i32::from(peak_gpr) {
+                peak_gpr = u16::try_from(cur_gpr).unwrap_or(u16::MAX);
+            }
+            if cur_fpr > i32::from(peak_fpr) {
+                peak_fpr = u16::try_from(cur_fpr).unwrap_or(u16::MAX);
+            }
+        }
+        SsaRegPlan {
+            peak_gprs: peak_gpr,
+            peak_fprs: peak_fpr,
+            estimated_gpr_spills: peak_gpr.saturating_sub(budget.gprs),
+            estimated_fpr_spills: peak_fpr.saturating_sub(budget.fprs),
+            estimated_cycles: total_cycles,
+        }
+    }
+
+    #[test]
+    fn dj_graph_idf_matches_exact_backward_bfs_oracle_across_cfgs() {
+        // Build a rich 10-block CFG combining:
+        // - Nested diamonds + multi-hop transitive IDF chain (b1 -> b3 -> b4 -> b6 -> b7)
+        // - Self-loop / multi-block loop (b3 -> b4 -> b3)
+        // - Irreducible-like cross-edges (b2 -> b5, b4 -> b5, b5 -> b7)
+        // - Dead-end trap block (b8)
+        // Exhaustively test EVERY subset of writing blocks (`write_mask` across 0..512)!
+        let alloc = TestHeap;
+        for write_mask in 0u32..512u32 {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let blks = [(); 10].map(|_| b.create_block(BlockKind::Normal));
+            let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] = blks;
+
+            b.begin(b0);
+            let ptr = b.param(Ty::PTR);
+            let x = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let one = b.iconst(Ty::I64, 1);
+            let c0 = b.icmp(IntCond::Eq, x, zero);
+            if (write_mask & (1 << 0)) != 0 {
+                b.store(Flags::NONE, x, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            b.br(Flags::NONE, c0, (b1, &[]), (b2, &[]));
+
+            // b1 -> b3 or b8 (trap)
+            b.begin(b1);
+            if (write_mask & (1 << 1)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let c1 = b.icmp(IntCond::Ult, x, one);
+            b.br(Flags::NONE, c1, (b3, &[]), (b8, &[]));
+
+            // b2 -> b3 or b5
+            b.begin(b2);
+            if (write_mask & (1 << 2)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let c2 = b.icmp(IntCond::Ugt, x, one);
+            b.br(Flags::NONE, c2, (b3, &[]), (b5, &[]));
+
+            // b3 (join of b1, b2, b4) -> b4 or b6
+            b.begin(b3);
+            if (write_mask & (1 << 3)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let c3 = b.icmp(IntCond::Ne, x, zero);
+            b.br(Flags::NONE, c3, (b4, &[]), (b6, &[]));
+
+            // b4 -> b3 (back-edge) or b5 (cross-edge)
+            b.begin(b4);
+            if (write_mask & (1 << 4)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let c4 = b.icmp(IntCond::Eq, x, one);
+            b.br(Flags::NONE, c4, (b3, &[]), (b5, &[]));
+
+            // b5 (join of b2, b4, self-loop b5) -> b5 or b7
+            b.begin(b5);
+            if (write_mask & (1 << 5)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let c5 = b.icmp(IntCond::Ult, x, one);
+            b.br(Flags::NONE, c5, (b5, &[]), (b7, &[]));
+
+            // b6 (sole pred b3) -> b7 or b9
+            b.begin(b6);
+            if (write_mask & (1 << 6)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let c6 = b.icmp(IntCond::Ugt, x, zero);
+            b.br(Flags::NONE, c6, (b7, &[]), (b9, &[]));
+
+            // b7 (join of b5, b6) -> b9
+            b.begin(b7);
+            if (write_mask & (1 << 7)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            b.jump((b9, &[]));
+
+            // b8: dead-end trap block that may also contain a store before trapping
+            b.begin(b8);
+            if (write_mask & (1 << 8)) != 0 {
+                b.store(Flags::NONE, one, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            b.trap(1);
+
+            // b9: final exit join
+            b.begin(b9);
+            b.ret(&[x]);
+
+            let f = b.finish_checked().unwrap();
+            let v = f.view();
+            let no_jumps = filled(v.len(), NONE, &alloc);
+            let reached = reachable(&v, &no_jumps, &alloc);
+            let dom = CfgAnalysis::build(&v, alloc);
+
+            // Verify O(1) `dom.dominates` against `idom`-walk oracle on all block pairs.
+            for a in 0..v.blocks() {
+                for c in 0..v.blocks() {
+                    let mut cur = usize_u32(c);
+                    let mut expected_dom = cur == usize_u32(a);
+                    for _ in 0..v.blocks() {
+                        if expected_dom {
+                            break;
+                        }
+                        let next = dom.idom(cur);
+                        if next == NONE || next == cur {
+                            break;
+                        }
+                        cur = next;
+                        if cur == usize_u32(a) {
+                            expected_dom = true;
+                        }
+                    }
+                    assert_eq!(
+                        dom.dominates(usize_u32(a), usize_u32(c)),
+                        expected_dom,
+                        "DomTree::dominates({a}, {c}) mismatch for mask={write_mask:#x}"
+                    );
+                }
+            }
+
+            let fast = compute_can_inherit_idom_mem(&v, &reached, &dom, &alloc);
+            let exact = ref_can_inherit_idom_mem(&v, &reached, &dom);
+            assert_eq!(
+                fast.as_slice(),
+                exact.as_slice(),
+                "Sreedhar-Gao IDF^+ disagreed with exact backward BFS oracle at write_mask={write_mask:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn dom_tree_and_passes_handle_256_way_switch_mega_cfg_linearly() {
+        // Regex-automata-style mega-CFG: 64 states, each with a 256-way byte-dispatch `Op::Switch`
+        // having massive duplicate parallel targets and multi-back-edge cycles back to headers.
+        // Previously triggered O(B * E) blowup in `compute_can_inherit_idom_mem`, O(E_back * N)
+        // in `plan_ssa_regalloc`, and O(E_back * (V + E)) in `analyze_loops`/`hoist_loop_invariants`.
+        const STATES: usize = 64;
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let mut states: Vec<Block, TestHeap> = Vec::with_capacity_in(STATES, alloc);
+        for _ in 0..STATES {
+            states.push(b.create_block(BlockKind::Normal));
+        }
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let n = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let one = b.iconst(Ty::I64, 1);
+        let mask_ff = b.iconst(Ty::I64, 0xff);
+        let inv_k = b.iconst(Ty::I64, 17);
+        b.jump((states[0], &[n, z]));
+
+        for s in 0..STATES {
+            b.begin(states[s]);
+            let rem = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let rem1 = b.binary(Op::Sub, Flags::NONE, rem, one);
+            let inv_val = b.binary(Op::Add, Flags::NONE, inv_k, one);
+            let acc1 = b.binary(Op::Add, Flags::NONE, acc, inv_val);
+            if s % 16 == 7 {
+                // Sprinkle memory writes in a subset of DFA states to stress IDF^+ propagation.
+                b.store(Flags::NONE, acc1, ptr, 0, crate::builder::MemAttrs::aligned(3));
+            }
+            let byte = b.binary(Op::And, Flags::NONE, acc1, mask_ff);
+            let next_a = states[(s + 1) % STATES];
+            let next_b = states[s / 2];
+            let args_next: [crate::Value; 2] = [rem1, acc1];
+            let args_exit: [crate::Value; 1] = [acc1];
+            let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> =
+                Vec::with_capacity_in(256, alloc);
+            for c in 0u128..256u128 {
+                let target = if c == 0 {
+                    (exit, args_exit.as_slice())
+                } else if c < 128 {
+                    (next_a, args_next.as_slice())
+                } else {
+                    (next_b, args_next.as_slice())
+                };
+                cases.push((c, target));
+            }
+            b.switch(byte, (exit, &[acc1]), cases.as_slice());
+        }
+
+        b.begin(exit);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        let func = b.finish_checked().unwrap();
+        let v = func.view();
+        let no_jumps = filled(v.len(), NONE, &alloc);
+        let reached = reachable(&v, &no_jumps, &alloc);
+        let dom = CfgAnalysis::build(&v, alloc);
+
+        // Verify edge deduplication: each state has at most 3 unique successors (exit, next_a, next_b),
+        // NOT 257 duplicate switch edges!
+        for s in 0..STATES {
+            let si = states[s].0;
+            assert!(
+                dom.succs(si).len() <= 3,
+                "expected deduplicated CSR succs <= 3 for 256-way switch state {s}, got {}",
+                dom.succs(si).len()
+            );
+        }
+
+        // Verify exact Sreedhar-Gao IDF^+ equivalence against uncapped backward BFS oracle.
+        let fast_mem = compute_can_inherit_idom_mem(&v, &reached, &dom, &alloc);
+        let exact_mem = ref_can_inherit_idom_mem(&v, &reached, &dom);
+        assert_eq!(fast_mem.as_slice(), exact_mem.as_slice());
+
+        // Verify O(N log B) `plan_ssa_regalloc` matches exact reference oracle.
+        let fast_ra = plan_ssa_regalloc(v, RegBudget::AARCH64, alloc);
+        let ref_ra = ref_plan_ssa_regalloc(v, RegBudget::AARCH64);
+        assert_eq!(fast_ra, ref_ra);
+
+        // Verify `sota_optimize_fixpoint_core` runs cleanly and verifies on the 256-way mega-CFG.
+        let (opt_func, stats, rounds) =
+            sota_optimize_fixpoint_core(v, RegBudget::AARCH64, 2, alloc).unwrap();
+        verify(opt_func.view()).unwrap();
+        assert!(rounds >= 1);
+        assert!(stats.loops.natural_loops >= 1);
+    }
+
+    #[test]
+    fn plan_ssa_regalloc_matches_reference_oracle_on_overlapping_and_nested_loops() {
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::F64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let [entry, outer, mid, inner, tail, exit] =
+            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let fx = b.param(Ty::F64);
+        let c1 = b.iconst(Ty::I64, 1);
+        let c2 = b.iconst(Ty::I64, 2);
+        let f1 = b.binary(Op::Fadd, Flags::NONE, fx, fx);
+        let live_outer = b.binary(Op::Add, Flags::NONE, n, c1);
+        b.jump((outer, &[n, c2]));
+
+        b.begin(outer);
+        let oi = b.param(Ty::I64);
+        let oa = b.param(Ty::I64);
+        let live_mid = b.binary(Op::Add, Flags::NONE, oi, live_outer);
+        let f2 = b.binary(Op::Fmul, Flags::NONE, f1, fx);
+        b.jump((mid, &[oi, oa]));
+
+        b.begin(mid);
+        let mi = b.param(Ty::I64);
+        let ma = b.param(Ty::I64);
+        let ma2 = b.binary(Op::Add, Flags::NONE, ma, live_mid);
+        b.jump((inner, &[mi, ma2]));
+
+        b.begin(inner);
+        let ii = b.param(Ty::I64);
+        let ia = b.param(Ty::I64);
+        let ii2 = b.binary(Op::Sub, Flags::NONE, ii, c1);
+        let ia2 = b.binary(Op::Xor, Flags::NONE, ia, c2);
+        let f3 = b.binary(Op::Fadd, Flags::NONE, f2, f1);
+        let _sink = b.binary(Op::Fsub, Flags::NONE, f3, fx);
+        let cond_in = b.icmp(IntCond::Ugt, ii2, c1);
+        b.br(Flags::NONE, cond_in, (inner, &[ii2, ia2]), (tail, &[ii2, ia2]));
+
+        b.begin(tail);
+        let ti = b.param(Ty::I64);
+        let ta = b.param(Ty::I64);
+        let cond_out = b.icmp(IntCond::Ugt, ti, c2);
+        b.br(Flags::NONE, cond_out, (outer, &[ti, ta]), (exit, &[ta]));
+
+        b.begin(exit);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+
+        let func = b.finish_checked().unwrap();
+        let fast = plan_ssa_regalloc(func.view(), RegBudget::AARCH64, alloc);
+        let oracle = ref_plan_ssa_regalloc(func.view(), RegBudget::AARCH64);
+        assert_eq!(fast, oracle);
     }
 }

@@ -37,25 +37,60 @@
 //! step of the parent's own work keeps its bound (the start, a write of answers, the grace
 //! after a forwarded SIGTERM). The span it runs in says so: [`PROGRAM_SPAN`].
 
+use core::cell::RefCell;
 use core::fmt;
+use core::num::{NonZeroU32, NonZeroUsize};
+use core::time::Duration;
 
-use blaze_launch::grants::{self, GrantsError, MOST_BYTES};
-use blaze_ladder::code_records::Builder;
+use blaze_cas::Key as CasKey;
+use blaze_cas::plain::{Lent, LentError, Namespace};
+use blaze_code::record::{CodeView, Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
+use blaze_core::Driver;
+use blaze_emit::{Isa, Os};
+use blaze_hash::ByHash;
+use blaze_ids::{ContentId, Hasher};
+use blaze_keyed::kind::ReservedTag;
+use blaze_ladder::body_ids::{BodyIds, Form};
+use blaze_ladder::code_records::{
+    Builder, Callee, CodeKey, CodeStore, EntryError, ForeignStatic, InstanceNames, TierName,
+    emit_code_record_for_machine, export_machine,
+};
+use blaze_ladder::front2::builtins_shim::Routines;
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, built_lir_cache_key, prepare_built_lir_in_place};
+use blaze_ladder::run::make_one::{BuiltCallee, BuiltForeignStatic, BuiltLir};
 use blaze_ladder::run::special::EntryForm;
-use blaze_own::Vec;
+use blaze_launch::Slot;
+use blaze_launch::grants::{self, GrantsError, MOST_BYTES};
+use blaze_launch::wire::run::Symbol as WireSymbol;
+use blaze_launch::wire::tier_up::{
+    MAX_INFLIGHT_TIERUP, TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame,
+};
+use blaze_launch::wire::{LONGEST_FRAME, RecordId, split};
+use blaze_mem::{Arena, ArenaLocal};
+use blaze_own::{AVec, Alloc, Vec};
+use blaze_screen::{Step, Watch};
+use blaze_typeck::ItemKey;
 use bstd::Cx;
+use bstd::Deadline;
 use bstd::env::VarName;
 use bstd::io::Missing;
 use bstd::mem::Frame;
 use bstd::path::Path;
+use bstd::procs::{
+    ChannelError, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
+    RunFault, RunSpec, RunStep, Spawner, Started, Streams, Waited, Write, whole_messages,
+};
+use bstd::sync::chan::{OwnedChan, RecvError, owned as owned_chan};
 
+use crate::boot_image::{FLAG_SOTA_PROMOTED, SotaOverride};
 use crate::code_store::HomeCodeStore;
 use crate::host_grants::{HostGrantError, host_grant};
 use crate::program::Launch;
 use crate::run_bytes::{Chosen, Delivery};
-use crate::run_loop::{self, LoopError};
-use crate::run_parent::{self, Front, Lazy, Needs, ParentError, RECORDS, RecordsDir};
+use crate::run_loop::{self, Bounds, LoopError, Ran};
+use crate::run_parent::{self, Front, Lazy, Needs, ParentError, Publication, RECORDS, RecordsDir, Resolve, WireOut, status_of, wire_out};
 use crate::start_list;
+use crate::store::plain_place::StoreAlloc;
 
 /// Sans-IO decision for whether a finished `blaze run` should unlink its `.telem` and `.meta`
 /// files immediately on child exit.
@@ -250,6 +285,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     let toolchain = builder.toolchain;
+    let machine = export_machine(builder.isa);
+    let producer_id = builder.producer.id().0;
+    let tier_arena = Arena::new(bstd::mem::Tag::Other);
+    let front = TierUpFront::new(front, machine, producer_id, alloc);
     let mut codes = HomeCodeStore::new(lent);
     // THE SEAM LINE: how the records reach the program (run_bytes.rs `Delivery`; `Inline` sends
     // them over descriptor 3 and files none).
@@ -262,7 +301,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut listed = run_parent::ListHeld::None;
     let list = match held.map(|bytes| start_list::read(bytes, alloc)) {
         None => None,
-        Some(Ok(view)) => Some(view.under(&today.certificate)),
+        Some(Ok(view)) => {
+            // Seed pure `(CodeKey -> RecordId)` hash-skip memo before pre-placement/lazy resolution.
+            for (key, record) in view.content_record_ids() {
+                lazy.seed_key_record(key, record);
+            }
+            Some(view.under(&today.certificate))
+        }
         Some(Err(why)) => {
             listed = run_parent::ListHeld::Unread(why);
             run_parent::Resolve::watch(&lazy).see(blaze_screen::Step::Says);
@@ -271,8 +316,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
     };
     let mut needs = Needs::new(alloc);
-    let mut ahead = std::vec::Vec::new_in(alloc);
+    let mut ahead = wire_out(alloc);
     let mut placed = Vec::new_in(alloc);
+    let boot_geom = crate::boot_image::Geometry::for_host().ok();
+    let mut boot_image_path: Option<bstd::mem::String<&Frame>> = None;
+    let mut boot_image_keys: Vec<(blaze_ids::ContentId, blaze_cas::Key, blaze_cas::Key), _> = Vec::new_in(alloc);
+    let mut loaded_sota_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
     // The native library first: before any `Declare` (the child hands the entry over only once
     // it has loaded it).
     if let Some(send) = native {
@@ -281,15 +330,91 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let head = match list {
         Some(start_list::Held::Today(rows)) => {
             listed = run_parent::ListHeld::Today;
-            run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
+            let today_head = rows.head();
+            let mut hit = false;
+            if native.is_none()
+                && today_head.line.form != EntryForm::Comptime
+                && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
+            {
+                let img_key = crate::boot_image::ImageKey::full(&today.certificate, today_head, held_bytes, geom, builder.isa);
+                let name_buf = img_key.file_name();
+                if let Ok(name) = core::str::from_utf8(&name_buf)
+                    && let Ok(Some((ptr, rec, img_bytes))) = crate::boot_image::find_and_materialize(cx, &folder, lent, img_key)
+                    && let Ok(view) = crate::boot_image::ImageView::read(img_bytes)
+                    && view.header.entry_symbol == today_head.line.symbol.0
+                    && view.header.geometry == geom
+                {
+                    placed.extend(rows.groups());
+                    if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                        record_loaded_sota_symbols(&view, placed.as_slice(), &mut loaded_sota_symbols, alloc);
+                    }
+                    needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
+                    lazy.note_boot_image_loaded(placed.as_slice());
+                    boot_image_keys.push((img_key.root_id(), ptr, rec));
+                    boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                    hit = true;
+                }
+            }
+            if hit {
+                today_head
+            } else {
+                placed.clear();
+                run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
+            }
         }
         // Another certificate's list: always derive today's fresh `StartHead` from `lazy.head()`,
         // and pre-place ONLY groups whose code content key is proven closed under today's
         // `closed_crates_digest` (zero workspace items in code, args, reads, declared, or positions).
+        // Enable `Codes::Pooled` during delta prewarm so invalidated workspace items compile ahead
+        // of child first-call, then drain `prefetched` and return to `Codes::Serial` before `run_loop`.
         Some(start_list::Held::Other(symbols)) => {
             listed = run_parent::ListHeld::Other;
+            lazy.make_by(run_parent::Codes::Pooled);
             let closed = lazy.verified_closed_contents(alloc);
-            run_parent::ahead_of_closed(symbols, &closed, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
+            let mut hit_head = None;
+            if native.is_none()
+                && !closed.is_empty()
+                && let Some(geom) = boot_geom
+            {
+                let closed_groups = crate::boot_image::filter_standing_groups(symbols.closed_groups(&closed), alloc);
+                if !closed_groups.is_empty() {
+                    let fresh_head = lazy.head().map_err(OwnError::Parent)?;
+                    if fresh_head.line.form != EntryForm::Comptime {
+                        let closed_key = crate::boot_image::ImageKey::closed_prefix(
+                            closed_crates_digest,
+                            fresh_head,
+                            closed_groups.as_slice(),
+                            geom,
+                            builder.isa,
+                        );
+                        let name_buf = closed_key.file_name();
+                        if let Ok(name) = core::str::from_utf8(&name_buf)
+                            && let Ok(Some((ptr, rec, img_bytes))) = crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key)
+                            && let Ok(view) = crate::boot_image::ImageView::read(img_bytes)
+                            && view.header.entry_symbol == fresh_head.line.symbol.0
+                            && view.header.geometry == geom
+                        {
+                            if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                                record_loaded_sota_symbols(&view, closed_groups.as_slice(), &mut loaded_sota_symbols, alloc);
+                            }
+                            needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
+                            placed.extend_from_slice(closed_groups.as_slice());
+                            lazy.note_boot_image_loaded(placed.as_slice());
+                            boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                            boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                            let _ = lazy.prewarm_start_list(symbols, placed.as_slice());
+                            hit_head = Some(fresh_head);
+                        }
+                    }
+                }
+            }
+            let other_head = match hit_head {
+                Some(h) => h,
+                None => run_parent::ahead_of_closed(symbols, &closed, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?,
+            };
+            let _ = lazy.complete_prefetched();
+            lazy.make_by(run_parent::Codes::Serial);
+            other_head
         }
         None => run_parent::ahead_of(None, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?,
     };
@@ -310,9 +435,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut granted = [0u8; MOST_BYTES];
     let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
     start_env(env.each(), store.as_str(), entry.as_str(), line.form, launch.grants, &mut granted, frame, &mut vars)?;
-    // `launch_env` left out any `BLAZE_LAUNCH_NATIVE` of the command's own: the parent's word.
+    // `launch_env` left out any `BLAZE_LAUNCH_NATIVE` / `BLAZE_LAUNCH_IMAGE` of the command's own.
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
+    }
+    if let Some(ref path) = boot_image_path {
+        vars.push(("BLAZE_LAUNCH_IMAGE", path.as_str()));
     }
     // Live shared-memory telemetry ring (non-comptime, opt-out via `BLAZE_NO_TELEMETRY=1`);
     // opening the Explore web page is opt-in via `blaze run --open`.
@@ -371,9 +499,38 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let arg0 = overrides.arg0.unwrap_or(package);
     let started = run_loop::Launch { launcher: launcher_path, arg0, args: launch.args, env: &vars, dir: WORKING_DIR };
     // 5. The loop, in the span that names its one exempt wait; today's list placed first.
+    // Non-comptime runs opt into background SOTA tier-up (`TierUpDown::Enable` appended after
+    // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
+    let mut promoted_sota: ByHash<[u8; 32], SotaPromoted<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+    let mut sota_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let ran = {
         let cx = cx.span(PROGRAM_SPAN);
-        run_loop::run_program(&cx, &spawner, &started, &mut needs, &mut lazy, &ahead, alloc)
+        if line.form == EntryForm::Comptime {
+            run_loop::run_program(&cx, &spawner, &started, &mut needs, &mut lazy, &ahead, alloc)
+        } else {
+            let mut enable_buf: AVec<'_, u8> = Vec::new_in(alloc);
+            let max_inflight = u32::try_from(MAX_INFLIGHT_TIERUP).unwrap_or(u32::MAX);
+            let enable_msg = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight };
+            if enable_msg.encode(0, &mut enable_buf).is_ok() {
+                ahead.extend_from_slice(enable_buf.as_slice());
+            }
+            run_program_tiered(
+                &cx,
+                &spawner,
+                &started,
+                &mut needs,
+                &mut lazy,
+                &ahead,
+                lent,
+                builder.isa,
+                machine,
+                &tier_arena,
+                &loaded_sota_symbols,
+                &mut promoted_sota,
+                &mut sota_cas_keys,
+                alloc,
+            )
+        }
     };
     let tally = lazy.tally();
     let start_tally = needs.start_tally(lazy.built(), listed);
@@ -465,13 +622,179 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         };
         crate::run_fault::report(fault, &mut lazy, record)
     });
-    // The walk is over: what the code store served and made is final (the program root's half).
+    // Encode this run's start list before dropping `lazy` so we can build & persist both the
+    // full `Held::Today` and `Closed` prefix `WarmBootImage`s while `lazy.image_sources()` is live.
+    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let encoded_list = needs.first().encode(&today.certificate, head, &mut bytes).map_err(start_list::ListError::Cap);
     let verified = lazy.take_verified();
+    if ran.is_ok()
+        && native.is_none()
+        && line.form != EntryForm::Comptime
+        && encoded_list.is_ok()
+        && let Some(geom) = boot_geom
+    {
+        let (img_front, img_store) = lazy.image_sources();
+        let mut sota_overrides: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+        for (&sym, &prom) in promoted_sota.iter() {
+            sota_overrides.insert(sym, SotaOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values: &[] });
+        }
+        for group in needs.first().groups() {
+            let sym = group.code.symbol.0;
+            if sota_overrides.contains_key(&sym) {
+                continue;
+            }
+            let ptr = sota_ptr_key(sym, group.code.key.0.0, builder.isa, machine.features);
+            if let Ok(Some((ptr, rec, sota_bytes))) = load_sota_cas(lent, ptr)
+                && CodeView::read(sota_bytes).is_ok_and(|view| view.positions() == 0)
+            {
+                sota_cas_keys.push((ptr, rec));
+                sota_overrides.insert(
+                    sym,
+                    SotaOverride {
+                        record_id: blaze_blake3::hash(sota_bytes),
+                        code_bytes: sota_bytes,
+                        values: &[],
+                    },
+                );
+            }
+        }
+        let has_sota = !sota_overrides.is_empty();
+        let sota_arg = has_sota.then_some(&sota_overrides);
+        let newly_promoted = !promoted_sota.is_empty();
+        // 1. Full `Held::Today` warm-boot image (preferring SOTA records over -O0 when available).
+        let full_key = crate::boot_image::ImageKey::full(&today.certificate, head, bytes.as_slice(), geom, builder.isa);
+        match crate::boot_image::load_cas(lent, full_key) {
+            Ok(Some((ptr, rec, existing))) => {
+                let existing_has_sota = crate::boot_image::ImageView::read(existing)
+                    .is_ok_and(|view| (view.header.flags & FLAG_SOTA_PROMOTED) != 0);
+                if has_sota && (!existing_has_sota || newly_promoted) {
+                    let mut img_buf = Vec::new_in(alloc);
+                    if let Ok(true) = crate::boot_image::build_from_groups_with_sota(
+                        head,
+                        needs.first().groups(),
+                        img_front,
+                        img_store,
+                        sota_arg,
+                        geom,
+                        false,
+                        alloc,
+                        &mut img_buf,
+                    ) && let Ok((new_ptr, new_rec)) = crate::boot_image::save_cas(lent, full_key, img_buf.as_slice())
+                        && crate::boot_image::materialize_file_replace(cx, &folder, full_key, img_buf.as_slice()).is_ok()
+                    {
+                        boot_image_keys.push((full_key.root_id(), new_ptr, new_rec));
+                    } else if crate::boot_image::materialize_file(cx, &folder, full_key, existing).is_ok() {
+                        boot_image_keys.push((full_key.root_id(), ptr, rec));
+                    }
+                } else if crate::boot_image::materialize_file(cx, &folder, full_key, existing).is_ok() {
+                    boot_image_keys.push((full_key.root_id(), ptr, rec));
+                }
+            }
+            Ok(None) => {
+                let mut img_buf = Vec::new_in(alloc);
+                if let Ok(true) = crate::boot_image::build_from_groups_with_sota(
+                    head,
+                    needs.first().groups(),
+                    img_front,
+                    img_store,
+                    sota_arg,
+                    geom,
+                    false,
+                    alloc,
+                    &mut img_buf,
+                ) && let Ok((ptr, rec)) = crate::boot_image::save_cas(lent, full_key, img_buf.as_slice())
+                    && crate::boot_image::materialize_file(cx, &folder, full_key, img_buf.as_slice()).is_ok()
+                {
+                    boot_image_keys.push((full_key.root_id(), ptr, rec));
+                }
+            }
+            Err(_) => {}
+        }
+        // 2. `Closed` prefix warm-boot image so the next 1-line workspace edit (`Held::Other`)
+        //    maps all closed toolchain/dependency functions in ~15 ms and only overlays changed fns.
+        if let Some(ref verified_ref) = verified {
+            let closed_set = verified_ref.closed_contents(alloc);
+            if !closed_set.is_empty()
+                && let Ok(list_view) = start_list::read(bytes.as_slice(), alloc)
+                && let start_list::Held::Today(today_rows) = list_view.under(&today.certificate)
+            {
+                let closed_groups = crate::boot_image::filter_standing_groups(
+                    today_rows.groups().filter(|g| closed_set.contains(&g.code().key.0.0)),
+                    alloc,
+                );
+                if !closed_groups.is_empty() {
+                    let closed_key = crate::boot_image::ImageKey::closed_prefix(
+                        closed_crates_digest,
+                        head,
+                        closed_groups.as_slice(),
+                        geom,
+                        builder.isa,
+                    );
+                    match crate::boot_image::load_cas(lent, closed_key) {
+                        Ok(Some((ptr, rec, existing))) => {
+                            let existing_has_sota = crate::boot_image::ImageView::read(existing)
+                                .is_ok_and(|view| (view.header.flags & FLAG_SOTA_PROMOTED) != 0);
+                            if has_sota && (!existing_has_sota || newly_promoted) {
+                                let mut img_buf = Vec::new_in(alloc);
+                                if let Ok(true) = crate::boot_image::build_from_today_groups_with_sota(
+                                    head,
+                                    closed_groups.as_slice(),
+                                    img_front,
+                                    img_store,
+                                    sota_arg,
+                                    geom,
+                                    true,
+                                    alloc,
+                                    &mut img_buf,
+                                ) && let Ok((new_ptr, new_rec)) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())
+                                    && crate::boot_image::materialize_file_replace(cx, &folder, closed_key, img_buf.as_slice()).is_ok()
+                                {
+                                    boot_image_keys.push((closed_key.root_id(), new_ptr, new_rec));
+                                } else if crate::boot_image::materialize_file(cx, &folder, closed_key, existing).is_ok() {
+                                    boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                                }
+                            } else if crate::boot_image::materialize_file(cx, &folder, closed_key, existing).is_ok() {
+                                boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                            }
+                        }
+                        Ok(None) => {
+                            let mut img_buf = Vec::new_in(alloc);
+                            if let Ok(true) = crate::boot_image::build_from_today_groups_with_sota(
+                                head,
+                                closed_groups.as_slice(),
+                                img_front,
+                                img_store,
+                                sota_arg,
+                                geom,
+                                true,
+                                alloc,
+                                &mut img_buf,
+                            ) && let Ok((ptr, rec)) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())
+                                && crate::boot_image::materialize_file(cx, &folder, closed_key, img_buf.as_slice()).is_ok()
+                            {
+                                boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    // The walk is over: what the code store served and made is final (the program root's half).
     drop(lazy);
     if let Err(why) = codes.ensure_persisted() {
         err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}")).map_err(OwnError::Out)?;
     }
     let mut walked = codes.reached();
+    for &(_, ptr, rec) in boot_image_keys.iter() {
+        walked.push(ptr);
+        walked.push(rec);
+    }
+    for &(ptr, rec) in sota_cas_keys.iter() {
+        walked.push(ptr);
+        walked.push(rec);
+    }
     let toolchain_made = codes.toolchain_made();
     if let Some(verified) = verified
         && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
@@ -512,12 +835,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
     }
     // This run's first answers, the next start's list, under today's certificate.
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    let wrote = needs
-        .first()
-        .encode(&today.certificate, head, &mut bytes)
-        .map_err(start_list::ListError::Cap)
-        .and_then(|()| start_list::write(lent, &today.name, held, bytes.as_slice()));
+    let wrote = encoded_list.and_then(|()| start_list::write(lent, &today.name, held, bytes.as_slice()));
     let list = match wrote {
         Ok(_) => Some(bytes.as_slice()),
         Err(why) => {
@@ -536,6 +854,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         Err(why) => {
             err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status)).map_err(OwnError::Out)?;
         }
+    }
+    // Root each warm boot image under its own `WarmBootImage` GC root (`boot.<id>`).
+    for &(root_id, ptr, rec) in boot_image_keys.iter() {
+        let _ = crate::store::roots::keep_warm_boot_image(lent, &root_id, &[ptr, rec]);
     }
     // The toolchain's code this run made, and the toolchain's root renewed: std's compiled code
     // outlives this program's root, for every project on this toolchain.
@@ -614,6 +936,899 @@ fn start_env<'e>(
     };
     run_parent::launch_env(env, store, entry, value, out);
     Ok(())
+}
+
+/// Documented `caches.md` code-record pointer domain (`=blaze-ladder code record key`), tagged
+/// internally with [`SOTA_CODE_TAG`] so SOTA tier-up records never collide with `-O0` entries.
+const SOTA_CODE_KEY_DOMAIN: &str = "blaze-ladder code record key 1";
+/// Documented `caches.md` code-record payload domain (`=blaze-ladder code`).
+const SOTA_CODE_REC_DOMAIN: &str = "blaze-ladder code 1";
+/// Disambiguating tag inside [`sota_ptr_key`] so SOTA tier-up pointers stay disjoint from `-O0`.
+const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v1";
+/// `BLZLIR02` cached LIR magic (matches `blaze-ladder` `export_lto.rs`).
+const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
+
+/// Wraps a [`Front`] to capture `symbol -> BLZLIR02 cache key` on every `record_made` call so
+/// the background SOTA tier-up worker can fetch pre-lowered LIR from CAS with zero front-end work.
+struct TierUpFront<'a, F> {
+    inner: F,
+    machine: ExportLtoMachine,
+    producer: [u8; 32],
+    blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
+}
+
+impl<'a, F> TierUpFront<'a, F> {
+    fn new(inner: F, machine: ExportLtoMachine, producer: [u8; 32], alloc: Alloc<'a>) -> TierUpFront<'a, F> {
+        TierUpFront {
+            inner,
+            machine,
+            producer,
+            blzlir_keys: RefCell::new(ByHash::new_in(alloc)),
+        }
+    }
+
+    fn blzlir_key(&self, symbol: &[u8; 32]) -> Option<[u8; 32]> {
+        self.blzlir_keys.borrow().get(symbol).copied()
+    }
+}
+
+impl<F: Publication> Publication for TierUpFront<'_, F> {
+    fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+        self.inner.for_publication(symbol, record, no_personality, values)
+    }
+}
+
+impl<F: Front> Front for TierUpFront<'_, F> {
+    type Start = F::Start;
+    type Ids = F::Ids;
+    type Maker = F::Maker;
+
+    fn start(&mut self) -> Result<Self::Start, ParentError> {
+        self.inner.start()
+    }
+
+    fn ids(&mut self) -> Result<Self::Ids, ParentError> {
+        self.inner.ids()
+    }
+
+    fn maker(&mut self, start: &Self::Start, ids: &Self::Ids) -> Result<Self::Maker, ParentError> {
+        self.inner.maker(start, ids)
+    }
+
+    fn form(&self) -> &dyn Form {
+        self.inner.form()
+    }
+
+    fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
+        self.inner.record_of(entry)
+    }
+
+    fn statics_named(&self, entry: &[u8], out: &mut AVec<'_, WireSymbol>) -> Result<(), EntryError> {
+        self.inner.statics_named(entry, out)
+    }
+
+    fn each_vtable(&self, symbol: [u8; 32], entry: &[u8], each: &mut dyn FnMut(WireSymbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
+        self.inner.each_vtable(symbol, entry, each)
+    }
+
+    fn path_of(&mut self, item: ItemKey) -> Option<std::boxed::Box<str>> {
+        self.inner.path_of(item)
+    }
+
+    fn named(&mut self, maker: Option<&Self::Maker>, tabled: ItemKey, name: &[u8]) -> crate::run_fault::Named {
+        self.inner.named(maker, tabled, name)
+    }
+
+    fn site_shown(&mut self, maker: Option<&Self::Maker>, item: ItemKey, site: u32) -> Option<crate::run_fault::SiteShown> {
+        self.inner.site_shown(maker, item, site)
+    }
+
+    fn watch(&self) -> &dyn Watch {
+        self.inner.watch()
+    }
+
+    fn set_local_enclosers(&self, maker: &mut Self::Maker, enclosers: crate::test_drive::suite_cache::LocalEnclosers) {
+        self.inner.set_local_enclosers(maker, enclosers);
+    }
+
+    fn record_made(
+        &self,
+        maker: &mut Self::Maker,
+        ids: &Self::Ids,
+        symbol: CodeSymbol,
+        tabled: ItemKey,
+        name: &[u8],
+        entry: &[u8],
+        under: CodeKey,
+        builder: &Builder,
+    ) {
+        self.inner.record_made(maker, ids, symbol, tabled, name, entry, under, builder);
+        if let Some(body) = ids.body_check(tabled)
+            && !body.reads.is_empty()
+        {
+            let key = built_lir_cache_key(self.producer, self.machine, symbol, under.0.0, body.key.0, body.reads);
+            self.blzlir_keys.borrow_mut().insert(symbol.0, key);
+        }
+    }
+
+    fn verified_closed_contents<'v>(&self, alloc: Alloc<'v>) -> crate::test_cache::VerifiedClosedContents<'v> {
+        self.inner.verified_closed_contents(alloc)
+    }
+
+    fn take_verified(&mut self, maker: Option<&mut Self::Maker>) -> Option<crate::test_cache::VerifiedCache> {
+        self.inner.take_verified(maker)
+    }
+}
+
+/// Records symbols whose `BZBI01` slot already holds a SOTA-promoted `CodeRecord` (differing from
+/// the `-O0` start-list record id) so redundant tier-up requests are skipped.
+fn record_loaded_sota_symbols(
+    view: &crate::boot_image::ImageView<'_>,
+    groups: &[start_list::TodayGroup<'_>],
+    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
+    alloc: Alloc<'_>,
+) {
+    let mut o0_records: ByHash<[u8; 32], [u8; 32], Alloc<'_>> = ByHash::new_in(alloc);
+    for group in groups {
+        let row = group.code();
+        o0_records.insert(row.symbol.0, row.record.0);
+    }
+    for i in 0..view.slot_count() {
+        let entry = view.slot(i);
+        if let Some(&o0_rec) = o0_records.get(&entry.symbol)
+            && entry.record_id != o0_rec
+        {
+            loaded_sota.insert(entry.symbol, ());
+        }
+    }
+}
+
+/// Deterministic, input-complete CAS pointer key for a SOTA-tiered `CodeRecord` (Rule 21),
+/// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
+/// settings, toolchain, producer), target OS/LSE, host native `features`, and `TierName::Optimized`.
+fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
+    let os_byte: u8 = match isa.os {
+        Os::MacOs => 1,
+        Os::Linux => 2,
+    };
+    let tier_byte: u8 = match TierName::Optimized {
+        TierName::Reference => 0,
+        TierName::Fast => 1,
+        TierName::Optimized => 2,
+    };
+    let mut h = Hasher::new(SOTA_CODE_KEY_DOMAIN);
+    h.part(SOTA_CODE_TAG);
+    h.part(&symbol);
+    h.part(&base_code_key);
+    h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+    h.part(&features.to_le_bytes());
+    CasKey(h.finish())
+}
+
+/// Looks up a previously cached SOTA `CodeRecord` in CAS under `ReservedTag::Code` and verifies
+/// its `CodeView` header before returning `(ptr_key, rec_key, bytes)`.
+fn load_sota_cas<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    ptr: CasKey,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
+    let tag = ReservedTag::Code.tag();
+    let rec = match lent.pointed(tag, &ptr) {
+        Ok(Some(rec)) => rec,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let Some(held) = lent.get(&rec)? else {
+        return Ok(None);
+    };
+    if CodeView::read(held.bytes).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((ptr, rec, held.bytes)))
+}
+
+/// Persists verified SOTA `CodeRecord` bytes into CAS under `ReservedTag::Code` and points `ptr`
+/// at the content-addressed payload; returns `(ptr_key, rec_key)` for GC rooting.
+fn save_sota_cas<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    code_bytes: &[u8],
+) -> Result<(CasKey, CasKey), LentError> {
+    let rec = CasKey(ContentId::of(SOTA_CODE_REC_DOMAIN, code_bytes));
+    let tag = ReservedTag::Code.tag();
+    if !matches!(lent.pointed(tag, &ptr), Ok(Some(cur)) if cur == rec) {
+        lent.put(&rec, Namespace::LOCAL, tag, code_bytes)?;
+        lent.point(tag, &ptr, &rec)?;
+    }
+    Ok((ptr, rec))
+}
+
+struct LirReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> LirReader<'a> {
+    fn new(bytes: &'a [u8]) -> LirReader<'a> {
+        LirReader { bytes, at: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let slice = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let raw: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let raw: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(raw))
+    }
+
+    fn u128(&mut self) -> Option<u128> {
+        let raw: [u8; 16] = self.take(16)?.try_into().ok()?;
+        Some(u128::from_le_bytes(raw))
+    }
+
+    fn len(&mut self) -> Option<usize> {
+        usize::try_from(self.u32()?).ok()
+    }
+
+    fn sym(&mut self) -> Option<CodeSymbol> {
+        let raw: [u8; 32] = self.take(32)?.try_into().ok()?;
+        Some(CodeSymbol(raw))
+    }
+
+    fn at_end(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+}
+
+fn trap_kind_from_byte(byte: u8) -> Option<TrapKind> {
+    match byte {
+        0 => Some(TrapKind::MatchNoArm),
+        1 => Some(TrapKind::LetElse),
+        2 => Some(TrapKind::NeverValue),
+        3 => Some(TrapKind::AfterDivergingCall),
+        4 => Some(TrapKind::Intrinsic),
+        5 => Some(TrapKind::Discriminant),
+        6 => Some(TrapKind::SliceLength),
+        7 => Some(TrapKind::NoreturnAsm),
+        8 => Some(TrapKind::BodyEnd),
+        9 => Some(TrapKind::AfterPanic),
+        _ => None,
+    }
+}
+
+/// Decodes a `BLZLIR02` cached LIR payload directly into a worker's bump `Alloc<'a>` (Rule 11).
+fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<BuiltLir<Alloc<'a>>> {
+    let mut r = LirReader::new(bytes);
+    if r.take(8)? != BLZLIR02_MAGIC {
+        return None;
+    }
+    let func_len = usize::try_from(r.u64()?).ok()?;
+    let func_bytes = r.take(func_len)?;
+    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).ok()?;
+
+    let funcs_len = r.len()?;
+    let mut funcs: AVec<'a, BuiltCallee> = Vec::with_capacity_in(funcs_len, alloc);
+    for _ in 0..funcs_len {
+        match r.u8()? {
+            0 => funcs.push(BuiltCallee::Symbol(r.sym()?)),
+            1 => {
+                let start = r.u32()?;
+                let len = r.u32()?;
+                funcs.push(BuiltCallee::C { start, len });
+            }
+            _ => return None,
+        }
+    }
+
+    let statics_len = r.len()?;
+    let mut statics: AVec<'a, ItemKey> = Vec::with_capacity_in(statics_len, alloc);
+    for _ in 0..statics_len {
+        statics.push(ItemKey(r.u128()?));
+    }
+
+    let c_statics_len = r.len()?;
+    let mut c_statics: AVec<'a, BuiltForeignStatic> = Vec::with_capacity_in(c_statics_len, alloc);
+    for _ in 0..c_statics_len {
+        let item = ItemKey(r.u128()?);
+        let start = r.u32()?;
+        let len = r.u32()?;
+        let weak = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        c_statics.push(BuiltForeignStatic { item, start, len, weak });
+    }
+
+    let vtables_len = r.len()?;
+    let mut vtables: AVec<'a, CodeSymbol> = Vec::with_capacity_in(vtables_len, alloc);
+    for _ in 0..vtables_len {
+        vtables.push(r.sym()?);
+    }
+
+    let vtable_data_len = r.len()?;
+    let mut vtable_data: AVec<'a, (CodeSymbol, AVec<'a, u8>)> = Vec::with_capacity_in(vtable_data_len, alloc);
+    for _ in 0..vtable_data_len {
+        let vsym = r.sym()?;
+        let dlen = r.len()?;
+        let dbytes = r.take(dlen)?;
+        let mut copy: AVec<'a, u8> = Vec::with_capacity_in(dlen, alloc);
+        copy.extend_from_slice(dbytes);
+        vtable_data.push((vsym, copy));
+    }
+
+    let tls_len = r.len()?;
+    let mut tls: AVec<'a, ItemKey> = Vec::with_capacity_in(tls_len, alloc);
+    for _ in 0..tls_len {
+        tls.push(ItemKey(r.u128()?));
+    }
+
+    let traps_len = r.len()?;
+    let mut traps: AVec<'a, TrapSource> = Vec::with_capacity_in(traps_len, alloc);
+    for _ in 0..traps_len {
+        let ordinal = r.u32()?;
+        let kind = trap_kind_from_byte(r.u8()?)?;
+        let site = match r.u8()? {
+            0 => None,
+            1 => Some((r.u128()?, r.u32()?)),
+            _ => return None,
+        };
+        let subject = match r.u8()? {
+            0 => None,
+            1 => {
+                let item = r.u128()?;
+                let count = r.u32()?;
+                let mut discriminants = [0u64; 8];
+                for d in discriminants.iter_mut() {
+                    *d = r.u64()?;
+                }
+                Some(Subject { item, count, discriminants })
+            }
+            _ => return None,
+        };
+        traps.push(TrapSource { ordinal, kind, site, subject });
+    }
+
+    let c_text_len = r.len()?;
+    let c_text_slice = r.take(c_text_len)?;
+    let mut c_text: AVec<'a, u8> = Vec::with_capacity_in(c_text_len, alloc);
+    c_text.extend_from_slice(c_text_slice);
+
+    // Validate trailing declared-instance rows framing (`BLZLIR02`).
+    let declared_len = r.len()?;
+    for _ in 0..declared_len {
+        let _item = r.u128()?;
+        let nlen = r.len()?;
+        let _name = r.take(nlen)?;
+    }
+    if !r.at_end() {
+        return None;
+    }
+
+    Some(BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text })
+}
+
+/// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
+/// background worker's resettable `worker_frame`, copying only the finished record bytes into
+/// `out_arena`. Returns `None` if legalization requires extra undeclared soft-float symbols or
+/// source-position rows that cannot be pushed asynchronously.
+fn compile_blzlir_to_sota_in<'t>(
+    blzlir_bytes: &[u8],
+    machine: ExportLtoMachine,
+    worker_frame: &mut Frame,
+    out_arena: &ArenaLocal<'t>,
+) -> Option<([u8; 32], &'t [u8])> {
+    worker_frame.reset();
+    let erased = blaze_own::Erased::new(&*worker_frame);
+    let scratch = erased.handle();
+    let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
+    prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
+    let verified = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
+
+    let c_text = built.c_text.as_slice();
+    let mut funcs: AVec<'_, Callee<'_>> = Vec::with_capacity_in(built.funcs.len(), scratch);
+    for callee in built.funcs.iter() {
+        match *callee {
+            BuiltCallee::Symbol(sym) => funcs.push(Callee::Symbol(sym)),
+            BuiltCallee::C { start, len } => {
+                let st = usize::try_from(start).ok()?;
+                let end = st.checked_add(usize::try_from(len).ok()?)?;
+                let cname = core::str::from_utf8(c_text.get(st..end)?).ok()?;
+                funcs.push(Callee::C(cname));
+            }
+        }
+    }
+    let mut c_statics: AVec<'_, ForeignStatic<'_>> = Vec::with_capacity_in(built.c_statics.len(), scratch);
+    for cs in built.c_statics.iter() {
+        let st = usize::try_from(cs.start).ok()?;
+        let end = st.checked_add(usize::try_from(cs.len).ok()?)?;
+        let cname = core::str::from_utf8(c_text.get(st..end)?).ok()?;
+        c_statics.push(ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
+    }
+    let names = InstanceNames {
+        funcs: funcs.as_slice(),
+        statics: built.statics.as_slice(),
+        c_statics: c_statics.as_slice(),
+        vtables: built.vtables.as_slice(),
+        tls: built.tls.as_slice(),
+    };
+    let (code, extra_declared) = emit_code_record_for_machine(
+        verified,
+        &names,
+        Routines::NONE,
+        built.traps.as_slice(),
+        machine,
+        scratch,
+    )
+    .ok()?;
+    if !extra_declared.is_empty() {
+        return None;
+    }
+    let view = CodeView::read(code.as_slice()).ok()?;
+    if view.positions() != 0 {
+        return None;
+    }
+    let record_id = blaze_blake3::hash(code.as_slice());
+    let persisted: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
+    Some((record_id, persisted))
+}
+
+#[derive(Clone, Copy)]
+struct SotaPromoted<'t> {
+    record_id: [u8; 32],
+    code_bytes: &'t [u8],
+}
+
+#[derive(Clone, Copy)]
+struct TierUpJob<'m> {
+    slot: Slot,
+    symbol: [u8; 32],
+    base_key: [u8; 32],
+    blzlir_bytes: &'m [u8],
+}
+
+#[derive(Clone, Copy)]
+struct TierUpDone<'t> {
+    slot: Slot,
+    symbol: [u8; 32],
+    base_key: [u8; 32],
+    record_id: [u8; 32],
+    code_bytes: &'t [u8],
+}
+
+/// Closes a bounded channel on drop so the background SOTA worker never deadlocks on early return
+/// or unwind before `scope.join`.
+struct CloseOnDrop<'c, T, A: core::alloc::Allocator>(&'c OwnedChan<T, A>);
+
+impl<T, A: core::alloc::Allocator> Drop for CloseOnDrop<'_, T, A> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn append_tier_up_ready(
+    seq: &mut u64,
+    slot: Slot,
+    symbol: [u8; 32],
+    record_id: [u8; 32],
+    code_bytes: &[u8],
+    alloc: Alloc<'_>,
+    out: &mut WireOut<Alloc<'_>>,
+) {
+    let mut buf: AVec<'_, u8> = Vec::new_in(alloc);
+    let msg = TierUpDown::Ready(TierUpReady {
+        slot,
+        symbol: WireSymbol(symbol),
+        record: RecordId(record_id),
+        code_record: code_bytes,
+        values: &[],
+    });
+    let max_wire_len = usize::try_from(LONGEST_FRAME).unwrap_or(usize::MAX).saturating_add(4);
+    if msg.encode(*seq, &mut buf).is_ok() && buf.len() <= max_wire_len {
+        *seq = seq.wrapping_add(1);
+        out.extend_from_slice(buf.as_slice());
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "tiered parent loop edge: each argument one handle, store, or output sink")]
+fn run_program_tiered<'r, 'a, 'm, 't, F: Front>(
+    cx: &Cx,
+    spawner: &Spawner,
+    launch: &run_loop::Launch<'_>,
+    needs: &mut Needs<'a>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, F>, Chosen<'r, 'a>>,
+    ahead: &[u8],
+    lent: &'m crate::store::CommandLent,
+    isa: Isa,
+    machine: ExportLtoMachine,
+    tier_arena: &'t Arena,
+    loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<Ran, LoopError>
+where
+    'm: 't,
+{
+    let spec = RunSpec {
+        program: launch.launcher,
+        arg0: Some(launch.arg0),
+        args: launch.args,
+        env: launch.env,
+        dir: launch.dir,
+        streams: Streams::INHERIT,
+        own_group: false,
+        parent_death: ParentDeath::STRONGEST,
+    };
+    lazy.watch().see(Step::Started);
+    let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
+    let mut held = Held::hold().map_err(LoopError::Signals)?;
+
+    let cap = NonZeroUsize::new(MAX_INFLIGHT_TIERUP).unwrap_or(NonZeroUsize::MIN);
+    let job_ch = owned_chan::<TierUpJob<'m>, _>("blaze run: tier-up jobs", cap, tier_arena.local());
+    let done_ch = owned_chan::<TierUpDone<'t>, _>("blaze run: tier-up done", cap, tier_arena.local());
+    let mut inbox = Vec::new_in(alloc);
+    let mut out = wire_out(alloc);
+    let bounds = Bounds::run();
+
+    let ran = {
+        let scope = cx.scope();
+        scope.narrow_workers(NonZeroU32::MIN.saturating_add(1), bstd::task::Class::Background);
+        let jobs_ref = &job_ch;
+        let done_ref = &done_ch;
+        let _worker = scope.must_overlap("blaze run: background SOTA tier-up worker", bstd::mem::TASK_FRAME, move |wcx: &Cx| {
+            let out_local = tier_arena.local();
+            let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
+                return Ok::<(), core::convert::Infallible>(());
+            };
+            loop {
+                match jobs_ref.recv(wcx) {
+                    Ok(job) => {
+                        if let Some((record_id, code_bytes)) =
+                            compile_blzlir_to_sota_in(job.blzlir_bytes, machine, &mut worker_frame, &out_local)
+                        {
+                            let _ = done_ref.try_send(TierUpDone {
+                                slot: job.slot,
+                                symbol: job.symbol,
+                                base_key: job.base_key,
+                                record_id,
+                                code_bytes,
+                            });
+                        }
+                    }
+                    Err(RecvError::Closed { .. } | RecvError::Stopped(_) | RecvError::Empty { .. }) => break,
+                }
+            }
+            Ok::<(), core::convert::Infallible>(())
+        });
+        let _close_jobs = CloseOnDrop(&job_ch);
+        let result = drive_tiered(
+            child,
+            needs,
+            lazy,
+            ahead,
+            &bounds,
+            &mut held,
+            &mut inbox,
+            &mut out,
+            lent,
+            isa,
+            machine,
+            &job_ch,
+            &done_ch,
+            loaded_sota_symbols,
+            promoted_sota,
+            sota_cas_keys,
+            alloc,
+        );
+        drop(_close_jobs);
+        let _ = scope.join(cx);
+        result
+    };
+
+    // Persist any SOTA records finished while the child was exiting so `BZBI01` embeds them.
+    while let Ok(done) = done_ch.try_recv() {
+        let ptr = sota_ptr_key(done.symbol, done.base_key, isa, machine.features);
+        if let Ok((p, r)) = save_sota_cas(lent, ptr, done.code_bytes) {
+            sota_cas_keys.push((p, r));
+        }
+        promoted_sota.insert(
+            done.symbol,
+            SotaPromoted { record_id: done.record_id, code_bytes: done.code_bytes },
+        );
+    }
+
+    drop(held);
+    ran
+}
+
+#[expect(clippy::too_many_arguments, reason = "tiered loop driver: each argument one channel, buffer, or store")]
+fn drive_tiered<'r, 'a, 'm, 't, C: RunChild, S: ParentSignals, F: Front>(
+    mut child: C,
+    needs: &mut Needs<'a>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, F>, Chosen<'r, 'a>>,
+    ahead: &[u8],
+    bounds: &Bounds,
+    signals: &mut S,
+    inbox: &mut AVec<'a, u8>,
+    out: &mut WireOut<Alloc<'a>>,
+    lent: &'m crate::store::CommandLent,
+    isa: Isa,
+    machine: ExportLtoMachine,
+    job_ch: &OwnedChan<TierUpJob<'m>, ArenaLocal<'t>>,
+    done_ch: &OwnedChan<TierUpDone<'t>, ArenaLocal<'t>>,
+    loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
+    promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    alloc: Alloc<'a>,
+) -> Result<Ran, LoopError>
+where
+    'm: 't,
+{
+    let mut open = true;
+    let mut served = 0u64;
+    let mut torn = None;
+    let mut relay = Relay::new(bounds.grace);
+    let mut out_at = 0usize;
+    let mut write_since: Option<Duration> = None;
+    let mut tier_up_seq = 1u64;
+    let mut requested_sota: ByHash<[u8; 32], (), Alloc<'a>> = ByHash::new_in(alloc);
+
+    out.clear();
+    if !ahead.is_empty() {
+        let whole = whole_messages(ahead);
+        if whole != ahead.len() {
+            return Err(LoopError::Child(RunError {
+                step: RunStep::Send,
+                proc: None,
+                fault: RunFault::Channel(ChannelError::NotWhole { at: whole, of: ahead.len() }),
+            }));
+        }
+        out.extend_from_slice(ahead);
+    }
+
+    loop {
+        // Drain completed background SOTA records non-blockingly onto `out` and into CAS.
+        while let Ok(done) = done_ch.try_recv() {
+            let ptr = sota_ptr_key(done.symbol, done.base_key, isa, machine.features);
+            if let Ok((p, r)) = save_sota_cas(lent, ptr, done.code_bytes) {
+                sota_cas_keys.push((p, r));
+            }
+            promoted_sota.insert(
+                done.symbol,
+                SotaPromoted { record_id: done.record_id, code_bytes: done.code_bytes },
+            );
+            if open {
+                if out_at > 0 {
+                    let rem = out.len().saturating_sub(out_at);
+                    out.copy_within(out_at.., 0);
+                    out.truncate(rem);
+                    out_at = 0;
+                }
+                append_tier_up_ready(&mut tier_up_seq, done.slot, done.symbol, done.record_id, done.code_bytes, alloc, out);
+            }
+        }
+
+        let now = child.now();
+        if bounds.until.passed(now) {
+            let killed = child.kill().map_err(LoopError::Child)?;
+            return Err(LoopError::Deadline { at: now, killed: killed.exit });
+        }
+        let terminate = signals.take_terminate(now);
+        match relay.turn(now, terminate) {
+            RelayAct::Nothing => {}
+            RelayAct::Kill => {
+                let killed = child.kill().map_err(LoopError::Child)?;
+                return Ok(Ran { status: status_of(killed.exit), served, torn, terminated: true });
+            }
+            RelayAct::Forward => child.terminate().map_err(LoopError::Child)?,
+        }
+        let grace_end = relay.bound();
+
+        if open
+            && let Some(pending) = out.get(out_at..)
+            && !pending.is_empty()
+        {
+            match child.send_some(pending, Deadline::PASSED) {
+                Ok(Write::Bytes(n)) if n > 0 => {
+                    out_at += n;
+                    if out_at >= out.len() {
+                        out.clear();
+                        out_at = 0;
+                        write_since = None;
+                    } else {
+                        write_since = Some(child.now());
+                    }
+                }
+                Ok(Write::Bytes(_) | Write::Deadline) => {
+                    let cur = child.now();
+                    if bounds.until.passed(cur) {
+                        let killed = child.kill().map_err(LoopError::Child)?;
+                        return Err(LoopError::Deadline { at: cur, killed: killed.exit });
+                    }
+                    let since = *write_since.get_or_insert(cur);
+                    if cur.saturating_sub(since) >= bounds.write {
+                        return Err(LoopError::Child(RunError {
+                            step: RunStep::Send,
+                            proc: None,
+                            fault: RunFault::Channel(ChannelError::WriteDeadline { sent: out_at, of: out.len() }),
+                        }));
+                    }
+                }
+                Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
+                    open = false;
+                    out.clear();
+                    out_at = 0;
+                    write_since = None;
+                }
+                Err(error) => return Err(LoopError::Child(error)),
+            }
+        }
+
+        let write_bound = write_since.map_or(Deadline::NEVER, |since| Deadline::after(since, bounds.write));
+        let tick = Deadline::after(now, bounds.tick).min(bounds.until).min(grace_end).min(write_bound);
+        if open {
+            let mut try_recv = true;
+            let mut recv_deadline = tick;
+            if out_at < out.len() {
+                let ready = child.wait_ready(true, true, tick).map_err(LoopError::Child)?;
+                if ready.writable && !ready.readable {
+                    continue;
+                }
+                try_recv = ready.readable;
+                recv_deadline = Deadline::PASSED;
+            }
+            if try_recv {
+                match child.recv_message(inbox, LONGEST_FRAME, recv_deadline) {
+                    Ok(Message::Whole { .. }) => {
+                        if out_at > 0 {
+                            let rem = out.len().saturating_sub(out_at);
+                            out.copy_within(out_at.., 0);
+                            out.truncate(rem);
+                            out_at = 0;
+                        }
+                        let mut taken = 0usize;
+                        loop {
+                            let Some(rest) = inbox.get(taken..) else {
+                                break;
+                            };
+                            let Some((item, len)) = split(rest).map_err(|why| LoopError::Parent(ParentError::Wire(why)))? else {
+                                break;
+                            };
+                            if is_tier_up_frame(item) {
+                                let (_, up) = TierUpUp::decode(item)
+                                    .map_err(|why| LoopError::Parent(ParentError::Wire(why)))?;
+                                match up {
+                                    TierUpUp::Request(req) => {
+                                        let sym = req.symbol.0;
+                                        if !loaded_sota_symbols.contains_key(&sym) && !requested_sota.contains_key(&sym) {
+                                            requested_sota.insert(sym, ());
+                                            if let Some(base_key) = needs
+                                                .first()
+                                                .groups()
+                                                .find(|g| g.code.symbol.0 == sym)
+                                                .map(|g| g.code.key.0.0)
+                                            {
+                                                let ptr = sota_ptr_key(sym, base_key, isa, machine.features);
+                                                if let Ok(Some((p, r, cached_bytes))) = load_sota_cas(lent, ptr)
+                                                    && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
+                                                {
+                                                    sota_cas_keys.push((p, r));
+                                                    let record_id = blaze_blake3::hash(cached_bytes);
+                                                    promoted_sota.insert(
+                                                        sym,
+                                                        SotaPromoted { record_id, code_bytes: cached_bytes },
+                                                    );
+                                                    append_tier_up_ready(
+                                                        &mut tier_up_seq,
+                                                        req.slot,
+                                                        sym,
+                                                        record_id,
+                                                        cached_bytes,
+                                                        alloc,
+                                                        out,
+                                                    );
+                                                } else if let Some(lir_key) = lazy.image_sources().0.blzlir_key(&sym)
+                                                    && let Ok(Some(held_lir)) = lent.get(&CasKey(ContentId(lir_key)))
+                                                {
+                                                    let _ = job_ch.try_send(TierUpJob {
+                                                        slot: req.slot,
+                                                        symbol: sym,
+                                                        base_key,
+                                                        blzlir_bytes: held_lir.bytes,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                taken = taken.saturating_add(len);
+                                served = served.saturating_add(1);
+                            } else {
+                                let Some(end) = taken.checked_add(len) else {
+                                    break;
+                                };
+                                let Some(frame_slice) = inbox.get(taken..end) else {
+                                    break;
+                                };
+                                lazy.watch().see(Step::Waits);
+                                let used = needs.serve(lazy, frame_slice, out).map_err(LoopError::Parent)?;
+                                lazy.watch().see(Step::Answers);
+                                if used == 0 {
+                                    break;
+                                }
+                                taken = taken.saturating_add(used);
+                                served = served.saturating_add(1);
+                            }
+                        }
+                        if taken > 0 {
+                            let left = inbox.len().saturating_sub(taken);
+                            inbox.copy_within(taken.., 0);
+                            inbox.truncate(left);
+                        }
+                        if let Some(pending) = out.get(out_at..)
+                            && !pending.is_empty()
+                        {
+                            match child.send_some(pending, Deadline::PASSED) {
+                                Ok(Write::Bytes(n)) if n > 0 => {
+                                    out_at += n;
+                                    if out_at >= out.len() {
+                                        out.clear();
+                                        out_at = 0;
+                                        write_since = None;
+                                    } else {
+                                        write_since = Some(child.now());
+                                    }
+                                }
+                                Ok(Write::Bytes(_) | Write::Deadline) => {
+                                    write_since.get_or_insert_with(|| child.now());
+                                }
+                                Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
+                                    open = false;
+                                    out.clear();
+                                    out_at = 0;
+                                    write_since = None;
+                                }
+                                Err(error) => return Err(LoopError::Child(error)),
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(Message::Deadline) => {}
+                    Ok(Message::Closed) => open = false,
+                    Err(RunError { fault: RunFault::Channel(ChannelError::Torn { have, want }), .. }) => {
+                        torn = Some((have, want));
+                        inbox.clear();
+                        open = false;
+                    }
+                    Err(error) => return Err(LoopError::Child(error)),
+                }
+            }
+            if out_at < out.len() {
+                continue;
+            }
+        }
+        let look = match open {
+            true => Deadline::PASSED,
+            false => Deadline::after(child.now(), bounds.tick).min(bounds.until).min(grace_end),
+        };
+        child = match child.wait(look).map_err(LoopError::Child)? {
+            Waited::Ended(ended) => return Ok(Ran { status: status_of(ended.exit), served, torn, terminated: relay.forwarded() }),
+            Waited::Running(running) => running,
+        };
+    }
 }
 
 #[cfg(test)]
@@ -723,5 +1938,56 @@ mod tests {
             explore_env(OpenExplore::Open, Telemetry::Comptime, &mut vars),
             Err(OwnError::OpenWithoutTelemetry { .. })
         ));
+    }
+
+    #[test]
+    fn sota_ptr_key_is_deterministic_and_sensitive_to_every_input() {
+        let sym = [0x11u8; 32];
+        let base = [0x22u8; 32];
+        let mac_lse = Isa { os: Os::MacOs, lse: true };
+        let k1 = sota_ptr_key(sym, base, mac_lse, 0x03);
+        let k2 = sota_ptr_key(sym, base, mac_lse, 0x03);
+        assert_eq!(k1, k2, "sota_ptr_key must be deterministic");
+        assert_ne!(k1, sota_ptr_key([0x12u8; 32], base, mac_lse, 0x03), "symbol must affect key");
+        assert_ne!(k1, sota_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03), "base_code_key must affect key");
+        assert_ne!(k1, sota_ptr_key(sym, base, Isa { os: Os::Linux, lse: true }, 0x03), "os must affect key");
+        assert_ne!(k1, sota_ptr_key(sym, base, Isa { os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
+        assert_ne!(k1, sota_ptr_key(sym, base, mac_lse, 0x07), "host features must affect key");
+    }
+
+    #[test]
+    fn sota_cas_round_trip_persists_and_verifies_code_record() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_code::record::CodeRecord;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(7, Faults::default());
+        let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        cfg.liveness = Liveness::Reached;
+        let lent = open(sim, cfg, alloc).expect("open store");
+
+        let ptr = sota_ptr_key([0x33u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
+        assert!(load_sota_cas(&lent, ptr).expect("miss").is_none());
+
+        let mut rec = CodeRecord::new_in(alloc);
+        rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
+        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+        let mut code_bytes = Vec::new_in(alloc);
+        rec.seal().expect("seal").encode(&mut code_bytes);
+
+        let (saved_ptr, saved_rec) = save_sota_cas(&lent, ptr, code_bytes.as_slice()).expect("save");
+        assert_eq!(saved_ptr, ptr);
+        let (loaded_ptr, loaded_rec, loaded_bytes) = load_sota_cas(&lent, ptr).expect("load").expect("hit");
+        assert_eq!(loaded_ptr, saved_ptr);
+        assert_eq!(loaded_rec, saved_rec);
+        assert_eq!(loaded_bytes, code_bytes.as_slice());
+
+        // Corrupt bytes stored under a separate pointer must be rejected by `CodeView::read`.
+        let bad_ptr = sota_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
+        let _ = save_sota_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad");
+        assert!(load_sota_cas(&lent, bad_ptr).expect("load bad").is_none());
     }
 }

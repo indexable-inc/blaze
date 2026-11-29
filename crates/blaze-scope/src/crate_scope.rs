@@ -128,6 +128,13 @@ impl<'a> Dep<'a> {
         }
     }
 
+    pub(crate) fn macro_effect(self, key: ItemKey) -> Option<blaze_file_items::nested::MacroEffect> {
+        match self {
+            Dep::InPlace(r) => r.macro_effect(key),
+            Dep::Whole(_) | Dep::Record(_) | Dep::Lazy(_) => None,
+        }
+    }
+
     pub(crate) fn reaches(self) -> Reaches<'a> {
         match self {
             Dep::Whole(_) | Dep::Lazy(_) => Reaches::Keys(&[]),
@@ -340,7 +347,7 @@ pub fn error_record<'b>(key: CrateItemKey, name: &str, edition: Edition, alloc: 
     let scope = ScopeBuilder::<'_, &str>::new_in(root, alloc).write(alloc)?;
     let modules = [Module { key: root, scope: &scope, chain: None }];
     crate::scope_record::write(
-        &Parts { key, root, edition, proc_key: None, errored: true, name, reaches: &[], modules: &modules, enums: &[], macros: &[] },
+        &Parts { key, root, edition, proc_key: None, errored: true, name, reaches: &[], modules: &modules, enums: &[], macros: &[], macro_effects: None },
         alloc,
     )
 }
@@ -578,7 +585,8 @@ pub(crate) fn write_records_opt<'a, 'b>(
                 add_reach(ItemKey(dc.0), &mut exports_reach);
             }
         }
-        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
+        let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
+        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), &macro_effects, alloc)?;
         return Ok(Records { exports, inner: RecordBytes::new_in(alloc) });
     }
     let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
@@ -630,8 +638,9 @@ pub(crate) fn write_records_opt<'a, 'b>(
             }
         }
     }
-    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
-    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), alloc)?;
+    let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
+    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), &macro_effects, alloc)?;
+    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), &macro_effects, alloc)?;
     Ok(Records { exports, inner })
 }
 
@@ -671,6 +680,7 @@ fn write_part<'b>(
     scopes: &[Option<RecordBytes<'b>>],
     reaches: &[CrateItemKey],
     keeps: &dyn Fn(&ItemKey) -> bool,
+    macro_effects: &[(ItemKey, blaze_file_items::nested::MacroEffect)],
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, BuildError> {
     let mut rows = AVec::with_capacity_in(modules.len(), alloc);
@@ -691,6 +701,7 @@ fn write_part<'b>(
         modules: &rows,
         enums: &enums,
         macros: &macros,
+        macro_effects: Some(macro_effects),
     };
     crate::scope_record::write(&parts, alloc)
 }

@@ -704,7 +704,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
         | "target-features" => return "backend",
         "blaze-core" | "blaze-run" | "blaze-drive" | "blaze-cli" | "blaze-engine" | "blaze-graph" | "blaze-launch"
         | "blaze-launch-rt" | "blaze-launcher" | "blaze-inproc" | "blaze-inproc-rt" | "blaze-spawn"
-        | "blaze-proc-macro" | "blaze-macro-run" | "blaze-wasi" | "blaze-comptime" | "blaze-comptime-sys"
+        | "blaze-proc-macro" | "blaze-native-macro" | "blaze-macro-run" | "blaze-comptime" | "blaze-comptime-sys"
         | "blaze-hvbox" => return "runtime-and-exec",
         "blaze-ctx" | "blaze-data" | "blaze-cbor" | "blaze-json" | "blaze-tab" | "blaze-toml" | "blaze-base64"
         | "blaze-parquet" | "blaze-arrow-ipc" | "blaze-squeeze" | "blaze-deflate" | "blaze-zstd" | "blaze-tar"
@@ -812,8 +812,8 @@ pub fn classify_domain(hint: &str) -> &'static str {
         || has("blaze-inproc")
         || has("blaze-spawn")
         || has("proc-macro")
+        || has("native-macro")
         || has("macro-run")
-        || has("blaze-wasi")
         || has("comptime")
         || has("hvbox")
         || has("sandbox")

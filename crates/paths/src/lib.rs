@@ -470,7 +470,7 @@ fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
 }
 
 /// Whether the path is absolute. Where the standard library knows no file system, as on
-/// `wasm64-unknown-unknown`, it calls no path absolute; a path from the root is one here.
+/// `wasm32-unknown-unknown`, it calls no path absolute; a path from the root is one here.
 fn is_absolute(path: &Utf8Path) -> bool {
     // On Windows the daemon names `C:\a` as `/C:/a` (one root, the drive its first part).
     if cfg!(any(windows, all(target_family = "wasm", target_os = "unknown"))) {

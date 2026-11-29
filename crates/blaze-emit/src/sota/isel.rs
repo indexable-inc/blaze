@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), forbid(unsafe_code))]
 //! ISLE-Style Bottom-Up Pattern-Fusing AArch64 Emitter for `TierName::Sota`.
 //!
 //! Emits native AArch64 machine code directly from verified, `aegraph` + LICM + strength-reduced
@@ -21,7 +22,7 @@ use blaze_lir::{
     AtomicRmw, Block, BlockKind, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{Conv, DataId, Ext, IntrinsicId, ParamKind, RefId, RefKind, SigId},
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, soa};
 use blaze_tier::{
     CallClobbers, Emitted, Named, Names, Outside, Reg as TierReg, RegSet, Reloc, RelocKind, TierError, TierName,
 };
@@ -181,6 +182,67 @@ fn inc_sat_u32(s: &mut [u32], i: usize) {
     }
 }
 
+#[inline]
+fn at_u16(s: &[u16], i: usize) -> u16 {
+    s.get(i).copied().unwrap_or(0)
+}
+
+#[inline]
+fn has_flag8(flags: &[u8], i: usize, bit: u8) -> bool {
+    (at_u8(flags, i) & bit) != 0
+}
+
+#[inline]
+fn set_flag8(flags: &mut [u8], i: usize, bit: u8, val: bool) {
+    if let Some(slot) = flags.get_mut(i) {
+        if val {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+}
+
+#[inline]
+fn has_flag16(flags: &[u16], i: usize, bit: u16) -> bool {
+    (at_u16(flags, i) & bit) != 0
+}
+
+#[inline]
+fn set_flag16(flags: &mut [u16], i: usize, bit: u16, val: bool) {
+    if let Some(slot) = flags.get_mut(i) {
+        if val {
+            *slot |= bit;
+        } else {
+            *slot &= !bit;
+        }
+    }
+}
+
+const INST_SKIP_EMIT: u16 = 1 << 0;
+const INST_BLAZE_RESULT_BR_FUSED: u16 = 1 << 1;
+const INST_NZCV_LIVE_AT: u16 = 1 << 2;
+const INST_SPLAT_DISQUALIFIED: u16 = 1 << 3;
+const INST_SPLAT_FUSED: u16 = 1 << 4;
+const INST_NEEDS_CLEAN_UPPER32: u16 = 1 << 5;
+const INST_REGALLOC_NO_CALL: u16 = 1 << 6;
+const INST_REGALLOC_SKIP: u16 = 1 << 7;
+const INST_TAIL_CALL: u16 = 1 << 8;
+
+const BLK_IS_CLEANUP: u8 = 1 << 0;
+const BLK_EMITTED: u8 = 1 << 1;
+const BLK_ALIGN16: u8 = 1 << 2;
+
+#[inline]
+fn is_skipped(skip_emit: &[bool], i: usize) -> bool {
+    at_bool(skip_emit, i)
+}
+
+#[inline]
+fn set_skipped(flags: &mut [u16], i: usize, val: bool) {
+    set_flag16(flags, i, INST_SKIP_EMIT, val);
+}
+
 /// ARM64 shifted-register shift kind for logical instructions (`AND`/`ORR`/`EOR`/`ORN`, C6.2.15/104/244/246).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LogShift {
@@ -248,7 +310,7 @@ impl ExtScan<'_, '_> {
         if ei >= len
             || at_u32(self.use_count, ei) != 1
             || at_u32(self.inst_block, ei) != block
-            || at_bool(self.skip_emit, ei)
+            || is_skipped(self.skip_emit, ei)
             || at_fusion(self.fusion, ei) != Fusion::None
             || at_u8(self.view.flags, ei) != 0
         {
@@ -277,7 +339,7 @@ impl ExtScan<'_, '_> {
             let si = to_idx(src);
             let sty = ty_at(self.view.tys, si);
             if si < len
-                && !at_bool(self.skip_emit, si)
+                && !is_skipped(self.skip_emit, si)
                 && sty.is_scalar()
                 && sty.is_int()
                 && sty.bits(64) <= 64
@@ -289,7 +351,7 @@ impl ExtScan<'_, '_> {
         if allow_zext && eop == Op::Zext {
             let y = at_u32(self.view.data, ei);
             let yi = to_idx(y);
-            if yi >= len || at_bool(self.skip_emit, yi) {
+            if yi >= len || is_skipped(self.skip_emit, yi) {
                 return None;
             }
             let ext = match ty_at(self.view.tys, yi) {
@@ -308,7 +370,7 @@ impl ExtScan<'_, '_> {
                 let si = to_idx(src);
                 let sty = ty_at(self.view.tys, si);
                 if si < len
-                    && !at_bool(self.skip_emit, si)
+                    && !is_skipped(self.skip_emit, si)
                     && sty.is_scalar()
                     && sty.is_int()
                     && sty.bits(64) <= 64
@@ -637,7 +699,7 @@ impl CmpCincScan<'_, '_> {
                     && at_u32(self.use_count, cur) == 1
                     && at_u32(self.inst_block, cur) == b
                     && self.view.op(cur) == Op::Zext
-                    && !at_bool(self.skip_emit, cur)
+                    && !is_skipped(self.skip_emit, cur)
                     && at_fusion(self.fusion, cur) == Fusion::None
                 {
                     if let Some(slot) = extra.get_mut(n_extra) {
@@ -656,7 +718,7 @@ impl CmpCincScan<'_, '_> {
             || extra.iter().take(n_extra).any(|&u| u == cur)
             || at_u32(self.use_count, cur) != 1
             || at_u32(self.inst_block, cur) != b
-            || at_bool(self.skip_emit, cur)
+            || is_skipped(self.skip_emit, cur)
         {
             return None;
         }
@@ -665,7 +727,7 @@ impl CmpCincScan<'_, '_> {
             vi >= len
                 || vi == cur
                 || vi == cur_inst
-                || at_bool(self.skip_emit, vi)
+                || is_skipped(self.skip_emit, vi)
                 || used.iter().take(n_used).any(|&u| u == vi)
                 || extra.iter().take(n_extra).any(|&u| u == vi)
         };
@@ -796,7 +858,7 @@ impl CmpCincScan<'_, '_> {
                 && at_u32(self.use_count, cur) == 1
                 && at_u32(self.inst_block, cur) == b
                 && self.view.op(cur) == Op::Zext
-                && !at_bool(self.skip_emit, cur)
+                && !is_skipped(self.skip_emit, cur)
                 && at_fusion(self.fusion, cur) == Fusion::None
             {
                 if let Some(slot) = skips.get_mut(n_skips) {
@@ -811,7 +873,7 @@ impl CmpCincScan<'_, '_> {
         if cur >= len
             || at_u32(self.use_count, cur) != 1
             || at_u32(self.inst_block, cur) != b
-            || at_bool(self.skip_emit, cur)
+            || is_skipped(self.skip_emit, cur)
         {
             return None;
         }
@@ -904,7 +966,7 @@ impl CmpCincScan<'_, '_> {
                 Fusion::None => {
                     let ci = to_idx(cond_v);
                     if ci >= len
-                        || at_bool(self.skip_emit, ci)
+                        || is_skipped(self.skip_emit, ci)
                         || ty_at(self.view.tys, ci) != Ty::I1
                         || collides(cond_v)
                     {
@@ -919,7 +981,7 @@ impl CmpCincScan<'_, '_> {
                         let flag = at_u32(self.view.data, ci);
                         let fi = to_idx(flag);
                         (fi < len
-                            && !at_bool(self.skip_emit, fi)
+                            && !is_skipped(self.skip_emit, fi)
                             && !collides(flag)
                             && value_fits_unsigned_bits(self.view, self.const_u64, flag, 1))
                         .then_some(flag)
@@ -934,8 +996,8 @@ impl CmpCincScan<'_, '_> {
                     }
                 }
                 Fusion::CmpSelect { cond: mut cond1, a: mut a1, b: mut b1, op_ty: op_ty1 } => {
-                    if at_bool(self.skip_emit, to_idx(a1))
-                        || at_bool(self.skip_emit, to_idx(b1))
+                    if is_skipped(self.skip_emit, to_idx(a1))
+                        || is_skipped(self.skip_emit, to_idx(b1))
                         || collides(a1)
                         || collides(b1)
                     {
@@ -1033,7 +1095,7 @@ impl CmpCincScan<'_, '_> {
                     let fi = to_idx(first_cand);
                     if fi >= len
                         || fi == cur
-                        || at_bool(self.skip_emit, fi)
+                        || is_skipped(self.skip_emit, fi)
                         || skips.iter().take(n_skips).any(|&u| u == fi)
                         || second_m.extra.iter().take(second_m.n_extra).any(|&u| u == fi)
                     {
@@ -1061,7 +1123,7 @@ impl CmpCincScan<'_, '_> {
                                 && at_u32(self.use_count, fcur) == 1
                                 && at_u32(self.inst_block, fcur) == b
                                 && self.view.op(fcur) == Op::Zext
-                                && !at_bool(self.skip_emit, fcur)
+                                && !is_skipped(self.skip_emit, fcur)
                                 && at_fusion(self.fusion, fcur) == Fusion::None
                             {
                                 if let Some(slot) = first_skips.get_mut(n_first_skips) {
@@ -1083,7 +1145,7 @@ impl CmpCincScan<'_, '_> {
                         && at_u32(self.use_count, fcur) == 1
                         && at_u32(self.inst_block, fcur) == b
                         && at_fusion(self.fusion, fcur) == Fusion::None
-                        && !at_bool(self.skip_emit, fcur)
+                        && !is_skipped(self.skip_emit, fcur)
                         && self.view.op(fcur) == Op::Icmp
                         && ty_at(self.view.tys, fcur) == Ty::I1
                         && at_u8(self.view.flags, fcur) == 0
@@ -1094,8 +1156,8 @@ impl CmpCincScan<'_, '_> {
                             let mut b1 = at_u32(self.view.extra, cat + 2);
                             let op_ty1 = ty_at(self.view.tys, to_idx(a1));
                             let bad = op_ty1 == Ty::I128
-                                || at_bool(self.skip_emit, to_idx(a1))
-                                || at_bool(self.skip_emit, to_idx(b1))
+                                || is_skipped(self.skip_emit, to_idx(a1))
+                                || is_skipped(self.skip_emit, to_idx(b1))
                                 || second_m
                                     .extra
                                     .iter()
@@ -1603,6 +1665,45 @@ enum RematGlobalPlan {
     None,
     Got { target: u32 },
     OwnRelro { off: u32 },
+}
+
+soa! {
+    /// Per-instruction core AArch64 ISel, packed flags, and emit metadata in one slab.
+    #[derive(Clone, Copy)]
+    struct InstCoreRow, InstCoreSoa, InstCoreRef {
+        inst_block: u32 => inst_block / inst_block_mut,
+        use_count: u32 => use_count / use_count_mut,
+        const_u64: Option<u64> => const_u64 / const_u64_mut,
+        fusion: Fusion => fusion / fusion_mut,
+        flags: u16 => flags / flags_mut,
+        remat_global_plan: RematGlobalPlan => remat_global_plan / remat_global_plan_mut,
+        use_blk_state: u32 => use_blk_state / use_blk_state_mut,
+        unreach_ord: u32 => unreach_ord / unreach_ord_mut,
+    }
+}
+
+soa! {
+    /// Per-instruction Pass 2a/2b fusion & immediate-folding counters in one slab (dropped before regalloc).
+    #[derive(Clone, Copy)]
+    struct InstFoldRow, InstFoldSoa, InstFoldRef {
+        slot_addr_folded_uses: u32 => slot_addr_folded_uses / slot_addr_folded_uses_mut,
+        ptr_off_foldable_uses: u32 => ptr_off_foldable_uses / ptr_off_foldable_uses_mut,
+        ptr_shl_foldable_uses: u32 => ptr_shl_foldable_uses / ptr_shl_foldable_uses_mut,
+        ptr_byte_foldable_uses: u32 => ptr_byte_foldable_uses / ptr_byte_foldable_uses_mut,
+        shl_foldable_ptr_uses: u32 => shl_foldable_ptr_uses / shl_foldable_ptr_uses_mut,
+        splat_fusable_uses: u32 => splat_fusable_uses / splat_fusable_uses_mut,
+        mask_shift_uses: u32 => mask_shift_uses / mask_shift_uses_mut,
+        imm_uses: u32 => imm_uses / imm_uses_mut,
+    }
+}
+
+soa! {
+    /// Per-block AArch64 emission word offsets and packed cleanup/emitted/align16 flags in one slab.
+    #[derive(Clone, Copy)]
+    struct BlockEmitRow, BlockEmitSoa, BlockEmitRef {
+        word_off: usize => word_off / word_off_mut,
+        flags: u8 => flags / flags_mut,
+    }
 }
 
 #[inline]
@@ -17629,7 +17730,7 @@ mod tests {
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{BlockKind, Conv},
     };
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{Alloc, Vec, soa};
     use blaze_tier::{Emitted, Machine, Names, Outside, RoutinePlaces};
 
     use super::{CallMode, emit_sota_a64};
@@ -17837,12 +17938,16 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_mix = exec_leaf(wymix_emitted);
+            // SAFETY: `ex_mix` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_mix`.
             let f_mix: extern "C" fn(u64, u64) -> u64 = unsafe { ex_mix.as_fn() };
             let ex_wide = exec_leaf(wide_emitted);
+            // SAFETY: `ex_wide` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u128` and outlives `f_wide`.
             let f_wide: extern "C" fn(u64, u64) -> u128 = unsafe { ex_wide.as_fn() };
             let ex_half = exec_leaf(half_emitted);
+            // SAFETY: `ex_half` is sealed AArch64 `Conv::C` code matching `(u128, u64) -> u128` and outlives `f_half`.
             let f_half: extern "C" fn(u128, u64) -> u128 = unsafe { ex_half.as_fn() };
             let ex_const = exec_leaf(const_emitted);
+            // SAFETY: `ex_const` is sealed AArch64 `Conv::C` code matching `(u64) -> u128` and outlives `f_const`.
             let f_const: extern "C" fn(u64) -> u128 = unsafe { ex_const.as_fn() };
 
             let cases: &[(u64, u64)] = &[
@@ -17988,6 +18093,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const f32, *mut f32, u64, f32)` and outlives `f`.
             let f: extern "C" fn(*const f32, *mut f32, u64, f32) = unsafe { ex.as_fn() };
             let mut x = [0.0f32; 32];
             let mut y = [0.0f32; 32];
@@ -18100,10 +18206,13 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_wy = exec_leaf(wyhash_umulhi_first);
+            // SAFETY: `ex_wy` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_wy`.
             let f_wy: extern "C" fn(u64, u64) -> u64 = unsafe { ex_wy.as_fn() };
             let ex_lo = exec_leaf(lo_mul_i128);
+            // SAFETY: `ex_lo` is sealed AArch64 `Conv::C` code matching `(u128, u128) -> u64` and outlives `f_lo`.
             let f_lo: extern "C" fn(u128, u128) -> u64 = unsafe { ex_lo.as_fn() };
             let ex_lo32 = exec_leaf(lo_mul_i32);
+            // SAFETY: `ex_lo32` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u32` and outlives `f_lo32`.
             let f_lo32: extern "C" fn(u64, u64) -> u32 = unsafe { ex_lo32.as_fn() };
 
             let cases: &[(u64, u64)] = &[
@@ -18193,6 +18302,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex8 = exec_leaf(e8);
+            // SAFETY: `ex8` is sealed AArch64 `Conv::C` code matching `(*const u8, *mut u8)` and outlives `f8`.
             let f8: extern "C" fn(*const u8, *mut u8) = unsafe { ex8.as_fn() };
             let in8: [u8; 16] = [0x00, 0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff, 0x55, 0xaa, 0x81, 0x42, 0x24, 0x18, 0x99];
             let mut out8 = [0u8; 16];
@@ -18202,6 +18312,7 @@ mod tests {
             }
 
             let ex16 = exec_leaf(e16);
+            // SAFETY: `ex16` is sealed AArch64 `Conv::C` code matching `(*const u16, *mut u16)` and outlives `f16`.
             let f16: extern "C" fn(*const u16, *mut u16) = unsafe { ex16.as_fn() };
             let in16: [u16; 8] = [0x0000, 0x0001, 0x8001, 0x5555, 0xaaaa, 0x0fff, 0xfffe, 0xffff];
             let mut out16 = [0u16; 8];
@@ -18211,6 +18322,7 @@ mod tests {
             }
 
             let ex32 = exec_leaf(e32);
+            // SAFETY: `ex32` is sealed AArch64 `Conv::C` code matching `(*const u32, *mut u32)` and outlives `f32_fn`.
             let f32_fn: extern "C" fn(*const u32, *mut u32) = unsafe { ex32.as_fn() };
             let in32: [u32; 4] = [0x0000_0000, 0xdead_beef, 0x5555_aaaa, 0xffff_ffff];
             let mut out32 = [0u32; 4];
@@ -18220,6 +18332,7 @@ mod tests {
             }
 
             let ex64 = exec_leaf(e64);
+            // SAFETY: `ex64` is sealed AArch64 `Conv::C` code matching `(*const u64, *mut u64)` and outlives `f64_fn`.
             let f64_fn: extern "C" fn(*const u64, *mut u64) = unsafe { ex64.as_fn() };
             let in64: [u64; 2] = [0x0123_4567_89ab_cdef, u64::MAX];
             let mut out64 = [0u64; 2];
@@ -18267,6 +18380,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const f32) -> f32` and outlives `f`.
                 let f: extern "C" fn(*const f32) -> f32 = unsafe { ex.as_fn() };
                 assert_eq!(f(f32_vals.as_ptr()).to_bits(), f32_vals[lane as usize].to_bits(), "v4f32 extract lane {lane}");
             }
@@ -18285,6 +18399,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const f64) -> f64` and outlives `f`.
                 let f: extern "C" fn(*const f64) -> f64 = unsafe { ex.as_fn() };
                 assert_eq!(f(f64_vals.as_ptr()).to_bits(), f64_vals[lane as usize].to_bits(), "v2f64 extract lane {lane}");
             }
@@ -18299,6 +18414,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const u32) -> u32` and outlives `f`.
                 let f: extern "C" fn(*const u32) -> u32 = unsafe { ex.as_fn() };
                 assert_eq!(f(i32_vals.as_ptr()), i32_vals[lane as usize], "v4i32 extract lane {lane}");
             }
@@ -18313,6 +18429,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const u64) -> u64` and outlives `f`.
                 let f: extern "C" fn(*const u64) -> u64 = unsafe { ex.as_fn() };
                 assert_eq!(f(i64_vals.as_ptr()), i64_vals[lane as usize], "v2i64 extract lane {lane}");
             }
@@ -18327,6 +18444,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const u8) -> u8` and outlives `f`.
                 let f: extern "C" fn(*const u8) -> u8 = unsafe { ex.as_fn() };
                 assert_eq!(f(i8_vals.as_ptr()), i8_vals[lane as usize], "v16i8 extract lane {lane}");
             }
@@ -18438,6 +18556,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_mm = exec_leaf(matmul_emitted);
+            // SAFETY: `ex_mm` is sealed AArch64 `Conv::C` code matching `(*const f32, *const f32, *mut f32)` and outlives `f_mm`.
             let f_mm: extern "C" fn(*const f32, *const f32, *mut f32) = unsafe { ex_mm.as_fn() };
             let a_val = 2.75f32;
             let b_arr: [f32; 16] = core::array::from_fn(|k| (k as f32) * 0.5 - 3.0);
@@ -18449,6 +18568,7 @@ mod tests {
             }
 
             let ex_fma = exec_leaf(param_f32_emitted);
+            // SAFETY: `ex_fma` is sealed AArch64 `Conv::C` code matching `(f32, *const f32, *mut f32)` and outlives `f_fma`.
             let f_fma: extern "C" fn(f32, *const f32, *mut f32) = unsafe { ex_fma.as_fn() };
             let x4 = [1.5f32, -2.25, 3.75, 0.125];
             let mut y4 = [0.5f32, 1.0, -4.0, 2.5];
@@ -18459,6 +18579,7 @@ mod tests {
             }
 
             let ex_f64 = exec_leaf(f64_emitted);
+            // SAFETY: `ex_f64` is sealed AArch64 `Conv::C` code matching `(f64, *const f64, *mut f64)` and outlives `f_f64`.
             let f_f64: extern "C" fn(f64, *const f64, *mut f64) = unsafe { ex_f64.as_fn() };
             let x2 = [3.5f64, -7.25];
             let mut out2 = [0.0f64; 2];
@@ -18560,6 +18681,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*const u64, u64, u64) -> u64` and outlives `f`.
                 let f: extern "C" fn(*const u64, u64, u64) -> u64 = unsafe { ex.as_fn() };
                 let data: [u64; 16] = core::array::from_fn(|k| (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(17));
                 for len in [0usize, 1, 2, 7, 16] {
@@ -18614,6 +18736,7 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let ex = exec_leaf(emitted);
+                // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8)` and outlives `f`.
                 let f: extern "C" fn(*mut u8, *const u8) = unsafe { ex.as_fn() };
                 let init: [u8; 128] = core::array::from_fn(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xff) as u8);
                 let src_off = 32usize;
@@ -18632,9 +18755,7 @@ mod tests {
                     let mut want = init;
                     want.copy_within(src_off..(src_off + n), dst_off);
                     let base = got.as_mut_ptr();
-                    unsafe {
-                        f(base.add(dst_off), base.add(src_off));
-                    }
+                    f(base.wrapping_add(dst_off), base.wrapping_add(src_off));
                     assert_eq!(got, want, "n={n} delta={delta}: overlap-safe memmove mismatch");
                 }
             }
@@ -18682,11 +18803,12 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8, u64, u64, u64) -> u64` and outlives `f`.
             let f: extern "C" fn(*mut u8, *const u8, u64, u64, u64) -> u64 = unsafe { ex.as_fn() };
             let mut buf = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
             let (av, bv, cv) = (0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc);
             let base = buf.as_mut_ptr();
-            let got_ret = unsafe { f(base.add(2), base, av, bv, cv) };
+            let got_ret = f(base.wrapping_add(2), base, av, bv, cv);
             let want_ret = ((av.wrapping_add(bv)) ^ cv).wrapping_add(av).wrapping_add(bv).wrapping_add(cv);
             assert_eq!(got_ret, want_ret);
             assert_eq!(buf, [1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12]);
@@ -18769,6 +18891,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(*mut u64, u64, u64, u64) -> u64` and outlives `f`.
             let f: extern "C" fn(*mut u64, u64, u64, u64) -> u64 = unsafe { ex.as_fn() };
             let mut arr = [10u64, 20, 30, 40, 50, 60, 70, 80];
 
@@ -18866,19 +18989,26 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_and64 = exec_leaf(and_lsr64);
+            // SAFETY: `ex_and64` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_and64`.
             let f_and64: extern "C" fn(u64, u64) -> u64 = unsafe { ex_and64.as_fn() };
             let ex_and64_lhs = exec_leaf(and_lsr64_lhs);
+            // SAFETY: `ex_and64_lhs` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_and64_lhs`.
             let f_and64_lhs: extern "C" fn(u64, u64) -> u64 = unsafe { ex_and64_lhs.as_fn() };
             let ex_or64 = exec_leaf(or_lsl64);
+            // SAFETY: `ex_or64` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_or64`.
             let f_or64: extern "C" fn(u64, u64) -> u64 = unsafe { ex_or64.as_fn() };
             let ex_xor64 = exec_leaf(xor_asr64);
+            // SAFETY: `ex_xor64` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_xor64`.
             let f_xor64: extern "C" fn(u64, u64) -> u64 = unsafe { ex_xor64.as_fn() };
 
             let ex_and32 = exec_leaf(and_lsr32);
+            // SAFETY: `ex_and32` is sealed AArch64 `Conv::C` code matching `(u32, u32) -> u32` and outlives `f_and32`.
             let f_and32: extern "C" fn(u32, u32) -> u32 = unsafe { ex_and32.as_fn() };
             let ex_or32 = exec_leaf(or_lsl32);
+            // SAFETY: `ex_or32` is sealed AArch64 `Conv::C` code matching `(u32, u32) -> u32` and outlives `f_or32`.
             let f_or32: extern "C" fn(u32, u32) -> u32 = unsafe { ex_or32.as_fn() };
             let ex_xor32 = exec_leaf(xor_asr32);
+            // SAFETY: `ex_xor32` is sealed AArch64 `Conv::C` code matching `(u32, u32) -> u32` and outlives `f_xor32`.
             let f_xor32: extern "C" fn(u32, u32) -> u32 = unsafe { ex_xor32.as_fn() };
 
             let cases64: &[(u64, u64)] = &[
@@ -19028,6 +19158,7 @@ mod tests {
             let vals_arr: [u64; 8] = [1111, 2222, 3333, 4444, 5555, 6666, 7777, 8888];
 
             let ex_same = exec_leaf(dual_same_blk);
+            // SAFETY: `ex_same` is sealed AArch64 `Conv::C` code matching `(*const u64, *const u64, u64) -> u64` and outlives `f_same`.
             let f_same: extern "C" fn(*const u64, *const u64, u64) -> u64 = unsafe { ex_same.as_fn() };
             for slot in 0..8usize {
                 assert_eq!(
@@ -19038,6 +19169,7 @@ mod tests {
             }
 
             let ex_cross = exec_leaf(dual_cross_blk);
+            // SAFETY: `ex_cross` is sealed AArch64 `Conv::C` code matching `(*const u64, *const u64, u64, u64) -> u64` and outlives `f_cross`.
             let f_cross: extern "C" fn(*const u64, *const u64, u64, u64) -> u64 = unsafe { ex_cross.as_fn() };
             for slot in 0..8usize {
                 assert_eq!(
@@ -19053,6 +19185,7 @@ mod tests {
             }
 
             let ex_esc = exec_leaf(shared_shl_escaping);
+            // SAFETY: `ex_esc` is sealed AArch64 `Conv::C` code matching `(*const u64, u64) -> u64` and outlives `f_esc`.
             let f_esc: extern "C" fn(*const u64, u64) -> u64 = unsafe { ex_esc.as_fn() };
             for slot in 0..8usize {
                 assert_eq!(
@@ -19146,11 +19279,17 @@ mod tests {
             let ex_cb_i32 = exec_leaf(crc32cb_i32);
             let ex_cx = exec_leaf(crc32cx);
 
+            // SAFETY: `ex_b_i8` is sealed AArch64 `Conv::C` code matching `(u32, u8) -> u32` and outlives `f_b_i8`.
             let f_b_i8: extern "C" fn(u32, u8) -> u32 = unsafe { ex_b_i8.as_fn() };
+            // SAFETY: `ex_b_i32` is sealed AArch64 `Conv::C` code matching `(u32, u32) -> u32` and outlives `f_b_i32`.
             let f_b_i32: extern "C" fn(u32, u32) -> u32 = unsafe { ex_b_i32.as_fn() };
+            // SAFETY: `ex_x` is sealed AArch64 `Conv::C` code matching `(u32, u64) -> u32` and outlives `f_x`.
             let f_x: extern "C" fn(u32, u64) -> u32 = unsafe { ex_x.as_fn() };
+            // SAFETY: `ex_cb_i8` is sealed AArch64 `Conv::C` code matching `(u32, u8) -> u32` and outlives `f_cb_i8`.
             let f_cb_i8: extern "C" fn(u32, u8) -> u32 = unsafe { ex_cb_i8.as_fn() };
+            // SAFETY: `ex_cb_i32` is sealed AArch64 `Conv::C` code matching `(u32, u32) -> u32` and outlives `f_cb_i32`.
             let f_cb_i32: extern "C" fn(u32, u32) -> u32 = unsafe { ex_cb_i32.as_fn() };
+            // SAFETY: `ex_cx` is sealed AArch64 `Conv::C` code matching `(u32, u64) -> u32` and outlives `f_cx`.
             let f_cx: extern "C" fn(u32, u64) -> u32 = unsafe { ex_cx.as_fn() };
 
             for &(acc, byte) in &[
@@ -19307,6 +19446,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(u32, u64) -> u64` and outlives `f`.
             let f: extern "C" fn(u32, u64) -> u64 = unsafe { ex.as_fn() };
             let x_in = 0x1234_5678u32;
             let y_in = 0xdead_beef_cafe_babeu64;
@@ -19505,12 +19645,16 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex1 = exec_leaf(copy_folded_ptr_add);
+            // SAFETY: `ex1` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8)` and outlives `f1`.
             let f1: extern "C" fn(*mut u8, *const u8) = unsafe { ex1.as_fn() };
             let ex2 = exec_leaf(copy_live_src_advance);
+            // SAFETY: `ex2` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8) -> *const u8` and outlives `f2`.
             let f2: extern "C" fn(*mut u8, *const u8) -> *const u8 = unsafe { ex2.as_fn() };
             let ex3 = exec_leaf(aliasing_blocked);
+            // SAFETY: `ex3` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8, *mut u8, u8)` and outlives `f3`.
             let f3: extern "C" fn(*mut u8, *const u8, *mut u8, u8) = unsafe { ex3.as_fn() };
             let ex5 = exec_leaf(spilled_ptrs_copy);
+            // SAFETY: `ex5` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8, u64) -> u64` and outlives `f5`.
             let f5: extern "C" fn(*mut u8, *const u8, u64) -> u64 = unsafe { ex5.as_fn() };
 
             let init: [u8; 128] = core::array::from_fn(|i| u8::try_from((i.wrapping_mul(41).wrapping_add(7)) & 0xff).unwrap_or(0));
@@ -19524,19 +19668,17 @@ mod tests {
                     let mut want = init;
                     want.copy_within(src_off..(src_off + 16), eff_dst);
                     let base1 = got1.as_mut_ptr();
-                    unsafe {
-                        f1(base1.add(eff_dst - 16), base1.add(src_off));
-                    }
+                    f1(base1.wrapping_add(eff_dst - 16), base1.wrapping_add(src_off));
                     assert_eq!(got1, want, "f1 mismatch for src_off={src_off}, delta={delta}");
 
                     // f2 writes directly to `eff_dst` and returns `src + 16`.
                     let mut got2 = init;
                     let base2 = got2.as_mut_ptr();
-                    let ret_ptr = unsafe { f2(base2.add(eff_dst), base2.add(src_off)) };
+                    let ret_ptr = f2(base2.wrapping_add(eff_dst), base2.wrapping_add(src_off));
                     assert_eq!(got2, want, "f2 mismatch for src_off={src_off}, delta={delta}");
                     assert_eq!(
                         ret_ptr,
-                        unsafe { base2.add(src_off + 16) },
+                        base2.wrapping_add(src_off + 16),
                         "f2 must return src + 16 without clobbering src before ldr q30"
                     );
                 }
@@ -19545,9 +19687,7 @@ mod tests {
             // Aliasing negative control: clobbering `src[0]` between Load and Store MUST NOT affect copied bytes!
             let mut got3 = init;
             let base3 = got3.as_mut_ptr();
-            unsafe {
-                f3(base3.add(64), base3.add(33), base3.add(33), 0xaa);
-            }
+            f3(base3.wrapping_add(64), base3.wrapping_add(33), base3.wrapping_add(33), 0xaa);
             assert_eq!(got3[33], 0xaa);
             assert_eq!(&got3[64..80], &init[33..49], "aliasing store between load and store must preserve original loaded bytes");
 
@@ -19563,7 +19703,7 @@ mod tests {
                 want_acc ^= c;
             }
             let base5 = got5.as_mut_ptr();
-            let got_acc = unsafe { f5(base5.add(71 - 16), base5.add(35), seed) };
+            let got_acc = f5(base5.wrapping_add(71 - 16), base5.wrapping_add(35), seed);
             assert_eq!(got_acc, want_acc);
             assert_eq!(got5, want5, "spilled-ptrs fused i128 copy mismatch");
         }
@@ -19707,10 +19847,13 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex1 = exec_leaf(copy32_direct);
+            // SAFETY: `ex1` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8)` and outlives `f1`.
             let f1: extern "C" fn(*mut u8, *const u8) = unsafe { ex1.as_fn() };
             let ex2 = exec_leaf(copy32_ptr_add);
+            // SAFETY: `ex2` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8)` and outlives `f2`.
             let f2: extern "C" fn(*mut u8, *const u8) = unsafe { ex2.as_fn() };
             let ex4 = exec_leaf(sequential_16x2);
+            // SAFETY: `ex4` is sealed AArch64 `Conv::C` code matching `(*mut u8, *const u8)` and outlives `f4`.
             let f4: extern "C" fn(*mut u8, *const u8) = unsafe { ex4.as_fn() };
 
             let init: [u8; 128] = core::array::from_fn(|i| {
@@ -19726,12 +19869,12 @@ mod tests {
 
                     let mut got1 = init;
                     let p1 = got1.as_mut_ptr();
-                    unsafe { f1(p1.add(dst_off), p1.add(src_off)); }
+                    f1(p1.wrapping_add(dst_off), p1.wrapping_add(src_off));
                     assert_eq!(got1, want, "copy32_direct mismatch for src_off={src_off}, delta={delta}");
 
                     let mut got2 = init;
                     let p2 = got2.as_mut_ptr();
-                    unsafe { f2(p2.add(dst_off), p2.add(src_off)); }
+                    f2(p2.wrapping_add(dst_off), p2.wrapping_add(src_off));
                     assert_eq!(got2, want, "copy32_ptr_add mismatch for src_off={src_off}, delta={delta}");
                 }
             }
@@ -19742,7 +19885,7 @@ mod tests {
             want4.copy_within(32..48, 40);
             want4.copy_within(48..64, 56);
             let p4 = got4.as_mut_ptr();
-            unsafe { f4(p4.add(40), p4.add(32)); }
+            f4(p4.wrapping_add(40), p4.wrapping_add(32));
             assert_eq!(got4, want4, "sequential 16x2 copy with d = s + 8 must preserve sequential aliasing semantics");
         }
     }
@@ -19896,20 +20039,28 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_and = exec_leaf(and_mask);
+            // SAFETY: `ex_and` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_and`.
             let f_and: extern "C" fn(u64) -> u64 = unsafe { ex_and.as_fn() };
             let ex_clz = exec_leaf(clz);
+            // SAFETY: `ex_clz` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_clz`.
             let f_clz: extern "C" fn(u64) -> u64 = unsafe { ex_clz.as_fn() };
             let ex_ctz = exec_leaf(ctz);
+            // SAFETY: `ex_ctz` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ctz`.
             let f_ctz: extern "C" fn(u64) -> u64 = unsafe { ex_ctz.as_fn() };
             let ex_pop = exec_leaf(popcnt);
+            // SAFETY: `ex_pop` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_pop`.
             let f_pop: extern "C" fn(u64) -> u64 = unsafe { ex_pop.as_fn() };
             let ex_lsr = exec_leaf(lshr32);
+            // SAFETY: `ex_lsr` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_lsr`.
             let f_lsr: extern "C" fn(u64) -> u64 = unsafe { ex_lsr.as_fn() };
             let ex_ext = exec_leaf(ubfx_32_16);
+            // SAFETY: `ex_ext` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ext`.
             let f_ext: extern "C" fn(u64) -> u64 = unsafe { ex_ext.as_fn() };
             let ex_umax32 = exec_leaf(umax_i32_lse);
+            // SAFETY: `ex_umax32` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_umax32`.
             let f_umax32: extern "C" fn(u64, u64) -> u64 = unsafe { ex_umax32.as_fn() };
             let ex_umax64 = exec_leaf(umax_zext_i64);
+            // SAFETY: `ex_umax64` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_umax64`.
             let f_umax64: extern "C" fn(u64, u64) -> u64 = unsafe { ex_umax64.as_fn() };
 
             for x in [0u64, 1, 0x3fffff, 0xdead_beef_cafe_babe, 0x8000_0000_ffff_ffff, u64::MAX] {
@@ -19996,14 +20147,19 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_param = exec_leaf(raw_param);
+            // SAFETY: `ex_param` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_param`.
             let f_param: extern "C" fn(u64, u64) -> u64 = unsafe { ex_param.as_fn() };
             let ex_add = exec_leaf(unbounded_add);
+            // SAFETY: `ex_add` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_add`.
             let f_add: extern "C" fn(u64, u64) -> u64 = unsafe { ex_add.as_fn() };
             let ex_lsr31 = exec_leaf(lshr31);
+            // SAFETY: `ex_lsr31` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_lsr31`.
             let f_lsr31: extern "C" fn(u64, u64) -> u64 = unsafe { ex_lsr31.as_fn() };
             let ex_lsr64 = exec_leaf(lshr64);
+            // SAFETY: `ex_lsr64` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_lsr64`.
             let f_lsr64: extern "C" fn(u64, u64) -> u64 = unsafe { ex_lsr64.as_fn() };
             let ex_asr32 = exec_leaf(ashr32);
+            // SAFETY: `ex_asr32` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_asr32`.
             let f_asr32: extern "C" fn(u64, u64) -> u64 = unsafe { ex_asr32.as_fn() };
 
             let x = 0xffff_ffff_1234_5678u64;
@@ -20062,8 +20218,10 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_wider = exec_leaf(wider_mask);
+            // SAFETY: `ex_wider` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_wider`.
             let f_wider: extern "C" fn(u64) -> u64 = unsafe { ex_wider.as_fn() };
             let ex_exact = exec_leaf(exact_mask);
+            // SAFETY: `ex_exact` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_exact`.
             let f_exact: extern "C" fn(u64) -> u64 = unsafe { ex_exact.as_fn() };
             for x in [0u64, 0xab, 0x3f_ffab, 0xdead_beef_cafe_12ab, u64::MAX] {
                 assert_eq!(f_wider(x), x & 0xff);
@@ -20117,6 +20275,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f`.
             let f: extern "C" fn(u64, u64) -> u64 = unsafe { ex.as_fn() };
             assert_eq!(f(0xDEAD_BEEF_0000_0005, 0x0000_0000_0000_000A), (1u64 << 32) | 12);
             assert_eq!(f(0xDEAD_BEEF_FFFF_FFFE, 0xCAFE_BABE_0000_0005), 5);
@@ -20230,12 +20389,16 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_zext = exec_leaf(zext_emitted);
+            // SAFETY: `ex_zext` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_zext`.
             let f_zext: extern "C" fn(u64) -> u64 = unsafe { ex_zext.as_fn() };
             let ex_sel = exec_leaf(select_emitted);
+            // SAFETY: `ex_sel` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_sel`.
             let f_sel: extern "C" fn(u64, u64) -> u64 = unsafe { ex_sel.as_fn() };
             let ex_bp = exec_leaf(block_param_emitted);
+            // SAFETY: `ex_bp` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_bp`.
             let f_bp: extern "C" fn(u64, u64) -> u64 = unsafe { ex_bp.as_fn() };
             let ex_ret = exec_leaf(ret_i32_emitted);
+            // SAFETY: `ex_ret` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ret`.
             let f_ret: extern "C" fn(u64) -> u64 = unsafe { ex_ret.as_fn() };
 
             let dirty = 0xDEAD_BEEF_0000_0005u64;
@@ -20329,8 +20492,10 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_direct = exec_leaf(direct_br);
+            // SAFETY: `ex_direct` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_direct`.
             let f_direct: extern "C" fn(u64) -> u64 = unsafe { ex_direct.as_fn() };
             let ex_edge = exec_leaf(edge_move_br);
+            // SAFETY: `ex_edge` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_edge`.
             let f_edge: extern "C" fn(u64) -> u64 = unsafe { ex_edge.as_fn() };
 
             for f in [f_direct, f_edge] {
@@ -20450,10 +20615,13 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_sub = exec_leaf(sub_lshr);
+            // SAFETY: `ex_sub` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_sub`.
             let f_sub: extern "C" fn(u64, u64) -> u64 = unsafe { ex_sub.as_fn() };
             let ex_add = exec_leaf(add_neg_lshr);
+            // SAFETY: `ex_add` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_add`.
             let f_add: extern "C" fn(u64, u64) -> u64 = unsafe { ex_add.as_fn() };
             let ex_ptr = exec_leaf(ptr_sub_lshr);
+            // SAFETY: `ex_ptr` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_ptr`.
             let f_ptr: extern "C" fn(u64, u64) -> u64 = unsafe { ex_ptr.as_fn() };
 
             for &(a, bv) in &[
@@ -20538,6 +20706,7 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f`.
             let f: extern "C" fn(u64) -> u64 = unsafe { ex.as_fn() };
             for &x_in in &[0u64, 1, 42, 0x1234_5678_9abc_def0, u64::MAX - 5] {
                 let mut want = 0u64;
@@ -20651,6 +20820,7 @@ mod tests {
             use blaze_lir::eval::{self, Outcome, Val};
 
             let ex = exec_leaf(emitted);
+            // SAFETY: `ex` is sealed AArch64 `Conv::C` code matching 10 `u64` args -> `u64` and outlives `f`.
             let f: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
                 unsafe { ex.as_fn() };
             let cases: [[u64; 10]; 4] = [
@@ -20823,10 +20993,13 @@ mod tests {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let ex_ptr = exec_leaf(ptr_sub);
+            // SAFETY: `ex_ptr` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_ptr`.
             let f_ptr: extern "C" fn(u64, u64) -> u64 = unsafe { ex_ptr.as_fn() };
             let ex_add64 = exec_leaf(add64_neg);
+            // SAFETY: `ex_add64` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_add64`.
             let f_add64: extern "C" fn(u64, u64) -> u64 = unsafe { ex_add64.as_fn() };
             let ex_add32 = exec_leaf(add32_neg);
+            // SAFETY: `ex_add32` is sealed AArch64 `Conv::C` code matching `(u32, u32) -> u32` and outlives `f_add32`.
             let f_add32: extern "C" fn(u32, u32) -> u32 = unsafe { ex_add32.as_fn() };
 
             for &(p, x) in &[
@@ -23036,6 +23209,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
+            // SAFETY: Standard Darwin libSystem C ABI signature for `sysctlbyname(3)`.
             unsafe extern "C" {
                 fn sysctlbyname(
                     name: *const core::ffi::c_char,
@@ -24952,12 +25126,17 @@ mod tests {
             let ex_ult0 = exec_leaf(ult_lhs0_x64);
             let ex_ule32 = exec_leaf(ule_i32);
             let ex_ule8 = exec_leaf(ule_i8);
-            // SAFETY: all six emitted leaves match `extern "C" fn(u64) -> u64`.
+            // SAFETY: `ex_ule` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ule`.
             let f_ule: extern "C" fn(u64) -> u64 = unsafe { ex_ule.as_fn() };
+            // SAFETY: `ex_ugt` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ugt`.
             let f_ugt: extern "C" fn(u64) -> u64 = unsafe { ex_ugt.as_fn() };
+            // SAFETY: `ex_uge0` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_uge0`.
             let f_uge0: extern "C" fn(u64) -> u64 = unsafe { ex_uge0.as_fn() };
+            // SAFETY: `ex_ult0` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ult0`.
             let f_ult0: extern "C" fn(u64) -> u64 = unsafe { ex_ult0.as_fn() };
+            // SAFETY: `ex_ule32` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ule32`.
             let f_ule32: extern "C" fn(u64) -> u64 = unsafe { ex_ule32.as_fn() };
+            // SAFETY: `ex_ule8` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_ule8`.
             let f_ule8: extern "C" fn(u64) -> u64 = unsafe { ex_ule8.as_fn() };
             for &x in &[0u64, 1, 2, 0x100, 1u64 << 32, (1u64 << 32) | 1, u64::MAX] {
                 let want_zero = if x == 0 { 101 } else { 202 };
@@ -25081,12 +25260,17 @@ mod tests {
             let ex_zext_i8 = exec_leaf(add_zext_i8);
             let ex_zext_i16 = exec_leaf(add_zext_i16);
             let ex_sub_ff = exec_leaf(sub_and_ff);
-            // SAFETY: all six emitted leaves match `extern "C" fn(u64, u64) -> u64`.
+            // SAFETY: `ex_add_ff` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_add_ff`.
             let f_add_ff: extern "C" fn(u64, u64) -> u64 = unsafe { ex_add_ff.as_fn() };
+            // SAFETY: `ex_add_ff_lhs` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_add_ff_lhs`.
             let f_add_ff_lhs: extern "C" fn(u64, u64) -> u64 = unsafe { ex_add_ff_lhs.as_fn() };
+            // SAFETY: `ex_add_ffff` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_add_ffff`.
             let f_add_ffff: extern "C" fn(u64, u64) -> u64 = unsafe { ex_add_ffff.as_fn() };
+            // SAFETY: `ex_zext_i8` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_zext_i8`.
             let f_zext_i8: extern "C" fn(u64, u64) -> u64 = unsafe { ex_zext_i8.as_fn() };
+            // SAFETY: `ex_zext_i16` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_zext_i16`.
             let f_zext_i16: extern "C" fn(u64, u64) -> u64 = unsafe { ex_zext_i16.as_fn() };
+            // SAFETY: `ex_sub_ff` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_sub_ff`.
             let f_sub_ff: extern "C" fn(u64, u64) -> u64 = unsafe { ex_sub_ff.as_fn() };
             for &(acc, v) in &[
                 (0u64, 0u64),
@@ -25272,10 +25456,13 @@ mod tests {
             let ex_ptr = exec_leaf(asc_ptr_add);
             let ex_desc = exec_leaf(desc_off);
             let ex_fp = exec_leaf(fp_pair);
-            // SAFETY: emitted leaves match `extern "C" fn(*mut u32, u32, u32)` / `(*mut f32, f32, f32)`.
+            // SAFETY: `ex_asc` is sealed AArch64 `Conv::C` code matching `(*mut u32, u32, u32)` and outlives `f_asc`.
             let f_asc: extern "C" fn(*mut u32, u32, u32) = unsafe { ex_asc.as_fn() };
+            // SAFETY: `ex_ptr` is sealed AArch64 `Conv::C` code matching `(*mut u32, u32, u32)` and outlives `f_ptr`.
             let f_ptr: extern "C" fn(*mut u32, u32, u32) = unsafe { ex_ptr.as_fn() };
+            // SAFETY: `ex_desc` is sealed AArch64 `Conv::C` code matching `(*mut u32, u32, u32)` and outlives `f_desc`.
             let f_desc: extern "C" fn(*mut u32, u32, u32) = unsafe { ex_desc.as_fn() };
+            // SAFETY: `ex_fp` is sealed AArch64 `Conv::C` code matching `(*mut f32, f32, f32)` and outlives `f_fp`.
             let f_fp: extern "C" fn(*mut f32, f32, f32) = unsafe { ex_fp.as_fn() };
 
             let mut buf = [0u32; 4];
@@ -25433,10 +25620,13 @@ mod tests {
             let ex_64_3f = exec_leaf(xor_i64_3f);
             let ex_32_1f = exec_leaf(xor_i32_1f);
             let ex_i1_1 = exec_leaf(xor_i1_1);
-            // SAFETY: emitted leaves match their declared C signatures.
+            // SAFETY: `ex_64_1` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_64_1`.
             let f_64_1: extern "C" fn(u64) -> u64 = unsafe { ex_64_1.as_fn() };
+            // SAFETY: `ex_64_3f` is sealed AArch64 `Conv::C` code matching `(u64) -> u64` and outlives `f_64_3f`.
             let f_64_3f: extern "C" fn(u64) -> u64 = unsafe { ex_64_3f.as_fn() };
+            // SAFETY: `ex_32_1f` is sealed AArch64 `Conv::C` code matching `(u32) -> u32` and outlives `f_32_1f`.
             let f_32_1f: extern "C" fn(u32) -> u32 = unsafe { ex_32_1f.as_fn() };
+            // SAFETY: `ex_i1_1` is sealed AArch64 `Conv::C` code matching `(u64, u64) -> u64` and outlives `f_i1_1`.
             let f_i1_1: extern "C" fn(u64, u64) -> u64 = unsafe { ex_i1_1.as_fn() };
 
             for &x in &[0u64, 1, 0x3f, 0x1234_5678_9abc_def0, u64::MAX] {
@@ -25953,8 +26143,7 @@ mod tests {
                     // SAFETY: `ex` matches `extern "C" fn(*mut u8)`.
                     let f: extern "C" fn(*mut u8) = unsafe { ex.as_fn() };
                     let mut buf = [SENTINEL; 4096 + PAD * 2];
-                    // SAFETY: `PAD + len <= buf.len()`.
-                    let dst_ptr = unsafe { buf.as_mut_ptr().add(PAD) };
+                    let dst_ptr = buf[PAD..].as_mut_ptr();
                     f(dst_ptr);
                     assert!(
                         buf[..PAD].iter().all(|&x| x == SENTINEL),
@@ -26004,8 +26193,7 @@ mod tests {
                 let f: extern "C" fn(*mut u8, u8) = unsafe { ex.as_fn() };
                 for &fill in &[0x00u8, 0xA5u8] {
                     let mut buf = [SENTINEL; 4096 + PAD * 2];
-                    // SAFETY: `PAD + len <= buf.len()`.
-                    let dst_ptr = unsafe { buf.as_mut_ptr().add(PAD) };
+                    let dst_ptr = buf[PAD..].as_mut_ptr();
                     f(dst_ptr, fill);
                     assert!(
                         buf[..PAD].iter().all(|&x| x == SENTINEL),
@@ -26058,8 +26246,7 @@ mod tests {
             // SAFETY: `ex` matches `extern "C" fn(*mut u8) -> *mut u8`.
             let f: extern "C" fn(*mut u8) -> *mut u8 = unsafe { ex.as_fn() };
             let mut buf = [SENTINEL; 1024 + PAD * 2];
-            // SAFETY: `PAD + 1024 <= buf.len()`.
-            let dst_ptr = unsafe { buf.as_mut_ptr().add(PAD) };
+            let dst_ptr = buf[PAD..].as_mut_ptr();
             let ret_ptr = f(dst_ptr);
             assert_eq!(ret_ptr, dst_ptr, "leaf 1024B zero memset must preserve and return dst");
             assert!(buf[..PAD].iter().all(|&x| x == SENTINEL), "leaf pre-buffer sentinel corrupted");

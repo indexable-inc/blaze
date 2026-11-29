@@ -27,7 +27,8 @@ use crate::code::{
 /// 4: the statement tag 51 (`TAIL_CALL`) and inline assembly tables (`asms`, `asm_pieces`,
 /// `asm_ops`) are new.
 /// 5: the statement tag 52 (`CANCELLED`) is new.
-pub const VERSION: u32 = 5;
+/// 6: `OFFSET_OF` (15), `FORMAT_ARGS` (16), `DEFER` (26), `DO` (53), and `ConstKind::CStr` (8) are new.
+pub const VERSION: u32 = 6;
 
 blaze_format_core::record! {
     /// A body record's root: the version, the overlay's bases, then one slice per table of

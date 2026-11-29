@@ -133,10 +133,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let body = self.body;
         let mut c = e.0;
         loop {
-            if self.temp_here.get(c as usize).copied().ok_or(malformed("an expression past `exprs`"))? != NOT_SCOPE {
+            if self.expr_state.temp_heres().get(c as usize).copied().ok_or(malformed("an expression past `exprs`"))? != NOT_SCOPE {
                 return Ok(c);
             }
-            let (up, cond) = *self.expr_parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?;
+            let (up, cond) = self.expr_parent_of(c as usize).ok_or(malformed("an expression past `exprs`"))?;
             if up == NO_EXPR {
                 return Err(unsupported(e, "a borrowed temporary whose type needs drop outside a statement"));
             }
@@ -192,7 +192,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// and whether an `if` branch or a `match` arm lies between (its drop needs a flag).
     fn extended_by(&self, e: ExprId) -> Result<Option<(u32, u32, bool)>, BuildError> {
         let up_of = |c: u32| -> Result<u32, BuildError> {
-            Ok(self.expr_parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?.0)
+            Ok(self.expr_parent_of(c as usize).ok_or(malformed("an expression past `exprs`"))?.0)
         };
         // Up through the operands that share an extended scope, to the outermost borrow.
         let mut c = e.0;
@@ -223,7 +223,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn extending_init(&self, from: u32) -> Result<Option<(u32, bool)>, BuildError> {
         let body = self.body;
         let up_of = |c: u32| -> Result<u32, BuildError> {
-            Ok(self.expr_parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?.0)
+            Ok(self.expr_parent_of(c as usize).ok_or(malformed("an expression past `exprs`"))?.0)
         };
         let mut c = from;
         let mut branch = false;
@@ -376,14 +376,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     }
 
     fn scope_at(&mut self, x: ExprId) -> Result<(), BuildError> {
-        *self.temp_here.get_mut(x.ix()).ok_or(malformed("a temporary scope past `exprs`"))? = SCOPE;
+        *self.expr_state.temp_heres_mut().get_mut(x.ix()).ok_or(malformed("a temporary scope past `exprs`"))? = SCOPE;
         Ok(())
     }
 
     /// `Task::Eval(e)`: when `e` is a temporary scope not yet entered, opens it, queues
     /// `e`'s evaluation inside it and its end after, and says the caller is done.
     pub(super) fn temp_enter(&mut self, e: ExprId) -> Result<bool, BuildError> {
-        let s = self.temp_here.get_mut(e.ix()).ok_or(malformed("an expression past `exprs`"))?;
+        let s = self.expr_state.temp_heres_mut().get_mut(e.ix()).ok_or(malformed("an expression past `exprs`"))?;
         if *s != SCOPE {
             return Ok(false);
         }
@@ -554,12 +554,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     || flag.is_some_and(|(f, home)| f == slot || home == slot)
             }
             Held::Pat(p) => {
-                let home_hit = match self.slots.get(p.ix()).copied().flatten() {
+                let home_hit = match self.pat_state.slots().get(p.ix()).copied().flatten() {
                     Some((Home::Slot(s), _)) => s == slot,
                     Some((Home::At(v, _), _)) => self.value_slot(v) == Some(slot),
                     Some((Home::Indirect(..), _)) | None => false,
                 };
-                let own_hit = match self.owned.get(p.ix()).copied() {
+                let own_hit = match self.pat_state.owned().get(p.ix()).copied() {
                     Some(LocalOwn::Drop(o)) => o.flag == Some(slot) || o.rest == Some(slot),
                     Some(LocalOwn::KeptFlags(s)) => s == slot,
                     _ => false,
@@ -572,7 +572,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     /// Whether `slot` is bound as any local's home (even a non-dropping local not in `scope_pats`).
     pub(super) fn slot_is_local(&self, slot: SlotId) -> bool {
-        self.slots.iter().any(|s| match *s {
+        self.pat_state.slots().iter().any(|s| match *s {
             Some((Home::Slot(s), _)) => s == slot,
             Some((Home::At(v, _), _)) => self.value_slot(v) == Some(slot),
             Some((Home::Indirect(..), _)) | None => false,
@@ -898,16 +898,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         for i in 0..self.scope_pats.len() {
             let Some(&Held::Pat(p)) = self.scope_pats.get(i) else { continue };
-            let Some(LocalOwn::Drop(o)) = self.owned.get(p.ix()).copied() else { continue };
+            let Some(LocalOwn::Drop(o)) = self.pat_state.owned().get(p.ix()).copied() else { continue };
             let moved_out = match o.flag {
-                None => !self.init.get(p.ix()).copied().unwrap_or(false),
-                Some(_) => self.definitely_uninit.get(p.ix()).copied().unwrap_or(false),
+                None => !self.pat_flag(p.ix(), super::PAT_INIT).unwrap_or(false),
+                Some(_) => self.is_du(p.ix()),
             };
             if !moved_out {
                 continue;
             }
             if !self.captured_whole(p)
-                && let Some((Home::Slot(slot), _)) = self.slots.get(p.ix()).copied().flatten()
+                && let Some((Home::Slot(slot), _)) = self.pat_state.slots().get(p.ix()).copied().flatten()
                 && !self.vals_use_slot(slot)
                 && !self.slot_is_named(slot)
             {
@@ -930,11 +930,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         if self.names.is_some() {
             let live_after = self.locals_reachable_after_await();
-            for ix in 0..self.slots.len() {
-                let Some((Home::Slot(slot), _)) = self.slots.get(ix).copied().flatten() else {
+            for ix in 0..self.pat_state.len() {
+                let Some((Home::Slot(slot), _)) = self.pat_state.slots().get(ix).copied().flatten() else {
                     continue;
                 };
-                let rest_slot = match self.owned.get(ix).copied() {
+                let rest_slot = match self.pat_state.owned().get(ix).copied() {
                     Some(LocalOwn::None | LocalOwn::Kept) => None,
                     Some(LocalOwn::KeptFlags(r)) => Some(r),
                     _ => continue,
@@ -1011,7 +1011,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     }
                 }
             }
-            for s in self.slots.iter().flatten() {
+            for s in self.pat_state.slots().iter().flatten() {
                 match s.0 {
                     Home::Slot(slot) => mark(slot),
                     Home::At(v, _) => {
@@ -1022,7 +1022,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     Home::Indirect(..) => {}
                 }
             }
-            for &own in self.owned.iter() {
+            for &own in self.pat_state.owned().iter() {
                 match own {
                     LocalOwn::Drop(o) => {
                         if let Some(f) = o.flag {
@@ -1105,7 +1105,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         for &h in held {
             match h {
                 Held::Pat(p) => {
-                    match self.slots.get(p.ix()).copied().flatten() {
+                    match self.pat_state.slots().get(p.ix()).copied().flatten() {
                         Some((Home::Slot(s), _)) => dead.push(s),
                         Some((Home::At(val, off), _)) => {
                             if let Some(s) = self.whole_slot((val, off)) {
@@ -1114,7 +1114,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         }
                         Some((Home::Indirect(..), _)) | None => {}
                     }
-                    match self.owned.get(p.ix()).copied() {
+                    match self.pat_state.owned().get(p.ix()).copied() {
                         Some(LocalOwn::Drop(o)) => {
                             if let Some(f) = o.flag {
                                 dead.push(f);

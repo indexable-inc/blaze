@@ -44,7 +44,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// record, then tabled the same way. The record arm never calls `check_body`.
     pub(super) fn check_one_key_by(&mut self, key: ItemKey, typer: Typer<'_>) -> Result<Option<(usize, Checked<'static>)>, LazyRefusal> {
         if let Some(&i) = self.rows.by_key.get(&key)
-            && self.rows.checked[i as usize]
+            && self.rows.is_checked(i as usize)
         {
             return Err(LazyRefusal::AskedTwice { key });
         }
@@ -111,7 +111,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             }
         };
         let i = self.row(key, false)?;
-        self.rows.checked[i] = true;
+        self.rows.mark_checked(i);
         self.table_body_facts(i, key, made, &checked, &function)?;
         Ok(Some((i, checked)))
     }
@@ -201,7 +201,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if !has_inline_for {
             return Ok(None);
         }
-        let Some(&orig_key) = self.rows.key.get(orig_i) else {
+        let Some(&orig_key) = self.rows.cols.keys().get(orig_i) else {
             return Ok(None);
         };
         let function = self.shown(orig_key).into_boxed_str();
@@ -214,9 +214,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Ok(None);
         };
         let spec_i = self.push_specialized_row(orig_i, spec.spec_key, &function)?;
-        if let Some(flag) = self.rows.checked.get_mut(spec_i) {
-            *flag = true;
-        }
+        self.rows.mark_checked(spec_i);
         self.counts.checked += 1;
         self.table_body_facts(spec_i, orig_key, spec.body, &spec.checked, &function)?;
         self.inline_for_specs.push(crate::front2::inline_for::SpecRow { orig: orig_key, args: spec.args, row: spec_i });
@@ -227,25 +225,21 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let i = self.rows.len();
         let idx = u32::try_from(i).map_err(|_| LazyRefusal::Table { function: function.into() })?;
         let missing = || LazyRefusal::Table { function: function.into() };
-        let abi = *self.rows.abi.get(orig_i).ok_or_else(missing)?;
-        let nounwind = *self.rows.nounwind.get(orig_i).ok_or_else(missing)?;
-        let track_caller = *self.rows.track_caller.get(orig_i).ok_or_else(missing)?;
-        let at = *self.rows.at.get(orig_i).ok_or_else(missing)?;
-        let path = *self.rows.path.get(orig_i).ok_or_else(missing)?;
-        let symbol = *self.rows.symbol.get(orig_i).ok_or_else(missing)?;
-        let intrinsic = *self.rows.intrinsic.get(orig_i).ok_or_else(missing)?;
-        self.rows.key.push(spec_key);
-        self.rows.kind.push(FnKind::Free);
-        self.rows.abi.push(abi);
-        self.rows.nounwind.push(nounwind);
-        self.rows.track_caller.push(track_caller);
-        self.rows.at.push(at);
-        self.rows.path.push(path);
-        self.rows.symbol.push(symbol);
-        self.rows.export.push(None);
-        self.rows.intrinsic.push(intrinsic);
-        self.rows.live.push(None);
-        self.rows.checked.push(false);
+        let orig = self.rows.cols.get(orig_i).ok_or_else(missing)?;
+        let row = FnRow {
+            key: spec_key,
+            kind: FnKind::Free,
+            abi: *orig.abi,
+            flags: *orig.flags & !ROW_CHECKED,
+            fn_attrs: *orig.fn_attrs,
+            at: *orig.at,
+            path: *orig.path,
+            symbol: *orig.symbol,
+            export: None,
+            intrinsic: *orig.intrinsic,
+            live: None,
+        };
+        self.rows.cols.push(row);
         self.rows.by_key.insert(spec_key, idx);
         self.counts.rows += 1;
         Ok(i)
@@ -323,7 +317,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// The seam's `done`: row `i`'s body is dropped (its head facts stay).
     pub(super) fn done_row(&mut self, i: usize) {
-        let Some(slot) = self.rows.live.get_mut(i).and_then(Option::take) else { return };
+        let Some(slot) = self.rows.cols.lives_mut().get_mut(i).and_then(Option::take) else { return };
         self.live[slot as usize] = None;
         self.counts.live -= 1;
     }
@@ -639,19 +633,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let path = self.rows.put(path);
         let symbol = self.rows.put(symbol);
         let export = export.map(|e| self.rows.put(e));
-        self.rows.key.push(key);
-        self.rows.kind.push(kind);
-        self.rows.abi.push(build.abi);
-        self.rows.nounwind.push(build.nounwind);
-        self.rows.track_caller.push(track_caller);
-        self.rows.fn_attrs.push(fn_attrs);
-        self.rows.at.push(at);
-        self.rows.path.push(path);
-        self.rows.symbol.push(symbol);
-        self.rows.export.push(export);
-        self.rows.intrinsic.push(intrinsic);
-        self.rows.live.push(None);
-        self.rows.checked.push(false);
+        self.rows.cols.push(FnRow {
+            key,
+            kind,
+            abi: build.abi,
+            flags: Rows::flags_of(build.nounwind, track_caller, false),
+            fn_attrs,
+            at,
+            path,
+            symbol,
+            export,
+            intrinsic,
+            live: None,
+        });
         self.rows.by_key.insert(key, i as u32);
         self.counts.rows += 1;
         i
@@ -1522,7 +1516,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             self.live[free] = Some(live);
             free
         };
-        self.rows.live[i] = Some(slot as u32);
+        self.rows.cols.lives_mut()[i] = Some(slot as u32);
         self.counts.live += 1;
         Ok(())
     }

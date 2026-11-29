@@ -386,6 +386,12 @@ impl<'a> ReaderEdits<'a> {
     /// Merges two sorted deltas keeping the newest write (`newer`) on equal `(cell, reader)` pairs.
     /// Preserves compact 8-byte-per-edge storage whenever either side is compact.
     pub fn merge_newer(older: ReaderEdits<'a>, newer: ReaderEdits<'a>, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
+        ReaderEdits::merge_newer_in(older, newer, alloc, Alloc::from(alloc))
+    }
+
+    /// [`ReaderEdits::merge_newer`] using `scratch` for transient remap tables (`n1_map`, `n2_map`,
+    /// `c1_map`, `c2_map`) so they do not inflate the long-lived output allocator `alloc`.
+    pub fn merge_newer_in(older: ReaderEdits<'a>, newer: ReaderEdits<'a>, alloc: SharedAlloc<'a>, scratch: Alloc<'_>) -> ReaderEdits<'a> {
         if older.is_empty() {
             return newer;
         }
@@ -424,7 +430,7 @@ impl<'a> ReaderEdits<'a> {
             (left_repr, right_repr) => {
                 let (e1, c1, n1) = into_compact_parts(left_repr, alloc);
                 let (e2, c2, n2) = into_compact_parts(right_repr, alloc);
-                merge_compact_edits(e1, c1, n1, e2, c2, n2, alloc)
+                merge_compact_edits(e1, c1, n1, e2, c2, n2, alloc, scratch)
             }
         }
     }
@@ -447,6 +453,41 @@ fn into_compact_parts<'a>(repr: EditsRepr<'a>, alloc: SharedAlloc<'a>) -> (SVec<
     }
 }
 
+fn count_merged_names(n1: &[Name], n2: &[Name]) -> usize {
+    let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
+    while let (Some(&a), Some(&b)) = (n1.get(i), n2.get(j)) {
+        match a.cmp(&b) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+        count += 1;
+    }
+    count.saturating_add(n1.len().saturating_sub(i)).saturating_add(n2.len().saturating_sub(j))
+}
+
+fn count_merged_cells(c1: &[CompactCell], c2: &[CompactCell], n1_map: &[u32], n2_map: &[u32]) -> usize {
+    let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
+    while let (Some(&ca), Some(&cb)) = (c1.get(i), c2.get(j)) {
+        let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        let ob = n2_map.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        match oa.cmp(&ob).then_with(|| ca.cell.cmp(&cb.cell)) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+        count += 1;
+    }
+    count.saturating_add(c1.len().saturating_sub(i)).saturating_add(c2.len().saturating_sub(j))
+}
+
+#[expect(clippy::too_many_arguments, reason = "compact delta parts plus output and scratch allocators")]
 fn merge_compact_edits<'a>(
     e1: SVec<'a, CompactEdge>,
     c1: SVec<'a, CompactCell>,
@@ -455,10 +496,14 @@ fn merge_compact_edits<'a>(
     c2: SVec<'a, CompactCell>,
     n2: SVec<'a, Name>,
     alloc: SharedAlloc<'a>,
+    scratch: Alloc<'_>,
 ) -> ReaderEdits<'a> {
-    let mut names: SVec<'a, Name> = Vec::with_capacity_in(n1.len().max(n2.len()), alloc);
-    let mut n1_map: SVec<'a, u32> = Vec::from_elem_in(0u32, n1.len(), alloc);
-    let mut n2_map: SVec<'a, u32> = Vec::from_elem_in(0u32, n2.len(), alloc);
+    // Pre-count exact union length so `names` allocates once on `alloc` (never doubling or
+    // stranding old buffers behind `n1_map`/`n2_map`).
+    let names_len = count_merged_names(&n1, &n2);
+    let mut names: SVec<'a, Name> = Vec::with_capacity_in(names_len, alloc);
+    let mut n1_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, n1.len(), scratch);
+    let mut n2_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, n2.len(), scratch);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&a), Some(&b)) = (n1.get(i), n2.get(j)) {
         let idx = u32::try_from(names.len()).unwrap_or(MAX_READER_ID);
@@ -509,9 +554,10 @@ fn merge_compact_edits<'a>(
     drop(n1);
     drop(n2);
 
-    let mut cells: SVec<'a, CompactCell> = Vec::with_capacity_in(c1.len().max(c2.len()), alloc);
-    let mut c1_map: SVec<'a, u32> = Vec::from_elem_in(0u32, c1.len(), alloc);
-    let mut c2_map: SVec<'a, u32> = Vec::from_elem_in(0u32, c2.len(), alloc);
+    let cells_len = count_merged_cells(&c1, &c2, &n1_map, &n2_map);
+    let mut cells: SVec<'a, CompactCell> = Vec::with_capacity_in(cells_len, alloc);
+    let mut c1_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, c1.len(), scratch);
+    let mut c2_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, c2.len(), scratch);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&ca), Some(&cb)) = (c1.get(i), c2.get(j)) {
         let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
@@ -600,6 +646,10 @@ fn merge_compact_edits<'a>(
         edges.push(remap(raw_b, &c2_map, &n2_map));
         j += 1;
     }
+    drop(c2_map);
+    drop(c1_map);
+    drop(n2_map);
+    drop(n1_map);
     ReaderEdits { repr: EditsRepr::Compact { edges, cells, names } }
 }
 
@@ -839,13 +889,10 @@ impl<'a> Paired<'a> {
             return;
         }
         self.seals = self.seals.saturating_add(1);
-        // LSD radix sort on 12-byte `(u32, u32, u32)` keys (`O(T)` vs `O(T log T)` comparison sort),
-        // skipping unchanged upper bytes of `(cell, reader_id, place, reads)`.
-        if self.tail.len() >= blaze_sort::LSD_FROM {
-            self.allocations += 1;
-        }
-        let sorted = blaze_sort::sort_in(Alloc::from(self.alloc), &mut self.tail);
-        assert!(sorted.is_ok(), "blaze_engine::readers::Paired::seal: {sorted:?}");
+        // Sort the 12-byte `(u32, u32, u32)` tail in place (`blaze_sort::sort`, zero allocation)
+        // so sealing never commits transient radix-sort scratch into the long-lived `self.alloc`
+        // (`RequestMem` / `Tag::Api`).
+        blaze_sort::sort(&mut self.tail);
         let unique = 1 + self
             .tail
             .windows(2)
@@ -878,6 +925,142 @@ impl<'a> Paired<'a> {
             let both = merge_compact_runs(&older, &newer, self.alloc);
             self.allocations += 1;
             self.runs.push(both);
+        }
+    }
+    /// [`ReaderIndex::finish`] using a separate transient `scratch` allocator (such as a local
+    /// `Frame`) for the temporary order/rank maps and LSD radix-sort buffers so none of them
+    /// commit pages into the long-lived output allocator `alloc`.
+    pub fn finish_in(self, alloc: SharedAlloc<'a>, scratch: Alloc<'_>) -> ReaderEdits<'a> {
+        self.finish_with(alloc, Some(scratch))
+    }
+
+    fn finish_with(mut self, alloc: SharedAlloc<'a>, scratch: Option<Alloc<'_>>) -> ReaderEdits<'a> {
+        self.seal();
+        let Paired { names, name_map, mut cells, cell_map, mut runs, tail, scratch: query_scratch, .. } = self;
+        drop(name_map);
+        drop(cell_map);
+        drop(tail);
+        drop(query_scratch);
+        while runs.len() >= 2 {
+            let (Some(newer), Some(older)) = (runs.pop(), runs.pop()) else {
+                break;
+            };
+            let both = merge_compact_runs(&older, &newer, alloc);
+            runs.push(both);
+        }
+        let Some(mut merged) = runs.pop() else {
+            return ReaderEdits::new_in(alloc);
+        };
+        drop(runs);
+        if merged.is_empty() {
+            return ReaderEdits::new_in(alloc);
+        }
+
+        let tmp: Alloc<'_> = match scratch {
+            Some(s) => s,
+            None => Alloc::from(alloc),
+        };
+        // Compute canonical ascending `Name` and `CellId` ranks so we remap and sort the 8-byte
+        // `CompactEdge` column in place without materializing 83-byte tuples. Allocate exact-sized
+        // outputs (`sorted_names`, `sorted_cells`) before transient rank/order tables so LIFO
+        // uncarving reclaims transient buffers cleanly even when `tmp == alloc`.
+        let mut sorted_names: SVec<'a, Name> = Vec::with_capacity_in(names.len(), alloc);
+        let mut name_rank: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, names.len(), tmp);
+        let mut name_order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(names.len(), tmp);
+        for i in 0..names.len() {
+            name_order.push(u32::try_from(i).unwrap_or(u32::MAX));
+        }
+        name_order.sort_unstable_by(|&a, &b| {
+            let na = names.get(usize::try_from(a).unwrap_or(usize::MAX));
+            let nb = names.get(usize::try_from(b).unwrap_or(usize::MAX));
+            na.cmp(&nb)
+        });
+        for (rank, &id) in name_order.iter().enumerate() {
+            let idx = usize::try_from(id).unwrap_or(usize::MAX);
+            if let Some(&name) = names.get(idx) {
+                sorted_names.push(name);
+            }
+            if let Some(slot) = name_rank.get_mut(idx) {
+                *slot = u32::try_from(rank).unwrap_or(MAX_READER_ID);
+            }
+        }
+        drop(name_order);
+        drop(names);
+
+        // Remap each cell's owner to its canonical `name_rank` once, then sort `cell_order` by
+        // `(of, cell)` using LSD radix partitioning only when a separate `scratch` allocator is
+        // supplied (otherwise in-place comparison sort avoids committing sort scratch in `alloc`).
+        for cc in cells.iter_mut() {
+            cc.of = name_rank.get(usize::try_from(cc.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        }
+        let mut sorted_cells: SVec<'a, CompactCell> = Vec::with_capacity_in(cells.len(), alloc);
+        let mut cell_rank: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, cells.len(), tmp);
+        let mut cell_order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(cells.len(), tmp);
+        for i in 0..cells.len() {
+            cell_order.push(u32::try_from(i).unwrap_or(u32::MAX));
+        }
+        if let Some(radix_scratch) = scratch {
+            let sorted = blaze_sort::sort_by_key_in(radix_scratch, &mut cell_order, |&id| {
+                cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of)
+            });
+            assert!(sorted.is_ok(), "blaze_engine::readers::Paired::finish (cell_order): {sorted:?}");
+            let mut start = 0usize;
+            while let Some(&first_id) = cell_order.get(start) {
+                let group_of = cells.get(usize::try_from(first_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of);
+                let mut end = start + 1;
+                while let Some(&next_id) = cell_order.get(end)
+                    && cells.get(usize::try_from(next_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of) == group_of
+                {
+                    end += 1;
+                }
+                if end - start > 1
+                    && let Some(group) = cell_order.get_mut(start..end)
+                {
+                    group.sort_unstable_by_key(|&id| cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map(|cc| cc.cell));
+                }
+                start = end;
+            }
+        } else {
+            cell_order.sort_unstable_by(|&a, &b| {
+                let ca = cells.get(usize::try_from(a).unwrap_or(usize::MAX)).map(|cc| (cc.of, cc.cell));
+                let cb = cells.get(usize::try_from(b).unwrap_or(usize::MAX)).map(|cc| (cc.of, cc.cell));
+                ca.cmp(&cb)
+            });
+        }
+        for (rank, &id) in cell_order.iter().enumerate() {
+            let idx = usize::try_from(id).unwrap_or(usize::MAX);
+            if let Some(&cc) = cells.get(idx) {
+                sorted_cells.push(cc);
+            }
+            if let Some(slot) = cell_rank.get_mut(idx) {
+                *slot = u32::try_from(rank).unwrap_or(u32::MAX);
+            }
+        }
+        drop(cell_order);
+        drop(cells);
+
+        for edge in merged.iter_mut() {
+            let cr = cell_rank.get(usize::try_from(edge_cell(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+            let nr = name_rank.get(usize::try_from(edge_reader(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+            *edge = edge_pack(cr, nr, edge_reads(*edge));
+        }
+        drop(cell_rank);
+        drop(name_rank);
+        if let Some(radix_scratch) = scratch {
+            // LSD radix sort on 8-byte `u64` keys in the transient `scratch` allocator.
+            let sorted = blaze_sort::sort_in(radix_scratch, &mut merged);
+            assert!(sorted.is_ok(), "blaze_engine::readers::Paired::finish (merged): {sorted:?}");
+        } else {
+            // In-place sort on 8-byte `u64` keys: zero transient allocation into `alloc` (`RequestMem`).
+            blaze_sort::sort(&mut merged);
+        }
+
+        ReaderEdits {
+            repr: EditsRepr::Compact {
+                edges: merged,
+                cells: sorted_cells,
+                names: sorted_names,
+            },
         }
     }
 }
@@ -1006,115 +1189,8 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         }
     }
 
-    fn finish(mut self, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
-        self.seal();
-        let Paired { names, name_map, mut cells, cell_map, mut runs, tail, scratch, .. } = self;
-        drop(name_map);
-        drop(cell_map);
-        drop(tail);
-        drop(scratch);
-        while runs.len() >= 2 {
-            let (Some(newer), Some(older)) = (runs.pop(), runs.pop()) else {
-                break;
-            };
-            let both = merge_compact_runs(&older, &newer, alloc);
-            runs.push(both);
-        }
-        let Some(mut merged) = runs.pop() else {
-            return ReaderEdits::new_in(alloc);
-        };
-        drop(runs);
-        if merged.is_empty() {
-            return ReaderEdits::new_in(alloc);
-        }
-
-        // Compute canonical ascending `Name` and `CellId` ranks so we remap and sort the 8-byte
-        // `CompactEdge` column in place without materializing 83-byte tuples.
-        let mut name_order: SVec<'a, u32> = Vec::with_capacity_in(names.len(), alloc);
-        for i in 0..names.len() {
-            name_order.push(u32::try_from(i).unwrap_or(u32::MAX));
-        }
-        name_order.sort_unstable_by(|&a, &b| {
-            let na = names.get(usize::try_from(a).unwrap_or(usize::MAX));
-            let nb = names.get(usize::try_from(b).unwrap_or(usize::MAX));
-            na.cmp(&nb)
-        });
-        let mut sorted_names: SVec<'a, Name> = Vec::with_capacity_in(names.len(), alloc);
-        let mut name_rank: SVec<'a, u32> = Vec::from_elem_in(0u32, names.len(), alloc);
-        for (rank, &id) in name_order.iter().enumerate() {
-            let idx = usize::try_from(id).unwrap_or(usize::MAX);
-            if let Some(&name) = names.get(idx) {
-                sorted_names.push(name);
-            }
-            if let Some(slot) = name_rank.get_mut(idx) {
-                *slot = u32::try_from(rank).unwrap_or(MAX_READER_ID);
-            }
-        }
-        drop(name_order);
-        drop(names);
-
-        // Remap each cell's owner to its canonical `name_rank` once, then LSD radix-partition
-        // `cell_order` by `of: u32` (`O(C)`) and sort each same-owner run by `cell`.
-        for cc in cells.iter_mut() {
-            cc.of = name_rank.get(usize::try_from(cc.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        }
-        let mut cell_order: SVec<'a, u32> = Vec::with_capacity_in(cells.len(), alloc);
-        for i in 0..cells.len() {
-            cell_order.push(u32::try_from(i).unwrap_or(u32::MAX));
-        }
-        let sorted = blaze_sort::sort_by_key_in(Alloc::from(alloc), &mut cell_order, |&id| {
-            cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of)
-        });
-        assert!(sorted.is_ok(), "blaze_engine::readers::Paired::finish (cell_order): {sorted:?}");
-        let mut start = 0usize;
-        while let Some(&first_id) = cell_order.get(start) {
-            let group_of = cells.get(usize::try_from(first_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of);
-            let mut end = start + 1;
-            while let Some(&next_id) = cell_order.get(end)
-                && cells.get(usize::try_from(next_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of) == group_of
-            {
-                end += 1;
-            }
-            if end - start > 1
-                && let Some(group) = cell_order.get_mut(start..end)
-            {
-                group.sort_unstable_by_key(|&id| cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map(|cc| cc.cell));
-            }
-            start = end;
-        }
-        let mut sorted_cells: SVec<'a, CompactCell> = Vec::with_capacity_in(cells.len(), alloc);
-        let mut cell_rank: SVec<'a, u32> = Vec::from_elem_in(0u32, cells.len(), alloc);
-        for (rank, &id) in cell_order.iter().enumerate() {
-            let idx = usize::try_from(id).unwrap_or(usize::MAX);
-            if let Some(&cc) = cells.get(idx) {
-                sorted_cells.push(cc);
-            }
-            if let Some(slot) = cell_rank.get_mut(idx) {
-                *slot = u32::try_from(rank).unwrap_or(u32::MAX);
-            }
-        }
-        drop(cell_order);
-        drop(cells);
-
-        for edge in merged.iter_mut() {
-            let cr = cell_rank.get(usize::try_from(edge_cell(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-            let nr = name_rank.get(usize::try_from(edge_reader(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-            *edge = edge_pack(cr, nr, edge_reads(*edge));
-        }
-        drop(cell_rank);
-        drop(name_rank);
-        // LSD radix sort on 8-byte `u64` keys (`O(E)` vs `O(E log E)` comparison sort), skipping
-        // unchanged upper bytes of `cell` and `reader_and_bit`.
-        let sorted = blaze_sort::sort_in(Alloc::from(alloc), &mut merged);
-        assert!(sorted.is_ok(), "blaze_engine::readers::Paired::finish (merged): {sorted:?}");
-
-        ReaderEdits {
-            repr: EditsRepr::Compact {
-                edges: merged,
-                cells: sorted_cells,
-                names: sorted_names,
-            },
-        }
+    fn finish(self, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
+        self.finish_with(alloc, None)
     }
 
     fn cost(&self) -> IndexCost {

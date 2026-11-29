@@ -11,8 +11,12 @@ use crate::BumpAlloc;
 
 /// An allocator `A` paired with a unique invariant [`Brand<'id>`].
 ///
-/// Used with [`UnmanagedVec<'id, T, I>`](crate::UnmanagedVec) so every growth, shrink, and
+/// Used with [`UnmanagedVec<'id, T, I>`](crate::UnmanagedVec) and
+/// [`UnmanagedString<'id, I>`](crate::UnmanagedString) so every growth, shrink, and
 /// [`DropWith`] teardown is statically tied to the allocator instance that owns the backing block.
+/// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
+/// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
+#[blaze::capability]
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedAlloc<'id, A> {
     alloc: A,
@@ -50,7 +54,9 @@ impl<'id, A> BrandedAlloc<'id, A> {
 /// Individual allocations made through a `BrandedBump` are never deallocated one by one: the
 /// arena reclaims all of them in O(1) when reset or dropped. Construction requires
 /// [`BumpAlloc`], preventing general-purpose heap allocators from being wrapped here and leaking
-/// old slices on growth.
+/// old slices on growth. Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store
+/// it as a field and must accept `&BrandedBump<'id, A>` as a method argument instead.
+#[blaze::capability]
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedBump<'id, A> {
     alloc: A,

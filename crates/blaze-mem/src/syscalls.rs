@@ -27,6 +27,8 @@ pub enum Kind {
     Mprotect,
     /// `madvise` that gives pages back (`MADV_DONTNEED`, `MADV_FREE`, macOS' reusable).
     Purge,
+    /// `madvise` that reclaims previously purged pages for reuse (`MADV_FREE_REUSE` on macOS).
+    Reuse,
     /// `madvise` that prefaults (`MADV_POPULATE_WRITE`).
     Populate,
     /// Any other `madvise` (huge-page advice, `MADV_COLLAPSE`, `MADV_DONTFORK`) and `mbind`.
@@ -34,12 +36,13 @@ pub enum Kind {
 }
 
 /// Every [`Kind`], in the order [`snapshot`] lists them.
-pub const KINDS: [Kind; 7] = [
+pub const KINDS: [Kind; 8] = [
     Kind::Reserve,
     Kind::MapFixed,
     Kind::Munmap,
     Kind::Mprotect,
     Kind::Purge,
+    Kind::Reuse,
     Kind::Populate,
     Kind::Advise,
 ];
@@ -53,6 +56,7 @@ impl Kind {
             Kind::Munmap => "munmap",
             Kind::Mprotect => "mprotect",
             Kind::Purge => "madvise (purge)",
+            Kind::Reuse => "madvise (reuse)",
             Kind::Populate => "madvise (populate)",
             Kind::Advise => "madvise (advice) / mbind",
         }
@@ -107,7 +111,7 @@ impl Kind {
             Kind::Reserve | Kind::MapFixed => blaze_meter::Call::Mmap,
             Kind::Munmap => blaze_meter::Call::Munmap,
             Kind::Mprotect => blaze_meter::Call::Mprotect,
-            Kind::Purge | Kind::Populate | Kind::Advise => blaze_meter::Call::Other,
+            Kind::Purge | Kind::Reuse | Kind::Populate | Kind::Advise => blaze_meter::Call::Other,
         }
     }
 }

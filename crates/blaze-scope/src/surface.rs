@@ -315,6 +315,16 @@ impl<'a, N: BodyNames<'a>> EffectNames<'a> for Logged<'_, '_, N> {
         self.note(&h, source_bytes(answer));
         answer
     }
+
+    fn effect_of(&self, def: ItemKey) -> Option<MacroEffect> {
+        let answer = self.names.effect_of(def)?;
+        let mut h = Hasher::new(SURFACE_READ_DOMAIN);
+        h.update(b"effect").update(&def.0.0);
+        let mut out = [0u8; 32];
+        out[0] = crate::macro_effect::encode_effect(answer);
+        self.note(&h, out);
+        Some(answer)
+    }
 }
 
 impl<'a, N: BodyNames<'a>> BodyNames<'a> for Logged<'_, '_, N> {
@@ -410,10 +420,11 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
                 for f in owned.iter() {
                     let _ = views.push(Frame { text: f.text, nested: &f.nested, offset: f.offset, outer: f.outer });
                 }
-                let f = views[here];
-                for call in f.nested.calls.iter() {
-                    if let Some(why) = self.call(views.as_slice(), here, call) {
-                        return Some(why);
+                if let Some(&f) = views.as_slice().get(here) {
+                    for call in f.nested.calls.iter() {
+                        if let Some(why) = self.call(views.as_slice(), here, call) {
+                            return Some(why);
+                        }
                     }
                 }
             }
@@ -461,7 +472,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
 
     /// Why the call `call` of frame `here` makes the body a surface body.
     fn call(&mut self, frames: &[Frame<'a, '_, '_>], here: usize, call: &NestedCall) -> Option<SurfaceWhy> {
-        let f = frames[here];
+        let &f = frames.get(here)?;
         let range = Range::new(f.offset + call.range.start, f.offset + call.range.end);
         let Some((path, inert)) = call_path(f.text, call, self.alloc) else { return Some(SurfaceWhy::NotRead { call: range }) };
         if !inert {
@@ -525,7 +536,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         let mut found: Option<MacroEffect> = None;
         let mut point = Some(at);
         while let Some(p) = point {
-            let f = frames[p.frame];
+            let Some(&f) = frames.get(p.frame) else { break };
             for b in chain(f.nested, p.block) {
                 match self.block_binding(frames, p.frame, b, path, single, depth) {
                     Binding::None => {}
@@ -573,7 +584,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
     fn textual(&self, frames: &[Frame<'a, '_, '_>], at: At, name: &str) -> Option<(ItemKey, Option<&'a str>)> {
         let mut point = Some(at);
         while let Some(p) = point {
-            let f = frames[p.frame];
+            let Some(&f) = frames.get(p.frame) else { break };
             let mut best: Option<(u32, Option<&'a str>)> = None;
             for b in chain(f.nested, p.block) {
                 for item in f.nested.items.iter().filter(|i| i.block == b && i.kind == NestedKind::MacroRules && i.range.end <= p.pos) {
@@ -601,7 +612,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
     /// What block `b` of frame `fi` binds `path`'s first segment to: its items and named
     /// imports, then its globs.
     fn block_binding(&mut self, frames: &[Frame<'a, '_, '_>], fi: usize, b: u32, path: WrittenPath<'a>, single: bool, depth: u32) -> Binding {
-        let f = frames[fi];
+        let Some(&f) = frames.get(fi) else { return Binding::None };
         let first = path.segments()[0];
         let mut globs: AVec<'_, (WrittenPath<'a>, u32)> = AVec::new_in(self.alloc);
         let mut named: Option<(WrittenPath<'a>, u32)> = None;
@@ -664,7 +675,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
         let Some(name) = name else { return true };
         let mut point = Some((fi, b));
         while let Some((i, blk)) = point {
-            let f = frames[i];
+            let Some(&f) = frames.get(i) else { break };
             for c in chain(f.nested, blk) {
                 for item in f.nested.items.iter().filter(|it| it.block == c) {
                     let Some(own) = item_text(f.text, item.range) else { return true };

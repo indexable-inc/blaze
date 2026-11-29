@@ -31,12 +31,14 @@
 //! - Command-scoped lifetime (Rule 70): owned by the command and dropped cleanly at command end.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 use std::alloc::Global;
 use std::sync::Arc;
 
 use blaze_build::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
 use blaze_build::StaticItem;
-use blaze_core::lock::ReadLock;
+use blaze_core::lock::{Lock, ReadLock, Signal};
+use blaze_core::wait::{Clock as _, Monotonic};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
@@ -64,6 +66,15 @@ pub const MAX_TYPED_BODIES: usize = 131_072;
 pub const MAX_POLY_USAGE: usize = 131_072;
 /// Maximum per-crate member indexes retained (Rule 18).
 pub const MAX_CRATE_MEMBER_INDEXES: usize = 4_096;
+/// Maximum concurrent in-flight singleflight claims tracked per shard (Rule 18).
+pub const MAX_SINGLEFLIGHT_PER_SHARD: usize = 256;
+/// Bounded wait for a sibling worker finishing an in-flight `typed` body check (Rule 18).
+pub const TYPED_SINGLEFLIGHT_WAIT: Duration = Duration::from_millis(40);
+/// Bounded wait for a sibling worker finishing an in-flight `heads` freeze (Rule 18).
+pub const HEAD_SINGLEFLIGHT_WAIT: Duration = Duration::from_millis(15);
+/// Lease expiry for an in-flight singleflight claim whose owner errored, hit CAS, or panicked
+/// without publishing (Rule 18: guarantees zero permanent stalls).
+pub const SINGLEFLIGHT_LEASE: Duration = Duration::from_millis(250);
 
 /// Immutable shared byte buffer allocated in [`SharedAlloc`], returned from shard lookups with an
 /// O(1) atomic refcount increment so shard locks are dropped immediately.
@@ -86,6 +97,8 @@ pub struct SharedLazyFrontStats {
     pub head_hits: u64,
     pub head_misses: u64,
     pub head_puts: u64,
+    pub head_singleflight_waits: u64,
+    pub head_singleflight_hits: u64,
     pub const_bit_hits: u64,
     pub const_bit_misses: u64,
     pub pure_const_hits: u64,
@@ -97,6 +110,8 @@ pub struct SharedLazyFrontStats {
     pub typed_hits: u64,
     pub typed_misses: u64,
     pub typed_puts: u64,
+    pub typed_singleflight_waits: u64,
+    pub typed_singleflight_hits: u64,
     pub poly_usage_hits: u64,
     pub poly_usage_misses: u64,
     pub poly_usage_puts: u64,
@@ -108,6 +123,8 @@ struct ShardCounterRow {
     head_hits: AtomicU64,
     head_misses: AtomicU64,
     head_puts: AtomicU64,
+    head_singleflight_waits: AtomicU64,
+    head_singleflight_hits: AtomicU64,
     const_bit_hits: AtomicU64,
     const_bit_misses: AtomicU64,
     pure_const_hits: AtomicU64,
@@ -119,6 +136,8 @@ struct ShardCounterRow {
     typed_hits: AtomicU64,
     typed_misses: AtomicU64,
     typed_puts: AtomicU64,
+    typed_singleflight_waits: AtomicU64,
+    typed_singleflight_hits: AtomicU64,
     poly_usage_hits: AtomicU64,
     poly_usage_misses: AtomicU64,
     poly_usage_puts: AtomicU64,
@@ -132,6 +151,8 @@ impl ShardCounterRow {
             head_hits: AtomicU64::new(0),
             head_misses: AtomicU64::new(0),
             head_puts: AtomicU64::new(0),
+            head_singleflight_waits: AtomicU64::new(0),
+            head_singleflight_hits: AtomicU64::new(0),
             const_bit_hits: AtomicU64::new(0),
             const_bit_misses: AtomicU64::new(0),
             pure_const_hits: AtomicU64::new(0),
@@ -143,6 +164,8 @@ impl ShardCounterRow {
             typed_hits: AtomicU64::new(0),
             typed_misses: AtomicU64::new(0),
             typed_puts: AtomicU64::new(0),
+            typed_singleflight_waits: AtomicU64::new(0),
+            typed_singleflight_hits: AtomicU64::new(0),
             poly_usage_hits: AtomicU64::new(0),
             poly_usage_misses: AtomicU64::new(0),
             poly_usage_puts: AtomicU64::new(0),
@@ -173,6 +196,8 @@ impl ShardCounters {
             out.head_hits += r.head_hits.load(Ordering::Relaxed);
             out.head_misses += r.head_misses.load(Ordering::Relaxed);
             out.head_puts += r.head_puts.load(Ordering::Relaxed);
+            out.head_singleflight_waits += r.head_singleflight_waits.load(Ordering::Relaxed);
+            out.head_singleflight_hits += r.head_singleflight_hits.load(Ordering::Relaxed);
             out.const_bit_hits += r.const_bit_hits.load(Ordering::Relaxed);
             out.const_bit_misses += r.const_bit_misses.load(Ordering::Relaxed);
             out.pure_const_hits += r.pure_const_hits.load(Ordering::Relaxed);
@@ -184,6 +209,8 @@ impl ShardCounters {
             out.typed_hits += r.typed_hits.load(Ordering::Relaxed);
             out.typed_misses += r.typed_misses.load(Ordering::Relaxed);
             out.typed_puts += r.typed_puts.load(Ordering::Relaxed);
+            out.typed_singleflight_waits += r.typed_singleflight_waits.load(Ordering::Relaxed);
+            out.typed_singleflight_hits += r.typed_singleflight_hits.load(Ordering::Relaxed);
             out.poly_usage_hits += r.poly_usage_hits.load(Ordering::Relaxed);
             out.poly_usage_misses += r.poly_usage_misses.load(Ordering::Relaxed);
             out.poly_usage_puts += r.poly_usage_puts.load(Ordering::Relaxed);
@@ -279,6 +306,131 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
 
     fn len(&self) -> usize {
         self.shards.iter().map(|s| s.0.count.load(Ordering::Relaxed)).sum()
+    }
+}
+
+/// Outcome of probing a key-sharded bounded singleflight table (`claim_or_wait`).
+#[derive(Debug)]
+pub enum SingleflightClaim {
+    /// Key was already present in the shared table (zero wait).
+    Hit(SharedBytes),
+    /// Key was in flight on a sibling worker, which published it before the bounded wait elapsed.
+    WaitedHit(SharedBytes),
+    /// Caller claimed ownership to compute and publish this key.
+    Claimed,
+    /// A sibling worker did not publish within the bounded wait (Rule 18): caller may proceed
+    /// independently without blocking or deadlocking.
+    TimedOut,
+}
+
+#[derive(Clone, Copy)]
+struct InFlightEntry {
+    owner: u64,
+    since: Duration,
+}
+
+struct SingleflightShard<K> {
+    state: Lock<Map<K, InFlightEntry, FixedState, SharedAlloc<'static>>>,
+    active: AtomicUsize,
+    waiters: AtomicUsize,
+    sig: Signal,
+}
+
+/// 64-shard cache-line-padded bounded singleflight table (Rules 11, 12, 18) preventing 18–128
+/// workers from redundantly typechecking the same dependency body or freezing the same head cell
+/// in parallel, while guaranteeing zero deadlocks via same-thread re-entry checks, bounded waits,
+/// and lease expiry.
+struct ShardedSingleflight<K> {
+    shards: OwnVec<CachePadded<SingleflightShard<K>>, SharedAlloc<'static>>,
+    clock: Monotonic,
+}
+
+impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
+    fn new_in(lock_name: &'static str, sig_name: &'static str, alloc: SharedAlloc<'static>) -> Self {
+        let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
+        for _ in 0..SHARDS {
+            let map = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+            shards.push(CachePadded::new(SingleflightShard {
+                state: Lock::new(lock_name, map),
+                active: AtomicUsize::new(0),
+                waiters: AtomicUsize::new(0),
+                sig: Signal::new(sig_name),
+            }));
+        }
+        Self { shards, clock: Monotonic::new() }
+    }
+
+    fn claim_or_wait(
+        &self,
+        shard: usize,
+        key: K,
+        max_wait: Duration,
+        probe_ready: impl Fn() -> Option<SharedBytes>,
+    ) -> SingleflightClaim {
+        if let Some(hit) = probe_ready() {
+            return SingleflightClaim::Hit(hit);
+        }
+        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+            return SingleflightClaim::Claimed;
+        };
+        let sf = &bucket.0;
+        let tid = blaze_sys::posix::thread::thread_id();
+        let now = self.clock.now();
+
+        let mut guard = sf.state.lock();
+        if let Some(&entry) = guard.get(&key) {
+            if entry.owner == tid {
+                return SingleflightClaim::Claimed;
+            }
+            let elapsed = now.saturating_sub(entry.since);
+            if elapsed < SINGLEFLIGHT_LEASE {
+                let wait = max_wait.min(SINGLEFLIGHT_LEASE.saturating_sub(elapsed));
+                sf.waiters.fetch_add(1, Ordering::SeqCst);
+                let _ = sf.sig.wait_while_for(
+                    &mut guard,
+                    |m| m.get(&key).is_some_and(|e| e.owner != tid),
+                    wait,
+                );
+                sf.waiters.fetch_sub(1, Ordering::Release);
+                drop(guard);
+                return match probe_ready() {
+                    Some(hit) => SingleflightClaim::WaitedHit(hit),
+                    None => SingleflightClaim::TimedOut,
+                };
+            }
+            // Expired lease: take over ownership cleanly.
+            guard.insert(key, InFlightEntry { owner: tid, since: now });
+            sf.active.store(guard.len(), Ordering::Release);
+        } else if guard.len() < MAX_SINGLEFLIGHT_PER_SHARD {
+            guard.insert(key, InFlightEntry { owner: tid, since: now });
+            sf.active.store(guard.len(), Ordering::Release);
+        }
+        drop(guard);
+
+        // Close the narrow race where a publisher wrote into the value map and called `finish`
+        // between the initial fast-path probe and inserting our in-flight claim.
+        if let Some(hit) = probe_ready() {
+            self.finish(shard, &key);
+            return SingleflightClaim::Hit(hit);
+        }
+        SingleflightClaim::Claimed
+    }
+
+    fn finish(&self, shard: usize, key: &K) {
+        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+            return;
+        };
+        let sf = &bucket.0;
+        if sf.active.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut guard = sf.state.lock();
+        if guard.remove(key).is_some() {
+            sf.active.store(guard.len(), Ordering::Release);
+            if sf.waiters.load(Ordering::SeqCst) > 0 {
+                sf.sig.notify_all();
+            }
+        }
     }
 }
 
@@ -523,10 +675,12 @@ pub struct SharedPolyUsage {
 pub struct SharedLazyFront {
     alloc: SharedAlloc<'static>,
     heads: ShardedMap<[u8; WANT_BYTES], SharedBytes>,
+    heads_flight: ShardedSingleflight<[u8; WANT_BYTES]>,
     const_bits: ShardedMap<LibKey, (u128, Option<blaze_typeck::PNode>)>,
     pure_consts: ShardedMap<ItemKey, Arc<SharedDataRecord, SharedAlloc<'static>>>,
     pure_statics: ShardedMap<ItemKey, (Arc<SharedDataRecord, SharedAlloc<'static>>, StaticItem)>,
     typed: ShardedMap<ItemKey, SharedBytes>,
+    typed_flight: ShardedSingleflight<ItemKey>,
     poly_usage: ShardedMap<ItemKey, Arc<SharedPolyUsage, SharedAlloc<'static>>>,
     crate_members: CachePadded<ReadLock<Map<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>>,
     lang_members: CachePadded<ReadLock<Map<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>>,
@@ -564,10 +718,12 @@ impl SharedLazyFront {
         Self {
             alloc,
             heads: ShardedMap::new_in("lazy.shared.heads", max_heads, alloc),
+            heads_flight: ShardedSingleflight::new_in("lazy.shared.heads.flight", "lazy.shared.heads.wait", alloc),
             const_bits: ShardedMap::new_in("lazy.shared.const_bits", max_const_bits, alloc),
             pure_consts: ShardedMap::new_in("lazy.shared.pure_consts", max_pure_consts, alloc),
             pure_statics: ShardedMap::new_in("lazy.shared.pure_statics", max_pure_statics, alloc),
             typed: ShardedMap::new_in("lazy.shared.typed", max_typed, alloc),
+            typed_flight: ShardedSingleflight::new_in("lazy.shared.typed.flight", "lazy.shared.typed.wait", alloc),
             poly_usage: ShardedMap::new_in("lazy.shared.poly_usage", MAX_POLY_USAGE, alloc),
             crate_members: CachePadded::new(ReadLock::new(
                 "lazy.shared.crate_members",
@@ -614,17 +770,45 @@ impl SharedLazyFront {
 
     // ---- Frozen heads (`BZFZ`) ----
 
-    /// Looks up a previously frozen `BZFZ` head cell by `want_bytes(cell)`.
+    /// Looks up a previously frozen `BZFZ` head cell by `want_bytes(cell)`, coalescing concurrent
+    /// workers via key-sharded bounded singleflight (Rule 18) so identical heads are frozen once.
     pub fn get_head(&self, key: &[u8; WANT_BYTES]) -> Option<SharedBytes> {
-        let shard = shard_of_want(key);
-        let found = self.heads.get_cloned(shard, key);
-        let row = self.counters.row(shard);
-        if found.is_some() {
-            row.head_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.head_misses.fetch_add(1, Ordering::Relaxed);
+        match self.claim_or_wait_head(key, HEAD_SINGLEFLIGHT_WAIT) {
+            SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => Some(bytes),
+            SingleflightClaim::Claimed | SingleflightClaim::TimedOut => None,
         }
-        found
+    }
+
+    /// Explicit key-sharded bounded singleflight probe for frozen head `key` (Rule 18).
+    pub fn claim_or_wait_head(&self, key: &[u8; WANT_BYTES], max_wait: Duration) -> SingleflightClaim {
+        let shard = shard_of_want(key);
+        let row = self.counters.row(shard);
+        let outcome = self.heads_flight.claim_or_wait(shard, *key, max_wait, || {
+            self.heads.get_cloned(shard, key)
+        });
+        match &outcome {
+            SingleflightClaim::Hit(_) => {
+                row.head_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            SingleflightClaim::WaitedHit(_) => {
+                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
+                row.head_singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                row.head_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            SingleflightClaim::Claimed => {
+                row.head_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            SingleflightClaim::TimedOut => {
+                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
+                row.head_misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        outcome
+    }
+
+    /// Releases an in-flight head singleflight claim without publishing (e.g. on error).
+    pub fn abandon_head_claim(&self, key: &[u8; WANT_BYTES]) {
+        self.heads_flight.finish(shard_of_want(key), key);
     }
 
     /// Fast read-only probe used before encoding a freshly lowered cell.
@@ -641,6 +825,7 @@ impl SharedLazyFront {
             buf.extend_from_slice(bytes);
             Arc::new_in(buf, alloc)
         });
+        self.heads_flight.finish(shard, &key);
         if inserted {
             self.counters.row(shard).head_puts.fetch_add(1, Ordering::Relaxed);
         }
@@ -783,20 +968,51 @@ impl SharedLazyFront {
 
     // ---- Shared on-the-fly checked dependency/toolchain `Typed` (`Checked`) records ----
 
-    /// Looks up canonical `checked_record::encode` bytes for non-local body `key`.
+    /// Looks up canonical `checked_record::encode` bytes for non-local body `key`, coalescing
+    /// concurrent workers via key-sharded bounded singleflight (Rule 18) so identical dep/toolchain
+    /// bodies are typechecked once instead of redundantly across workers.
     pub fn get_typed_bytes(&self, key: ItemKey) -> Option<SharedBytes> {
+        match self.claim_or_wait_typed(key, TYPED_SINGLEFLIGHT_WAIT) {
+            SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => Some(bytes),
+            SingleflightClaim::Claimed | SingleflightClaim::TimedOut => None,
+        }
+    }
+
+    /// Explicit key-sharded bounded singleflight probe for non-local `Typed` record `key` (Rule 18).
+    pub fn claim_or_wait_typed(&self, key: ItemKey, max_wait: Duration) -> SingleflightClaim {
         if is_body_local(key) {
-            return None;
+            return SingleflightClaim::Claimed;
         }
         let shard = shard_of_item_key(key);
-        let found = self.typed.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.typed_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.typed_misses.fetch_add(1, Ordering::Relaxed);
+        let outcome = self.typed_flight.claim_or_wait(shard, key, max_wait, || {
+            self.typed.get_cloned(shard, &key)
+        });
+        match &outcome {
+            SingleflightClaim::Hit(_) => {
+                row.typed_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            SingleflightClaim::WaitedHit(_) => {
+                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
+                row.typed_singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                row.typed_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            SingleflightClaim::Claimed => {
+                row.typed_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            SingleflightClaim::TimedOut => {
+                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
+                row.typed_misses.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        found
+        outcome
+    }
+
+    /// Releases an in-flight `Typed` singleflight claim without publishing (e.g. on error).
+    pub fn abandon_typed_claim(&self, key: ItemKey) {
+        if !is_body_local(key) {
+            self.typed_flight.finish(shard_of_item_key(key), &key);
+        }
     }
 
     /// Publishes canonical `checked_record::encode` bytes for non-local body `key`.
@@ -812,6 +1028,7 @@ impl SharedLazyFront {
             buf.extend_from_slice(bytes);
             Arc::new_in(buf, alloc)
         });
+        self.typed_flight.finish(shard, &key);
         if inserted {
             self.counters.row(shard).typed_puts.fetch_add(1, Ordering::Relaxed);
         }
@@ -1303,5 +1520,100 @@ mod tests {
             }
         });
         assert!(shared.const_bits_len() <= cap, "concurrent const_bits table must respect cap");
+    }
+
+    #[test]
+    fn singleflight_coalesces_concurrent_typed_and_head_misses_and_bounds_waits() {
+        use std::sync::Barrier;
+
+        let alloc = blaze_own::testing::heap().shared();
+        let shared = Arc::new_in(SharedLazyFront::new_in(alloc), alloc);
+
+        // 1. Concurrent typed-body storm on one key: exactly 1 worker runs the producer while
+        //    siblings wait via bounded singleflight and receive the published bytes.
+        let key = ItemKey(0x0000_0000_0000_0002_0000_0000_0000_0777);
+        let threads = 6usize;
+        let barrier = Barrier::new(threads);
+        let producers = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let s = Arc::clone(&shared);
+                let b = &barrier;
+                let p = &producers;
+                scope.spawn(move || {
+                    b.wait();
+                    match s.claim_or_wait_typed(key, Duration::from_millis(200)) {
+                        SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => {
+                            assert_eq!(bytes.as_slice(), b"typed-payload");
+                        }
+                        SingleflightClaim::Claimed => {
+                            p.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(10));
+                            let _ = s.put_typed_bytes(key, b"typed-payload");
+                        }
+                        SingleflightClaim::TimedOut => panic!("bounded wait should not time out when owner publishes"),
+                    }
+                });
+            }
+        });
+        assert_eq!(producers.load(Ordering::SeqCst), 1, "singleflight must run producer exactly once");
+        let stats = shared.stats();
+        assert_eq!(stats.typed_singleflight_hits, (threads - 1) as u64);
+
+        // 2. Concurrent head freeze storm on one key: exactly 1 worker freezes the head.
+        let mut head_key = [0u8; WANT_BYTES];
+        head_key[0] = 3;
+        head_key[9] = 0x55;
+        let barrier2 = Barrier::new(threads);
+        let head_producers = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let s = Arc::clone(&shared);
+                let b = &barrier2;
+                let p = &head_producers;
+                scope.spawn(move || {
+                    b.wait();
+                    match s.claim_or_wait_head(&head_key, Duration::from_millis(200)) {
+                        SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => {
+                            assert_eq!(bytes.as_slice(), b"head-payload");
+                        }
+                        SingleflightClaim::Claimed => {
+                            p.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(10));
+                            let _ = s.put_head(head_key, b"head-payload");
+                        }
+                        SingleflightClaim::TimedOut => panic!("head singleflight should not time out"),
+                    }
+                });
+            }
+        });
+        assert_eq!(head_producers.load(Ordering::SeqCst), 1, "head singleflight must freeze once");
+        let stats2 = shared.stats();
+        assert_eq!(stats2.head_singleflight_hits, (threads - 1) as u64);
+
+        // 3. Same-thread re-entry and bounded wait timeout when owner abandons or stalls never deadlock.
+        let stalled_key = ItemKey(0x0000_0000_0000_0002_0000_0000_0000_0888);
+        assert!(matches!(
+            shared.claim_or_wait_typed(stalled_key, Duration::from_millis(50)),
+            SingleflightClaim::Claimed
+        ));
+        assert!(
+            matches!(
+                shared.claim_or_wait_typed(stalled_key, Duration::from_millis(50)),
+                SingleflightClaim::Claimed
+            ),
+            "same-thread re-entry must never block"
+        );
+        let s2 = Arc::clone(&shared);
+        let timed_out = std::thread::spawn(move || {
+            matches!(
+                s2.claim_or_wait_typed(stalled_key, Duration::from_millis(5)),
+                SingleflightClaim::TimedOut
+            )
+        })
+        .join()
+        .expect("waiter thread");
+        assert!(timed_out, "sibling must exit cleanly after bounded wait (Rule 18)");
+        shared.abandon_typed_claim(stalled_key);
     }
 }

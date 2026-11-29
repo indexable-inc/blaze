@@ -3,7 +3,7 @@
 //! before parents in one node column, lists of children in one side column. Becomes blaze-ty's
 //! portable type table; what this crate needs of it is exactly this shape.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Vec, blaze_int::Cast};
 
 use crate::error::{CheckError, Malformed};
 use crate::hash::{ContentHash, StableHasher};
@@ -522,14 +522,17 @@ impl<'a> PTys<'a> {
     pub fn const_set_is_subset(&self, sub: PTy, sup: PTy) -> bool {
         let Some((sub_base, sub_digests, sub_n)) = self.const_set_parts(sub) else { return false };
         let Some((sup_base, sup_digests, sup_n)) = self.const_set_parts(sup) else { return false };
-        sub_base == sup_base && sorted_digests_is_subset(&sub_digests[..sub_n], &sup_digests[..sup_n])
+        let (Some(sub_slice), Some(sup_slice)) = (sub_digests.get(..sub_n), sup_digests.get(..sup_n)) else {
+            return false;
+        };
+        sub_base == sup_base && sorted_digests_is_subset(sub_slice, sup_slice)
     }
 }
 
 /// Hashed as one table (base then own), so an overlay hashes as the copy it stands for.
 impl ContentHash for PTys<'_> {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u64(self.len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.len()));
         for (i, n) in self.nodes().enumerate() {
             hash_node(n, h);
             if matches!(n, PNode::Record(..)) {
@@ -537,7 +540,7 @@ impl ContentHash for PTys<'_> {
                 h.u64(tag);
             }
         }
-        h.u64(self.lists_len() as u64);
+        h.u64(Cast::<usize, u64>::widen(self.lists_len()));
         for t in self.lists() {
             h.u32(t.0);
         }
@@ -2172,7 +2175,7 @@ impl<'a> OwnTys<'a> {
         if self.whole {
             return Ok(base.view());
         }
-        let (bn, bl) = (self.base_nodes as usize, self.base_lists as usize);
+        let (bn, bl) = (Cast::<u32, usize>::widen(self.base_nodes), Cast::<u32, usize>::widen(self.base_lists));
         let (brs, brn, brd) = (
             usize::try_from(self.base_record_schemas).unwrap_or(usize::MAX),
             usize::try_from(self.base_record_names).unwrap_or(usize::MAX),
@@ -2217,5 +2220,782 @@ impl<'a> OwnTys<'a> {
             &self.record_names,
             &self.record_defaults,
         ))
+    }
+}
+
+/// Sentinel word used for unused slots in [`EncodedTyNode`].
+pub const ENCODED_TY_NONE: u32 = u32::MAX;
+
+/// Fixed-width little-endian encoded portable type node (40 bytes, zero padding), matching
+/// `blaze_body::code::TyWords` layout word-for-word so mmap'd `BZIR01` records can be read
+/// directly through [`PTysView`] with zero heap allocation and zero `Vec<PNode>` decode.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EncodedTyNode {
+    pub w: [u32; 9],
+    pub tag: u32,
+}
+
+/// Stable tag numbers for [`EncodedTyNode`], 1-for-1 with `blaze_body::code::ty_tag`.
+pub mod encoded_ty_tag {
+    pub const BOOL: u32 = 1;
+    pub const CHAR: u32 = 2;
+    pub const INT: u32 = 3;
+    pub const UINT: u32 = 4;
+    pub const FLOAT: u32 = 5;
+    pub const STR: u32 = 6;
+    pub const NEVER: u32 = 7;
+    pub const TUPLE: u32 = 8;
+    pub const REF: u32 = 9;
+    pub const PTR: u32 = 10;
+    pub const ARRAY: u32 = 11;
+    pub const SLICE: u32 = 12;
+    pub const PAT: u32 = 13;
+    pub const ADT: u32 = 14;
+    pub const FN_DEF: u32 = 15;
+    pub const FN_PTR: u32 = 16;
+    pub const CLOSURE: u32 = 17;
+    pub const FUTURE: u32 = 18;
+    pub const COROUTINE: u32 = 19;
+    pub const PARAM: u32 = 20;
+    pub const ALIAS: u32 = 21;
+    pub const OPAQUE: u32 = 22;
+    pub const INFER: u32 = 23;
+    pub const ERROR: u32 = 24;
+    pub const CONST_VALUE: u32 = 25;
+    pub const CONST_PARAM: u32 = 26;
+    pub const DYNAMIC: u32 = 27;
+    pub const EX_TRAIT: u32 = 28;
+    pub const EX_PROJ: u32 = 29;
+    pub const EX_AUTO: u32 = 30;
+    pub const FOREIGN: u32 = 31;
+    pub const RECORD: u32 = 32;
+    pub const UNION: u32 = 33;
+}
+
+const fn split_u128_words(v: u128) -> [u32; 4] {
+    [
+        Cast::<u128, u32>::truncate(v),
+        Cast::<u128, u32>::truncate(v >> 32),
+        Cast::<u128, u32>::truncate(v >> 64),
+        Cast::<u128, u32>::truncate(v >> 96),
+    ]
+}
+
+const fn join_u128_words(w: [u32; 4]) -> u128 {
+    Cast::<u32, u128>::widen(w[0])
+        | (Cast::<u32, u128>::widen(w[1]) << 32)
+        | (Cast::<u32, u128>::widen(w[2]) << 64)
+        | (Cast::<u32, u128>::widen(w[3]) << 96)
+}
+
+const fn encode_int_ty(t: IntTy) -> u32 {
+    match t {
+        IntTy::Isize => 0,
+        IntTy::I8 => 1,
+        IntTy::I16 => 2,
+        IntTy::I32 => 3,
+        IntTy::I64 => 4,
+        IntTy::I128 => 5,
+    }
+}
+
+const fn decode_int_ty(code: u32) -> Option<IntTy> {
+    match code {
+        0 => Some(IntTy::Isize),
+        1 => Some(IntTy::I8),
+        2 => Some(IntTy::I16),
+        3 => Some(IntTy::I32),
+        4 => Some(IntTy::I64),
+        5 => Some(IntTy::I128),
+        _ => None,
+    }
+}
+
+const fn encode_uint_ty(t: UintTy) -> u32 {
+    match t {
+        UintTy::Usize => 0,
+        UintTy::U8 => 1,
+        UintTy::U16 => 2,
+        UintTy::U32 => 3,
+        UintTy::U64 => 4,
+        UintTy::U128 => 5,
+    }
+}
+
+const fn decode_uint_ty(code: u32) -> Option<UintTy> {
+    match code {
+        0 => Some(UintTy::Usize),
+        1 => Some(UintTy::U8),
+        2 => Some(UintTy::U16),
+        3 => Some(UintTy::U32),
+        4 => Some(UintTy::U64),
+        5 => Some(UintTy::U128),
+        _ => None,
+    }
+}
+
+const fn encode_float_ty(t: FloatTy) -> u32 {
+    match t {
+        FloatTy::F16 => 0,
+        FloatTy::F32 => 1,
+        FloatTy::F64 => 2,
+        FloatTy::F128 => 3,
+    }
+}
+
+const fn decode_float_ty(code: u32) -> Option<FloatTy> {
+    match code {
+        0 => Some(FloatTy::F16),
+        1 => Some(FloatTy::F32),
+        2 => Some(FloatTy::F64),
+        3 => Some(FloatTy::F128),
+        _ => None,
+    }
+}
+
+const fn encode_mutbl_word(m: Mutbl) -> u32 {
+    match m {
+        Mutbl::Not => 0,
+        Mutbl::Mut => 1,
+    }
+}
+
+const fn decode_mutbl_word(code: u32) -> Option<Mutbl> {
+    match code {
+        0 => Some(Mutbl::Not),
+        1 => Some(Mutbl::Mut),
+        _ => None,
+    }
+}
+
+/// Encodes one [`PNode`] into its canonical 40-byte [`EncodedTyNode`].
+pub fn encode_pnode(n: PNode) -> EncodedTyNode {
+    let mut w = [ENCODED_TY_NONE; 9];
+    let put_key = |w: &mut [u32; 9], at: usize, k: ItemKey| {
+        if let Some(dst) = w.get_mut(at..at + 4) {
+            dst.copy_from_slice(&split_u128_words(k.0));
+        }
+    };
+    let put_list = |w: &mut [u32; 9], at: usize, l: List| {
+        if let Some([a, b]) = w.get_mut(at..at + 2) {
+            (*a, *b) = (l.start, l.len);
+        }
+    };
+    let put_u64 = |w: &mut [u32; 9], at: usize, v: u64| {
+        if let Some([a, b]) = w.get_mut(at..at + 2) {
+            (*a, *b) = (Cast::<u64, u32>::truncate(v), Cast::<u64, u32>::truncate(v >> 32));
+        }
+    };
+    let tag = match n {
+        PNode::Bool => encoded_ty_tag::BOOL,
+        PNode::Char => encoded_ty_tag::CHAR,
+        PNode::Int(t) => {
+            w[0] = encode_int_ty(t);
+            encoded_ty_tag::INT
+        }
+        PNode::Uint(t) => {
+            w[0] = encode_uint_ty(t);
+            encoded_ty_tag::UINT
+        }
+        PNode::Float(t) => {
+            w[0] = encode_float_ty(t);
+            encoded_ty_tag::FLOAT
+        }
+        PNode::Str => encoded_ty_tag::STR,
+        PNode::Never => encoded_ty_tag::NEVER,
+        PNode::Tuple(l) => {
+            put_list(&mut w, 0, l);
+            encoded_ty_tag::TUPLE
+        }
+        PNode::Record(s, l) => {
+            put_u64(&mut w, 0, s.0);
+            put_list(&mut w, 2, l);
+            encoded_ty_tag::RECORD
+        }
+        PNode::Union(l) => {
+            put_list(&mut w, 0, l);
+            encoded_ty_tag::UNION
+        }
+        PNode::Ref(m, t) | PNode::Ptr(m, t) => {
+            (w[0], w[1]) = (encode_mutbl_word(m), t.0);
+            match n {
+                PNode::Ref(..) => encoded_ty_tag::REF,
+                _ => encoded_ty_tag::PTR,
+            }
+        }
+        PNode::Array(t, len) => {
+            (w[0], w[1]) = (t.0, len.0);
+            encoded_ty_tag::ARRAY
+        }
+        PNode::Slice(t) => {
+            w[0] = t.0;
+            encoded_ty_tag::SLICE
+        }
+        PNode::Pat(t, l) => {
+            w[0] = t.0;
+            put_list(&mut w, 1, l);
+            encoded_ty_tag::PAT
+        }
+        PNode::Adt(k, l) | PNode::FnDef(k, l) | PNode::Opaque(k, l) | PNode::ExTrait(k, l) => {
+            put_key(&mut w, 0, k);
+            put_list(&mut w, 4, l);
+            match n {
+                PNode::Adt(..) => encoded_ty_tag::ADT,
+                PNode::FnDef(..) => encoded_ty_tag::FN_DEF,
+                PNode::Opaque(..) => encoded_ty_tag::OPAQUE,
+                _ => encoded_ty_tag::EX_TRAIT,
+            }
+        }
+        PNode::FnPtr(l, h) => {
+            put_list(&mut w, 0, l);
+            w[2] = u32::from(h.bits());
+            encoded_ty_tag::FN_PTR
+        }
+        PNode::Closure { owner, ordinal, args } | PNode::Coroutine { owner, ordinal, args } => {
+            put_key(&mut w, 0, owner);
+            w[4] = ordinal;
+            put_list(&mut w, 5, args);
+            match n {
+                PNode::Closure { .. } => encoded_ty_tag::CLOSURE,
+                _ => encoded_ty_tag::COROUTINE,
+            }
+        }
+        PNode::Future(e, a, b) => {
+            (w[0], w[1], w[2]) = (e.0, a.0, b.0);
+            encoded_ty_tag::FUTURE
+        }
+        PNode::Param(i) => {
+            w[0] = i;
+            encoded_ty_tag::PARAM
+        }
+        PNode::ConstParam(i) => {
+            w[0] = i;
+            encoded_ty_tag::CONST_PARAM
+        }
+        PNode::Alias { trait_, name, args } => {
+            put_key(&mut w, 0, trait_);
+            put_u64(&mut w, 4, name.0);
+            put_list(&mut w, 6, args);
+            encoded_ty_tag::ALIAS
+        }
+        PNode::ExProj { trait_, name, args, term } => {
+            put_key(&mut w, 0, trait_);
+            put_u64(&mut w, 4, name.0);
+            put_list(&mut w, 6, args);
+            w[8] = term.0;
+            encoded_ty_tag::EX_PROJ
+        }
+        PNode::Infer => encoded_ty_tag::INFER,
+        PNode::Error => encoded_ty_tag::ERROR,
+        PNode::ConstValue { ty, bits } => {
+            w[0] = ty.0;
+            w[1..5].copy_from_slice(&split_u128_words(bits));
+            encoded_ty_tag::CONST_VALUE
+        }
+        PNode::Dynamic(l) => {
+            put_list(&mut w, 0, l);
+            encoded_ty_tag::DYNAMIC
+        }
+        PNode::ExAuto(k) => {
+            put_key(&mut w, 0, k);
+            encoded_ty_tag::EX_AUTO
+        }
+        PNode::Foreign(k) => {
+            put_key(&mut w, 0, k);
+            encoded_ty_tag::FOREIGN
+        }
+    };
+    EncodedTyNode { w, tag }
+}
+
+/// Decodes an [`EncodedTyNode`] strictly, refusing any non-canonical unused word.
+pub fn decode_pnode(r: EncodedTyNode) -> Option<PNode> {
+    let w = &r.w;
+    let key_at = |at: usize| -> Option<ItemKey> {
+        let s = w.get(at..at + 4)?;
+        Some(ItemKey(join_u128_words([s[0], s[1], s[2], s[3]])))
+    };
+    let list_at = |at: usize| -> Option<List> {
+        let s = w.get(at..at + 2)?;
+        Some(List { start: s[0], len: s[1] })
+    };
+    let u64_at = |at: usize| -> Option<u64> {
+        let s = w.get(at..at + 2)?;
+        Some(u64::from(s[0]) | (u64::from(s[1]) << 32))
+    };
+    let n = match r.tag {
+        encoded_ty_tag::BOOL => PNode::Bool,
+        encoded_ty_tag::CHAR => PNode::Char,
+        encoded_ty_tag::INT => PNode::Int(decode_int_ty(w[0])?),
+        encoded_ty_tag::UINT => PNode::Uint(decode_uint_ty(w[0])?),
+        encoded_ty_tag::FLOAT => PNode::Float(decode_float_ty(w[0])?),
+        encoded_ty_tag::STR => PNode::Str,
+        encoded_ty_tag::NEVER => PNode::Never,
+        encoded_ty_tag::TUPLE => PNode::Tuple(list_at(0)?),
+        encoded_ty_tag::RECORD => PNode::Record(RecordSchema(u64_at(0)?), list_at(2)?),
+        encoded_ty_tag::UNION => PNode::Union(list_at(0)?),
+        encoded_ty_tag::REF => PNode::Ref(decode_mutbl_word(w[0])?, PTy(w[1])),
+        encoded_ty_tag::PTR => PNode::Ptr(decode_mutbl_word(w[0])?, PTy(w[1])),
+        encoded_ty_tag::ARRAY => PNode::Array(PTy(w[0]), PTy(w[1])),
+        encoded_ty_tag::SLICE => PNode::Slice(PTy(w[0])),
+        encoded_ty_tag::PAT => PNode::Pat(PTy(w[0]), list_at(1)?),
+        encoded_ty_tag::ADT => PNode::Adt(key_at(0)?, list_at(4)?),
+        encoded_ty_tag::FN_DEF => PNode::FnDef(key_at(0)?, list_at(4)?),
+        encoded_ty_tag::OPAQUE => PNode::Opaque(key_at(0)?, list_at(4)?),
+        encoded_ty_tag::EX_TRAIT => PNode::ExTrait(key_at(0)?, list_at(4)?),
+        encoded_ty_tag::FN_PTR => {
+            let bits = u8::try_from(w[2]).ok()?;
+            PNode::FnPtr(list_at(0)?, FnPtrHeader::from_bits(bits)?)
+        }
+        encoded_ty_tag::CLOSURE => PNode::Closure { owner: key_at(0)?, ordinal: w[4], args: list_at(5)? },
+        encoded_ty_tag::COROUTINE => PNode::Coroutine { owner: key_at(0)?, ordinal: w[4], args: list_at(5)? },
+        encoded_ty_tag::FUTURE => PNode::Future(ExprId(w[0]), PTy(w[1]), PTy(w[2])),
+        encoded_ty_tag::PARAM => PNode::Param(w[0]),
+        encoded_ty_tag::CONST_PARAM => PNode::ConstParam(w[0]),
+        encoded_ty_tag::ALIAS => PNode::Alias { trait_: key_at(0)?, name: Name(u64_at(4)?), args: list_at(6)? },
+        encoded_ty_tag::EX_PROJ => {
+            PNode::ExProj { trait_: key_at(0)?, name: Name(u64_at(4)?), args: list_at(6)?, term: PTy(w[8]) }
+        }
+        encoded_ty_tag::INFER => PNode::Infer,
+        encoded_ty_tag::ERROR => PNode::Error,
+        encoded_ty_tag::CONST_VALUE => PNode::ConstValue { ty: PTy(w[0]), bits: join_u128_words([w[1], w[2], w[3], w[4]]) },
+        encoded_ty_tag::DYNAMIC => PNode::Dynamic(list_at(0)?),
+        encoded_ty_tag::EX_AUTO => PNode::ExAuto(key_at(0)?),
+        encoded_ty_tag::FOREIGN => PNode::Foreign(key_at(0)?),
+        _ => return None,
+    };
+    (encode_pnode(n) == r).then_some(n)
+}
+
+/// Zero-copy read-only view over mmap'd `BZIR01` portable type columns (`EncodedTyNode` / `u32`
+/// slices). Opening and querying a [`PTysView`] performs **0 heap allocations** and **0
+/// `Vec<PNode>` decodes**; individual nodes decode on demand in O(1).
+#[derive(Clone, Copy, Debug)]
+pub struct PTysView<'b> {
+    nodes: &'b [EncodedTyNode],
+    lists: &'b [u32],
+    /// Each entry is `[schema.0, (list.start as u64) | ((list.len as u64) << 32)]`.
+    record_schemas: &'b [[u64; 2]],
+    record_names: &'b [u64],
+    /// Each entry is `[u64::from(pty.0), defaults_tag]`.
+    record_defaults: &'b [[u64; 2]],
+}
+
+impl<'b> PTysView<'b> {
+    /// The empty zero-copy table.
+    pub const EMPTY: PTysView<'static> = PTysView {
+        nodes: &[],
+        lists: &[],
+        record_schemas: &[],
+        record_names: &[],
+        record_defaults: &[],
+    };
+
+    /// Constructs a zero-copy view over mmap'd portable type columns.
+    pub const fn new(
+        nodes: &'b [EncodedTyNode],
+        lists: &'b [u32],
+        record_schemas: &'b [[u64; 2]],
+        record_names: &'b [u64],
+        record_defaults: &'b [[u64; 2]],
+    ) -> PTysView<'b> {
+        PTysView { nodes, lists, record_schemas, record_names, record_defaults }
+    }
+
+    /// Constructs a zero-copy view from nodes and list-entry words alone.
+    pub const fn flat(nodes: &'b [EncodedTyNode], lists: &'b [u32]) -> PTysView<'b> {
+        PTysView {
+            nodes,
+            lists,
+            record_schemas: &[],
+            record_names: &[],
+            record_defaults: &[],
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
+    pub const fn lists_len(&self) -> usize {
+        self.lists.len()
+    }
+
+    #[inline]
+    pub const fn raw_nodes(&self) -> &'b [EncodedTyNode] {
+        self.nodes
+    }
+
+    #[inline]
+    pub const fn raw_lists(&self) -> &'b [u32] {
+        self.lists
+    }
+
+    #[inline]
+    pub const fn raw_record_schemas(&self) -> &'b [[u64; 2]] {
+        self.record_schemas
+    }
+
+    #[inline]
+    pub const fn raw_record_names(&self) -> &'b [u64] {
+        self.record_names
+    }
+
+    /// Decodes node `t` on the fly in O(1); `None` past the table or on a non-canonical row.
+    #[inline]
+    pub fn get(&self, t: PTy) -> Option<PNode> {
+        let idx = usize::try_from(t.0).ok()?;
+        let row = *self.nodes.get(idx)?;
+        decode_pnode(row)
+    }
+
+    /// Decodes node `t`, returning [`Malformed::TypeOrder`] when absent or invalid.
+    #[inline]
+    pub fn node(&self, t: PTy) -> Result<PNode, CheckError> {
+        match self.get(t) {
+            Some(n) => Ok(n),
+            None => Err(CheckError::Malformed(Malformed::TypeOrder { node: t.0, child: t.0 })),
+        }
+    }
+
+    /// Raw `u32` list slice for `l`, zero-copy.
+    #[inline]
+    pub fn list_words(&self, l: List) -> Result<&'b [u32], CheckError> {
+        match self.lists.get(l.range()) {
+            Some(s) => Ok(s),
+            None => Err(CheckError::Malformed(Malformed::List {
+                column: "types.lists",
+                start: l.start,
+                len: l.len,
+            })),
+        }
+    }
+
+    /// Iterates the [`PTy`] elements of list `l` without allocating.
+    #[inline]
+    pub fn list_iter(&self, l: List) -> Result<impl Iterator<Item = PTy> + Clone + 'b, CheckError> {
+        Ok(self.list_words(l)?.iter().copied().map(PTy))
+    }
+
+    /// The `u64` value of a `ConstValue` node, if `t` is one and fits in `u64`.
+    #[inline]
+    pub fn value_u64(&self, t: PTy) -> Option<u64> {
+        match self.get(t)? {
+            PNode::ConstValue { bits, .. } => u64::try_from(bits).ok(),
+            _ => None,
+        }
+    }
+
+    /// Canonical sorted field-name hashes registered for structural record `schema`.
+    pub fn record_names(&self, schema: RecordSchema) -> Option<&'b [u64]> {
+        let packed = self.record_schemas.iter().find(|r| r[0] == schema.0)?[1];
+        let start = Cast::<u64, u32>::truncate(packed);
+        let len = Cast::<u64, u32>::truncate(packed >> 32);
+        if len == 0 {
+            return Some(&[]);
+        }
+        let s = usize::try_from(start).ok()?;
+        let l = usize::try_from(len).ok()?;
+        let end = s.checked_add(l)?;
+        self.record_names.get(s..end)
+    }
+
+    /// Canonical field index of `name` in structural record `schema`.
+    pub fn record_field_index(&self, schema: RecordSchema, name: Name) -> Option<u32> {
+        let names = self.record_names(schema)?;
+        names.iter().position(|&n| n == name.0).and_then(|i| u32::try_from(i).ok())
+    }
+
+    /// Owner-scoped defaults tag for record node `ty` (`0` if untagged).
+    #[inline]
+    pub fn record_defaults_tag(&self, ty: PTy) -> u64 {
+        let want = u64::from(ty.0);
+        self.record_defaults.iter().find(|r| r[0] == want).map_or(0, |r| r[1])
+    }
+
+    /// Appends every direct child of `node` in declaration order (matches [`PTys::children_of`]).
+    pub fn children_of(&self, node: PNode, out: &mut impl Extend<PTy>) -> Result<(), CheckError> {
+        match node {
+            PNode::Tuple(l)
+            | PNode::Record(_, l)
+            | PNode::Union(l)
+            | PNode::Adt(_, l)
+            | PNode::FnDef(_, l)
+            | PNode::FnPtr(l, _)
+            | PNode::Opaque(_, l)
+            | PNode::Closure { args: l, .. }
+            | PNode::Coroutine { args: l, .. }
+            | PNode::Alias { args: l, .. }
+            | PNode::Dynamic(l)
+            | PNode::ExTrait(_, l) => {
+                out.extend(self.list_iter(l)?);
+            }
+            PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                out.extend([t]);
+            }
+            PNode::Future(_, a, b) | PNode::Array(a, b) => out.extend([a, b]),
+            PNode::Pat(base, ranges) => {
+                out.extend([base]);
+                out.extend(self.list_iter(ranges)?);
+            }
+            PNode::ExProj { args, term, .. } => {
+                out.extend(self.list_iter(args)?);
+                out.extend([term]);
+            }
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Param(_)
+            | PNode::ConstParam(_)
+            | PNode::Infer
+            | PNode::Error
+            | PNode::ExAuto(_)
+            | PNode::Foreign(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Validates all nodes and lists in place without allocating: every node decodes canonically,
+    /// every list lies within `lists`, every child has a strictly smaller index than its parent,
+    /// and every record schema range lies within `record_names`.
+    pub fn validate(&self) -> Result<(), CheckError> {
+        let n_nodes = u32::try_from(self.nodes.len()).map_err(|_| CheckError::Limit(crate::error::Limit::Table))?;
+        for &entry in self.lists {
+            if entry >= n_nodes {
+                return Err(CheckError::Malformed(Malformed::TypeOrder { node: n_nodes, child: entry }));
+            }
+        }
+        for (idx, &raw) in self.nodes.iter().enumerate() {
+            let i = u32::try_from(idx).map_err(|_| CheckError::Limit(crate::error::Limit::Table))?;
+            let node = decode_pnode(raw).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: i, child: i }))?;
+            let mut check_child = |c: PTy| -> Result<(), CheckError> {
+                if c.0 >= i {
+                    return Err(CheckError::Malformed(Malformed::TypeOrder { node: i, child: c.0 }));
+                }
+                Ok(())
+            };
+            let check_list = |l: List| -> Result<(), CheckError> {
+                for &w in self.list_words(l)? {
+                    if w >= i {
+                        return Err(CheckError::Malformed(Malformed::TypeOrder { node: i, child: w }));
+                    }
+                }
+                Ok(())
+            };
+            match node {
+                PNode::Tuple(l)
+                | PNode::Record(_, l)
+                | PNode::Union(l)
+                | PNode::Adt(_, l)
+                | PNode::FnDef(_, l)
+                | PNode::FnPtr(l, _)
+                | PNode::Opaque(_, l)
+                | PNode::Closure { args: l, .. }
+                | PNode::Coroutine { args: l, .. }
+                | PNode::Alias { args: l, .. }
+                | PNode::Dynamic(l)
+                | PNode::ExTrait(_, l) => check_list(l)?,
+                PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                    check_child(t)?;
+                }
+                PNode::Future(_, a, b) | PNode::Array(a, b) => {
+                    check_child(a)?;
+                    check_child(b)?;
+                }
+                PNode::Pat(base, ranges) => {
+                    check_child(base)?;
+                    check_list(ranges)?;
+                }
+                PNode::ExProj { args, term, .. } => {
+                    check_list(args)?;
+                    check_child(term)?;
+                }
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Param(_)
+                | PNode::ConstParam(_)
+                | PNode::Infer
+                | PNode::Error
+                | PNode::ExAuto(_)
+                | PNode::Foreign(_) => {}
+            }
+        }
+        for row in self.record_schemas {
+            let packed = row[1];
+            let start = Cast::<u64, u32>::truncate(packed);
+            let len = Cast::<u64, u32>::truncate(packed >> 32);
+            let end = u64::from(start).saturating_add(u64::from(len));
+            if end > u64::try_from(self.record_names.len()).unwrap_or(u64::MAX) {
+                return Err(CheckError::Malformed(Malformed::List {
+                    column: "types.record_names",
+                    start,
+                    len,
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Produces the exact same content hash as [`ContentHash`] for [`PTys`] (rule 25: zero-copy view
+/// and decoded table agree bit-for-bit on table identity).
+impl ContentHash for PTysView<'_> {
+    fn hash_into(&self, h: &mut StableHasher) {
+        h.u64(u64::try_from(self.nodes.len()).unwrap_or(u64::MAX));
+        for (i, &raw) in self.nodes.iter().enumerate() {
+            if let Some(n) = decode_pnode(raw) {
+                hash_node(&n, h);
+                if matches!(n, PNode::Record(..)) {
+                    let tag = u32::try_from(i).map_or(0, |idx| self.record_defaults_tag(PTy(idx)));
+                    h.u64(tag);
+                }
+            }
+        }
+        h.u64(u64::try_from(self.lists.len()).unwrap_or(u64::MAX));
+        for &t in self.lists {
+            h.u32(t);
+        }
+    }
+}
+
+impl<'a> PortableTys<'a> {
+    /// Copies `root` from a zero-copy [`PTysView`] into this table, optionally substituting
+    /// `Param(i)` / `ConstParam(i)` with `args[i]` iteratively (zero host recursion).
+    pub fn copy_from_view(&mut self, src: PTysView<'_>, root: PTy, args: Option<&[PTy]>) -> Result<PTy, CheckError> {
+        let alloc = self.alloc();
+        let mut mapped = HashMap::new_in(alloc);
+        let mut stack = Vec::new_in(alloc);
+        let mut children = Vec::new_in(alloc);
+        let mut name_buf: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
+        stack.push((root, false));
+        while let Some((at, expanded)) = stack.pop() {
+            if mapped.contains_key(&at) {
+                continue;
+            }
+            let node = src.node(at)?;
+            if let Some(repl) = args
+                && let PNode::Param(index) | PNode::ConstParam(index) = node
+            {
+                let site = crate::error::ParamSite::PortableSubstitution { root, node: at };
+                let count = u32::try_from(repl.len()).unwrap_or(u32::MAX);
+                let &arg = usize::try_from(index).ok().and_then(|i| repl.get(i)).ok_or(CheckError::Malformed(Malformed::Param {
+                    index,
+                    args: count,
+                    site,
+                }))?;
+                self.view().node(arg)?;
+                mapped.insert(at, arg);
+                continue;
+            }
+            if let PNode::Record(schema, _) = node
+                && let Some(raw_names) = src.record_names(schema)
+            {
+                name_buf.clear();
+                for &raw in raw_names {
+                    name_buf.push(Name(raw));
+                }
+                self.register_record_schema(schema, &name_buf).map_err(table_full)?;
+            }
+            children.clear();
+            src.children_of(node, &mut children)?;
+            if children.is_empty() {
+                let value = self.rebuild(node, &children, src.record_defaults_tag(at))?;
+                mapped.insert(at, value);
+                continue;
+            }
+            if !expanded {
+                stack.push((at, true));
+                for &child in children.iter().rev() {
+                    if child.0 >= at.0 {
+                        return Err(CheckError::Malformed(Malformed::TypeOrder { node: at.0, child: child.0 }));
+                    }
+                    stack.push((child, false));
+                }
+                continue;
+            }
+            for child in children.iter_mut() {
+                let replacement = *mapped.get(child).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: at.0, child: child.0 }))?;
+                *child = replacement;
+            }
+            let value = self.rebuild(node, &children, src.record_defaults_tag(at))?;
+            mapped.insert(at, value);
+        }
+        mapped.get(&root).copied().ok_or(CheckError::Malformed(Malformed::TypeOrder { node: root.0, child: root.0 }))
+    }
+}
+
+#[cfg(test)]
+mod ptys_view_tests {
+    use super::{
+        EncodedTyNode, PNode, PTy, PTysView, PortableTys, decode_pnode, encode_pnode,
+    };
+    use crate::hash::{ContentHash, StableHasher};
+    use crate::ids::{IntTy, ItemKey, Mutbl, Name, RecordSchema, UintTy};
+    use blaze_own::testing::heap;
+
+    #[test]
+    fn zero_copy_ptys_view_round_trips_and_matches_ptys_hash() {
+        let mut t = PortableTys::new_in(heap());
+        let u32_t = t.intern(PNode::Uint(UintTy::U32)).expect("u32");
+        let i64_t = t.intern(PNode::Int(IntTy::I64)).expect("i64");
+        let ref_u32 = t.intern(PNode::Ref(Mutbl::Mut, u32_t)).expect("ref");
+        let list = t.intern_list(&[u32_t, i64_t, ref_u32]).expect("list");
+        let adt = t.intern(PNode::Adt(ItemKey(0xDEAD_BEEF_CAFE_BABE), list)).expect("adt");
+        let schema = RecordSchema(42);
+        let f_names = [Name(10), Name(20)];
+        t.register_record_schema(schema, &f_names).expect("schema");
+        let r_list = t.intern_list(&[u32_t, i64_t]).expect("r_list");
+        let rec = t.intern(PNode::Record(schema, r_list)).expect("rec");
+
+        let ptys = t.view();
+        let encoded_nodes: std::vec::Vec<EncodedTyNode> = ptys.nodes().map(|n| encode_pnode(*n)).collect();
+        let encoded_lists: std::vec::Vec<u32> = ptys.lists().map(|p| p.0).collect();
+        let encoded_schemas: std::vec::Vec<[u64; 2]> = ptys
+            .record_schema_rows()
+            .map(|&(s, l)| [s.0, u64::from(l.start) | (u64::from(l.len) << 32)])
+            .collect();
+        let encoded_names: std::vec::Vec<u64> = ptys.record_names_iter().map(|n| n.0).collect();
+
+        let view = PTysView::new(&encoded_nodes, &encoded_lists, &encoded_schemas, &encoded_names, &[]);
+        view.validate().expect("valid zero-copy view");
+        assert_eq!(view.len(), ptys.len());
+        assert_eq!(view.lists_len(), ptys.lists_len());
+        assert_eq!(view.get(adt), ptys.get(adt).copied());
+        assert_eq!(view.get(rec), ptys.get(rec).copied());
+        assert_eq!(view.record_field_index(schema, Name(20)), Some(1));
+
+        // ContentHash must match PTys bit-for-bit.
+        let mut h1 = StableHasher::new("ptys.view.test");
+        ptys.hash_into(&mut h1);
+        let mut h2 = StableHasher::new("ptys.view.test");
+        view.hash_into(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        // copy_from_view copies cleanly into another PortableTys.
+        let mut dst = PortableTys::new_in(heap());
+        let copied = dst.copy_from_view(view, adt, None).expect("copy_from_view");
+        assert_eq!(dst.view().get(copied), Some(&PNode::Adt(ItemKey(0xDEAD_BEEF_CAFE_BABE), list)));
+
+        // Non-canonical unused word is rejected by decode_pnode / validate.
+        let mut bad = encode_pnode(PNode::Bool);
+        bad.w[0] = 0;
+        assert_eq!(decode_pnode(bad), None);
     }
 }

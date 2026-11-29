@@ -1307,7 +1307,7 @@ version = \"0.1.0\"
                 triple: blaze_unit_graph::Text::from_str_in("aarch64-apple-darwin", heap.alloc()),
                 cfg: blaze_own::Vec::new_in(heap.alloc()),
             };
-            let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), None, false, heap, frame);
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), false, heap, frame);
             let mut dirs = blaze_own::Vec::new_in(heap.alloc());
             dirs.extend(graph.member_dirs().iter().map(|d| (blaze_own::String::from_str_in(d.dir.as_str(), heap.alloc()), d.kind)));
             struct NoRecords;
@@ -1983,8 +1983,8 @@ unibind-test-support = { path = \"../unibind-test-support\" }
     /// that build-dep (`dev_dep`).
     ///
     /// - Editing `normal_dep` or `dev_dep` leaves `units_source` (`UnitGraph`'s key) unchanged
-    ///   (rule 60) AND MUST leave `script_deps_digest` / `script_modules::subject` unchanged (both
-    ///   with and without `wasm_graph`) so two `UnitGraph` discoveries never produce `TwoValues`.
+    ///   (rule 60) AND MUST leave `script_deps_digest` / `script_modules::subject` unchanged
+    ///   so two `UnitGraph` discoveries never produce `TwoValues`.
     /// - Editing `build_dep` or `app/build.rs` moves `units_source` AND changes the module subject.
     #[test]
     fn build_script_unit_graph_key_matches_deps_digest_rule21() {
@@ -2047,7 +2047,7 @@ dev-dep = { path = \"../dev-dep\" }
             let app_id = lock.named("app").next().expect("app in lock");
             let bdep_id = lock.named("build-dep").next().expect("build-dep in lock");
 
-            // Construct host + wasm64 UnitGraphs containing `app`'s BuildScript -> `build-dep` Lib.
+            // Construct host UnitGraph containing `app`'s BuildScript -> `build-dep` Lib.
             let mk_graph = || {
                 let mut bs_deps = blaze_own::Vec::new_in(heap.alloc());
                 bs_deps.push(blaze_unit_graph::UnitDep {
@@ -2095,24 +2095,9 @@ dev-dep = { path = \"../dev-dep\" }
                 }
             };
             let graph = mk_graph();
-            let wasm_graph = mk_graph();
             let ro = root.read_only();
             let files = crate::macro_files::script_files_digest_in_dir(&cx, &ro, "crates/app", "build.rs", frame, frame);
-            let deps_wg = blaze_proc_macro::script_unit::script_deps_digest_with(
-                &graph,
-                Some(&wasm_graph),
-                lock,
-                blaze_unit_graph::UnitId(0),
-                |dep_pkg| {
-                    members
-                        .iter()
-                        .find(|p| p.id == dep_pkg)
-                        .and_then(|p| crate::macro_files::package_files_digest_in_dir(&cx, &ro, p.dir.as_str(), frame, frame))
-                },
-                frame,
-            )
-            .expect("deps with wg");
-            let deps_no_wg = blaze_proc_macro::script_unit::script_deps_digest_with(
+            let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
                 &graph,
                 None,
                 lock,
@@ -2125,31 +2110,26 @@ dev-dep = { path = \"../dev-dep\" }
                 },
                 frame,
             )
-            .expect("deps without wg");
-            let sub_wg = crate::script_modules::subject(crate::scripts::RanAs::Wasm, "app", "0.1.0", &[], files, deps_wg.as_deref());
-            let sub_no_wg = crate::script_modules::subject(crate::scripts::RanAs::Wasm, "app", "0.1.0", &[], files, deps_no_wg.as_deref());
-            (source, sub_wg, sub_no_wg)
+            .expect("deps");
+            let sub = crate::script_modules::subject(crate::scripts::RanAs::Native, "app", "0.1.0", &[], files, deps.as_deref());
+            (source, sub)
         };
 
-        let (src0, sub_wg0, sub_no_wg0) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
-        let (src_normal, sub_wg_normal, sub_no_wg_normal) = run_once("pub fn n2() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
+        let (src0, sub0) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
+        let (src_normal, sub_normal) = run_once("pub fn n2() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() {}");
         assert_eq!(src0, src_normal, "editing normal dep must leave units_source unchanged (rule 60)");
-        assert_eq!(sub_wg0, sub_wg_normal, "editing normal dep must leave script module subject unchanged under wasm_graph (rule 21: no TwoValues)");
-        assert_eq!(sub_no_wg0, sub_no_wg_normal, "editing normal dep must leave script module subject unchanged without wasm_graph (rule 21: no TwoValues)");
+        assert_eq!(sub0, sub_normal, "editing normal dep must leave script module subject unchanged (rule 21: no TwoValues)");
 
-        let (src_dev, sub_wg_dev, sub_no_wg_dev) = run_once("pub fn n1() {}", "pub fn d2() {}", "pub fn b1() {}", "fn main() {}");
+        let (src_dev, sub_dev) = run_once("pub fn n1() {}", "pub fn d2() {}", "pub fn b1() {}", "fn main() {}");
         assert_eq!(src0, src_dev, "editing build-dep dev-dep must leave units_source unchanged (rule 60)");
-        assert_eq!(sub_wg0, sub_wg_dev, "editing build-dep dev-dep must leave script module subject unchanged under wasm_graph (rule 21: no TwoValues)");
-        assert_eq!(sub_no_wg0, sub_no_wg_dev, "editing build-dep dev-dep must leave script module subject unchanged without wasm_graph (rule 21: no TwoValues)");
+        assert_eq!(sub0, sub_dev, "editing build-dep dev-dep must leave script module subject unchanged (rule 21: no TwoValues)");
 
-        let (src_bdep, sub_wg_bdep, sub_no_wg_bdep) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b2() {}", "fn main() {}");
+        let (src_bdep, sub_bdep) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b2() {}", "fn main() {}");
         assert_ne!(src0, src_bdep, "editing build-dep must move units_source (rule 21)");
-        assert_ne!(sub_wg0, sub_wg_bdep, "editing build-dep must move script module subject under wasm_graph (rule 21)");
-        assert_ne!(sub_no_wg0, sub_no_wg_bdep, "editing build-dep must move script module subject without wasm_graph (rule 21)");
+        assert_ne!(sub0, sub_bdep, "editing build-dep must move script module subject (rule 21)");
 
-        let (src_brs, sub_wg_brs, sub_no_wg_brs) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() { /* v2 */ }");
+        let (src_brs, sub_brs) = run_once("pub fn n1() {}", "pub fn d1() {}", "pub fn b1() {}", "fn main() { /* v2 */ }");
         assert_ne!(src0, src_brs, "editing build.rs must move units_source (rule 21)");
-        assert_ne!(sub_wg0, sub_wg_brs, "editing build.rs must move script module subject under wasm_graph (rule 21)");
-        assert_ne!(sub_no_wg0, sub_no_wg_brs, "editing build.rs must move script module subject without wasm_graph (rule 21)");
+        assert_ne!(sub0, sub_brs, "editing build.rs must move script module subject (rule 21)");
     }
 }

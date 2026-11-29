@@ -104,6 +104,113 @@ pub(crate) fn open<'b, A: Allocator + Copy>(body: Name, key: Key, bytes: &'b [u8
     blaze_body::kept::open(bytes, alloc).map_err(|why| BodyRecordError::Kept { body, key, why })
 }
 
+// ---- THE UNIFIED `BZIR01` BODY IR RECORD (Pillar #1) -------------------------------------
+
+/// Domain tag for content-addressed `BZIR01` unified body records in CAS.
+const BODY_IR_FORM: &str = "blaze-cli engine unified body ir bzir01 key 1";
+
+/// Deterministic CAS key of a canonical `BZIR01` byte buffer (rule 21 & rule 25).
+pub(crate) fn body_ir_key(bytes: &[u8]) -> blaze_cas::Key {
+    let mut h = blaze_ids::Hasher::new(BODY_IR_FORM);
+    h.update(&blaze_body::UNIFIED_MAGIC)
+        .update(&blaze_body::UNIFIED_VERSION.to_le_bytes())
+        .update(&(bytes.len() as u64).to_le_bytes())
+        .update(bytes);
+    blaze_cas::Key(h.finish())
+}
+
+/// Why a body's `BZIR01` unified IR record could not be put or opened.
+#[derive(Debug)]
+pub(crate) enum BodyIrError {
+    /// The store refused the put or get.
+    Store { body: Name, key: blaze_cas::Key, why: CliError },
+    /// No `BZIR01` record exists at the CAS key named by `BodyFacts::body_ir`.
+    Missing { body: Name, key: blaze_cas::Key },
+    /// The stored record is not readable in place.
+    NotInPlace { body: Name, key: blaze_cas::Key, why: blaze_cas::plain::NotInPlace },
+    /// The bytes at `key` hash to a different CAS key (`found`).
+    WrongBytes { body: Name, key: blaze_cas::Key, found: blaze_cas::Key },
+    /// The bytes failed `blaze_body::unified::open` verification.
+    Unified { body: Name, key: blaze_cas::Key, why: blaze_body::UnifiedError },
+}
+
+impl fmt::Display for BodyIrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BodyIrError::Store { body, key, why } => {
+                write!(f, "{body:?}: its BZIR01 body record {key:?} could not be put or read: {why} (engine_body_record.rs)")
+            }
+            BodyIrError::Missing { body, key } => {
+                write!(f, "{body:?}: its BZIR01 body record {key:?} is not in the store (engine_body_record.rs)")
+            }
+            BodyIrError::NotInPlace { body, key, why } => {
+                write!(f, "{body:?}: its BZIR01 body record {key:?} is not readable in place: {why} (engine_body_record.rs)")
+            }
+            BodyIrError::WrongBytes { body, key, found } => {
+                write!(f, "{body:?}: the BZIR01 record at {key:?} hashes to {found:?} (rule 21)")
+            }
+            BodyIrError::Unified { body, key, why } => {
+                write!(f, "{body:?}: the BZIR01 record at {key:?} failed verification: {why:?} (blaze-body unified.rs)")
+            }
+        }
+    }
+}
+
+impl core::error::Error for BodyIrError {}
+
+/// Verifies `bytes` as a canonical `BZIR01` record, stores it under [`body_ir_key`], indexes the
+/// key beside `owner` (the body's run facts record) so GC roots preserve it, and returns its CAS
+/// key for [`crate::engine_body_facts::BodyFacts::body_ir`].
+#[allow(dead_code, reason = "wired by Pillar #1 Stage::Bodies single-lowering switch")]
+pub(crate) fn put_body_ir(
+    cx: &Cx,
+    store: &mut dyn Store<'_>,
+    body: Name,
+    owner: Key,
+    bytes: &[u8],
+) -> Result<blaze_cas::Key, BodyIrError> {
+    let cas_key = body_ir_key(bytes);
+    let _verified = blaze_body::unified::open(bytes).map_err(|why| BodyIrError::Unified { body, key: cas_key, why })?;
+    let drive_key = Key(cas_key.0);
+    let cx = cx.span("engine: a body's BZIR01 unified ir put");
+    store.put(&cx, drive_key, bytes).map_err(|why| BodyIrError::Store { body, key: cas_key, why })?;
+    store.index_beside(&cx, owner, &[drive_key]).map_err(|why| BodyIrError::Store { body, key: cas_key, why })?;
+    Ok(cas_key)
+}
+
+/// Zero-copy opens `bytes` as a verified `BZIR01` record after checking that its content key
+/// matches `key` (rule 21 & rule 74).
+#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog readers")]
+pub(crate) fn open_body_ir<'b>(
+    body: Name,
+    key: blaze_cas::Key,
+    bytes: &'b [u8],
+) -> Result<blaze_body::VerifiedUnified<'b>, BodyIrError> {
+    let found = body_ir_key(bytes);
+    if found != key {
+        return Err(BodyIrError::WrongBytes { body, key, found });
+    }
+    blaze_body::unified::open(bytes).map_err(|why| BodyIrError::Unified { body, key, why })
+}
+
+/// Reads body `body`'s `BZIR01` record at `key` in place from `store` and opens it zero-copy via
+/// [`open_body_ir`].
+#[allow(dead_code, reason = "wired by Pillar #1 UnifiedCatalog readers")]
+pub(crate) fn read_body_ir<'m>(
+    cx: &Cx,
+    store: &mut dyn Store<'m>,
+    body: Name,
+    key: blaze_cas::Key,
+) -> Result<blaze_body::VerifiedUnified<'m>, BodyIrError> {
+    let cx = cx.span("engine: a body's BZIR01 unified ir read");
+    let held = store.get(&cx, Key(key.0)).map_err(|why| BodyIrError::Store { body, key, why })?;
+    let Some(held) = held else {
+        return Err(BodyIrError::Missing { body, key });
+    };
+    let place = held.place.map_err(|why| BodyIrError::NotInPlace { body, key, why })?;
+    open_body_ir(body, key, place.bytes())
+}
+
 // ---- THE TYPED RECORD: a body's checked columns (D163 part 2, D159 "one body record") ------
 //
 // What a run reads in place of checking a body again: blaze-typeck checked_record.rs's record
@@ -1007,5 +1114,48 @@ mod tests {
             |_, _| panic!("corrupt raw bytes must not register hit"),
         );
         assert!(matches!(err_raw, Err(TypedGap::Record { key, .. }) if key == tc_item), "corrupt checked bytes must fail loudly");
+    }
+
+    #[test]
+    fn bzir01_body_ir_key_and_open_round_trip_and_wrong_key_refusal() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let b1 = returns(1);
+        let b2 = returns(2);
+        let tys = PTys::flat(&TABLE, &NO_LISTS);
+        let encode_one = |body: &Body<Global>| {
+            let input = blaze_body::UnifiedInput {
+                owner: blaze_typeck::ItemKey(0x42),
+                flags: blaze_body::unified_flags::DROP_ELABORATED,
+                tys,
+                record_schemas: &[],
+                record_names: &[],
+                root_body: body.view(),
+                sub_bodies: &[],
+                refs: &[],
+                ref_strings: &[],
+                closures: &[],
+                coroutines: &[],
+                sub_consts: &[],
+                local_items: &[],
+                opaques: &[],
+                fmt_templates: &[],
+                fmt_data: &[],
+                item_sites: &[],
+                poly_usage: &[],
+                inline_for_tpl: &[],
+            };
+            blaze_body::unified::encode(&input, alloc).expect("encode BZIR01")
+        };
+        let raw1 = encode_one(&b1);
+        let raw2 = encode_one(&b2);
+        let k1 = super::body_ir_key(raw1.as_slice());
+        let k2 = super::body_ir_key(raw2.as_slice());
+        assert_ne!(k1, k2);
+        let opened = super::open_body_ir(a_body(), k1, raw1.as_slice()).expect("open_body_ir");
+        assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x42));
+        assert!(matches!(
+            super::open_body_ir(a_body(), k1, raw2.as_slice()),
+            Err(super::BodyIrError::WrongBytes { found, .. }) if found == k2
+        ));
     }
 }

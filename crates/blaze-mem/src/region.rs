@@ -5,10 +5,11 @@
 //! stays valid for its life and nothing is ever copied to grow. Commits are geometric (a
 //! quarter of what is committed, at least a granule, at most 64 MB), so a region that grows to
 //! `n` bytes makes `O(log n)` system calls before it reaches 64 MB and one per 64 MB after.
-//! On Linux the reservation is readable and writable from the start, so growing publishes the
-//! new length first and then prefaults it (`os::commit`): no `mprotect`, so no writer of the
-//! process's `mmap_lock` that every other thread's faults would queue behind, and no worker
-//! waits for the pages, which the one grower makes in a batch while the rest go on.
+//! On Linux and macOS the reservation is readable and writable from the start, so growing never
+//! calls `mprotect`: on Linux the new length is published first and large growths are prefaulted
+//! (`os::commit`), avoiding `mmap_lock` write convoys; on macOS fresh growth needs zero syscalls
+//! and regrowth into previously discarded pages below `purged_hwm` issues `MADV_FREE_REUSE`
+//! (metered under `syscalls::Kind::Reuse`).
 //!
 //! A region of huge pages ([`crate::huge`]) commits base pages while it is at most one huge
 //! page long and whole huge pages past it, so a small one costs a few base pages and a big
@@ -51,6 +52,9 @@ pub struct Region {
     raw_len: usize,
     reserved: usize,
     committed: AtomicUsize,
+    /// High-water mark of offsets ever purged/discarded (`MADV_FREE_REUSABLE` on macOS):
+    /// subsequent `ensure()` only issues `MADV_FREE_REUSE` over `[old_committed, new_committed.min(purged_hwm))`.
+    purged_hwm: AtomicUsize,
     /// The unit of commits below [`huge_unit`], and of all of them on base pages.
     granule: usize,
     pages: Pages,
@@ -137,6 +141,7 @@ impl Region {
             raw_len: res.raw_len,
             reserved,
             committed: AtomicUsize::new(0),
+            purged_hwm: AtomicUsize::new(0),
             granule,
             pages: Pages::Base,
             node: None,
@@ -175,6 +180,7 @@ impl Region {
             raw_len: res.raw_len,
             reserved,
             committed: AtomicUsize::new(0),
+            purged_hwm: AtomicUsize::new(0),
             granule,
             pages,
             node,
@@ -346,30 +352,58 @@ impl Region {
             return Ok(());
         }
         if os::RESERVATION_WRITABLE {
-            // Readable and writable already (Linux, `os::reserve`), so the length is published
-            // first and the pages it adds prefaulted after, by the one thread whose publish
-            // moved it: a grower that lost the race, and every thread that touches the new
-            // pages meanwhile, goes on (a touch before the prefault faults its page in, which
-            // the prefault then leaves alone). Past its first 2 MiB a huge region is advised
-            // huge pages already, so each 2 MiB's first touch makes one; its first 2 MiB, base
-            // pages while small, is advised and collapsed once, as it grows past them.
-            if let Some(before) = self.publish(target) {
-                let start = crate::align::align_down(before, self.granule);
-                // SAFETY: `[start, target)` is granule-aligned (so page-aligned) and inside the
-                // reservation (`target <= reserved`), which lives as long as `self`.
-                unsafe { os::commit(self.at(start), target - start) }.map_err(|os| {
-                    MemError::Commit { tag: self.tag, bytes: target - start, os }
-                })?;
-                let unit = huge_unit();
-                if self.pages == Pages::Transparent && before < unit && target > unit {
-                    // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is)
-                    // and committed (`target > unit`), inside the reservation.
-                    unsafe { os::promote_first(self.base, unit) };
+            #[cfg(target_os = "macos")]
+            {
+                // Readable and writable already (`os::reserve` with `MAP_NORESERVE`): fresh growth
+                // issues zero syscalls. Only pages below `purged_hwm` that may have been marked
+                // `MADV_FREE_REUSABLE` need `MADV_FREE_REUSE` before `publish` exposes them.
+                let hwm = self.purged_hwm.load(Ordering::Acquire);
+                let reuse_end = target.min(hwm);
+                if from < reuse_end {
+                    let page = os::page_size();
+                    let start = crate::align::align_down(from, page);
+                    let end = crate::align::checked_align_up(reuse_end, page)
+                        .unwrap_or(self.reserved)
+                        .min(self.reserved);
+                    if end > start {
+                        // SAFETY: `[start, end)` is page-aligned and inside this live writable
+                        // reservation; marking it reused before publishing `target` ensures no
+                        // thread writes to pages the kernel still considers reusable.
+                        unsafe { os::reuse(self.at(start), end - start) }.map_err(|os| {
+                            MemError::Commit { tag: self.tag, bytes: end - start, os }
+                        })?;
+                    }
                 }
+                self.publish(target);
+                return Ok(());
             }
-            return Ok(());
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Readable and writable already (Linux, `os::reserve`), so the length is published
+                // first and the pages it adds prefaulted after, by the one thread whose publish
+                // moved it: a grower that lost the race, and every thread that touches the new
+                // pages meanwhile, goes on (a touch before the prefault faults its page in, which
+                // the prefault then leaves alone). Past its first 2 MiB a huge region is advised
+                // huge pages already, so each 2 MiB's first touch makes one; its first 2 MiB, base
+                // pages while small, is advised and collapsed once, as it grows past them.
+                if let Some(before) = self.publish(target) {
+                    let start = crate::align::align_down(before, os::page_size());
+                    // SAFETY: `[start, target)` is page-aligned and inside the reservation
+                    // (`target <= reserved`), which lives as long as `self`.
+                    unsafe { os::commit(self.at(start), target - start) }.map_err(|os| {
+                        MemError::Commit { tag: self.tag, bytes: target - start, os }
+                    })?;
+                    let unit = huge_unit();
+                    if self.pages == Pages::Transparent && before < unit && target > unit {
+                        // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is)
+                        // and committed (`target > unit`), inside the reservation.
+                        unsafe { os::promote_first(self.base, unit) };
+                    }
+                }
+                return Ok(());
+            }
         }
-        let start = crate::align::align_down(from, self.granule);
+        let start = crate::align::align_down(from, os::page_size());
         // SAFETY: `[start, target)` is granule-aligned (so page-aligned) and inside the
         // reservation (`target <= reserved`), which lives as long as `self`.
         unsafe { os::commit(self.at(start), target - start) }.map_err(|os| MemError::Commit {
@@ -480,6 +514,14 @@ impl Region {
         // reservation, and `&mut self` says nothing borrows the region's memory.
         let remapped = unsafe { os::decommit(self.at(keep), committed - keep, self.pages) }?;
         *self.committed.get_mut() = keep;
+        // If `[keep, committed)` covered everything up to `purged_hwm` and was remapped with fresh
+        // zero pages (macOS `MAP_FIXED`), no page at `>= keep` remains `MADV_FREE_REUSABLE`.
+        if remapped {
+            let hwm = self.purged_hwm.get_mut();
+            if committed >= *hwm {
+                *hwm = (*hwm).min(keep);
+            }
+        }
         tag::sub(self.tag, committed - keep);
         tag::decommitted(committed - keep);
         #[cfg(target_os = "linux")]
@@ -488,8 +530,63 @@ impl Region {
             // page; the new mapping lost the placement, which this puts back.
             unsafe { os::bind(self.at(keep), committed - keep, node) }?;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = remapped;
+        Ok(())
+    }
+
+    /// Discards every page at `>= align_up(keep, page)` (rounded up to a huge page past the first
+    /// on huge-page regions) without promising zero-fill on recommit:
+    ///
+    /// - macOS: single `madvise(MADV_FREE_REUSABLE)` (drops `phys_footprint` immediately, zero
+    ///   `MAP_FIXED`, zero VMA split) and raises `purged_hwm` so subsequent [`Region::ensure`]
+    ///   issues `MADV_FREE_REUSE` only over `[old_committed, new_committed.min(purged_hwm))`.
+    /// - Linux: `madvise(MADV_DONTNEED)` (read-lock only; never `MAP_FIXED` except hugetlb
+    ///   [`Pages::Reserved`]).
+    ///
+    /// # Errors
+    ///
+    /// On a sparse region ([`Region::reserve_sparse`]), whose bytes must stay readable.
+    pub fn discard_after(&mut self, keep: usize) -> io::Result<()> {
+        if self.sparse {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                // alloc: the error of a refused discard, once
+                format!(
+                    "a sparse {:?} region of {} bytes is never discarded: its owner reads past what it committed",
+                    self.tag, self.reserved
+                ),
+            ));
+        }
+        let align = if self.pages.is_huge() && keep > huge_unit() {
+            huge_unit()
+        } else {
+            os::page_size()
+        };
+        let keep = crate::align::checked_align_up(keep, align)
+            .unwrap_or(self.reserved)
+            .min(self.reserved);
+        let committed = *self.committed.get_mut();
+        if keep >= committed {
+            return Ok(());
+        }
+        // SAFETY: `[keep, committed)` is page-aligned (and huge-aligned past the first huge page
+        // on huge regions), inside the reservation, and `&mut self` says nothing borrows the
+        // region's memory.
+        let remapped = unsafe { os::discard(self.at(keep), committed - keep, self.pages) }?;
+        *self.committed.get_mut() = keep;
+        if !remapped {
+            let hwm = self.purged_hwm.get_mut();
+            if committed > *hwm {
+                *hwm = committed;
+            }
+        }
+        tag::sub(self.tag, committed - keep);
+        tag::decommitted(committed - keep);
+        #[cfg(target_os = "linux")]
+        if remapped && let Some(node) = self.node {
+            // SAFETY: the range just mapped afresh, inside this live reservation and holding no
+            // page; the new mapping lost the placement, which this puts back.
+            unsafe { os::bind(self.at(keep), committed - keep, node) }?;
+        }
         Ok(())
     }
 
@@ -517,7 +614,137 @@ impl Region {
         }
         // SAFETY: `[start, end)` is page-aligned, committed, and the caller says nothing
         // holds data in it.
-        if unsafe { os::purge(self.at(start), end - start) } { end - start } else { 0 }
+        if unsafe { os::purge(self.at(start), end - start) } {
+            self.purged_hwm.fetch_max(end, Ordering::Release);
+            end - start
+        } else {
+            0
+        }
+    }
+
+    /// Sorts and coalesces adjacent or overlapping page-aligned byte ranges within the committed
+    /// portion of this region and purges them in batches, returning total bytes purged:
+    ///
+    /// - Linux: up to 256 ranges per `process_madvise(PIDFD_SELF_THREAD_GROUP, MADV_DONTNEED)`
+    ///   call (one TLB shootdown per batch; single coalesced range uses `madvise`).
+    /// - macOS: one `madvise(MADV_FREE_REUSABLE)` per coalesced contiguous run, raising
+    ///   `purged_hwm` so reuse tracking stays sound.
+    ///
+    /// Each input range is rounded inward to whole pages and clamped to the purgeable committed
+    /// prefix (base pages only on [`Pages::Reserved`]). Allocates nothing on the heap.
+    ///
+    /// # Safety
+    ///
+    /// Nothing reads any byte inside the ranges again before writing it, and nothing touches
+    /// them before [`Region::reuse`] is called over them.
+    pub unsafe fn purge_batch(&self, ranges: &[Range<usize>]) -> usize {
+        if ranges.is_empty() {
+            return 0;
+        }
+        let page = os::page_size();
+        let mut limit = self.committed();
+        if self.pages == Pages::Reserved {
+            limit = limit.min(huge_unit());
+        }
+        if limit == 0 {
+            return 0;
+        }
+        let mut buf: [Range<usize>; os::EVICT_BATCH] = core::array::from_fn(|_| 0..0);
+        let mut len = 0usize;
+        let mut total = 0usize;
+        let mut max_purged_end = 0usize;
+
+        let coalesce = |buf: &mut [Range<usize>], count: usize| -> usize {
+            let (active, _) = buf.split_at_mut(count);
+            active.sort_unstable_by_key(|r| r.start);
+            let mut merged = 0usize;
+            for i in 0..count {
+                let Some((start, end)) = active.get(i).map(|r| (r.start, r.end)) else { continue };
+                if merged > 0 {
+                    if let Some(prev) = active.get_mut(merged - 1) {
+                        if start <= prev.end {
+                            if end > prev.end {
+                                prev.end = end;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if let Some(slot) = active.get_mut(merged) {
+                    *slot = start..end;
+                }
+                merged += 1;
+            }
+            merged
+        };
+
+        let flush = |batch: &[Range<usize>], total: &mut usize, max_end: &mut usize| -> bool {
+            if batch.is_empty() {
+                return true;
+            }
+            let asked: usize = batch.iter().map(Range::len).sum();
+            // SAFETY: every range in `batch` is non-empty, page-aligned, inside `[0, limit)` of
+            // this live reservation, and the caller guarantees nothing reads or touches them
+            // before `reuse`.
+            let given = unsafe { os::purge_batch(self.base, batch) };
+            *total += given;
+            if given > 0 {
+                let mut rem = given;
+                for r in batch {
+                    let rlen = r.len();
+                    if rem >= rlen {
+                        *max_end = (*max_end).max(r.end);
+                        rem -= rlen;
+                    } else {
+                        if rem > 0 {
+                            *max_end = (*max_end).max(r.start + rem);
+                        }
+                        break;
+                    }
+                    if rem == 0 {
+                        break;
+                    }
+                }
+            }
+            given == asked
+        };
+
+        let mut ok = true;
+        for r in ranges {
+            let Some(start) = crate::align::checked_align_up(r.start, page) else { continue };
+            let end = crate::align::align_down(r.end, page).min(limit);
+            if end <= start {
+                continue;
+            }
+            if let Some(slot) = buf.get_mut(len) {
+                *slot = start..end;
+                len += 1;
+            }
+            if len == os::EVICT_BATCH {
+                len = coalesce(&mut buf, len);
+                // Flush once the coalesced batch is at least half full so long contiguous runs
+                // keep merging while disjoint inputs amortize sorting.
+                if len >= os::EVICT_BATCH / 2 {
+                    if let Some(slice) = buf.get(..len) {
+                        ok = flush(slice, &mut total, &mut max_purged_end);
+                    }
+                    len = 0;
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+        }
+        if ok && len > 0 {
+            len = coalesce(&mut buf, len);
+            if let Some(slice) = buf.get(..len) {
+                flush(slice, &mut total, &mut max_purged_end);
+            }
+        }
+        if max_purged_end > 0 {
+            self.purged_hwm.fetch_max(max_purged_end, Ordering::Release);
+        }
+        total
     }
 
     /// Makes `[from, from + len)` (rounded out to pages), which [`Region::purge`] may have given
@@ -743,6 +970,7 @@ impl core::fmt::Debug for Region {
             .field("tag", &self.tag)
             .field("reserved", &self.reserved)
             .field("committed", &self.committed())
+            .field("purged_hwm", &self.purged_hwm.load(Ordering::Relaxed))
             .field("pages", &self.pages)
             .field("node", &self.node)
             .field("sparse", &self.sparse)

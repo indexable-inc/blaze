@@ -30,11 +30,7 @@ pub enum PreviewError {
     Png,
 }
 
-impl From<AllocFailure> for PreviewError {
-    fn from(e: AllocFailure) -> Self {
-        Self::Alloc(e)
-    }
-}
+crate::enum_from!(PreviewError { Alloc(AllocFailure) });
 
 #[inline]
 fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), PreviewError> {

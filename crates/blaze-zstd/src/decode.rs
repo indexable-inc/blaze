@@ -13,7 +13,7 @@ use crate::fse::{
     OF_MAX_LOG, SEQ_ML_OFFSET, SEQ_OF_OFFSET, SeqKind, SeqTables,
 };
 use crate::huffman::HuffTable;
-use crate::xxh64::xxh64;
+use blaze_own::xxhash::xxh64;
 use crate::{
     MAX_BLOCK_SIZE, SKIPPABLE_MAGIC_MAX, SKIPPABLE_MAGIC_MIN, ZSTD_MAGIC, ZstdError, ZstdLimits,
 };

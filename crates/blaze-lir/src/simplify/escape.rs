@@ -19,12 +19,11 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, constant_of, each, filled, owners},
+    dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, owners},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     func::{SlotKind, SlotRec},
-    op::{Field, Layout},
     verify,
 };
 
@@ -94,15 +93,6 @@ fn u128_to_u32(x: u128) -> u32 {
 #[inline]
 fn u32_to_u8(x: u32) -> u8 {
     u8::try_from(x).unwrap_or(0)
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL
-        .iter()
-        .position(|&o| o == op)
-        .and_then(|i| u8::try_from(i).ok())
-        .unwrap_or(0)
 }
 
 #[inline]
@@ -426,125 +416,6 @@ fn can_reach<A: Allocator + Copy>(
         }
     }
     false
-}
-
-/// Copies instruction `inst` of `view` into `func`, remapping all value operands via `val_map`.
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    func: &mut Func<A>,
-) -> Result<(), SimplifyError> {
-    let op_b = at_u8(view.ops, inst);
-    let op = view.op(inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let map_val = |v: u32| -> Result<u32, SimplifyError> {
-        match val_map.get(to_idx(v)).copied() {
-            Some(NONE) | None => Err(SimplifyError::Refused { inst, what: "a use of an elided instruction" }),
-            Some(mapped) => Ok(mapped),
-        }
-    };
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => map_val(at_u32(view.data, inst))?,
-        Layout::Data(_) => at_u32(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at_u32(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            let mut scrutinee = None;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let v = at_u32(view.extra, p);
-                        scrutinee = Some(v);
-                        func.extra.push(map_val(v)?);
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(map_val(at_u32(view.extra, p + k))?);
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at_u32(view.extra, p));
-                        let n = to_idx(at_u32(view.extra, p + 1));
-                        func.extra.push(to_u32(n));
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(map_val(at_u32(view.extra, p + k))?);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        let w = to_idx(scrutinee.map_or(0, |s| Ty(at_u16(view.tys, to_idx(s))).const_words()));
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(at_u32(view.extra, p));
-                            let an = to_idx(at_u32(view.extra, p + 1));
-                            func.extra.push(to_u32(an));
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(map_val(at_u32(view.extra, p + k))?);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    Field::Block
-                    | Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(op_b);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    Ok(())
 }
 
 /// Promotes non-escaping fixed-size heap allocations (`AllocRole::Alloc`) in `view` to local
@@ -920,7 +791,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         }
     }
 
-    let slot_addr_op = op_byte(Op::SlotAddr);
+    let slot_addr_op = Op::SlotAddr.to_byte();
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at_u8(view.block_kinds, b));
@@ -937,7 +808,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 func.attrs.push(0);
                 func.locs.push(at_u32(view.locs, inst));
             } else {
-                copy_remapped(&view, inst, &val_map, &mut func)?;
+                let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
             }
         }
     }

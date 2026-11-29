@@ -55,7 +55,7 @@ use early::EarlyAmbiguity;
 pub(crate) use world::{links_agree_world, solve_world};
 
 pub use agree::{Agreed, Answer, AnswersDiffer, Asked, Disagreement};
-pub(crate) use body::{BodyTree, FinishedScopes, LoggedEnums, solve_body_in};
+pub(crate) use body::{BodyTree, FinishedScopes, LoggedEnums, RecordFinishedScopes, solve_body_in};
 pub(crate) use made::Tables;
 pub use made::TablesError;
 pub(crate) use switch::solve_and_write;
@@ -4871,10 +4871,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         self.turn(&transparent, &mut |c: &mut Cells<'a, N>, batch: &[ItemId]| c.expand_calls(facts, expand_batch, batch))
     }
 
-    /// The loop: as soon as any macro call is ready to expand, drain all other ready macro calls
-    /// (`call_queue`, never `use` imports in `item_queue`) so simultaneously-ready calls form one
-    /// deterministic parallel wave and expand before later `use` imports run; otherwise step the
-    /// next item across `call_queue`/`item_queue` in `ItemId` order; at a quiet point decide sinks.
+    /// The loop: drain all ready cells and non-blocking `use`/item + macro-call steps across
+    /// `item_queue` and `call_queue` before firing `expand_batch`, coalescing simultaneously-ready
+    /// macro expansions across modules into wide deterministic parallel waves (Rule 25). Under
+    /// `CellPlant::InnerAfterWrite`, flush pending expansions before `item_queue` to preserve the
+    /// planted-bug ordering control. At a quiet point decide sinks.
     fn turn(
         &mut self,
         transparent: &dyn Fn(ItemKey, ItemKey) -> bool,
@@ -4883,7 +4884,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut batch: AVec<'a, ItemId> = AVec::new_in(self.alloc);
         loop {
             self.drain_cells();
-            if !self.expand_queue.is_empty() {
+            if self.plant == CellPlant::InnerAfterWrite && !self.expand_queue.is_empty() {
                 while let Some(i) = if self.backward { self.call_queue.pop_last() } else { self.call_queue.pop_first() } {
                     if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
                         self.eval(i, transparent);
@@ -4902,6 +4903,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
                     self.eval(i, transparent);
                 }
+                continue;
+            }
+            if !self.expand_queue.is_empty() {
+                batch.clear();
+                while let Some(i) = if self.backward { self.expand_queue.pop_last() } else { self.expand_queue.pop_first() } {
+                    batch.push(i);
+                }
+                expand(self, &batch)?;
                 continue;
             }
             if !self.quiet_point(transparent)? {
@@ -6099,6 +6108,52 @@ mod textual_transparency_tests {
             };
             let err = cells.run_batched(&facts, &expand_batch, &[]).expect_err("KEEP_ITEM emitting Slot::Rules must fail");
             assert!(matches!(err, CellError::TextualEffectViolated { call: got, why: "slot_rules" } if got == keep), "{err}");
+        }
+    }
+
+    /// Coalescing ready macro expansions across non-blocking `use` imports in `Cells::turn`:
+    /// two independent modules each have a `use` import that unblocks a macro call; both calls
+    /// must coalesce into ONE parallel `expand_batch` wave (`wave_sizes == &[2]`) rather than
+    /// firing as two serial batch-1 waves.
+    #[test]
+    fn turn_coalesces_macro_calls_across_non_blocking_use_steps() {
+        let heap = blaze_own::testing::heap();
+        let mut w = World::new();
+        let root = w.root(1, Edition::E2021);
+        let defs = w.module(root, "defs", V::Pub);
+        let m1 = w.rules(defs, "m1");
+        let m2 = w.rules(defs, "m2");
+        let mod_a = w.module(root, "a", V::Pub);
+        let mod_b = w.module(root, "b", V::Pub);
+        w.use_one(mod_a, PathKind::Crate, &["defs", "m1"], V::Priv);
+        let call_a = w.call(mod_a, "m1", CallShape::FnLike);
+        let fn_a = w.fun(call_a, "from_a", V::Pub);
+        w.use_one(mod_b, PathKind::Crate, &["defs", "m2"], V::Priv);
+        let call_b = w.call(mod_b, "m2", CallShape::FnLike);
+        let fn_b = w.fun(call_b, "from_b", V::Pub);
+
+        for backward in [false, true] {
+            w.expanded.borrow_mut().clear();
+            let facts = TransparentFacts { world: &w, allow: |_, _| false };
+            let mut cells = Cells::load(&facts, root, heap.alloc()).expect("load");
+            cells.backward = backward;
+            let wave_sizes: RefCell<AVec<'_, usize>> = RefCell::new(AVec::new_in(heap.alloc()));
+            let expand_batch = |batch: &[(ItemKey, Def)]| {
+                wave_sizes.borrow_mut().push(batch.len());
+                for &(c, _) in batch {
+                    w.expanded.borrow_mut().insert(c);
+                }
+            };
+            cells.run_batched(&facts, &expand_batch, &[]).expect("run_batched");
+            assert_eq!(
+                wave_sizes.borrow().as_slice(),
+                &[2],
+                "backward={backward}: both use-unblocked calls must coalesce into 1 wave"
+            );
+            assert!(matches!(cells.call_outcome(call_a), Some(Outcome::Called(d)) if d.key == m1));
+            assert!(matches!(cells.call_outcome(call_b), Some(Outcome::Called(d)) if d.key == m2));
+            assert!(matches!(cells.ask(mod_a, Namespace::Values, "from_a").expect("ask"), Some(super::Value::Found(d, _)) if d.key == fn_a));
+            assert!(matches!(cells.ask(mod_b, Namespace::Values, "from_b").expect("ask"), Some(super::Value::Found(d, _)) if d.key == fn_b));
         }
     }
 }

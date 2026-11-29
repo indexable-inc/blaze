@@ -39,6 +39,7 @@ use core::cmp::Reverse;
 
 use blaze_lir::{
     Block, Op, Scalar, Ty, Value, View,
+    cfg::CfgAnalysis,
     func::NONE,
     op::{Layout, Word, walk},
 };
@@ -562,63 +563,17 @@ fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
 /// Computes reverse postorder of reachable blocks (followed by any unreachable blocks).
 fn block_rpo<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Vec<u32, A> {
     let blocks = view.blocks();
-
-    // Build flat successor CSR for fast DFS.
-    let mut succ_start = Vec::with_capacity_in(blocks + 1, alloc);
-    let mut succs: Vec<u32, A> = Vec::new_in(alloc);
-    for b in 0..blocks {
-        succ_start.push(u32_of(succs.len()));
-        let range = view.block(Block(u32_of(b)));
-        if range.is_empty() {
-            continue;
-        }
-        let term = range.end - 1;
-        walk_operands(view, term, &mut |w| {
-            if let Word::Block(to) = w {
-                if idx(to) < blocks {
-                    succs.push(to);
-                }
-            }
-        });
-    }
-    succ_start.push(u32_of(succs.len()));
-
-    let mut visited = filled(blocks, false, alloc);
-    let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut stack: Vec<(u32, u32), A> = Vec::new_in(alloc);
-
-    if blocks > 0 {
-        if let Some(v0) = visited.get_mut(0) {
-            *v0 = true;
-        }
-        stack.push((0, get_u32(&succ_start, 0)));
-        while let Some(&mut (b, ref mut next)) = stack.last_mut() {
-            let end = get_u32(&succ_start, idx(b) + 1);
-            if *next < end {
-                let to = get_u32(&succs, idx(*next));
-                *next += 1;
-                if let Some(vis) = visited.get_mut(idx(to)) {
-                    if !*vis {
-                        *vis = true;
-                        stack.push((to, get_u32(&succ_start, idx(to))));
-                    }
-                }
-            } else {
-                stack.pop();
-                post.push(b);
-            }
-        }
-    }
-
-    post.reverse();
+    let cfg = CfgAnalysis::build(&view, alloc);
+    let mut rpo = Vec::with_capacity_in(blocks, alloc);
+    rpo.extend_from_slice(&cfg.rpo);
     // Append any unreachable blocks in deterministic order so all blocks are processed.
-    for (b, &vis) in visited.iter().enumerate() {
-        if !vis {
-            post.push(u32_of(b));
+    for b in 0..blocks {
+        let b_u32 = u32_of(b);
+        if !cfg.is_reachable(b_u32) {
+            rpo.push(b_u32);
         }
     }
-
-    post
+    rpo
 }
 
 /// Packs LIR stack slots starting at `base_offset` using sound forward may-addressed lifetime

@@ -62,8 +62,7 @@ pub struct Fuel {
 }
 
 impl Fuel {
-    /// A proc macro: 2^34 instructions (Wasmtime's fuel today, `host.rs:105` of
-    /// blaze-proc-macro), else 10 s of CPU, and 2^22 calls.
+    /// A proc macro: 2^34 instructions, else 10 s of CPU, and 2^22 calls.
     pub const MACRO: Fuel = Fuel { instructions: 1 << 34, cpu_ns: 10_000_000_000, calls: 1 << 22 };
     /// A build script: 2^36 instructions (the script host's today), else 60 s of CPU, and
     /// 2^24 calls.

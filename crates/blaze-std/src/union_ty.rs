@@ -52,6 +52,12 @@ mod private {
     pub trait Sealed {}
     impl Sealed for super::Never {}
     impl<H, T> Sealed for super::Union<H, T> {}
+
+    pub trait SealedResult {}
+    impl<T, E> SealedResult for Result<T, E> {}
+
+    pub trait SealedOption {}
+    impl<T> SealedOption for Option<T> {}
 }
 
 /// Uninhabited tail of a [`Union`] sum-type chain (`!`).
@@ -391,6 +397,177 @@ impl<H, T> Union<H, T> {
     }
 }
 
+/// Compile-time witness proving a single error `E` injects directly into a target union.
+#[derive(Clone, Copy, Debug)]
+pub struct InjectWitness<I>(core::marker::PhantomData<I>);
+
+/// Compile-time witness proving a subset union (`Union![A, B]`, [`Never`], or a
+/// [`crate::define_union!`] enum) widens by value into a target superset union.
+#[derive(Clone, Copy, Debug)]
+pub struct WidenWitness<Idxs>(core::marker::PhantomData<Idxs>);
+
+/// Zero-cost by-value widening from either a single error `E` or a subset union (`Union![A, B]`,
+/// [`Never`], or [`crate::define_union!`] enum) into any superset `Target: UnionRepr`.
+///
+/// Powers [`crate::try_widen!`], [`ResultExt::widen_err`], and [`ok_or_union`] with zero manual
+/// `impl From` or `.map_err(...)` boilerplate.
+pub trait WidenErr<Target, Witness>: Sized {
+    /// Converts `self` into `Target` by value with zero heap allocation.
+    fn widen_err(self) -> Target;
+}
+
+impl<E, Target, I> WidenErr<Target, InjectWitness<I>> for E
+where
+    Target: UnionRepr,
+    Target::Structural: Inject<E, I> + UniqueSet,
+{
+    #[inline]
+    fn widen_err(self) -> Target {
+        <Target::Structural as UniqueSet>::assert_unique();
+        Target::from_union(<Target::Structural as Inject<E, I>>::inject(self))
+    }
+}
+
+impl<E, Target, Idxs> WidenErr<Target, WidenWitness<Idxs>> for E
+where
+    E: UnionRepr,
+    Target: UnionRepr,
+    E::Structural: Widen<Target::Structural, Idxs> + UniqueSet,
+{
+    #[inline]
+    fn widen_err(self) -> Target {
+        <E::Structural as UniqueSet>::assert_unique();
+        <Target::Structural as UniqueSet>::assert_unique();
+        Target::from_union(<E::Structural as Widen<Target::Structural, Idxs>>::widen(
+            self.into_union(),
+        ))
+    }
+}
+
+/// Ergonomic zero-cost error-union widening extension for [`Result<T, E>`].
+///
+/// Widens either a single concrete error `Result<T, A>` or a subset union
+/// `Result<T, Union![A, B]>` into any superset `Result<T, Union![A, B, C]>` (or
+/// [`crate::define_union!`] enum) with `.widen_err()?` and zero manual `impl From` boilerplate.
+pub trait ResultExt<T, E>: private::SealedResult + Sized {
+    /// Widens or injects the `Err` payload into `Target` by value.
+    fn widen_err<Target, W>(self) -> Result<T, Target>
+    where
+        E: WidenErr<Target, W>;
+
+    /// Replaces any `Err(_)` with `err` injected or widened into `Target`.
+    fn ok_or_union<U, Target, W>(self, err: U) -> Result<T, Target>
+    where
+        U: WidenErr<Target, W>;
+}
+
+impl<T, E> ResultExt<T, E> for Result<T, E> {
+    #[inline]
+    fn widen_err<Target, W>(self) -> Result<T, Target>
+    where
+        E: WidenErr<Target, W>,
+    {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.widen_err()),
+        }
+    }
+
+    #[inline]
+    fn ok_or_union<U, Target, W>(self, err: U) -> Result<T, Target>
+    where
+        U: WidenErr<Target, W>,
+    {
+        match self {
+            Ok(v) => Ok(v),
+            Err(_) => Err(err.widen_err()),
+        }
+    }
+}
+
+/// Ergonomic conversion from [`Option<T>`] into `Result<T, Target>` where `Target` is a
+/// structural union (`Union![...]`) or [`crate::define_union!`] enum.
+pub trait OptionUnionExt<T>: private::SealedOption + Sized {
+    /// Converts `Some(v)` into `Ok(v)` and `None` into `Err(err)` injected or widened into
+    /// `Target`.
+    fn ok_or_union<E, Target, W>(self, err: E) -> Result<T, Target>
+    where
+        E: WidenErr<Target, W>;
+
+    /// Lazy variant of [`Self::ok_or_union`]: evaluates `f` only on `None`.
+    fn ok_or_union_else<E, Target, W, F>(self, f: F) -> Result<T, Target>
+    where
+        F: FnOnce() -> E,
+        E: WidenErr<Target, W>;
+}
+
+impl<T> OptionUnionExt<T> for Option<T> {
+    #[inline]
+    fn ok_or_union<E, Target, W>(self, err: E) -> Result<T, Target>
+    where
+        E: WidenErr<Target, W>,
+    {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(err.widen_err()),
+        }
+    }
+
+    #[inline]
+    fn ok_or_union_else<E, Target, W, F>(self, f: F) -> Result<T, Target>
+    where
+        F: FnOnce() -> E,
+        E: WidenErr<Target, W>,
+    {
+        match self {
+            Some(v) => Ok(v),
+            None => Err(f().widen_err()),
+        }
+    }
+}
+
+/// Free-function shorthand converting `Option<T>` into `Result<T, Target>` by injecting or
+/// widening `err` into target union `Target`.
+#[inline]
+pub fn ok_or_union<T, E, Target, W>(opt: Option<T>, err: E) -> Result<T, Target>
+where
+    E: WidenErr<Target, W>,
+{
+    opt.ok_or_union(err)
+}
+
+/// Zero-cost `?`-like propagation with automatic structural error-union widening.
+///
+/// Unwraps `Ok(val)` or returns early with `Err(...)` automatically injected (for a single error
+/// `Result<T, A>`) or widened (for a subset union `Result<T, Union![A, B]>` or `define_union!`
+/// enum) into the enclosing function's `Result<U, Target>` error type — with zero manual
+/// `impl From` or `.map_err(...)` boilerplate:
+///
+/// - `try_widen!(expr)` (infers the enclosing return error union automatically)
+/// - `try_widen!(expr => Union![A, B, C])` (names the target union explicitly)
+#[macro_export]
+macro_rules! try_widen {
+    ($expr:expr) => {
+        match $expr {
+            ::core::result::Result::Ok(val) => val,
+            ::core::result::Result::Err(err) => {
+                return ::core::result::Result::Err(
+                    $crate::union_ty::WidenErr::widen_err(err),
+                );
+            }
+        }
+    };
+    ($expr:expr => $target:ty) => {
+        match $expr {
+            ::core::result::Result::Ok(val) => val,
+            ::core::result::Result::Err(err) => {
+                let widened: $target = $crate::union_ty::WidenErr::widen_err(err);
+                return ::core::result::Result::Err(widened);
+            }
+        }
+    };
+}
+
 /// Type-level syntax for an anonymous union: `Union![A, B, C]`.
 #[macro_export]
 macro_rules! Union {
@@ -699,4 +876,199 @@ macro_rules! define_union {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt;
+    use core::mem::size_of;
+    use core::num::NonZeroU32;
+
+    use super::{OptionUnionExt, ResultExt, ok_or_union};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct IoErr(u16);
+
+    impl fmt::Display for IoErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "io({})", self.0)
+        }
+    }
+
+    impl core::error::Error for IoErr {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct ParseErr(u32);
+
+    impl fmt::Display for ParseErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "parse({})", self.0)
+        }
+    }
+
+    impl core::error::Error for ParseErr {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct TimeoutErr;
+
+    impl fmt::Display for TimeoutErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("timeout")
+        }
+    }
+
+    impl core::error::Error for TimeoutErr {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct ZstA;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct ZstB;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct ZstC;
+
+    impl fmt::Display for ZstA {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a")
+        }
+    }
+
+    impl fmt::Display for ZstB {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("b")
+        }
+    }
+
+    impl fmt::Display for ZstC {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("c")
+        }
+    }
+
+    crate::define_union! {
+        enum AppErr {
+            Io(IoErr) => narrow_io,
+            Parse(ParseErr) => narrow_parse,
+            Timeout(TimeoutErr) => narrow_timeout,
+        }
+    }
+
+    crate::define_union! {
+        value enum CompactBoolUnion {
+            Flag(bool),
+            A(ZstA),
+            B(ZstB),
+        }
+    }
+
+    fn read_stage(fail: bool) -> Result<u32, IoErr> {
+        if fail { Err(IoErr(5)) } else { Ok(10) }
+    }
+
+    fn parse_stage(fail: bool) -> Result<u32, ParseErr> {
+        if fail { Err(ParseErr(42)) } else { Ok(20) }
+    }
+
+    fn timeout_stage(fail: bool) -> Result<u32, TimeoutErr> {
+        if fail { Err(TimeoutErr) } else { Ok(30) }
+    }
+
+    fn inner_io_or_parse(mode: u8) -> Result<u32, crate::Union![IoErr, ParseErr]> {
+        let a = crate::try_widen!(read_stage(mode == 1));
+        let b = crate::try_widen!(parse_stage(mode == 2));
+        Ok(a + b)
+    }
+
+    fn outer_macro_pipeline(mode: u8) -> Result<u32, crate::Union![IoErr, ParseErr, TimeoutErr]> {
+        let ab = crate::try_widen!(inner_io_or_parse(mode));
+        let c = crate::try_widen!(timeout_stage(mode == 3));
+        let extra = crate::try_widen!(
+            (mode != 4).then_some(1u32).ok_or(IoErr(99))
+            => crate::Union![IoErr, ParseErr, TimeoutErr]
+        );
+        Ok(ab + c + extra)
+    }
+
+    fn outer_method_pipeline(mode: u8) -> Result<u32, crate::Union![TimeoutErr, IoErr, ParseErr]> {
+        let ab = inner_io_or_parse(mode).widen_err()?;
+        let c = timeout_stage(mode == 3).widen_err()?;
+        let d = ok_or_union((mode != 4).then_some(2u32), ParseErr(77))?;
+        let e = (mode != 5).then_some(3u32).ok_or_union_else(|| TimeoutErr)?;
+        let f = read_stage(mode == 6).ok_or_union(TimeoutErr)?;
+        Ok(ab + c + d + e + f)
+    }
+
+    fn outer_defined_enum_pipeline(mode: u8) -> Result<u32, AppErr> {
+        let ab = crate::try_widen!(inner_io_or_parse(mode));
+        let c = crate::try_widen!(timeout_stage(mode == 3));
+        Ok(ab + c)
+    }
+
+    #[test]
+    fn nested_try_widen_and_result_ext_across_three_error_types() {
+        // 1. `try_widen!` across nested subset union + single errors + Option::ok_or_union.
+        assert_eq!(outer_macro_pipeline(0), Ok(61));
+        assert_eq!(outer_macro_pipeline(1), Err(crate::union_val!(IoErr(5))));
+        assert_eq!(outer_macro_pipeline(2), Err(crate::union_val!(ParseErr(42))));
+        assert_eq!(outer_macro_pipeline(3), Err(crate::union_val!(TimeoutErr)));
+        assert_eq!(outer_macro_pipeline(4), Err(crate::union_val!(IoErr(99))));
+
+        // 2. `ResultExt::widen_err` + `?` + `ok_or_union` into reordered `Timeout | Io | Parse`.
+        assert_eq!(outer_method_pipeline(0), Ok(75));
+        assert_eq!(outer_method_pipeline(1), Err(crate::union_val!(IoErr(5))));
+        assert_eq!(outer_method_pipeline(2), Err(crate::union_val!(ParseErr(42))));
+        assert_eq!(outer_method_pipeline(3), Err(crate::union_val!(TimeoutErr)));
+        assert_eq!(outer_method_pipeline(4), Err(crate::union_val!(ParseErr(77))));
+        assert_eq!(outer_method_pipeline(5), Err(crate::union_val!(TimeoutErr)));
+        assert_eq!(outer_method_pipeline(6), Err(crate::union_val!(TimeoutErr)));
+
+        // 3. `try_widen!` widening subset `Union![IoErr, ParseErr]` into a `define_union!` enum.
+        assert_eq!(outer_defined_enum_pipeline(0), Ok(60));
+        assert_eq!(outer_defined_enum_pipeline(1), Err(AppErr::Io(IoErr(5))));
+        assert_eq!(outer_defined_enum_pipeline(2), Err(AppErr::Parse(ParseErr(42))));
+        assert_eq!(outer_defined_enum_pipeline(3), Err(AppErr::Timeout(TimeoutErr)));
+
+        // 4. Exhaustive narrowing after `?` widening collapses to concrete `TimeoutErr`.
+        let Err(err) = outer_macro_pipeline(3) else {
+            panic!("expected TimeoutErr");
+        };
+        let Err(rem_after_io) = err.narrow::<IoErr, _>() else {
+            panic!("expected non-IoErr");
+        };
+        let Err(rem_after_parse) = rem_after_io.narrow::<ParseErr, _>() else {
+            panic!("expected non-ParseErr");
+        };
+        let sole_timeout: TimeoutErr = rem_after_parse.into_inner();
+        assert_eq!(sole_timeout, TimeoutErr);
+    }
+
+    #[test]
+    fn zero_copy_niche_packed_union_layout() {
+        // Single-member union has zero discriminant overhead.
+        assert_eq!(size_of::<crate::Union![IoErr]>(), size_of::<IoErr>());
+
+        // Niche-packed unions absorb ZST variants into existing niches with 0 extra bytes.
+        assert_eq!(size_of::<crate::Union![bool, ZstA]>(), 1);
+        assert_eq!(size_of::<crate::Union![NonZeroU32, ZstA]>(), size_of::<u32>());
+        assert_eq!(size_of::<crate::Union![&'static str, ZstA]>(), size_of::<&'static str>());
+
+        // Nested discriminant niche reuse packs 3 ZST variants into 1 byte.
+        assert_eq!(size_of::<crate::Union![ZstA, ZstB, ZstC]>(), 1);
+
+        // Niche-packed `Result` over a ZST `Union!` stays 4 bytes (zero extra tag word).
+        assert_eq!(size_of::<Result<NonZeroU32, crate::Union![ZstA]>>(), size_of::<u32>());
+
+        // Concrete `define_union!` packs `bool` + 2 ZST variants into 1 byte.
+        assert_eq!(size_of::<CompactBoolUnion>(), 1);
+        assert_ne!(CompactBoolUnion::Flag(true), CompactBoolUnion::A(ZstA));
+        assert_ne!(CompactBoolUnion::A(ZstA), CompactBoolUnion::B(ZstB));
+        let zst_union: crate::Union![ZstA, ZstB, ZstC] = crate::union_val!(ZstC);
+        assert!(zst_union.is::<ZstC, _>());
+
+        // 3-member error union `IoErr(u16) | ParseErr(u32) | TimeoutErr` stays 8 bytes inline
+        // (1-byte local tag reused across nested enum niches + 4-byte max payload, zero heap).
+        assert_eq!(size_of::<crate::Union![IoErr, ParseErr, TimeoutErr]>(), 8);
+        assert_eq!(size_of::<AppErr>(), 8);
+    }
 }

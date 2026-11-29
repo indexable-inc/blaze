@@ -126,6 +126,7 @@ impl LocalCancel {
 /// has no cancellation (nothing can cancel it), and a task's frame is made at its first use.
 /// A hosted run's root context is no allocation and no atomic: its placement is held by the
 /// run ([`Placement::HostedRoot`]).
+#[blaze::capability]
 pub struct Cx {
     /// `None`: never; no wait or check under it reads the clock for it.
     deadline: Option<Deadline>,

@@ -60,11 +60,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 fn is_pure_const(view: &View<'_>, inst: usize) -> bool {
     matches!(view.op(inst), Op::Iconst | Op::IconstWide) && at(view.flags, inst) == 0
 }
@@ -1398,7 +1393,7 @@ fn emit_folded_br<A: Allocator>(
     for &ev in escaped_vals.iter().take(extra_esc) {
         func.extra.push(at(val_map, to_idx(ev)));
     }
-    func.ops.push(op_byte(Op::Jump));
+    func.ops.push(Op::Jump.to_byte());
     func.flags.push(0);
     func.tys.push(Ty::NONE.0);
     func.data.push(dst_at);
@@ -1423,7 +1418,7 @@ fn emit_jump_with_args<A: Allocator>(
     for &ev in extra_escaped {
         func.extra.push(at(val_map, to_idx(ev)));
     }
-    func.ops.push(op_byte(Op::Jump));
+    func.ops.push(Op::Jump.to_byte());
     func.flags.push(0);
     func.tys.push(Ty::NONE.0);
     func.data.push(dst_at);
@@ -1475,7 +1470,7 @@ fn emit_inner_header_br<A: Allocator>(
             func.extra.push(p);
         }
     }
-    func.ops.push(op_byte(Op::Br));
+    func.ops.push(Op::Br.to_byte());
     func.flags.push(flags);
     func.tys.push(Ty::NONE.0);
     func.data.push(br_at);
@@ -1695,7 +1690,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 for a in 0..argc {
                     func.extra.push(at(&val_map_out, to_idx(at(v.extra, jat + 2 + a))));
                 }
-                func.ops.push(op_byte(Op::Br));
+                func.ops.push(Op::Br.to_byte());
                 func.flags.push(br_flags);
                 func.tys.push(Ty::NONE.0);
                 func.data.push(br_at);
@@ -1789,7 +1784,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                         for k in 0..ih_params.len() {
                             let hp = ih_params.start + k;
                             let p_idx = to_u32(func.ops.len());
-                            func.ops.push(op_byte(Op::Param));
+                            func.ops.push(Op::Param.to_byte());
                             func.flags.push(0);
                             func.tys.push(at(v.tys, hp));
                             func.data.push(0);
@@ -1816,7 +1811,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                         for k in 0..ih_params.len() {
                             let hp = ih_params.start + k;
                             let p_idx = to_u32(func.ops.len());
-                            func.ops.push(op_byte(Op::Param));
+                            func.ops.push(Op::Param.to_byte());
                             func.flags.push(0);
                             func.tys.push(at(v.tys, hp));
                             func.data.push(0);
@@ -1989,7 +1984,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
             if plan.direct_exit == Some(b_u32) {
                 for &ev in &plan.escaped_vals {
                     let p_idx = to_u32(func.ops.len());
-                    func.ops.push(op_byte(Op::Param));
+                    func.ops.push(Op::Param.to_byte());
                     func.flags.push(0);
                     func.tys.push(at(v.tys, to_idx(ev)));
                     func.data.push(0);

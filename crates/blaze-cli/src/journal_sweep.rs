@@ -480,6 +480,9 @@ pub(crate) struct Taken<'f> {
     /// `HEAD`/ref/index state changed since the stored timestamp (or could not be verified),
     /// forcing `ScriptGit` / `.git` script rows to be followed even when checkout changes are empty.
     force_git_asks: bool,
+    /// True when this request deliberately skipped journal replay for a direct batched sweep
+    /// (`Taken::refused_without_replay`), so small checkouts do not force eager `Store::map_all`.
+    direct_sweep: bool,
 }
 
 /// Bytes of a helper's place kept beside the checkout unit's (blaze-watch since.rs
@@ -826,6 +829,7 @@ impl<'t> Taken<'t> {
             helper_place: None,
             helper: None,
             force_git_asks,
+            direct_sweep: false,
         })
     }
 
@@ -875,7 +879,21 @@ impl<'t> Taken<'t> {
     pub(crate) fn refused_without_replay(&mut self) {
         let name_at = self.names.push("");
         self.refuse(Refused::NoCursor);
+        self.direct_sweep = true;
         self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None });
+    }
+
+    /// True when this request took the direct batched sweep fast path without opening a journal
+    /// stream ([`Taken::refused_without_replay`]).
+    pub(crate) fn is_direct_sweep(&self) -> bool {
+        self.direct_sweep
+    }
+
+    /// True when every row of the checkout is statted because the OS has no persistent journal
+    /// (`JournalUse::NoneOnThisOs`, e.g. Linux) or the journal replay was refused (`JournalUse::Refused`),
+    /// so `sweep.rs` should shard `Leaves` by parent directory and stat in parallel across workers.
+    pub(crate) fn needs_parallel_sweep(&self) -> bool {
+        matches!(self.journal, JournalUse::NoneOnThisOs | JournalUse::Refused(_))
     }
 
     /// `Both`: the helper's `names` added to what the checkout's replay heard, so the rows

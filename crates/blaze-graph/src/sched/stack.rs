@@ -3,8 +3,7 @@
 //! its implementation here, in one place (docs/future/bootstrap.md, "Fibers in the seed"):
 //!
 //! - native targets: corosensei, a machine stack per fiber with a guard page below it;
-//! - wasm ([`wasm`]): the host's fibers, through the seed's own calls (`blaze_seed.fiber_*`):
-//!   the seed's runner runs each fiber on a native stack of Wasmtime's, and switches
+//! - wasm ([`wasm`]): host-switched fibers (`blaze_seed.fiber_*`), switching
 //!   `__stack_pointer` to the fiber's shadow stack, a region of linear memory, while it runs. A
 //!   host without those calls refuses the module at instantiation, naming them.
 //!

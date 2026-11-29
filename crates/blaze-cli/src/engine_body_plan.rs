@@ -812,8 +812,10 @@ impl Reach {
 
     /// How a printed finding names the unit at `rank` (engine_lines.rs `ViewUnit`).
     pub(crate) fn label(&self, rank: u32) -> Option<crate::engine_lines::ViewUnit<'_>> {
-        let one = self.units.get(rank as usize)?;
-        let name = core::str::from_utf8(self.names.get(one.name.0 as usize..one.name.1 as usize)?).ok()?;
+        let one = self.units.get(usize::try_from(rank).ok()?)?;
+        let start = usize::try_from(one.name.0).ok()?;
+        let end = usize::try_from(one.name.1).ok()?;
+        let name = core::str::from_utf8(self.names.get(start..end)?).ok()?;
         Some(crate::engine_lines::ViewUnit { test: one.test, name })
     }
 
@@ -839,9 +841,9 @@ impl Reach {
         let cuts = PlanCuts::of(outlined, g);
         let mut seeds: AVec<'static, FoundEdge> = Vec::new_in(g);
         for group in by_root.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let test = ranked.get(group[0].2 as usize).map_or(Tri::Unknown, |(_, one)| one.test_atom);
+            let test = usize::try_from(group[0].2).ok().and_then(|i| ranked.get(i)).map_or(Tri::Unknown, |(_, one)| one.test_atom);
             // One walk for the group while its units' found files are the same; else one each.
-            let unit_of = |rank: u32| ranked.get(rank as usize).map(|(_, one)| one.unit);
+            let unit_of = |rank: u32| usize::try_from(rank).ok().and_then(|i| ranked.get(i)).map(|(_, one)| one.unit);
             let first = unit_of(group[0].2).map_or(&[][..], found_of);
             let same = group.iter().all(|(_, _, rank)| {
                 let own = unit_of(*rank).map_or(&[][..], found_of);
@@ -951,7 +953,7 @@ impl Reach {
 
     /// The unit at `rank`.
     pub(crate) fn unit(&self, rank: u32) -> Option<Reacher> {
-        self.units.get(rank as usize).copied()
+        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).copied()
     }
 
     /// The rank of the unit whose `CrateScope` task is `unit`.
@@ -965,14 +967,14 @@ impl Reach {
     /// (engine_bodies.rs `plan_views`), the setup's ([`task_rows`], engine_bodies.rs `groups`)
     /// and the printed view of a shared body's block.
     pub(crate) fn body_ranks(&self, file: Name, cut: Cut) -> impl Iterator<Item = u32> + '_ {
-        self.ranks(file).iter().map(|one| one.1).filter(move |rank| self.units.get(*rank as usize).is_some_and(|unit| !cut.cuts(unit.test_atom)))
+        self.ranks(file).iter().map(|one| one.1).filter(move |rank| usize::try_from(*rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| !cut.cuts(unit.test_atom)))
     }
 
     /// The views of the units with a row of the body of `file` whose cut is `cut`, in rank,
     /// into `views` (cleared first): what [`ViewPlan::view_of`] is asked over.
     pub(crate) fn views_into<A: core::alloc::Allocator>(&self, file: Name, cut: Cut, views: &mut Vec<ViewKey, A>) {
         views.clear();
-        views.extend(self.body_ranks(file, cut).filter_map(|rank| self.units.get(rank as usize)).map(|one| one.view));
+        views.extend(self.body_ranks(file, cut).filter_map(|rank| usize::try_from(rank).ok().and_then(|i| self.units.get(i))).map(|one| one.view));
     }
 
     /// The view of the unit at `rank` among the rows of the body of `file` whose cut is `cut`
@@ -987,7 +989,7 @@ impl Reach {
     /// Whether the unit at `rank` keeps its row of a body whose cut is `cut` only because plan
     /// time cannot decide it: "undecided at plan time" ([`Outside::profile`]).
     pub(crate) fn undecided(&self, rank: u32, cut: Cut) -> bool {
-        self.units.get(rank as usize).is_some_and(|unit| cut.under(unit.test_atom) == Tri::Unknown)
+        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| cut.under(unit.test_atom) == Tri::Unknown)
     }
 
     /// The first file (by name) on which unit `unit`'s module tree as walked today (`walked`,
@@ -1228,7 +1230,7 @@ impl Outside {
         }
         decided.sort_unstable_by_key(|one| one.0);
         for (at, any, all, none_held) in decided.iter().copied() {
-            let Some(one) = outlined.get(at as usize) else { continue };
+            let Some(one) = usize::try_from(at).ok().and_then(|i| outlined.get(i)) else { continue };
             let name = note_name(&one.path);
             if any && files.binary_search(&at).is_ok() {
                 lines.note(name, crate::engine_lines::Class::Outside, std::format!("{}", FileWords { outlined, file: at }).as_bytes());
@@ -1270,7 +1272,7 @@ impl Outside {
             self.undecided,
         );
         for file in files.iter().take(8) {
-            let path = outlined.get(*file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
+            let path = usize::try_from(*file).ok().and_then(|i| outlined.get(i)).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
             let _ = writeln!(into, "bodies: no unit holds: {path}");
         }
     }
@@ -1284,7 +1286,7 @@ pub(crate) fn note_name(path: &[u8]) -> Name {
 
 /// How many body parts outline `file` has.
 fn bodies_of(outlined: &[Outlined<'_>], file: u32) -> usize {
-    outlined.get(file as usize).and_then(|one| one.made.as_ref().ok()).map_or(0, |record| record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))).count())
+    usize::try_from(file).ok().and_then(|i| outlined.get(i)).and_then(|one| one.made.as_ref().ok()).map_or(0, |record| record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))).count())
 }
 
 /// The outlines with bodies, each with its path, sorted by (path, index): a run of one path is
@@ -1313,7 +1315,7 @@ struct FileWords<'o, 'h> {
 
 impl fmt::Display for FileWords<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path = self.outlined.get(self.file as usize).map_or(&b"?"[..], |one| one.path.as_slice());
+        let path = usize::try_from(self.file).ok().and_then(|i| self.outlined.get(i)).map_or(&b"?"[..], |one| one.path.as_slice());
         let count = bodies_of(self.outlined, self.file);
         // The files whose outlines list an outline of this file as a file part (`outlined` is
         // sorted by name): where each of its `mod`s is written, each once, in outline order.
@@ -1331,7 +1333,7 @@ impl fmt::Display for FileWords<'_, '_> {
         let mut said = 0u32;
         for (at, one) in outlined.iter().enumerate() {
             // A parent file named twice (two outlines) is said at its first.
-            if !names_it(one) || outlined[..at].iter().any(|before| before.path == one.path && names_it(before)) {
+            if !names_it(one) || outlined.get(..at).unwrap_or(&[]).iter().any(|before| before.path == one.path && names_it(before)) {
                 continue;
             }
             let parent = core::str::from_utf8(&one.path).unwrap_or("?");
@@ -1359,7 +1361,7 @@ impl<'l> Named<'l> {
     /// Body `name` of outline `file`, labelled `label` ("" when no records named it).
     pub(crate) fn of(label: &'l str, outlined: &[Outlined<'_>], file: u32, name: Name) -> Named<'l> {
         let place = match label.is_empty() {
-            true => outlined.get(file as usize).and_then(|one| one.made.as_ref().ok()).and_then(|record| record.parts.iter().find(|part| part.name == name)).map(|part| part.place),
+            true => usize::try_from(file).ok().and_then(|i| outlined.get(i)).and_then(|one| one.made.as_ref().ok()).and_then(|record| record.parts.iter().find(|part| part.name == name)).map(|part| part.place),
             false => None,
         };
         Named { label, place }
@@ -1373,6 +1375,181 @@ impl fmt::Display for Named<'_> {
             (true, Some(place)) => write!(f, "{{the item at byte {place} of its file}}"),
             (true, None) => f.write_str("{an item its file's outline no longer lists}"),
         }
+    }
+}
+
+/// D189 CAS sidecar keys carried on a `CrateScope` drive record's `WholeView::parts()`:
+/// `HeldBodiesRecord` (`BZHB` v1), `TreeRecord` (`BZMT` v5), and optional `MacroEffect`-enriched
+/// `ItemsRecord` v21.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CrateD189Parts {
+    pub(crate) held_bodies: blaze_drive::Key,
+    pub(crate) held_count: u32,
+    pub(crate) tree_record: blaze_drive::Key,
+    pub(crate) effect_items: Option<blaze_drive::Key>,
+}
+
+/// Extracts D189 sidecar CAS keys from a `CrateScope` drive record's `WholeView::parts()`.
+/// Returns `None` when the crate was not resolved with D189 `BlockScopes::Bodies` sidecars.
+pub(crate) fn d189_parts_of(crate_scope: Name, whole: &blaze_drive::record::WholeView<'_>) -> Option<CrateD189Parts> {
+    let hb_name = crate::engine_names::held_bodies_part_name(crate_scope);
+    let tree_name = crate::engine_names::tree_record_part_name(crate_scope);
+    let fx_name = crate::engine_names::effect_items_part_name(crate_scope);
+    let mut held_bodies: Option<(blaze_drive::Key, u32)> = None;
+    let mut tree_record: Option<blaze_drive::Key> = None;
+    let mut effect_items: Option<blaze_drive::Key> = None;
+    for part in whole.parts() {
+        let Locate::Source(id) = part.locate else { continue };
+        if part.name == hb_name {
+            held_bodies = Some((blaze_drive::Key(id), part.place));
+        } else if part.name == tree_name {
+            tree_record = Some(blaze_drive::Key(id));
+        } else if part.name == fx_name {
+            effect_items = Some(blaze_drive::Key(id));
+        }
+    }
+    let (held_bodies, held_count) = held_bodies?;
+    let tree_record = tree_record?;
+    Some(CrateD189Parts { held_bodies, held_count, tree_record, effect_items })
+}
+
+/// Why a crate's D189 `BZHB` v1 + `BZMT` v5 sidecars could not be opened from the store snapshot.
+#[derive(Debug)]
+pub(crate) enum HeldBodiesLoadError {
+    /// Reading a sidecar key from the committed/in-arena store snapshot failed.
+    Snapshot { key: blaze_drive::Key, error: blaze_cas::plain::SnapshotError },
+    /// The `HeldBodiesRecord` (`BZHB` v1) key named by `held_bodies_part_name` is missing.
+    MissingHeldBodies(blaze_drive::Key),
+    /// The `TreeRecord` (`BZMT` v5) key named by `tree_record_part_name` is missing.
+    MissingTreeRecord(blaze_drive::Key),
+    /// The `BZHB` v1 bytes failed header/alignment/bounds verification.
+    InvalidHeldBodies(blaze_scope::held_bodies_record::HeldBodiesError),
+}
+
+impl fmt::Display for HeldBodiesLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeldBodiesLoadError::Snapshot { key, error } => {
+                write!(f, "D189 sidecar {key:?} could not be read from store snapshot: {error} ({RULE})")
+            }
+            HeldBodiesLoadError::MissingHeldBodies(key) => {
+                write!(f, "D189 HeldBodiesRecord (BZHB v1) {key:?} is missing from store snapshot ({RULE})")
+            }
+            HeldBodiesLoadError::MissingTreeRecord(key) => {
+                write!(f, "D189 TreeRecord (BZMT v5) {key:?} is missing from store snapshot ({RULE})")
+            }
+            HeldBodiesLoadError::InvalidHeldBodies(error) => {
+                write!(f, "D189 HeldBodiesRecord (BZHB v1) verification failed: {error:?} ({RULE})")
+            }
+        }
+    }
+}
+
+/// Verified zero-copy view of one crate's D189 `HeldBodiesRecord` (`BZHB` v1) and `TreeRecord`
+/// (`BZMT` v5) sidecar bytes, ready for O(log H) body-scope lookup and record-backed solving via
+/// [`blaze_scope::body_scope::body_scope_from_records`].
+#[derive(Clone, Copy)]
+pub(crate) struct OpenedHeldBodies<'a> {
+    parts: CrateD189Parts,
+    held_bodies: blaze_scope::held_bodies_record::HeldBodiesRecord<'a>,
+    tree_bytes: &'a [u8],
+}
+
+impl<'a> OpenedHeldBodies<'a> {
+    /// Opens a verified [`OpenedHeldBodies`] directly from `parts` and `snapshot` in O(1)
+    /// (Rule 74: checks `BZHB` v1 header/alignment/bounds once without faulting row pages).
+    pub(crate) fn open_from_parts(
+        parts: CrateD189Parts,
+        snapshot: &'a crate::store::StoreSnapshot,
+        bump: blaze_own::Bump<'a>,
+    ) -> Result<OpenedHeldBodies<'a>, HeldBodiesLoadError> {
+        let hb_raw = snapshot
+            .get(parts.held_bodies)
+            .map_err(|error| HeldBodiesLoadError::Snapshot { key: parts.held_bodies, error })?
+            .ok_or(HeldBodiesLoadError::MissingHeldBodies(parts.held_bodies))?;
+        let tree_raw = snapshot
+            .get(parts.tree_record)
+            .map_err(|error| HeldBodiesLoadError::Snapshot { key: parts.tree_record, error })?
+            .ok_or(HeldBodiesLoadError::MissingTreeRecord(parts.tree_record))?;
+        let hb_aligned = if hb_raw.as_ptr().align_offset(16) == 0 {
+            hb_raw
+        } else {
+            blaze_scope::resolve::aligned(hb_raw, bump)
+        };
+        let tree_aligned = if tree_raw.as_ptr().align_offset(16) == 0 {
+            tree_raw
+        } else {
+            blaze_scope::resolve::aligned(tree_raw, bump)
+        };
+        let verified = blaze_scope::held_bodies_record::VerifiedHeldBodies::check_header(hb_aligned)
+            .map_err(HeldBodiesLoadError::InvalidHeldBodies)?;
+        let held_bodies = blaze_scope::held_bodies_record::HeldBodiesRecord::open(verified);
+        Ok(OpenedHeldBodies { parts, held_bodies, tree_bytes: tree_aligned })
+    }
+
+    /// Opens [`OpenedHeldBodies`] directly from pre-verified `BZHB` v1 + `BZMT` v5 byte slices.
+    #[allow(dead_code, reason = "used by RecordBodyScopes and unit tests")]
+    pub(crate) fn open_bytes(
+        parts: CrateD189Parts,
+        held_bodies_bytes: &'a [u8],
+        tree_bytes: &'a [u8],
+        bump: blaze_own::Bump<'a>,
+    ) -> Result<OpenedHeldBodies<'a>, HeldBodiesLoadError> {
+        let hb_aligned = if held_bodies_bytes.as_ptr().align_offset(16) == 0 {
+            held_bodies_bytes
+        } else {
+            blaze_scope::resolve::aligned(held_bodies_bytes, bump)
+        };
+        let tree_aligned = if tree_bytes.as_ptr().align_offset(16) == 0 {
+            tree_bytes
+        } else {
+            blaze_scope::resolve::aligned(tree_bytes, bump)
+        };
+        let verified = blaze_scope::held_bodies_record::VerifiedHeldBodies::check_header(hb_aligned)
+            .map_err(HeldBodiesLoadError::InvalidHeldBodies)?;
+        let held_bodies = blaze_scope::held_bodies_record::HeldBodiesRecord::open(verified);
+        Ok(OpenedHeldBodies { parts, held_bodies, tree_bytes: tree_aligned })
+    }
+
+    #[allow(dead_code, reason = "accessor for D189 sidecar CAS keys")]
+    pub(crate) fn parts(&self) -> CrateD189Parts {
+        self.parts
+    }
+
+    #[allow(dead_code, reason = "accessor for aligned BZMT v5 tree record bytes")]
+    pub(crate) fn tree_bytes(&self) -> &'a [u8] {
+        self.tree_bytes
+    }
+
+    /// O(log H) lookup of a held body row in `BZHB` v1.
+    pub(crate) fn held_body(&self, body: blaze_id::ItemKey) -> Option<blaze_scope::held_bodies_record::HeldBodyRow<'a>> {
+        self.held_bodies.get(body)
+    }
+
+    /// Solves one held body's `BodyScope` directly from persisted records (`RecordHost` +
+    /// `HeldBodiesRecord`) via [`blaze_scope::body_scope::body_scope_from_records`].
+    /// Returns `Ok(None)` when `body` is not a held body of this crate.
+    #[allow(dead_code, reason = "wired through RecordBodyScopes and D189 body-scope resolution")]
+    #[expect(clippy::too_many_arguments, reason = "record-backed BodyScope inputs, each named")]
+    pub(crate) fn solve_body_scope<S: blaze_scope::resolve::SourceTexts<'a>>(
+        &self,
+        host: &blaze_scope::resolve::RecordHost<'a>,
+        body: blaze_id::ItemKey,
+        deps: &blaze_scope::resolve::BodyDeps<'_, 'a>,
+        input: &blaze_scope::resolve::CrateInput<'a>,
+        source: usize,
+        sources: &S,
+        prepares: &'a blaze_scope::prepares::Prepares<'a>,
+        hook: blaze_scope::task::ScratchHook<'_>,
+        bump: blaze_own::Bump<'a>,
+    ) -> Result<Option<blaze_scope::body_scope::BodyScope<'a>>, blaze_scope::body_scope::BodyScopeRefusal<'a>> {
+        let Some(row) = self.held_bodies.get(body) else {
+            return Ok(None);
+        };
+        let scope = blaze_scope::body_scope::body_scope_from_records(
+            host, row, deps, input, source, sources, prepares, hook, bump,
+        )?;
+        Ok(Some(scope))
     }
 }
 
@@ -1491,5 +1668,117 @@ mod tests {
         }
         assert!(lazy.flat.get().is_some(), "multi-file queries materialize flat table");
         assert_eq!(lazy.ranks(Name::file(b"crate/src/absent.rs")), &[]);
+    }
+
+    #[test]
+    fn d189_parts_and_solve_body_scope_from_records() {
+        use blaze_drive::record::{Listed, Stored, open, write_listed_head, write_plain_head};
+        use blaze_drive::{Key, Locate, Part};
+        use blaze_scope::held_bodies_record::write as write_held_bodies;
+        use blaze_scope::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
+        use blaze_scope::prepares::Prepares;
+        use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, Sysroot, aligned, resolve_crates};
+        use blaze_scope::surface::BlockScopes;
+        use blaze_scope::task::{Par, Serial};
+
+        struct BodiesPar;
+        impl Par for BodiesPar {
+            fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+                Serial.map(n, f, out);
+            }
+            fn block_scopes(&self) -> BlockScopes {
+                BlockScopes::Bodies
+            }
+        }
+        struct MemTexts(&'static str);
+        impl<'a> SourceTexts<'a> for MemTexts {
+            fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+                (path == "/0/src/lib.rs").then_some(self.0)
+            }
+        }
+
+        let src = "#![no_core]\npub fn outer() { struct Local; let _ = Local; }\n";
+        let frame = bstd::mem::Frame::with_reserve(16 << 20, bstd::mem::Tag::Nameres).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let krate_key = blaze_id::CrateItemKey(ContentId::of("d189-plan-test", b"demo"));
+        let input = CrateInput {
+            key: krate_key,
+            name: "demo",
+            root: "/0/src/lib.rs",
+            shown_from: "/0/",
+            edition: blaze_surface::Edition::E2021,
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            implicit: blaze_unit_graph::Implicit {
+                std: blaze_unit_graph::StdIs::Rust,
+                prelude: blaze_unit_graph::Prelude::Rust(blaze_surface::Edition::E2021),
+                proc_macro: false,
+                entry: false,
+            },
+            script: None,
+        };
+        let texts = MemTexts(src);
+        let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve_crates");
+        let c = names.krate(0);
+        assert!(!c.bodies.is_empty(), "outer() must be held under BlockScopes::Bodies");
+
+        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v1");
+        let hb_key = ContentId::of("d189-test-hb", &hb_bytes);
+        let tree_key = ContentId::of("d189-test-tree", c.tree_record);
+        let fx_key = ContentId::of("d189-test-fx", b"fx");
+        let task = Name::new(Kind::CrateScope, krate_key.0);
+        let held_count = u32::try_from(c.bodies.len()).expect("held count fits u32");
+
+        // Plain record without parts yields None.
+        let plain = write_plain_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], 0, alloc);
+        let Stored::Whole(plain_whole) = open(&plain).expect("open plain") else { panic!("expected whole") };
+        assert!(d189_parts_of(task, &plain_whole).is_none());
+
+        // Listed record carries all three D189 part keys and held_count.
+        let parts = [
+            Part { name: crate::engine_names::held_bodies_part_name(task), locate: Locate::Source(hb_key), place: held_count },
+            Part { name: crate::engine_names::tree_record_part_name(task), locate: Locate::Source(tree_key), place: 0 },
+            Part { name: crate::engine_names::effect_items_part_name(task), locate: Locate::Source(fx_key), place: 0 },
+        ];
+        let listed = Listed { parts: &parts, paths: &[], findings: &[] };
+        let head = write_listed_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], &listed, 0, alloc);
+        let Stored::Whole(whole) = open(&head).expect("open listed") else { panic!("expected whole") };
+        let parsed = d189_parts_of(task, &whole).expect("d189_parts_of extracts D189 parts");
+        assert_eq!(parsed.held_bodies, Key(hb_key));
+        assert_eq!(parsed.held_count, held_count);
+        assert_eq!(parsed.tree_record, Key(tree_key));
+        assert_eq!(parsed.effect_items, Some(Key(fx_key)));
+
+        // OpenedHeldBodies::open_bytes + solve_body_scope solves via body_scope_from_records.
+        let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).expect("open_bytes");
+        let names_bytes = encode_names(c, alloc).expect("encode NamesRecord");
+        let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
+        let items_bytes = blaze_scope::items_record::encode(c, alloc).expect("encode ItemsRecord");
+        let mut items_rec = blaze_scope::items_record::ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open ItemsRecord");
+        items_rec.use_solved_texts(c, bump);
+        let items_ref = bump.alloc_val(items_rec);
+        let exp_ref = bump.alloc_val(blaze_hash::HashMap::new_in(alloc));
+        let files_slice = bump.alloc_slice_copy(c.files.as_slice());
+        let host = RecordHost::new(names_rec, items_ref, opened.tree_bytes(), exp_ref, files_slice, bump).expect("RecordHost::new");
+        let deps = BodyDeps::of_names(&names, 0, alloc);
+        let prepares = Prepares::new_in(bump);
+
+        let held_key = c.bodies[0].src.key;
+        assert!(opened.held_body(held_key).is_some());
+        let solved = opened
+            .solve_body_scope(&host, held_key, &deps, &input, 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
+            .expect("solve_body_scope")
+            .expect("held body solved");
+        assert!(!solved.blocks.is_empty(), "block scope must be solved from BZHB + BZMT records");
+        let absent = blaze_id::ItemKey(ContentId([0xEE; 32]));
+        assert!(
+            opened
+                .solve_body_scope(&host, absent, &deps, &input, 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
+                .expect("absent returns Ok(None)")
+                .is_none()
+        );
     }
 }

@@ -28,36 +28,37 @@ execution at the hardware's floor.
 - **Docs & skills:** [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md)
   and `.agents/skills/`. Load the matching skill before work in its domain, and `authoring-prompts`
   before editing a rule, skill or brief.
-- ✨ **Core gap (build scripts & proc macros):** `MacroModule` (`macros.rs`/`script_modules.rs`)
-  compiles proc-macro crates and pure-Rust `build.rs` itself on a cache miss (`blaze-lir → wasm64`,
-  `wasm64_compile.rs`); a Tier-2 (native) build script still fails `CrateScope` and blocks every
-  crate that depends on it. ✨
-- 🚀 **Endgame (blaze compiles all user code):** no `toolrun.sh`, no `rustc`. (1) Tier 0:
-  `#[comptime]` reflection for blaze/bstd code, which then needs no proc macros. (2) Tier 1, built:
-  proc macros and pure-Rust `build.rs` as `wasm64` (`memory64`) modules from `blaze-lir` +
-  `blaze-export/src/wasm64.rs`, run in-process, sandboxed in Wasmtime (target: exact
-  `blaze-comptime` read-tracing and a `.wasm` identical across OSes). (3) Tier 2: build scripts that
-  spawn host processes or link C through native tools (`clang`/`cc`/`cmake`) run inside blaze's own
-  hypervisor micro-VM (hardware isolation, hermetic file system, deterministic prefix maps). 🚀
+- ✨ **Core gap (build scripts & proc macros):** `blaze-native-macro` compiles proc-macro crates and
+  pure-Rust `build.rs` directly to in-process native ARM64 JIT/SOTA code on a cache miss (`blaze-lir
+  → ARM64`, zero Wasm/Wasmtime); a Tier-2 (command-spawning/C-linking) build script runs inside
+  blaze's hypervisor micro-VM sandbox. ✨
+- 🚀 **Endgame (blaze compiles all user code):** no `toolrun.sh`, no `rustc`, no Wasm/Wasmtime. (1)
+  Tier 0: `#[comptime]` reflection for blaze/bstd code, which then needs no proc macros. (2) Tier 1,
+  built: proc macros and pure-Rust `build.rs` compiled directly to native ARM64 code via `blaze-lir`
+  + SOTA/JIT and executed in-process behind the `blaze-native-macro` / `blaze-comptime` read-tracing
+  ABI (`ExecTier::InProcessNative`). (3) Tier 2: build scripts that spawn host processes or link C
+  through native tools (`clang`/`cc`/`cmake`) run inside blaze's own hypervisor micro-VM (hardware
+  isolation, hermetic file system, deterministic prefix maps). 🚀
 
 ## Core Rules
 
-The 39 rules below apply to every task. All 79 rules, in full, are in the skill each heading names
-(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 92, and each of the 13
+The 41 rules below apply to every task. All 81 rules, in full, are in the skill each heading names
+(`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 94, and each of the 13
 merged numbers points at the rule that absorbed it. To change a rule, edit
 `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
-- **11. bump-allocate**: Use `bstd`/`blaze-own`; name the `Alloc` (a frame, the `Heap` grant); never `std`/`alloc`/`.leak()`.
+- **11. bump-allocate**: Use `bstd`/`blaze-own`; pass `BrandedAlloc`/`DropWith` (no Alloc in sans_io); no std/.leak().
 - **50. one-memory-measure**: Footprint is the measure, the kernel's limit the ceiling; nothing admits work by memory.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
+- **95. soa-for-parallel-vecs**: Replace equal-length parallel Vec/AVec bundles and Vec<bool>s with one Soa + BrandedIdx/bitflags.
 
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
-- **9. sandbox-everything**: Build scripts and proc macros run sandboxed; fail if no sandbox can be made.
+- **9. sandbox-everything**: Proc macros & pure build.rs run native in-process (pinned std/bstd); cmd build.rs in micro-VM.
 - **21. keys-cover-every-input**: Item-grained, item-relative, deterministic keys cover every input; `TwoValues` is a key bug.
-- **55. own-the-language**: Never work around a missing piece (language, std, bstd, tool):build it and delete the workaround.
+- **55. own-the-language**: Own the stack (language/std/bstd): solve in-compiler, never bolt on Wasm/LFI/IPC/workarounds.
 - **74. verify-once**: A check happens once and returns a proof type that later code takes; nothing is verified twice.
 - **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
 
@@ -85,17 +86,18 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **24. whole-ports**: Delete replaced APIs completely, never deprecate; port all callers in one batch so it builds.
 - **30. one-concept-one-home**: One home per concept; extract shared logic/primitives into a small leaf crate and port every copy.
 - **54. guard-the-cause**: For each problem find >=3 like cases, name the class, fix the class at its cause, sweep the tree.
-- **62. sota-first**: Build the end design first, within 10% of the oracle floor; stop at a 2nd fix to one mechanism.
+- **62. sota-first**: Build the ideal end design in one sweep (never piecemeal, <=10% over floor); stop at a 2nd fix.
 - **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.
 - **73. type-then-lint-then-rule**: Prevent mistakes by newtype/proof types first, then lints with fixes; a prompt rule comes last.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
 - **91. narrow-collection-views**: Wrap `&mut Vec<T>` in narrow drain-only/push-only views at API boundaries; never leak raw storage.
 - **92. rename-surprising-methods**: If a method's name led you to mispredict its behavior, rename it at once to say what it does.
+- **93. no-manual-enum-from**: Use `bstd::define_union!`/`bstd::enum_from!` (or comptime) for enum variants; no manual `From`.
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds, checks and tests blaze and every demo; never cargo or rustc; fix what blaze lacks.
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Fan out independent large pieces in parallel on disjoint files without asking; clean up when done.
+- **48. agents-are-a-cost**: Fan out disjoint write-only subagents in parallel; build and test the whole tree once at the end.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)
@@ -105,6 +107,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Docs and scripts (skill `docs-and-scripts`)
 - **41. docs-say-what-they-are**: Names and front matter state the exact role/action (current|plan|record|superseded); no vague nouns.
 - **49. docs-stay-small**: The plan, the decisions, the bounds and one spec per unbuilt design; delete what stops being true.
+- **94. fraction-for-progress**: Write progress/phase/step numbers as plain fractions (`2/5`, never bare codes like `W6`/`P2-A`).
 
 ## Code Review Rules
 

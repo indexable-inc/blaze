@@ -95,7 +95,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                             self.mark_operand(lhs, &mut taken)?;
                             self.mark_operand(rhs, &mut taken)?;
                         }
-                        BodyValue::Aggregate { operands, .. } => {
+                        BodyValue::Aggregate { operands, .. } | BodyValue::FormatArgs { args: operands, .. } => {
                             for o in self.v.ops(operands) {
                                 self.mark_operand(o, &mut taken)?;
                             }
@@ -103,8 +103,15 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         BodyValue::Len(place) | BodyValue::Discriminant(place) => {
                             self.mark_read_place(place, &mut taken)?;
                         }
-                        BodyValue::SizeOf(_) | BodyValue::AlignOf(_) | BodyValue::ThreadLocalAddr(_) => {}
+                        BodyValue::SizeOf(_)
+                        | BodyValue::AlignOf(_)
+                        | BodyValue::ThreadLocalAddr(_)
+                        | BodyValue::OffsetOf { .. } => {}
                     }
+                }
+                StmtKind::Do { operand, dest, .. } => {
+                    self.mark_operand(operand, &mut taken)?;
+                    self.mark(dest, false, &mut taken)?;
                 }
                 StmtKind::Call { callee, args, dest, .. } => {
                     if let Some(dest) = dest {
@@ -761,8 +768,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             // The place's bytes become uninitialized: nothing a run does (its next write
             // initializes them).
             StmtKind::Deinit(_) => Ok(()),
-            // The borrow checker's rows: they say nothing a run does.
-            StmtKind::Activate(_) | StmtKind::FakeRead(_) => Ok(()),
+            // The borrow checker's rows and lexical defer markers: nothing emitted at runtime.
+            StmtKind::Activate(_) | StmtKind::FakeRead(_) | StmtKind::Defer(_) => Ok(()),
             terminator => self.terminator(terminator),
         }
     }

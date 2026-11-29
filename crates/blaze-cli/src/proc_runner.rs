@@ -1,8 +1,8 @@
 //! The command's proc-macro runner: the ONE path a function-like, attribute or derive proc
 //! macro is expanded by, wherever its call is written (an item, a body): blaze-proc-macro's
-//! hook, `ProcMacros::run`, which keys the call by the module's wasm digest, the exported
+//! hook, `ProcMacros::run`, which keys the call by the module's digest, the exported
 //! macro, the calling edition and the call's input tokens (`record::base_key`, rule 21), finds
-//! its record or runs the module in its Wasmtime sandbox under `Limits::STANDARD` (rules 9, 10)
+//! its record or runs the native shared-library module under `Limits::STANDARD` (rules 9, 10)
 //! and keeps the answer (rule 51).
 //!
 //! Why it is here (pm-small, 2026-11-16 20:05, port27/tempo-deps/pm-6.out): `blaze check`
@@ -43,7 +43,7 @@ pub(crate) struct MacroSide<'s, 'p, 'r> {
     pub lock: &'s crate::fetch::Lockfile<'s>,
     pub place: crate::macros::Place<'p, 'r>,
     /// Shared lazy command-level probe/pin handle so proc-macro module lookup matches
-    /// `macros::list` and `wasm64_compile` when a proc-macro has dependency build scripts.
+    /// `macros::list` and `native_module_compile` when a proc-macro has dependency build scripts.
     pub probes: crate::scripts::CommandProbes<'s>,
     /// The process's heap, handed from `main` (`FetchEnv::heap`): the runtime's.
     pub heap: &'static blaze_own::Heap,
@@ -58,7 +58,7 @@ pub(crate) enum MakeError {
     NoHome,
     /// The module store could not be listed (its git folders).
     Store(std::string::String),
-    /// The Wasmtime runtime could not be made.
+    /// The native proc-macro runtime could not be made.
     Runtime(std::string::String),
     /// A macro crate whose module is in the store and could not be read.
     Module { krate: std::string::String, why: std::string::String },
@@ -74,7 +74,7 @@ impl core::fmt::Display for MakeError {
             MakeError::NoSandbox => f.write_str("this blaze was built without the proc-macro sandbox (feature `sandbox`), so no proc macro can run"),
             MakeError::NoHome => f.write_str("no home: the proc-macro module store is under it, and HOME is not set"),
             MakeError::Store(why) => write!(f, "the proc-macro module store: {why}"),
-            MakeError::Runtime(why) => write!(f, "the proc-macro runtime (Wasmtime): {why}"),
+            MakeError::Runtime(why) => write!(f, "the native proc-macro runtime: {why}"),
             MakeError::Module { krate, why } => write!(f, "the proc-macro module of {krate} could not be read: {why}"),
             MakeError::Probes(why) => write!(f, "{why}"),
             MakeError::Trees(why) => write!(f, "the proc-macro runner's lazy pack table: {why}"),
@@ -341,7 +341,7 @@ mod with_sandbox {
     }
 
     /// Owned test fixture backing [`ProcRunner`] instances for unit tests with zero `Box::leak`:
-    /// owns the Wasmtime runtime and expansion record store on the test's stack and lends them
+    /// owns the native proc-macro runtime and expansion record store on the test's stack and lends them
     /// to each [`ProcRunner<'r>`] created via [`Self::runner`].
     #[cfg(test)]
     pub(crate) struct TestProcEnv {
@@ -353,7 +353,7 @@ mod with_sandbox {
     #[cfg(test)]
     impl TestProcEnv {
         pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
-            let runtime = blaze_proc_macro::host::Runtime::new(heap).expect("test wasmtime runtime");
+            let runtime = blaze_proc_macro::host::Runtime::new(heap).expect("test native proc-macro runtime");
             let records_dir = std::env::temp_dir();
             let records = blaze_proc_macro::record::DirStore::new(records_dir.as_path());
             Self { runtime, records, heap }
@@ -440,17 +440,13 @@ mod with_sandbox {
             let identity = identify(side.lock.lock, &locked, &folders, graph, unit, |id| Ok(side.place.member_files(id)), side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
             // No identity: the `MacroModule` task's failure names the crate; it gets no key.
             let Ok(identity) = identity else { continue };
-            let identity = match names.wasm_graph() {
-                Some(wg) => match identity.with_wasm_features(side.lock.lock, wg, unit.package, |dep_id| side.place.member_files(dep_id), side.heap.alloc()) {
-                    Ok(id) => id,
-                    Err(_) => continue,
-                },
-                None => identity,
+            let Ok(identity) = identity.with_wasm_features(side.lock.lock, graph, unit.package, |dep_id| side.place.member_files(dep_id), side.heap.alloc()) else {
+                continue;
             };
             // Isolate per-macro dependency-probe failures just like `Unidentified` above: a
             // failure on one dependent proc-macro never blocks unrelated proc-macros in this
             // runner; that crate gets no key here and its own `MacroModule` task reports the error.
-            let identity = match crate::wasm64_compile::unit_has_dep_build_scripts(graph, names.wasm_graph(), unit_id, true, side.heap.shared()) {
+            let identity = match crate::native_module_compile::unit_has_dep_build_scripts(graph, unit_id, true, side.heap.shared()) {
                 Ok(true) => match side.probes.dep_probe_identity_hex(cx) {
                     Ok(hex) => identity.with_dep_probes(hex.as_str()),
                     Err(_) => continue,

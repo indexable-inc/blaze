@@ -103,7 +103,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use blaze_expand::ProcLimit;
-    use blaze_wasi::{Open, ROOT_FD, System};
+    use crate::vfs::{Open, ROOT_FD, System};
 
     use super::super::{Files, Package, Sandbox};
     use super::SeenMismatch;

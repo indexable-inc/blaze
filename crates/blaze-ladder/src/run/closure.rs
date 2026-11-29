@@ -3,7 +3,7 @@
 //! Unified sans-IO parallel closure scheduling, worker epoch budget policy, and shared front-end
 //! typing adapters (Rules 14, 18, 25, 30).
 //!
-//! One home shared by native AOT export walks, `--target wasm64` builds, LTO LIR collection,
+//! One home shared by native AOT export walks, LTO LIR collection,
 //! proc-macro self-compilation, and `build.rs` self-compilation:
 //!
 //! - [`AffinityScheduler`]: affinity-first LIFO-home + FIFO deepest-victim work stealing with
@@ -302,7 +302,7 @@ impl WorkerEpochBudget {
     }
 }
 
-/// Unified [`Typing`] adapter shared across native AOT export, `--target wasm64`, LTO LIR,
+/// Unified [`Typing`] adapter shared across native AOT export, LTO LIR,
 /// proc-macro self-compilation, and `build.rs` self-compilation (Rule 30).
 ///
 /// 1. Attaches the command-scoped [`SharedLazyFrontHandle`] to the worker's [`RecordsProgram`] on

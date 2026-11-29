@@ -13,7 +13,7 @@
 //!
 //! Lifetimes: the names world is `World<'f>`, its pack views `PackView<'f>`, but the sandbox
 //! serves a fetched package's files as `&'static [u8]` (blaze-proc-macro `Files::Listed`, lent
-//! to the Wasmtime worker). The records' bytes ARE held to the end of the command (names.rs
+//! to the proc-macro worker). The records' bytes ARE held to the end of the command (names.rs
 //! `Folder` reads them into the names frame, which is leaked), so names.rs types its
 //! `StoreSources` and `Fetched` at `'static` and hands the world this wrapper, which gives the
 //! same `Place` at the world's shorter `'f` (a `Place` is covariant) and keeps the `'static` one.
@@ -259,7 +259,7 @@ mod tests {
 
         use blaze_proc_macro::package_env::PackageEnv;
         use blaze_proc_macro::sandbox::{Package, Sandbox};
-        use blaze_wasi::{Filetype, ROOT_FD, System};
+        use blaze_proc_macro::vfs::{Filetype, ROOT_FD, System};
 
         let files = super::shown(Place::Checkout { dir: "src" }, "", blaze_own::testing::heap().shared()).expect("a plain member dir");
         let package = Package::new(files, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));

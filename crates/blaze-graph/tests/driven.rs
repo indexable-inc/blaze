@@ -1,6 +1,5 @@
 //! Driven pools ([`blaze_graph::pool::Pool::driven`]): the pool a target with no threads gets,
-//! whose one worker runs on the thread that waits for its jobs. The scenarios are shared with
-//! the seed's probe, which runs them built for `wasm64-blaze-wasip1`. The scheduler's wait
+//! whose one worker runs on the thread that waits for its jobs. The scheduler's wait
 //! graph and stall check are the process's, so each test holds [`ONE`] and the binary is their
 //! own.
 #![cfg(not(blaze_check))]

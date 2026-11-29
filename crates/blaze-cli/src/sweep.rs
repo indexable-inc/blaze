@@ -473,16 +473,16 @@ pub enum LeafKind {
     /// journal may not see, so it is always followed (journal_sweep.rs).
     ScriptGit = 10,
     /// Active dependency build-script probe/pin identity (`DepProbeIdentity`, `POST_GRAPH_MACRO`
-    /// flag), recorded ONLY when the workspace has at least one probe-dependent `MacroModule`
-    /// (proc-macro or `RanAs::Wasm` build script). Always followed so certificate hits validate
-    /// live derived-fact pins / SDK / Linux clang runtime closure AND populate
-    /// `SharedCommandProbes` for start-time runners (`run`/`test`/`export`), while workspaces
-    /// without probe-dependent `MacroModule`s emit no row and pay zero overhead.
+    /// flag), recorded ONLY when the workspace has at least one probe-dependent `MacroModule`.
+    /// Always followed so certificate hits validate live derived-fact pins / SDK / Linux clang
+    /// runtime closure AND populate `SharedCommandProbes` for start-time runners
+    /// (`run`/`test`/`export`), while workspaces without probe-dependent `MacroModule`s emit no
+    /// row and pay zero overhead.
     DepProbes = 11,
 }
 
 /// Virtual path name of the single `LeafKind::DepProbes` row in a pointer's leaf table.
-pub(crate) const DEP_PROBES_LEAF: &str = "wasm64-dep-probes";
+pub(crate) const DEP_PROBES_LEAF: &str = "native-dep-probes";
 
 /// Records the active dependency-probe identity leaf onto `rows` (`POST_GRAPH_MACRO` so it
 /// invalidates certificates and ready wakes on drift without invalidating `Stood` graph read-back).
@@ -608,6 +608,13 @@ impl<'f> Rows<'f> {
     /// The rows of `kind`, in (path) order.
     pub fn of(&self, kind: LeafKind) -> impl Iterator<Item = &Leaf> + '_ {
         self.rows.iter().filter(move |leaf| leaf.kind == kind)
+    }
+
+    /// Removes all [`LeafKind::HomeListing`] rows from `self` when no `MacroModule` lookup failed
+    /// during the command, so newly self-compiled modules in shared `~/.blaze/v2/*/modules` never
+    /// invalidate certificates or `Stood` across workspaces.
+    pub(crate) fn remove_home_listings(&mut self) {
+        self.rows.retain(|leaf| leaf.kind != LeafKind::HomeListing);
     }
 }
 
@@ -1109,14 +1116,46 @@ struct Looked<'f> {
 
 const NO_LOOK: u32 = u32::MAX;
 
+/// Minimum deduplicated paths before [`Looked::of_with_workers`] shards by parent directory across
+/// pool workers (below this threshold a single `facts_of` call runs in < 1 ms inline).
+const PAR_SWEEP_MIN_PATHS: usize = 64;
+
+/// Worker frame size for parallel parent-directory-sharded `facts_of` calls.
+const PAR_SWEEP_FRAME: usize = 256 << 10;
+
+/// Error returned by a parallel directory-shard worker in [`Looked::of_with_workers`].
+enum ShardFactsError {
+    Task(bstd::task::TaskError),
+    Facts(bstd::fs::FactsError),
+}
+
+impl From<bstd::task::TaskError> for ShardFactsError {
+    fn from(error: bstd::task::TaskError) -> Self {
+        ShardFactsError::Task(error)
+    }
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
 impl<'f> Looked<'f> {
     fn none(frame: &'f Frame) -> Looked<'f> {
         Looked { at: Vec::new_in(frame), looks: Vec::new_in(frame), counts: LookCounts::default() }
     }
 
     /// Every path of the rows to be looked at (`asked(i)`), sorted and each once, in batches
-    /// of at most `STAMP_MOST` (blaze-core): the module's doc.
-    fn of(cx: &Cx, root: &Dir<ReadWrite>, last: &Leaves<'_>, asked: impl Fn(usize) -> bool, frame: &'f Frame) -> Result<Looked<'f>, CliError> {
+    /// of at most `STAMP_MOST` (blaze-core): the module's doc. When `workers` is `Some` with
+    /// more than 1 worker (e.g. Linux `JournalUse::NoneOnThisOs` or `JournalUse::Refused` full
+    /// sweeps), shards paths by parent directory and runs `facts_of` in parallel across workers.
+    fn of_with_workers(
+        cx: &Cx,
+        root: &Dir<ReadWrite>,
+        last: &Leaves<'_>,
+        asked: impl Fn(usize) -> bool,
+        workers: Option<core::num::NonZeroU32>,
+        frame: &'f Frame,
+    ) -> Result<Looked<'f>, CliError> {
         let cx = cx.span("sweep: the rows' paths looked at in one batch a folder (bstd facts_of)");
         let mut at = Vec::with_capacity_in(last.len(), frame);
         // (path, row, which): which 1 is a module slot's `x/mod.rs`.
@@ -1153,8 +1192,129 @@ impl<'f> Looked<'f> {
             let index = u32::try_from(paths.len() - 1).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?;
             at[*row as usize][usize::from(*which)] = index;
         }
-        let mut looks = Vec::with_capacity_in(paths.len(), frame);
         let mut counts = LookCounts { asked: u32::try_from(paths.len()).unwrap_or(u32::MAX), ..LookCounts::default() };
+        if let Some(workers) = workers
+            && workers.get() > 1
+            && paths.len() >= PAR_SWEEP_MIN_PATHS
+            && !cx.is_simulated()
+        {
+            // Shard by parent directory so every directory's entries stay together for dcache
+            // locality and bulk stat batching while independent directories stat concurrently.
+            let mut dir_order: Vec<u32, &Frame> = Vec::with_capacity_in(paths.len(), frame);
+            for idx in 0..paths.len() {
+                dir_order.push(u32::try_from(idx).map_err(|_| CliError::Text { what: "sweep.rs looks: past 2^32 paths" })?);
+            }
+            dir_order.sort_unstable_by(|&a, &b| {
+                let (pa, pb) = (paths[a as usize].as_str(), paths[b as usize].as_str());
+                parent_dir(pa).as_bytes().cmp(parent_dir(pb).as_bytes()).then_with(|| a.cmp(&b))
+            });
+            let worker_count = usize::try_from(workers.get()).unwrap_or(1).max(1);
+            let target_shard = paths.len().div_ceil(worker_count.saturating_mul(2)).clamp(32, blaze_core::STAMP_MOST);
+            let mut bounds: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
+            let mut shard_start = 0usize;
+            let mut cursor = 0usize;
+            while cursor < dir_order.len() {
+                let dir = parent_dir(paths[dir_order[cursor] as usize].as_str());
+                let mut dir_end = cursor + 1;
+                while dir_end < dir_order.len() && parent_dir(paths[dir_order[dir_end] as usize].as_str()) == dir {
+                    dir_end += 1;
+                }
+                let dir_len = dir_end - cursor;
+                if cursor > shard_start && (dir_end - shard_start) > target_shard {
+                    bounds.push((shard_start, cursor));
+                    shard_start = cursor;
+                }
+                if dir_len > blaze_core::STAMP_MOST {
+                    // Single directory larger than `STAMP_MOST`: cut into `STAMP_MOST` slices.
+                    let mut pos = cursor;
+                    while pos < dir_end {
+                        let next = (pos + blaze_core::STAMP_MOST).min(dir_end);
+                        bounds.push((pos, next));
+                        pos = next;
+                    }
+                    shard_start = dir_end;
+                }
+                cursor = dir_end;
+            }
+            if shard_start < dir_order.len() {
+                bounds.push((shard_start, dir_order.len()));
+            }
+            if bounds.len() >= 2 {
+                // Sort each shard's original indices ascending so each shard's `Path` slice is
+                // strictly byte-sorted and unique for `Dir::facts_of`.
+                for &(start, end) in bounds.iter() {
+                    dir_order[start..end].sort_unstable();
+                }
+                struct DirShard<'a> {
+                    indices: &'a [u32],
+                    out: &'a mut [Option<bstd::fs::Look>],
+                    listed: u32,
+                    stamped: u32,
+                }
+                let mut flat_looks: Vec<Option<bstd::fs::Look>, &Frame> = Vec::with_capacity_in(paths.len(), frame);
+                flat_looks.resize(paths.len(), None);
+                let mut shards: Vec<DirShard<'_>, &Frame> = Vec::with_capacity_in(bounds.len(), frame);
+                let mut rest = flat_looks.as_mut_slice();
+                for &(start, end) in bounds.iter() {
+                    let (slot, tail) = rest.split_at_mut(end - start);
+                    rest = tail;
+                    shards.push(DirShard { indices: &dir_order[start..end], out: slot, listed: 0, stamped: 0 });
+                }
+                let paths_slice = paths.as_slice();
+                let grain = crate::par_split::balanced_grain(shards.len(), workers, 1);
+                let ran = crate::par_split::for_each_mut::<DirShard<'_>, ShardFactsError, _>(
+                    &cx,
+                    workers,
+                    shards.as_mut_slice(),
+                    grain,
+                    "sweep: dir-sharded facts_of",
+                    PAR_SWEEP_FRAME,
+                    |wcx, _base, slice| {
+                        let wframe = wcx.frame();
+                        for shard in slice.iter_mut() {
+                            let mut batch: Vec<Path, &Frame> = Vec::with_capacity_in(shard.indices.len(), wframe);
+                            for &orig in shard.indices.iter() {
+                                batch.push(paths_slice[orig as usize].clone());
+                            }
+                            let facts = root.facts_of(wcx, &batch, wframe).map_err(ShardFactsError::Facts)?;
+                            shard.listed = facts.listed();
+                            shard.stamped = facts.stamped();
+                            for (dst, look) in shard.out.iter_mut().zip(facts.iter()) {
+                                *dst = Some(look);
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+                match ran {
+                    Ok(()) => {}
+                    Err(ShardFactsError::Task(error)) => return Err(CliError::Pool(error)),
+                    Err(ShardFactsError::Facts(error)) => return Err(facts_error(error)),
+                }
+                for shard in shards.iter() {
+                    counts.batches = counts.batches.saturating_add(1);
+                    counts.listed = counts.listed.saturating_add(shard.listed);
+                    counts.stamped = counts.stamped.saturating_add(shard.stamped);
+                }
+                let gone = bstd::fs::Look {
+                    kind: bstd::fs::EntryKind::Gone,
+                    len: 0,
+                    modified_ns: 0,
+                    changed_ns: 0,
+                    ino: 0,
+                    dev: 0,
+                };
+                let mut looks: Vec<bstd::fs::Look, &'f Frame> = Vec::with_capacity_in(paths.len(), frame);
+                looks.resize(paths.len(), gone);
+                for (&orig, slot) in dir_order.iter().zip(flat_looks.iter()) {
+                    if let Some(look) = *slot {
+                        looks[orig as usize] = look;
+                    }
+                }
+                return Ok(Looked { at, looks, counts });
+            }
+        }
+        let mut looks = Vec::with_capacity_in(paths.len(), frame);
         for batch in paths.chunks(blaze_core::STAMP_MOST) {
             let facts = root.facts_of(&cx, batch, frame).map_err(facts_error)?;
             counts.batches = counts.batches.saturating_add(1);
@@ -1291,7 +1451,28 @@ impl<S: Stamps> Follow<S> {
         dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, frame)
+        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, None, frame)
+    }
+
+    /// [`Follow::follow_served_with_sdk`] with optional worker parallelism for full-checkout
+    /// sweeps (`JournalUse::NoneOnThisOs` / `JournalUse::Refused`): shards `last` by parent
+    /// directory across `workers` using [`crate::par_split`].
+    #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
+    pub(crate) fn follow_served_with_sdk_parallel<'f>(
+        &self,
+        cx: &Cx,
+        root: &Dir<ReadWrite>,
+        home: Option<&Dir<ReadWrite>>,
+        home_path: Option<&str>,
+        last: &Leaves<'_>,
+        marked: Option<&[bool]>,
+        served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
+        sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
+        dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
+        workers: Option<core::num::NonZeroU32>,
+        frame: &'f Frame,
+    ) -> Result<(Followed<'f>, u32), CliError> {
+        self.follow_served_by_with_sdk::<Batched>(cx, root, home, home_path, last, marked, served, sdk_digest, dep_probes, workers, frame)
     }
 
     /// A served script observation can depend on paths beyond its recorded name, including
@@ -1310,7 +1491,7 @@ impl<S: Stamps> Follow<S> {
         served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, frame)
+        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, None, frame)
     }
 
     #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
@@ -1325,6 +1506,7 @@ impl<S: Stamps> Follow<S> {
         mut served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
         sdk_digest: Option<&dyn Fn() -> Result<[u8; 32], CliError>>,
         dep_probes: Option<&dyn Fn() -> Result<ContentId, CliError>>,
+        workers: Option<core::num::NonZeroU32>,
         frame: &'f Frame,
     ) -> Result<(Followed<'f>, u32), CliError> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
@@ -1350,7 +1532,7 @@ impl<S: Stamps> Follow<S> {
         let unmarked = |i: usize| marked.is_some_and(|marked| !marked.get(i).copied().unwrap_or(true));
         // The rows' paths in one batch a folder, first (the module's "batched looks").
         let mut looked = match W::BATCHED && self.plant == Plant::None && self.stamps.proves_by_looks() {
-            true => Looked::of(&cx, root, last, |i| !unmarked(i), frame)?,
+            true => Looked::of_with_workers(&cx, root, last, |i| !unmarked(i), workers, frame)?,
             false => Looked::none(frame),
         };
         for i in 0..last.len() {

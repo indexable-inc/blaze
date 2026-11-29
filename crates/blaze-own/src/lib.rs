@@ -31,7 +31,7 @@
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/v2/plan/design/drop-with.md`) |
-//! | [`FrameVec`], [`UnmanagedVec`], [`LenIdx`] | branded unmanaged vectors (`16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) |
+//! | [`FrameVec`], [`UnmanagedVec`], [`FrameString`], [`UnmanagedString`], [`LenIdx`] | branded unmanaged vectors and UTF-8 strings (`16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`Alloc`], [`Erased`], [`AVec`] and friends | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
 //!
@@ -118,6 +118,8 @@ pub mod alloc_ref;
 pub mod arc;
 #[macro_use]
 pub mod archetypal;
+#[macro_use]
+pub mod indexed_soa;
 pub mod arena_ptr;
 pub mod bit_col;
 pub mod boxed;
@@ -137,8 +139,10 @@ pub mod heap4;
 pub mod lists;
 pub mod lz77;
 pub mod make;
+pub mod out_ref;
 pub mod packed;
 pub mod paths;
+pub mod perm_token;
 // The plant seam shipped code takes a planted bug through (D165): `Planted`, `NoPlant`, `Plant`.
 pub use blaze_fixed::planted;
 /// Safe plain-old-data (`Pod`), `Zeroable`, `CheckedBitPattern`, and `TransparentWrapper`
@@ -160,8 +164,9 @@ pub mod text;
 pub mod texts;
 pub mod thin_arc;
 pub mod thin_vec;
+pub mod unmanaged_str;
 pub mod vec;
-mod xxhash;
+pub mod xxhash;
 
 // A test-only switch that plants a known bug, for the oracles' controls (rule 53).
 #[cfg(test)]
@@ -205,6 +210,12 @@ pub use disjoint_ranges::DisjointRanges;
 pub use error::AllocFailure;
 pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow};
 pub use heap4::{Heap4, Heap4Plant};
+pub use indexed_soa::{
+    BindCol, BrandedBitCol, BrandedBitColMut, BrandedCol, BrandedColMut, BrandedColumns,
+    BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange, BrandedSoa, BrandedSoaMut,
+    LenMismatch, LenOverflow, try_with_shared_len, with_shared_len, with_soa_branded,
+    with_soa_branded_mut,
+};
 pub use make::{CloneIn, DefaultIn, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn, Share};
 pub use packed::{Pack, Packed};
 pub use pod::{AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable};
@@ -217,8 +228,12 @@ pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
 pub use thin_vec::ThinVec;
+pub use unmanaged_str::{
+    FrameString, LargeFrameString, LargeUnmanagedString, SmallFrameString, SmallUnmanagedString,
+    UnmanagedString,
+};
 pub use vec::{CollectIn, Refused, Vec};
-pub use xxhash::{xxhash64_slice, xxhash64_stripes};
+pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};
 
 #[cfg(test)]
 mod tests;

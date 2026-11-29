@@ -13,7 +13,7 @@ mod solver;
 #[cfg(test)]
 mod solver_tests;
 
-use blaze_own::Vec;
+use blaze_own::{Soa, Vec};
 use core::alloc::Allocator;
 
 #[cfg(test)]
@@ -728,54 +728,61 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
     // Full-CFG block DFS forest postorder (entry block first, then any disconnected blocks).
     // Smallest `post_rank` is backward topological order; `(nb - 1) - post_rank` is forward RPO.
+    // Single SoA slab holds `(postorder, post_rank, visited)` for all `nb` blocks.
     let eb = flow.stmt_block[flow.entry().index()].index();
-    let mut visited = Vec::with_capacity_in(nb, alloc);
-    visited.resize(nb, false);
-    let mut postorder = Vec::with_capacity_in(nb, alloc);
-    let mut dfs = Vec::with_capacity_in(nb, alloc);
-    let visit_root = |root: usize,
-                      visited: &mut Vec<bool, A>,
-                      postorder: &mut Vec<u32, A>,
-                      dfs: &mut Vec<(u32, u32), A>| {
-        if visited[root] {
-            return;
-        }
-        visited[root] = true;
-        dfs.push((root as u32, 0u32));
-        while let Some((node, next)) = dfs.last_mut() {
-            let b = Block(*node);
-            if let Some(t) = flow.nth_block_succ(b, *next) {
-                *next += 1;
-                let ti = t.index();
-                if !visited[ti] {
-                    visited[ti] = true;
-                    dfs.push((t.0, 0u32));
-                }
-            } else {
-                postorder.push(*node);
-                dfs.pop();
+    let mut block_order: Soa<(u32, u32, u8), A> = Soa::from_elem_in((0u32, 0u32, 0u8), nb, alloc);
+    {
+        let (postorder, post_rank, visited) = block_order.columns_mut();
+        let mut post_len = 0usize;
+        let mut dfs = Vec::with_capacity_in(nb, alloc);
+        let visit_root = |root: usize,
+                          visited: &mut [u8],
+                          postorder: &mut [u32],
+                          post_len: &mut usize,
+                          dfs: &mut Vec<(u32, u32), A>| {
+            if visited[root] != 0 {
+                return;
             }
+            visited[root] = 1;
+            dfs.push((root as u32, 0u32));
+            while let Some((node, next)) = dfs.last_mut() {
+                let b = Block(*node);
+                if let Some(t) = flow.nth_block_succ(b, *next) {
+                    *next += 1;
+                    let ti = t.index();
+                    if visited[ti] == 0 {
+                        visited[ti] = 1;
+                        dfs.push((t.0, 0u32));
+                    }
+                } else {
+                    if let Some(slot) = postorder.get_mut(*post_len) {
+                        *slot = *node;
+                        *post_len += 1;
+                    }
+                    dfs.pop();
+                }
+            }
+        };
+        visit_root(eb, visited, postorder, &mut post_len, &mut dfs);
+        for b in 0..nb {
+            visit_root(b, visited, postorder, &mut post_len, &mut dfs);
         }
-    };
-    visit_root(eb, &mut visited, &mut postorder, &mut dfs);
-    for b in 0..nb {
-        visit_root(b, &mut visited, &mut postorder, &mut dfs);
+        drop(dfs);
+        for (r, &b) in postorder.iter().enumerate() {
+            post_rank[b as usize] = r as u32;
+        }
     }
-    drop(dfs);
-    drop(visited);
-    let mut post_rank = Vec::with_capacity_in(nb, alloc);
-    post_rank.resize(nb, 0u32);
-    for (r, &b) in postorder.iter().enumerate() {
-        post_rank[b as usize] = r as u32;
-    }
+    let (postorder, post_rank, _) = block_order.columns();
 
     let mut worklist = BitWorklist::new_in(nb, alloc);
     let mut live = LiveFacts::empty_in(alloc);
 
     if o > 0 {
+        // Single SoA slab for per-local mapping columns: `(local_to_ol, local_to_dl, has_drop_origin)`.
+        let mut local_state: Soa<(u32, u32, u8), A> =
+            Soa::from_elem_in((u32::MAX, u32::MAX, 0u8), locals, alloc);
+        let (local_to_ol, local_to_dl, has_drop_origin) = local_state.columns_mut();
         // Project liveness to only locals whose types mention at least one origin.
-        let mut local_to_ol = Vec::with_capacity_in(locals, alloc);
-        local_to_ol.resize(locals, u32::MAX);
         let mut ol_count = 0u32;
         for &(l, _) in &flow.local_origins {
             let li = l.index();
@@ -955,23 +962,19 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
             // drop-liveness back from the join block's `Drop(p)`. Solved at block grain over only
             // the locals that both appear in a reachable `Drop` and carry a drop-live origin.
             let split_drop = !flow.local_no_drop_origins.is_empty();
-            let mut has_drop_origin = Vec::with_capacity_in(locals, alloc);
-            has_drop_origin.resize(locals, false);
             for &(l, origin) in &flow.local_origins {
                 if !split_drop || flow.local_no_drop_origins.binary_search(&(l, origin)).is_err() {
-                    has_drop_origin[l.index()] = true;
+                    has_drop_origin[l.index()] = 1;
                 }
             }
 
-            let mut local_to_dl = Vec::with_capacity_in(locals, alloc);
-            local_to_dl.resize(locals, u32::MAX);
             let mut dl_count = 0u32;
             let mut drop_uses: Vec<(Stmt, u32), A> = Vec::new_in(alloc);
             for s in 0..n {
                 let stmt = Stmt(s as u32);
                 if let StmtKind::Drop(p) = flow.stmt(stmt).kind {
                     let l = flow.place(p).local;
-                    if has_drop_origin[l.index()] && init.drop_may_run(flow, stmt, p) {
+                    if has_drop_origin[l.index()] != 0 && init.drop_may_run(flow, stmt, p) {
                         let dli = if local_to_dl[l.index()] == u32::MAX {
                             let idx = dl_count;
                             local_to_dl[l.index()] = idx;
@@ -984,7 +987,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                     }
                 }
             }
-            drop(has_drop_origin);
+            let local_to_dl: &[u32] = local_to_dl;
             let dl = dl_count as usize;
 
             if dl > 0 {
@@ -1035,7 +1038,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         flow,
                         &init,
                         blk,
-                        &local_to_dl,
+                        local_to_dl,
                         &mut cur_init,
                         &mut init_count,
                         &mut mi_row,
@@ -1062,7 +1065,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                             flow,
                             &init,
                             stmt,
-                            &local_to_dl,
+                            local_to_dl,
                             &mut cur_init,
                             &mut init_count,
                             &mut mi_row,
@@ -1238,7 +1241,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         flow,
                         &init,
                         blk,
-                        &local_to_dl,
+                        local_to_dl,
                         &mut cur_init,
                         &mut init_count,
                         &mut mi_row,
@@ -1249,7 +1252,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                             flow,
                             &init,
                             stmt,
-                            &local_to_dl,
+                            local_to_dl,
                             &mut cur_init,
                             &mut init_count,
                             &mut mi_row,
@@ -1819,13 +1822,15 @@ pub fn tier_one<A: Allocator + Copy>(
             let out = Csr::from_iter(o, edges.iter().map(|&(a, b)| (a.index(), b)), alloc);
             // Any origin that can globally reach a placeholder is live at every point; precompute
             // that set once in `O(O + E)` without allocating `O × L` matrices.
-            let mut reaches_placeholder = Vec::with_capacity_in(o, alloc);
-            reaches_placeholder.resize(o, false);
+            // Single SoA slab holds `(visit_epoch, dead_at, reaches_placeholder)` for all `o` origins.
+            let mut origin_state: Soa<(u64, u32, u8), A> =
+                Soa::from_elem_in((0u64, u32::MAX, 0u8), o, alloc);
+            let (visit_epoch, dead_at, reaches_placeholder) = origin_state.columns_mut();
             let mut dfs_stack = Vec::new_in(alloc);
             let mut has_ph = false;
             for (i, &is_ph) in flow.placeholder.iter().enumerate() {
                 if is_ph {
-                    reaches_placeholder[i] = true;
+                    reaches_placeholder[i] = 1;
                     dfs_stack.push(Origin(i as u32));
                     has_ph = true;
                 }
@@ -1834,8 +1839,8 @@ pub fn tier_one<A: Allocator + Copy>(
                 let inc = Csr::from_iter(o, edges.iter().map(|&(a, b)| (b.index(), a)), alloc);
                 while let Some(u) = dfs_stack.pop() {
                     for &v in inc.row(u.index()) {
-                        if !reaches_placeholder[v.index()] {
-                            reaches_placeholder[v.index()] = true;
+                        if reaches_placeholder[v.index()] == 0 {
+                            reaches_placeholder[v.index()] = 1;
                             dfs_stack.push(v);
                         }
                     }
@@ -1843,8 +1848,6 @@ pub fn tier_one<A: Allocator + Copy>(
             }
             drop(edges);
 
-            let mut visit_epoch = Vec::with_capacity_in(o, alloc);
-            visit_epoch.resize(o, 0u64);
             let mut epoch = 0u64;
             let mut visited_buf = Vec::new_in(alloc);
             let mut long_loans: Vec<(usize, Loan), A> = Vec::new_in(alloc);
@@ -1854,7 +1857,7 @@ pub fn tier_one<A: Allocator + Copy>(
             for (i, row) in flow.loans.iter().enumerate() {
                 let loan = Loan(i as u32);
                 let orig = row.origin;
-                if !reaches_placeholder[orig.index()] {
+                if reaches_placeholder[orig.index()] == 0 {
                     epoch += 1;
                     visited_buf.clear();
                     dfs_stack.clear();
@@ -1927,8 +1930,6 @@ pub fn tier_one<A: Allocator + Copy>(
                     Csr::from_iter(flow.locals as usize, long_loans.iter().copied(), alloc);
                 // Per-statement forward DFS with `dead_at[v] == s` memoization: each origin is
                 // visited at most once per conflicting statement, with zero `O × L` bitset.
-                let mut dead_at = Vec::with_capacity_in(o, alloc);
-                dead_at.resize(o, u32::MAX);
 
                 for s in 0..flow.stmts.len() {
                     let su = s as u32;
@@ -1946,7 +1947,7 @@ pub fn tier_one<A: Allocator + Copy>(
                             }
                             let orig = flow.loan(loan).origin;
                             let oi = orig.index();
-                            if reaches_placeholder[oi] || facts.is_live(flow, p, orig) {
+                            if reaches_placeholder[oi] != 0 || facts.is_live(flow, p, orig) {
                                 refused = true;
                                 return;
                             }
@@ -2017,12 +2018,8 @@ pub fn tier_one<A: Allocator + Copy>(
             let known_out = (plant != Plant::KnownIgnored && !flow.known.is_empty()).then(|| {
                 Csr::from_iter(o, flow.known.iter().map(|&(a, b)| (a.index(), b)), alloc)
             });
-            let mut seen_reach = Vec::with_capacity_in(o, alloc);
-            seen_reach.resize(o, u32::MAX);
-            let mut seen_known = Vec::with_capacity_in(o, alloc);
-            if known_out.is_some() {
-                seen_known.resize(o, u32::MAX);
-            }
+            let mut ph_seen: Soa<(u32, u32), A> = Soa::from_elem_in((u32::MAX, u32::MAX), o, alloc);
+            let (seen_reach, seen_known) = ph_seen.columns_mut();
             let mut stack = Vec::with_capacity_in(o, alloc);
             let mut reached_ph = Vec::with_capacity_in(placeholders.len(), alloc);
             for (epoch, &from) in placeholders.iter().enumerate() {

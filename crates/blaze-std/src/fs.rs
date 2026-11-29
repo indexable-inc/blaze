@@ -1341,6 +1341,7 @@ fn within(
 }
 
 /// The driver's whole file tree, from [`Io::fs`].
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Fs {
     io: Io,

@@ -174,10 +174,19 @@ pub(crate) enum Chosen {
     Phases(PhasesWhy),
 }
 
-/// The kinds the `Ready` edit path runs (engine_ready_check.rs: one `TaskKind` each). An
-/// entering task of any other kind (a signature, a crate's scope, an impl bucket, a build script)
-/// is refused by [`admit`] until its stage is ported.
-pub(crate) const READY_KINDS: [blaze_drive::Kind; 4] = [blaze_drive::Kind::FileItems, blaze_drive::Kind::Given, blaze_drive::Kind::Lint, blaze_drive::Kind::BodyCheck];
+/// The kinds the `Ready` edit path runs (engine_ready_check.rs: one `TaskKind` each).
+/// Editing a function signature or impl header enters `FileItems -> Signature/ImplBucket ->
+/// affected BodyChecks (+ Lint)` directly on the fast `Ready` path without falling back to the
+/// full phase path; an entering task of any other kind (e.g. `CrateScope`, `Script`, `MacroModule`)
+/// is refused by [`admit`].
+pub(crate) const READY_KINDS: [blaze_drive::Kind; 6] = [
+    blaze_drive::Kind::FileItems,
+    blaze_drive::Kind::Given,
+    blaze_drive::Kind::Signature,
+    blaze_drive::Kind::ImplBucket,
+    blaze_drive::Kind::Lint,
+    blaze_drive::Kind::BodyCheck,
+];
 
 /// Why `--driver=ready` cannot serve this request: the flag asked for a driver that cannot, so
 /// the request stops and says why (rule 3: the other driver is never run in its place; rule
@@ -223,7 +232,7 @@ impl core::fmt::Display for ReadyRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ReadyRefused::Root(why) => write!(f, "--driver=ready cannot serve this request: {} (engine_ready_edit.rs `choose`)", why.words()),
-            ReadyRefused::Kind { name } => write!(f, "--driver=ready cannot serve this request: the edit enters {name}, a {} task, and the ready path runs only FileItems, Given, Lint and BodyCheck tasks yet (engine_ready_edit.rs `admit`)", name.kind.name()),
+            ReadyRefused::Kind { name } => write!(f, "--driver=ready cannot serve this request: the edit enters {name}, a {} task, and the ready path runs only FileItems, Given, Signature, ImplBucket, Lint and BodyCheck tasks yet (engine_ready_edit.rs `admit`)", name.kind.name()),
             ReadyRefused::Unsorted { at } => write!(f, "the entering names are not sorted and each once at {at} (engine_ready_edit.rs `admit`)"),
             ReadyRefused::NoRow { name } => write!(f, "--driver=ready cannot serve this request: the stored answer holds no row of {name}, which the ready setup reads in place of the units stage (engine_check.rs `ready_setup`)"),
             ReadyRefused::Graph(why) => write!(f, "--driver=ready cannot serve this request: {why} (engine_check.rs `ready_setup`)"),
@@ -325,8 +334,13 @@ pub(crate) enum StoredBase {
     /// This checkout's own answer, written under other tools (engine_answer.rs
     /// `Pointer::certifies_under`).
     ToolsMoved,
-    /// Another checkout's answer, the home's latest (engine_answer.rs `LATEST_ROOT`).
+    /// Another checkout's whole-workspace answer under today's tools, fully swept against this
+    /// checkout (`marked == None`), eligible for zero-phase certificate adoption (0 files differ)
+    /// and `Ready` edit admission (`k` files differ).
     OtherCheckout,
+    /// A whole-workspace answer being narrowed into a scoped check (`-p`/`--bin`), routed through
+    /// the phase path so out-of-scope rows and findings are dropped cleanly.
+    ScopedNarrow,
 }
 
 impl PhasesWhy {
@@ -379,9 +393,9 @@ pub(crate) fn choose(driver: Driver, root: Option<&blaze_engine::pages::Root<'_>
     };
     let Some(root) = root else { return refuse(PhasesWhy::NoAnswer) };
     match base {
-        StoredBase::Own => {}
+        StoredBase::Own | StoredBase::OtherCheckout => {}
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
-        StoredBase::OtherCheckout => return refuse(PhasesWhy::OtherCheckout),
+        StoredBase::ScopedNarrow => return refuse(PhasesWhy::OtherCheckout),
     }
     if !root.owed_tasks.is_empty() || !root.owed_cells.is_empty() {
         return refuse(PhasesWhy::Owed { tasks: root.owed_tasks.len(), cells: root.owed_cells.len() });
@@ -425,7 +439,7 @@ pub(crate) fn wakes_script(
             continue;
         }
         let now = [(crate::engine_tasks::WHOLE, *answer)];
-        if let Some(row) = page_for(stored, name, blaze_engine::Ask::Row)?.and_then(|page| page.row(name)) {
+        if let Some(row) = row_for(stored, name)? {
             moved_cells(name, row.defines(), &now, &mut moved);
         } else {
             moved_cells(name, core::iter::empty(), &now, &mut moved);
@@ -434,7 +448,7 @@ pub(crate) fn wakes_script(
     for &file in stored.root.files.keys() {
         if file.kind == blaze_drive::Kind::Given
             && given_planned.binary_search_by_key(&file, |(one, _, _)| one.name).is_err()
-            && let Some(row) = page_for(stored, file, blaze_engine::Ask::Row)?.and_then(|page| page.row(file))
+            && let Some(row) = row_for(stored, file)?
         {
             moved_cells(file, row.defines(), &[], &mut moved);
         }
@@ -448,7 +462,13 @@ pub(crate) fn wakes_script(
         let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&item.id), blaze_engine::Ask::Readers)? else {
             continue;
         };
-        scripts.extend(page.readers(&item.id).filter(|name| name.kind == blaze_drive::Kind::Script));
+        stored
+            .for_each_reader_on(page, &item.id, |name| {
+                if name.kind == blaze_drive::Kind::Script {
+                    scripts.push(name);
+                }
+            })
+            .map_err(crate::engine_answer::page_error)?;
     }
     if scripts.is_empty() {
         return Ok(false);
@@ -456,15 +476,26 @@ pub(crate) fn wakes_script(
     scripts.sort_unstable();
     scripts.dedup();
     for &script in scripts.iter() {
-        let Some(row) = page_for(stored, script, blaze_engine::Ask::Row)?.and_then(|page| page.row(script)) else {
+        let Some(row) = row_for(stored, script)? else {
             continue;
         };
-        for (read, digest) in row.reads() {
-            if let Ok(at) = moved.binary_search_by(|one| one.id.cmp(&read))
-                && let Some(entry) = moved.get(at)
-                && entry.now != digest
-            {
-                return Ok(true);
+        if row.is_gen_reads() {
+            let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else {
+                continue;
+            };
+            for read in row.gen_reads_with_tasks(tasks) {
+                if moved.binary_search_by(|one| one.id.cmp(&read)).is_ok() {
+                    return Ok(true);
+                }
+            }
+        } else {
+            for (read, digest) in row.reads() {
+                if let Ok(at) = moved.binary_search_by(|one| one.id.cmp(&read))
+                    && let Some(entry) = moved.get(at)
+                    && entry.now != digest
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -515,12 +546,24 @@ pub(crate) enum Woken {
     Reader,
 }
 
-/// A cell the edit moved: its digest in the stored answer and today ([`ABSENT`] for none).
+/// A cell the edit moved: its digest in the stored answer and today ([`ABSENT`] for none),
+/// plus an optional 128-bit `ModBloom` change mask (`None`: unmasked full wake).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Moved {
     pub(crate) id: CellId,
     pub(crate) was: ContentId,
     pub(crate) now: ContentId,
+    pub(crate) mask: Option<u128>,
+}
+
+impl Moved {
+    #[inline]
+    pub(crate) fn delta(&self) -> blaze_engine::CellDelta {
+        match self.mask {
+            Some(bits) => blaze_engine::CellDelta::masked(self.id, bits),
+            None => blaze_engine::CellDelta::all(self.id),
+        }
+    }
 }
 
 /// The page that holds `name`'s row, cells and reader lists, read in place (never a header
@@ -532,6 +575,14 @@ pub(crate) fn page<'s, 'a>(stored: &'s Stored<'a>, name: Name) -> Result<Option<
 /// [`page`] asked for `ask`'s purpose (engine_answer.rs `AskedByKind` tells asks by it).
 pub(crate) fn page_for<'s, 'a>(stored: &'s Stored<'a>, name: Name, ask: blaze_engine::Ask) -> Result<Option<&'s VerifiedPage<'a>>, CliError> {
     stored.named_page(name, ask).map_err(crate::engine_answer::page_error)
+}
+
+/// `name`'s stored row from its content page, routing compact `BEP7` pages through `TaskTable`.
+pub(crate) fn row_for<'a>(stored: &Stored<'a>, name: Name) -> Result<Option<blaze_engine::pages::StoredRow<'a>>, CliError> {
+    let Some(page) = page_for(stored, name, blaze_engine::Ask::Row)? else {
+        return Ok(None);
+    };
+    stored.row_on(page, name).map_err(crate::engine_answer::page_error)
 }
 
 /// Step 1: `file`'s cells that moved, `stored` its stored row's defines and `today` the ones its
@@ -562,7 +613,7 @@ pub(crate) fn moved_cells(file: Name, stored: impl Iterator<Item = (Cell, Conten
             }
         };
         if was != now {
-            into.push(Moved { id: CellId { of: file, cell }, was, now });
+            into.push(Moved { id: CellId { of: file, cell }, was, now, mask: None });
         }
     }
 }
@@ -633,13 +684,14 @@ pub(crate) fn readers(stored: &Stored<'_>, moved: &[Moved], woken: &mut SVec<'_,
     let mut count = ReaderCount::default();
     for moved in moved {
         let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&moved.id), blaze_engine::Ask::Readers)? else { continue };
-        let readers = page.readers(&moved.id);
-        count.entries += readers.len();
-        if readers.len() > count.largest {
-            count.largest = readers.len();
+        let entries = stored
+            .for_each_woken_reader_on(page, moved.delta(), |name| woken.push((name, Woken::Reader)))
+            .map_err(crate::engine_answer::page_error)?;
+        count.entries += entries;
+        if entries > count.largest {
+            count.largest = entries;
             count.largest_at = Some(moved.id);
         }
-        woken.extend(readers.map(|name| (name, Woken::Reader)));
     }
     woken.sort_unstable();
     woken.dedup_by_key(|(name, _)| *name);
@@ -698,7 +750,7 @@ pub(crate) fn wake<'a>(
         // any woken `Script` task is refused by `admit` with `PhasesWhy::ScriptRead`).
         if file.kind == blaze_drive::Kind::Given {
             if group.is_empty() {
-                if let Some(row) = page_for(stored, file, blaze_engine::Ask::Row)?.and_then(|page| page.row(file)) {
+                if let Some(row) = row_for(stored, file)? {
                     moved_cells(file, row.defines(), &[], &mut moved);
                 }
                 continue;
@@ -713,7 +765,7 @@ pub(crate) fn wake<'a>(
                     what: "a moved `Given` task with no planned checkout read answer (engine_ready_edit.rs `wake`)",
                 })?;
             let now = [(crate::engine_tasks::WHOLE, answer)];
-            if let Some(row) = page_for(stored, file, blaze_engine::Ask::Row)?.and_then(|page| page.row(file)) {
+            if let Some(row) = row_for(stored, file)? {
                 moved_cells(file, row.defines(), &now, &mut moved);
             } else {
                 moved_cells(file, core::iter::empty(), &now, &mut moved);
@@ -733,10 +785,10 @@ pub(crate) fn wake<'a>(
         let task = blaze_engine::Task { planned: *planned, key: tools.key(file, &planned.source) };
         let today = crate::engine_tasks::Tasks { outlined }.outline(&task, alloc);
         let row_page = page_for(stored, file, blaze_engine::Ask::Row)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose outline row's page the stored answer does not hold (engine_ready_edit.rs `wake`)" })?;
-        let row = row_page.row(file).ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file with no outline row in the stored answer (engine_ready_edit.rs `wake`)" })?;
+        let row = stored.row_on(row_page, file).map_err(crate::engine_answer::page_error)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file with no outline row in the stored answer (engine_ready_edit.rs `wake`)" })?;
         // 2. Its cells and its parts against the stored row's and record's.
         moved_cells(file, row.defines(), &today.defines, &mut moved);
-        let record_key = row_page.record(file).ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
+        let record_key = stored.record_on(row_page, file).map_err(crate::engine_answer::page_error)?.ok_or(EngineCheckError::ReadyHost { task: file, what: "an edited file whose stored outline row names no record (engine_ready_edit.rs `wake`)" })?;
         let held = store.get(cx, record_key)?.ok_or(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { name: file, key: record_key }))?;
         let old = crate::engine_store::outline_from(file, record_key, held.bytes, alloc).map_err(EngineCheckError::OutlineBack)?;
         let new_parts: &[Part] = match &outlined[at].made {
@@ -800,7 +852,7 @@ pub(crate) fn entering_tasks<'a>(
         if tasks[..edited].binary_search_by_key(&name, |task| task.planned.name).is_ok() {
             continue;
         }
-        let Some(row) = page_for(stored, name, blaze_engine::Ask::Row)?.and_then(|page| page.row(name)) else { continue };
+        let Some(row) = row_for(stored, name)? else { continue };
         let facts = row.facts;
         if facts.inline || files.iter().any(|(file, _)| *file == facts.file) {
             continue;
@@ -829,7 +881,7 @@ pub(crate) struct Forward {
 pub(crate) fn forward(stored: &Stored<'_>, moved: &[Moved], woken: &[(Name, Woken)], entering: &mut SVec<'_, (Name, Woken)>, mut each_read: impl FnMut(CellId)) -> Result<Forward, CliError> {
     let mut count = Forward::default();
     for &(name, why) in woken {
-        let Some(row) = page_for(stored, name, blaze_engine::Ask::Row)?.and_then(|page| page.row(name)) else {
+        let Some(row) = row_for(stored, name)? else {
             count.no_row += 1;
             if why == Woken::Keyed {
                 entering.push((name, why));
@@ -837,12 +889,25 @@ pub(crate) fn forward(stored: &Stored<'_>, moved: &[Moved], woken: &[(Name, Woke
             continue;
         };
         let mut enters = why == Woken::Keyed;
-        for (read, digest) in row.reads() {
-            count.scanned += 1;
-            each_read(read);
-            if let Ok(at) = moved.binary_search_by(|moved| moved.id.cmp(&read)) {
-                count.on_moved += 1;
-                enters |= moved[at].now != digest;
+        if row.is_gen_reads() {
+            if let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? {
+                for read in row.gen_reads_with_tasks(tasks) {
+                    count.scanned += 1;
+                    each_read(read);
+                    if moved.binary_search_by(|moved| moved.id.cmp(&read)).is_ok() {
+                        count.on_moved += 1;
+                        enters = true;
+                    }
+                }
+            }
+        } else {
+            for (read, digest) in row.reads() {
+                count.scanned += 1;
+                each_read(read);
+                if let Ok(at) = moved.binary_search_by(|moved| moved.id.cmp(&read)) {
+                    count.on_moved += 1;
+                    enters |= moved[at].now != digest;
+                }
             }
         }
         if enters {
@@ -850,4 +915,29 @@ pub(crate) fn forward(stored: &Stored<'_>, moved: &[Moved], woken: &[(Name, Woke
         }
     }
     Ok(count)
+}
+
+/// Second-wave forward wake from cells moved by freshly executed `Signature` / `ImplBucket`
+/// tasks: collects readers of `moved` (sorted by `CellId`), filters by each reader's stored read
+/// list ([`forward`]), and returns the deduplicated sorted entering reader names.
+pub(crate) fn wake_from_moved<'a>(
+    stored: &Stored<'_>,
+    moved: &[Moved],
+    alloc: blaze_own::SharedAlloc<'a>,
+) -> Result<SVec<'a, Name>, CliError> {
+    if moved.is_empty() {
+        return Ok(SVec::new_in(alloc));
+    }
+    let mut woken: SVec<'a, (Name, Woken)> = SVec::new_in(alloc);
+    let _ = readers(stored, moved, &mut woken)?;
+    if woken.is_empty() {
+        return Ok(SVec::new_in(alloc));
+    }
+    let mut entering: SVec<'a, (Name, Woken)> = SVec::new_in(alloc);
+    let _ = forward(stored, moved, &woken, &mut entering, |_| {})?;
+    let mut names: SVec<'a, Name> = SVec::with_capacity_in(entering.len(), alloc);
+    names.extend(entering.iter().map(|(name, _)| *name));
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }

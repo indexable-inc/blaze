@@ -11,8 +11,13 @@
 //!   `blaze-machine` as [`LoweringMode::MachineCoroutine`].
 //!
 //! Policy checking ([`check_syscall_policy`]) enforces `required ⊆ allowed` at call sites and
-//! sandbox boundaries, and `#![blaze::sans_io]` checking ([`check_sans_io`]) proves a pure state
-//! core exercises zero kernel authority and neither blocks nor suspends.
+//! sandbox boundaries, `#![blaze::sans_io]` checking ([`check_sans_io`]) proves a pure state
+//! core exercises zero kernel authority and neither blocks nor suspends, and async-signal-safety
+//! checking ([`check_async_signal_safe`]) enforces that signal handlers and post-`fork()`
+//! `pre_exec` hooks never allocate, block, suspend, or step outside
+//! [`SyscallSet::ASYNC_SIGNAL_SAFE`].
+
+#![blaze::sans_io]
 
 use core::fmt;
 
@@ -51,6 +56,18 @@ impl SyscallSet {
     pub const SUSPENDING: SyscallSet = SyscallSet(0b1111_0000);
     /// Every kernel authority domain (bits `0..=7`).
     pub const ALL: SyscallSet = SyscallSet(0b1111_1111);
+    /// Kernel authority domains guaranteed async-signal-safe (safe inside POSIX signal handlers
+    /// and post-`fork()` / `pre_exec` hooks before `execve`).
+    ///
+    /// Every bit of [`SyscallSet`] represents a coarse higher-level kernel authority domain
+    /// (`CLOCK`, `RNG`, `VM`, `STAT`, `FS`, `NET`, `PROC`, `SYNC`) rather than individual raw
+    /// POSIX async-signal-safe primitives (`_exit`, `dup2`, `close`, `write`), and the suspending
+    /// domains (`FS`, `NET`, `PROC`, `SYNC`) additionally imply [`EffectSet::SUSPEND`] and cover
+    /// non-signal-safe operations (`flock`, `getdents64`, `posix_spawn`, `futex`/`ulock`).
+    /// Consequently, no coarse [`SyscallSet`] domain is permitted inside an async-signal-safe
+    /// context (`SyscallSet::EMPTY`); only pure computation and audited raw async-signal-safe
+    /// primitives carrying `SyscallSet::EMPTY` pass.
+    pub const ASYNC_SIGNAL_SAFE: SyscallSet = SyscallSet::EMPTY;
 
     /// Constructs a [`SyscallSet`] from its raw 8-bit mask.
     #[inline]
@@ -141,6 +158,17 @@ impl SyscallSet {
     pub const fn is_sans_io_clean(effects: EffectSet, syscalls: SyscallSet) -> bool {
         syscalls.is_empty() && !effects.contains(EffectSet::BLOCK) && !effects.contains(EffectSet::SUSPEND)
     }
+
+    /// Returns `true` iff a function with `effects` and `syscalls` is async-signal-safe:
+    /// no allocation, no blocking, no suspension, and all syscalls within
+    /// [`Self::ASYNC_SIGNAL_SAFE`].
+    #[inline]
+    pub const fn is_async_signal_safe(effects: EffectSet, syscalls: SyscallSet) -> bool {
+        !effects.contains(EffectSet::ALLOC)
+            && !effects.contains(EffectSet::BLOCK)
+            && !effects.contains(EffectSet::SUSPEND)
+            && syscalls.is_subset_of(Self::ASYNC_SIGNAL_SAFE)
+    }
 }
 
 /// Ordered `(domain, canonical_name)` table used by [`fmt::Display`].
@@ -227,5 +255,226 @@ pub const fn check_sans_io(effects: EffectSet, syscalls: SyscallSet) -> Result<(
         Ok(())
     } else {
         Err(SyscallPolicyError::SansIoViolation { effects, syscalls })
+    }
+}
+
+/// Returns `true` iff `(effects, syscalls)` is async-signal-safe (valid inside POSIX signal
+/// handlers and post-`fork()` `pre_exec` hooks).
+#[inline]
+pub const fn is_async_signal_safe(effects: EffectSet, syscalls: SyscallSet) -> bool {
+    SyscallSet::is_async_signal_safe(effects, syscalls)
+}
+
+/// Errors produced by async-signal-safety / `pre_exec` effect and syscall checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AsyncSignalSafetyError {
+    /// Body may allocate (`EffectSet::ALLOC`), which can deadlock on allocator locks inside a
+    /// signal handler or post-`fork()` `pre_exec` hook.
+    AllocNotSignalSafe,
+    /// Body may block (`EffectSet::BLOCK`), which can deadlock on mutex/futex locks held by
+    /// another thread across `fork()` or interrupted by a signal.
+    BlockNotSignalSafe,
+    /// Body may suspend (`EffectSet::SUSPEND`), which requires a runtime coroutine driver
+    /// unavailable in a signal handler or post-`fork()` `pre_exec` hook.
+    SuspendNotSignalSafe,
+    /// Body exercises kernel syscall authority outside [`SyscallSet::ASYNC_SIGNAL_SAFE`].
+    DisallowedSyscalls { disallowed: SyscallSet },
+}
+
+impl fmt::Display for AsyncSignalSafetyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            AsyncSignalSafetyError::AllocNotSignalSafe => f.write_str(
+                "async-signal-safety violation: `alloc` may deadlock on allocator locks inside a signal handler or `pre_exec` hook",
+            ),
+            AsyncSignalSafetyError::BlockNotSignalSafe => f.write_str(
+                "async-signal-safety violation: `block` may deadlock on locks held across `fork()` or interrupted by a signal",
+            ),
+            AsyncSignalSafetyError::SuspendNotSignalSafe => f.write_str(
+                "async-signal-safety violation: `suspend` requires a runtime coroutine driver unavailable in a signal handler or `pre_exec` hook",
+            ),
+            AsyncSignalSafetyError::DisallowedSyscalls { disallowed } => write!(
+                f,
+                "async-signal-safety violation: syscall authority {disallowed} is outside async-signal-safe policy {}",
+                SyscallSet::ASYNC_SIGNAL_SAFE
+            ),
+        }
+    }
+}
+
+impl core::error::Error for AsyncSignalSafetyError {}
+
+/// Enforces async-signal-safety for signal handlers and post-`fork()` `pre_exec` hooks:
+///
+/// - Rejects [`EffectSet::ALLOC`] (allocator locks deadlock across `fork()` / signal entry).
+/// - Rejects [`EffectSet::BLOCK`] and [`EffectSet::SUSPEND`] (blocking/mutex locks and runtime
+///   coroutine suspension deadlock across `fork()` / signal entry).
+/// - Rejects any syscall bit outside [`SyscallSet::ASYNC_SIGNAL_SAFE`].
+#[inline]
+pub const fn check_async_signal_safe(
+    effects: EffectSet,
+    syscalls: SyscallSet,
+) -> Result<(), AsyncSignalSafetyError> {
+    if effects.contains(EffectSet::ALLOC) {
+        return Err(AsyncSignalSafetyError::AllocNotSignalSafe);
+    }
+    if effects.contains(EffectSet::BLOCK) {
+        return Err(AsyncSignalSafetyError::BlockNotSignalSafe);
+    }
+    if effects.contains(EffectSet::SUSPEND) {
+        return Err(AsyncSignalSafetyError::SuspendNotSignalSafe);
+    }
+    let disallowed = syscalls.difference(SyscallSet::ASYNC_SIGNAL_SAFE);
+    if !disallowed.is_empty() {
+        return Err(AsyncSignalSafetyError::DisallowedSyscalls { disallowed });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_DOMAINS: [SyscallSet; 8] = [
+        SyscallSet::CLOCK,
+        SyscallSet::RNG,
+        SyscallSet::VM,
+        SyscallSet::STAT,
+        SyscallSet::FS,
+        SyscallSet::NET,
+        SyscallSet::PROC,
+        SyscallSet::SYNC,
+    ];
+
+    #[test]
+    fn async_signal_safe_mask_excludes_all_coarse_domains() {
+        assert_eq!(SyscallSet::ASYNC_SIGNAL_SAFE, SyscallSet::EMPTY);
+        assert!(SyscallSet::ASYNC_SIGNAL_SAFE.is_subset_of(SyscallSet::TAIL_RESUMPTIVE));
+        assert!(!SyscallSet::ASYNC_SIGNAL_SAFE.requires_suspend());
+    }
+
+    #[test]
+    fn check_async_signal_safe_accepts_pure_panicking_and_diverging_bodies() {
+        let allowed_effects = [
+            EffectSet::PURE,
+            EffectSet::PANIC,
+            EffectSet::DIVERGE,
+            EffectSet::PANIC.union(EffectSet::DIVERGE),
+        ];
+        for effects in allowed_effects {
+            assert!(is_async_signal_safe(effects, SyscallSet::EMPTY));
+            assert!(SyscallSet::is_async_signal_safe(effects, SyscallSet::ASYNC_SIGNAL_SAFE));
+            assert_eq!(check_async_signal_safe(effects, SyscallSet::EMPTY), Ok(()));
+            assert_eq!(check_async_signal_safe(effects, SyscallSet::ASYNC_SIGNAL_SAFE), Ok(()));
+        }
+    }
+
+    #[test]
+    fn check_async_signal_safe_rejects_alloc_block_suspend_and_disallowed_syscalls() {
+        // ALLOC is rejected alone and alongside pure/panicking/diverging effects.
+        for effects in [
+            EffectSet::ALLOC,
+            EffectSet::ALLOC.union(EffectSet::PANIC),
+            EffectSet::ALLOC.union(EffectSet::DIVERGE),
+            EffectSet::ALLOC.union(EffectSet::BLOCK),
+            EffectSet::ALL,
+        ] {
+            assert!(!is_async_signal_safe(effects, SyscallSet::EMPTY));
+            assert_eq!(
+                check_async_signal_safe(effects, SyscallSet::EMPTY),
+                Err(AsyncSignalSafetyError::AllocNotSignalSafe)
+            );
+        }
+
+        // BLOCK is rejected when ALLOC is absent.
+        for effects in [
+            EffectSet::BLOCK,
+            EffectSet::BLOCK.union(EffectSet::PANIC),
+            EffectSet::BLOCK.union(EffectSet::DIVERGE),
+            EffectSet::BLOCK.union(EffectSet::SUSPEND),
+        ] {
+            assert!(!is_async_signal_safe(effects, SyscallSet::EMPTY));
+            assert_eq!(
+                check_async_signal_safe(effects, SyscallSet::EMPTY),
+                Err(AsyncSignalSafetyError::BlockNotSignalSafe)
+            );
+        }
+
+        // SUSPEND is rejected when ALLOC and BLOCK are absent.
+        for effects in [
+            EffectSet::SUSPEND,
+            EffectSet::SUSPEND.union(EffectSet::PANIC),
+            EffectSet::SUSPEND.union(EffectSet::DIVERGE),
+        ] {
+            assert!(!is_async_signal_safe(effects, SyscallSet::EMPTY));
+            assert_eq!(
+                check_async_signal_safe(effects, SyscallSet::EMPTY),
+                Err(AsyncSignalSafetyError::SuspendNotSignalSafe)
+            );
+        }
+
+        // Every coarse syscall domain and composite mask outside ASYNC_SIGNAL_SAFE is rejected
+        // with the exact disallowed bitset.
+        for domain in ALL_DOMAINS {
+            let expected = domain.difference(SyscallSet::ASYNC_SIGNAL_SAFE);
+            assert!(!expected.is_empty());
+            assert!(!is_async_signal_safe(EffectSet::PURE, domain));
+            assert_eq!(
+                check_async_signal_safe(EffectSet::PURE, domain),
+                Err(AsyncSignalSafetyError::DisallowedSyscalls { disallowed: expected })
+            );
+        }
+        for mask in [
+            SyscallSet::TAIL_RESUMPTIVE,
+            SyscallSet::SUSPENDING,
+            SyscallSet::FS.union(SyscallSet::PROC),
+            SyscallSet::ALL,
+        ] {
+            let expected = mask.difference(SyscallSet::ASYNC_SIGNAL_SAFE);
+            assert_eq!(
+                check_async_signal_safe(EffectSet::DIVERGE, mask),
+                Err(AsyncSignalSafetyError::DisallowedSyscalls { disallowed: expected })
+            );
+        }
+    }
+
+    #[test]
+    fn check_async_signal_safe_exhaustive_oracle_over_all_effects_and_syscalls() {
+        for eff_bits in 0u8..=31 {
+            let effects = EffectSet::from_bits(eff_bits);
+            for sys_bits in 0u8..=u8::MAX {
+                let syscalls = SyscallSet::from_bits(sys_bits);
+                let expected_ok = !effects.contains(EffectSet::ALLOC)
+                    && !effects.contains(EffectSet::BLOCK)
+                    && !effects.contains(EffectSet::SUSPEND)
+                    && syscalls.is_subset_of(SyscallSet::ASYNC_SIGNAL_SAFE);
+                assert_eq!(is_async_signal_safe(effects, syscalls), expected_ok);
+                assert_eq!(check_async_signal_safe(effects, syscalls).is_ok(), expected_ok);
+            }
+        }
+    }
+
+    #[test]
+    fn async_signal_safety_error_display_names_the_violation() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut buf = blaze_own::String::new_in(alloc);
+
+        let cases = [
+            (AsyncSignalSafetyError::AllocNotSignalSafe, "alloc"),
+            (AsyncSignalSafetyError::BlockNotSignalSafe, "block"),
+            (AsyncSignalSafetyError::SuspendNotSignalSafe, "suspend"),
+            (
+                AsyncSignalSafetyError::DisallowedSyscalls { disallowed: SyscallSet::FS.union(SyscallSet::PROC) },
+                "fs, proc",
+            ),
+        ];
+        for (err, needle) in cases {
+            buf.clear();
+            let write_res = core::fmt::write(&mut buf, format_args!("{err}"));
+            assert!(write_res.is_ok());
+            assert!(buf.as_str().contains("async-signal-safety"));
+            assert!(buf.as_str().contains(needle));
+        }
     }
 }

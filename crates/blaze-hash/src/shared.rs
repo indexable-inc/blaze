@@ -470,6 +470,35 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         shard_len >= total_cap.div_ceil(SHARDS)
     }
 
+    #[inline]
+    fn shard_at_cap(&self, shard: &Shard<K, V, A, L>, total_cap: usize) -> bool {
+        if total_cap == 0 {
+            return true;
+        }
+        let shard_cap = total_cap / SHARDS;
+        if shard_cap > 0 {
+            shard.len.0.load(Ordering::Relaxed) >= shard_cap
+        } else {
+            self.len() >= total_cap
+        }
+    }
+
+    /// Returns `true` when inserting `key` would exceed `total_cap`: checks `key`'s shard against
+    /// `total_cap / SHARDS` in O(1) when `total_cap >= SHARDS`, checks [`Map::len`] against
+    /// `total_cap` when `0 < total_cap < SHARDS`, and always returns `true` when `total_cap == 0`.
+    #[inline]
+    pub fn is_at_cap<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        if total_cap == 0 {
+            return true;
+        }
+        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let idx = usize::try_from(hash >> (u64::BITS - SHARDS.trailing_zeros())).unwrap_or(0);
+        self.shards.get(idx).is_none_or(|shard| self.shard_at_cap(shard, total_cap))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -530,6 +559,23 @@ impl<V: fmt::Debug> fmt::Debug for OccupiedError<'_, V> {
     }
 }
 
+/// Why [`Pinned::insert_if_under_cap`] did not insert a new entry.
+pub enum InsertCapped<'g, V> {
+    /// The key was already held: its current value and the value not put.
+    Occupied(OccupiedError<'g, V>),
+    /// The table reached `total_cap` before inserting: the value not put.
+    Full(V),
+}
+
+impl<V: fmt::Debug> fmt::Debug for InsertCapped<'_, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InsertCapped::Occupied(err) => f.debug_tuple("Occupied").field(err).finish(),
+            InsertCapped::Full(val) => f.debug_tuple("Full").field(val).finish(),
+        }
+    }
+}
+
 impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
     pub fn len(&self) -> usize {
         self.map.len()
@@ -548,6 +594,15 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
         S: KeyHash<Q>,
     {
         self.map.shard_len_exceeds(key, total_cap)
+    }
+
+    /// Cap check matching [`Pinned::insert_if_under_cap`] ([`Map::is_at_cap`]).
+    #[inline]
+    pub fn is_at_cap<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.map.is_at_cap(key, total_cap)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -726,6 +781,8 @@ enum Wrote<'g, K, V> {
     Replaced(&'g Entry<K, V>),
     /// The key was held and kept: its entry, and the value not put.
     Kept(&'g Entry<K, V>, V),
+    /// The table's cap was reached before inserting: the value not put.
+    Full(V),
 }
 
 impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: Allocator + Clone + Send + Sync + 'static, L: ShardLock>
@@ -735,7 +792,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     pub fn insert(&self, key: K, value: V) -> Option<&V> {
         match self.write(key, value, Held::Replace, NoPlant) {
             Wrote::Replaced(old) => Some(&old.value),
-            Wrote::Inserted(_) | Wrote::Kept(..) => None,
+            Wrote::Inserted(_) | Wrote::Kept(..) | Wrote::Full(_) => None,
         }
     }
 
@@ -744,7 +801,38 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         match self.write(key, value, Held::Keep, NoPlant) {
             Wrote::Inserted(entry) => Ok(&entry.value),
             Wrote::Kept(entry, not_inserted) => Err(OccupiedError { current: &entry.value, not_inserted }),
-            Wrote::Replaced(_) => unreachable!("a write that keeps what is held replaced it"),
+            Wrote::Replaced(_) | Wrote::Full(_) => unreachable!("an uncapped write that keeps what is held cannot replace or hit a cap"),
+        }
+    }
+
+    /// Puts `value` for `key` unless `key` is already held or the table is at `total_cap`.
+    ///
+    /// When `total_cap >= SHARDS`, each shard enforces `total_cap / SHARDS` atomically under
+    /// its own writer lock in O(1) (zero cross-shard contention), bounding total entries to
+    /// `<= total_cap`. When `0 < total_cap < SHARDS`, checks [`Map::len`] against `total_cap`.
+    /// Existing keys always return [`InsertCapped::Occupied`], even at cap.
+    pub fn insert_if_under_cap(&self, key: K, value: V, total_cap: usize) -> Result<&V, InsertCapped<'_, V>> {
+        let hash = self.hash_of::<K>(&key);
+        let shard = self.shard_of(hash);
+        if let Some(entry) = shard.current().and_then(|table| table.find(hash, &key)) {
+            return Err(InsertCapped::Occupied(OccupiedError {
+                current: &entry.value,
+                not_inserted: value,
+            }));
+        }
+        if self.map.shard_at_cap(shard, total_cap) {
+            return Err(InsertCapped::Full(value));
+        }
+        match self.write_hashed(hash, key, value, Held::Keep, Some(total_cap), NoPlant) {
+            Wrote::Inserted(entry) => Ok(&entry.value),
+            Wrote::Kept(entry, not_inserted) => {
+                Err(InsertCapped::Occupied(OccupiedError { current: &entry.value, not_inserted }))
+            }
+            Wrote::Full(not_inserted) => Err(InsertCapped::Full(not_inserted)),
+            Wrote::Replaced(entry) => {
+                debug_assert!(false, "a write that keeps what is held replaced it");
+                Ok(&entry.value)
+            }
         }
     }
 
@@ -783,9 +871,9 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
             key.equivalent(&owned) && self.hash_of::<K>(&owned) == hash,
             "get_or_insert_with: `make` built a key that is not equal to the one asked"
         );
-        match self.write_hashed(hash, owned, value, Held::Keep, NoPlant) {
+        match self.write_hashed(hash, owned, value, Held::Keep, None, NoPlant) {
             Wrote::Inserted(entry) | Wrote::Kept(entry, _) => &entry.value,
-            Wrote::Replaced(_) => unreachable!("a write that keeps what is held replaced it"),
+            Wrote::Replaced(_) | Wrote::Full(_) => unreachable!("an uncapped write that keeps what is held cannot replace or hit a cap"),
         }
     }
 
@@ -914,7 +1002,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     /// Puts `key` and `value` under the shard's lock, doing `held` to a slot that holds the key.
     fn write(&self, key: K, value: V, held: Held, plant: impl Planted<Plant>) -> Wrote<'_, K, V> {
         let hash = self.hash_of::<K>(&key);
-        self.write_hashed(hash, key, value, held, plant)
+        self.write_hashed(hash, key, value, held, None, plant)
     }
 
     /// [`Pinned::write`] of a key whose hash the caller has: `hash` is `key`'s.
@@ -924,37 +1012,58 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         key: K,
         value: V,
         held: Held,
+        cap: Option<usize>,
         plant: impl Planted<Plant>,
     ) -> Wrote<'_, K, V> {
         let shard = self.shard_of(hash);
         let horizon = self.horizon(shard);
         let (wrote, passed) = {
             let mut writer = lock(shard);
-            let table = room(shard, &mut writer, &self.map.alloc);
-            let (at, holds) = table.place(hash, &key);
-            let wrote = if holds && held == Held::Keep {
-                let entry = table.slots[at].load(Ordering::Relaxed);
-                // SAFETY: a live slot of the current table, under the lock; this pin keeps it.
-                Wrote::Kept(unsafe { &*entry }, value)
-            } else {
-                let (fresh, _) = Box::into_raw_with_allocator(Box::new_in(Entry { hash, key, value }, self.map.alloc.clone()));
-                sync::wrote(fresh.cast_const());
-                let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
-                let old = table.slots[at].swap(fresh, publish);
-                // SAFETY: just published, and freed only once retired: this pin keeps it.
-                let fresh_ref = unsafe { &*fresh };
-                if live(old) {
-                    retire_entry(shard, &mut writer, &self.map.alloc, old, plant);
-                    // SAFETY: retired, not freed (except under the planted bug): readable while
-                    // this pin lives, as every task that began before its grace.
-                    Wrote::Replaced(unsafe { &*old })
-                } else {
-                    if old.is_null() {
-                        writer.used += 1;
+            let wrote = if let Some(total_cap) = cap
+                && self.map.shard_at_cap(shard, total_cap)
+            {
+                let mut existing = None;
+                if held == Held::Keep
+                    && let Some(table) = shard.current()
+                {
+                    let (at, holds) = table.place(hash, &key);
+                    if holds {
+                        existing = table.slots.get(at).map(|slot| slot.load(Ordering::Relaxed));
                     }
-                    shard.len.0.fetch_add(1, Ordering::Relaxed);
-                    note_insert(&self.map.approx_len.0, &mut writer);
-                    Wrote::Inserted(fresh_ref)
+                }
+                if let Some(entry) = existing {
+                    // SAFETY: a live slot of the current table, under the lock; this pin keeps it.
+                    Wrote::Kept(unsafe { &*entry }, value)
+                } else {
+                    Wrote::Full(value)
+                }
+            } else {
+                let table = room(shard, &mut writer, &self.map.alloc);
+                let (at, holds) = table.place(hash, &key);
+                if holds && held == Held::Keep {
+                    let entry = table.slots[at].load(Ordering::Relaxed);
+                    // SAFETY: a live slot of the current table, under the lock; this pin keeps it.
+                    Wrote::Kept(unsafe { &*entry }, value)
+                } else {
+                    let (fresh, _) = Box::into_raw_with_allocator(Box::new_in(Entry { hash, key, value }, self.map.alloc.clone()));
+                    sync::wrote(fresh.cast_const());
+                    let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
+                    let old = table.slots[at].swap(fresh, publish);
+                    // SAFETY: just published, and freed only once retired: this pin keeps it.
+                    let fresh_ref = unsafe { &*fresh };
+                    if live(old) {
+                        retire_entry(shard, &mut writer, &self.map.alloc, old, plant);
+                        // SAFETY: retired, not freed (except under the planted bug): readable while
+                        // this pin lives, as every task that began before its grace.
+                        Wrote::Replaced(unsafe { &*old })
+                    } else {
+                        if old.is_null() {
+                            writer.used += 1;
+                        }
+                        shard.len.0.fetch_add(1, Ordering::Relaxed);
+                        note_insert(&self.map.approx_len.0, &mut writer);
+                        Wrote::Inserted(fresh_ref)
+                    }
                 }
             };
             (wrote, horizon.map(|horizon| collect(shard, &mut writer, horizon)))
@@ -968,7 +1077,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     pub(crate) fn insert_planted(&self, key: K, value: V, plant: impl Planted<Plant>) -> Option<&V> {
         match self.write(key, value, Held::Replace, plant) {
             Wrote::Replaced(old) => Some(&old.value),
-            Wrote::Inserted(_) | Wrote::Kept(..) => None,
+            Wrote::Inserted(_) | Wrote::Kept(..) | Wrote::Full(_) => None,
         }
     }
 }
@@ -1250,7 +1359,7 @@ mod cap_tests {
 
     use blaze_own::SharedAlloc;
 
-    use super::{APPROX_FLUSH_USIZE, Map, MapOpts, SHARDS, Set, SetOpts, Shard, tests::TestLock};
+    use super::{APPROX_FLUSH_USIZE, InsertCapped, Map, MapOpts, SHARDS, Set, SetOpts, Shard, tests::TestLock};
     use crate::FixedState;
 
     #[test]
@@ -1329,5 +1438,72 @@ mod cap_tests {
         pin.clear();
         assert_eq!(pin.len(), 0);
         assert_eq!(pin.approx_len(), 0, "clear must reset approx_len to exact 0");
+    }
+
+    #[test]
+    fn insert_if_under_cap_enforces_zero_small_and_sharded_caps() {
+        let alloc = blaze_own::testing::heap().shared();
+
+        // Zero cap refuses every insert.
+        let zero: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
+            name: "test.cap_zero",
+            hasher: FixedState,
+            alloc,
+            capacity: None,
+        });
+        let zero_pin = zero.pin();
+        assert!(zero_pin.is_at_cap(&0u64, 0));
+        assert!(matches!(zero_pin.insert_if_under_cap(1, 10, 0), Err(InsertCapped::Full(10))));
+        assert!(zero_pin.is_empty());
+
+        // Small cap (< SHARDS): exact total cap + Occupied on duplicate even when full.
+        let small: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
+            name: "test.cap_small",
+            hasher: FixedState,
+            alloc,
+            capacity: None,
+        });
+        let small_pin = small.pin();
+        for k in 0u64..64 {
+            assert!(!small_pin.is_at_cap(&k, 64));
+            assert_eq!(small_pin.insert_if_under_cap(k, k * 2, 64).ok().copied(), Some(k * 2));
+        }
+        assert_eq!(small_pin.len(), 64);
+        assert!(small_pin.is_at_cap(&999u64, 64));
+        assert!(matches!(small_pin.insert_if_under_cap(999, 77, 64), Err(InsertCapped::Full(77))));
+        match small_pin.insert_if_under_cap(5, 88, 64) {
+            Err(InsertCapped::Occupied(occ)) => {
+                assert_eq!(*occ.current, 10);
+                assert_eq!(occ.not_inserted, 88);
+            }
+            other => panic!("expected Occupied for existing key at cap, got {other:?}"),
+        }
+
+        // Sharded cap (>= SHARDS, 2 per shard): enforces <= 512 total across all 256 shards.
+        let sharded: Map<u64, u64, FixedState, SharedAlloc<'static>, TestLock> = Map::new(MapOpts {
+            name: "test.cap_sharded",
+            hasher: FixedState,
+            alloc,
+            capacity: None,
+        });
+        let sharded_pin = sharded.pin();
+        let mut inserted = 0usize;
+        let mut full = 0usize;
+        for k in 0u64..2048 {
+            match sharded_pin.insert_if_under_cap(k, k, 512) {
+                Ok(&v) => {
+                    assert_eq!(v, k);
+                    inserted += 1;
+                }
+                Err(InsertCapped::Full(v)) => {
+                    assert_eq!(v, k);
+                    full += 1;
+                }
+                Err(InsertCapped::Occupied(occ)) => panic!("unexpected duplicate {k}: {occ:?}"),
+            }
+        }
+        assert!(inserted > 0 && inserted <= 512, "expected 0 < inserted <= 512, got {inserted}");
+        assert!(full > 0);
+        assert_eq!(sharded_pin.len(), inserted);
     }
 }

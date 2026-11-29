@@ -189,9 +189,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         match h {
             Held::Rest { .. } | Held::Moved { .. } | Held::Temp { .. } => true,
             Held::EnvPlace(j) => self.env_place_pending(j),
-            Held::Pat(p) => match self.owned.get(p.ix()).copied().and_then(super::LocalOwn::as_drop) {
+            Held::Pat(p) => match self.pat_state.owned().get(p.ix()).copied().and_then(super::LocalOwn::as_drop) {
                 Some(Owned { flag: Some(_), .. }) => true,
-                Some(Owned { flag: None, .. }) => self.init[p.ix()],
+                Some(Owned { flag: None, .. }) => self.pat_flag(p.ix(), super::PAT_INIT).unwrap_or(false),
                 None => false,
             },
         }

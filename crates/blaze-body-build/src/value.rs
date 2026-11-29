@@ -7,13 +7,15 @@ use core::alloc::Allocator;
 use blaze_body::{AggregateKind, BinOp, CastKind, Const, ConstKind, Local, Operand, Place, Proj, UnOp, Value as BodyValue};
 use blaze_build::data::{DataRecord, DataTarget};
 use blaze_build::intrinsics::{lir, read_discriminant, resize_in};
-use blaze_build::layout::{Fields, Layout, LayoutCx, LayoutId, Variants};
+use blaze_build::layout::{
+    Fields, Layout, LayoutCx, LayoutId, Prim, Scalar as LayoutScalar, Variants, mask as layout_mask,
+};
 use blaze_build::vtable::{self, HEADER_WORDS, VtableRef};
 use blaze_build::{FnTrait, Instance, ground, reify_shim_instance};
 use blaze_lir::builder::{DataReloc, MemAttrs};
 use blaze_lir::func::{BlockKind, RefId, RefKind, SlotKind};
 use blaze_lir::{Flags, FloatCond, IntCond, Op, Scalar, Ty, Value};
-use blaze_typeck::{AdtKind, ExprId, List, PNode, PTy, UintTy};
+use blaze_typeck::{AdtKind, ExprId, List, PNode, PTy, PTys, UintTy};
 
 use crate::{BuildError, Cx, Held, V};
 
@@ -37,13 +39,36 @@ pub(crate) fn second(l: &Layout) -> i32 {
 const REPEAT_UNROLL_CAP: u64 = 64;
 
 impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
+    /// Collects the raw `PTy` entries of list `l` from the body's type source (either borrowed
+    /// `PTys` or zero-copy `BZIR01` `PTysView`) plus the body's overlay.
+    pub(crate) fn body_ty_list(&self, l: List, err: &'static str) -> Result<Vec<PTy, A>, BuildError> {
+        let mut out: Vec<PTy, A> = Vec::with_capacity_in(usize::try_from(l.len).unwrap_or(0), self.alloc);
+        match self.from {
+            crate::TySource::Borrowed(from) => {
+                let entries = self.v.ty_list(&from, l).map_err(|_| self.malformed(err))?;
+                for t in entries.iter() {
+                    out.push(t);
+                }
+            }
+            crate::TySource::Unified(view) => {
+                let entries = view.resolve_list(self.v.body(), l).map_err(|_| self.malformed(err))?;
+                for &w in entries {
+                    out.push(PTy(w));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// `ty` of the body's table at this instance, in the ground table.
-    /// Grounding also handles types interned into the body's own overlay (`BodyBuilder::intern_ty`)
-    /// iteratively up to a fixed depth bound.
+    /// Grounding handles both borrowed `PTys` (fast path via `blaze_build::ground`) and zero-copy
+    /// `BZIR01` `PTysView` + overlay types iteratively with zero `Vec<PNode>` decode.
     pub(crate) fn ground(&mut self, ty: PTy) -> Result<PTy, BuildError> {
-        const MAX_OVERLAY_DEPTH: u32 = 32;
-        if !matches!(self.v.own_ty(ty), Ok(Some(_))) {
-            return ground(self.from, ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts()).map_err(|e| self.facts(e));
+        const MAX_OVERLAY_DEPTH: u32 = 64;
+        if let crate::TySource::Borrowed(from) = self.from
+            && !matches!(self.v.own_ty(ty), Ok(Some(_)))
+        {
+            return ground(from, ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts()).map_err(|e| self.facts(e));
         }
         enum Frame<A: Allocator> {
             ConstValue(u128),
@@ -52,6 +77,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             Slice,
             Array { len: PTy, elem: Option<PTy> },
             List { kind: ListKind, pending: Vec<PTy, A>, done: Vec<PTy, A> },
+            Pat { pending: Vec<PTy, A>, done: Vec<PTy, A>, base: Option<PTy> },
+            ExProj { trait_: blaze_typeck::ItemKey, name: blaze_typeck::Name, pending: Vec<PTy, A>, done: Vec<PTy, A>, term: Option<PTy> },
         }
         enum ListKind {
             Tuple,
@@ -59,14 +86,29 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             Union,
             Adt(blaze_typeck::ItemKey),
             FnDef(blaze_typeck::ItemKey),
+            FnPtr(blaze_typeck::FnPtrHeader),
             Closure(blaze_typeck::ItemKey, u32),
             Coroutine(blaze_typeck::ItemKey, u32),
+            Dynamic,
+            ExTrait(blaze_typeck::ItemKey),
+            Alias(blaze_typeck::ItemKey, blaze_typeck::Name),
+            Opaque(blaze_typeck::ItemKey),
         }
         let mut stack: Vec<(u32, Frame<A>), A> = Vec::new_in(self.alloc);
         let mut cur_ty = ty;
         let mut cur_depth: u32 = 0;
         loop {
-            let mut resolved = if let Ok(Some(node)) = self.v.own_ty(cur_ty) {
+            let opt_node = match self.v.own_ty(cur_ty) {
+                Ok(Some(n)) => Some(n),
+                Ok(None) => match self.from {
+                    crate::TySource::Borrowed(_) => None,
+                    crate::TySource::Unified(view) => {
+                        Some(view.node(cur_ty).map_err(|_| self.malformed("a type handle past the unified type table"))?)
+                    }
+                },
+                Err(_) => return Err(self.malformed("an overlay type handle past its table")),
+            };
+            let mut resolved = if let Some(node) = opt_node {
                 if cur_depth >= MAX_OVERLAY_DEPTH {
                     return Err(self.unsupported("a deeply nested type of the body's own overlay"));
                 }
@@ -77,7 +119,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     | PNode::Never
                     | PNode::Int(_)
                     | PNode::Uint(_)
-                    | PNode::Float(_) => self.subst.ground.intern(node).map_err(|_| self.malformed("the ground table is full"))?,
+                    | PNode::Float(_)
+                    | PNode::ExAuto(_)
+                    | PNode::Foreign(_) => self.subst.ground.intern(node).map_err(|_| self.malformed("the ground table is full"))?,
                     PNode::Param(i) | PNode::ConstParam(i) => {
                         let idx = usize::try_from(i).map_err(|_| self.malformed("a generic parameter past the instance's arguments"))?;
                         *self.subst.args.get(idx).ok_or(self.malformed("a generic parameter past the instance's arguments"))?
@@ -112,53 +156,97 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         cur_depth += 1;
                         continue;
                     }
+                    PNode::Pat(base, list) => {
+                        let mut pending = self.body_ty_list(list, "a pattern type's list past its table")?;
+                        pending.reverse();
+                        let done = Vec::with_capacity_in(pending.len(), self.alloc);
+                        stack.push((cur_depth, Frame::Pat { pending, done, base: None }));
+                        cur_ty = base;
+                        cur_depth += 1;
+                        continue;
+                    }
+                    PNode::ExProj { trait_, name, args, term } => {
+                        let mut pending = self.body_ty_list(args, "an existential projection's args past its table")?;
+                        pending.reverse();
+                        let done = Vec::with_capacity_in(pending.len(), self.alloc);
+                        stack.push((cur_depth, Frame::ExProj { trait_, name, pending, done, term: None }));
+                        cur_ty = term;
+                        cur_depth += 1;
+                        continue;
+                    }
                     PNode::Tuple(list)
                     | PNode::Record(_, list)
                     | PNode::Union(list)
                     | PNode::Adt(_, list)
                     | PNode::FnDef(_, list)
+                    | PNode::FnPtr(list, _)
                     | PNode::Closure { args: list, .. }
-                    | PNode::Coroutine { args: list, .. } => {
+                    | PNode::Coroutine { args: list, .. }
+                    | PNode::Dynamic(list)
+                    | PNode::ExTrait(_, list)
+                    | PNode::Alias { args: list, .. }
+                    | PNode::Opaque(_, list) => {
                         let kind = match node {
                             PNode::Tuple(_) => ListKind::Tuple,
                             PNode::Record(s, _) => ListKind::Record(s),
                             PNode::Union(_) => ListKind::Union,
                             PNode::Adt(k, _) => ListKind::Adt(k),
                             PNode::FnDef(k, _) => ListKind::FnDef(k),
+                            PNode::FnPtr(_, h) => ListKind::FnPtr(h),
                             PNode::Closure { owner, ordinal, .. } => ListKind::Closure(owner, ordinal),
                             PNode::Coroutine { owner, ordinal, .. } => ListKind::Coroutine(owner, ordinal),
+                            PNode::Dynamic(_) => ListKind::Dynamic,
+                            PNode::ExTrait(k, _) => ListKind::ExTrait(k),
+                            PNode::Alias { trait_, name, .. } => ListKind::Alias(trait_, name),
+                            PNode::Opaque(k, _) => ListKind::Opaque(k),
                             _ => return Err(self.unsupported("a type of the body's own overlay (not in its record's table)")),
                         };
-                        let cap = usize::try_from(list.len).unwrap_or(0);
-                        let mut pending: Vec<PTy, A> = Vec::with_capacity_in(cap, self.alloc);
-                        let entries = self.v.ty_list(&self.from, list).map_err(|_| self.malformed("an overlay type list past its table"))?;
-                        for t in entries.iter() {
-                            pending.push(t);
-                        }
+                        let mut pending = self.body_ty_list(list, "an overlay type list past its table")?;
                         pending.reverse();
                         if let Some(first) = pending.pop() {
-                            let done = Vec::with_capacity_in(cap, self.alloc);
+                            let done = Vec::with_capacity_in(pending.len() + 1, self.alloc);
                             stack.push((cur_depth, Frame::List { kind, pending, done }));
                             cur_ty = first;
                             cur_depth += 1;
                             continue;
                         }
                         let empty = self.subst.ground.intern_list(&[]).map_err(|_| self.malformed("the ground table is full"))?;
-                        let out = match kind {
-                            ListKind::Tuple => PNode::Tuple(empty),
-                            ListKind::Record(s) => PNode::Record(s, empty),
-                            ListKind::Union => PNode::Union(empty),
-                            ListKind::Adt(k) => PNode::Adt(k, empty),
-                            ListKind::FnDef(k) => PNode::FnDef(k, empty),
-                            ListKind::Closure(owner, ordinal) => PNode::Closure { owner, ordinal, args: empty },
-                            ListKind::Coroutine(owner, ordinal) => PNode::Coroutine { owner, ordinal, args: empty },
-                        };
-                        self.subst.ground.intern(out).map_err(|_| self.malformed("the ground table is full"))?
+                        match kind {
+                            ListKind::Alias(trait_, name) => {
+                                let tmp_nodes = [PNode::Alias { trait_, name, args: List::EMPTY }];
+                                ground(PTys::flat(&tmp_nodes, &[]), PTy(0), &[], self.subst.ground, self.subst.scratch, self.adts.facts())
+                                    .map_err(|e| self.facts(e))?
+                            }
+                            ListKind::Opaque(k) => {
+                                let tmp_nodes = [PNode::Opaque(k, List::EMPTY)];
+                                ground(PTys::flat(&tmp_nodes, &[]), PTy(0), &[], self.subst.ground, self.subst.scratch, self.adts.facts())
+                                    .map_err(|e| self.facts(e))?
+                            }
+                            other => {
+                                let out = match other {
+                                    ListKind::Tuple => PNode::Tuple(empty),
+                                    ListKind::Record(s) => PNode::Record(s, empty),
+                                    ListKind::Union => PNode::Union(empty),
+                                    ListKind::Adt(k) => PNode::Adt(k, empty),
+                                    ListKind::FnDef(k) => PNode::FnDef(k, empty),
+                                    ListKind::FnPtr(h) => PNode::FnPtr(empty, h),
+                                    ListKind::Closure(owner, ordinal) => PNode::Closure { owner, ordinal, args: empty },
+                                    ListKind::Coroutine(owner, ordinal) => PNode::Coroutine { owner, ordinal, args: empty },
+                                    ListKind::Dynamic => PNode::Dynamic(empty),
+                                    ListKind::ExTrait(k) => PNode::ExTrait(k, empty),
+                                    ListKind::Alias(..) | ListKind::Opaque(_) => PNode::Error,
+                                };
+                                self.subst.ground.intern(out).map_err(|_| self.malformed("the ground table is full"))?
+                            }
+                        }
                     }
                     _ => return Err(self.unsupported("a type of the body's own overlay (not in its record's table)")),
                 }
             } else {
-                ground(self.from, cur_ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts()).map_err(|e| self.facts(e))?
+                let crate::TySource::Borrowed(from) = self.from else {
+                    return Err(self.malformed("unreachable unified type fallback"));
+                };
+                ground(from, cur_ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts()).map_err(|e| self.facts(e))?
             };
 
             loop {
@@ -187,6 +275,40 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     Frame::Array { elem: Some(elem), .. } => {
                         resolved = self.subst.ground.intern(PNode::Array(elem, resolved)).map_err(|_| self.malformed("the ground table is full"))?;
                     }
+                    Frame::Pat { mut pending, mut done, base } => {
+                        let base_ty = match base {
+                            None => resolved,
+                            Some(b) => {
+                                done.push(resolved);
+                                b
+                            }
+                        };
+                        if let Some(next) = pending.pop() {
+                            stack.push((frame_depth, Frame::Pat { pending, done, base: Some(base_ty) }));
+                            cur_ty = next;
+                            cur_depth = frame_depth + 1;
+                            break;
+                        }
+                        let interned = self.subst.ground.intern_list(&done).map_err(|_| self.malformed("the ground table is full"))?;
+                        resolved = self.subst.ground.intern(PNode::Pat(base_ty, interned)).map_err(|_| self.malformed("the ground table is full"))?;
+                    }
+                    Frame::ExProj { trait_, name, mut pending, mut done, term } => {
+                        let term_ty = match term {
+                            None => resolved,
+                            Some(t) => {
+                                done.push(resolved);
+                                t
+                            }
+                        };
+                        if let Some(next) = pending.pop() {
+                            stack.push((frame_depth, Frame::ExProj { trait_, name, pending, done, term: Some(term_ty) }));
+                            cur_ty = next;
+                            cur_depth = frame_depth + 1;
+                            break;
+                        }
+                        let interned = self.subst.ground.intern_list(&done).map_err(|_| self.malformed("the ground table is full"))?;
+                        resolved = self.subst.ground.intern(PNode::ExProj { trait_, name, args: interned, term: term_ty }).map_err(|_| self.malformed("the ground table is full"))?;
+                    }
                     Frame::List { kind, mut pending, mut done } => {
                         done.push(resolved);
                         if let Some(next) = pending.pop() {
@@ -195,17 +317,63 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                             cur_depth = frame_depth + 1;
                             break;
                         }
-                        let interned = self.subst.ground.intern_list(&done).map_err(|_| self.malformed("the ground table is full"))?;
-                        let out = match kind {
-                            ListKind::Tuple => PNode::Tuple(interned),
-                            ListKind::Record(s) => PNode::Record(s, interned),
-                            ListKind::Union => PNode::Union(interned),
-                            ListKind::Adt(k) => PNode::Adt(k, interned),
-                            ListKind::FnDef(k) => PNode::FnDef(k, interned),
-                            ListKind::Closure(owner, ordinal) => PNode::Closure { owner, ordinal, args: interned },
-                            ListKind::Coroutine(owner, ordinal) => PNode::Coroutine { owner, ordinal, args: interned },
-                        };
-                        resolved = self.subst.ground.intern(out).map_err(|_| self.malformed("the ground table is full"))?;
+                        match kind {
+                            ListKind::Alias(trait_, name) => {
+                                let n = u32::try_from(done.len()).map_err(|_| self.malformed("alias arg count overflow"))?;
+                                let mut tmp_nodes: Vec<PNode, A> = Vec::with_capacity_in(done.len() + 1, self.alloc);
+                                let mut tmp_lists: Vec<PTy, A> = Vec::with_capacity_in(done.len(), self.alloc);
+                                for i in 0..n {
+                                    tmp_nodes.push(PNode::Param(i));
+                                    tmp_lists.push(PTy(i));
+                                }
+                                tmp_nodes.push(PNode::Alias { trait_, name, args: List { start: 0, len: n } });
+                                resolved = ground(
+                                    PTys::flat(&tmp_nodes, &tmp_lists),
+                                    PTy(n),
+                                    &done,
+                                    self.subst.ground,
+                                    self.subst.scratch,
+                                    self.adts.facts(),
+                                )
+                                .map_err(|e| self.facts(e))?;
+                            }
+                            ListKind::Opaque(k) => {
+                                let n = u32::try_from(done.len()).map_err(|_| self.malformed("opaque arg count overflow"))?;
+                                let mut tmp_nodes: Vec<PNode, A> = Vec::with_capacity_in(done.len() + 1, self.alloc);
+                                let mut tmp_lists: Vec<PTy, A> = Vec::with_capacity_in(done.len(), self.alloc);
+                                for i in 0..n {
+                                    tmp_nodes.push(PNode::Param(i));
+                                    tmp_lists.push(PTy(i));
+                                }
+                                tmp_nodes.push(PNode::Opaque(k, List { start: 0, len: n }));
+                                resolved = ground(
+                                    PTys::flat(&tmp_nodes, &tmp_lists),
+                                    PTy(n),
+                                    &done,
+                                    self.subst.ground,
+                                    self.subst.scratch,
+                                    self.adts.facts(),
+                                )
+                                .map_err(|e| self.facts(e))?;
+                            }
+                            other => {
+                                let interned = self.subst.ground.intern_list(&done).map_err(|_| self.malformed("the ground table is full"))?;
+                                let out = match other {
+                                    ListKind::Tuple => PNode::Tuple(interned),
+                                    ListKind::Record(s) => PNode::Record(s, interned),
+                                    ListKind::Union => PNode::Union(interned),
+                                    ListKind::Adt(k) => PNode::Adt(k, interned),
+                                    ListKind::FnDef(k) => PNode::FnDef(k, interned),
+                                    ListKind::FnPtr(h) => PNode::FnPtr(interned, h),
+                                    ListKind::Closure(owner, ordinal) => PNode::Closure { owner, ordinal, args: interned },
+                                    ListKind::Coroutine(owner, ordinal) => PNode::Coroutine { owner, ordinal, args: interned },
+                                    ListKind::Dynamic => PNode::Dynamic(interned),
+                                    ListKind::ExTrait(k) => PNode::ExTrait(k, interned),
+                                    ListKind::Alias(..) | ListKind::Opaque(_) => PNode::Error,
+                                };
+                                resolved = self.subst.ground.intern(out).map_err(|_| self.malformed("the ground table is full"))?;
+                            }
+                        }
                     }
                 }
             }
@@ -250,6 +418,109 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         off.and_then(|o| i32::try_from(o).ok()).ok_or(self.malformed("a field past its layout"))
     }
 
+    /// Emits `Op::Assume(ptr_addr(ptr) != 0)` for a provably non-null Rust pointer (`&T`, `&mut T`,
+    /// `NonNull<T>`, `Box<T>`).
+    pub(crate) fn assume_ptr_nonnull(&mut self, ptr: Value) {
+        if self.b.ty(ptr) != Ty::PTR {
+            return;
+        }
+        let usize_ty = self.b.usize_ty();
+        let addr = self.b.convert(Op::PtrAddr, Flags::NONE, usize_ty, ptr);
+        let zero = self.b.iconst(usize_ty, 0);
+        let nz = self.b.icmp(IntCond::Ne, addr, zero);
+        self.b.assume(nz);
+    }
+
+    /// Emits `Op::Assume(len <= isize::MAX / elem_size)` for a valid Rust non-ZST slice/`str`.
+    /// Skipped for ZST slices (`elem_size == 0`) where `len` may reach `usize::MAX`.
+    pub(crate) fn assume_slice_max_len(&mut self, len: Value, elem_size: u64) {
+        if elem_size == 0 {
+            return;
+        }
+        let ty = self.b.ty(len);
+        if !ty.is_scalar() || !ty.is_int() {
+            return;
+        }
+        let max_len = u128::from(i64::MAX.cast_unsigned() / elem_size);
+        let limit = self.b.iconst(ty, max_len);
+        let in_range = self.b.icmp(IntCond::Ule, len, limit);
+        self.b.assume(in_range);
+    }
+
+    /// Emits `Op::Assume` proofs for a scalar's guaranteed Rust validity range (`NonNull<T>`,
+    /// `&T`, `Box<T>`, `NonZero*`, `char`, and pattern types `T is lo..=hi`).
+    pub(crate) fn assume_scalar_valid(&mut self, val: Value, s: LayoutScalar) {
+        let bits = s.prim.bits();
+        if s.valid.start > s.valid.end || s.valid.invalid(bits) == 0 {
+            return;
+        }
+        match s.prim {
+            Prim::Ptr => {
+                if s.valid.start >= 1 {
+                    self.assume_ptr_nonnull(val);
+                }
+            }
+            Prim::Int { bytes, .. } if bytes <= 8 => {
+                // Plain `bool` (`u8` in `0..=1`) is already tracked from comparisons/zexts; skip
+                // to avoid extra instructions on every boolean load while preserving `NonZero*`,
+                // `char`, and pattern-type bounds.
+                if bytes == 1 && s.valid.start == 0 && s.valid.end == 1 {
+                    return;
+                }
+                let ty = self.b.ty(val);
+                if !ty.is_scalar() || !ty.is_int() {
+                    return;
+                }
+                let full_max = layout_mask(bits);
+                if s.valid.start > 0 {
+                    let lo = self.b.iconst(ty, s.valid.start);
+                    let ge = self.b.icmp(IntCond::Uge, val, lo);
+                    self.b.assume(ge);
+                }
+                if s.valid.end < full_max {
+                    let hi = self.b.iconst(ty, s.valid.end);
+                    let le = self.b.icmp(IntCond::Ule, val, hi);
+                    self.b.assume(le);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Emits `Op::Assume` invariants for a scalar layout value (e.g. call return).
+    pub(crate) fn assume_layout_scalar(&mut self, val: Value, lay: LayoutId) {
+        if let Some(s) = self.layouts.get(lay).scalar {
+            self.assume_scalar_valid(val, s);
+        }
+    }
+
+    /// Emits `Op::Assume` invariants for a wide value (`data`, `meta`): non-nullness from its
+    /// pair layout and `meta <= isize::MAX / elem_size` when `ty` is a slice/`str` reference.
+    pub(crate) fn assume_wide_invariants(
+        &mut self,
+        ty: PTy,
+        lay: LayoutId,
+        data: Value,
+        meta: Value,
+    ) -> Result<(), BuildError> {
+        if let Some((sa, sb)) = self.layouts.get(lay).pair {
+            self.assume_scalar_valid(data, sa);
+            self.assume_scalar_valid(meta, sb);
+        }
+        if let PNode::Ref(_, pointee) = self.node(ty)? {
+            match self.node(pointee)? {
+                PNode::Slice(elem) => {
+                    let elem_lay = self.layout(elem)?;
+                    let elem_size = self.layouts.get(elem_lay).size;
+                    self.assume_slice_max_len(meta, elem_size);
+                }
+                PNode::Str => self.assume_slice_max_len(meta, 1),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The value of layout `lay` at `ptr + off`: its one or two scalars loaded, an aggregate by
     /// address.
     pub(crate) fn load_at(&mut self, ptr: Value, off: i32, lay: LayoutId) -> Result<V, BuildError> {
@@ -259,11 +530,15 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
         if let Some(s) = l.scalar {
             let ty = lir(s.prim).0;
-            return Ok(V::One(self.b.load(ty, Flags::NONE, ptr, off, MemAttrs::aligned(s.prim.align()))));
+            let v = self.b.load(ty, Flags::NONE, ptr, off, MemAttrs::aligned(s.prim.align()));
+            self.assume_scalar_valid(v, s);
+            return Ok(V::One(v));
         }
         if let Some((a, b)) = l.pair {
             let x = self.b.load(lir(a.prim).0, Flags::NONE, ptr, off, MemAttrs::aligned(a.prim.align()));
             let y = self.b.load(lir(b.prim).0, Flags::NONE, ptr, off + second(&l), MemAttrs::aligned(b.prim.align()));
+            self.assume_scalar_valid(x, a);
+            self.assume_scalar_valid(y, b);
             return Ok(V::Two(x, y));
         }
         Ok(V::Mem { ptr, off, lay })
@@ -306,6 +581,15 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
 
     /// Where place `p` is, and its ground type: its local, then each projection in turn.
     pub(crate) fn resolve(&mut self, p: Place) -> Result<(At, PTy), BuildError> {
+        let (at, g, _, _) = self.resolve_inner(p)?;
+        Ok((at, g))
+    }
+
+    /// Resolves `p`, additionally reporting `(behind_ref, slice_len_assumed)` where `behind_ref`
+    /// is `true` iff the most recent `Proj::Deref` traversed a Rust reference (`&T`/`&mut T`,
+    /// never a raw `*const`/`*mut` pointer) and `slice_len_assumed` is `true` iff that deref
+    /// already emitted `assume_slice_max_len`.
+    fn resolve_inner(&mut self, p: Place) -> Result<(At, PTy, bool, bool), BuildError> {
         let depth = self.v.place(p).depth as usize;
         let mut chain: Vec<Proj, A> = Vec::with_capacity_in(depth, self.alloc);
         let mut q = p;
@@ -333,6 +617,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 At::Mem { ptr, off, lay, meta: None }
             }
         };
+        let mut behind_ref = false;
+        let mut slice_len_assumed = false;
         for &proj in chain.iter().rev() {
             match proj {
                 Proj::Field { index, ty } => {
@@ -357,18 +643,47 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     lay = vlay;
                 }
                 Proj::Deref => {
-                    let pointee = match self.node(g)? {
-                        PNode::Ref(_, t) | PNode::Ptr(_, t) => t,
+                    let (is_ref, pointee) = match self.node(g)? {
+                        PNode::Ref(_, t) => (true, t),
+                        PNode::Ptr(_, t) => (false, t),
                         _ => return Err(self.unsupported("a dereference of a type that is not a reference or raw pointer (a `Box`)")),
                     };
+                    behind_ref = is_ref;
+                    slice_len_assumed = false;
+                    let from_val = matches!(at, At::Val(_));
                     let x = match at {
                         At::Val(x) => x,
                         At::Mem { ptr, off, lay: plain, .. } => self.load_at(ptr, off, plain)?,
                     };
                     let plain = self.layout(pointee)?;
                     at = match x {
-                        V::One(p) => At::Mem { ptr: p, off: 0, lay: plain, meta: None },
-                        V::Two(p, m) => At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m) },
+                        V::One(p) => {
+                            if is_ref && from_val {
+                                self.assume_ptr_nonnull(p);
+                            }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: None }
+                        }
+                        V::Two(p, m) => {
+                            if is_ref {
+                                if from_val {
+                                    self.assume_ptr_nonnull(p);
+                                }
+                                match self.node(pointee)? {
+                                    PNode::Slice(elem) => {
+                                        let elem_lay = self.layout(elem)?;
+                                        let elem_size = self.layouts.get(elem_lay).size;
+                                        self.assume_slice_max_len(m, elem_size);
+                                        slice_len_assumed = true;
+                                    }
+                                    PNode::Str => {
+                                        self.assume_slice_max_len(m, 1);
+                                        slice_len_assumed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m) }
+                        }
                         V::None | V::Mem { .. } => return Err(self.malformed("a dereference of a value that is not a pointer")),
                     };
                     (g, lay) = (pointee, plain);
@@ -430,9 +745,30 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                         At::Val(x) => x,
                         At::Mem { ptr, off, .. } => self.load_at(ptr, off, ptr_lay)?,
                     };
+                    behind_ref = true;
+                    slice_len_assumed = false;
                     at = match x {
-                        V::One(p) => At::Mem { ptr: p, off: 0, lay: plain, meta: None },
-                        V::Two(p, m) => At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m) },
+                        V::One(p) => {
+                            self.assume_ptr_nonnull(p);
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: None }
+                        }
+                        V::Two(p, m) => {
+                            self.assume_ptr_nonnull(p);
+                            match self.node(pointee)? {
+                                PNode::Slice(elem) => {
+                                    let elem_lay = self.layout(elem)?;
+                                    let elem_size = self.layouts.get(elem_lay).size;
+                                    self.assume_slice_max_len(m, elem_size);
+                                    slice_len_assumed = true;
+                                }
+                                PNode::Str => {
+                                    self.assume_slice_max_len(m, 1);
+                                    slice_len_assumed = true;
+                                }
+                                _ => {}
+                            }
+                            At::Mem { ptr: p, off: 0, lay: plain, meta: Some(m) }
+                        }
                         V::None | V::Mem { .. } => return Err(self.malformed("a `Box` dereference of a value that is not a pointer")),
                     };
                     (g, lay) = (pointee, plain);
@@ -482,7 +818,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
             }
         }
-        Ok((at, g))
+        Ok((at, g, behind_ref, slice_len_assumed))
     }
 
     /// The element type, layout and stride of array, slice, or `str` `g` of layout `lay`.
@@ -704,7 +1040,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
             }
             ConstKind::FnItem { .. } if l.is_zst() => V::None,
-            ConstKind::Bytes { .. } => {
+            ConstKind::Bytes { .. } | ConstKind::CStr { .. } => {
                 let bytes = self.v.bytes(c).ok_or(self.malformed("a bytes constant past the body's bytes"))?;
                 let len = bytes.len() as u128;
                 let data = self.b.data(bytes, 0, &[]);
@@ -718,11 +1054,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             ConstKind::FnItem { .. } => return Err(self.malformed("a fn item constant of a sized type")),
             ConstKind::Item { key, args } => {
                 let stmt = self.row()?;
-                let from = self.from;
-                let v = self.v;
-                let tys = v.ty_list(&from, args).map_err(|_| self.malformed("a constant's arguments past the body's tables"))?;
-                let mut ground_args: Vec<PTy, A> = Vec::with_capacity_in(tys.len(), self.alloc);
-                for t in tys.iter() {
+                let raw = self.body_ty_list(args, "a constant's arguments past the body's tables")?;
+                let mut ground_args: Vec<PTy, A> = Vec::with_capacity_in(raw.len(), self.alloc);
+                for &t in raw.iter() {
                     ground_args.push(self.ground(t)?);
                 }
                 let record = self.adts.const_value(key, &ground_args).ok_or(BuildError::NoConstValue { stmt, item: key })?;
@@ -924,14 +1258,27 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 return self.repeat_loop(dest, dlay, x, elem, n);
             }
             BodyValue::Len(place) => {
-                let (at, g) = self.resolve(place)?;
+                let (at, g, behind_ref, slice_len_assumed) = self.resolve_inner(place)?;
                 let ty = self.b.usize_ty();
                 match (self.node(g)?, at) {
                     (PNode::Array(_, len), _) => {
                         let n = self.const_bits(len)?;
                         V::One(self.b.iconst(ty, n))
                     }
-                    (PNode::Slice(_) | PNode::Str, At::Mem { meta: Some(m), .. }) => V::One(m),
+                    (PNode::Slice(elem), At::Mem { meta: Some(m), .. }) => {
+                        if behind_ref && !slice_len_assumed {
+                            let elem_lay = self.layout(elem)?;
+                            let elem_size = self.layouts.get(elem_lay).size;
+                            self.assume_slice_max_len(m, elem_size);
+                        }
+                        V::One(m)
+                    }
+                    (PNode::Str, At::Mem { meta: Some(m), .. }) => {
+                        if behind_ref && !slice_len_assumed {
+                            self.assume_slice_max_len(m, 1);
+                        }
+                        V::One(m)
+                    }
                     _ => return Err(self.unsupported("the length of a place that is not an array or a slice behind a wide pointer")),
                 }
             }
@@ -968,8 +1315,127 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
                 _ => return Err(self.malformed("a thread-local's address whose constant is not a static")),
             },
+            BodyValue::OffsetOf { ty, fields_start, fields_len } => {
+                let off = self.eval_offset_of(ty, fields_start, fields_len)?;
+                let usize_ty = self.b.usize_ty();
+                V::One(self.b.iconst(usize_ty, u128::from(off)))
+            }
+            BodyValue::FormatArgs { .. } => {
+                return Err(self.unsupported("`format_args!` value construction in LIR builder"));
+            }
         };
         self.write(dest, x, dlay)
+    }
+
+    /// Computes the byte offset of `Value::OffsetOf { ty, fields_start, fields_len }` across
+    /// tuples, structural records, structs, unions, and enum variants.
+    fn eval_offset_of(&mut self, ty: PTy, fields_start: u32, fields_len: u32) -> Result<u64, BuildError> {
+        let mut cur_ty = self.ground(ty)?;
+        let mut total: u64 = 0;
+        let mut pending_variant: Option<u32> = None;
+        for step in 0..fields_len {
+            let name = self.v.offset_of_field(fields_start, fields_len, step);
+            match self.node(cur_ty)? {
+                PNode::Tuple(l) => {
+                    let fields = self
+                        .subst
+                        .ground
+                        .view()
+                        .list(l)
+                        .map_err(|_| self.malformed("a tuple's fields past the ground table"))?;
+                    let mut found: Option<(u32, PTy)> = None;
+                    for (idx, &fty) in fields.iter().enumerate() {
+                        let idx_u32 = u32::try_from(idx).map_err(|_| self.malformed("tuple field index overflow"))?;
+                        if blaze_typeck::Name::of_index(idx_u32) == name {
+                            found = Some((idx_u32, fty));
+                            break;
+                        }
+                    }
+                    let (fi, fty) = found.ok_or(self.malformed("`offset_of!` tuple field not found"))?;
+                    let lay = self.layout(cur_ty)?;
+                    let off = self.layouts.field_offset(lay, fi).ok_or(self.malformed("`offset_of!` field past layout"))?;
+                    total = total.checked_add(off).ok_or(self.malformed("`offset_of!` byte offset overflow"))?;
+                    cur_ty = fty;
+                }
+                PNode::Record(schema, l) => {
+                    let idx = self
+                        .subst
+                        .ground
+                        .view()
+                        .record_field_index(schema, name)
+                        .ok_or(self.malformed("`offset_of!` record field not found"))?;
+                    let fields = self
+                        .subst
+                        .ground
+                        .view()
+                        .list(l)
+                        .map_err(|_| self.malformed("a record's fields past the ground table"))?;
+                    let fty = *fields
+                        .get(usize::try_from(idx).unwrap_or(usize::MAX))
+                        .ok_or(self.malformed("`offset_of!` record field past list"))?;
+                    let lay = self.layout(cur_ty)?;
+                    let off = self.layouts.field_offset(lay, idx).ok_or(self.malformed("`offset_of!` field past layout"))?;
+                    total = total.checked_add(off).ok_or(self.malformed("`offset_of!` byte offset overflow"))?;
+                    cur_ty = fty;
+                }
+                PNode::Adt(adt_key, adt_args) => {
+                    let adt = self.adts.adt(adt_key).ok_or(self.malformed("`offset_of!` ADT missing definition"))?;
+                    if adt.kind == AdtKind::Enum && pending_variant.is_none() {
+                        let vi = adt
+                            .variants
+                            .iter()
+                            .position(|v| v.name == name)
+                            .and_then(|i| u32::try_from(i).ok())
+                            .ok_or(self.malformed("`offset_of!` enum variant not found"))?;
+                        pending_variant = Some(vi);
+                        continue;
+                    }
+                    let vi = pending_variant.take().unwrap_or(0);
+                    let variant = adt
+                        .variants
+                        .get(usize::try_from(vi).unwrap_or(usize::MAX))
+                        .ok_or(self.malformed("`offset_of!` variant past ADT"))?;
+                    let vfields = adt
+                        .fields
+                        .get(variant.fields.range())
+                        .ok_or(self.malformed("`offset_of!` variant fields past ADT"))?;
+                    let (fi, f_raw_ty) = vfields
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, f)| {
+                            let i_u32 = u32::try_from(i).ok()?;
+                            (f.name == name || blaze_typeck::Name::of_index(i_u32) == name).then_some((i_u32, f.ty))
+                        })
+                        .ok_or(self.malformed("`offset_of!` ADT field not found"))?;
+                    let adt_types = adt.types;
+                    let lay = self.layout(cur_ty)?;
+                    let vlay = match self.layouts.get(lay).variants {
+                        Variants::Multiple { .. } => self
+                            .layouts
+                            .variant(lay, vi)
+                            .ok_or(self.malformed("`offset_of!` variant past layout"))?,
+                        Variants::Single { .. } => lay,
+                    };
+                    let off = self.layouts.field_offset(vlay, fi).ok_or(self.malformed("`offset_of!` field past layout"))?;
+                    total = total.checked_add(off).ok_or(self.malformed("`offset_of!` byte offset overflow"))?;
+                    let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
+                    argv.extend_from_slice(
+                        self.subst
+                            .ground
+                            .view()
+                            .list(adt_args)
+                            .map_err(|_| self.malformed("ADT args past ground table"))?,
+                    );
+                    cur_ty = ground(adt_types, f_raw_ty, &argv, self.subst.ground, self.subst.scratch, self.adts.facts())
+                        .map_err(|e| self.facts(e))?;
+                }
+                _ => return Err(self.malformed("`offset_of!` on a type without fields")),
+            }
+        }
+        if pending_variant.is_some() {
+            return Err(self.malformed("`offset_of!` ended on an enum variant without a field"));
+        }
+        Ok(total)
     }
 
     /// Emits a counted LIR loop storing `x` (of layout `elem`) `n` times into `dest` (of layout

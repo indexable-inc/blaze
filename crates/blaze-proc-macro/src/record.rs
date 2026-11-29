@@ -923,27 +923,89 @@ struct Cursor<'b> {
 }
 
 impl<'b> Cursor<'b> {
+    #[cfg(feature = "runtime")]
+    fn read<T>(
+        &mut self,
+        what: &'static str,
+        f: impl FnOnce(&mut blaze_format::cursor::Reader<'b>) -> Result<T, blaze_format::cursor::Error>,
+    ) -> Result<T, Corrupt> {
+        let mut reader = blaze_format::cursor::Reader::new(self.bytes);
+        let value = f(&mut reader).map_err(|_| Corrupt(what))?;
+        self.bytes = reader.remaining();
+        Ok(value)
+    }
+
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'b [u8], Corrupt> {
-        if self.bytes.len() < n {
-            return Err(Corrupt(what));
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.take(n))
         }
-        let (head, rest) = self.bytes.split_at(n);
-        self.bytes = rest;
-        Ok(head)
+        #[cfg(not(feature = "runtime"))]
+        {
+            let (head, rest) = self.bytes.split_at_checked(n).ok_or(Corrupt(what))?;
+            self.bytes = rest;
+            Ok(head)
+        }
+    }
+
+    fn array<const N: usize>(&mut self, what: &'static str) -> Result<&'b [u8; N], Corrupt> {
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.array::<N>())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let (head, rest) = self.bytes.split_first_chunk::<N>().ok_or(Corrupt(what))?;
+            self.bytes = rest;
+            Ok(head)
+        }
     }
 
     fn u8(&mut self, what: &'static str) -> Result<u8, Corrupt> {
-        Ok(self.take(1, what)?[0])
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.u8())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let (&byte, rest) = self.bytes.split_first().ok_or(Corrupt(what))?;
+            self.bytes = rest;
+            Ok(byte)
+        }
     }
 
     fn u32(&mut self, what: &'static str) -> Result<u32, Corrupt> {
-        let b = self.take(4, what)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.u32())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            self.array::<4>(what).map(|bytes| u32::from_le_bytes(*bytes))
+        }
+    }
+
+    fn bytes_u32(&mut self, what: &'static str) -> Result<&'b [u8], Corrupt> {
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.bytes_u32())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let len = usize::try_from(self.u32(what)?).map_err(|_| Corrupt(what))?;
+            self.take(len, what)
+        }
     }
 
     fn str(&mut self, what: &'static str) -> Result<&'b str, Corrupt> {
-        let len = self.u32(what)? as usize;
-        std::str::from_utf8(self.take(len, what)?).map_err(|_| Corrupt(what))
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.str_u32())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            core::str::from_utf8(self.bytes_u32(what)?).map_err(|_| Corrupt(what))
+        }
     }
 
     fn origin(&mut self) -> Result<TokenOrigin, Corrupt> {
@@ -956,7 +1018,7 @@ impl<'b> Cursor<'b> {
     fn answer(&mut self) -> Result<ReadAnswer, Corrupt> {
         Ok(match self.u8("a read's answer")? {
             0 => ReadAnswer::Absent,
-            1 => ReadAnswer::Digest(ContentId(self.take(32, "a read's digest")?.try_into().map_err(|_| Corrupt("a read's digest"))?)),
+            1 => ReadAnswer::Digest(ContentId(*self.array::<32>("a read's digest")?)),
             _ => return Err(Corrupt("a read's answer tag")),
         })
     }
@@ -969,7 +1031,7 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
     let mut tokens = TokenStream::new_in(alloc);
     let count = c.u32("the token count")?;
     for _ in 0..count {
-        let kind: [u8; 8] = c.take(8, "a token")?.try_into().map_err(|_| Corrupt("a token"))?;
+        let &kind = c.array::<8>("a token")?;
         let kind = token_of(kind).ok_or(Corrupt("a token's kind"))?;
         let text = c.str("a token's text")?;
         tokens.push(kind, text, ctx).map_err(|_| Corrupt("a token that does not fit"))?;
@@ -1002,9 +1064,8 @@ fn tail_of<'a>(mut c: Cursor<'_>, alloc: Alloc<'a>) -> Result<(AVec<'a, ProcDiag
         };
         diagnostics.push(diagnostic);
     }
-    let len = c.u32("the text")? as usize;
     let mut text: AVec<'a, u8> = AVec::new_in(alloc);
-    text.extend_from_slice(c.take(len, "the text")?);
+    text.extend_from_slice(c.bytes_u32("the text")?);
     if !c.bytes.is_empty() {
         return Err(Corrupt("bytes after the record's end"));
     }

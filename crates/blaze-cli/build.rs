@@ -46,9 +46,9 @@ fn main() -> ExitCode {
     }
     // The tool's identity is the linker's id of the binary (src/build_id.rs): ld64 writes
     // LC_UUID by default, and Blaze's own ELF exporter always writes a deterministic build-id
-    // note natively (`crates/blaze-export/src/elf.rs`). Under external linkers (non-wasm64
-    // build script), ask GNU ld/lld for a sha1 build-id note on Linux.
-    if os == "linux" && !cfg!(target_arch = "wasm64") {
+    // note natively (`crates/blaze-export/src/elf.rs`). Under external linkers, ask GNU ld/lld
+    // for a sha1 build-id note on Linux.
+    if os == "linux" {
         cargo_directive(format_args!("rustc-link-arg=-Wl,--build-id=sha1"));
     }
     cargo_directive(format_args!("rerun-if-changed=build.rs"));

@@ -657,7 +657,7 @@ const BUILD_SCRIPT_FILES_DIR: &str = "v2/build-script/files";
 const ELF_INODE_RECORDS_DIR: &str = "v2/build-script/records/elf-inodes-v1";
 /// Fetched dependency source records beneath `<HOME>/.blaze`.
 const SOURCES_DIR: &str = "v2/sources";
-/// Compiled Wasmtime proc-macro module cache beneath `<HOME>/.blaze`.
+/// Compiled proc-macro module cache beneath `<HOME>/.blaze`.
 const PROC_MACRO_COMPILED_DIR: &str = "v2/proc-macro/compiled";
 /// Proc-macro expansion record cache beneath `<HOME>/.blaze`.
 const PROC_MACRO_EXPANSIONS_DIR: &str = "v2/proc-macro/expansions";

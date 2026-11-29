@@ -43,10 +43,9 @@ pub struct UnitGraphInputs<'i, 'a> {
     pub resolver: Resolver,
     pub target: &'i TargetDesc<'a>,
     pub host: &'i TargetDesc<'a>,
-    /// Optional `wasm64-blaze-wasip1` execution platform for self-compiled build scripts and proc
-    /// macros. When present, discovery also resolves and fetches any wasm64-only locked packages
-    /// reachable from the graph's `BuildScript` and `ProcMacro` units (e.g. `errno` under `rustix`
-    /// on Linux) so `<store>/sources/` holds them before `wasm64_compile` runs.
+    /// Optional secondary execution platform for cross-targeted build scripts and proc
+    /// macros. When present, discovery also resolves and fetches any target-only locked packages
+    /// reachable from the graph's `BuildScript` and `ProcMacro` units so `<store>/sources/` holds them.
     pub wasm_host: Option<&'i TargetDesc<'a>>,
     pub ask: &'i Ask<'a>,
 }
@@ -108,7 +107,7 @@ impl fmt::Display for UnitGraphTaskError<'_> {
 /// [`UnitGraphTaskError::Missing`]); the task maps each finding to a finding record naming it.
 pub struct UnitGraphMade<'a> {
     pub record: AVec<'a, u8>,
-    /// Optional encoded `wasm64-blaze-wasip1` host-unit graph record (present when `wasm_host`
+    /// Optional encoded secondary host-unit graph record (present when `wasm_host`
     /// was supplied and the host graph had at least one build script or proc macro).
     pub wasm_record: Option<AVec<'a, u8>>,
     pub findings: AVec<'a, SourceError<'a>>,
@@ -578,12 +577,12 @@ mod session_tests {
         assert_eq!(session_bytes.as_slice(), stateless_bytes.as_slice());
     }
 
-    /// When `wasm_host` is supplied (`wasm64-blaze-wasip1`), `UnitGraphSession` also discovers
-    /// and requests `Fetch` for wasm64-only locked packages reached by build scripts (such as
+    /// When `wasm_host` is supplied (`wasm32-wasip1`), `UnitGraphSession` also discovers
+    /// and requests `Fetch` for WASI-only locked packages reached by build scripts (such as
     /// `errno` under `rustix` on Linux hosts) even though those packages are absent from the host
     /// Linux `UnitGraph`, and `unit_graph_task::source` hashes `wasm_host` (Rule 21).
     #[test]
-    fn stateful_session_fetches_wasm64_only_build_script_deps_not_active_on_host() {
+    fn stateful_session_fetches_secondary_host_only_build_script_deps_not_active_on_host() {
         let alloc = blaze_own::testing::heap().alloc();
         const LOCK_TEXT: &str = "version = 4\n\n\
              [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"shim\"]\n\n\
@@ -637,7 +636,7 @@ mod session_tests {
         let linux = TargetDesc::new("x86_64-unknown-linux-gnu", linux_cfg, alloc);
         let mut wasi_cfg = Vec::new_in(alloc);
         wasi_cfg.push(CfgAtom::pair("target_os", "wasi", alloc));
-        let wasi = TargetDesc::new("wasm64-blaze-wasip1", wasi_cfg, alloc);
+        let wasi = TargetDesc::new("wasm32-wasip1", wasi_cfg, alloc);
 
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);
@@ -675,7 +674,7 @@ mod session_tests {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[shim_src.key()]),
             _ => panic!("expected wave 1 Need(shim)"),
         }
-        // Wave 2: host graph finishes, then wasm64 host-unit pass discovers `wasi_only`!
+        // Wave 2: host graph finishes, then secondary host-unit pass discovers `wasi_only`!
         recs.handed.push((shim_src.key(), shim_pack.as_slice()));
         match session.step(&mut recs, unheld).expect("wave 2") {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[wasi_src.key()]),
@@ -691,7 +690,7 @@ mod session_tests {
         assert!(!decoded.graph.units.iter().any(|u| u.name.as_str() == "wasi_only"));
     }
 
-    /// The wasm64 host-unit discovery phase gets its own `MOST_PASSES` budget independent of the
+    /// The secondary host-unit discovery phase gets its own `MOST_PASSES` budget independent of the
     /// host phase, so a graph whose host discovery plus WASI-only dependency chain exceeds 256
     /// total waves (each phase within `MOST_PASSES`) still completes cleanly.
     #[test]
@@ -776,7 +775,7 @@ mod session_tests {
         let linux = TargetDesc::new("x86_64-unknown-linux-gnu", linux_cfg, alloc);
         let mut wasi_cfg = Vec::new_in(alloc);
         wasi_cfg.push(CfgAtom::pair("target_os", "wasi", alloc));
-        let wasi = TargetDesc::new("wasm64-blaze-wasip1", wasi_cfg, alloc);
+        let wasi = TargetDesc::new("wasm32-wasip1", wasi_cfg, alloc);
 
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);
@@ -924,7 +923,7 @@ mod session_tests {
         let linux = TargetDesc::new("x86_64-unknown-linux-gnu", linux_cfg, alloc);
         let mut wasi_cfg = Vec::new_in(alloc);
         wasi_cfg.push(CfgAtom::pair("target_os", "wasi", alloc));
-        let wasi = TargetDesc::new("wasm64-blaze-wasip1", wasi_cfg, alloc);
+        let wasi = TargetDesc::new("wasm32-wasip1", wasi_cfg, alloc);
 
         let mut roots = Vec::new_in(alloc);
         roots.push(app_id);

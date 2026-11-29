@@ -116,6 +116,14 @@ fn byte(h: Option<u64>) -> u8 {
     }
 }
 
+/// A single impl-side fingerprint byte (`0` for a wildcard, else `1 + mix(head) % 255`),
+/// allowing callers over portable type tables to compute exact [`Fingerprint`]s without
+/// allocating a [`Portable`] node/list table.
+#[inline]
+pub fn impl_head_byte(k: TyKind) -> u8 {
+    byte(head(k, true))
+}
+
 /// The first 3 children of `k`, in `children` order, read with `get`.
 fn first_children(k: TyKind, get: impl Fn(List, u32) -> Ty) -> [Ty; 3] {
     let mut out = [Ty::NONE; 3];
@@ -338,5 +346,34 @@ pub fn filter_width(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc
     match width {
         16 => filter_n::<16>(g, cols, out),
         _ => filter_n::<32>(g, cols, out),
+    }
+}
+
+#[cfg(test)]
+mod head_byte_tests {
+    use super::{Portable, fingerprint_impl, impl_head_byte};
+    use crate::term::{AliasKind, Def, FnPtrHeader, IntTy, List, Mutbl, Rigid, Ty, TyKind, UintTy, ValTy};
+
+    #[test]
+    fn impl_head_byte_matches_fingerprint_impl() {
+        let nodes = [
+            TyKind::Bool,
+            TyKind::Int(IntTy::I32),
+            TyKind::Uint(UintTy::U64),
+            TyKind::Str,
+            TyKind::Adt(Def(42), List::EMPTY),
+            TyKind::Foreign(Def(99)),
+            TyKind::Ref(Ty(0), Ty(1), Mutbl::Not),
+            TyKind::RawPtr(Ty(2), Mutbl::Mut),
+            TyKind::Param(0),
+            TyKind::Alias(Rigid::Yes, AliasKind::Projection, Def(7), List::EMPTY),
+            TyKind::ConstValue(ValTy::Uint(UintTy::Usize), 16),
+            TyKind::FnPtr(List::EMPTY, FnPtrHeader::RUST),
+        ];
+        for (i, &k) in nodes.iter().enumerate() {
+            let lists = [Ty(u32::try_from(i).unwrap_or(0))];
+            let fp = fingerprint_impl(Portable { nodes: &nodes, lists: &lists }, List { start: 0, len: 1 });
+            assert_eq!(fp[0], impl_head_byte(k), "mismatch for node {k:?}");
+        }
     }
 }

@@ -80,6 +80,18 @@ box, write clean textual IR dumpers and side-by-side instruction/stall diff scri
 single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
 itself on iteration two and compounds across every agent that touches the tree.
 
+## soa-for-parallel-vecs (rule 95)
+
+Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
+indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
+parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
+power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
+columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
+`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
+`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
+append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
+(`narrow-collection-views`).
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 ## Hot-leaf SOTA checklist (hit >100% of C on attempt #1)

@@ -58,49 +58,21 @@ pub fn placed(graph: &UnitGraph<'_>, script: UnitId, mode: Mode, alloc: Alloc<'_
     toolchain::placement(native::closure(graph, script, alloc), mode, graph.units[script.index()].name.as_str())
 }
 
-/// Like [`placed`], but honors the D175 zero-Wasm fast path: whenever `store` holds a native
-/// host binary record (`script.bin`, `target <host>`) for `script` and does not hold a legacy
-/// `module.wasm` record, places `script` on [`Runner::Native`] so it runs confined under
-/// `bstd::procs::hermetic` (macOS Seatbelt / Linux Landlock + seccomp) with zero Wasm.
+/// Places every build script on [`Runner::Native`] (preserving [`placed`]'s `because` unit when
+/// already native), since Wasmtime execution has been removed and all build scripts run natively
+/// under `bstd::procs::hermetic`.
 pub fn placed_in_store(
-    store: &Path,
+    _store: &Path,
     graph: &UnitGraph<'_>,
     script: UnitId,
     mode: Mode,
-    host: &str,
+    _host: &str,
     alloc: Alloc<'_>,
 ) -> Runner {
-    let base = placed(graph, script, mode, alloc);
-    if matches!(base, Runner::Native { .. }) {
-        return base;
+    match placed(graph, script, mode, alloc) {
+        Runner::Native { because } => Runner::Native { because },
+        Runner::Wasm => Runner::Native { because: script },
     }
-    let Some(unit) = graph.units.get(script.index()) else { return base };
-    let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-    let has_native = crate::script_unit::module_of_native(
-        store,
-        unit.name.as_str(),
-        unit.version.as_str(),
-        &features,
-        host,
-    )
-    .ok()
-    .flatten()
-    .is_some();
-    if has_native {
-        let has_wasm = crate::script_unit::module_of(
-            store,
-            unit.name.as_str(),
-            unit.version.as_str(),
-            &features,
-        )
-        .ok()
-        .flatten()
-        .is_some();
-        if !has_wasm {
-            return Runner::Native { because: script };
-        }
-    }
-    base
 }
 
 /// What a command gives its native scripts. Every path absolute and canonical (Seatbelt matches

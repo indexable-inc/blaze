@@ -1347,6 +1347,10 @@ pub struct Buckets {
     /// Each trait question's answer, by the trait, the shape and whose impls it may hold
     /// ([`Seen`]).
     answers: Rows<(ItemKey, Shape, Seen), blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
+    /// Compact 16-byte SIMD prefilter fingerprints (`blaze_solve::prefilter::Fingerprint`),
+    /// aligned 1:1 with [`Buckets::answers`] so wide trait buckets carry precomputed
+    /// fingerprints without re-reading impl headers or predicates.
+    answer_fps: Rows<(ItemKey, Shape, Seen), blaze_own::Vec<blaze_solve::prefilter::Fingerprint, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
     /// Per answered trait question, the least-keyed candidate whose header failed: the
     /// question's gap. Only a question that HAS such a candidate is a gap of the body asking it,
     /// so a body's outcome never depends on which other bodies or rounds lowered what first.
@@ -1533,6 +1537,7 @@ impl Buckets {
         Buckets {
             alloc: body_alloc,
             answers: Rows::new_in(body_alloc),
+            answer_fps: Rows::new_in(body_alloc),
             answer_failed: Rows::new_in(body_alloc),
             provisional_answers: OnceCell::new(),
             sights: OnceCell::new(),
@@ -2264,7 +2269,8 @@ impl Buckets {
             return Ok(());
         }
         let view = store.tys.view();
-        let mut got = blaze_own::Vec::new_in(self.alloc);
+        let mut pairs: blaze_own::Vec<(ItemKey, blaze_solve::prefilter::Fingerprint), blaze_own::Alloc<'static>> =
+            blaze_own::Vec::new_in(self.alloc);
         // Candidates come sorted, so the first failed one is the least key.
         let mut first_failed = None;
         let mut used_provisional = false;
@@ -2290,15 +2296,24 @@ impl Buckets {
                     continue;
                 }
                 if h.trait_ == Some(trait_) && fits(shape_of(view, h.self_ty), shape) {
-                    got.push(checker_of(k));
+                    let fp = blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list());
+                    pairs.push((checker_of(k), fp));
                 }
             }
         }
-        got.sort_unstable();
-        // The gap first: a reader asks `trait_gap` before `impls_of`.
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        let mut got = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
+        let mut fps = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
+        for &(k, fp) in pairs.iter() {
+            got.push(k);
+            fps.push(fp);
+        }
+        // The gap and fingerprints first: a reader asks `trait_gap` / `impl_fingerprints`
+        // once `answers` is populated.
         if let Some(k) = first_failed {
             self.answer_failed.insert(asked, k);
         }
+        self.answer_fps.insert(asked, fps);
         self.answers.insert(asked, got);
         if used_provisional {
             let list = self.provisional_answers.get_or_init(|| RefCell::new(blaze_own::Vec::new_in(self.alloc)));
@@ -2317,6 +2332,7 @@ impl Buckets {
         let mut list = list.borrow_mut();
         for &asked in list.iter() {
             self.answers.remove(&asked);
+            self.answer_fps.remove(&asked);
             self.answer_failed.remove(&asked);
         }
         list.clear();
@@ -2432,6 +2448,16 @@ impl Buckets {
     /// The answer for `trait_` at `shape` from the impls `seen` names, once made.
     pub fn impls_seen(&self, trait_: ItemKey, shape: Shape, seen: Seen) -> Option<&[ItemKey]> {
         self.answers.get(&(trait_, shape, seen)).map(|v| v.as_slice())
+    }
+
+    /// Precomputed 16-byte SIMD fingerprints aligned 1:1 with [`Buckets::impls_of`].
+    pub fn impl_fingerprints(&self, trait_: ItemKey, shape: Shape) -> Option<&[blaze_solve::prefilter::Fingerprint]> {
+        self.impl_fingerprints_seen(trait_, shape, Seen::Program)
+    }
+
+    /// Precomputed 16-byte SIMD fingerprints aligned 1:1 with [`Buckets::impls_seen`].
+    pub fn impl_fingerprints_seen(&self, trait_: ItemKey, shape: Shape, seen: Seen) -> Option<&[blaze_solve::prefilter::Fingerprint]> {
+        self.answer_fps.get(&(trait_, shape, seen)).map(|v| v.as_slice())
     }
 
     /// The failed candidate (the least key, with why) of the answered trait question, if any:

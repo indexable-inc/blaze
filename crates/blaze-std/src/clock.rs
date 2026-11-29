@@ -93,6 +93,7 @@ impl core::fmt::Display for ProcessStartUnknown {
 impl core::error::Error for ProcessStartUnknown {}
 
 /// Reads the driver's clock: from [`Io::clock`].
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Clock {
     io: Io,

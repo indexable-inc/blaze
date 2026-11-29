@@ -259,7 +259,7 @@ fn a_proc_macro_without_a_runner_resolves_and_is_not_run() {
     );
 }
 
-/// Regression test for `wasmtime`'s `#[versioned_link]` inside `unsafe extern "C" { ... }` (both
+/// Regression test for a `#[versioned_link]` attribute macro inside `unsafe extern "C" { ... }` (both
 /// direct and nested inside an outer macro like `cfg_select!`): an attribute proc-macro applied
 /// to a foreign fn rewrites it into a top-level `#[link_name = "..."] fn ...;` without wrapping
 /// it in another `extern` block. Both `items_record::foreign_abi`, `items_record::call_foreign_abi`,
@@ -275,12 +275,12 @@ pub fn versioned_link(_attr: TokenStream, item: TokenStream) -> TokenStream { it
 macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }
 unsafe extern \"C\" {
     #[macros::versioned_link]
-    fn wasmtime_libunwind();
+    fn versioned_libunwind();
 }
 wrap! {
     unsafe extern \"C\" {
         #[macros::versioned_link]
-        fn wasmtime_libunwind_nested();
+        fn versioned_libunwind_nested();
     }
 }
 pub fn own() {}
@@ -298,11 +298,11 @@ pub fn own() {}
             let refused = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
             let has_ident = |needle: &str| (0..call.input.tokens().len()).any(|i| call.input.text_at(i) == needle);
             let text = match (call.kind, def.proc_name()) {
-                (ProcKind::Attr, Some("versioned_link")) if has_ident("wasmtime_libunwind_nested") => {
-                    "#[link_name = \"wasmtime_libunwind_nested_50_0_1\"] fn wasmtime_libunwind_nested();"
+                (ProcKind::Attr, Some("versioned_link")) if has_ident("versioned_libunwind_nested") => {
+                    "#[link_name = \"versioned_libunwind_nested_50_0_1\"] fn versioned_libunwind_nested();"
                 }
                 (ProcKind::Attr, Some("versioned_link")) => {
-                    "#[link_name = \"wasmtime_libunwind_50_0_1\"] fn wasmtime_libunwind();"
+                    "#[link_name = \"versioned_libunwind_50_0_1\"] fn versioned_libunwind();"
                 }
                 _ => return Err(refused),
             };
@@ -323,7 +323,7 @@ pub fn own() {}
     let names = resolved(&inputs, &RUNNER_FILES);
     let user = names.krate(0);
     assert!(names.notes(0).is_empty(), "unexpected notes: {:?}", names.notes(0));
-    for target in ["wasmtime_libunwind", "wasmtime_libunwind_nested"] {
+    for target in ["versioned_libunwind", "versioned_libunwind_nested"] {
         let (key, (it, at)) = user
             .tables
             .texts
@@ -349,7 +349,7 @@ pub fn own() {}
     let encoded = crate::items_record::encode(user, g.alloc()).expect("items encode");
     let aligned = crate::resolve::aligned(&encoded, g);
     let record = super::items_record::one_file(aligned, USER_SRC, g);
-    for target in ["wasmtime_libunwind", "wasmtime_libunwind_nested"] {
+    for target in ["versioned_libunwind", "versioned_libunwind_nested"] {
         let mut found_foreign = None;
         for i in 0..record.items() {
             let row = record.item_at(i).expect("item row").expect("present");

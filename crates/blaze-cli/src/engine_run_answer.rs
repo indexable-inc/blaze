@@ -55,7 +55,8 @@ fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
 impl Records for Stored<'_> {
     fn record(&self, name: Name) -> Result<Option<Key>, &'static str> {
         match crate::engine_ready_edit::page(self, name) {
-            Ok(page) => Ok(page.and_then(|page| page.record(name))),
+            Ok(Some(page)) => self.record_on(page, name).map_err(|_| REFUSED),
+            Ok(None) => Ok(None),
             Err(_) => Err(REFUSED),
         }
     }
@@ -191,18 +192,39 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             }
             Err(_) => return Err(RunIdsError::EngineAnswer { name: scope, what: REFUSED }),
         };
-        let seen = match self.answer.observations(scope) {
-            Ok(Some(seen)) => seen,
-            Ok(None) => {
-                self.refused(scope)?;
-                return Ok(None);
+        let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = match self.answer.observations(scope) {
+            Ok(Some(seen)) => {
+                let mut v = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
+                for (id, saw) in seen {
+                    v.push((id.of, id.cell, saw));
+                }
+                v
             }
+            Ok(None) => match self.answer.read_cells(scope) {
+                Ok(Some(reads)) => {
+                    let row_serial = blaze_answer::Serial(row.serial.0);
+                    let mut v = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
+                    for id in reads {
+                        let now = self.answer.cell(&id);
+                        let saw = if LastAnswer::moved(self.answer, id) <= row_serial {
+                            now
+                        } else if now == blaze_drive::key::ABSENT {
+                            ContentId([0xFF; 32])
+                        } else {
+                            blaze_drive::key::ABSENT
+                        };
+                        v.push((id.of, id.cell, saw));
+                    }
+                    v
+                }
+                Ok(None) => {
+                    self.refused(scope)?;
+                    return Ok(None);
+                }
+                Err(_) => return Err(RunIdsError::EngineAnswer { name: scope, what: REFUSED }),
+            },
             Err(_) => return Err(RunIdsError::EngineAnswer { name: scope, what: REFUSED }),
         };
-        let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
-        for (id, saw) in seen {
-            rows.push((id.of, id.cell, saw));
-        }
         rows.sort_unstable();
         let mut h = blaze_ids::Hasher::new(crate::run_ids::CHECKOUT_DEP_DIGEST_DOMAIN);
         h.id(&row.out);
@@ -239,19 +261,47 @@ pub(crate) fn facts_of(check: Name, payload: &[u8]) -> Result<&[u8], &'static st
 impl BodyReads for blaze_engine::Answer<'_> {
     fn proof(&self, check: Name, most: u32) -> Result<Proof, Unread> {
         let refused = |answer: &Self| LastAnswer::refusal(answer).is_some();
-        let seen = match self.observations(check) {
-            Ok(Some(seen)) => seen,
-            Ok(None) if refused(self) => return Err(Unread::Refused { check }),
-            Ok(None) => return Err(Unread::NoRow { check }),
-            Err(_) => return Err(Unread::Refused { check }),
-        };
-        let count = seen.len();
-        if count > most as usize {
-            return Err(Unread::TooManyReads { check, count, most });
-        }
         let mut fold = ProofFold::new(check);
-        for (id, saw) in seen {
-            fold.read(&cell_fact(id.of, id.cell), &saw, &self.cell(&id));
+        let most_usize = usize::try_from(most).unwrap_or(usize::MAX);
+        match self.observations(check) {
+            Ok(Some(seen)) => {
+                let count = seen.len();
+                if count > most_usize {
+                    return Err(Unread::TooManyReads { check, count, most });
+                }
+                for (id, saw) in seen {
+                    fold.read(&cell_fact(id.of, id.cell), &saw, &self.cell(&id));
+                }
+            }
+            Ok(None) => match self.read_cells(check) {
+                Ok(Some(reads)) => {
+                    let count = reads.len();
+                    if count > most_usize {
+                        return Err(Unread::TooManyReads { check, count, most });
+                    }
+                    let row_serial = match self.row_facts(check) {
+                        Ok(Some(facts)) => blaze_answer::Serial(facts.serial.0),
+                        Ok(None) if refused(self) => return Err(Unread::Refused { check }),
+                        Ok(None) => return Err(Unread::NoRow { check }),
+                        Err(_) => return Err(Unread::Refused { check }),
+                    };
+                    for id in reads {
+                        let now = self.cell(&id);
+                        let saw = if LastAnswer::moved(self, id) <= row_serial {
+                            now
+                        } else if now == blaze_drive::key::ABSENT {
+                            ContentId([0xFF; 32])
+                        } else {
+                            blaze_drive::key::ABSENT
+                        };
+                        fold.read(&cell_fact(id.of, id.cell), &saw, &now);
+                    }
+                }
+                Ok(None) if refused(self) => return Err(Unread::Refused { check }),
+                Ok(None) => return Err(Unread::NoRow { check }),
+                Err(_) => return Err(Unread::Refused { check }),
+            },
+            Err(_) => return Err(Unread::Refused { check }),
         }
         // A page refused while a digest was read answered `ABSENT` for it: never folded as one.
         if refused(self) {

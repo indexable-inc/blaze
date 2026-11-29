@@ -1920,7 +1920,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let failed = core::mem::replace(&mut fill.failed, HashMap::new_in(alloc));
     let report = fill.report;
 
-    let Run { files, tables, expansions, made, notes: run_notes, new_modules: _, block_places: _, prepares: _, held: held_bodies } = run;
+    let Run { files, tables, expansions, made, notes: run_notes, new_modules: _, block_places: _, prepares: _, held: held_bodies, shadowed_macros: _ } = run;
     // The held bodies (D189 step 4), by key (the fill's threads held them in no fixed order),
     // each with its cut of its module's textual sequence.
     let mut bodies: AVec<'a, HeldBody<'a>> = AVec::new_in(alloc);
@@ -2061,6 +2061,10 @@ pub enum BodySolveError<'a> {
     ProcExports { body: ItemKey, krate: &'a str, why: &'a str },
     /// The cell core wrote no scopes for the body's blocks.
     Cells { body: ItemKey, error: crate::cells::Unwritten },
+    /// Reading the crate's `ItemsRecord` failed while solving from persisted records (D189).
+    Items { body: ItemKey, error: crate::items_record::ItemsRecordError },
+    /// The held body's owning file or expansion text was absent or out of bounds (D189).
+    HeldBodySource { body: ItemKey, why: &'static str },
 }
 
 impl fmt::Display for BodySolveError<'_> {
@@ -2069,6 +2073,8 @@ impl fmt::Display for BodySolveError<'_> {
             BodySolveError::TreeRecord { body, error } => write!(f, "body {body:?}: the crate's module tree record: {error:?}"),
             BodySolveError::ProcExports { body, krate, why } => write!(f, "body {body:?}: crate `{krate}`: its proc-macro module exports could not be read: {why}"),
             BodySolveError::Cells { body, error } => write!(f, "body {body:?}: its blocks: {error}"),
+            BodySolveError::Items { body, error } => write!(f, "body {body:?}: the crate's items record: {error:?}"),
+            BodySolveError::HeldBodySource { body, why } => write!(f, "body {body:?}: held body source unavailable: {why}"),
         }
     }
 }
@@ -2302,7 +2308,413 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     macros.dedup();
     let questions = asked.take();
     let deps = crate::asked::encode(c.key, &[], &questions, alloc);
-    let Run { files: _, tables, expansions, made, notes, new_modules: _, block_places: _, held: _, prepares: _ } = run;
+    let Run { files: _, tables, expansions, made, notes, new_modules: _, block_places: _, held: _, prepares: _, shadowed_macros: _ } = run;
+    Ok(BodySolved {
+        scopes,
+        made_outside,
+        made: held(made.into_inner(), "made modules"),
+        outermost,
+        tables: held(tables.into_inner(), "tables"),
+        expansions: held(expansions.into_inner(), "expansions"),
+        notes: held(notes.into_inner(), "notes"),
+        reads: BodyReads { modules, enums, macros, deps },
+    })
+}
+
+/// Sans-IO host providing crate-level finished metadata for solving a held body's block scopes
+/// (D189 Step 2). Implemented both by [`CrateNamesHost`] (in-memory differential oracle) and
+/// [`RecordHost`] (persisted `NamesRecord` + `ItemsRecord` + `TreeRecord` without `CrateNames`).
+pub trait BodySolveHost<'a> {
+    fn crate_key(&self) -> CrateItemKey;
+    fn root_module(&self) -> ItemKey;
+    fn edition(&self) -> Edition;
+    fn file_at(&self, index: u32) -> Option<&'a SourceFile<'a>>;
+    fn expansion_at(&self, call: ItemKey) -> Option<&'a ExpansionText<'a>>;
+    fn chain_of(&self, module: ItemKey) -> Option<&'a [ItemKey]>;
+    fn has_scope(&self, module: ItemKey) -> bool;
+}
+
+/// In-memory [`BodySolveHost`] adapter over a solved [`CrateNames`] (preserves the
+/// `--block-scopes=bodies` differential oracle unchanged).
+#[derive(Clone, Copy)]
+pub struct CrateNamesHost<'a>(pub &'a CrateNames<'a>);
+
+impl<'a> BodySolveHost<'a> for CrateNamesHost<'a> {
+    fn crate_key(&self) -> CrateItemKey {
+        self.0.key
+    }
+
+    fn root_module(&self) -> ItemKey {
+        self.0.root
+    }
+
+    fn edition(&self) -> Edition {
+        self.0.edition
+    }
+
+    fn file_at(&self, index: u32) -> Option<&'a SourceFile<'a>> {
+        usize::try_from(index).ok().and_then(|i| self.0.files.get(i).copied())
+    }
+
+    fn expansion_at(&self, call: ItemKey) -> Option<&'a ExpansionText<'a>> {
+        self.0.expansions.get(&call).and_then(|e| e.made)
+    }
+
+    fn chain_of(&self, module: ItemKey) -> Option<&'a [ItemKey]> {
+        self.0.chains.get(&module).map(|c| c.as_slice())
+    }
+
+    fn has_scope(&self, module: ItemKey) -> bool {
+        self.0.done.contains_key(&module)
+    }
+}
+
+/// Persisted-record [`BodySolveHost`] backed by `NamesRecord`, `ItemsRecord`, `TreeRecord`
+/// (`BZMT` v5), file texts, and expansion texts — enabling [`solve_held_body_from_records`]
+/// without retaining [`CrateNames`] in memory (D189 Step 2).
+pub struct RecordHost<'a> {
+    pub names: crate::names_record::NamesRecord<'a>,
+    pub items: &'a crate::items_record::ItemsRecord<'a>,
+    pub tree: TreeRecord<'a>,
+    pub expansions: &'a HashMap<ItemKey, &'a ExpansionText<'a>, Alloc<'a>>,
+    pub files: &'a [&'a SourceFile<'a>],
+    file_index: &'a FileIndex<'a>,
+}
+
+impl<'a> RecordHost<'a> {
+    /// Opens a [`RecordHost`] by decoding `tree_bytes` (`BZMT` v5) once and indexing `files` by
+    /// path once per crate.
+    pub fn new(
+        names: crate::names_record::NamesRecord<'a>,
+        items: &'a crate::items_record::ItemsRecord<'a>,
+        tree_bytes: &'a [u8],
+        expansions: &'a HashMap<ItemKey, &'a ExpansionText<'a>, Alloc<'a>>,
+        files: &'a [&'a SourceFile<'a>],
+        bump: Bump<'a>,
+    ) -> Result<RecordHost<'a>, crate::tree_record::TreeRecordError> {
+        let alloc = bump.alloc();
+        let record = TreeRecord::read(tree_bytes, alloc)?;
+        let mut file_index: FileIndex<'a> = HashMap::with_capacity_in(files.len(), alloc);
+        for (i, f) in files.iter().enumerate() {
+            if let Ok(idx) = u32::try_from(i) {
+                file_index.insert(f.path, idx);
+            }
+        }
+        let file_index: &'a FileIndex<'a> = bump.alloc_val(file_index);
+        Ok(RecordHost { names, items, tree: record, expansions, files, file_index })
+    }
+}
+
+impl<'a> BodySolveHost<'a> for RecordHost<'a> {
+    fn crate_key(&self) -> CrateItemKey {
+        self.names.key()
+    }
+
+    fn root_module(&self) -> ItemKey {
+        self.names.root_module()
+    }
+
+    fn edition(&self) -> Edition {
+        self.items.edition()
+    }
+
+    fn file_at(&self, index: u32) -> Option<&'a SourceFile<'a>> {
+        usize::try_from(index).ok().and_then(|i| self.files.get(i).copied())
+    }
+
+    fn expansion_at(&self, call: ItemKey) -> Option<&'a ExpansionText<'a>> {
+        self.expansions.get(&call).copied()
+    }
+
+    fn chain_of(&self, module: ItemKey) -> Option<&'a [ItemKey]> {
+        self.names.chain(module)
+    }
+
+    fn has_scope(&self, module: ItemKey) -> bool {
+        self.names.scope(module).is_some()
+    }
+}
+
+/// Enum lookup backed by `run.tables.enums` (newly expanded in this body) + `NamesRecord::variants`
+/// (persisted crate enums, zero decode).
+struct RecordEnumNames<'r, 'a, 'rp, 'p> {
+    names: crate::names_record::NamesRecord<'a>,
+    run: &'r Run<'a, 'rp, 'p>,
+}
+
+impl<'a> crate::cells::EnumNames<&'a str> for RecordEnumNames<'_, 'a, '_, '_> {
+    fn holds(&self, of: ItemKey) -> bool {
+        held(self.run.tables.read(), "tables").enums.contains_key(&of) || self.names.variants(of).is_some()
+    }
+
+    fn variant(&self, of: ItemKey, ns: Namespace, name: &'a str) -> crate::cells::DepAnswer {
+        if let Some(v) = held(self.run.tables.read(), "tables").enums.get(&of) {
+            return match variant_answer(v.iter().copied(), ns, name) {
+                NameAnswer::Found { def, vis, .. } => crate::cells::DepAnswer::Found(def, vis),
+                NameAnswer::Absent => crate::cells::DepAnswer::NotFound,
+            };
+        }
+        match self.names.variants(of) {
+            Some(v) => match variant_answer(v.iter(), ns, name) {
+                NameAnswer::Found { def, vis, .. } => crate::cells::DepAnswer::Found(def, vis),
+                NameAnswer::Absent => crate::cells::DepAnswer::NotFound,
+            },
+            None => crate::cells::DepAnswer::Unknown,
+        }
+    }
+}
+
+/// Solves one held body's block scopes directly from persisted records ([`RecordHost`] +
+/// [`crate::held_bodies_record::HeldBodyRow`]) without keeping [`CrateNames`] in memory
+/// (D189 Step 2). Produces scopes, impls, locals, and read lists identical to
+/// [`solve_held_body_scratch`].
+#[expect(clippy::too_many_arguments, reason = "record-backed held body solve inputs, each named")]
+pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
+    host: &RecordHost<'a>,
+    row: crate::held_bodies_record::HeldBodyRow<'a>,
+    deps: &BodyDeps<'_, 'a>,
+    input: &CrateInput<'a>,
+    source: usize,
+    sources: &S,
+    prepares: &'a Prepares<'a>,
+    hook: crate::task::ScratchHook<'_>,
+    bump: Bump<'a>,
+) -> Result<BodySolved<'a>, BodySolveError<'a>> {
+    let alloc = bump.alloc();
+    let at = row.key;
+    let krate_key = host.names.key();
+    let root_module = host.names.root_module();
+    let edition = host.items.edition();
+
+    // Reconstruct the body's `BodySrc` and optional owning `ExpansionText` from the row's
+    // zero-copy coordinates.
+    let (body_text, writer, marks) = match row.source {
+        crate::held_bodies_record::HeldBodySource::File(file_idx) => {
+            let file = host
+                .file_at(file_idx)
+                .ok_or(BodySolveError::HeldBodySource { body: at, why: "file index out of range" })?;
+            let text = row
+                .slice_text(file.text)
+                .ok_or(BodySolveError::HeldBodySource { body: at, why: "file body slice out of bounds or invalid UTF-8" })?;
+            (text, None, None)
+        }
+        crate::held_bodies_record::HeldBodySource::Expansion(exp_idx) => {
+            let exp_idx_usize = usize::try_from(exp_idx)
+                .map_err(|_| BodySolveError::HeldBodySource { body: at, why: "expansion index overflow" })?;
+            let exp_row = host
+                .items
+                .expansion_at(exp_idx_usize)
+                .ok_or(BodySolveError::HeldBodySource { body: at, why: "expansion row missing from ItemsRecord" })?;
+            let exp_text = host
+                .expansion_at(exp_row.call)
+                .ok_or(BodySolveError::HeldBodySource { body: at, why: "expansion text missing from RecordHost" })?;
+            let text = row
+                .slice_text(exp_text.text)
+                .ok_or(BodySolveError::HeldBodySource { body: at, why: "expansion body slice out of bounds or invalid UTF-8" })?;
+            let marks = exp_text.column.ok().map(|column| crate::crate_roots::TextMarks { text: exp_text.text, column });
+            (text, Some(exp_text), marks)
+        }
+    };
+
+    let body_src = crate::task::BodySrc {
+        key: row.key,
+        module: row.module,
+        text: body_text,
+        loc: Loc { file: row.loc_file, offset: row.loc_offset },
+        written: row.written,
+        included_dir: row.included_dir,
+        depth: row.depth,
+        place: (row.place_owner, row.place_ord),
+        marks,
+        tokens: None,
+    };
+
+    // Reconstruct lightweight `Tree`, `Cfg`, `CrateRootBuilder`, `Tables::macros`, `chains`, and
+    // any ancestor `made_before` modules from the persisted records.
+    let n_mods = host.tree.modules.len();
+    let mut tree = Tree {
+        modules: AVec::with_capacity_in(n_mods, alloc),
+        by_key: HashMap::with_capacity_in(n_mods, alloc),
+        notes: AVec::new_in(alloc),
+        missing: AVec::new_in(alloc),
+    };
+    for (i, m) in host.tree.modules.iter().enumerate() {
+        let file = host.file_index.get(m.file).copied().unwrap_or(u32::MAX);
+        tree.by_key.insert(m.key, i);
+        tree.modules.push(crate::task::Module {
+            key: m.key,
+            parent: m.parent.and_then(|p| usize::try_from(p).ok()),
+            name: m.name,
+            file,
+            item: m.item.map(ItemIndex),
+            dir: AString::from_str_in(m.dir, alloc),
+            path_dir: AString::from_str_in(m.path_dir, alloc),
+            no_implicit_prelude: m.no_implicit_prelude,
+            macro_use: m.macro_use,
+            path: AString::from_str_in(m.path, alloc),
+        });
+    }
+
+    let atoms = host.items.cfg_atoms().map_err(|error| BodySolveError::Items { body: at, error })?;
+    let root_view = host.names.crate_root();
+    let cfg = Cfg::from_atoms(atoms, alloc).with_cfg_version(root_view.has_feature("cfg_version"));
+    let crate_root = CrateRootBuilder::from(&root_view, alloc);
+
+    let read_text = |of: crate::items_record::TextOf<'_>| -> Option<&'a str> {
+        match of {
+            crate::items_record::TextOf::File { index, .. } => host.file_at(index).map(|f| f.text),
+            crate::items_record::TextOf::Expansion { call } => host.expansion_at(call).map(|e| e.text),
+        }
+    };
+    let mut base_tables = Tables::with_by_place_in(alloc, false);
+    for i in 0..host.items.macros() {
+        if let Some(mrow) = host.items.macro_at(i).map_err(|error| BodySolveError::Items { body: at, error })?
+            && let Some(src) = host.items.macro_src(mrow.key, &read_text).map_err(|error| BodySolveError::Items { body: at, error })?
+        {
+            base_tables.macros.insert(mrow.key, src);
+        }
+    }
+
+    let mut chains: HashMap<ItemKey, AVec<'a, ItemKey>, Alloc<'a>> = HashMap::new_in(alloc);
+    let mut made_before: HashMap<ItemKey, MadeModule<'a>, Alloc<'a>> = HashMap::new_in(alloc);
+    let mut chain_made: AVec<'a, ItemKey> = AVec::new_in(alloc);
+    if let Some(up) = host.names.chain(row.module) {
+        chains.insert(row.module, AVec::from_slice_in(up, alloc));
+        for &m in up {
+            if !tree.by_key.contains_key(&m) {
+                chain_made.push(m);
+                let mod_row = host.items.module(m).map_err(|error| BodySolveError::Items { body: at, error })?;
+                let path = mod_row.and_then(|r| r.path).unwrap_or("");
+                let name = path.rsplit("::").next().filter(|s| !s.is_empty());
+                let parent = mod_row.and_then(|r| r.parent);
+                let info = ModuleInfo {
+                    krate: krate_key,
+                    parent,
+                    name,
+                    no_implicit_prelude: host.names.no_implicit_prelude(m),
+                };
+                let m_chain = host
+                    .names
+                    .chain(m)
+                    .map_or_else(|| AVec::new_in(alloc), |c| AVec::from_slice_in(c, alloc));
+                made_before.insert(
+                    m,
+                    MadeModule {
+                        info,
+                        decls: DeclsBuilder::new_in(alloc),
+                        chain: m_chain,
+                        path,
+                        dir: "",
+                        path_dir: "",
+                        at: At::File(row.loc_file),
+                        item: None,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(p) = crate_root.head.prelude
+        && let Some(up) = host.names.chain(p)
+    {
+        chains.insert(p, AVec::from_slice_in(up, alloc));
+    }
+
+    let asked = crate::asked::Asked::new_in(bump);
+    let built = Built { crates: &deps.slots, by_prefix: deps.by_prefix, asked: Some(&asked) };
+    let kept = crate::expansions::KeptExpansions::none(alloc);
+    let no_decls: HashMap<ItemKey, (ModuleInfo<&'a str>, DeclsBuilder<'a, &'a str>), Alloc<'a>> = HashMap::new_in(alloc);
+    let whole_tree = sources.reach_plant() == ReachPlant::WholeTree;
+    let files = if whole_tree {
+        let mut files = FileSet::new_in(alloc);
+        for &f in host.files.iter() {
+            files.add(f);
+        }
+        files
+    } else {
+        FileSet::over(host.files, host.file_index, alloc)
+    };
+    let listed = if input.implicit.proc_macro {
+        sources
+            .proc_exports(source)
+            .map_err(|why| BodySolveError::ProcExports { body: at, krate: input.name, why })?
+            .is_some()
+    } else {
+        false
+    };
+    let run = Run::new_in(files, prepares, alloc);
+    let base = Base {
+        index: source,
+        key: krate_key,
+        edition,
+        shown_from: input.shown_from,
+        script: input.script,
+        cfg: &cfg,
+        tree: &tree,
+        tables: &base_tables,
+        decls: &no_decls,
+        root: &crate_root,
+        chains: &chains,
+        record: Some(&host.tree),
+        built: &built,
+        sources,
+        listed,
+        proc_macro: false,
+        kept: &kept,
+        blocks: BlocksAt::Body,
+        made_before: Some(&made_before),
+        alloc,
+        bump,
+    };
+    let macros_read: core::cell::RefCell<AVec<'a, (ItemKey, ContentId)>> = core::cell::RefCell::new(AVec::new_in(alloc));
+    let (scopes, made_outside, outermost, modules, enums) = {
+        let mark = |_: crate::task::Stage| {};
+        let part = |_: ExpandPart, _: &str, _: usize| {};
+        let seen = |_: ItemKey, _: &str| {};
+        let scratch = |_: &mut dyn FnMut(Alloc<'_>)| crate::task::Scratch::Kept;
+        let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
+        make_blocks(&base, &run, core::slice::from_ref(&body_src), writer, alloc, None);
+        let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
+        outermost.extend(held(run.block_places.lock(), "block places").iter().filter(|&(_, &p)| p == body_src.place).map(|(&k, _)| k));
+        outermost.sort_unstable();
+        let mut cuts: AVec<'a, (ItemKey, u32)> = AVec::new_in(alloc);
+        if let Some(len) = row.cut {
+            cuts.extend(outermost.iter().map(|&k| (k, len)));
+        }
+        let made = |out: &mut AVec<'a, ItemKey>| {
+            out.extend_from_slice(&chain_made);
+            out.extend(held(run.made.read(), "made modules").keys().copied());
+        };
+        let own = |k: ItemKey| held(run.made.read(), "made modules").contains_key(&k);
+        let places = |m: ItemKey| held(run.block_places.lock(), "block places").get(&m).copied();
+        let expand = |call: ItemKey, def: Def| {
+            if prefix(def.key) == krate_key.prefix()
+                && let Some(src) = base_tables.macros.get(&def.key)
+            {
+                macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(*src))));
+            }
+            let _ = crate::task::Expand::expand(&cx, ExpandRequest { call, def });
+        };
+        let record_enums = RecordEnumNames { names: host.names, run: &run };
+        let enums = crate::cells::LoggedEnums::new(&record_enums, alloc);
+        let finished = crate::cells::RecordFinishedScopes::new(host.names, alloc);
+        let mut chain: AVec<'a, ItemKey> = AVec::new_in(alloc);
+        if let Some(up) = host.names.chain(row.module) {
+            chain.extend(up.iter().rev().copied().take_while(|k| !made_before.contains_key(k)));
+        }
+        let prelude: &[ItemKey] = crate_root.head.prelude.and_then(|p| host.names.chain(p)).unwrap_or(&[]);
+        let solved = crate::task::Scratch::run(hook, alloc, |work: Alloc<'_>| {
+            let btree = crate::cells::BodyTree { made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
+            crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, root_module, btree, &expand, work, alloc)
+        })
+        .map_err(|error| BodySolveError::Cells { body: at, error })?;
+        (solved.scopes, solved.made_outside, outermost, finished.read(), enums.read())
+    };
+    let mut macros = macros_read.into_inner();
+    macros.sort_unstable();
+    macros.dedup();
+    let questions = asked.take();
+    let deps = crate::asked::encode(krate_key, &[], &questions, alloc);
+    let Run { files: _, tables, expansions, made, notes, new_modules: _, block_places: _, held: _, prepares: _, shadowed_macros: _ } = run;
     Ok(BodySolved {
         scopes,
         made_outside,
@@ -3140,6 +3552,27 @@ impl<'a, S> Base<'_, 'a, S> {
     }
 }
 
+/// Incrementally-maintained sorted, deduplicated list of non-builtin macro names declared in
+/// `base.tables.macros` + `run.tables.macros`. Initialized lazily on the first parallel wave of
+/// [`FillCx::expand_batch`] and updated in O(log M) whenever [`add_lowered`] adds a non-builtin
+/// macro, eliminating per-wave O(M log M) re-scans and re-sorts.
+struct ShadowedMacros<'a> {
+    initialized: bool,
+    names: AVec<'a, &'a str>,
+}
+
+impl<'a> ShadowedMacros<'a> {
+    fn new_in(alloc: Alloc<'a>) -> ShadowedMacros<'a> {
+        ShadowedMacros { initialized: false, names: AVec::new_in(alloc) }
+    }
+
+    fn insert_sorted(&mut self, name: &'a str) {
+        if let Err(pos) = self.names.binary_search(&name) {
+            self.names.insert(pos, name);
+        }
+    }
+}
+
 /// What the expansions of one crate add, shared by the fill's threads.
 struct Run<'a, 'r, 'p> {
     files: Mutex<FileSet<'a>>,
@@ -3159,6 +3592,8 @@ struct Run<'a, 'r, 'p> {
     /// shared by every crate it resolves (a definition is keyed by its defining item, which
     /// names its crate).
     prepares: &'r Prepares<'p>,
+    /// Incremental sorted set of shadowed (non-builtin) macro names for `expand_batch`.
+    shadowed_macros: RwLock<ShadowedMacros<'a>>,
 }
 
 impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
@@ -3177,6 +3612,7 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
             new_modules: Mutex::new(AVec::new_in(alloc)),
             block_places: Mutex::new(HashMap::new_in(alloc)),
             held: Mutex::new(AVec::new_in(alloc)),
+            shadowed_macros: RwLock::new(ShadowedMacros::new_in(alloc)),
         }
     }
 
@@ -3614,19 +4050,25 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
 
         // Phase 1: snapshot read-only inputs and handle `base.built.ask` / `seen` / proc-macro
         // caller warm-up sequentially on the main thread before any worker starts.
-        let mut base_shadowed: AVec<'a, &'a str> = AVec::new_in(home);
         let mut prepared: AVec<'a, PrepCall<'_, 'a>> = AVec::with_capacity_in(requests.len(), home);
         {
             let tables_r = held(self.run.tables.read(), "tables");
             let made_r = held(self.run.made.read(), "made modules");
             let files_r = held(base_files(self.run), "files");
-            for m in self.base.tables.macros.values().chain(tables_r.macros.values()) {
-                if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
-                    base_shadowed.push(m.name);
+            if !held(self.run.shadowed_macros.read(), "shadowed macros").initialized {
+                let mut shadowed_w = held(self.run.shadowed_macros.write(), "shadowed macros");
+                if !shadowed_w.initialized {
+                    shadowed_w.names.reserve(self.base.tables.macros.len().saturating_add(tables_r.macros.len()));
+                    for m in self.base.tables.macros.values().chain(tables_r.macros.values()) {
+                        if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
+                            shadowed_w.names.push(m.name);
+                        }
+                    }
+                    shadowed_w.names.sort_unstable();
+                    shadowed_w.names.dedup();
+                    shadowed_w.initialized = true;
                 }
             }
-            base_shadowed.sort_unstable();
-            base_shadowed.dedup();
             let mut proc_warmed = false;
             for &(call, def) in requests {
                 if def == crate::cells::KEEP_ITEM || def == crate::cells::PROC_MACRO_HARNESS {
@@ -3692,45 +4134,48 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
 
         // Phase 2: expand, render, outline, and lower all parallelizable calls concurrently.
         let mut results: AVec<'a, ParCallResult<'a>> = AVec::with_capacity_in(prepared.len(), home);
-        let base_shadowed_slice = base_shadowed.as_slice();
-        let base = self.base;
-        let run = self.run;
-        par.map(
-            prepared.len(),
-            |idx| {
-                let Some(PrepCall::Parallel(input)) = prepared.get(idx) else {
-                    return ParCallResult::Serial;
-                };
-                let mut res = None;
-                let _ = par.call_scratch(&mut |scratch_alloc| {
-                    res = Some(expand_one_par(
-                        base,
-                        run,
-                        input,
-                        crate_env,
-                        base_shadowed_slice,
-                        attr_plant,
-                        attr_order,
-                        scratch_alloc,
-                        par_bump,
-                    ));
-                });
-                res.unwrap_or_else(|| {
-                    expand_one_par(
-                        base,
-                        run,
-                        input,
-                        crate_env,
-                        base_shadowed_slice,
-                        attr_plant,
-                        attr_order,
-                        par_alloc,
-                        par_bump,
-                    )
-                })
-            },
-            &mut results,
-        );
+        {
+            let shadowed_r = held(self.run.shadowed_macros.read(), "shadowed macros");
+            let base_shadowed_slice = shadowed_r.names.as_slice();
+            let base = self.base;
+            let run = self.run;
+            par.map(
+                prepared.len(),
+                |idx| {
+                    let Some(PrepCall::Parallel(input)) = prepared.get(idx) else {
+                        return ParCallResult::Serial;
+                    };
+                    let mut res = None;
+                    let _ = par.call_scratch(&mut |scratch_alloc| {
+                        res = Some(expand_one_par(
+                            base,
+                            run,
+                            input,
+                            crate_env,
+                            base_shadowed_slice,
+                            attr_plant,
+                            attr_order,
+                            scratch_alloc,
+                            par_bump,
+                        ));
+                    });
+                    res.unwrap_or_else(|| {
+                        expand_one_par(
+                            base,
+                            run,
+                            input,
+                            crate_env,
+                            base_shadowed_slice,
+                            attr_plant,
+                            attr_order,
+                            par_alloc,
+                            par_bump,
+                        )
+                    })
+                },
+                &mut results,
+            );
+        }
 
         // Phase 3: commit sequentially in exact deterministic `requests` order, re-running any
         // call that hit `Serial` or whose eager-builtin lookup was shadowed by an earlier call in
@@ -5186,6 +5631,7 @@ impl<'a> TokenRecorder<'a> {
             | LitKind::Char
             | LitKind::Byte
             | LitKind::StrRaw(_)
+            | LitKind::DocStrRaw(_)
             | LitKind::ByteStrRaw(_)
             | LitKind::CStrRaw(_) => {
                 let Ok(suffix_len) = usize::try_from(suffix_len) else {
@@ -5205,7 +5651,7 @@ impl<'a> TokenRecorder<'a> {
                     LitKind::Str => (LitToken::Str, is_clean_escaped_str(body, StrFlavor::Str)),
                     LitKind::ByteStr => (LitToken::ByteStr, is_clean_escaped_str(body, StrFlavor::ByteStr)),
                     LitKind::CStr => (LitToken::CStr, is_clean_escaped_str(body, StrFlavor::CStr)),
-                    LitKind::StrRaw(n) => (LitToken::Str, is_clean_raw_str(body, n, StrFlavor::Str)),
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => (LitToken::Str, is_clean_raw_str(body, n, StrFlavor::Str)),
                     LitKind::ByteStrRaw(n) => (LitToken::ByteStr, is_clean_raw_str(body, n, StrFlavor::ByteStr)),
                     LitKind::CStrRaw(n) => (LitToken::CStr, is_clean_raw_str(body, n, StrFlavor::CStr)),
                     LitKind::Char => (LitToken::Char, is_clean_char_lit(body, CharFlavor::Char)),
@@ -6991,6 +7437,16 @@ fn base_files<'r, 'a>(run: &'r Run<'a, '_, '_>) -> LockResult<std::sync::MutexGu
 
 /// A fragment's tables added to the run's.
 fn add_lowered<'a, 's>(run: &Run<'a, '_, '_>, owner: ItemKey, at: At, out: Lowered<'a, 'a, 's>) {
+    if !out.macros.is_empty() && held(run.shadowed_macros.read(), "shadowed macros").initialized {
+        let mut shadowed = held(run.shadowed_macros.write(), "shadowed macros");
+        if shadowed.initialized {
+            for (_, m) in out.macros.iter() {
+                if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
+                    shadowed.insert_sorted(m.name);
+                }
+            }
+        }
+    }
     let notes = held(run.tables.write(), "tables").add(owner, at, out);
     let mut held_notes = held(run.notes.lock(), "notes");
     held_notes.extend(notes.into_iter().map(NamesNote::Lower));

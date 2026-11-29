@@ -84,7 +84,6 @@ crates/blaze-cli/src/test_cache.rs	STATE_VERSION	test decode_state_refuses_previ
 crates/blaze-cli/src/unused_deps.rs	FILE_REFS_MAGIC	none
 crates/blaze-cli/src/test_cache.rs	VERIFIED_MAGIC	none
 crates/blaze-cli/src/test_cache.rs	VERIFIED_VERSION	test decode_verified_refuses_previous_v1_layout
-crates/blaze-cli/src/wasm64_compile.rs	WASM64_LAYOUT_PASSES	not persisted: maximum loop pass count for checkout manifest layout
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	none
 crates/blaze-code/src/record.rs	MAGIC	none
 crates/blaze-cunit/src/index.rs	INDEX_MAGIC	none
@@ -113,9 +112,6 @@ crates/blaze-export/src/macho.rs	LC_BUILD_VERSION	none
 crates/blaze-export/src/macho.rs	MH_MAGIC_64	none
 crates/blaze-export/src/native_dylib.rs	DYLIB_VERSION	none
 crates/blaze-export/src/sign.rs	VERSION	none
-crates/blaze-export/src/wasm64.rs	RING_ABI_VERSION	none
-crates/blaze-export/src/wasm64.rs	WASM_MAGIC	none
-crates/blaze-export/src/wasm64.rs	WASM_VERSION	none
 crates/blaze-fetch/src/index/record.rs	FORMAT	none
 crates/blaze-fetch/src/index/record.rs	MAGIC	none
 crates/blaze-fetch/src/index/record.rs	VERSION_ROW	none
@@ -261,7 +257,6 @@ crates/blaze-std/src/spec.rs	VERSION	none
 crates/blaze-std/src/task.rs	LAYOUT	not persisted: an enum value of this build
 crates/blaze-std/src/telemetry/sampler/symbols.rs	ELF_MAGIC	none
 crates/blaze-std/src/telemetry/sampler/symbols.rs	MH_MAGIC_64	none
-crates/blaze-std/src/wasm64.rs	ABI_VERSION	none
 crates/blaze-std/src/wire.rs	VERSION	none
 crates/blaze-std/src/zip.rs	VERSION_MADE_BY_UNIX_20	not persisted: PKZIP archive header version constant
 crates/blaze-std/src/zip.rs	VERSION_NEEDED_20	not persisted: PKZIP archive header version constant
@@ -300,7 +295,6 @@ crates/blaze-unicode/src/lib.rs	UNICODE_VERSION	none
 crates/blaze-unicode/src/tables.rs	UNICODE_VERSION	none
 crates/blaze-unit-graph/src/record.rs	MAGIC	test previous_magic_bug4_is_refused
 crates/blaze-unit-graph/src/sources.rs	LAYOUT_PASSES	none
-crates/blaze-wasi/src/seed.rs	VERSION	not persisted: the ABI's version
 crates/blaze-watch/src/frame.rs	VERSION	none
 crates/blaze-watch/src/pack.rs	MAGIC	none
 crates/blaze-watch/src/pack.rs	VERSION	none
@@ -362,4 +356,10 @@ crates/blaze-git/src/vfs.rs	BGOV_VERSION	none
 crates/blaze-git/src/worktree.rs	BGWT_MAGIC	none
 crates/blaze-git/src/worktree.rs	BGWT_VERSION	none
 crates/blaze-ladder/src/run/export_lto.rs	BUILT_LIR_CACHE_MAGIC	none
-crates/blaze-ladder/src/run/export_lto.rs	EMIT_BODY_CACHE_MAGIC	none
+crates/blaze-compute-quic/src/protocol.rs	WIRE_MAGIC	not persisted: QUIC distributed compute wire protocol magic
+crates/blaze-item-merkle/src/node.rs	NODE_MAGIC	none
+crates/blaze-item-merkle/src/node.rs	NODE_VERSION	none
+crates/blaze-item-merkle/src/tree.rs	TREE_MAGIC	none
+crates/blaze-item-merkle/src/tree.rs	TREE_VERSION	none
+crates/blaze-native-macro/src/abi.rs	HOST_ABI_VERSION	not persisted: in-process native proc-macro host ABI version
+crates/blaze-native-macro/src/abi.rs	MODULE_MAGIC	not persisted: in-process native proc-macro module descriptor magic

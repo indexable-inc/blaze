@@ -148,7 +148,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     /// Resolves one or more host-executed units (`BuildScript` and/or `ProcMacro`) and their
-    /// transitive dependencies for a specific execution `platform` (such as `wasm64-blaze-wasip1`),
+    /// transitive dependencies for a specific execution `platform` (such as the native host target),
     /// evaluating every `[target.'cfg(...)'.dependencies]` predicate strictly against `platform`.
     pub fn for_host_units(
         lock: &'l Lock<'a>,

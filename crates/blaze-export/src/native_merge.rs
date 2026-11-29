@@ -853,6 +853,7 @@ mod tests {
             fixups: Vec::new_in(a),
             entry: START,
             placed: homes,
+            placed_data: Vec::new_in(a),
             placed_member: Vec::new_in(a),
             tables_room: 0x8000 - START,
             inits: None,

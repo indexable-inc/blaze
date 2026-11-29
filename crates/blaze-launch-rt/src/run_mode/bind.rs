@@ -114,21 +114,36 @@ impl Bind for Dlsym {
 ///   `span_exit` frames on the stack before libunwind walks it)
 /// - `dl_iterate_phdr` (Linux) → [`crate::symbols::iterate`] (in-process backtrace symbols)
 ///
+/// Optionally intercepts:
+/// - `remap_bins`: `CARGO_BIN_EXE_*` guest path remapping (`super::bin_remap`)
+/// - `observe_test_reads`: sandboxed test OS-call read wrappers
+///   ([`crate::observe::test_reads::test_intercept`]), enabled only in test observation mode so
+///   normal `blaze run` pays zero overhead.
+///
 /// Intentionally does NOT intercept `sigaction`/`signal` in `run_mode`: `run_mode` installs
 /// `fault_report::install` (chained directly to the previous action), not `signals::install`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LauncherOwn<B> {
     inner: B,
     remap_bins: bool,
+    observe_test_reads: bool,
 }
 
 impl<B> LauncherOwn<B> {
     pub const fn new(inner: B) -> LauncherOwn<B> {
-        LauncherOwn { inner, remap_bins: false }
+        LauncherOwn { inner, remap_bins: false, observe_test_reads: false }
     }
 
     pub const fn with_bin_remap(inner: B, remap_bins: bool) -> LauncherOwn<B> {
-        LauncherOwn { inner, remap_bins }
+        LauncherOwn { inner, remap_bins, observe_test_reads: false }
+    }
+
+    /// Enables or disables sandboxed test-read symbol interception
+    /// ([`crate::observe::test_reads::test_intercept`]). Disabled by default so ordinary
+    /// `blaze run` binds direct libc symbols with zero wrapper overhead.
+    pub const fn with_test_reads(mut self, observe_test_reads: bool) -> LauncherOwn<B> {
+        self.observe_test_reads = observe_test_reads;
+        self
     }
 }
 
@@ -200,6 +215,11 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             } {
                 return Some(target);
             }
+        }
+        if self.observe_test_reads
+            && let Some(target) = crate::observe::test_reads::test_intercept(name)
+        {
+            return Some(target);
         }
         self.inner.intercept(name)
     }
@@ -642,5 +662,49 @@ impl Bind for Table {
                 Unbound::OtherSystem { .. } => BindError::OtherSystem,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod test_read_bind_tests {
+    use super::{Bind, Dlsym, LauncherOwn, ObservedBind};
+    use crate::observe::test_reads;
+
+    #[test]
+    fn test_read_intercepts_are_active_only_when_enabled() {
+        let syms = [
+            "open",
+            "openat",
+            "stat",
+            "lstat",
+            "fstatat",
+            "opendir",
+            "readdir",
+            "closedir",
+            "getenv",
+            "clock_gettime",
+        ];
+        // Normal `blaze run` binder (`observe_test_reads == false`) pays zero wrapper overhead.
+        let mut plain = LauncherOwn::new(Dlsym);
+        for sym in syms {
+            assert_eq!(plain.intercept(sym), None, "normal run must not intercept `{sym}`");
+        }
+
+        // Test observation binder wires all 10 `test_reads::test_intercept` symbols.
+        let mut test_bind = LauncherOwn::new(Dlsym).with_test_reads(true);
+        for sym in syms {
+            assert_eq!(
+                test_bind.intercept(sym),
+                test_reads::test_intercept(sym),
+                "test mode must bind `{sym}` to test_reads::test_intercept",
+            );
+        }
+        // Core launcher intercepts and unintercepted libc symbols stay intact.
+        assert_eq!(test_bind.intercept("pthread_create"), Some(crate::threads::create as *const () as u64));
+        assert_eq!(test_bind.intercept("memcpy"), None);
+
+        // When layered under `ObservedBind`, test-mode `getenv` wins over telemetry `traced_getenv`.
+        let mut layered = ObservedBind::new(LauncherOwn::new(Dlsym).with_test_reads(true));
+        assert_eq!(layered.intercept("getenv"), test_reads::test_intercept("getenv"));
     }
 }

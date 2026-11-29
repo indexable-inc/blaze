@@ -220,7 +220,7 @@ pub(crate) struct JobTexts<'n> {
     /// slice in O(1) instead of re-allocating in `self.frame` per body.
     pub(crate) proc_exports_cache: core::cell::OnceCell<Result<Option<&'n [blaze_scope::resolve::ProcExport<'n>]>, &'n str>>,
     /// Live status board and clock, when running inside `engine_check`: reports active
-    /// Wasmtime proc-macro expansions (`WorkKind::ProcMacro`) while they execute.
+    /// Native proc-macro expansions (`WorkKind::ProcMacro`) while they execute.
     pub(crate) activity: Option<(&'n crate::engine_status::Board<'n>, &'n bstd::clock::Clock)>,
 }
 

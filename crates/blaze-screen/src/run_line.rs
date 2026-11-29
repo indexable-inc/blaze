@@ -41,6 +41,8 @@ pub const MAX_GROUP_ITEMS: usize = 3;
 pub const ITEM_LABEL_BYTES: usize = 96;
 /// Maximum UTF-8 bytes kept for the concise stage hint (e.g. `names / bodies`).
 pub const HINT_BYTES: usize = 48;
+/// Maximum UTF-8 bytes kept for the persistent target/profile header (e.g. `rg (release)`).
+pub const TARGET_BYTES: usize = 64;
 /// Number of distinct work categories in [`WorkKind`].
 pub const WORK_KINDS: usize = 4;
 /// A terminal narrower than this gets no status: the glyph and a word would not fit.
@@ -54,7 +56,7 @@ pub enum WorkKind {
     BuildScript = 0,
     /// Downloading or adopting crate sources (`fetch`).
     Fetch = 1,
-    /// Proc-macro module lookup or Wasmtime expansion (`proc-macro`).
+    /// Proc-macro module lookup or native in-process expansion (`proc-macro`).
     ProcMacro = 2,
     /// Blaze's own compiler/runner work (checking, building, linking, testing).
     Blaze = 3,
@@ -137,6 +139,10 @@ pub enum Stage {
     Roots,
     /// Linking the native image for `blaze run` / `blaze test`.
     Linking,
+    /// Whole-program ThinLTO optimization (`blaze build --release`).
+    Lto,
+    /// Assembling compiled records and datums before linking (`blaze build --release`).
+    Assembling,
     /// Running test suites (`blaze test`).
     Testing,
 }
@@ -151,6 +157,8 @@ impl Stage {
             Stage::Names => "opening names",
             Stage::Roots => "finding roots",
             Stage::Linking => "linking",
+            Stage::Lto => "lto",
+            Stage::Assembling => "assembling",
             Stage::Testing => "testing",
         }
     }
@@ -192,6 +200,13 @@ pub enum Step<'a> {
     /// Structured live activity snapshot grouped by [`WorkKind`] (`build.rs`, `fetch`,
     /// `proc-macro`, Blaze).
     Activity(Activity<'a>),
+    /// Persistent target/profile label shown on line 0 of [`StatusBlock`] (e.g. `"rg (release)"`,
+    /// `"rg (dev)"`). Preserved across stage transitions and [`Step::Activity`] snapshots.
+    Target(&'a str),
+    /// Upper bound (`0..=10` bar segments) on the rendered progress bar while downstream stages
+    /// remain unplanned (e.g. `blaze check` before `Bodies`/`Lints` are planned). `10` removes the
+    /// cap.
+    ProgressCap(u8),
     /// The command is about to write a line of its own: nothing live until the next event.
     Says,
 }
@@ -263,10 +278,15 @@ pub struct StatusGroup<'a> {
 pub struct StatusBlock<'a> {
     /// Command word shown on the summary line (`"check"`, `"run"`, `"test"`, `"build"`).
     pub command: &'static str,
-    /// Concise verb for Blaze's own work (`"checking"`, `"building"`, `"linking"`, `"testing"`).
+    /// Optional persistent target/profile header (e.g. `"rg (release)"`, `"rg (dev)"`).
+    pub target: Option<&'a str>,
+    /// Concise verb for Blaze's own work (`"checking"`, `"building"`, `"lto"`, `"assembling"`, `"linking"`, `"testing"`).
     pub verb: &'static str,
     /// Overall `(done, total)` progress bar counts, when known.
     pub progress: Option<(u32, u32)>,
+    /// Maximum filled segments out of 10 (`10` = uncapped; `< 10` caps bar below 100% while
+    /// downstream stages are still unplanned).
+    pub progress_cap: u8,
     /// Total currently active tasks across all categories.
     pub active: u32,
     /// Optional concise sub-stage hint for Blaze's category row (e.g. `"names / bodies"`).
@@ -447,6 +467,11 @@ pub struct RunStatus {
     progress: Option<(&'static str, u32, u32)>,
     /// Structured grouped activity snapshot when reporting live build tasks.
     activity: Option<StoredActivity>,
+    /// Persistent target/profile label (e.g. `rg (release)`), preserved across stages.
+    target: [u8; TARGET_BYTES],
+    target_len: u8,
+    /// Maximum filled bar segments out of 10 (`10` = uncapped).
+    progress_cap: u8,
     /// A function is being answered (since the last stage began).
     item: bool,
     path: [u8; PATH_BYTES],
@@ -480,6 +505,9 @@ impl RunStatus {
             stage: None,
             progress: None,
             activity: None,
+            target: [0; TARGET_BYTES],
+            target_len: 0,
+            progress_cap: 10,
             item: false,
             path: [0; PATH_BYTES],
             path_len: 0,
@@ -534,6 +562,7 @@ impl RunStatus {
                 self.stage = Some(stage);
                 self.progress = None;
                 self.activity = None;
+                self.progress_cap = 10;
                 self.item = false;
                 self.path_len = 0;
             }
@@ -565,8 +594,22 @@ impl RunStatus {
                 self.progress = None;
                 self.item = false;
             }
+            Step::Target(label) => {
+                self.target_len = u8::try_from(copy_prefix(label, &mut self.target)).unwrap_or(0);
+            }
+            Step::ProgressCap(cap) => {
+                self.progress_cap = cap.min(10);
+            }
             Step::Says => self.held = true,
         }
+    }
+
+    fn target_str(&self) -> Option<&str> {
+        let len = usize::from(self.target_len);
+        if len == 0 {
+            return None;
+        }
+        self.target.get(..len).and_then(|slice| core::str::from_utf8(slice).ok()).filter(|s| !s.is_empty())
     }
 
     /// The end of `path` that fits [`PATH_BYTES`], cut at a character's start.
@@ -643,8 +686,10 @@ impl RunStatus {
             let line = self.line();
             let block = StatusBlock {
                 command: self.command.word(),
+                target: self.target_str(),
                 verb: line.word,
                 progress: line.progress,
+                progress_cap: self.progress_cap,
                 active: 0,
                 hint: line.path,
                 groups: [None; WORK_KINDS],
@@ -666,8 +711,10 @@ impl RunStatus {
             let line = self.line();
             return StatusBlock {
                 command: self.command.word(),
+                target: self.target_str(),
                 verb: line.word,
                 progress: line.progress,
+                progress_cap: self.progress_cap,
                 active: 0,
                 hint: line.path,
                 groups: [None; WORK_KINDS],
@@ -700,8 +747,10 @@ impl RunStatus {
         }
         StatusBlock {
             command: self.command.word(),
+            target: self.target_str(),
             verb: act.verb,
             progress: act.progress,
+            progress_cap: self.progress_cap,
             active: act.active,
             hint: act.hint_str(),
             groups,
@@ -1439,5 +1488,90 @@ mod tests {
         let truncated = group.items[1].expect("second item").label;
         assert_eq!(truncated.len(), 95, "must stop before 2-byte char crossing 96-byte limit");
         assert!(truncated.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn target_header_persists_across_stages_and_fits_every_width() {
+        let colour = Terminal { caps: blaze_report::Caps { color: true, links: false, width: Some(100) }, ..Terminal::PIPE };
+        let mut tui = RunStatus::new(RunStatusOpts { caps: caps(100), command: Command::Build });
+        tui.see(0, Step::Target("rg (release)"));
+        tui.see(10, Step::Began(Stage::Checking));
+        let blaze_items = [ActiveItemRef { label: "rg::main", elapsed_ms: 1_200 }];
+        let groups = [ActiveGroupRef { kind: WorkKind::Blaze, items: &blaze_items, extra: 4 }];
+        tui.see(500, Step::Activity(Activity {
+            verb: "lto",
+            progress: Some((400, 1000)),
+            active: 5,
+            hint: Some("thin-lto"),
+            groups: &groups,
+        }));
+        let block = tui.block(0);
+        assert_eq!(block.target, Some("rg (release)"));
+        let (rows, count) = shown_block(block, &Terminal::PIPE);
+        assert_eq!(count, 2);
+        assert!(
+            rows[0].as_str().contains("blaze build rg (release)  [████░░░░░░] 400/1000"),
+            "line 0 should include target/profile and progress bar, got: {:?}",
+            rows[0].as_str()
+        );
+        assert!(rows[1].as_str().contains("lto") && rows[1].as_str().contains("rg::main"), "row 1: {:?}", rows[1].as_str());
+
+        // Width sweep 1..=200 must strictly stay < cols with target header set.
+        for cols in 1..=200u16 {
+            let mut narrow = RunStatus::new(RunStatusOpts { caps: caps(cols), command: Command::Build });
+            narrow.see(0, Step::Target("ripgrep-very-long-binary-name (release)"));
+            narrow.see(500, Step::Activity(Activity {
+                verb: "lto",
+                progress: Some((14_210, 17_444)),
+                active: 15,
+                hint: Some("thin-lto"),
+                groups: &groups,
+            }));
+            let b = narrow.block(0);
+            for term in [&Terminal::PIPE, &colour] {
+                let (r, c) = shown_block(b, term);
+                for row in r.iter().take(c) {
+                    let w = crate::text::width(row.as_str());
+                    assert!(w < usize::from(cols).max(1), "{cols} cols: width {w} for {:?}", row.as_str());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn progress_cap_prevents_premature_full_bar_while_downstream_unplanned() {
+        let mut tui = check_status(100, 24);
+        let blaze_items = [ActiveItemRef { label: "core", elapsed_ms: 400 }];
+        let groups = [ActiveGroupRef { kind: WorkKind::Blaze, items: &blaze_items, extra: 0 }];
+        tui.see(500, Step::ProgressCap(7));
+        tui.see(500, Step::Activity(Activity {
+            verb: "checking",
+            progress: Some((174_332, 174_332)),
+            active: 1,
+            hint: Some("heads"),
+            groups: &groups,
+        }));
+        let block = tui.block(0);
+        let (rows, _) = shown_block(block, &Terminal::PIPE);
+        assert!(
+            rows[0].as_str().contains("[███████░░░] 174332/174332"),
+            "capped check bar must not show 100% full before Bodies/Lints are planned: {:?}",
+            rows[0].as_str()
+        );
+        // Active tasks with cap=10 and done==total also stay below 100% until active==0.
+        tui.see(600, Step::ProgressCap(10));
+        tui.see(600, Step::Activity(Activity {
+            verb: "checking",
+            progress: Some((100, 100)),
+            active: 2,
+            hint: Some("lints"),
+            groups: &groups,
+        }));
+        let (rows2, _) = shown_block(tui.block(0), &Terminal::PIPE);
+        assert!(
+            rows2[0].as_str().contains("[█████████░] 100/100"),
+            "bar must not show 100% while tasks are still active: {:?}",
+            rows2[0].as_str()
+        );
     }
 }

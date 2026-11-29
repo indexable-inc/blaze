@@ -179,35 +179,13 @@ impl core::error::Error for OperationError {
     }
 }
 
-impl From<IoError> for OperationError {
-    fn from(e: IoError) -> OperationError {
-        OperationError::IoError(e)
-    }
-}
-
-impl From<Fail> for OperationError {
-    fn from(e: Fail) -> OperationError {
-        OperationError::Getopts(e)
-    }
-}
-
-impl From<FileLinesError> for OperationError {
-    fn from(e: FileLinesError) -> OperationError {
-        OperationError::FileLines(e)
-    }
-}
-
-impl From<ConfigError> for OperationError {
-    fn from(e: ConfigError) -> OperationError {
-        OperationError::Config(e)
-    }
-}
-
-impl From<ToTomlError> for OperationError {
-    fn from(e: ToTomlError) -> OperationError {
-        OperationError::ToToml(e)
-    }
-}
+crate::enum_from!(OperationError {
+    IoError(IoError),
+    Getopts(Fail),
+    FileLines(FileLinesError),
+    Config(ConfigError),
+    ToToml(ToTomlError),
+});
 
 type Result<T, E = OperationError> = std::result::Result<T, E>;
 

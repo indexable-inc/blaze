@@ -42,14 +42,15 @@ use alloc::vec::Vec;
 use core::{
     convert::Infallible,
     fmt,
-    num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering},
+    num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::{
     Plant, Stopped,
     cx::Cx,
-    task::{Scope, TaskError},
+    task::{Class, Scope, TaskError},
 };
 
 /// How finely to cut: the fewest items a chunk is worth, and the most bytes each chunk's
@@ -333,8 +334,9 @@ pub fn for_each_dynamic<T: Sync>(
     spawn_workers(cx, scope, workers, scratch, &run_worker)
 }
 
-/// Spawns `n` worker tasks recursively on the stack (linear-safe: every `Task` is joined on
-/// unwind of the call stack, never stored in a `Vec`), running the last worker on this thread.
+/// Fans out `n` worker tasks via an `O(log W)` binary-tree split (linear-safe: every `Task` is
+/// joined on unwind of the call stack, never stored in a `Vec`), waking 128 cores in 7 hops
+/// instead of 128 serial pushes from one thread while running one leaf on the calling thread.
 fn spawn_workers(
     cx: &Cx,
     scope: &Scope<'_>,
@@ -345,14 +347,22 @@ fn spawn_workers(
     if n <= 1 {
         return run(cx);
     }
-    let task = scope.may_overlap("bstd.par.dynamic", scratch, move |wcx| Ok::<_, Infallible>(run(wcx)));
-    let rest = spawn_workers(cx, scope, n - 1, scratch, run);
-    let mine = match task.join(cx) {
+    let left = n / 2;
+    let right = n - left;
+    let task = scope.may_overlap("bstd.par.dynamic", scratch, move |wcx| {
+        let res = match wcx.scope_with(|inner| spawn_workers(wcx, inner, left, scratch, run)) {
+            Ok(res) => res,
+            Err(failed) => Err(ParError::Task(failed)),
+        };
+        Ok::<_, Infallible>(res)
+    });
+    let right_res = spawn_workers(cx, scope, right, scratch, run);
+    let left_res = match task.join(cx) {
         Ok(res) => res,
         Err(failed) => Err(ParError::Task(failed)),
     };
-    mine?;
-    rest
+    left_res?;
+    right_res
 }
 
 /// Runs `work` over logical locality `groups`, steering `groups[i]` onto L3-cache cluster
@@ -374,6 +384,9 @@ pub fn by_group<G: Send>(
     dispatch_groups(cx, scope, groups, 0, cluster_count, scratch, &work)
 }
 
+/// Fans out `groups` via an `O(log G)` binary-tree split, steering each spawned subtree onto
+/// its target L3-cache cluster (`base % cluster_count`) so 128-core dispatch wakes all clusters
+/// in logarithmic hops instead of a flat single-thread spawn loop.
 fn dispatch_groups<G: Send>(
     cx: &Cx,
     scope: &Scope<'_>,
@@ -390,20 +403,24 @@ fn dispatch_groups<G: Send>(
             work(cx, base, only);
             Ok(())
         }
-        [first, rest @ ..] => {
+        _ => {
+            let mid = groups.len() / 2;
+            let (left, right) = groups.split_at_mut(mid);
             let target_cluster = (base as u32) % cluster_count;
             let task = scope.may_overlap_in_group(target_cluster, "bstd.par.by_group", scratch, move |wcx| {
-                wcx.check().map_err(ParError::Stopped)?;
-                work(wcx, base, first);
-                Ok::<_, ParError>(())
+                let res = match wcx.scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work)) {
+                    Ok(res) => res,
+                    Err(failed) => Err(ParError::Task(failed)),
+                };
+                Ok::<_, Infallible>(res)
             });
-            let rest_res = dispatch_groups(cx, scope, rest, base + 1, cluster_count, scratch, work);
-            let first_res = match task.join(cx) {
-                Ok(()) => Ok(()),
+            let right_res = dispatch_groups(cx, scope, right, base + mid, cluster_count, scratch, work);
+            let left_res = match task.join(cx) {
+                Ok(res) => res,
                 Err(failed) => Err(ParError::Task(failed)),
             };
-            first_res?;
-            rest_res
+            left_res?;
+            right_res
         }
     }
 }
@@ -465,4 +482,469 @@ where
         (Plant::ParJoinsInRunOrder, true) => (ops.join)(right, left),
         _ => (ops.join)(left, right),
     })
+}
+
+/// Balanced leaf grain for `len` items across `workers` (targets ~4 leaves per worker for load
+/// balancing while capping total leaves under `1024`).
+#[inline]
+#[must_use]
+pub fn balanced_grain(len: usize, workers: NonZeroU32, min_grain: usize) -> usize {
+    let w = usize::try_from(workers.get()).unwrap_or(1).max(1);
+    let target_leaves = w.saturating_mul(4).min(512).max(1);
+    len.div_ceil(target_leaves).max(min_grain.max(1))
+}
+
+/// Shared immutable dispatch parameters for statically unrolled binary-tree mutable-slice
+/// splitting (up to `2^10 = 1024` leaves, zero direct self-recursion).
+struct MutCtx<'a, 's, I, L> {
+    cx: &'a Cx,
+    scope: &'a Scope<'s>,
+    workers: NonZeroU32,
+    span: &'static str,
+    frame_bytes: usize,
+    grain: usize,
+    init: &'a I,
+    leaf: &'a L,
+}
+
+type MutStep<T, S, E, I, L> = for<'a, 'b, 's, 'o, 'st> fn(
+    &'a MutCtx<'b, 's, I, L>,
+    usize,
+    &'o mut [T],
+    &'st mut S,
+) -> Result<(), E>;
+
+fn mut_one_level<T, S, E, I, L>(
+    ctx: &MutCtx<'_, '_, I, L>,
+    base: usize,
+    items: &mut [T],
+    state: &mut S,
+    next: MutStep<T, S, E, I, L>,
+) -> Result<(), E>
+where
+    T: Send,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+{
+    if items.len() <= ctx.grain {
+        return (ctx.leaf)(ctx.cx, base, items, state);
+    }
+    let mid = items.len() / 2;
+    let (left, right) = items.split_at_mut(mid);
+    let cx = ctx.cx;
+    let scope = ctx.scope;
+    let workers = ctx.workers;
+    let span = ctx.span;
+    let frame_bytes = ctx.frame_bytes;
+    let grain = ctx.grain;
+    let init = ctx.init;
+    let leaf = ctx.leaf;
+    let task = scope.may_overlap(
+        span,
+        frame_bytes,
+        move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
+            let inner = wcx.scope();
+            inner.narrow_workers(workers, Class::Foreground);
+            let sub_ctx = MutCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, grain, init, leaf };
+            let res = match init() {
+                Ok(mut sub_state) => {
+                    let ran = next(&sub_ctx, base, left, &mut sub_state);
+                    drop(sub_state);
+                    ran
+                }
+                Err(error) => Err(error),
+            };
+            let join_res = inner.join(wcx).map_err(E::from);
+            Ok(match (res, join_res) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Err(error)) => Err(error),
+                (Ok(()), Ok(())) => Ok(()),
+            })
+        },
+    );
+    let right_res = next(ctx, base + mid, right, state);
+    let left_res = match task.join(cx) {
+        Ok(res) => res,
+        Err(error) => Err(E::from(error)),
+    };
+    left_res?;
+    right_res
+}
+
+fn mut_d0<T, S, E, I, L>(ctx: &MutCtx<'_, '_, I, L>, base: usize, items: &mut [T], state: &mut S) -> Result<(), E>
+where
+    T: Send,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+{
+    (ctx.leaf)(ctx.cx, base, items, state)
+}
+
+fn mut_d1<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d0) }
+fn mut_d2<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d1) }
+fn mut_d3<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d2) }
+fn mut_d4<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d3) }
+fn mut_d5<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d4) }
+fn mut_d6<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d5) }
+fn mut_d7<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d6) }
+fn mut_d8<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d7) }
+fn mut_d9<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d8) }
+fn mut_d10<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync, L: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync>(ctx: &MutCtx<'_, '_, I, L>, b: usize, x: &mut [T], s: &mut S) -> Result<(), E> { mut_one_level(ctx, b, x, s, mut_d9) }
+
+/// Runs fallible `work` over disjoint `&mut [T]` sub-slices in parallel via statically unrolled
+/// `O(log W)` binary-tree splitting (zero direct self-recursion, up to 1024 leaves), initializing
+/// per-worker reusable state `S` via `init` and passing each sub-slice's starting index `base`.
+///
+/// Runs inline on the calling thread when `items.len() <= grain` or `workers <= 1`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallel splitter entry: each argument is one explicit scheduling parameter"
+)]
+pub fn try_for_each_mut_with<T, S, E, I, F>(
+    cx: &Cx,
+    workers: NonZeroU32,
+    items: &mut [T],
+    grain: usize,
+    span: &'static str,
+    frame_bytes: usize,
+    init: I,
+    work: F,
+) -> Result<(), E>
+where
+    T: Send,
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    F: Fn(&Cx, usize, &mut [T], &mut S) -> Result<(), E> + Sync,
+{
+    if items.is_empty() {
+        return Ok(());
+    }
+    let grain = grain.max(1);
+    if items.len() <= grain || workers.get() <= 1 {
+        let mut state = init()?;
+        return work(cx, 0, items, &mut state);
+    }
+    let scope = cx.scope();
+    scope.narrow_workers(workers, Class::Foreground);
+    let mut state = init()?;
+    let ctx = MutCtx { cx, scope: &scope, workers, span, frame_bytes, grain, init: &init, leaf: &work };
+    let res = mut_d10(&ctx, 0, items, &mut state);
+    drop(state);
+    let join_res = scope.join(cx).map_err(E::from);
+    res?;
+    join_res
+}
+
+/// Shared immutable dispatch parameters for statically unrolled `O(log W)` dynamic worker fanout
+/// (up to `2^10 = 1024` workers, zero direct self-recursion).
+struct DynCtx<'a, 's, R> {
+    cx: &'a Cx,
+    scope: &'a Scope<'s>,
+    workers: NonZeroU32,
+    span: &'static str,
+    frame_bytes: usize,
+    run: &'a R,
+}
+
+type DynStep<E, R> = for<'a, 'b, 's> fn(&'a DynCtx<'b, 's, R>, usize) -> Result<(), E>;
+
+fn dyn_one_level<E, R>(
+    ctx: &DynCtx<'_, '_, R>,
+    n: usize,
+    next: DynStep<E, R>,
+) -> Result<(), E>
+where
+    E: From<TaskError> + Send,
+    R: Fn(&Cx) -> Result<(), E> + Sync,
+{
+    if n <= 1 {
+        return (ctx.run)(ctx.cx);
+    }
+    let left = n / 2;
+    let right = n - left;
+    let cx = ctx.cx;
+    let scope = ctx.scope;
+    let workers = ctx.workers;
+    let span = ctx.span;
+    let frame_bytes = ctx.frame_bytes;
+    let run = ctx.run;
+    let task = scope.may_overlap(
+        span,
+        frame_bytes,
+        move |wcx: &Cx| -> Result<Result<(), E>, Infallible> {
+            let inner = wcx.scope();
+            inner.narrow_workers(workers, Class::Foreground);
+            let sub_ctx = DynCtx { cx: wcx, scope: &inner, workers, span, frame_bytes, run };
+            let res = next(&sub_ctx, left);
+            let join_res = inner.join(wcx).map_err(E::from);
+            Ok(match (res, join_res) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Err(error)) => Err(error),
+                (Ok(()), Ok(())) => Ok(()),
+            })
+        },
+    );
+    let right_res = next(ctx, right);
+    let left_res = match task.join(cx) {
+        Ok(res) => res,
+        Err(error) => Err(E::from(error)),
+    };
+    left_res?;
+    right_res
+}
+
+fn dyn_d0<E, R>(ctx: &DynCtx<'_, '_, R>, _n: usize) -> Result<(), E>
+where
+    E: From<TaskError> + Send,
+    R: Fn(&Cx) -> Result<(), E> + Sync,
+{
+    (ctx.run)(ctx.cx)
+}
+
+fn dyn_d1<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d0) }
+fn dyn_d2<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d1) }
+fn dyn_d3<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d2) }
+fn dyn_d4<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d3) }
+fn dyn_d5<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d4) }
+fn dyn_d6<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d5) }
+fn dyn_d7<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d6) }
+fn dyn_d8<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d7) }
+fn dyn_d9<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d8) }
+fn dyn_d10<E: From<TaskError> + Send, R: Fn(&Cx) -> Result<(), E> + Sync>(ctx: &DynCtx<'_, '_, R>, n: usize) -> Result<(), E> { dyn_one_level(ctx, n, dyn_d9) }
+
+/// Runs fallible `work` over contiguous `Range<usize>` chunks partitioning `0..len` via **guided
+/// self-scheduling** (shared `AtomicUsize` cursor claiming `remaining / (2 * workers)` down to
+/// `min_grain`), initializing per-worker reusable state `S` once per spawned worker via `init`.
+///
+/// Fans out workers through an `O(log W)` statically unrolled binary tree (zero direct
+/// self-recursion, up to 1024 workers), stopping further claims promptly if any worker returns
+/// `Err`. Runs inline on the calling thread when `len <= min_grain` or `workers <= 1`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallel dynamic fanout entry: each argument is one explicit scheduling parameter"
+)]
+pub fn try_for_each_dynamic_with<S, E, I, F>(
+    cx: &Cx,
+    workers: NonZeroU32,
+    len: usize,
+    min_grain: usize,
+    span: &'static str,
+    frame_bytes: usize,
+    init: I,
+    work: F,
+) -> Result<(), E>
+where
+    E: From<TaskError> + Send,
+    I: Fn() -> Result<S, E> + Sync,
+    F: Fn(&Cx, Range<usize>, &mut S) -> Result<(), E> + Sync,
+{
+    if len == 0 {
+        return Ok(());
+    }
+    let min_g = min_grain.max(1);
+    let max_w = usize::try_from(workers.get()).unwrap_or(1).max(1);
+    let effective_workers = max_w.min(len.div_ceil(min_g)).max(1);
+    if effective_workers <= 1 || len <= min_g {
+        let mut state = init()?;
+        return work(cx, 0..len, &mut state);
+    }
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let divisor = effective_workers.saturating_mul(2).max(1);
+    let run_worker = |wcx: &Cx| -> Result<(), E> {
+        let mut state = init()?;
+        loop {
+            if failed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let cur = next.load(Ordering::Relaxed);
+            if cur >= len {
+                return Ok(());
+            }
+            let remaining = len - cur;
+            let take = (remaining / divisor).max(min_g).min(remaining);
+            let start = next.fetch_add(take, Ordering::AcqRel);
+            if start >= len {
+                return Ok(());
+            }
+            let end = start.saturating_add(take).min(len);
+            if let Err(err) = work(wcx, start..end, &mut state) {
+                failed.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+    };
+
+    let scope = cx.scope();
+    scope.narrow_workers(workers, Class::Foreground);
+    let ctx = DynCtx { cx, scope: &scope, workers, span, frame_bytes, run: &run_worker };
+    let res = dyn_d10(&ctx, effective_workers.min(1024));
+    let join_res = scope.join(cx).map_err(E::from);
+    res?;
+    join_res
+}
+
+#[cfg(test)]
+mod unified_fanout_tests {
+    use core::num::NonZeroU32;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use blaze_own::{Vec as OwnVec, testing::heap};
+
+    use super::{balanced_grain, try_for_each_dynamic_with, try_for_each_mut_with};
+    use crate::{
+        io::{Io, Limits, SimWorld},
+        task::TaskError,
+        test::BUDGET,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TestErr {
+        Task(TaskError),
+        Boom(usize),
+    }
+
+    crate::enum_from!(TestErr { Task(TaskError) });
+
+    fn nz32(n: u32) -> NonZeroU32 {
+        match NonZeroU32::new(n) {
+            Some(v) => v,
+            None => panic!("expected non-zero worker count"),
+        }
+    }
+
+    #[test]
+    fn balanced_grain_scales_and_respects_floor() {
+        assert_eq!(balanced_grain(0, nz32(4), 1), 1);
+        assert_eq!(balanced_grain(0, nz32(4), 0), 1);
+        assert_eq!(balanced_grain(16, nz32(4), 1), 1);
+        assert_eq!(balanced_grain(100, nz32(4), 1), 7);
+        assert_eq!(balanced_grain(100, nz32(4), 16), 16);
+        assert_eq!(balanced_grain(10_000, nz32(128), 1), 20);
+        assert_eq!(balanced_grain(10_000, nz32(512), 1), 20);
+    }
+
+    #[test]
+    fn try_for_each_mut_with_covers_every_slot_and_propagates_error() {
+        let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
+        let Ok(cx) = io.cx(BUDGET, 4 << 20) else {
+            panic!("failed to create simulated cx");
+        };
+        let h = heap();
+
+        for (len, workers, grain) in [(0usize, 4u32, 1usize), (1, 4, 1), (7, 4, 2), (65, 8, 4), (257, 8, 8)] {
+            let w = nz32(workers);
+            let mut slots = OwnVec::with_capacity_in(len, h.alloc());
+            slots.resize(len, 0usize);
+            let inits = AtomicUsize::new(0);
+            let res = try_for_each_mut_with::<usize, usize, TestErr, _, _>(
+                &cx,
+                w,
+                slots.as_mut_slice(),
+                grain,
+                "bstd.par.test.mut",
+                64 << 10,
+                || {
+                    inits.fetch_add(1, Ordering::Relaxed);
+                    Ok(10usize)
+                },
+                |_wcx, base, slice, bias| {
+                    for (off, slot) in slice.iter_mut().enumerate() {
+                        *slot = (base + off) * 3 + *bias;
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Ok(()));
+            if len > 0 {
+                assert!(inits.load(Ordering::Relaxed) >= 1);
+            }
+            for (i, &val) in slots.iter().enumerate() {
+                assert_eq!(val, i * 3 + 10);
+            }
+        }
+
+        // Error propagation from leaf closure.
+        let mut fail_slots = OwnVec::with_capacity_in(32, h.alloc());
+        fail_slots.resize(32, 0usize);
+        let err = try_for_each_mut_with::<usize, (), TestErr, _, _>(
+            &cx,
+            nz32(4),
+            fail_slots.as_mut_slice(),
+            4,
+            "bstd.par.test.mut.err",
+            64 << 10,
+            || Ok(()),
+            |_wcx, base, slice, ()| {
+                if base <= 17 && 17 < base + slice.len() {
+                    return Err(TestErr::Boom(17));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err(TestErr::Boom(17)));
+    }
+
+    #[test]
+    fn try_for_each_dynamic_with_covers_every_index_once_and_propagates_error() {
+        let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
+        let Ok(cx) = io.cx(BUDGET, 4 << 20) else {
+            panic!("failed to create simulated cx");
+        };
+        let h = heap();
+
+        for (len, workers, min_grain) in [(0usize, 4u32, 1usize), (1, 4, 1), (9, 4, 2), (129, 8, 3), (513, 16, 4)] {
+            let w = nz32(workers);
+            let mut hits = OwnVec::with_capacity_in(len, h.alloc());
+            for _ in 0..len {
+                hits.push(AtomicUsize::new(0));
+            }
+            let sum = AtomicUsize::new(0);
+            let res = try_for_each_dynamic_with::<usize, TestErr, _, _>(
+                &cx,
+                w,
+                len,
+                min_grain,
+                "bstd.par.test.dynamic",
+                64 << 10,
+                || Ok(0usize),
+                |_wcx, range, local_count| {
+                    for idx in range {
+                        if let Some(cell) = hits.get(idx) {
+                            cell.fetch_add(1, Ordering::Relaxed);
+                        }
+                        sum.fetch_add(idx + 1, Ordering::Relaxed);
+                        *local_count += 1;
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(sum.load(Ordering::Relaxed), len * (len + 1) / 2);
+            for (idx, cell) in hits.iter().enumerate() {
+                assert_eq!(cell.load(Ordering::Relaxed), 1, "index {idx} visited wrong number of times");
+            }
+        }
+
+        // Error propagation stops further work cleanly.
+        let err = try_for_each_dynamic_with::<(), TestErr, _, _>(
+            &cx,
+            nz32(4),
+            64,
+            4,
+            "bstd.par.test.dynamic.err",
+            64 << 10,
+            || Ok(()),
+            |_wcx, range, ()| {
+                if range.contains(&23) {
+                    return Err(TestErr::Boom(23));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(err, Err(TestErr::Boom(23)));
+    }
 }

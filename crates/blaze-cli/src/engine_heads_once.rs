@@ -1243,7 +1243,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
         matches!(self.keyed(Want::Head(LibKey(ContentId(bytes)))), Keyed::Closed { .. })
     }
 
-    fn rank_of(&self, prefix: [u8; 8]) -> Option<u32> {
+    pub(crate) fn rank_of(&self, prefix: [u8; 8]) -> Option<u32> {
         match self.crate_ranks.get() {
             Some(Some(pairs)) => pairs.binary_search_by_key(&prefix, |(p, _)| *p).ok().and_then(|at| pairs.get(at).map(|p| p.1)),
             Some(None) => None,
@@ -1251,10 +1251,25 @@ impl<R: HeadRecords> HeadsOnce<R> {
         }
     }
 
-    /// Strict rank-decreasing wait predicate: returns `true` iff `rank(cell) < min_{c in
-    /// caller_stack} rank(c)` (with `min ∅ = u32::MAX`). Because every held singleflight claim is
-    /// on `caller_stack`, every wait edge strictly decreases `min_held_rank` in `ℕ`, making cycles
-    /// mathematically impossible (provably deadlock-free).
+    /// Kind ordering tier within a crate for deadlock-free intra-crate singleflight:
+    /// type definitions (`Adt`/`Head`) < trait members < impl headers < free functions < member
+    /// functions, so functions and impls can wait on shared ADTs in the same crate without cycles.
+    fn kind_tier(want: Want) -> u8 {
+        match want {
+            Want::Adt(_) | Want::Head(_) => 0,
+            Want::Members(_) => 1,
+            Want::Impl(_) => 2,
+            Want::Fn(_) => 3,
+            Want::MemberFn(_, _) => 4,
+        }
+    }
+
+    /// Strict total-order wait predicate: returns `true` iff `(rank(cell), kind_tier(cell),
+    /// want_bytes(cell))` is strictly less than every `(rank(c), kind_tier(c), want_bytes(c))` on
+    /// `caller_stack` (and `rank(cell) < u32::MAX`). Because every held singleflight claim is on
+    /// `caller_stack`, every wait edge strictly decreases `min_held_key` in a finite well-ordered
+    /// set, making deadlocks mathematically impossible across both cross-crate and intra-crate
+    /// member heads.
     pub(crate) fn can_wait_for(&self, cell: Want, caller_stack: &[Want]) -> bool {
         let Some(callee_rank) = self.rank_of(cell.key().crate_prefix()) else {
             return false;
@@ -1262,16 +1277,17 @@ impl<R: HeadRecords> HeadsOnce<R> {
         if callee_rank == u32::MAX {
             return false;
         }
-        let mut min_caller = u32::MAX;
+        let callee_ord = (callee_rank, Self::kind_tier(cell), want_bytes(cell));
         for &caller in caller_stack {
             let Some(r) = self.rank_of(caller.key().crate_prefix()) else {
                 return false;
             };
-            if r < min_caller {
-                min_caller = r;
+            let caller_ord = (r, Self::kind_tier(caller), want_bytes(caller));
+            if !(callee_ord < caller_ord) {
+                return false;
             }
         }
-        callee_rank < min_caller
+        true
     }
 
     fn look_const(&self, unit: [u8; 8], c: LibKey) -> Option<(u128, &[TableRead])> {
@@ -1618,16 +1634,17 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
         }
     }
 
-    /// Rank-ordered singleflight for closed-dep heads: eliminates the N-worker thundering herd on
-    /// cold dependency chains while preserving strict topological acyclicity (`rank(cell) <
-    /// min_rank(caller_stack)`). Non-closed cells take the lock-free [`Self::known`] fast path.
+    /// Rank-ordered singleflight for BOTH closed-dep and member/open heads: eliminates N-worker
+    /// thundering herds on cold dependency chains and shared member ADTs (e.g. `rg`/`HiArgs`)
+    /// while preserving strict total-order acyclicity (`(rank, kind_tier, want_bytes)` strictly
+    /// decreasing across `caller_stack`).
     fn known_or_claim(&self, cell: Want, caller_stack: &[Want]) -> KnownClaim<'_> {
         match self.known(cell) {
             Known::Bytes(bytes) => return KnownClaim::Bytes(bytes),
             Known::Refused(why) => return KnownClaim::Refused(why),
             Known::Freeze => {}
         }
-        if self.plant != OncePlant::Rule || !matches!(self.keyed(cell), Keyed::Closed { .. }) {
+        if self.plant != OncePlant::Rule {
             return KnownClaim::Freeze(None);
         }
         let key = FlightKey::Head(want_bytes(cell));
@@ -2065,13 +2082,99 @@ pub(crate) fn is_member(subjects: &Subjects, want: Want) -> bool {
     subjects.get(from).is_some_and(|row| row.prefix == prefix)
 }
 
+/// Per-job [`KnownHeads`] adapter over [`HeadsOnce`]: delegates singleflight claims to
+/// [`HeadsOnce`] and immediately publishes BOTH closed dependency heads AND member/open heads
+/// (with their exact placed per-cell reads) inside [`KnownHeads::publish_frozen`] before any
+/// singleflight claim is released so waiting peers observe the frozen head immediately.
+pub(crate) struct JobKnown<'a, 'j, 't, 'n, 'v, 'w, 's> {
+    job: &'a JobCx<'j, 't, 'n, 'v, 'w>,
+    owners: &'a RefCell<Owners<'s>>,
+    data_mark: &'a LocalCell<usize>,
+}
+
+impl<'a, 'j, 't, 'n, 'v, 'w, 's> JobKnown<'a, 'j, 't, 'n, 'v, 'w, 's> {
+    pub(crate) fn new(
+        job: &'a JobCx<'j, 't, 'n, 'v, 'w>,
+        owners: &'a RefCell<Owners<'s>>,
+        data_mark: &'a LocalCell<usize>,
+    ) -> Self {
+        Self { job, owners, data_mark }
+    }
+}
+
+impl<'n, 's: 'n> KnownHeads for JobKnown<'_, '_, '_, 'n, '_, '_, 's> {
+    fn known(&self, cell: Want) -> Known<'_> {
+        self.job.once.known(cell)
+    }
+
+    fn known_or_claim(&self, cell: Want, caller_stack: &[Want]) -> KnownClaim<'_> {
+        self.job.once.known_or_claim(cell, caller_stack)
+    }
+
+    fn publish_closed(&self, want: Want, bytes: &[u8], out: ContentId) -> bool {
+        self.job.once.publish_closed(want, bytes, out)
+    }
+
+    fn publish_frozen(
+        &self,
+        want: Want,
+        bytes: &[u8],
+        out: ContentId,
+        heads: &[Want],
+        consts: &[(LibKey, u128)],
+    ) -> bool {
+        if matches!(self.job.once.keyed(want), Keyed::Closed { .. }) {
+            return self.job.once.publish_closed(want, bytes, out);
+        }
+        if self.job.once.plant != OncePlant::Rule {
+            return false;
+        }
+        // If this freeze read any data file (`include_str!`/`include_bytes!`) since `one_head`
+        // started, leave publication to `publish_since` so exact `data_cells` are attached and
+        // any unplanned path surfaces `UNPLANNED_DATA_CELL` (rule 21).
+        if self.job.texts.data.borrow().len() != self.data_mark.get() {
+            return false;
+        }
+        let Ok(mut owners) = self.owners.try_borrow_mut() else {
+            return false;
+        };
+        let Ok(reads) = cell_reads(self.job, &mut owners, want, consts) else {
+            return false;
+        };
+        let entry = Entry {
+            want,
+            member: is_member(self.job.subjects, want),
+            bytes,
+            out,
+            reads: &reads,
+            heads,
+            consts,
+            record: None,
+        };
+        match self.job.once.put(entry) {
+            Ok(_) => {
+                self.job.once.frozen.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            // Leave `publish_since` to re-run `put` and surface the exact typed `OnceError`.
+            Err(_) => false,
+        }
+    }
+
+    fn release_claim(&self, cell: Want, token: u64) {
+        self.job.once.release_claim(cell, token);
+    }
+}
+
 /// Head `want` of task `name`, frozen through the job's one source (module docs): its result,
 /// every cell the source froze for it published, and the task's reads given to `push`; a reason
 /// the task fails for in `failed`.
+#[expect(clippy::too_many_arguments, reason = "one head freeze edge: job, source, owners, data mark, want, task, push, failed")]
 pub(crate) fn one_head<'n, 's: 'n>(
     job: &JobCx<'_, '_, 'n, '_, '_>,
     source: &mut SeededHeads<'n, '_, Tables<'_, 'n>>,
-    owners: &mut Owners<'s>,
+    owners: &RefCell<Owners<'s>>,
+    data_mark_slot: &LocalCell<usize>,
     want: Want,
     task: &Task,
     push: &mut dyn FnMut(CellId),
@@ -2087,7 +2190,8 @@ pub(crate) fn one_head<'n, 's: 'n>(
     };
     #[cfg(test)]
     if job.once.sources == Sources::Head {
-        return alone(job, owners, want, task, push, failed);
+        let mut owners_guard = owners.borrow_mut();
+        return alone(job, &mut owners_guard, want, task, push, failed);
     }
     // The asking job supplies the receiver pointers, including on a table hit or failure.
     // Their reads include this job's lang-index rows (engine_heads.rs `crate_setup`).
@@ -2097,12 +2201,14 @@ pub(crate) fn one_head<'n, 's: 'n>(
     let mark = source.kept_len();
     let fail_mark = source.failed_len();
     let data_mark = job.texts.data.borrow().len();
+    data_mark_slot.set(data_mark);
     // The task's own lookups (its item's text, `cell_of`) are its cell's.
     job.names.enter(want);
     job.evals.enter(want);
     let made = head_task_with_key(job.shared, source, want, task.key, job.g);
     job.names.leave();
     job.evals.leave();
+    let mut owners_guard = owners.borrow_mut();
     let data_cells = match data_read_cells(job, data_mark) {
         Some(cells) => cells,
         None => {
@@ -2113,7 +2219,7 @@ pub(crate) fn one_head<'n, 's: 'n>(
     for &id in data_cells.iter() {
         push(id);
     }
-    if let Err(why) = publish_since(job, owners, source, mark, fail_mark, &data_cells) {
+    if let Err(why) = publish_since(job, &mut owners_guard, source, mark, fail_mark, &data_cells) {
         failed.get_or_insert(why);
     }
     let result = head_result(job, source, want, made);
@@ -2122,14 +2228,14 @@ pub(crate) fn one_head<'n, 's: 'n>(
         // or another, never frozen again (module docs).
         match job.once.look_failed(want) {
             Some(entry) => {
-                if let Err(why) = reads_from(job, owners, want, name, entry.reads, entry.heads, push) {
+                if let Err(why) = reads_from(job, &mut owners_guard, want, name, entry.reads, entry.heads, push) {
                     failed.get_or_insert(why);
                 }
             }
             // A failure no cell keeps (no text, a chain too deep, too many attempts; a need
             // refused for an engine's lack): the task's own, with its own lookups.
             None => {
-                let placed = cell_reads(job, owners, want, &[]).and_then(|reads| reads_from(job, owners, want, name, &reads, &[], push));
+                let placed = cell_reads(job, &mut owners_guard, want, &[]).and_then(|reads| reads_from(job, &mut owners_guard, want, name, &reads, &[], push));
                 if let Err(why) = placed {
                     failed.get_or_insert(why);
                 }
@@ -2137,7 +2243,7 @@ pub(crate) fn one_head<'n, 's: 'n>(
         }
         return result;
     }
-    if let Err(why) = task_reads(job, owners, want, name, push) {
+    if let Err(why) = task_reads(job, &mut owners_guard, want, name, push) {
         failed.get_or_insert(why);
     }
     result

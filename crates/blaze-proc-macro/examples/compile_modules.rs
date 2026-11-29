@@ -8,7 +8,7 @@ use std::{path::Path, time::Instant};
 
 use blaze_proc_macro::{
     host::Runtime,
-    module::{COMPILED_DIR, ModuleRecord, sha256_hex},
+    module::{COMPILED_DIR, ModuleRecord, NATIVE_MODULE_FILE, sha256_hex},
 };
 
 fn main() {
@@ -20,15 +20,15 @@ fn main() {
     dirs.sort();
     let modules: Vec<ModuleRecord> = dirs
         .iter()
-        .filter(|dir| dir.join("wasm-sha256").exists())
+        .filter(|dir| dir.join("module-sha256").exists() || dir.join("wasm-sha256").exists())
         .map(|dir| {
             let read = |file: &str| std::fs::read(dir.join(file)).unwrap_or_else(|e| panic!("{}/{file}: {e}", dir.display()));
-            let wasm = read("module.wasm");
-            let wasm_sha256 = sha256_hex(&wasm);
-            assert_eq!(String::from_utf8_lossy(&read("wasm-sha256")).trim(), wasm_sha256, "{}", dir.display());
+            let lib = read(NATIVE_MODULE_FILE);
+            let wasm_sha256 = sha256_hex(&lib);
+            let digest_file = if dir.join("module-sha256").exists() { "module-sha256" } else { "wasm-sha256" };
+            assert_eq!(String::from_utf8_lossy(&read(digest_file)).trim(), wasm_sha256, "{}", dir.display());
             let key = dir.file_name().expect("a key").to_string_lossy().into_owned();
             let decls = String::from_utf8_lossy(&read("decls")).trim().to_owned();
-            // The record holds no wasm: a compile reads it from `dir` (module.rs `ModuleRecord::wasm`).
             ModuleRecord { name: key[..12].to_owned(), version: String::new(), key, wasm_sha256, macros: Vec::new(), decls, dir: dir.clone(), compiled: Path::new(store).join(COMPILED_DIR), native_dylib: None }
         })
         .collect();

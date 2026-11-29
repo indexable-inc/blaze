@@ -81,6 +81,7 @@ pub const TASK_FRAME: usize = 64 << 20;
 /// a pinned box (`Box::pin_in(future, heap)`), which needs an allocator that never reuses a
 /// live block ([`StaticAllocator`]): a frame or an arena is not one, since either can be reset
 /// or dropped under a box that was forgotten. Everything shorter lives in `cx.frame()`.
+#[blaze::capability]
 #[derive(Clone, Copy)]
 pub struct Heap {
     heap: &'static blaze_own::Heap,

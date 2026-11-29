@@ -1270,15 +1270,151 @@ fn exports_digest(bytes: &[u8]) -> ContentId {
     ContentId::of(EXPORTS_DOMAIN, bytes)
 }
 
-/// What the crate `name`'s `CrateScope` task defines (end-state.md D157): its record's [`WHOLE`]
-/// cell, its [`EXPORTS`] cell (what downstream `CrateScope` tasks read), and, for a crate whose
-/// names read a file of the checkout (a `Surface` read: the crates an edit can move), the
-/// [`CELLS`] mark and every row of its payload's cell table (names/sections.rs `cells`,
-/// blaze-scope names_cells.rs `crate_table`) as its own cell with its digest. The engine then
-/// moves only the cells whose digest changed (blaze-engine engine.rs `apply`), so a body that
-/// read none of them is not entered, and a downstream crate's names are not entered when the
-/// exports section is unchanged. Sorted by cell, each once (the engine's merge walk; rule 25).
-fn cells_of<'a>(name: Name, record: &work::Record<SharedAlloc<'_>>, exports: &[u8], table: &[u8], alloc: SharedAlloc<'a>) -> Result<(SVec<'a, (Cell, ContentId)>, ContentId), EngineCheckError> {
+/// CAS content domain for D189 `HeldBodiesRecord` (`BZHB` v1) sidecars persisted beside `CrateScope`.
+pub(crate) const HELD_BODIES_DOMAIN: &str = "blaze-cli engine-names held-bodies bzhb 1";
+/// CAS content domain for D189 `TreeRecord` (`BZMT` v5) sidecars persisted beside `CrateScope`.
+pub(crate) const TREE_RECORD_DOMAIN: &str = "blaze-cli engine-names tree-record bzmt 1";
+/// CAS content domain for D189 `MacroEffect`-enriched `ItemsRecord` sidecars persisted beside `CrateScope`.
+pub(crate) const EFFECT_ITEMS_DOMAIN: &str = "blaze-cli engine-names items-with-effects 1";
+/// Cell-key domain for D189 sidecar cells defined on `CrateScope` (disjoint from `WHOLE`/`CELLS`/`EXPORTS`
+/// and `blaze_scope::names_cells::KEY_DOMAIN`).
+const D189_CELL_DOMAIN: &str = "blaze-cli engine-names d189 cell 1";
+
+/// Engine cell for a D189 body-scope section (`BodySection::Tree` or `BodySection::HeldBodies`).
+pub(crate) fn d189_body_cell(section: blaze_scope::held_bodies_record::BodySection) -> Cell {
+    let tag = match section {
+        blaze_scope::held_bodies_record::BodySection::Tree => 4u8,
+        blaze_scope::held_bodies_record::BodySection::HeldBodies => 5u8,
+    };
+    let id = blaze_ids::Hasher::new(D189_CELL_DOMAIN).update(&[tag]).finish();
+    let mut cell = [0u8; 16];
+    cell.copy_from_slice(&id.0[..16]);
+    Cell(cell)
+}
+
+/// Engine cell for the D189 `MacroEffect`-enriched `ItemsRecord` sidecar key.
+pub(crate) fn d189_effect_items_cell() -> Cell {
+    let id = blaze_ids::Hasher::new(D189_CELL_DOMAIN).update(&[6u8]).finish();
+    let mut cell = [0u8; 16];
+    cell.copy_from_slice(&id.0[..16]);
+    Cell(cell)
+}
+
+/// Deterministic `Part` name on a `CrateScope` record carrying its CAS `HeldBodiesRecord` (`BZHB` v1) key.
+pub(crate) fn held_bodies_part_name(crate_scope: Name) -> Name {
+    Name::new(Kind::CrateScope, ContentId::of(HELD_BODIES_DOMAIN, &crate_scope.subject.0))
+}
+
+/// Deterministic `Part` name on a `CrateScope` record carrying its CAS `TreeRecord` (`BZMT` v5) key.
+pub(crate) fn tree_record_part_name(crate_scope: Name) -> Name {
+    Name::new(Kind::CrateScope, ContentId::of(TREE_RECORD_DOMAIN, &crate_scope.subject.0))
+}
+
+/// Deterministic `Part` name on a `CrateScope` record carrying its `MacroEffect`-enriched `ItemsRecord` CAS key.
+pub(crate) fn effect_items_part_name(crate_scope: Name) -> Name {
+    Name::new(Kind::CrateScope, ContentId::of(EFFECT_ITEMS_DOMAIN, &crate_scope.subject.0))
+}
+
+/// Minimal `Par` strategy that selects `BlockScopes::Bodies` (D189) for unit tests.
+#[cfg(test)]
+struct D189BodiesPar;
+
+#[cfg(test)]
+impl blaze_scope::task::Par for D189BodiesPar {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+        out.reserve(n);
+        for i in 0..n {
+            out.push(f(i));
+        }
+    }
+
+    fn block_scopes(&self) -> blaze_scope::surface::BlockScopes {
+        blaze_scope::surface::BlockScopes::Bodies
+    }
+}
+
+/// Persisted D189 artifacts built from a `BlockScopes::Bodies` solve: `HeldBodiesRecord` (`BZHB` v1),
+/// `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched `ItemsRecord`, ready to be stored in CAS via
+/// `made.extras.records` (`index_beside`) and referenced from `record.parts` + `done.defines`.
+pub(crate) struct D189Sidecar {
+    pub(crate) held_bodies_key: ContentId,
+    pub(crate) held_bodies_digest: ContentId,
+    pub(crate) held_bodies_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) tree_record_key: ContentId,
+    pub(crate) tree_record_digest: ContentId,
+    pub(crate) tree_record_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) effect_items_key: ContentId,
+    pub(crate) effect_items_bytes: Vec<u8, std::alloc::Global>,
+    pub(crate) held_count: u32,
+}
+
+/// Encodes D189 `HeldBodiesRecord` (`BZHB` v1), `TreeRecord` (`BZMT` v5), and `MacroEffect`-enriched
+/// `ItemsRecord` (`items_record::encode_with_effects`) from a solved `CrateNames`.
+pub(crate) fn encode_d189_sidecar<'a>(
+    names: &blaze_scope::resolve::CrateNames<'_>,
+    scratch: blaze_own::Alloc<'a>,
+) -> Option<D189Sidecar> {
+    use blaze_scope::held_bodies_record::{BodySection, body_section_digest};
+
+    let effects = blaze_scope::macro_effect::compute_crate_effects(names, None, scratch);
+    let heads = blaze_scope::items_record::buckets::OwnNames(names);
+    let items_rec = blaze_scope::items_record::encode_with_effects(
+        names,
+        &heads,
+        true,
+        Some(effects.as_slice()),
+        scratch,
+    )
+    .ok()?;
+    let held_rec = blaze_scope::held_bodies_record::write(names, scratch).ok()?;
+    let tree_slice = names.tree_record;
+    if tree_slice.is_empty() {
+        return None;
+    }
+
+    let held_bodies_key = ContentId::of(HELD_BODIES_DOMAIN, &held_rec);
+    let held_bodies_digest = body_section_digest(BodySection::HeldBodies, &held_rec);
+    let tree_record_key = ContentId::of(TREE_RECORD_DOMAIN, tree_slice);
+    let tree_record_digest = body_section_digest(BodySection::Tree, tree_slice);
+    let effect_items_key = ContentId::of(EFFECT_ITEMS_DOMAIN, &items_rec);
+
+    let mut held_bodies_bytes = Vec::with_capacity_in(held_rec.len(), std::alloc::Global);
+    held_bodies_bytes.extend_from_slice(&held_rec);
+    let mut tree_record_bytes = Vec::with_capacity_in(tree_slice.len(), std::alloc::Global);
+    tree_record_bytes.extend_from_slice(tree_slice);
+    let mut effect_items_bytes = Vec::with_capacity_in(items_rec.len(), std::alloc::Global);
+    effect_items_bytes.extend_from_slice(&items_rec);
+
+    Some(D189Sidecar {
+        held_bodies_key,
+        held_bodies_digest,
+        held_bodies_bytes,
+        tree_record_key,
+        tree_record_digest,
+        tree_record_bytes,
+        effect_items_key,
+        effect_items_bytes,
+        held_count: u32::try_from(names.bodies.len()).unwrap_or(u32::MAX),
+    })
+}
+
+/// What the crate `name`'s `CrateScope` task defines (end-state.md D157 + Pillar #4): its record's
+/// [`WHOLE`] cell, its [`EXPORTS`] cell (what downstream `CrateScope` tasks read), and, for a crate
+/// whose names read a file of the checkout (a `Surface` read: the crates an edit can move), the
+/// [`CELLS`] mark, every row of its payload's cell table (preserving all keys needed by
+/// `engine_bodies.rs`/`engine_heads.rs`), Pillar #4 `InterfaceCell::{ModNames, ModExports,
+/// CrateMeta}` digests from `names_bytes`, and any D189 held-bodies/tree/effect-items cells.
+/// Sorted by cell, each once (the engine's merge walk; rule 25).
+fn cells_of<'a>(
+    name: Name,
+    record: &work::Record<SharedAlloc<'_>>,
+    exports: &[u8],
+    table: &[u8],
+    names_bytes: &[u8],
+    d189: Option<&D189Sidecar>,
+    alloc: SharedAlloc<'a>,
+    bump: blaze_own::Bump<'_>,
+) -> Result<(SVec<'a, (Cell, ContentId)>, ContentId), EngineCheckError> {
     const WHAT: &str = "the cells a `CrateScope` task defines (engine_names.rs `cells_of`)";
     // Each list sized once, to the cells it will hold, before its first push: the engine keeps
     // it for the rest of the command, so it is one block of its own length (rule 67's floor),
@@ -1295,8 +1431,28 @@ fn cells_of<'a>(name: Name, record: &work::Record<SharedAlloc<'_>>, exports: &[u
     if table.len() % row != 0 {
         return Err(EngineCheckError::CellTable { task: name, what: "is not whole rows" });
     }
-    // WHOLE, CELLS, EXPORTS, then one cell a row of the table.
-    let mut defines: SVec<'a, (Cell, ContentId)> = sized(3 + table.len() / row)?;
+    // Pillar #4: compute interface-grain cells (`ModNames`, `ModExports`, `CrateMeta`, tags 22..=24,
+    // strictly disjoint from `NameCell` tags 1..=21) from `names_bytes` in bump scratch.
+    let iface_bytes = if !names_bytes.is_empty() {
+        let aligned = if names_bytes.as_ptr().align_offset(16) == 0 {
+            names_bytes
+        } else {
+            blaze_scope::resolve::aligned(names_bytes, bump)
+        };
+        match blaze_scope::names_record::Verified::check_header(aligned) {
+            Ok(verified) => {
+                let names_rec = blaze_scope::names_record::NamesRecord::open(verified);
+                blaze_scope::names_cells::interface_table(&names_rec, None, bump.alloc()).ok()
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let iface_rows = iface_bytes.as_ref().map_or(0, |b| b.len() / row);
+    let d189_cells = if d189.is_some() { 3usize } else { 0usize };
+    // WHOLE, CELLS, EXPORTS, then one cell a row of `table`, Pillar #4 `InterfaceCell`s, and D189 cells.
+    let mut defines: SVec<'a, (Cell, ContentId)> = sized(3 + table.len() / row + iface_rows + d189_cells)?;
     EngineCheckError::push(&mut defines, (WHOLE, record.out), WHAT)?;
     EngineCheckError::push(&mut defines, (CELLS, ContentId::of(CELLS_DOMAIN, table)), WHAT)?;
     EngineCheckError::push(&mut defines, (EXPORTS, exports_id), WHAT)?;
@@ -1319,7 +1475,33 @@ fn cells_of<'a>(name: Name, record: &work::Record<SharedAlloc<'_>>, exports: &[u
         }
         EngineCheckError::push(&mut defines, (Cell(key), blaze_scope::names_cells::expand_digest(digest)), WHAT)?;
     }
+    if let Some(iface) = iface_bytes.as_ref() {
+        for bytes in iface.chunks_exact(row) {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&bytes[..16]);
+            let mut digest = [0u8; 16];
+            digest.copy_from_slice(&bytes[16..]);
+            if key[1..] == [0u8; 15] {
+                return Err(EngineCheckError::CellTable { task: name, what: "holds an interface cell equal to one of the engine's own cells" });
+            }
+            EngineCheckError::push(&mut defines, (Cell(key), blaze_scope::names_cells::expand_digest(digest)), WHAT)?;
+        }
+    }
+    if let Some(sidecar) = d189 {
+        EngineCheckError::push(
+            &mut defines,
+            (d189_body_cell(blaze_scope::held_bodies_record::BodySection::HeldBodies), sidecar.held_bodies_digest),
+            WHAT,
+        )?;
+        EngineCheckError::push(
+            &mut defines,
+            (d189_body_cell(blaze_scope::held_bodies_record::BodySection::Tree), sidecar.tree_record_digest),
+            WHAT,
+        )?;
+        EngineCheckError::push(&mut defines, (d189_effect_items_cell(), sidecar.effect_items_key), WHAT)?;
+    }
     defines.sort_unstable_by_key(|(cell, _)| *cell);
+    defines.dedup_by_key(|(cell, _)| *cell);
     Ok((defines, exports_id))
 }
 
@@ -2180,6 +2362,10 @@ struct Finished<R> {
     oracle: Option<OracleCrate>,
     /// What its names said of the files found (D161).
     found: FoundBy,
+    /// D189 CAS sidecar blobs (`HeldBodiesRecord` `BZHB` v1, `TreeRecord` `BZMT` v5, and
+    /// `MacroEffect`-enriched `ItemsRecord`) merged into `made.extras.records` so `engine_store`
+    /// persists and `index_beside`-pins them atomically alongside `CrateScope`.
+    d189_extras: Vec<(ContentId, Vec<u8, std::alloc::Global>), std::alloc::Global>,
 }
 
 struct Completion<'a, 'f> {
@@ -2191,12 +2377,20 @@ struct Completion<'a, 'f> {
 impl<'a> WorkerAnswer<'a> {
     fn into_completion<'f>(self, frame: &'f Frame) -> Result<Completion<'a, 'f>, CliError> {
         let result = match self.result {
-            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found }) => {
+            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras }) => {
                 // Only the small record columns cross into the coordinator's frame. The
                 // payload and expansion buffers keep their worker allocation through the put.
                 let mut made = header.clone_in(frame).map_err(|_| EngineCheckError::Grow { what: work::HELD_REFUSED, had: header.reads.len() })?;
                 crate::names::hand_payload(&mut resolved, &mut made)?;
-                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found })
+                if !d189_extras.is_empty() {
+                    made.extras.records.reserve(d189_extras.len());
+                    for entry in d189_extras {
+                        made.extras.records.push(entry);
+                    }
+                    made.extras.records.sort_unstable_by_key(|(id, _)| *id);
+                    made.extras.records.dedup_by_key(|(id, _)| *id);
+                }
+                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global) })
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
@@ -2419,10 +2613,24 @@ impl Job<'_, '_> {
             }
             (env, _) => env,
         };
-        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board) };
+        let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
+        // Single-pass D189 (`BlockScopes::Bodies`): safe pure-Rust workspace member crates solve
+        // directly with `BlockScopes::Bodies` in `names/scope.rs` and emit `HeldBodiesRecord`
+        // (`BZHB` v1), `TreeRecord` (`BZMT` v5), and `ItemsRecord` v21 with `MacroEffect`s from
+        // that pass without a redundant second resolve pass.
+        let block_scopes = if krate.member
+            && self.procs.is_none()
+            && implicit_entry_root.is_none()
+            && !matches!(input.name, "core" | "std" | "alloc")
+        {
+            blaze_scope::surface::BlockScopes::Bodies
+        } else {
+            blaze_scope::surface::BlockScopes::Modules
+        };
+        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board), block_scopes };
         let (resolution, scope_bytes) = crate::names::resolve_with_prepares(cx, root, &job, self.shared_prepares.as_ref(), cx.frame());
-        let (resolved, ok, unresolved, oracle) = match resolution {
-            Resolution::Made { resolved, ok, unresolved, oracle } => (resolved, ok, unresolved, oracle),
+        let (resolved, ok, unresolved, oracle, d189) = match resolution {
+            Resolution::Made { resolved, ok, unresolved, oracle, d189 } => (resolved, ok, unresolved, oracle, d189),
             Resolution::Need(keys) => return need(&keys),
         };
         // THE NEED (D161): the files the resolution read that no outline holds, with the resolved
@@ -2484,8 +2692,8 @@ impl Job<'_, '_> {
         // in what it answers).
         found.outlined.sort_unstable_by_key(|one| one.name);
         found.probes.sort_unstable_by_key(|(slot, ..)| Name::file(slot));
-        let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
-        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, &order, &exports, snap_ref, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
+        let d189_sidecar = if ok { d189 } else { None };
+        let mut answer = finish(task, input.name, implicit_entry_root, resolved, ok, unresolved, oracle, d189_sidecar, &order, &exports, snap_ref, script_input, self.macro_module, outlined, found, alloc, local, bump, self.kept)?;
         answer.scope_bytes = scope_bytes;
         Ok(answer)
     }
@@ -2557,7 +2765,7 @@ fn unseen_file(task: Name, read: Name, krate: &str, path: &str, heap: SharedAllo
 }
 
 #[expect(clippy::too_many_arguments, reason = "one resolved crate and the inputs it was handed")]
-fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
+fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>, resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate>, d189: Option<D189Sidecar>, deps: &[Dependency<'_>], dep_exports: &[Verified<'_>], snap: Option<&crate::store::StoreSnapshot>, script: Option<Input>, macro_module: Option<(Input, bool)>, outlined: &[Outlined<'_>], found: FoundBy, alloc: SharedAlloc<'a>, scratch: blaze_own::Alloc<'_>, bump: blaze_own::Bump<'_>, heap: SharedAlloc<'static>) -> Result<WorkerAnswer<'a>, WorkerError> {
     let name = task.planned.name;
     // A file this crate found and its worker outlined (which may upgrade a walk `DATA_FILE` to a
     // Rust outline), else one the request's outlines hold.
@@ -2689,12 +2897,40 @@ fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>,
     reads.sort_unstable_by_key(|row| row.0);
     reads.dedup_by_key(|row| row.0);
     record.parts.push(Part { name: Name::links_of(name), locate: Locate::Source(blaze_ladder::native_links::table_digest(parts.links)), place: 0 });
-    let (defines, exports_id) = cells_of(name, &record, parts.exports, parts.cells, alloc)?;
-    let key = crate::engine_store::record_key(task.key, record.out, &record.reads, payload);
+    let has_d189 = d189.is_some();
+    if let Some(sidecar) = d189.as_ref() {
+        record.parts.push(Part { name: held_bodies_part_name(name), locate: Locate::Source(sidecar.held_bodies_key), place: sidecar.held_count });
+        record.parts.push(Part { name: tree_record_part_name(name), locate: Locate::Source(sidecar.tree_record_key), place: 0 });
+        record.parts.push(Part { name: effect_items_part_name(name), locate: Locate::Source(sidecar.effect_items_key), place: 0 });
+    }
+    let (defines, exports_id) = cells_of(name, &record, parts.exports, parts.cells, parts.names, d189.as_ref(), alloc, bump)?;
+    let mut d189_extras = Vec::new_in(std::alloc::Global);
+    if let Some(sidecar) = d189 {
+        d189_extras.reserve(3);
+        d189_extras.push((sidecar.held_bodies_key, sidecar.held_bodies_bytes));
+        d189_extras.push((sidecar.tree_record_key, sidecar.tree_record_bytes));
+        d189_extras.push((sidecar.effect_items_key, sidecar.effect_items_bytes));
+    }
     let done = Done { name, key: task.key, out: record.out, defines, reads, findings: u32::try_from(record.findings.len()).unwrap_or(u32::MAX), failed: false };
-    let header = blaze_drive::record::write_plain_head(name, task.planned.source, record.out, &record.reads, payload.len(), scratch);
+    let header = if has_d189 {
+        let listed = blaze_drive::record::Listed { parts: &record.parts, paths: &[], findings: &[] };
+        blaze_drive::record::write_listed_head(name, task.planned.source, record.out, &record.reads, &listed, payload.len(), scratch)
+    } else {
+        blaze_drive::record::write_plain_head(name, task.planned.source, record.out, &record.reads, payload.len(), scratch)
+    };
+    let key = if has_d189 {
+        let mut h = blaze_ids::Hasher::new("blaze-cli engine listed crate scope key 1");
+        h.update(&task.key.0.0)
+            .update(&u64::try_from(header.len()).unwrap_or(u64::MAX).to_le_bytes())
+            .update(&header)
+            .update(&u64::try_from(payload.len()).unwrap_or(u64::MAX).to_le_bytes())
+            .update(payload);
+        Key(h.finish())
+    } else {
+        crate::engine_store::record_key(task.key, record.out, &record.reads, payload)
+    };
     let head = SVec::from_slice_in(&header, heap);
-    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found }), scope_bytes: crate::names::metered::ScopeBytes::default() })
+    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras }), scope_bytes: crate::names::metered::ScopeBytes::default() })
 }
 
 /// Single-pass shadow check over `names_bytes` (a `CrateScope` payload's `names` section) and
@@ -3601,5 +3837,142 @@ mod proc_macro_reads_tests {
         assert!(matches!(why, Why::Refused { what: "a proc-macro crate's compiled module is unavailable", .. }));
         let msg = words.expect("refusal message");
         assert!(msg.as_str().contains("missing_macros"), "refusal message must name the crate: {}", msg.as_str());
+    }
+
+    /// Pillar #4 + D189: `cells_of` emits `InterfaceCell::{ModNames, ModExports, CrateMeta}`
+    /// digests alongside `NameCell` rows in sorted, deduplicated order, and `encode_d189_sidecar`
+    /// persists verified `BZHB` v1 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and
+    /// `MacroEffect`-enriched `ItemsRecord` blobs under deterministic CAS keys.
+    #[test]
+    fn cells_of_emits_interface_cells_and_d189_sidecar_roundtrips() {
+        use blaze_scope::crate_scope::resolve_crate;
+        use blaze_scope::held_bodies_record::{BodySection, HeldBodiesRecord, VerifiedHeldBodies};
+        use blaze_scope::names_cells::{InterfaceCell, expand_digest};
+        use blaze_scope::prepares::Prepares;
+        use blaze_scope::resolve::{CrateInput, SourceTexts};
+        use blaze_scope::tree_record::TreeRecord;
+
+        struct MemTexts(&'static str);
+        impl<'a> SourceTexts<'a> for MemTexts {
+            fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+                (path == "/0/src/lib.rs").then_some(self.0)
+            }
+        }
+
+        let src = "#![no_core]\npub fn outer() { struct Local; let _ = Local; }\npub mod sub { pub struct S; }\n";
+        let frame = Frame::with_reserve(16 << 20, Tag::Nameres).expect("d189 test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let krate_key = blaze_id::CrateItemKey(ContentId::of("d189-test-crate", b"demo"));
+        let input = CrateInput {
+            key: krate_key,
+            name: "demo",
+            root: "/0/src/lib.rs",
+            shown_from: "/0/",
+            edition: blaze_surface::Edition::E2021,
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            implicit: blaze_unit_graph::Implicit {
+                std: blaze_unit_graph::StdIs::Rust,
+                prelude: blaze_unit_graph::Prelude::Rust(blaze_surface::Edition::E2021),
+                proc_macro: false,
+                entry: false,
+            },
+            script: None,
+        };
+        let prepares = Prepares::new_in(bump);
+        let scope = resolve_crate(
+            &input,
+            &[],
+            Sysroot::default(),
+            &MemTexts(src),
+            0,
+            &D189BodiesPar,
+            prepares,
+            bump,
+        )
+        .expect("resolve under BlockScopes::Bodies");
+
+        let sidecar = encode_d189_sidecar(scope.names, alloc).expect("encode D189 sidecar");
+        assert!(sidecar.held_count >= 1, "outer() with block-local struct Local must be held");
+        let hb_aligned = blaze_scope::resolve::aligned(&sidecar.held_bodies_bytes, bump);
+        let verified_hb = VerifiedHeldBodies::check(hb_aligned).expect("valid BZHB v1");
+        let hb_rec = HeldBodiesRecord::open(verified_hb);
+        assert_eq!(hb_rec.len(), usize::try_from(sidecar.held_count).unwrap_or(0));
+        let tree_rec = TreeRecord::read(&sidecar.tree_record_bytes, alloc).expect("valid BZMT v5");
+        assert!(!tree_rec.modules.is_empty(), "tree record must contain root module");
+        assert!(!sidecar.effect_items_bytes.is_empty(), "MacroEffect items record must be non-empty");
+
+        let names_bytes = blaze_scope::names_record::encode(scope.names, alloc).expect("names record");
+        let items_bytes = blaze_scope::items_record::encode(scope.names, alloc).expect("items record");
+        let names_aligned = blaze_scope::resolve::aligned(&names_bytes, bump);
+        let names_v = blaze_scope::names_record::Verified::check_header(names_aligned).expect("names header");
+        let names_rec = blaze_scope::names_record::NamesRecord::open(names_v);
+        let wholes = [
+            (blaze_scope::names_cells::Section::Names, names_bytes.as_slice()),
+            (blaze_scope::names_cells::Section::Items, items_bytes.as_slice()),
+            (blaze_scope::names_cells::Section::Expansions, &[][..]),
+        ];
+        let cell_table = blaze_scope::names_cells::crate_table(scope.names, &names_bytes, &items_bytes, &wholes, bump)
+            .expect("cell table");
+
+        let heap = blaze_own::testing::heap();
+        let task = Name::new(Kind::CrateScope, krate_key.0);
+        let mut rec = work::Record::new_in(task, heap.shared());
+        rec.out = ContentId::of("d189-test-out", b"demo");
+        rec.reads.push((Name::new(Kind::Surface, Name::file(b"src/lib.rs").subject), ContentId::of("surf", b"1")));
+        rec.parts.push(Part { name: held_bodies_part_name(task), locate: Locate::Source(sidecar.held_bodies_key), place: sidecar.held_count });
+        rec.parts.push(Part { name: tree_record_part_name(task), locate: Locate::Source(sidecar.tree_record_key), place: 0 });
+        rec.parts.push(Part { name: effect_items_part_name(task), locate: Locate::Source(sidecar.effect_items_key), place: 0 });
+
+        let (defines, _) = cells_of(
+            task,
+            &rec,
+            &scope.record,
+            &cell_table,
+            &names_bytes,
+            Some(&sidecar),
+            heap.shared(),
+            bump,
+        )
+        .expect("cells_of succeeds");
+
+        // Strictly sorted and unique cells.
+        assert!(defines.windows(2).all(|w| w[0].0 < w[1].0), "defines must be strictly sorted and deduplicated");
+
+        // Pillar #4 InterfaceCell::{CrateMeta, ModNames, ModExports} are emitted.
+        let meta_cell = Cell(InterfaceCell::CrateMeta { krate: krate_key.prefix() }.key());
+        assert!(defines.binary_search_by_key(&meta_cell, |(c, _)| *c).is_ok(), "CrateMeta cell must be emitted");
+        let root_mod = names_rec.root_module();
+        let mod_names_cell = Cell(InterfaceCell::ModNames { module: root_mod }.key());
+        let mod_exports_cell = Cell(InterfaceCell::ModExports { module: root_mod }.key());
+        assert!(defines.binary_search_by_key(&mod_names_cell, |(c, _)| *c).is_ok(), "ModNames cell must be emitted");
+        assert!(defines.binary_search_by_key(&mod_exports_cell, |(c, _)| *c).is_ok(), "ModExports cell must be emitted");
+        let expected_mod_names = blaze_scope::names_cells::mod_names_digest(&names_rec, root_mod).expect("mod_names_digest");
+        let mut trunc = [0u8; 16];
+        trunc.copy_from_slice(&expected_mod_names.0[..16]);
+        let at = defines.binary_search_by_key(&mod_names_cell, |(c, _)| *c).expect("ModNames present");
+        assert_eq!(defines[at].1, expand_digest(trunc));
+
+        // D189 BodySection cells are emitted.
+        let hb_cell = d189_body_cell(BodySection::HeldBodies);
+        let tree_cell = d189_body_cell(BodySection::Tree);
+        let fx_cell = d189_effect_items_cell();
+        assert_eq!(defines[defines.binary_search_by_key(&hb_cell, |(c, _)| *c).expect("HeldBodies cell")].1, sidecar.held_bodies_digest);
+        assert_eq!(defines[defines.binary_search_by_key(&tree_cell, |(c, _)| *c).expect("Tree cell")].1, sidecar.tree_record_digest);
+        assert_eq!(defines[defines.binary_search_by_key(&fx_cell, |(c, _)| *c).expect("EffectItems cell")].1, sidecar.effect_items_key);
+
+        // Listed CrateScope drive record preserves D189 part keys for engine_body_plan::d189_parts_of.
+        let listed = blaze_drive::record::Listed { parts: &rec.parts, paths: &[], findings: &[] };
+        let head = blaze_drive::record::write_listed_head(task, ContentId::of("src", b"1"), rec.out, &rec.reads, &listed, 0, alloc);
+        let opened = blaze_drive::record::open(&head).expect("open listed CrateScope record");
+        let blaze_drive::record::Stored::Whole(whole) = opened else { panic!("expected whole drive record") };
+        let parsed = crate::engine_body_plan::d189_parts_of(task, &whole).expect("d189_parts_of");
+        assert_eq!(parsed.held_bodies, Key(sidecar.held_bodies_key));
+        assert_eq!(parsed.held_count, sidecar.held_count);
+        assert_eq!(parsed.tree_record, Key(sidecar.tree_record_key));
+        assert_eq!(parsed.effect_items, Some(Key(sidecar.effect_items_key)));
     }
 }

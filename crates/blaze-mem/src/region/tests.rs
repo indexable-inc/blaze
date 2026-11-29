@@ -238,3 +238,238 @@ fn evicting_from_a_region_that_is_not_sparse_is_refused() {
     // SAFETY: nothing references the region; the call panics before the kernel sees it.
     let _ = unsafe { region.evict(&[0..PAGE]) };
 }
+
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> u64 {
+    blaze_sys::macos::process_usage().expect("process_usage").1.footprint()
+}
+
+/// `discard_after` drops footprint with 0 `MAP_FIXED` and 0 `mprotect` on regrow, issuing
+/// `MADV_FREE_REUSE` (metered under `Kind::Reuse`) on macOS only below `purged_hwm`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn discard_after_drops_footprint_with_zero_map_fixed_and_zero_mprotect() {
+    use blaze_meter::{Call, Meter};
+    use crate::syscalls::{Kind, snapshot};
+
+    let page = crate::page_size();
+    let mut region = Region::reserve(96 << 20, Tag::Other).expect("reserve");
+
+    // 1. Fresh growth: 0 `mprotect` on macOS and Linux, and 0 `madvise` on macOS.
+    let before_grow = Meter::now();
+    region.ensure(64 << 20).expect("initial commit");
+    let grow_used = Meter::now().since(&before_grow).expect("same thread");
+    assert_eq!(grow_used.calls(Call::Mprotect).0, 0, "fresh growth issues 0 mprotect");
+    assert_eq!(grow_used.calls(Call::Mmap).0, 0, "fresh growth issues 0 mmap");
+    #[cfg(target_os = "macos")]
+    assert_eq!(grow_used.calls(Call::Other).0, 0, "fresh growth on macOS needs 0 madvise");
+
+    // Touch every page of `[0, 64 MiB)` so the kernel allocates and charges them.
+    let committed = region.committed();
+    assert!(committed >= 64 << 20);
+    for off in (0..64 << 20).step_by(page) {
+        // SAFETY: `off` is inside the committed prefix owned exclusively by this test.
+        unsafe { region.at(off).as_ptr().write_volatile(0x5C) };
+    }
+
+    #[cfg(target_os = "macos")]
+    let fp_before = phys_footprint();
+    #[cfg(target_os = "linux")]
+    assert_eq!(resident(&region, 1 << 20, 63 << 20), (63 << 20) / page, "touched pages resident");
+
+    // 2. `discard_after(1 MiB)`: 0 `MAP_FIXED`, 0 `mprotect`, single `madvise`, drops footprint.
+    let before_discard = Meter::now();
+    region.discard_after(1 << 20).expect("discard_after");
+    let discard_used = Meter::now().since(&before_discard).expect("same thread");
+    assert_eq!(region.committed(), 1 << 20);
+    assert_eq!(discard_used.calls(Call::Mmap).0, 0, "discard_after issues 0 MAP_FIXED");
+    assert_eq!(discard_used.calls(Call::Mprotect).0, 0, "discard_after issues 0 mprotect");
+    assert_eq!(discard_used.calls(Call::Other).0, 1, "discard_after issues one madvise");
+
+    #[cfg(target_os = "macos")]
+    {
+        let fp_after = phys_footprint();
+        assert!(
+            fp_after + (32 << 20) <= fp_before,
+            "discard_after must drop phys_footprint: before={fp_before} after={fp_after}"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(resident(&region, 1 << 20, 63 << 20), 0, "discard_after dropped Linux pages");
+
+    // Kept prefix `[0, 1 MiB)` stays intact.
+    for off in (0..1 << 20).step_by(page) {
+        // SAFETY: `off` is inside the kept committed prefix `[0, 1 MiB)`.
+        assert_eq!(unsafe { region.at(off).as_ptr().read_volatile() }, 0x5C);
+    }
+
+    // 3. Regrow below `purged_hwm`: 0 `mprotect`, 0 `MAP_FIXED`, and `Kind::Reuse` on macOS.
+    let before_regrow = Meter::now();
+    region.ensure(16 << 20).expect("regrow below purged_hwm");
+    let regrow_used = Meter::now().since(&before_regrow).expect("same thread");
+    assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "regrow issues 0 mprotect");
+    assert_eq!(regrow_used.calls(Call::Mmap).0, 0, "regrow issues 0 mmap");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(regrow_used.calls(Call::Other).0, 1, "regrow below purged_hwm issues one reuse");
+        let reuse_calls = snapshot().into_iter().find(|(k, _)| *k == Kind::Reuse).map_or(0, |(_, c)| c.calls);
+        assert!(reuse_calls > 0, "Kind::Reuse must be metered in syscalls::snapshot()");
+    }
+    // Writable and retains new data.
+    for off in (1 << 20..16 << 20).step_by(page) {
+        // SAFETY: `off` is inside the re-committed prefix owned by this test.
+        unsafe { region.at(off).as_ptr().write_volatile(0xA3) };
+    }
+    // SAFETY: byte was written immediately above.
+    assert_eq!(unsafe { region.at(8 << 20).as_ptr().read_volatile() }, 0xA3);
+
+    // 4. Grow past `purged_hwm`, then grow further strictly above `purged_hwm`: 0 reuse syscalls.
+    region.ensure(72 << 20).expect("grow past purged_hwm");
+    let above_before = Meter::now();
+    region.ensure(90 << 20).expect("grow strictly above purged_hwm");
+    let above_used = Meter::now().since(&above_before).expect("same thread");
+    assert_eq!(above_used.calls(Call::Mprotect).0, 0, "growth above hwm issues 0 mprotect");
+    assert_eq!(above_used.calls(Call::Mmap).0, 0, "growth above hwm issues 0 mmap");
+    #[cfg(target_os = "macos")]
+    assert_eq!(above_used.calls(Call::Other).0, 0, "growth strictly above purged_hwm issues 0 reuse");
+
+    // 5. Sub-granule `keep` rounds up to `page`, not 64 KiB, and sparse regions refuse discard.
+    region.discard_after(1).expect("discard to one page");
+    assert_eq!(region.committed(), page, "discard_after aligns keep up to page size");
+    let mut sparse = Region::reserve_sparse(8 * PAGE, Tag::Other).expect("reserve_sparse");
+    assert!(sparse.discard_after(0).is_err(), "a sparse region refuses discard_after");
+}
+
+/// `purge_batch` sorts and coalesces adjacent/overlapping ranges into minimal syscalls, ignores
+/// empty/sub-page inputs, preserves untouched pages, handles >256-entry batches, and raises
+/// `purged_hwm` so macOS reuse tracking stays sound.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn purge_batch_coalesces_adjacent_ranges() {
+    use blaze_meter::{Call, Meter};
+    use std::sync::atomic::Ordering;
+
+    let page = crate::page_size();
+    let region = Region::reserve(16 << 20, Tag::Other).expect("reserve");
+    region.ensure(8 << 20).expect("commit");
+    for off in (0..8 << 20).step_by(page) {
+        // SAFETY: `off` is inside the committed prefix owned by this test.
+        unsafe { region.at(off).as_ptr().write_volatile(0x3E) };
+    }
+
+    // Two disjoint runs (4 pages + 3 pages) supplied unsorted and overlapping, plus empty/sub-page.
+    let ranges = [
+        2 * page..3 * page,
+        0..page,
+        page..2 * page,
+        2 * page..4 * page,
+        12 * page..13 * page,
+        10 * page..12 * page,
+        5 * page..5 * page,
+        6 * page + 100..6 * page + 200,
+    ];
+    let before = Meter::now();
+    // SAFETY: no live references point into the purged ranges; untouched pages lie outside them.
+    let given = unsafe { region.purge_batch(&ranges) };
+    let used = Meter::now().since(&before).expect("same thread");
+
+    assert_eq!(given, 7 * page, "coalesced bytes without double-counting overlap");
+    assert_eq!(used.calls(Call::Mmap).0, 0, "purge_batch issues 0 mmap");
+    assert_eq!(used.calls(Call::Mprotect).0, 0, "purge_batch issues 0 mprotect");
+    #[cfg(target_os = "macos")]
+    assert_eq!(used.calls(Call::Other).0, 2, "6 overlapping/adjacent ranges coalesce to 2 madvise calls");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(used.calls(Call::Other).0, 1, "2 coalesced runs issue 1 process_madvise call");
+        assert_eq!(resident(&region, 0, 4 * page), 0, "run 1 dropped");
+        assert_eq!(resident(&region, 10 * page, 3 * page), 0, "run 2 dropped");
+        assert_eq!(resident(&region, 4 * page, 6 * page), 6, "untouched middle pages stay resident");
+    }
+    assert!(
+        region.purged_hwm.load(Ordering::Acquire) >= 13 * page,
+        "purge_batch must raise purged_hwm"
+    );
+
+    // Untouched middle pages `[4*page, 10*page)` retain their bytes.
+    for p in 4..10 {
+        // SAFETY: page `p` was not in `ranges` and stays committed.
+        assert_eq!(unsafe { region.at(p * page).as_ptr().read_volatile() }, 0x3E);
+    }
+
+    // Reuse purged run and verify it can be written and read back.
+    region.reuse(0, 4 * page).expect("reuse run 1");
+    // SAFETY: `[0, 4*page)` was reused above and is owned by this test.
+    unsafe { region.at(0).as_ptr().write_volatile(0x77) };
+    // SAFETY: written immediately above.
+    assert_eq!(unsafe { region.at(0).as_ptr().read_volatile() }, 0x77);
+
+    // >256 adjacent single-page ranges coalesce across the stack buffer into one syscall.
+    let many: Vec<Range<usize>> = (20..320).map(|p| p * page..(p + 1) * page).collect(); // alloc: test input
+    let before_many = Meter::now();
+    // SAFETY: pages `20..320` are committed and unreferenced.
+    let many_given = unsafe { region.purge_batch(&many) };
+    let many_used = Meter::now().since(&before_many).expect("same thread");
+    assert_eq!(many_given, 300 * page);
+    assert_eq!(many_used.calls(Call::Other).0, 1, "300 adjacent pages coalesce into 1 syscall");
+}
+
+/// `decommit_after` still zeroes bytes on recommit, and regrow issues 0 `mprotect`.
+#[test]
+fn decommit_after_still_zeroes_bytes() {
+    use blaze_meter::{Call, Meter};
+
+    let mut region = Region::reserve(16 << 20, Tag::Other).expect("reserve");
+    region.ensure(4 << 20).expect("commit");
+    // SAFETY: `[0, 4 MiB)` is committed and exclusively owned by this test.
+    unsafe { region.at(0).as_ptr().write_bytes(0xA5, 4 << 20) };
+
+    region.decommit_after(1 << 20).expect("decommit_after");
+    assert_eq!(region.committed(), 1 << 20);
+    // Kept prefix retains its bytes.
+    // SAFETY: `[0, 1 MiB)` stays committed.
+    assert_eq!(unsafe { region.at(0).as_ptr().read() }, 0xA5);
+    // SAFETY: last byte of kept prefix stays committed.
+    assert_eq!(unsafe { region.at((1 << 20) - 1).as_ptr().read() }, 0xA5);
+
+    let before_regrow = Meter::now();
+    region.ensure(4 << 20).expect("recommit");
+    let regrow_used = Meter::now().since(&before_regrow).expect("same thread");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(regrow_used.calls(Call::Mprotect).0, 0, "recommit after decommit_after issues 0 mprotect");
+    let _ = regrow_used;
+
+    // SAFETY: `[1 MiB, 4 MiB)` is re-committed and exclusively owned by this test.
+    let recommitted = unsafe { core::slice::from_raw_parts(region.at(1 << 20).as_ptr(), 3 << 20) };
+    assert!(recommitted.iter().all(|&b| b == 0), "decommit_after must zero-fill on recommit");
+}
+
+/// `decommit_zeroed` zeroes interior pages and unaligned edges, using `MADV_DONTNEED` (0
+/// `MAP_FIXED`) on Linux.
+#[test]
+fn decommit_zeroed_zeroes_edges_and_pages() {
+    use blaze_meter::{Call, Meter};
+
+    let page = crate::page_size();
+    let len = 4 * page;
+    let region = Region::reserve(len, Tag::Other).expect("reserve");
+    region.ensure(len).expect("commit");
+    // SAFETY: `[0, len)` is committed and exclusively owned by this test.
+    let whole = unsafe { core::slice::from_raw_parts_mut(region.at(0).as_ptr(), len) };
+    whole.fill(0xDD);
+
+    let start = 17;
+    let end = 3 * page + 19;
+    let before = Meter::now();
+    crate::decommit_zeroed(&mut whole[start..end]).expect("decommit_zeroed");
+    let used = Meter::now().since(&before).expect("same thread");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(used.calls(Call::Mmap).0, 0, "Linux decommit_zeroed issues 0 MAP_FIXED");
+        assert_eq!(used.calls(Call::Other).0, 1, "Linux decommit_zeroed uses MADV_DONTNEED");
+    }
+    let _ = used;
+
+    assert!(whole[..start].iter().all(|&b| b == 0xDD), "bytes before slice untouched");
+    assert!(whole[start..end].iter().all(|&b| b == 0), "slice zeroed");
+    assert!(whole[end..].iter().all(|&b| b == 0xDD), "bytes after slice untouched");
+}

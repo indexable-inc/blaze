@@ -216,7 +216,7 @@ impl AppleM5PortModel {
     }
 }
 
-/// Options for [`optimize_mach_egraph`] (Rule 83: single plain options struct).
+/// Options for [`optimize_mach_egraph`] and [`optimize_mach_egraph_hot`] (Rule 83: single plain options struct).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MachEGraphOpts {
     /// Maximum equality-saturation rounds per basic block.
@@ -227,12 +227,21 @@ pub struct MachEGraphOpts {
     pub enable_synth: bool,
     /// Hard upper bound on candidate evaluations per sub-DAG during enumerative synthesis.
     pub synth_budget: u32,
+    /// When `true`, [`optimize_mach_egraph_hot`] only optimizes blocks for which `is_hot(block_idx)`
+    /// returns `true`, skipping straight-line cold blocks with zero e-graph saturation.
+    pub hot_only: bool,
 }
 
 impl MachEGraphOpts {
     /// Default joint machine-op e-graph + bitvector superoptimizer settings for Apple M5.
     pub const fn apple_m5() -> Self {
-        Self { max_iters: 4, max_enodes: 1024, enable_synth: true, synth_budget: 2048 }
+        Self {
+            max_iters: 4,
+            max_enodes: 1024,
+            enable_synth: true,
+            synth_budget: 2048,
+            hot_only: false,
+        }
     }
 }
 
@@ -653,11 +662,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -3772,7 +3776,7 @@ fn push_const<A: Allocator + Copy>(
     let value = raw_value & mask_of(bits);
     let idx = to_u32(func.ops.len());
     if bits <= 32 {
-        func.ops.push(op_byte(Op::Iconst));
+        func.ops.push(Op::Iconst.to_byte());
         func.flags.push(0);
         func.tys.push(ty.0);
         func.data.push(trunc_u32(value));
@@ -3782,7 +3786,7 @@ fn push_const<A: Allocator + Copy>(
     }
     match i32::try_from(sext(u128::from(value), bits)) {
         Ok(small) => {
-            func.ops.push(op_byte(Op::Iconst));
+            func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
             func.data.push(small.cast_unsigned());
@@ -3793,7 +3797,7 @@ fn push_const<A: Allocator + Copy>(
             let start = to_u32(func.extra.len());
             func.extra.push(trunc_u32(value));
             func.extra.push(trunc_u32(value >> 32));
-            func.ops.push(op_byte(Op::IconstWide));
+            func.ops.push(Op::IconstWide.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
             func.data.push(start);
@@ -4092,7 +4096,7 @@ fn materialize_class<A: Allocator + Copy>(
                     return None;
                 };
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(op));
+                func.ops.push(op.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(ma);
@@ -4112,7 +4116,7 @@ fn materialize_class<A: Allocator + Copy>(
                     return None;
                 };
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(Op::Zext));
+                func.ops.push(Op::Zext.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(ma);
@@ -4135,7 +4139,7 @@ fn materialize_class<A: Allocator + Copy>(
                 func.extra.push(ma);
                 func.extra.push(mb);
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(op));
+                func.ops.push(op.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(start);
@@ -4159,7 +4163,7 @@ fn materialize_class<A: Allocator + Copy>(
                 func.extra.push(ma);
                 func.extra.push(mb);
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(Op::Icmp));
+                func.ops.push(Op::Icmp.to_byte());
                 func.flags.push(0);
                 func.tys.push(Ty::I1.0);
                 func.data.push(start);
@@ -4184,7 +4188,7 @@ fn materialize_class<A: Allocator + Copy>(
                 func.extra.push(mt);
                 func.extra.push(mf);
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(Op::Select));
+                func.ops.push(Op::Select.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(start);
@@ -4217,7 +4221,20 @@ fn materialize_class<A: Allocator + Copy>(
 pub fn optimize_mach_egraph<A: Allocator + Copy>(
     view: View<'_>,
     opts: MachEGraphOpts,
+    cache: Option<&mut SuperoptCache<A>>,
+    alloc: A,
+) -> Result<MachEGraphOutput<A>, SimplifyError> {
+    optimize_mach_egraph_hot(view, opts, cache, |_| true, alloc)
+}
+
+/// Runs joint AArch64 machine-op equality saturation + bounded enumerative bitvector
+/// superoptimization over `view`, restricting optimization to blocks selected by `is_hot(block_idx)`
+/// whenever `opts.hot_only` is `true` (e.g. loop blocks or PGO-hot blocks).
+pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
+    view: View<'_>,
+    opts: MachEGraphOpts,
     mut cache: Option<&mut SuperoptCache<A>>,
+    mut is_hot: impl FnMut(u32) -> bool,
     alloc: A,
 ) -> Result<MachEGraphOutput<A>, SimplifyError> {
     let len = view.len();
@@ -4227,6 +4244,25 @@ pub fn optimize_mach_egraph<A: Allocator + Copy>(
             func: view.to_func_in(alloc),
             stats: MachEGraphStats::default(),
         });
+    }
+
+    let mut hot_blocks: Vec<bool, A> = Vec::new_in(alloc);
+    if opts.hot_only {
+        hot_blocks.reserve(view.blocks());
+        let mut any_hot = false;
+        for b in 0..view.blocks() {
+            let h = is_hot(to_u32(b));
+            if h {
+                any_hot = true;
+            }
+            hot_blocks.push(h);
+        }
+        if !any_hot {
+            return Ok(MachEGraphOutput {
+                func: view.to_func_in(alloc),
+                stats: MachEGraphStats::default(),
+            });
+        }
     }
 
     let model = AppleM5PortModel::apple_m5();
@@ -4250,6 +4286,15 @@ pub fn optimize_mach_egraph<A: Allocator + Copy>(
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at(view.block_kinds, b));
         let range = view.block(Block(b_u32));
+
+        let run_block = !opts.hot_only || hot_blocks.get(b).copied().unwrap_or(false);
+        if !run_block {
+            for inst in range.start..range.end {
+                let copied = copy_inst(&view, inst, val_map.as_slice(), &mut func)?;
+                set_at(&mut val_map, inst, copied);
+            }
+            continue;
+        }
 
         // Count pure non-constant integer/cmp/select ops in this block.
         let mut pure_ops = 0u32;
@@ -4446,79 +4491,82 @@ pub fn optimize_mach_egraph<A: Allocator + Copy>(
 
         // 4. Bounded enumerative / MITM bitvector superoptimizer + persistent BLAKE3 cache lookup
         //    on multi-op pure integer sub-DAGs (`<= 6` ops, `<= 3` inputs, `i32`/`i64`).
-        let mut synth_unions: Vec<(EId, EId), A> = Vec::new_in(alloc);
-        let check_classes = eg.classes.len();
-        for cid in 0..check_classes {
-            if eg.at_budget() {
-                break;
-            }
-            let cid_e = to_u32(cid);
-            if eg.uf.find_ro(cid_e) != cid_e {
-                continue;
-            }
-            let Some(cur_choice) = best.get(cid).copied().flatten() else {
-                continue;
-            };
-            if cur_choice.cost <= model.simple_alu {
-                continue;
-            }
-            let Some((ty, bits)) = eg.class_ty_bits(cid_e) else {
-                continue;
-            };
-            let Some(dag) = extract_canonical_dag(&eg, best.as_slice(), cid_e, alloc) else {
-                continue;
-            };
-            let digest = dag.digest();
+        //    Skipped completely when synthesis is disabled and no cache is attached.
+        if opts.enable_synth || cache.is_some() {
+            let mut synth_unions: Vec<(EId, EId), A> = Vec::new_in(alloc);
+            let check_classes = eg.classes.len();
+            for cid in 0..check_classes {
+                if eg.at_budget() {
+                    break;
+                }
+                let cid_e = to_u32(cid);
+                if eg.uf.find_ro(cid_e) != cid_e {
+                    continue;
+                }
+                let Some(cur_choice) = best.get(cid).copied().flatten() else {
+                    continue;
+                };
+                if cur_choice.cost <= model.simple_alu {
+                    continue;
+                }
+                let Some((ty, bits)) = eg.class_ty_bits(cid_e) else {
+                    continue;
+                };
+                let Some(dag) = extract_canonical_dag(&eg, best.as_slice(), cid_e, alloc) else {
+                    continue;
+                };
+                let digest = dag.digest();
 
-            let cached = match cache.as_deref() {
-                Some(c) => c.get(&digest),
-                None => None,
-            };
-            match cached {
-                Some(CachedRewrite::NoImprovement) => {
-                    stats.cache_hits = stats.cache_hits.saturating_add(1);
-                }
-                Some(CachedRewrite::Better(prog)) => {
-                    stats.cache_hits = stats.cache_hits.saturating_add(1);
-                    if prog.cost < cur_choice.cost
-                        && let Some(new_eid) =
-                            inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits)
-                    {
-                        synth_unions.push((cid_e, new_eid));
+                let cached = match cache.as_deref() {
+                    Some(c) => c.get(&digest),
+                    None => None,
+                };
+                match cached {
+                    Some(CachedRewrite::NoImprovement) => {
+                        stats.cache_hits = stats.cache_hits.saturating_add(1);
                     }
-                }
-                None if opts.enable_synth => {
-                    if let Some(prog) =
-                        synthesize_dag(&dag, cur_choice.cost, opts.synth_budget, &model)
-                    {
-                        stats.synth_wins = stats.synth_wins.saturating_add(1);
-                        stats.rewrites_applied = stats.rewrites_applied.saturating_add(1);
-                        if let Some(c) = cache.as_deref_mut() {
-                            c.insert(digest, CachedRewrite::Better(prog));
-                        }
-                        if let Some(new_eid) =
-                            inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits)
+                    Some(CachedRewrite::Better(prog)) => {
+                        stats.cache_hits = stats.cache_hits.saturating_add(1);
+                        if prog.cost < cur_choice.cost
+                            && let Some(new_eid) =
+                                inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits)
                         {
                             synth_unions.push((cid_e, new_eid));
                         }
-                    } else if let Some(c) = cache.as_deref_mut() {
-                        c.insert(digest, CachedRewrite::NoImprovement);
+                    }
+                    None if opts.enable_synth => {
+                        if let Some(prog) =
+                            synthesize_dag(&dag, cur_choice.cost, opts.synth_budget, &model)
+                        {
+                            stats.synth_wins = stats.synth_wins.saturating_add(1);
+                            stats.rewrites_applied = stats.rewrites_applied.saturating_add(1);
+                            if let Some(c) = cache.as_deref_mut() {
+                                c.insert(digest, CachedRewrite::Better(prog));
+                            }
+                            if let Some(new_eid) =
+                                inject_synth_prog(&mut eg, &prog, &dag.leaf_eids, ty, bits)
+                            {
+                                synth_unions.push((cid_e, new_eid));
+                            }
+                        } else if let Some(c) = cache.as_deref_mut() {
+                            c.insert(digest, CachedRewrite::NoImprovement);
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            if !synth_unions.is_empty() {
+                let mut merged = false;
+                for (a, b) in synth_unions {
+                    if eg.union(a, b) {
+                        merged = true;
                     }
                 }
-                None => {}
-            }
-        }
-
-        if !synth_unions.is_empty() {
-            let mut merged = false;
-            for (a, b) in synth_unions {
-                if eg.union(a, b) {
-                    merged = true;
+                if merged {
+                    eg.rebuild();
+                    best = extract_best(&eg, eg.classes.len(), &model, alloc);
                 }
-            }
-            if merged {
-                eg.rebuild();
-                best = extract_best(&eg, eg.classes.len(), &model, alloc);
             }
         }
 

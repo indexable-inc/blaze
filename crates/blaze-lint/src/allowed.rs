@@ -11,7 +11,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Allowed {
     /// The foreign heap (D173): Rust's `#[global_allocator]`, in the binary crate alone, for the
-    /// third-party code compiled into the binary (Wasmtime, the vendored cryptography), which
+    /// third-party code compiled into the binary (the vendored cryptography, etc.), which
     /// allocates through Rust's hook. It goes when the last third-party package goes.
     ForeignHeap,
     /// The profile ring below bstd (end-state.md D170: "the trace ring below bstd stays the one

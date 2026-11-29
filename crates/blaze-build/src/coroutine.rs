@@ -437,7 +437,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     break;
                 }
                 path.push(cur);
-                cur = self.expr_parent.get(cur as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
+                cur = self.expr_parent_of(cur as usize).ok_or(malformed("an expression without a row of parents (`scan_flags` did not run)"))?.0;
             }
             if found == 0 {
                 return Err(malformed("a cycle among a body's expressions"));
@@ -448,7 +448,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             if found != 1 {
                 continue;
             }
-            let outer = self.slots.get(p.ix()).copied().flatten().is_some();
+            let outer = self.pat_state.slots().get(p.ix()).copied().flatten().is_some();
             let in_record = caps.iter().any(|c| c.0 == p)
                 || self
                     .checked
@@ -505,7 +505,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     self.store_env_place(e, fields[j], dst)?;
                     continue;
                 }
-                let (home, prepr) = self.slots.get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
+                let (home, prepr) = self.pat_state.slots().get(p.ix()).copied().flatten().ok_or(malformed("a binding captured before its binding"))?;
                 let src = self.home(home);
                 let dst = (at.0, at.1 + (base + self.field_offset(le, j)?) as i32);
                 match by {

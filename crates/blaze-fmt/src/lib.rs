@@ -52,6 +52,20 @@ pub use crate::rustfmt_diff::{ModifiedChunk, ModifiedLines};
 #[macro_use]
 mod utils;
 
+macro_rules! enum_from {
+    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
+        $(
+            impl core::convert::From<$ty> for $name {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+}
+pub(crate) use enum_from;
+
 pub mod ast;
 mod ast_pretty;
 mod attr;
@@ -209,23 +223,11 @@ impl core::error::Error for FmtError {
     }
 }
 
-impl From<blaze_manifest::config::ConfigError> for FmtError {
-    fn from(error: blaze_manifest::config::ConfigError) -> FmtError {
-        FmtError::Config(error)
-    }
-}
-
-impl From<blaze_manifest::metadata::MetadataError> for FmtError {
-    fn from(error: blaze_manifest::metadata::MetadataError) -> FmtError {
-        FmtError::Metadata(error)
-    }
-}
-
-impl From<blaze_manifest::ManifestError> for FmtError {
-    fn from(error: blaze_manifest::ManifestError) -> FmtError {
-        FmtError::Manifest(error)
-    }
-}
+enum_from!(FmtError {
+    Config(blaze_manifest::config::ConfigError),
+    Metadata(blaze_manifest::metadata::MetadataError),
+    Manifest(blaze_manifest::ManifestError),
+});
 
 // `cargo_fmt` hands a `FmtError` to `io::Error::other`, which takes only `Send + Sync` errors:
 // this fails to compile, naming the type, if one of blaze-manifest's errors stops being so.
@@ -234,21 +236,14 @@ const _: fn() = || {
     send_sync::<FmtError>();
 };
 
-impl From<ModuleResolutionErrors> for ErrorKind {
-    fn from(e: ModuleResolutionErrors) -> ErrorKind {
-        ErrorKind::ModuleResolutionError(e)
-    }
-}
+enum_from!(ErrorKind {
+    ModuleResolutionError(ModuleResolutionErrors),
+    IoError(io::Error),
+});
 
 impl ErrorKind {
     fn is_comment(&self) -> bool {
         matches!(self, ErrorKind::LostComment)
-    }
-}
-
-impl From<io::Error> for ErrorKind {
-    fn from(e: io::Error) -> ErrorKind {
-        ErrorKind::IoError(e)
     }
 }
 

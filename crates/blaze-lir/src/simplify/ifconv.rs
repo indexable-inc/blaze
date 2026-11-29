@@ -19,12 +19,14 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, coalesce_cfg, constant_of, dead, each, filled, incoming, reachable},
+    dce::{
+        Item, NONE, ValFixup, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
+        filled, incoming, reachable,
+    },
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{compare, iconst_value, mask, sext, wide_value},
-    op::{Field, Layout},
     verify,
 };
 
@@ -367,14 +369,9 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     }
 }
 
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
 fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -411,12 +408,6 @@ fn push_select<A: Allocator>(func: &mut Func<A>, ty: Ty, cond: u32, t_val: u32, 
     push_inst(func, Op::Select, Flags::NONE, ty, at)
 }
 
-#[derive(Clone, Copy)]
-enum ValFixup {
-    Data { dst_inst: usize, old_val: u32 },
-    Extra { dst_extra: usize, old_val: u32 },
-}
-
 fn push_mapped_val<A: Allocator>(
     val_map: &[u32],
     old_val: u32,
@@ -425,8 +416,8 @@ fn push_mapped_val<A: Allocator>(
 ) {
     let mapped = at_u32(val_map, to_idx(old_val));
     if mapped == NONE {
-        let dst_extra = func.extra.len();
-        fixups.push(ValFixup::Extra { dst_extra, old_val });
+        let pos = func.extra.len();
+        fixups.push(ValFixup::Extra { pos, old_val });
         func.extra.push(0);
     } else {
         func.extra.push(mapped);
@@ -441,8 +432,8 @@ fn push_emit_val<A: Allocator>(
     match val {
         EmitVal::New(v) => func.extra.push(v),
         EmitVal::Pending(old_val) => {
-            let dst_extra = func.extra.len();
-            fixups.push(ValFixup::Extra { dst_extra, old_val });
+            let pos = func.extra.len();
+            fixups.push(ValFixup::Extra { pos, old_val });
             func.extra.push(0);
         }
     }
@@ -513,124 +504,6 @@ impl<A: Allocator> SwitchEmitCtx<'_, A> {
     }
 }
 
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let out_idx = to_u32(func.ops.len());
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let mapped = at_u32(val_map, to_idx(inst_data));
-            if mapped == NONE {
-                fixups.push(ValFixup::Data { dst_inst: to_idx(out_idx), old_val: inst_data });
-                0
-            } else {
-                mapped
-            }
-        }
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        push_mapped_val(val_map, at_u32(view.extra, p), fixups, func);
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            push_mapped_val(val_map, at_u32(view.extra, p + k), fixups, func);
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b = at_u32(view.extra, p);
-                        let n_u32 = at_u32(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(b);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            push_mapped_val(val_map, at_u32(view.extra, p + k), fixups, func);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at_u32(view.extra, src);
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            let b = at_u32(view.extra, p);
-                            let an_u32 = at_u32(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(b);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                push_mapped_val(val_map, at_u32(view.extra, p + k), fixups, func);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    out_idx
-}
-
 fn apply_val_fixups<A: Allocator>(
     func: &mut Func<A>,
     val_map: &[u32],
@@ -638,19 +511,19 @@ fn apply_val_fixups<A: Allocator>(
 ) -> Result<(), SimplifyError> {
     for &fix in fixups {
         match fix {
-            ValFixup::Data { dst_inst, old_val } => {
+            ValFixup::Data { inst, old_val } => {
                 let mapped = at_u32(val_map, to_idx(old_val));
                 if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst: dst_inst, what: "unmapped operand during if-conversion" });
+                    return Err(SimplifyError::Refused { inst, what: "unmapped operand during if-conversion" });
                 }
-                set_at(&mut func.data, dst_inst, mapped);
+                set_at(&mut func.data, inst, mapped);
             }
-            ValFixup::Extra { dst_extra, old_val } => {
+            ValFixup::Extra { pos, old_val } => {
                 let mapped = at_u32(val_map, to_idx(old_val));
                 if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst: dst_extra, what: "unmapped operand during if-conversion" });
+                    return Err(SimplifyError::Refused { inst: pos, what: "unmapped operand during if-conversion" });
                 }
-                set_at(&mut func.extra, dst_extra, mapped);
+                set_at(&mut func.extra, pos, mapped);
             }
         }
     }
@@ -1146,7 +1019,7 @@ fn emit_switch_head<A: Allocator + Copy>(
         let a_params = view.params(Block(arm));
         let aterm = ar.end.saturating_sub(1);
         for inst in a_params.end..aterm {
-            let mapped = copy_remapped(view, inst, val_map, fixups, func);
+            let mapped = copy_remapped_with_fixups(view, inst, val_map, None, func, fixups);
             set_at(&mut func.flags, to_idx(mapped), Flags::NONE.0);
             set_at(val_map, inst, mapped);
         }
@@ -1411,7 +1284,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
 
         if b32 == head {
             for inst in range.start..term {
-                let mapped = copy_remapped(view, inst, &val_map, &mut fixups, &mut func);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
 
@@ -1453,7 +1326,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, a_params.start + k, mapped);
                     }
                     for inst in a_params.end..aterm {
-                        let mapped = copy_remapped(view, inst, &val_map, &mut fixups, &mut func);
+                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                     let jat = to_idx(at_u32(view.data, aterm));
@@ -1491,7 +1364,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, t_params.start + k, mapped);
                     }
                     for inst in t_params.end..tterm {
-                        let mapped = copy_remapped(view, inst, &val_map, &mut fixups, &mut func);
+                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                     let er = view.block(Block(e_arm));
@@ -1506,7 +1379,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, e_params.start + k, mapped);
                     }
                     for inst in e_params.end..eterm {
-                        let mapped = copy_remapped(view, inst, &val_map, &mut fixups, &mut func);
+                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                     let tjat = to_idx(at_u32(view.data, tterm));
@@ -1577,8 +1450,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
             func.extra.push(to_u32(merged_vals.len()));
             for &(v, pending) in &merged_vals {
                 if let Some(old_val) = pending {
-                    let dst_extra = func.extra.len();
-                    fixups.push(ValFixup::Extra { dst_extra, old_val });
+                    let pos = func.extra.len();
+                    fixups.push(ValFixup::Extra { pos, old_val });
                     func.extra.push(0);
                 } else {
                     func.extra.push(v);
@@ -1606,7 +1479,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 push_inst(&mut func, Op::Unreachable, Flags::NONE, Ty::NONE, 0);
             } else {
                 for inst in range {
-                    let mapped = copy_remapped(view, inst, &val_map, &mut fixups, &mut func);
+                    let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
             }
@@ -2137,7 +2010,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
                 let root = push_inst(&mut func, Op::Select, Flags::NONE, bs.ty, root_at);
                 set_at(&mut val_map, inst, root);
             } else {
-                let mapped = copy_remapped(view, inst, &val_map, &mut fixups, &mut func);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         }

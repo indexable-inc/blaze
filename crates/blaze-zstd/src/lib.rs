@@ -5,7 +5,7 @@
 //!   literals (direct 4-bit and FSE-compressed Huffman weights), Predefined/RLE/FSE/Repeat
 //!   sequence tables, repeat-offset history (`[1, 4, 8]`), `Frame_Content_Size`, raw-content
 //!   dictionaries (`decompress_with_dict_in`), and 32-bit `XXH64` content checksum verification
-//!   via [`xxh64::xxh64`].
+//!   via [`blaze_own::xxhash::xxh64`].
 //! - Valid RFC 8878 compressor: single-segment or windowed frames, RLE blocks for constant runs,
 //!   SWAR/Double-Fast LZ77 match finding with repeat-offset preference and pre-hashed raw-content
 //!   dictionaries ([`ZstdDict`]), 1-stream and 4-stream Huffman literals, custom/RLE/Predefined/
@@ -29,7 +29,7 @@ mod dict;
 mod encode;
 mod fse;
 mod huffman;
-pub mod xxh64;
+pub use blaze_own::xxhash as xxh64;
 
 #[cfg(test)]
 mod tests;

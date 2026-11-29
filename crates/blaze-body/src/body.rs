@@ -212,6 +212,9 @@ pub enum ConstKind {
     Anon(ExprId),
     /// The item's const generic parameter at this index (`N` in `[T; N]`).
     Param(u32),
+    /// A NUL-terminated C string literal (`c"..."`): bytes `start..start + len` of the data table
+    /// (the trailing NUL byte is included in `len` and no interior NUL is permitted).
+    CStr { start: u32, len: u32 },
 }
 
 /// One constant's row: what it is and its type.
@@ -350,6 +353,12 @@ pub enum Value {
     /// The address of a `#[thread_local]` static (a [`ConstKind::StaticAddr`] constant) on
     /// this thread.
     ThreadLocalAddr(Const),
+    /// `offset_of!(ty, f0.f1...)`: `fields_len` little-endian `u64` field `Name` words starting
+    /// at byte offset `fields_start` in the body's `data` table.
+    OffsetOf { ty: PTy, fields_start: u32, fields_len: u32 },
+    /// `format_args!(..)`: template ordinal (indexing `UnifiedBodyRoot::fmt_templates` or the
+    /// body's `format_args!` list) and evaluated argument reference operands.
+    FormatArgs { template: u32, args: Ops },
 }
 
 /// Where a terminator goes when what it runs panics.
@@ -417,6 +426,8 @@ pub enum StmtKind {
     /// The place's bytes become uninitialized (its value moved out whole, nothing dropped):
     /// MIR's `Deinit`, which an aggregate's field-by-field build starts with.
     Deinit(Place),
+    /// Registers a lexical `defer { body }` cleanup block on the current scope.
+    Defer(Block),
     /// Terminator: go to a block.
     Goto(Block),
     /// Terminator: on `on`'s value, go to the case's block (a range of the case table,
@@ -449,6 +460,9 @@ pub enum StmtKind {
     /// Terminator: explicit tail call (`become <call_expr>`, RFC 3407) after all local scopes
     /// have already been dropped.
     TailCall { callee: CalleeId, args: Ops },
+    /// Terminator: lexical algebraic effect suspension (`operand.do`): yields `operand`, writes
+    /// the resumed answer to `dest` on `resume`, or runs cancellation cleanup at `cancel`.
+    Do { operand: Operand, dest: Place, resume: Block, cancel: Block },
 }
 
 /// Target architecture of an inline `asm!` block.
@@ -530,6 +544,7 @@ impl StmtKind {
                 | StmtKind::FakeRead(_)
                 | StmtKind::SetDiscriminant { .. }
                 | StmtKind::Deinit(_)
+                | StmtKind::Defer(_)
         )
     }
 }
@@ -845,17 +860,37 @@ impl<'b> BodyRef<'b> {
         decode_const(w).ok_or(BadRow { table: Table::Consts, row: c.0, code: w.kind })
     }
 
-    /// The bytes of a [`ConstKind::Bytes`] constant.
+    /// The bytes of a [`ConstKind::Bytes`] or [`ConstKind::CStr`] constant.
     pub fn bytes(&self, c: Const) -> Result<&'b [u8], BadRow> {
         let w = row(Table::Consts, self.consts, c.0)?;
         let decl = decode_const(w).ok_or(BadRow { table: Table::Consts, row: c.0, code: w.kind })?;
         match decl.kind {
-            ConstKind::Bytes { start, len } => {
-                let end = start as usize + len as usize;
-                self.data.get(start as usize..end).ok_or(BadRow { table: Table::Data, row: start, code: len })
+            ConstKind::Bytes { start, len } | ConstKind::CStr { start, len } => {
+                let s = usize::try_from(start).map_err(|_| BadRow { table: Table::Data, row: start, code: len })?;
+                let l = usize::try_from(len).map_err(|_| BadRow { table: Table::Data, row: start, code: len })?;
+                let end = s.checked_add(l).ok_or(BadRow { table: Table::Data, row: start, code: len })?;
+                self.data.get(s..end).ok_or(BadRow { table: Table::Data, row: start, code: len })
             }
             _ => Err(BadRow { table: Table::Consts, row: c.0, code: w.kind }),
         }
+    }
+
+    /// Reads step `step` (`0..fields_len`) of a [`Value::OffsetOf`] field-name path stored as
+    /// little-endian `u64` words at `fields_start` in `data`.
+    pub fn offset_of_field(&self, fields_start: u32, fields_len: u32, step: u32) -> Result<blaze_typeck::Name, BadRow> {
+        if step >= fields_len {
+            return Err(BadRow { table: Table::Data, row: fields_start, code: step });
+        }
+        let s = usize::try_from(fields_start).map_err(|_| BadRow { table: Table::Data, row: fields_start, code: step })?;
+        let off = usize::try_from(step)
+            .ok()
+            .and_then(|k| k.checked_mul(8))
+            .and_then(|k| s.checked_add(k))
+            .ok_or(BadRow { table: Table::Data, row: fields_start, code: step })?;
+        let slice = self.data.get(off..off + 8).ok_or(BadRow { table: Table::Data, row: fields_start, code: step })?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(slice);
+        Ok(blaze_typeck::Name(u64::from_le_bytes(arr)))
     }
 
     /// The data table: every string and byte-string constant's bytes.
@@ -1098,7 +1133,7 @@ impl<'b> BodyRef<'b> {
                 f(target, Edge::Normal);
                 unwind(u, &mut f);
             }
-            StmtKind::Suspend { resume, cancel } => {
+            StmtKind::Suspend { resume, cancel } | StmtKind::Do { resume, cancel, .. } => {
                 f(resume, Edge::Normal);
                 f(cancel, Edge::Normal);
             }
@@ -1114,7 +1149,8 @@ impl<'b> BodyRef<'b> {
             | StmtKind::Activate(_)
             | StmtKind::FakeRead(_)
             | StmtKind::SetDiscriminant { .. }
-            | StmtKind::Deinit(_) => {}
+            | StmtKind::Deinit(_)
+            | StmtKind::Defer(_) => {}
         }
         Ok(())
     }

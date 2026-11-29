@@ -35,8 +35,6 @@ pub mod error;
 pub mod export;
 pub mod input;
 pub mod layout;
-/// Direct `blaze-lir` -> Wasmtime 64 (`memory64`) compiler backend.
-pub mod lir_wasm64;
 pub mod macho;
 pub mod native_dylib;
 pub mod native_so;
@@ -46,24 +44,12 @@ pub mod par;
 mod plant;
 pub mod sign;
 pub mod start;
-/// Wasmtime 64 (`memory64`) `.wasm` module writer & validator for Blaze's sans-IO host ring ABI.
-pub mod wasm64;
 
 pub use error::ExportError;
-pub use export::{Exported, Panics, export, export_par};
+pub use export::{Exported, Panics, export, export_dylib, export_dylib_par, export_par, read_producer};
 pub use par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
-pub use input::{CExport, Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
-pub use lir_wasm64::{
-    LirWasm64Error, LirWasm64Func, LirWasm64Global, LirWasm64GlobalValue, LirWasm64Import,
-    LirWasm64Module, LirWasm64RelocTarget, LirWasm64Static, LirWasm64StaticReloc,
-    compile_lir_wasm64,
-};
+pub use input::{CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
 pub use optimized::{Function02, ProgramIn02, export_optimized, v1_to_v2};
-pub use wasm64::{
-    HOST_IMPORT_COUNT, HOST_MODULE, ValType, Wasm64Check, Wasm64Data, Wasm64Error,
-    Wasm64ExportGlobal, Wasm64Exported, Wasm64Func, Wasm64Import, Wasm64Opts, Wasm64Program,
-    check_wasm64, export_wasm64,
-};
 
 #[cfg(test)]
 mod tests;

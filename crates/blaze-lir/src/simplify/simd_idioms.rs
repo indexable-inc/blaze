@@ -36,14 +36,14 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, dead, each, filled},
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, Value, View,
     arith::{iconst_value, wide_value},
     builder::{Builder, Full, Param, Sink, Variadic},
+    cfg::CfgAnalysis,
     func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
-    op::{Field, Layout},
     verify,
 };
 
@@ -165,11 +165,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 fn conv_byte(c: Conv) -> u8 {
     Conv::ALL.iter().position(|&x| x == c).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
@@ -240,7 +235,7 @@ fn push_inst<A: Allocator>(
     attr: u32,
 ) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -456,191 +451,6 @@ fn ensure_intrinsic<A: Allocator>(
     IntrinsicId(id)
 }
 
-#[derive(Clone, Copy)]
-enum ValFixup {
-    Data { inst: usize, old_val: u32 },
-    Extra { pos: usize, old_val: u32 },
-}
-
-fn remap_blk(blk_map: Option<&[u32]>, old: u32) -> u32 {
-    match blk_map {
-        Some(m) => at(m, to_idx(old)),
-        None => old,
-    }
-}
-
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: Option<&[u32]>,
-    func: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at(view.ops, inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let inst_data = at(view.data, inst);
-    let new_inst = func.ops.len();
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let mapped = at(val_map, to_idx(inst_data));
-            if mapped == NONE {
-                fixups.push(ValFixup::Data { inst: new_inst, old_val: inst_data });
-                0
-            } else {
-                mapped
-            }
-        }
-        Layout::Data(Field::Block) => remap_blk(blk_map, inst_data),
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let old = at(view.extra, p);
-                        let mapped = at(val_map, to_idx(old));
-                        if mapped == NONE {
-                            fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                            func.extra.push(0);
-                        } else {
-                            func.extra.push(mapped);
-                        }
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            let old = at(view.extra, p + k);
-                            let mapped = at(val_map, to_idx(old));
-                            if mapped == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                func.extra.push(0);
-                            } else {
-                                func.extra.push(mapped);
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Block => {
-                        func.extra.push(remap_blk(blk_map, at(view.extra, p)));
-                        p += 1;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(remap_blk(blk_map, at(view.extra, p + k)));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(remap_blk(blk_map, at(view.extra, p)));
-                        let n_u32 = at(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            let old = at(view.extra, p + k);
-                            let mapped = at(val_map, to_idx(old));
-                            if mapped == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: old });
-                                func.extra.push(0);
-                            } else {
-                                func.extra.push(mapped);
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(remap_blk(blk_map, at(view.extra, p)));
-                            let an_u32 = at(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                let old = at(view.extra, p + k);
-                                let mapped = at(val_map, to_idx(old));
-                                if mapped == NONE {
-                                    fixups.push(ValFixup::Extra {
-                                        pos: func.extra.len(),
-                                        old_val: old,
-                                    });
-                                    func.extra.push(0);
-                                } else {
-                                    func.extra.push(mapped);
-                                }
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    to_u32(new_inst)
-}
-
 fn apply_val_fixups<A: Allocator>(func: &mut Func<A>, val_map: &[u32], fixups: &[ValFixup]) {
     for &fixup in fixups {
         match fixup {
@@ -656,123 +466,16 @@ fn apply_val_fixups<A: Allocator>(func: &mut Func<A>, val_map: &[u32], fixups: &
     }
 }
 
-/// Computes immediate dominators (`idom[b]`, `NONE` for unreachable blocks) via Cooper-Harvey-Kennedy.
-fn compute_idom<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32, A> {
-    let blocks = view.blocks();
-    let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    for _ in 0..blocks {
-        succs.push(Vec::new_in(*alloc));
-        preds.push(Vec::new_in(*alloc));
-    }
-    for b in 0..blocks {
-        let b32 = to_u32(b);
-        each(view, view.terminator(Block(b32)), |item| {
-            if let Item::Edge(edge) = item {
-                if let Some(sb) = succs.get_mut(b) {
-                    sb.push(edge.block);
-                }
-                if let Some(pe) = preds.get_mut(to_idx(edge.block)) {
-                    pe.push(b32);
-                }
-            }
-        });
-    }
-
-    let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-    let mut seen = filled(blocks, false, alloc);
-    let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, *alloc);
-    set_at(&mut seen, 0, true);
-    stack.push((0, 0));
-    while let Some(top) = stack.last_mut() {
-        let (b, next) = *top;
-        if let Some(&s) = succs.get(to_idx(b)).and_then(|v| v.get(next)) {
-            top.1 += 1;
-            let si = to_idx(s);
-            if !at(&seen, si) {
-                set_at(&mut seen, si, true);
-                stack.push((s, 0));
-            }
-        } else {
-            post.push(b);
-            stack.pop();
-        }
-    }
-
-    let mut order = filled(blocks, NONE, alloc);
-    let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), *alloc);
-    for (idx, &b) in post.iter().rev().enumerate() {
-        set_at(&mut order, to_idx(b), to_u32(idx));
-        rpo.push(b);
-    }
-
-    let mut idom = filled(blocks, NONE, alloc);
-    set_at(&mut idom, 0, 0);
-    let max_iters = blocks.saturating_mul(2).saturating_add(2);
-    for _ in 0..max_iters {
-        let mut changed = false;
-        for &b in rpo.iter().skip(1) {
-            let bi = to_idx(b);
-            let mut new_idom = NONE;
-            if let Some(b_preds) = preds.get(bi) {
-                for &p in b_preds.iter() {
-                    if at(&idom, to_idx(p)) == NONE {
-                        continue;
-                    }
-                    new_idom = if new_idom == NONE {
-                        p
-                    } else {
-                        intersect_idom(&idom, &order, p, new_idom, max_iters)
-                    };
-                }
-            }
-            if new_idom != NONE && at(&idom, bi) != new_idom {
-                set_at(&mut idom, bi, new_idom);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    idom
-}
-
-fn intersect_idom(idom: &[u32], order: &[u32], mut a: u32, mut b: u32, max_steps: usize) -> u32 {
-    for _ in 0..max_steps {
-        if a == b {
-            return a;
-        }
-        if at(order, to_idx(a)) > at(order, to_idx(b)) {
-            a = at(idom, to_idx(a));
-        } else {
-            b = at(idom, to_idx(b));
-        }
-    }
-    a
-}
-
-fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
-    if a == NONE || b == NONE {
-        return false;
-    }
-    for _ in 0..idom.len() {
-        if a == b {
-            return true;
-        }
-        if b == 0 || b == NONE {
-            return false;
-        }
-        b = at(idom, to_idx(b));
-    }
-    false
-}
-
 /// Checks that SSA value `val` is defined in a block dominating `target_blk` and laid out at or
 /// before `target_blk` (so its remapped value is available immediately when emitting at `target_blk`).
-fn is_ready_invariant(inst_block: &[u32], idom: &[u32], val: u32, target_blk: u32) -> bool {
+fn is_ready_invariant(
+    inst_block: &[u32],
+    cfg: &CfgAnalysis<impl Allocator>,
+    val: u32,
+    target_blk: u32,
+) -> bool {
     let def_blk = at(inst_block, to_idx(val));
-    def_blk <= target_blk && dominates(idom, def_blk, target_blk)
+    def_blk <= target_blk && cfg.dominates(def_blk, target_blk)
 }
 
 /// Strips up to 8 nested `Op::PtrAdd` / `Op::Freeze` operations to recover a pointer's root object.
@@ -844,37 +547,21 @@ fn provably_noalias_bases(view: &View<'_>, a: u32, b: u32) -> bool {
 
 struct CfgInfo<A: Allocator> {
     inst_block: Vec<u32, A>,
-    preds: Vec<Vec<u32, A>, A>,
-    idom: Vec<u32, A>,
+    cfg: CfgAnalysis<A>,
 }
 
 fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> CfgInfo<A> {
     let blocks = view.blocks();
     let len = view.len();
     let mut inst_block = filled(len, 0u32, alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(*alloc));
-    }
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         for inst in view.block(Block(b_u32)) {
             set_at(&mut inst_block, inst, b_u32);
         }
-        let term = view.terminator(Block(b_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.iter().all(|&x| x != b_u32)
-                {
-                    p.push(b_u32);
-                }
-            }
-        });
     }
-    let idom = compute_idom(view, alloc);
-    CfgInfo { inst_block, preds, idom }
+    let cfg = CfgAnalysis::build(view, *alloc);
+    CfgInfo { inst_block, cfg }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1045,14 +732,13 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
     if view.block_kind(Block(header)) != BlockKind::Normal {
         return None;
     }
-    let h_idx = to_idx(header);
-    let (p0, p1) = match cfg.preds.get(h_idx).map(Vec::as_slice) {
-        Some(&[p0, p1]) => (p0, p1),
+    let (p0, p1) = match cfg.cfg.preds(header) {
+        &[p0, p1] => (p0, p1),
         _ => return None,
     };
-    let (preheader, body) = if dominates(&cfg.idom, header, p1) && !dominates(&cfg.idom, header, p0) {
+    let (preheader, body) = if cfg.cfg.dominates(header, p1) && !cfg.cfg.dominates(header, p0) {
         (p0, p1)
-    } else if dominates(&cfg.idom, header, p0) && !dominates(&cfg.idom, header, p1) {
+    } else if cfg.cfg.dominates(header, p0) && !cfg.cfg.dominates(header, p1) {
         (p1, p0)
     } else {
         return None;
@@ -1109,7 +795,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
         }
     } else {
         // 2-block `HeaderBody`: `body` has 1 pred (`header`), 0 params, and ends with `Jump(header, latch_args)`.
-        if cfg.preds.get(to_idx(body)).map(Vec::len) != Some(1)
+        if cfg.cfg.preds(body).len() != 1
             || !view.params(Block(body)).is_empty()
         {
             return None;
@@ -1160,7 +846,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
         let p_ty = Ty(at(view.tys, p_idx));
         let p_init = at(view.extra, pre_at + 2 + pos);
         let p_next = at(view.extra, latch_args_at + pos);
-        if !is_ready_invariant(&cfg.inst_block, &cfg.idom, p_init, preheader) {
+        if !is_ready_invariant(&cfg.inst_block, &cfg.cfg, p_init, preheader) {
             continue;
         }
         let cmp_target = match shape {
@@ -1186,7 +872,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
             };
             if let Some(bnd) = bound_opt
                 && Ty(at(view.tys, to_idx(bnd))) == Ty::I64
-                && is_ready_invariant(&cfg.inst_block, &cfg.idom, bnd, preheader)
+                && is_ready_invariant(&cfg.inst_block, &cfg.cfg, bnd, preheader)
             {
                 found_primary = Some((pos, p_inst, p_init, bnd, false));
                 break;
@@ -1211,7 +897,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
             };
             if let Some(end_ptr) = end_opt
                 && Ty(at(view.tys, to_idx(end_ptr))) == Ty::PTR
-                && is_ready_invariant(&cfg.inst_block, &cfg.idom, end_ptr, preheader)
+                && is_ready_invariant(&cfg.inst_block, &cfg.cfg, end_ptr, preheader)
             {
                 found_primary = Some((pos, p_inst, p_init, end_ptr, true));
                 break;
@@ -1240,7 +926,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
         let p_ty = Ty(at(view.tys, p_idx));
         let p_init = at(view.extra, pre_at + 2 + pos);
         let p_next = at(view.extra, latch_args_at + pos);
-        if !is_ready_invariant(&cfg.inst_block, &cfg.idom, p_init, preheader) {
+        if !is_ready_invariant(&cfg.inst_block, &cfg.cfg, p_init, preheader) {
             return None;
         }
         if is_ptr_iv && p_ty == Ty::PTR && is_ptr_step1(view, cfg, body, p_next, p_inst) {
@@ -1287,7 +973,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
         for k in 0..single_exit_argc {
             let ea = at(&single_exit_args, k);
             let is_acc_upd = acc_pos.is_some() && ea == acc_next;
-            if !is_acc_upd && !is_ready_invariant(&cfg.inst_block, &cfg.idom, ea, preheader) {
+            if !is_acc_upd && !is_ready_invariant(&cfg.inst_block, &cfg.cfg, ea, preheader) {
                 return None;
             }
         }
@@ -1338,7 +1024,7 @@ fn match_unit_i8_ptr(
             let pat = to_idx(at(view.data, pi));
             let base = at(view.extra, pat);
             let idx = unwrap_unit_scale(view, cfg, at(view.extra, pat + 1), lp.body);
-            if idx != lp.iv_inst || !is_ready_invariant(&cfg.inst_block, &cfg.idom, base, lp.preheader) {
+            if idx != lp.iv_inst || !is_ready_invariant(&cfg.inst_block, &cfg.cfg, base, lp.preheader) {
                 return None;
             }
             Some((base, off))
@@ -1643,7 +1329,7 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Option<LutPl
         }
         let lpat = to_idx(at(view.data, lut_ptr));
         let (lut_base, lut_idx) = (at(view.extra, lpat), at(view.extra, lpat + 1));
-        if !is_ready_invariant(&cfg.inst_block, &cfg.idom, lut_base, lp.preheader) {
+        if !is_ready_invariant(&cfg.inst_block, &cfg.cfg, lut_base, lp.preheader) {
             continue;
         }
 
@@ -1788,7 +1474,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
 
         if b_u32 != plan.lp.preheader {
             for inst in range {
-                let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             continue;
@@ -1797,7 +1483,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
         // Copy non-terminator instructions of `preheader`.
         let term = range.end.saturating_sub(1);
         for inst in range.start..term {
-            let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+            let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
             set_at(&mut val_map, inst, mapped);
         }
 
@@ -2454,7 +2140,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
 
         if b_u32 != plan.lp.preheader {
             for inst in range {
-                let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             continue;
@@ -2462,7 +2148,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
 
         let term = range.end.saturating_sub(1);
         for inst in range.start..term {
-            let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+            let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
             set_at(&mut val_map, inst, mapped);
         }
 
@@ -2837,14 +2523,13 @@ struct DiamondRewrite<A: Allocator> {
 /// block (0 params, 1 predecessor, containing only `Op::Jump`).
 fn resolve_trampoline(
     view: &View<'_>,
-    preds: &[Vec<u32, impl Allocator>],
+    cfg: &CfgAnalysis<impl Allocator>,
     blk: u32,
     args_start: usize,
     args_len: usize,
 ) -> (u32, usize, usize) {
-    let b_idx = to_idx(blk);
     if args_len == 0
-        && preds.get(b_idx).map(Vec::len) == Some(1)
+        && cfg.preds(blk).len() == 1
         && view.block_kind(Block(blk)) == BlockKind::Normal
         && view.params(Block(blk)).is_empty()
     {
@@ -2884,15 +2569,15 @@ fn match_compare_swap_diamond<A: Allocator + Copy>(
     let f_argc = to_idx(at(view.extra, t_args_at + t_argc + 1));
     let f_args_at = t_args_at + t_argc + 2;
 
-    let (t_dest, t_at, t_n) = resolve_trampoline(view, &cfg.preds, t_blk, t_args_at, t_argc);
-    let (f_dest, f_at, f_n) = resolve_trampoline(view, &cfg.preds, f_blk, f_args_at, f_argc);
+    let (t_dest, t_at, t_n) = resolve_trampoline(view, &cfg.cfg, t_blk, t_args_at, t_argc);
+    let (f_dest, f_at, f_n) = resolve_trampoline(view, &cfg.cfg, f_blk, f_args_at, f_argc);
     if t_dest != f_dest || t_n != f_n || t_n == 0 {
         return None;
     }
 
     // Verify `lhs` and `rhs` dominate `blk` (always true for `Icmp` dominating `Br`).
-    if !dominates(&cfg.idom, at(&cfg.inst_block, to_idx(ord.lhs)), blk)
-        || !dominates(&cfg.idom, at(&cfg.inst_block, to_idx(ord.rhs)), blk)
+    if !cfg.cfg.dominates(at(&cfg.inst_block, to_idx(ord.lhs)), blk)
+        || !cfg.cfg.dominates(at(&cfg.inst_block, to_idx(ord.rhs)), blk)
     {
         return None;
     }
@@ -2910,7 +2595,7 @@ fn match_compare_swap_diamond<A: Allocator + Copy>(
         let tv = at(view.extra, t_at + k);
         let fv = at(view.extra, f_at + k);
         if tv == fv {
-            if !dominates(&cfg.idom, at(&cfg.inst_block, to_idx(tv)), blk) {
+            if !cfg.cfg.dominates(at(&cfg.inst_block, to_idx(tv)), blk) {
                 return None;
             }
             args.push(DiamondArg::PassThrough(tv));
@@ -3065,7 +2750,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
                 }
                 push_inst(&mut func, sr.op, Flags::NONE, ty, idx, 0)
             } else {
-                copy_remapped(&view, inst, &val_map, None, &mut func, &mut fixups)
+                copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups)
             };
             set_at(&mut val_map, inst, mapped);
         }
@@ -3131,7 +2816,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
             let mapped = push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_idx, 0);
             set_at(&mut val_map, term, mapped);
         } else {
-            let mapped = copy_remapped(&view, term, &val_map, None, &mut func, &mut fixups);
+            let mapped = copy_remapped_with_fixups(&view, term, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, term, mapped);
         }
     }
@@ -3590,7 +3275,7 @@ fn match_ptr_end_len(
     let (base, by) = (at(view.extra, pat), at(view.extra, pat + 1));
     if base == p_init
         && Ty(at(view.tys, to_idx(by))) == Ty::I64
-        && is_ready_invariant(&cfg.inst_block, &cfg.idom, by, preheader)
+        && is_ready_invariant(&cfg.inst_block, &cfg.cfg, by, preheader)
     {
         Some(by)
     } else {
@@ -3604,13 +3289,13 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let (p0, p1) = match cfg.preds.get(h).map(Vec::as_slice) {
-            Some(&[p0, p1]) => (p0, p1),
+        let (p0, p1) = match cfg.cfg.preds(header) {
+            &[p0, p1] => (p0, p1),
             _ => continue,
         };
-        let (preheader, body) = if dominates(&cfg.idom, header, p1) && !dominates(&cfg.idom, header, p0) {
+        let (preheader, body) = if cfg.cfg.dominates(header, p1) && !cfg.cfg.dominates(header, p0) {
             (p0, p1)
-        } else if dominates(&cfg.idom, header, p0) && !dominates(&cfg.idom, header, p1) {
+        } else if cfg.cfg.dominates(header, p0) && !cfg.cfg.dominates(header, p1) {
             (p1, p0)
         } else {
             continue;
@@ -3703,7 +3388,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 continue;
             }
         } else {
-            if cfg.preds.get(to_idx(body)).map(Vec::len) != Some(1)
+            if cfg.cfg.preds(body).len() != 1
                 || !view.params(Block(body)).is_empty()
             {
                 continue;
@@ -3756,7 +3441,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
             let p_ty = Ty(at(view.tys, p_idx));
             let p_init = at(view.extra, pre_args_at + pos);
             let p_next = at(view.extra, latch_args_at + pos);
-            if !is_ready_invariant(&cfg.inst_block, &cfg.idom, p_init, preheader) {
+            if !is_ready_invariant(&cfg.inst_block, &cfg.cfg, p_init, preheader) {
                 continue;
             }
             let cmp_target = match shape {
@@ -3783,7 +3468,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 };
                 if let Some(end_ptr) = end_opt
                     && Ty(at(view.tys, to_idx(end_ptr))) == Ty::PTR
-                    && is_ready_invariant(&cfg.inst_block, &cfg.idom, end_ptr, preheader)
+                    && is_ready_invariant(&cfg.inst_block, &cfg.cfg, end_ptr, preheader)
                 {
                     found_iv = Some((pos, p_inst, p_init, p_next, end_ptr, true));
                     break;
@@ -3806,7 +3491,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 };
                 if let Some(bnd) = bound_opt
                     && Ty(at(view.tys, to_idx(bnd))) == Ty::I64
-                    && is_ready_invariant(&cfg.inst_block, &cfg.idom, bnd, preheader)
+                    && is_ready_invariant(&cfg.inst_block, &cfg.cfg, bnd, preheader)
                 {
                     found_iv = Some((pos, p_inst, p_init, p_next, bnd, false));
                     break;
@@ -3825,7 +3510,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         let crc_inst = to_u32(crc_idx);
         let crc_init = at(view.extra, pre_args_at + crc_pos);
         let crc_next = at(view.extra, latch_args_at + crc_pos);
-        if !is_ready_invariant(&cfg.inst_block, &cfg.idom, crc_init, preheader) {
+        if !is_ready_invariant(&cfg.inst_block, &cfg.cfg, crc_init, preheader) {
             continue;
         }
 
@@ -3864,7 +3549,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         }
         let tpat = to_idx(at(view.data, t_ptr));
         let (table_base, scaled_idx) = (at(view.extra, tpat), at(view.extra, tpat + 1));
-        if !is_ready_invariant(&cfg.inst_block, &cfg.idom, table_base, preheader) {
+        if !is_ready_invariant(&cfg.inst_block, &cfg.cfg, table_base, preheader) {
             continue;
         }
         let Some(raw_idx) = match_crc_table_scaled_idx(view, cfg, scaled_idx, body) else {
@@ -3918,7 +3603,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
             let pat = to_idx(at(view.data, bi));
             let src_base = at(view.extra, pat);
             let idx = unwrap_unit_scale(view, cfg, at(view.extra, pat + 1), body);
-            if idx != iv_inst || !is_ready_invariant(&cfg.inst_block, &cfg.idom, src_base, preheader) {
+            if idx != iv_inst || !is_ready_invariant(&cfg.inst_block, &cfg.cfg, src_base, preheader) {
                 continue;
             }
             (CrcIvKind::Counted { src_base }, b_off)
@@ -4001,14 +3686,14 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 continue;
             }
             if direct_crc_escape {
-                let sole_pred_hdr = cfg.preds.get(to_idx(exit)).map(Vec::as_slice) == Some(&[header]);
+                let sole_pred_hdr = cfg.cfg.preds(exit) == [header];
                 if !sole_pred_hdr || view.block_kind(Block(exit)) != BlockKind::Normal {
                     continue;
                 }
             }
             let exit_args_ok = (0..single_exit_argc).all(|k| {
                 let ea = at(&single_exit_args, k);
-                ea == crc_next || is_ready_invariant(&cfg.inst_block, &cfg.idom, ea, preheader)
+                ea == crc_next || is_ready_invariant(&cfg.inst_block, &cfg.cfg, ea, preheader)
             });
             if !exit_args_ok {
                 continue;
@@ -4254,13 +3939,13 @@ fn apply_crc32_plan<A: Allocator + Copy>(
         if b_u32 == single_exit_old && plan.direct_crc_escape {
             let p_range = view.params(Block(b_u32));
             for inst in p_range.start..p_range.end {
-                let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             promoted_crc = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
             set_at(&mut val_map, to_idx(plan.crc_next), promoted_crc);
             for inst in p_range.end..range.end {
-                let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             continue;
@@ -4269,7 +3954,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
         if b_u32 == plan.header && plan.direct_crc_escape {
             let term = range.end.saturating_sub(1);
             for inst in range.start..term {
-                let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             // Rewrite `SingleBlock` header terminator to pass `crc_next` to the promoted exit param.
@@ -4308,7 +3993,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
 
         if b_u32 != plan.preheader {
             for inst in range {
-                let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             continue;
@@ -4317,13 +4002,13 @@ fn apply_crc32_plan<A: Allocator + Copy>(
         // Copy non-terminator instructions of `preheader` and redirect its edge into `crc_gate_blk`.
         let term = range.end.saturating_sub(1);
         for inst in range.start..term {
-            let mapped = copy_remapped(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
+            let mapped = copy_remapped_with_fixups(view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
             set_at(&mut val_map, inst, mapped);
         }
         let pre_term_mapped = match plan.pre_term {
             CrcPreTerm::Jump => push_jump(&mut func, crc_gate_blk, &[]),
             CrcPreTerm::Br { cond, hdr_on_true, other_blk, other_args_at, other_argc } => {
-                let other_new = remap_blk(Some(&blk_map), other_blk);
+                let other_new = at(&blk_map, to_idx(other_blk));
                 let br_idx = to_u32(func.extra.len());
                 push_extra_val(&mut func, &val_map, cond, &mut fixups);
                 if hdr_on_true {

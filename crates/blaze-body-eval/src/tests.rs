@@ -2336,3 +2336,76 @@ bb0:
     assert_eq!(rec_off8.allocs[1].align, 3, "offset-8 field borrow must preserve align(8) (log2 == 3)");
     let _ = ref_arr8;
 }
+
+#[test]
+fn eval_unified_bzir01_offset_of_cstr_and_bzcv01_round_trip() {
+    use blaze_body::{
+        BlockKind, BodyBuilder, LocalDecl, LocalKind, Mutbl, Operand, Role, Span, StmtKind,
+        UnifiedInput, Value,
+    };
+    use blaze_typeck::{ExprId, Name, PNode, UintTy};
+
+    let (tw, _t) = world();
+    let a = heap().alloc();
+    let mut from = PortableTys::new_in(a);
+    let u8_ty = from.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let u64_ty = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let usize_ty = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+    let pair_l = from.intern_list(&[u8_ty, u64_ty]).unwrap();
+    let pair_ty = from.intern(PNode::Tuple(pair_l)).unwrap();
+    let slice_u8 = from.intern(PNode::Slice(u8_ty)).unwrap();
+    let ref_slice_u8 = from.intern(PNode::Ref(Mutbl::Not, slice_u8)).unwrap();
+
+    let mut bb = BodyBuilder::new_with_types_in(from.view(), a);
+    let ret = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctmp = bb.new_local(LocalDecl { ty: ref_slice_u8, kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+    let entry = bb.new_block(BlockKind::Normal);
+    bb.start(entry);
+    let cstr_c = bb.new_c_str(b"ok\0", ref_slice_u8);
+    let ctmp_p = bb.local_place(ctmp);
+    bb.assign(ctmp_p, Value::Use(Operand::Const(cstr_c)), Span::default());
+    let (fs, fl) = bb.new_offset_of_fields(&[Name::of_index(1)]);
+    let ret_p = bb.local_place(ret);
+    bb.assign(ret_p, Value::OffsetOf { ty: pair_ty, fields_start: fs, fields_len: fl }, Span::default());
+    bb.terminate(StmtKind::Return, Span::default());
+    let body = bb.finish().expect("valid body");
+
+    let input = UnifiedInput {
+        owner: ROOT,
+        flags: 0,
+        tys: from.view(),
+        record_schemas: &[],
+        record_names: &[],
+        root_body: body.view(),
+        sub_bodies: &[],
+        refs: &[],
+        ref_strings: &[],
+        closures: &[],
+        coroutines: &[],
+        sub_consts: &[],
+        local_items: &[],
+        opaques: &[],
+        fmt_templates: &[],
+        fmt_data: &[],
+        item_sites: &[],
+        poly_usage: &[],
+        inline_for_tpl: &[],
+    };
+    let bzir = blaze_body::unified::encode(&input, a).expect("encodes BZIR01");
+    let verified = blaze_body::unified::open(&bzir).expect("opens BZIR01");
+
+    let mut layout = Layouts::new_in(a);
+    let mut ground = PortableTys::new_in(a);
+    let rec = match crate::eval_unified(&tw, &mut layout, &mut ground, verified, List::EMPTY, Limits::DEFAULT, a).expect("eval_unified") {
+        Answer::Done(r) => r,
+        Answer::Need(n) => panic!("unexpected need {n:?}"),
+    };
+    assert_eq!(rec.allocs[0].bytes.as_slice(), &8u64.to_le_bytes());
+
+    // Round-trip the evaluated DataRecord through canonical BZCV01.
+    let bzcv_bytes = crate::bzcv::encode_data_record(&rec, a).expect("encodes BZCV01");
+    let bzcv_view = crate::bzcv::decode(&bzcv_bytes).expect("decodes BZCV01");
+    assert_eq!(bzcv_view.alloc_bytes(0), Some(&8u64.to_le_bytes()[..]));
+    let back = bzcv_view.to_data_record(a).expect("rebuilds DataRecord");
+    assert_eq!(back.allocs[0].bytes.as_slice(), rec.allocs[0].bytes.as_slice());
+}

@@ -26,6 +26,7 @@ use blaze_own::{AString, AVec, Alloc, Vec};
 use crate::bytes;
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
+use crate::input::DEFAULT_PRODUCER;
 use crate::layout::{FixTo, Laid, Plan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
@@ -75,6 +76,7 @@ pub(crate) const DT_RELASZ: u64 = 8;
 pub(crate) const DT_RELAENT: u64 = 9;
 pub(crate) const DT_STRSZ: u64 = 10;
 pub(crate) const DT_SYMENT: u64 = 11;
+const DT_SONAME: u64 = 14;
 const DT_DEBUG: u64 = 21;
 const DT_INIT_ARRAY: u64 = 25;
 const DT_INIT_ARRAYSZ: u64 = 27;
@@ -83,8 +85,9 @@ pub(crate) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(crate) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
 pub(crate) const DF_BIND_NOW: u64 = 0x8;
 const DF_STATIC_TLS: u64 = 0x10;
+const DF_1_NOW: u64 = 0x1;
 /// `DF_1_NOW | DF_1_PIE`.
-const DF_1: u64 = 0x1 | 0x0800_0000;
+const DF_1: u64 = DF_1_NOW | 0x0800_0000;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
 const DYN_COUNT: u64 = 14;
 
@@ -98,6 +101,61 @@ const GLOBAL_FUNC: u8 = 0x12;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STT_NOTYPE: u8 = 0;
+const STT_OBJECT: u8 = 1;
+const STT_FUNC: u8 = 2;
+
+const SHDR: u64 = 64;
+const SHT_PROGBITS: u32 = 1;
+const SHT_STRTAB: u32 = 3;
+const SHF_MERGE: u64 = 0x10;
+const SHF_STRINGS: u64 = 0x20;
+const SHSTRTAB: &[u8] = b"\0.comment\0.shstrtab\0";
+const SHSTR_COMMENT_OFF: u32 = 1;
+const SHSTR_SHSTRTAB_OFF: u32 = 10;
+
+/// One resolved symbol exported by an ELF `ET_DYN` shared library (unprefixed C name, sorted & unique).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ElfExport<'n> {
+    pub name: &'n str,
+    pub at: u64,
+    pub is_func: bool,
+}
+
+enum ElfKind<'e> {
+    Executable,
+    Dylib {
+        soname: &'e str,
+        exports: &'e [ElfExport<'e>],
+    },
+}
+
+/// System V ELF hash (`DT_HASH`).
+fn elf_sysv_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 0;
+    for &b in name {
+        h = (h << 4).wrapping_add(u32::from(b));
+        let g = h & 0xF000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shdr(out: &mut AVec<'_, u8>, name: u32, kind: u32, flags: u64, offset: u64, size: u64, align: u64, entsize: u64) {
+    bytes::u32(out, name);
+    bytes::u32(out, kind);
+    bytes::u64(out, flags);
+    bytes::u64(out, 0); // sh_addr (non-alloc metadata section)
+    bytes::u64(out, offset);
+    bytes::u64(out, size);
+    bytes::u32(out, 0); // sh_link
+    bytes::u32(out, 0); // sh_info
+    bytes::u64(out, align);
+    bytes::u64(out, entsize);
+}
 
 pub(crate) const LIBC: &str = "libc.so.6";
 const ID_DOMAIN: &str = "blaze-export elf build id 1";
@@ -223,7 +281,78 @@ pub fn write_native_par<'a, R: ExportRunner>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> {
+    write_native_with_producer_par(laid, eh, native, DEFAULT_PRODUCER, seed, out, alloc, runner, times)
+}
+
+/// Parallel [`write_native_par`] with an explicit compiler provenance string (`.comment`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_native_with_producer_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image_par(laid, eh, native, producer, ElfKind::Executable, seed, out, alloc, runner, times)
+}
+
+/// Parallel ELF `ET_DYN` shared library writer (`.so`): `e_entry = 0`, no `PT_INTERP`,
+/// `DT_SONAME = soname`, `DT_FLAGS_1 = DF_1_NOW` (no `DF_1_PIE`), `.dynsym` + `DT_HASH`
+/// exporting every symbol in `exports`, and `.comment` carrying `producer`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_dylib_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    soname: &str,
+    exports: &[ElfExport<'_>],
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
+    write_image_par(
+        laid,
+        eh,
+        native,
+        producer,
+        ElfKind::Dylib { soname, exports },
+        seed,
+        out,
+        alloc,
+        runner,
+        times,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_image_par<'a, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    eh: &EhSections<'_>,
+    native: Option<&MergedElf<'_, '_>>,
+    producer: &str,
+    kind: ElfKind<'_>,
+    seed: &[u8; 32],
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> {
     let t_write = runner.now_ns();
+    if producer.as_bytes().contains(&0) {
+        return Err(ExportError::InvalidExportName { what: "producer string" });
+    }
+    let is_dylib = matches!(kind, ElfKind::Dylib { .. });
+    let exports: &[ElfExport<'_>] = match kind {
+        ElfKind::Executable => &[],
+        ElfKind::Dylib { exports, .. } => exports,
+    };
     // Program imports defined by the native image — plus ELF linker-synthesized symbols such as
     // `__dso_handle` (the image's ELF header at vaddr 0, matching crtbegin.o / lld's
     // `ElfSym::__dso_handle`) — become `R_AARCH64_RELATIVE` and leave `.dynsym`.
@@ -281,6 +410,15 @@ pub fn write_native_par<'a, R: ExportRunner>(
     let needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
     dynstr.extend_from_slice(LIBC.as_bytes());
     dynstr.push(0);
+    let soname_at = match kind {
+        ElfKind::Executable => None,
+        ElfKind::Dylib { soname, .. } => {
+            let off = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+            dynstr.extend_from_slice(soname.as_bytes());
+            dynstr.push(0);
+            Some(off)
+        }
+    };
     let mut extra_needed: AVec<'_, u32> = Vec::new_in(alloc);
     if let Some(m) = native {
         for lib in m.libraries.iter() {
@@ -319,17 +457,49 @@ pub fn write_native_par<'a, R: ExportRunner>(
             dynstr.push(0);
         }
     }
+    let export_sym_base = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
+    for exp in exports {
+        let sym_kind = if exp.is_func { STT_FUNC } else { STT_OBJECT };
+        bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
+        bytes::u8(&mut meta, (STB_GLOBAL << 4) | sym_kind);
+        bytes::u8(&mut meta, 0); // STV_DEFAULT
+        bytes::u16(&mut meta, 1); // non-zero defined section index (relocated by DSO load base)
+        bytes::u64(&mut meta, exp.at);
+        bytes::u64(&mut meta, 0);
+        dynstr.extend_from_slice(exp.name.as_bytes());
+        dynstr.push(0);
+    }
     let dynstr_at = u64_of(meta.len(), "meta offset")?;
     meta.extend_from_slice(&dynstr);
     bytes::pad(&mut meta, 8);
     let hash_at = u64_of(meta.len(), "meta offset")?;
-    let total_syms = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
+    let total_syms = export_sym_base.saturating_add(exports.len());
+    let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
     let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
-    bytes::u32(&mut meta, 1); // nbucket
-    bytes::u32(&mut meta, nsyms); // nchain
-    bytes::u32(&mut meta, 0); // bucket[0]: no symbol is defined here
-    for _ in 0..nsyms {
-        bytes::u32(&mut meta, 0);
+    let mut buckets: AVec<'_, u32> = Vec::with_capacity_in(usize_of(u64::from(nbucket), "DT_HASH nbucket")?, alloc);
+    buckets.resize(usize_of(u64::from(nbucket), "DT_HASH nbucket")?, 0);
+    let mut chains: AVec<'_, u32> = Vec::with_capacity_in(total_syms, alloc);
+    chains.resize(total_syms, 0);
+    for (idx, exp) in exports.iter().enumerate() {
+        let sym_idx = export_sym_base.saturating_add(idx);
+        let sym_idx_u32 = u32_of(sym_idx, "DT_HASH symbol index")?;
+        let b = usize_of(u64::from(elf_sysv_hash(exp.name.as_bytes()) % nbucket), "DT_HASH bucket")?;
+        if let Some(&prev) = buckets.get(b)
+            && let Some(chain_slot) = chains.get_mut(sym_idx)
+        {
+            *chain_slot = prev;
+        }
+        if let Some(bucket_slot) = buckets.get_mut(b) {
+            *bucket_slot = sym_idx_u32;
+        }
+    }
+    bytes::u32(&mut meta, nbucket);
+    bytes::u32(&mut meta, nsyms);
+    for &b in buckets.iter() {
+        bytes::u32(&mut meta, b);
+    }
+    for &c in chains.iter() {
+        bytes::u32(&mut meta, c);
     }
     bytes::pad(&mut meta, 8);
     let rela_at = u64_of(meta.len(), "meta offset")?;
@@ -442,12 +612,22 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if meta_at + meta_len > 1 << 32 {
         return Err(ExportError::TooLarge { what: "the image's 4 GiB", len: meta_at + meta_len });
     }
+    // Non-alloc `.comment` section (compiler provenance stamp) + `.shstrtab` + 3 section headers.
+    let comment_off = meta_off + meta_len;
+    let comment_len = u64_of(producer.len().saturating_add(1), ".comment length")?;
+    let shstrtab_off = comment_off + comment_len;
+    let shstrtab_len = u64_of(SHSTRTAB.len(), ".shstrtab length")?;
+    let shoff = up(shstrtab_off + shstrtab_len, 8);
+    let total_file_len = shoff + 3 * SHDR;
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
     let mut dyn_entries: AVec<'_, (u64, u64)> = Vec::with_capacity_in(16 + extra_needed.len(), alloc);
     dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
     for &at in extra_needed.iter() {
         dyn_entries.push((DT_NEEDED, u64::from(at)));
+    }
+    if let Some(at) = soname_at {
+        dyn_entries.push((DT_SONAME, u64::from(at)));
     }
     let elf_inits = match laid.inits {
         Some((vaddr, len)) => Some((vaddr, len)),
@@ -457,7 +637,12 @@ pub fn write_native_par<'a, R: ExportRunner>(
         dyn_entries.push((DT_INIT_ARRAY, vaddr));
         dyn_entries.push((DT_INIT_ARRAYSZ, len));
     }
-    let dt_flags = if native.is_some_and(|m| m.static_tls) { DF_BIND_NOW | DF_STATIC_TLS } else { DF_BIND_NOW };
+    let dt_flags = if native.is_some_and(|m| m.static_tls) || (is_dylib && laid.has_tls) {
+        DF_BIND_NOW | DF_STATIC_TLS
+    } else {
+        DF_BIND_NOW
+    };
+    let dt_flags_1 = if is_dylib { DF_1_NOW } else { DF_1 };
     dyn_entries.extend_from_slice(&[
         (DT_HASH, meta_at + hash_at),
         (DT_STRTAB, meta_at + dynstr_at),
@@ -469,10 +654,12 @@ pub fn write_native_par<'a, R: ExportRunner>(
         (DT_RELAENT, 24),
         (DT_RELACOUNT, relative),
         (DT_FLAGS, dt_flags),
-        (DT_FLAGS_1, DF_1),
-        (DT_DEBUG, 0),
-        (DT_NULL, 0),
+        (DT_FLAGS_1, dt_flags_1),
     ]);
+    if !is_dylib {
+        dyn_entries.push((DT_DEBUG, 0));
+    }
+    dyn_entries.push((DT_NULL, 0));
     let dyn_bytes = u64_of(dyn_entries.len(), "PT_DYNAMIC entry count")? * 16;
     let dyn_room = laid.got_at.saturating_sub(laid.const_at);
     if dyn_bytes > dyn_room {
@@ -488,24 +675,26 @@ pub fn write_native_par<'a, R: ExportRunner>(
         (true, false) => 1u64,
         (false, _) => 2u64,
     };
-    let phnum = MAX_PHDRS - u64::from(!has_data) - u64::from(tls_phdr.is_none()) - native_missing;
+    let phnum = MAX_PHDRS - u64::from(is_dylib) - u64::from(!has_data) - u64::from(tls_phdr.is_none()) - native_missing;
     let phnum16 = u16::try_from(phnum).map_err(|_| ExportError::TooLarge { what: "e_phnum", len: phnum })?;
     bytes::u16(out, 3); // ET_DYN
     bytes::u16(out, 183); // EM_AARCH64
     bytes::u32(out, 1); // EV_CURRENT
-    bytes::u64(out, laid.entry);
+    bytes::u64(out, if is_dylib { 0 } else { laid.entry });
     bytes::u64(out, EHDR); // e_phoff
-    bytes::u64(out, 0); // e_shoff
+    bytes::u64(out, shoff); // e_shoff
     bytes::u32(out, 0); // e_flags
     bytes::u16(out, 64); // e_ehsize
     bytes::u16(out, 56); // e_phentsize
     bytes::u16(out, phnum16);
     bytes::u16(out, 64); // e_shentsize
-    bytes::u16(out, 0); // e_shnum
-    bytes::u16(out, 0); // e_shstrndx
+    bytes::u16(out, 3); // e_shnum (null, .comment, .shstrtab)
+    bytes::u16(out, 2); // e_shstrndx (.shstrtab)
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
-    let interp_len = u64_of(INTERP.len(), "PT_INTERP")? + 1;
-    phdr(out, PT_INTERP, PF_R, INTERP_AT, INTERP_AT, interp_len, interp_len, 1);
+    if !is_dylib {
+        let interp_len = u64_of(INTERP.len(), "PT_INTERP")? + 1;
+        phdr(out, PT_INTERP, PF_R, INTERP_AT, INTERP_AT, interp_len, interp_len, 1);
+    }
     phdr(out, PT_NOTE, PF_R, NOTE_AT, NOTE_AT, NOTE_LEN, NOTE_LEN, 4);
     // The executable load holds the code and, after it, the unwind tables (eh_out.rs).
     phdr(out, PT_LOAD, PF_R | PF_X, 0, 0, eh.end(), eh.end(), PAGE);
@@ -532,9 +721,11 @@ pub fn write_native_par<'a, R: ExportRunner>(
     if ph_written != EHDR + phnum * PHDR {
         return Err(ExportError::Remeasured { what: "the ELF program headers", measured: EHDR + phnum * PHDR, written: ph_written });
     }
-    out.resize(usize_of(INTERP_AT, "INTERP_AT")?, 0);
-    out.extend_from_slice(INTERP.as_bytes());
-    out.push(0);
+    if !is_dylib {
+        out.resize(usize_of(INTERP_AT, "INTERP_AT")?, 0);
+        out.extend_from_slice(INTERP.as_bytes());
+        out.push(0);
+    }
     out.resize(usize_of(NOTE_AT, "NOTE_AT")?, 0);
     bytes::u32(out, 4); // namesz
     bytes::u32(out, 16); // descsz
@@ -544,7 +735,7 @@ pub fn write_native_par<'a, R: ExportRunner>(
     out.extend_from_slice(&[0u8; 16]);
 
     // The loads' bytes at their offsets.
-    let final_len = usize_of(meta_off + meta_len, "ELF final length")?;
+    let final_len = usize_of(total_file_len, "ELF final length")?;
     out.reserve_exact(final_len.saturating_sub(out.len()));
     out.resize(usize_of(laid.text_at, "text_at")?, 0);
     // Direct single-pass copy into pre-reserved capacity avoids an extra full-size zero-fill pass.
@@ -591,6 +782,18 @@ pub fn write_native_par<'a, R: ExportRunner>(
     }
     out.resize(usize_of(meta_off, "meta_off")?, 0);
     out.extend_from_slice(&meta);
+    // `.comment`, `.shstrtab`, and the 3 section headers (non-alloc; outside all `PT_LOAD`s).
+    out.extend_from_slice(producer.as_bytes());
+    out.push(0);
+    out.extend_from_slice(SHSTRTAB);
+    out.resize(usize_of(shoff, "e_shoff")?, 0);
+    shdr(out, 0, 0, 0, 0, 0, 0, 0);
+    shdr(out, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, comment_off, comment_len, 1, 1);
+    shdr(out, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, shstrtab_off, shstrtab_len, 1, 0);
+    let written_total = u64_of(out.len(), "ELF output length")?;
+    if written_total != total_file_len {
+        return Err(ExportError::Remeasured { what: "the ELF file with .comment section headers", measured: total_file_len, written: written_total });
+    }
     times.write_ns = runner.now_ns().saturating_sub(t_write);
 
     let t_uuid = runner.now_ns();
@@ -600,7 +803,9 @@ pub fn write_native_par<'a, R: ExportRunner>(
     let digest = hasher.finish().0;
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
-    out[id_at..id_at + 16].copy_from_slice(&id);
+    if let Some(dst) = out.get_mut(id_at..id_at + 16) {
+        dst.copy_from_slice(&id);
+    }
     times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
     Ok(id)
 }

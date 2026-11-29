@@ -100,6 +100,14 @@ impl Class for TestSuite {
     const WHAT: &'static str = "a test suite's kept results";
 }
 
+/// A program's pre-placed relocatable mmap warm-boot image (`BZBI01`, boot_image.rs).
+#[derive(Debug)]
+pub(crate) enum WarmBootImage {}
+
+impl Class for WarmBootImage {
+    const WHAT: &'static str = "a program's warm boot image";
+}
+
 /// The proof that a root of class `C` names some keys from the next commit on: only the
 /// functions of this module and `PlainPlace::pin`/`pin_through` make one (rule 76).
 #[derive(Debug)]
@@ -149,6 +157,11 @@ impl RootName {
     /// A test suite's kept results root: `test.` and the 64 hex of the suite's id.
     pub(crate) fn test_suite(suite: &blaze_ids::ContentId) -> RootName {
         RootName::of(b"test.", &suite.0)
+    }
+
+    /// A program's warm-boot image root: `boot.` and the 64 hex of the image root's id.
+    pub(crate) fn warm_boot_image(image: &blaze_ids::ContentId) -> RootName {
+        RootName::of(b"boot.", &image.0)
     }
 
     fn of(word: &[u8; 5], id: &[u8; 32]) -> RootName {
@@ -238,6 +251,20 @@ pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, name: &start_
 pub(crate) fn keep_test_suite<D: Driver>(lent: &Lent<D, StoreAlloc>, suite: &blaze_ids::ContentId, keys: &[CasKey]) -> Result<Rooted<TestSuite>, RootError> {
     let root = RootName::test_suite(suite);
     let store = |why| RootError::Store { class: TestSuite::WHAT, root, why };
+    let index = lent.index(keys).map_err(store)?;
+    let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
+    Ok(Rooted::new(at))
+}
+
+/// Pins a program's `BZBI01` warm-boot image CAS pointer and record keys under `boot.<id>` for
+/// [`ROOT_LIFE_NS`].
+pub(crate) fn keep_warm_boot_image<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    image: &blaze_ids::ContentId,
+    keys: &[CasKey],
+) -> Result<Rooted<WarmBootImage>, RootError> {
+    let root = RootName::warm_boot_image(image);
+    let store = |why| RootError::Store { class: WarmBootImage::WHAT, root, why };
     let index = lent.index(keys).map_err(store)?;
     let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
     Ok(Rooted::new(at))

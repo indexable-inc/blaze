@@ -108,7 +108,7 @@ fn functions_of<'r>(records: &'r [AVec<'static, u8>; 3]) -> [Function<'r>; 3] {
 }
 
 fn program<'r>(functions: &'r [Function<'r>], personality: Option<Symbol>) -> ProgramIn<'r> {
-    ProgramIn { name: "unwinds", functions, data: &[], entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality, tls: None, profile: None, natives: None, exports: &[], inits: &[], symbol_names: &[] }
+    ProgramIn { name: "unwinds", functions, data: &[], entry: Entry::CMain { main: sym("main") }, panic: Panic::Unwind, personality, tls: None, profile: None, natives: None, exports: &[], inits: &[], symbol_names: &[], producer: None }
 }
 
 fn get32(b: &[u8], at: usize) -> u32 {
@@ -276,7 +276,7 @@ fn read_back(laid: &Laid<'_, '_>, eh: &EhSections<'_>) -> AVec<'static, FdeRead>
         // Mach-O encodes non-landing frames directly as COMPACT_FRAME in __unwind_info, so
         // only landing functions (`main`) need an FDE in __eh_frame.
         Platform::MacosArm64 => 1,
-        Platform::LinuxArm64 | Platform::Wasm64 => 2,
+        Platform::LinuxArm64 => 2,
     };
     assert_eq!(fdes.len(), expected_fdes, "expected FDEs for platform {:?}", eh.platform);
     assert_eq!(eh.functions, 2);
@@ -302,7 +302,6 @@ fn laid_tables(platform: Platform, check_index: impl Fn(&Laid<'_, '_>, &EhSectio
     let plan = match platform {
         Platform::MacosArm64 => macho::plan(),
         Platform::LinuxArm64 => elf::plan(),
-        Platform::Wasm64 => unreachable!("eh_out tests cover native arm64 platforms"),
     };
     let personality = Some(sym("personality"));
     let room = eh_room(&members, personality, platform, Alloc::global()).unwrap();
@@ -392,7 +391,6 @@ fn eh_out_the_room_is_the_measure_and_a_byte_short_is_refused_by_type() {
         let plan = match platform {
             Platform::MacosArm64 => macho::plan(),
             Platform::LinuxArm64 => elf::plan(),
-            Platform::Wasm64 => unreachable!("eh_out tests cover native arm64 platforms"),
         };
         let room = eh_room(&members, personality, platform, Alloc::global()).unwrap();
         let mut laid = lay_out(&members, &[], sym("main"), None, plan, room, Alloc::global()).unwrap();
@@ -443,7 +441,6 @@ fn eh_out_export_reports_and_checks() {
         let checked = match platform {
             Platform::MacosArm64 => check::macho(&out).map(|_| ()),
             Platform::LinuxArm64 => check::elf(&out).map(|_| ()),
-            Platform::Wasm64 => unreachable!("eh_out tests cover native arm64 platforms"),
         };
         assert_eq!(checked, Ok(()), "the file passes the crate's own format checker");
     }

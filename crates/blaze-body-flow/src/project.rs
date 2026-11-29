@@ -205,6 +205,17 @@ impl<A: Allocator + Copy> Projected<A> {
         }
         Ok(out)
     }
+
+    /// Runs `blaze_flow::moves::inits` on the projected flow and returns the full dataflow state
+    /// for callers that inspect partial-move sub-places directly.
+    pub fn moves_inits(&self, alloc: A) -> Result<fl::moves::Inits<A>, Bound> {
+        fl::moves::inits(&self.flow, fl::record::Plant::None, alloc)
+    }
+
+    /// Every projected `Drop` statement together with its flow statement and flow place.
+    pub fn drop_sites(&self) -> &[(bd::Stmt, fl::Stmt, fl::Place)] {
+        &self.drops
+    }
 }
 
 fn filled<A: Allocator>(n: usize, alloc: A) -> Vec<u32, A> {
@@ -508,6 +519,11 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                 self.primary(row);
                 self.b.assign(q, fl::Operand::Const, sp);
             }
+            StmtKind::Defer(_) => {
+                let k = self.scratch();
+                self.primary(row);
+                self.b.assign(k, fl::Operand::Const, sp);
+            }
             StmtKind::Goto(t) => {
                 let t = self.block(row, t)?;
                 self.primary(row);
@@ -584,6 +600,17 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                 let (resume, cancel) = (self.block(row, resume)?, self.block(row, cancel)?);
                 self.primary(row);
                 self.b.stmt(fl::StmtKind::Suspend { resume, cancel }, sp);
+            }
+            StmtKind::Do { operand, dest, resume, cancel } => {
+                let op = self.op(operand);
+                let d = self.place(dest);
+                let (resume, cancel) = (self.block(row, resume)?, self.block(row, cancel)?);
+                self.primary(row);
+                self.b.assign(d, op, sp);
+                self.subsets_at(row);
+                self.extra(row);
+                self.b.stmt(fl::StmtKind::Suspend { resume, cancel }, sp);
+                return Ok(1);
             }
             StmtKind::Return => {
                 self.primary(row);
@@ -704,9 +731,21 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                     self.b.aggregate(d, &self.ops, sp);
                 }
             }
-            Value::SizeOf(_) | Value::AlignOf(_) | Value::ThreadLocalAddr(_) => {
+            Value::SizeOf(_) | Value::AlignOf(_) | Value::ThreadLocalAddr(_) | Value::OffsetOf { .. } => {
                 self.primary(row);
                 self.b.assign(d, fl::Operand::Const, sp);
+            }
+            Value::FormatArgs { args, .. } => {
+                for o in body.ops(args) {
+                    let o = self.op(o);
+                    self.ops.push(o);
+                }
+                self.primary(row);
+                if self.ops.is_empty() {
+                    self.b.assign(d, fl::Operand::Const, sp);
+                } else {
+                    self.b.aggregate(d, &self.ops, sp);
+                }
             }
             Value::Discriminant(p) => {
                 // `d = discr p; switch d`: blaze-flow-lower's switch on the matched place, whose

@@ -17,7 +17,10 @@
 
 use blaze_own::{Alloc, Vec};
 use blaze_ty::effect_ty::EffectSet;
-use blaze_ty::syscall_ty::{SyscallPolicyError, SyscallSet, check_sans_io, check_syscall_policy};
+use blaze_ty::syscall_ty::{
+    AsyncSignalSafetyError, SyscallPolicyError, SyscallSet, check_async_signal_safe, check_sans_io,
+    check_syscall_policy,
+};
 
 use crate::body::Expr;
 use crate::diag::At;
@@ -27,12 +30,56 @@ use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
 use crate::rules::args_inline::TypedFinding;
 use crate::ty::{TyView, TypeCtx};
-use crate::world::{AdtKind, Reads, TypeAttrs, World};
+use crate::world::{AdtKind, PClause, Reads, TypeAttrs, World};
 
 /// Maximum nesting depth for transitive capability field walks (Rule 18).
 const MAX_WALK_DEPTH: usize = 32;
 /// Maximum visit steps per `walk_pty` call (Rule 18: bounds DAG/generic fan-out).
 const MAX_WALK_STEPS: usize = 4096;
+/// Maximum supertrait resolution steps when checking whether a trait bound implies a capability
+/// trait (Rule 18: bounds cyclic or deep trait hierarchies).
+const MAX_SUPERTRAIT_STEPS: usize = 128;
+
+/// What kind of capability violation was reached from a field of a `#![blaze::sans_io]` or
+/// `#[blaze::handle]` ADT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityFindingKind {
+    /// A concrete `#[blaze::capability]` ADT (`Alloc`, `BrandedAlloc`, `Fs`, `Net`, `Clock`,
+    /// `Mutex`, `GpuDevice`, etc.).
+    ConcreteCapability(ItemKey),
+    /// An uninstantiated generic type parameter `PNode::Param(ix)` bounded by a capability trait
+    /// (`core::alloc::Allocator`, `bstd::own::Capability`, or a supertrait thereof), reached
+    /// directly (`alloc: A`) or transitively (`records: Vec<u8, A>` -> `RawBuf<u8, A>` -> `alloc`).
+    GenericCapabilityParam(u32),
+}
+
+/// One violation reported by the strict capability firewall (both concrete `#[blaze::capability]`
+/// ADTs and uninstantiated generic type parameters bounded by `Allocator` / `Capability`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct StrictCapabilityFinding<'a> {
+    /// The `#![blaze::sans_io]` or `#[blaze::handle]` ADT whose definition violates the firewall.
+    pub adt: ItemKey,
+    /// Whether the violation is a concrete `#[blaze::capability]` ADT or a capability-bounded
+    /// generic type parameter (`PNode::Param(ix)`).
+    pub kind: CapabilityFindingKind,
+    /// Top-level field name on `adt` through which the capability is reached.
+    pub field: Name,
+    /// Enclosing variant name if `adt` is an `enum` (empty/`None` for `struct`/`union`).
+    pub variant: Option<Name>,
+    /// Full field-name path from `adt` down to the capability (e.g. `["records", "buf", "alloc"]`).
+    pub path: Vec<Name, Alloc<'a>>,
+    /// Immediate intermediate ADT if the capability was reached transitively through another ADT.
+    pub via_adt: Option<ItemKey>,
+    /// `true` if the capability was reached behind a reference (`&T`/`&mut T`) or raw pointer.
+    pub borrowed: bool,
+}
+
+/// Returns `true` iff generic parameter index `ix` has its bit set in `mask` (parameters `>= 64`
+/// are never set in a 64-bit mask).
+#[inline]
+const fn param_in_mask(mask: u64, ix: u32) -> bool {
+    ix < 64 && (mask & (1u64 << ix)) != 0
+}
 
 /// One violation of `blaze::capability_in_sans_io`: a `#[blaze::capability]` type stored
 /// (directly or transitively, owned or borrowed) as a field of a `#![blaze::sans_io]` ADT.
@@ -75,20 +122,282 @@ pub fn check_adt_capabilities<'a, W: World>(
 
 /// Shared sans-IO core driven by both standalone [`check_adt_capabilities`] and body typeck
 /// ([`Machine::capability_in_sans_io`]).
+///
+/// Checks only concrete `#[blaze::capability]` ADTs (`capability_param_mask = 0`) so existing
+/// legacy `#![blaze::sans_io]` files in `std-allow-rust` crates that still store `Vec<T, A>`
+/// remain backwards-compatible until migrated. Use [`check_adt_capabilities_strict_in`] or
+/// [`check_adt_generic_capability_params`] to enforce the strict generic-allocator firewall.
 pub(crate) fn check_adt_capabilities_in<'a, W: World>(
     reads: &mut Reads<'_, 'a, W>,
     adt: ItemKey,
     alloc: Alloc<'a>,
 ) -> Result<Vec<CapabilityFinding<'a>, Alloc<'a>>, Stop> {
-    let mut out: Vec<CapabilityFinding<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let strict = check_adt_capabilities_strict_in(reads, adt, 0, alloc)?;
+    let mut out: Vec<CapabilityFinding<'a>, Alloc<'a>> = Vec::with_capacity_in(strict.len(), alloc);
+    for finding in strict {
+        match finding.kind {
+            CapabilityFindingKind::ConcreteCapability(capability) => {
+                out.push(CapabilityFinding {
+                    adt: finding.adt,
+                    capability,
+                    field: finding.field,
+                    variant: finding.variant,
+                    path: finding.path,
+                    via_adt: finding.via_adt,
+                    borrowed: finding.borrowed,
+                });
+            }
+            CapabilityFindingKind::GenericCapabilityParam(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Strict standalone capability check for `adt`: catches both concrete `#[blaze::capability]`
+/// ADTs and uninstantiated generic type parameters whose bit is set in `capability_param_mask`
+/// (e.g. `A: Allocator` or `A: Capability`), whether stored directly (`alloc: A`) or transitively
+/// through generic containers (`records: Vec<u8, A>` -> `RawBuf<u8, A>` -> `alloc: A`).
+pub fn check_adt_capabilities_strict<'a, W: World>(
+    world: &W,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match check_adt_capabilities_strict_in(&mut reads, adt, capability_param_mask, alloc) {
+        Ok(findings) => Ok(findings),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
+    }
+}
+
+/// Computes the bitmask of `adt`'s generic type parameters (`0..64`) bounded in `world`'s
+/// predicates by any trait in `capability_traits`, any trait marked `#[blaze::capability]`, or
+/// any subtrait thereof (e.g. `trait BumpAlloc: Allocator`).
+pub fn capability_param_mask<'a, W: World>(
+    world: &W,
+    adt: ItemKey,
+    capability_traits: &[ItemKey],
+    alloc: Alloc<'a>,
+) -> Result<u64, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match capability_param_mask_in(&mut reads, adt, capability_traits, alloc) {
+        Ok(mask) => Ok(mask),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(0),
+    }
+}
+
+/// Queries `reads.predicates(adt)` to determine which generic type parameters `PNode::Param(ix)`
+/// (`ix < 64`) of `adt` are bounded by a capability trait (`core::alloc::Allocator`,
+/// `bstd::own::Capability`, any trait with `TypeAttrs::CAPABILITY`, or a supertrait chain
+/// leading to one).
+pub(crate) fn capability_param_mask_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    adt: ItemKey,
+    capability_traits: &[ItemKey],
+    alloc: Alloc<'a>,
+) -> Result<u64, Stop> {
+    let preds = reads.predicates(adt)?;
+    let mut mask: u64 = 0;
+    for &clause in preds.clauses {
+        match clause {
+            PClause::Trait { trait_, args } => {
+                let Ok(arg_slice) = preds.types.list(args) else {
+                    continue;
+                };
+                let Some(&self_ty) = arg_slice.first() else {
+                    continue;
+                };
+                let Ok(PNode::Param(ix)) = preds.types.node(self_ty) else {
+                    continue;
+                };
+                if ix < 64 && is_capability_trait_in(reads, trait_, capability_traits, alloc)? {
+                    mask |= 1u64 << ix;
+                }
+            }
+            PClause::Projection { .. }
+            | PClause::Const { .. }
+            | PClause::TypeOutlives { .. }
+            | PClause::RegionOutlives { .. }
+            | PClause::ForFields { .. } => {}
+        }
+    }
+    Ok(mask)
+}
+
+/// Iterative, cycle-safe, bounded check (`MAX_SUPERTRAIT_STEPS`, Rule 18) for whether
+/// `root_trait` (or any `Self`-bounded supertrait of `root_trait`) is listed in
+/// `capability_traits` or marked `TypeAttrs::CAPABILITY`.
+fn is_capability_trait_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    root_trait: ItemKey,
+    capability_traits: &[ItemKey],
+    alloc: Alloc<'a>,
+) -> Result<bool, Stop> {
+    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    work.push(root_trait);
+    let mut steps: usize = 0;
+
+    while let Some(tr) = work.pop() {
+        if steps >= MAX_SUPERTRAIT_STEPS {
+            break;
+        }
+        steps += 1;
+        if visited.iter().any(|&k| k == tr) {
+            continue;
+        }
+        visited.push(tr);
+        if capability_traits.iter().any(|&k| k == tr) || reads.attrs(tr)?.is_capability() {
+            return Ok(true);
+        }
+        if let Some(def) = reads.trait_def(tr)? {
+            for &sup in def.supertraits {
+                match sup {
+                    PClause::Trait { trait_: super_tr, args } => {
+                        let self_is_param0 = def
+                            .types
+                            .list(args)
+                            .ok()
+                            .and_then(|s| s.first().copied())
+                            .and_then(|p| def.types.node(p).ok())
+                            == Some(PNode::Param(0));
+                        if self_is_param0 && !visited.iter().any(|&k| k == super_tr) {
+                            work.push(super_tr);
+                        }
+                    }
+                    PClause::Projection { .. }
+                    | PClause::Const { .. }
+                    | PClause::TypeOutlives { .. }
+                    | PClause::RegionOutlives { .. }
+                    | PClause::ForFields { .. } => {}
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Checks `adt` (if `#![blaze::sans_io]` or `#[blaze::handle]` and not itself
+/// `#[blaze::capability]`) against both concrete `#[blaze::capability]` ADTs and generic type
+/// parameters bounded by capability traits (`capability_param_mask` unioned with any bounds
+/// discovered from `world.predicates(adt)` against `capability_traits` or `TypeAttrs::CAPABILITY`).
+pub fn check_adt_generic_capability_params<'a, W: World>(
+    world: &W,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    capability_traits: &[ItemKey],
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match check_adt_generic_capability_params_in(
+        &mut reads,
+        adt,
+        capability_param_mask,
+        capability_traits,
+        alloc,
+    ) {
+        Ok(findings) => Ok(findings),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
+    }
+}
+
+/// Sans-IO core for [`check_adt_generic_capability_params`]: performs the O(1) attribute fast
+/// path before querying `reads.predicates(adt)`, then runs [`check_adt_capabilities_strict_in`]
+/// with the combined capability-parameter bitmask.
+pub(crate) fn check_adt_generic_capability_params_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    capability_traits: &[ItemKey],
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
+    let attrs = reads.attrs(adt)?;
+    if (!attrs.is_sans_io() && !attrs.is_handle()) || attrs.is_capability() {
+        return Ok(Vec::new_in(alloc));
+    }
+    let derived_mask = capability_param_mask_in(reads, adt, capability_traits, alloc)?;
+    check_adt_capabilities_strict_in(reads, adt, capability_param_mask | derived_mask, alloc)
+}
+
+/// Shared sans-IO core for the strict capability firewall over `reads`: walks every field of
+/// `adt` and flags both concrete `#[blaze::capability]` ADTs and any uninstantiated root generic
+/// parameter `PNode::Param(ix)` whose bit is set in `capability_param_mask`.
+pub(crate) fn check_adt_capabilities_strict_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
     let attrs = reads.attrs(adt)?;
     // Fast path: non-sans-IO, non-handle ADTs and `#[blaze::capability]` definitions themselves
     // (e.g. `BrandedAlloc` wrapping `Alloc`) are allowed to contain capabilities.
     // A `#[blaze::handle]` ADT is allowed as a field inside `#![blaze::sans_io]` states, so it is
     // checked here to guarantee it never smuggles an executing `#[blaze::capability]` field.
     if (!attrs.is_sans_io() && !attrs.is_handle()) || attrs.is_capability() {
+        return Ok(Vec::new_in(alloc));
+    }
+    walk_adt_fields_capabilities_in(reads, adt, capability_param_mask, alloc)
+}
+
+/// Checks that a closure environment ADT (`closure_adt`) passed across `fork()` (e.g.
+/// `Boot::fork_zygote`) satisfies `NoCapability`: captures zero `#[blaze::capability]` values
+/// (`File`, `Conn`, `Lock`, `Mutex`, `Io`, `Fs`, `Net`, `Alloc`, `BrandedAlloc`, direct or
+/// transitive, owned or borrowed) and zero generic type parameters marked in
+/// `capability_param_mask`.
+///
+/// Unlike [`check_adt_capabilities_strict`], this check does NOT require `#![blaze::sans_io]` on
+/// `closure_adt` itself (closures created in `main` or driver code are still checked), and also
+/// rejects a callable ADT that is itself marked `#[blaze::capability]`.
+pub fn check_fork_safe_closure<'a, W: World>(
+    world: &W,
+    closure_adt: ItemKey,
+    capability_param_mask: u64,
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    match check_fork_safe_closure_in(&mut reads, closure_adt, capability_param_mask, alloc) {
+        Ok(findings) => Ok(findings),
+        Err(Stop::Error(e)) => Err(e),
+        Err(Stop::Need(_)) => Ok(Vec::new_in(alloc)),
+    }
+}
+
+/// Shared sans-IO core for [`check_fork_safe_closure`] over a sealed [`Reads`] recorder.
+pub fn check_fork_safe_closure_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    closure_adt: ItemKey,
+    capability_param_mask: u64,
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
+    if reads.attrs(closure_adt)?.is_capability() {
+        let mut out: Vec<StrictCapabilityFinding<'a>, Alloc<'a>> = Vec::with_capacity_in(1, alloc);
+        out.push(StrictCapabilityFinding {
+            adt: closure_adt,
+            kind: CapabilityFindingKind::ConcreteCapability(closure_adt),
+            field: Name::of("self"),
+            variant: None,
+            path: Vec::new_in(alloc),
+            via_adt: None,
+            borrowed: false,
+        });
         return Ok(out);
     }
+    walk_adt_fields_capabilities_in(reads, closure_adt, capability_param_mask, alloc)
+}
+
+/// Walks every field of every variant of `adt` via [`walk_pty`] without requiring
+/// `#![blaze::sans_io]` on `adt` itself, reporting both concrete `#[blaze::capability]` ADTs and
+/// root generic parameters selected by `capability_param_mask`.
+fn walk_adt_fields_capabilities_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    adt: ItemKey,
+    capability_param_mask: u64,
+    alloc: Alloc<'a>,
+) -> Result<Vec<StrictCapabilityFinding<'a>, Alloc<'a>>, Stop> {
+    let mut out: Vec<StrictCapabilityFinding<'a>, Alloc<'a>> = Vec::new_in(alloc);
     let Some(def) = reads.adt(adt)? else {
         return Ok(out);
     };
@@ -107,13 +416,22 @@ pub(crate) fn check_adt_capabilities_in<'a, W: World>(
             path_buf.clear();
             path_buf.push(field.name);
             let mut hit: Option<Hit> = None;
-            walk_pty(reads, def.types, field.ty, &mut visited, &mut path_buf, &mut hit, alloc)?;
+            walk_pty(
+                reads,
+                def.types,
+                field.ty,
+                capability_param_mask,
+                &mut visited,
+                &mut path_buf,
+                &mut hit,
+                alloc,
+            )?;
             if let Some(hit) = hit {
                 let mut saved_path: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(path_buf.len(), alloc);
                 saved_path.extend_from_slice(path_buf.as_slice());
-                out.push(CapabilityFinding {
+                out.push(StrictCapabilityFinding {
                     adt,
-                    capability: hit.capability,
+                    kind: hit.kind,
                     field: field.name,
                     variant: variant_name,
                     path: saved_path,
@@ -128,7 +446,7 @@ pub(crate) fn check_adt_capabilities_in<'a, W: World>(
 
 #[derive(Clone, Copy)]
 struct Hit {
-    capability: ItemKey,
+    kind: CapabilityFindingKind,
     via_adt: Option<ItemKey>,
     borrowed: bool,
 }
@@ -160,6 +478,7 @@ fn walk_pty<'a, 't, W: World>(
     reads: &mut Reads<'t, 'a, W>,
     root_types: PTys<'t>,
     root_ty: PTy,
+    capability_param_mask: u64,
     visited: &mut Vec<ItemKey, Alloc<'a>>,
     path_buf: &mut Vec<Name, Alloc<'a>>,
     hit: &mut Option<Hit>,
@@ -201,19 +520,27 @@ fn walk_pty<'a, 't, W: World>(
                 };
                 match node {
                     PNode::Param(ix) => {
-                        if let Some(s_idx) = subst
-                            && let Some(&s) = substs.get(s_idx)
-                            && let Ok(arg_ix) = usize::try_from(ix)
-                            && let Some(&arg_ty) = s.args.get(arg_ix)
-                        {
-                            work.push(WalkStep::Visit {
-                                types: s.caller_types,
-                                ty: arg_ty,
-                                subst: s.parent,
-                                depth: depth + 1,
-                                borrowed,
+                        if let Some(s_idx) = subst {
+                            if let Some(&s) = substs.get(s_idx)
+                                && let Ok(arg_ix) = usize::try_from(ix)
+                                && let Some(&arg_ty) = s.args.get(arg_ix)
+                            {
+                                work.push(WalkStep::Visit {
+                                    types: s.caller_types,
+                                    ty: arg_ty,
+                                    subst: s.parent,
+                                    depth: depth + 1,
+                                    borrowed,
+                                    via_adt,
+                                });
+                            }
+                        } else if param_in_mask(capability_param_mask, ix) {
+                            *hit = Some(Hit {
+                                kind: CapabilityFindingKind::GenericCapabilityParam(ix),
                                 via_adt,
+                                borrowed,
                             });
+                            break;
                         }
                     }
                     PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
@@ -253,7 +580,11 @@ fn walk_pty<'a, 't, W: World>(
                     PNode::Adt(inner_adt, args_list) => {
                         let inner_attrs = reads.attrs(inner_adt)?;
                         if inner_attrs.is_capability() {
-                            *hit = Some(Hit { capability: inner_adt, via_adt, borrowed });
+                            *hit = Some(Hit {
+                                kind: CapabilityFindingKind::ConcreteCapability(inner_adt),
+                                via_adt,
+                                borrowed,
+                            });
                             break;
                         }
                         let arg_slice = types.list(args_list).ok().unwrap_or(&[]);
@@ -470,6 +801,36 @@ pub(crate) fn check_sans_io_body_in<'a, W: World>(
 ) -> Result<Result<(), SansIoBodyFinding>, Stop> {
     let attrs = reads.attrs(owner)?;
     Ok(check_sans_io_effects(owner, attrs, effects, syscalls))
+}
+
+/// One type-level async-signal-safety violation on a `pre_exec` or signal-handler body
+/// (`blaze_ty::syscall_ty::check_async_signal_safe`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreExecBodyFinding {
+    /// The body's owner item.
+    pub owner: ItemKey,
+    /// The typed async-signal-safety error (`AllocNotSignalSafe`, `BlockNotSignalSafe`,
+    /// `SuspendNotSignalSafe`, or `DisallowedSyscalls`).
+    pub error: AsyncSignalSafetyError,
+}
+
+/// Validates a `pre_exec` or signal-handler body's inferred `(effects, syscalls)` against
+/// async-signal-safety via [`check_async_signal_safe`].
+///
+/// Permits pure, panicking (trap/abort), or diverging (`_exit`) bodies whose syscall authority
+/// stays within [`SyscallSet::ASYNC_SIGNAL_SAFE`], and rejects [`EffectSet::ALLOC`],
+/// [`EffectSet::BLOCK`], [`EffectSet::SUSPEND`], and any disallowed syscall domain with a typed
+/// [`PreExecBodyFinding`].
+#[inline]
+pub const fn check_pre_exec_body(
+    owner: ItemKey,
+    effects: EffectSet,
+    syscalls: SyscallSet,
+) -> Result<(), PreExecBodyFinding> {
+    match check_async_signal_safe(effects, syscalls) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(PreExecBodyFinding { owner, error }),
+    }
 }
 
 #[cfg(test)]
@@ -696,5 +1057,599 @@ mod tests {
         );
         let (read_list, _) = reads.finish(alloc);
         assert!(read_list.holds(&crate::world::Question::Attrs(sans_io_fn)));
+    }
+
+    struct PredWorld<'a> {
+        inner: &'a Fx,
+        adt_preds: &'a [(ItemKey, &'a [PClause])],
+    }
+
+    impl World for PredWorld<'_> {
+        fn fn_sig(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::FnSig<'_>>> {
+            self.inner.fn_sig(seal, item)
+        }
+        fn predicates(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<crate::world::Predicates<'_>> {
+            for &(k, clauses) in self.adt_preds {
+                if k == item {
+                    return Ok(crate::world::Predicates {
+                        clauses,
+                        types: self.inner.t.view(),
+                        regions: None,
+                    });
+                }
+            }
+            self.inner.predicates(seal, item)
+        }
+        fn adt(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::Adt<'_>>> {
+            self.inner.adt(seal, item)
+        }
+        fn impls_of(&self, seal: crate::world::Seal, trait_: ItemKey, shape: crate::world::Shape) -> crate::world::Fetch<&[ItemKey]> {
+            self.inner.impls_of(seal, trait_, shape)
+        }
+        fn impl_header(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::ImplHeader<'_>>> {
+            self.inner.impl_header(seal, item)
+        }
+        fn inherent(&self, seal: crate::world::Seal, shape: crate::world::Shape, name: Name) -> crate::world::Fetch<&[crate::world::AssocItem]> {
+            self.inner.inherent(seal, shape, name)
+        }
+        fn assoc_item(&self, seal: crate::world::Seal, container: ItemKey, name: Name) -> crate::world::Fetch<Option<crate::world::AssocItem>> {
+            self.inner.assoc_item(seal, container, name)
+        }
+        fn traits_in_scope(&self, seal: crate::world::Seal, scope: crate::ids::ScopeId) -> crate::world::Fetch<&[ItemKey]> {
+            self.inner.traits_in_scope(seal, scope)
+        }
+        fn resolve_path(
+            &self,
+            seal: crate::world::Seal,
+            scope: crate::ids::ScopeId,
+            path: crate::ids::PathIdx,
+            segments: &[Name],
+        ) -> crate::world::Fetch<crate::path_miss::PathAnswer> {
+            self.inner.resolve_path(seal, scope, path, segments)
+        }
+        fn lang_item(&self, seal: crate::world::Seal, item: crate::ids::LangItem) -> crate::world::Fetch<Option<ItemKey>> {
+            self.inner.lang_item(seal, item)
+        }
+        fn lang_path(&self, seal: crate::world::Seal, item: crate::ids::LangItem) -> crate::world::Fetch<Option<crate::world::Def>> {
+            self.inner.lang_path(seal, item)
+        }
+        fn const_value(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<u64>> {
+            self.inner.const_value(seal, item)
+        }
+        fn opaque_hidden(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::Hidden<'_>>> {
+            self.inner.opaque_hidden(seal, item)
+        }
+        fn closure(&self, seal: crate::world::Seal, owner: ItemKey, ordinal: u32) -> crate::world::Fetch<Option<crate::world::ClosureFacts<'_>>> {
+            self.inner.closure(seal, owner, ordinal)
+        }
+        fn attrs(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<TypeAttrs> {
+            self.inner.attrs(seal, item)
+        }
+        fn trait_def(&self, seal: crate::world::Seal, trait_: ItemKey) -> crate::world::Fetch<Option<crate::world::TraitDef<'_>>> {
+            self.inner.trait_def(seal, trait_)
+        }
+        fn assoc_parent(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::AssocParent>> {
+            self.inner.assoc_parent(seal, item)
+        }
+        fn const_holds(
+            &self,
+            seal: crate::world::Seal,
+            cond: ItemKey,
+            args: &[PTy],
+            types: PTys<'_>,
+        ) -> crate::world::Fetch<crate::world::ConstHolds> {
+            self.inner.const_holds(seal, cond, args, types)
+        }
+        fn const_params(&self, seal: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<crate::world::ConstParams<'_>> {
+            self.inner.const_params(seal, item)
+        }
+    }
+
+    #[test]
+    fn strict_firewall_catches_generic_allocator_param_directly_and_through_vec() {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let u32_ = fx.u32();
+        let usize_ = fx.usize();
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let ptr_p0 = fx.ty(PNode::Ptr(crate::ids::Mutbl::Mut, p0));
+
+        // struct RawBuf<T, A> { ptr: *mut T, cap: usize, alloc: A }
+        let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
+        let raw_buf_t_a = fx.adt(raw_buf, &[p0, p1]);
+
+        // struct Vec<T, A> { buf: RawBuf<T, A>, len: usize }
+        let vec_adt = fx.strukt("Vec", 2, &[("buf", raw_buf_t_a), ("len", usize_)]);
+        let vec_u8_a = fx.adt(vec_adt, &[u8_, p0]);
+
+        // #[blaze::sans_io] struct SignedSliceResponse<A: Allocator> { header: u32, records: Vec<u8, A> }
+        let signed_slice_resp = fx.strukt(
+            "SignedSliceResponse",
+            1,
+            &[("header", u32_), ("records", vec_u8_a)],
+        );
+        fx.set_attrs(signed_slice_resp, TypeAttrs(TypeAttrs::SANS_IO));
+
+        // Opaque external `OpaqueVec<T, A>` with no ADT body in `world`.
+        let opaque_vec_key = ItemKey(0x7777);
+        let opaque_vec_u8_a = fx.adt(opaque_vec_key, &[u8_, p0]);
+        let opaque_resp = fx.strukt("OpaqueResp", 1, &[("records", opaque_vec_u8_a)]);
+        fx.set_attrs(opaque_resp, TypeAttrs(TypeAttrs::SANS_IO));
+
+        // Direct `alloc: A` and borrowed `alloc: &A` inside `#![blaze::sans_io]`.
+        let direct_param = fx.strukt("DirectParam", 1, &[("alloc", p0)]);
+        fx.set_attrs(direct_param, TypeAttrs(TypeAttrs::SANS_IO));
+
+        let ref_p0 = fx.r(crate::ids::Mutbl::Not, p0);
+        let borrowed_param = fx.strukt("BorrowedParam", 1, &[("alloc", ref_p0)]);
+        fx.set_attrs(borrowed_param, TypeAttrs(TypeAttrs::SANS_IO));
+
+        // Pure struct storing non-capability `T` (`Param(0)`) and fn pointer `fn(&A) -> u32`:
+        // MUST pass with zero false positives when only `A` (`Param(1)`) is a capability param.
+        let ref_p1 = fx.r(crate::ids::Mutbl::Not, p1);
+        let fn_sig = fx.list(&[ref_p1, u32_]);
+        let fn_ptr = fx.ty(PNode::FnPtr(
+            fn_sig,
+            crate::ids::FnPtrHeader {
+                safety: crate::ids::Safety::Safe,
+                abi: crate::ids::Abi::Rust,
+                c_variadic: false,
+            },
+        ));
+        let clean_generic = fx.strukt("CleanGeneric", 2, &[("data", p0), ("cb", fn_ptr)]);
+        fx.set_attrs(clean_generic, TypeAttrs(TypeAttrs::SANS_IO));
+
+        // `#[blaze::handle]` trying to smuggle `A: Allocator` is rejected;
+        // `#[blaze::capability]` wrapper and non-sans-IO driver struct are exempt.
+        let bad_handle = fx.strukt("SmugglingHandle", 1, &[("alloc", p0)]);
+        fx.set_attrs(bad_handle, TypeAttrs(TypeAttrs::HANDLE));
+
+        let branded_alloc = fx.strukt("BrandedAlloc", 1, &[("alloc", p0)]);
+        fx.set_attrs(branded_alloc, TypeAttrs(TypeAttrs::SANS_IO | TypeAttrs::CAPABILITY));
+
+        let driver_struct = fx.strukt("DriverStruct", 1, &[("records", vec_u8_a)]);
+
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. Legacy `check_adt_capabilities` stays 100% backwards-compatible (returns empty for
+        //    uninstantiated generic `Vec<u8, A>`).
+        let legacy = check_adt_capabilities(&fx, signed_slice_resp, alloc);
+        assert!(legacy.is_ok());
+        if let Ok(findings) = legacy {
+            assert!(findings.is_empty());
+        }
+
+        // 2. Strict check catches `SignedSliceResponse<A: Allocator>` through `Vec<u8, A> -> RawBuf -> alloc`.
+        let strict = check_adt_capabilities_strict(&fx, signed_slice_resp, 1u64 << 0, alloc);
+        assert!(strict.is_ok());
+        if let Ok(findings) = strict {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].adt, signed_slice_resp);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert_eq!(findings[0].field, Name::of("records"));
+            assert_eq!(findings[0].variant, None);
+            assert_eq!(findings[0].via_adt, Some(vec_adt));
+            assert!(!findings[0].borrowed);
+            assert_eq!(
+                findings[0].path.as_slice(),
+                &[Name::of("records"), Name::of("buf"), Name::of("alloc")]
+            );
+        }
+
+        // 3. Opaque generic container `OpaqueVec<u8, A>` (no body in world) is still caught via arg scan.
+        let opaque_res = check_adt_capabilities_strict(&fx, opaque_resp, 1u64 << 0, alloc);
+        assert!(opaque_res.is_ok());
+        if let Ok(findings) = opaque_res {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert_eq!(findings[0].via_adt, Some(opaque_vec_key));
+            assert_eq!(findings[0].path.as_slice(), &[Name::of("records")]);
+        }
+
+        // 4. Direct `alloc: A` and borrowed `alloc: &A` are caught with exact `borrowed` flag.
+        let direct_res = check_adt_capabilities_strict(&fx, direct_param, 1u64 << 0, alloc);
+        assert!(direct_res.is_ok());
+        if let Ok(findings) = direct_res {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert_eq!(findings[0].via_adt, None);
+            assert!(!findings[0].borrowed);
+        }
+
+        let borrowed_res = check_adt_capabilities_strict(&fx, borrowed_param, 1u64 << 0, alloc);
+        assert!(borrowed_res.is_ok());
+        if let Ok(findings) = borrowed_res {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert!(findings[0].borrowed);
+        }
+
+        // 5. Non-capability `T` and `fn(&A) -> u32` produce zero false positives.
+        let clean_res = check_adt_capabilities_strict(&fx, clean_generic, 1u64 << 1, alloc);
+        assert!(clean_res.is_ok());
+        if let Ok(findings) = clean_res {
+            assert!(findings.is_empty());
+        }
+
+        // 6. `#[blaze::handle]` smuggling generic `A` is caught; `#[blaze::capability]` & driver pass.
+        let handle_res = check_adt_capabilities_strict(&fx, bad_handle, 1u64 << 0, alloc);
+        assert!(handle_res.is_ok());
+        if let Ok(findings) = handle_res {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+        }
+
+        let branded_res = check_adt_capabilities_strict(&fx, branded_alloc, 1u64 << 0, alloc);
+        assert!(branded_res.is_ok());
+        if let Ok(findings) = branded_res {
+            assert!(findings.is_empty());
+        }
+
+        let driver_res = check_adt_capabilities_strict(&fx, driver_struct, 1u64 << 0, alloc);
+        assert!(driver_res.is_ok());
+        if let Ok(findings) = driver_res {
+            assert!(findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn generic_capability_params_derives_mask_from_world_predicates_and_supertraits() {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let usize_ = fx.usize();
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let ptr_p0 = fx.ty(PNode::Ptr(crate::ids::Mutbl::Mut, p0));
+
+        // Traits: `Allocator`, `Capability` (marked `#[blaze::capability]`), `BumpAlloc: Allocator`,
+        // plus cyclic non-capability traits `CycA: CycB` and `CycB: CycA`.
+        let allocator_trait = fx.tr("Allocator", 1, std::vec::Vec::new(), &[]);
+        let capability_trait = fx.tr("Capability", 1, std::vec::Vec::new(), &[]);
+        fx.set_attrs(capability_trait, TypeAttrs(TypeAttrs::CAPABILITY));
+        let bump_super = fx.bound(allocator_trait, &[p0]);
+        let bump_alloc_trait = fx.tr("BumpAlloc", 1, std::vec![bump_super], &[]);
+
+        let cyc_a = fx.tr("CycA", 1, std::vec::Vec::new(), &[]);
+        let cyc_b = fx.tr("CycB", 1, std::vec::Vec::new(), &[]);
+        let sup_b = fx.bound(cyc_b, &[p0]);
+        let sup_a = fx.bound(cyc_a, &[p0]);
+        fx.set_supers(cyc_a, std::vec![sup_b]);
+        fx.set_supers(cyc_b, std::vec![sup_a]);
+
+        // `RawBuf<T, A>` and `Vec<T, A>`.
+        let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
+        let raw_buf_t_a = fx.adt(raw_buf, &[p0, p1]);
+        let vec_adt = fx.strukt("Vec", 2, &[("buf", raw_buf_t_a), ("len", usize_)]);
+        let vec_u8_a = fx.adt(vec_adt, &[u8_, p0]);
+        let vec_t_b = fx.adt(vec_adt, &[p0, p1]);
+
+        // 1. `SignedSliceResponse<A: Allocator> { records: Vec<u8, A> }`
+        let resp_alloc = fx.strukt("SignedSliceResponse", 1, &[("records", vec_u8_a)]);
+        fx.set_attrs(resp_alloc, TypeAttrs(TypeAttrs::SANS_IO));
+        let resp_alloc_clause = fx.bound(allocator_trait, &[p0]);
+
+        // 2. `CapState<C: Capability> { cap: C }` (detected via `TypeAttrs::CAPABILITY` on trait)
+        let cap_state = fx.strukt("CapState", 1, &[("cap", p0)]);
+        fx.set_attrs(cap_state, TypeAttrs(TypeAttrs::SANS_IO));
+        let cap_state_clause = fx.bound(capability_trait, &[p0]);
+
+        // 3. `BumpState<T, B: BumpAlloc> { item: T, buf: Vec<T, B> }` (supertrait `BumpAlloc: Allocator`)
+        let bump_state = fx.strukt("BumpState", 2, &[("item", p0), ("buf", vec_t_b)]);
+        fx.set_attrs(bump_state, TypeAttrs(TypeAttrs::SANS_IO));
+        let bump_state_clause = fx.bound(bump_alloc_trait, &[p1]);
+
+        // 4. `CyclicOk<T: CycA> { val: T }` (terminates cleanly, mask == 0)
+        let cyclic_ok = fx.strukt("CyclicOk", 1, &[("val", p0)]);
+        fx.set_attrs(cyclic_ok, TypeAttrs(TypeAttrs::SANS_IO));
+        let cyclic_clause = fx.bound(cyc_a, &[p0]);
+
+        fx.finish();
+
+        let resp_clauses = [resp_alloc_clause];
+        let cap_clauses = [cap_state_clause];
+        let bump_clauses = [bump_state_clause];
+        let cyclic_clauses = [cyclic_clause];
+        let adt_preds: [(ItemKey, &[PClause]); 4] = [
+            (resp_alloc, &resp_clauses),
+            (cap_state, &cap_clauses),
+            (bump_state, &bump_clauses),
+            (cyclic_ok, &cyclic_clauses),
+        ];
+        let world = PredWorld { inner: &fx, adt_preds: &adt_preds };
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. `Allocator` predicate on `Param(0)` -> mask == 0b01 -> catches `records.buf.alloc`.
+        assert_eq!(capability_param_mask(&world, resp_alloc, &[allocator_trait], alloc), Ok(1u64 << 0));
+        let f_resp = check_adt_generic_capability_params(&world, resp_alloc, 0, &[allocator_trait], alloc);
+        assert!(f_resp.is_ok());
+        if let Ok(findings) = f_resp {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert_eq!(
+                findings[0].path.as_slice(),
+                &[Name::of("records"), Name::of("buf"), Name::of("alloc")]
+            );
+        }
+
+        // 2. `TypeAttrs::CAPABILITY` on trait needs no explicit `capability_traits` entry.
+        assert_eq!(capability_param_mask(&world, cap_state, &[], alloc), Ok(1u64 << 0));
+        let f_cap = check_adt_generic_capability_params(&world, cap_state, 0, &[], alloc);
+        assert!(f_cap.is_ok());
+        if let Ok(findings) = f_cap {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert_eq!(findings[0].field, Name::of("cap"));
+        }
+
+        // 3. Supertrait `BumpAlloc: Allocator` on `Param(1)` -> mask == 0b10 -> catches `buf.buf.alloc`, ignores `item: T`.
+        assert_eq!(capability_param_mask(&world, bump_state, &[allocator_trait], alloc), Ok(1u64 << 1));
+        let f_bump = check_adt_generic_capability_params(&world, bump_state, 0, &[allocator_trait], alloc);
+        assert!(f_bump.is_ok());
+        if let Ok(findings) = f_bump {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(1));
+            assert_eq!(findings[0].field, Name::of("buf"));
+            assert_eq!(
+                findings[0].path.as_slice(),
+                &[Name::of("buf"), Name::of("buf"), Name::of("alloc")]
+            );
+        }
+
+        // 4. Cyclic non-capability supertraits terminate cleanly with zero findings.
+        assert_eq!(capability_param_mask(&world, cyclic_ok, &[allocator_trait], alloc), Ok(0));
+        let f_cyc = check_adt_generic_capability_params(&world, cyclic_ok, 0, &[allocator_trait], alloc);
+        assert!(f_cyc.is_ok());
+        if let Ok(findings) = f_cyc {
+            assert!(findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn fork_safe_closure_allows_plain_data_and_frame_vec() {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let u32_ = fx.u32();
+        let usize_ = fx.usize();
+        let p0 = fx.param(0);
+        let ptr_p0 = fx.ty(PNode::Ptr(crate::ids::Mutbl::Mut, p0));
+
+        // Unmanaged `FrameVec<T> { ptr: *mut T, len: u32, cap: u32 }` (no allocator capability).
+        let frame_vec = fx.strukt("FrameVec", 1, &[("ptr", ptr_p0), ("len", u32_), ("cap", u32_)]);
+        let frame_vec_u8 = fx.adt(frame_vec, &[u8_]);
+
+        // `[u8; 32]` fixed byte array.
+        let len_32 = fx.ty(PNode::ConstValue { ty: usize_, bits: 32 });
+        let bytes_32 = fx.ty(PNode::Array(u8_, len_32));
+
+        // A `#[blaze::capability]` type referenced only behind a `fn(&Mutex) -> u32` pointer.
+        let mutex_cap = fx.strukt("Mutex", 0, &[("state", u32_)]);
+        fx.set_attrs(mutex_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let mutex_ty = fx.adt(mutex_cap, &[]);
+        let ref_mutex = fx.r(crate::ids::Mutbl::Not, mutex_ty);
+        let fn_sig = fx.list(&[ref_mutex, u32_]);
+        let fn_ptr = fx.ty(PNode::FnPtr(
+            fn_sig,
+            crate::ids::FnPtrHeader {
+                safety: crate::ids::Safety::Safe,
+                abi: crate::ids::Abi::Rust,
+                c_variadic: false,
+            },
+        ));
+
+        // Closure environment ADT without `#![blaze::sans_io]`: captures plain data + `FrameVec<u8>`.
+        let plain_closure = fx.strukt(
+            "ZygotePlainClosure",
+            0,
+            &[("worker_id", u32_), ("seed", bytes_32), ("buf", frame_vec_u8), ("hook", fn_ptr)],
+        );
+        fx.finish();
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let res = check_fork_safe_closure(&fx, plain_closure, 0, alloc);
+        assert!(res.is_ok());
+        if let Ok(findings) = res {
+            assert!(findings.is_empty());
+        }
+
+        // Verify `_in` helper records `Question::Attrs` and `Question::Adt` on `Reads`.
+        let mut reads = Reads::new_in(&fx, alloc);
+        let in_res = check_fork_safe_closure_in(&mut reads, plain_closure, 0, alloc);
+        assert!(in_res.is_ok());
+        if let Ok(findings) = in_res {
+            assert!(findings.is_empty());
+        }
+        let (read_list, _) = reads.finish(alloc);
+        assert!(read_list.holds(&crate::world::Question::Attrs(plain_closure)));
+        assert!(read_list.holds(&crate::world::Question::Adt(plain_closure)));
+    }
+
+    #[test]
+    fn fork_safe_closure_rejects_direct_transitive_borrowed_and_generic_capabilities() {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let u32_ = fx.u32();
+        let usize_ = fx.usize();
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let ptr_p0 = fx.ty(PNode::Ptr(crate::ids::Mutbl::Mut, p0));
+
+        // `#[blaze::capability]` OS/sync/IO authorities.
+        let mutex_cap = fx.strukt("Mutex", 0, &[("state", u32_)]);
+        fx.set_attrs(mutex_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let mutex_ty = fx.adt(mutex_cap, &[]);
+
+        let io_cap = fx.strukt("Io", 0, &[("ring_fd", u32_)]);
+        fx.set_attrs(io_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let io_ty = fx.adt(io_cap, &[]);
+
+        let fs_cap = fx.strukt("Fs", 0, &[("dir_fd", u32_)]);
+        fx.set_attrs(fs_cap, TypeAttrs(TypeAttrs::CAPABILITY));
+        let fs_ty = fx.adt(fs_cap, &[]);
+
+        // Transitive chain: `DriverCtx { storage: Storage }` -> `Storage { fs: Fs }`.
+        let storage = fx.strukt("Storage", 0, &[("fs", fs_ty)]);
+        let storage_ty = fx.adt(storage, &[]);
+        let driver_ctx = fx.strukt("DriverCtx", 0, &[("storage", storage_ty)]);
+        let driver_ctx_ty = fx.adt(driver_ctx, &[]);
+
+        // Generic container `Vec<T, A>` -> `RawBuf<T, A>` -> `alloc: A`.
+        let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
+        let raw_buf_t_a = fx.adt(raw_buf, &[p0, p1]);
+        let vec_adt = fx.strukt("Vec", 2, &[("buf", raw_buf_t_a), ("len", usize_)]);
+        let vec_u8_a = fx.adt(vec_adt, &[u8_, p0]);
+
+        let ref_io = fx.r(crate::ids::Mutbl::Not, io_ty);
+        let mut_ref_fs = fx.r(crate::ids::Mutbl::Mut, fs_ty);
+
+        // 1. Direct `Mutex` capture (NOTE: closure ADT has NO `TypeAttrs::SANS_IO`!).
+        let direct_closure = fx.strukt("DirectMutexClosure", 0, &[("id", u32_), ("lock", mutex_ty)]);
+
+        // 2. Transitive `Fs` capture through `driver.storage.fs`.
+        let transitive_closure = fx.strukt("TransitiveFsClosure", 0, &[("driver", driver_ctx_ty)]);
+
+        // 3. Borrowed `&Io` and `&mut Fs` captures.
+        let borrowed_closure =
+            fx.strukt("BorrowedCapsClosure", 0, &[("io", ref_io), ("fs", mut_ref_fs)]);
+
+        // 4. Generic capability parameter `A` captured transitively via `Vec<u8, A>`.
+        let generic_closure = fx.strukt("GenericAllocClosure", 1, &[("records", vec_u8_a)]);
+
+        // 5. Callable struct that is itself marked `#[blaze::capability]`.
+        let cap_callable = fx.strukt("CapCallable", 0, &[("fd", u32_)]);
+        fx.set_attrs(cap_callable, TypeAttrs(TypeAttrs::CAPABILITY));
+
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Confirm `check_adt_capabilities_strict` skips non-`sans_io` closure ADTs, while
+        // `check_fork_safe_closure` enforces `NoCapability` unconditionally.
+        let strict_non_sans_io = check_adt_capabilities_strict(&fx, direct_closure, 0, alloc);
+        assert!(strict_non_sans_io.is_ok());
+        if let Ok(findings) = strict_non_sans_io {
+            assert!(findings.is_empty());
+        }
+
+        // 1. Direct `Mutex` capture rejected with exact path `["lock"]`.
+        let r_direct = check_fork_safe_closure(&fx, direct_closure, 0, alloc);
+        assert!(r_direct.is_ok());
+        if let Ok(findings) = r_direct {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].adt, direct_closure);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(mutex_cap));
+            assert_eq!(findings[0].field, Name::of("lock"));
+            assert_eq!(findings[0].via_adt, None);
+            assert!(!findings[0].borrowed);
+            assert_eq!(findings[0].path.as_slice(), &[Name::of("lock")]);
+        }
+
+        // 2. Transitive `Fs` capture rejected with exact path `["driver", "storage", "fs"]`.
+        let r_trans = check_fork_safe_closure(&fx, transitive_closure, 0, alloc);
+        assert!(r_trans.is_ok());
+        if let Ok(findings) = r_trans {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].adt, transitive_closure);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(fs_cap));
+            assert_eq!(findings[0].field, Name::of("driver"));
+            assert_eq!(findings[0].via_adt, Some(driver_ctx));
+            assert!(!findings[0].borrowed);
+            assert_eq!(
+                findings[0].path.as_slice(),
+                &[Name::of("driver"), Name::of("storage"), Name::of("fs")]
+            );
+        }
+
+        // 3. Borrowed `&Io` and `&mut Fs` captures both rejected with `borrowed == true`.
+        let r_borrowed = check_fork_safe_closure(&fx, borrowed_closure, 0, alloc);
+        assert!(r_borrowed.is_ok());
+        if let Ok(findings) = r_borrowed {
+            assert_eq!(findings.len(), 2);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(io_cap));
+            assert_eq!(findings[0].field, Name::of("io"));
+            assert!(findings[0].borrowed);
+            assert_eq!(findings[0].path.as_slice(), &[Name::of("io")]);
+
+            assert_eq!(findings[1].kind, CapabilityFindingKind::ConcreteCapability(fs_cap));
+            assert_eq!(findings[1].field, Name::of("fs"));
+            assert!(findings[1].borrowed);
+            assert_eq!(findings[1].path.as_slice(), &[Name::of("fs")]);
+        }
+
+        // 4. Generic capability param `A` inside `Vec<u8, A>` rejected with exact path `["records", "buf", "alloc"]`.
+        let r_generic = check_fork_safe_closure(&fx, generic_closure, 1u64 << 0, alloc);
+        assert!(r_generic.is_ok());
+        if let Ok(findings) = r_generic {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::GenericCapabilityParam(0));
+            assert_eq!(findings[0].field, Name::of("records"));
+            assert_eq!(findings[0].via_adt, Some(vec_adt));
+            assert!(!findings[0].borrowed);
+            assert_eq!(
+                findings[0].path.as_slice(),
+                &[Name::of("records"), Name::of("buf"), Name::of("alloc")]
+            );
+        }
+
+        // 5. Callable ADT that is itself `#[blaze::capability]` is rejected directly.
+        let r_cap_self = check_fork_safe_closure(&fx, cap_callable, 0, alloc);
+        assert!(r_cap_self.is_ok());
+        if let Ok(findings) = r_cap_self {
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].adt, cap_callable);
+            assert_eq!(findings[0].kind, CapabilityFindingKind::ConcreteCapability(cap_callable));
+            assert_eq!(findings[0].field, Name::of("self"));
+            assert!(!findings[0].borrowed);
+        }
+    }
+
+    #[test]
+    fn check_pre_exec_body_enforces_async_signal_safety() {
+        let owner = ItemKey(303);
+
+        // Pure, panicking, and diverging bodies with zero coarse syscall domains pass.
+        for effects in [
+            EffectSet::PURE,
+            EffectSet::PANIC,
+            EffectSet::DIVERGE,
+            EffectSet::PANIC.union(EffectSet::DIVERGE),
+        ] {
+            assert_eq!(check_pre_exec_body(owner, effects, SyscallSet::EMPTY), Ok(()));
+            assert_eq!(check_pre_exec_body(owner, effects, SyscallSet::ASYNC_SIGNAL_SAFE), Ok(()));
+        }
+
+        // Allocating bodies are rejected (`AllocNotSignalSafe`).
+        assert_eq!(
+            check_pre_exec_body(owner, EffectSet::ALLOC, SyscallSet::EMPTY),
+            Err(PreExecBodyFinding { owner, error: AsyncSignalSafetyError::AllocNotSignalSafe })
+        );
+        assert_eq!(
+            check_pre_exec_body(owner, EffectSet::ALLOC.union(EffectSet::DIVERGE), SyscallSet::EMPTY),
+            Err(PreExecBodyFinding { owner, error: AsyncSignalSafetyError::AllocNotSignalSafe })
+        );
+
+        // Blocking bodies are rejected (`BlockNotSignalSafe`).
+        assert_eq!(
+            check_pre_exec_body(owner, EffectSet::BLOCK, SyscallSet::EMPTY),
+            Err(PreExecBodyFinding { owner, error: AsyncSignalSafetyError::BlockNotSignalSafe })
+        );
+
+        // Suspending bodies are rejected (`SuspendNotSignalSafe`).
+        assert_eq!(
+            check_pre_exec_body(owner, EffectSet::SUSPEND, SyscallSet::EMPTY),
+            Err(PreExecBodyFinding { owner, error: AsyncSignalSafetyError::SuspendNotSignalSafe })
+        );
+
+        // Disallowed coarse syscall domains are rejected with exact disallowed mask.
+        for domain in ALL_DOMAINS {
+            let disallowed = domain.difference(SyscallSet::ASYNC_SIGNAL_SAFE);
+            assert_eq!(
+                check_pre_exec_body(owner, EffectSet::PURE, domain),
+                Err(PreExecBodyFinding {
+                    owner,
+                    error: AsyncSignalSafetyError::DisallowedSyscalls { disallowed },
+                })
+            );
+        }
     }
 }

@@ -239,6 +239,7 @@ fn cxx_throw_is_caught_inside_the_native_code() {
         exports: &[],
         inits: &[],
         symbol_names: &[],
+        producer: None,
     };
     let status = export_and_run(&program, &dir);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -350,6 +351,7 @@ fn run_callback_program(name: &str, without_rows: bool) -> ExitStatus {
         exports: &exports,
         inits: &[],
         symbol_names: &[],
+        producer: None,
     };
     let status = export_and_run(&program, &dir);
     std::fs::remove_dir_all(&dir).unwrap();

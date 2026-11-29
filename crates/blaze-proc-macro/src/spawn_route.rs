@@ -18,10 +18,11 @@ use blaze_build_script::c_tasks_probe;
 use blaze_build_script::facts::{self, Fact};
 use blaze_build_script::key::CMode;
 use blaze_build_script::probe;
+use blaze_format::cursor::{self, Put as _};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_spawn::{Files, Input, MACHINE_V1, NoSandbox, Personality, SpawnAnswer, SpawnRefused, SpawnRequest, Status, Tool, Written};
-use blaze_wasi::Stop;
+use crate::vfs::Stop;
 
 use blaze_expand::seen::SeenRoot;
 
@@ -47,57 +48,37 @@ pub(crate) struct Decoded {
 /// key, value) each, cwd (u8 has, string, empty without), stdin, stdout mode u8, stderr mode u8;
 /// numbers u32 LE, strings length-first.
 pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
-    struct Cursor<'b> {
-        bytes: &'b [u8],
-        at: usize,
-    }
-    impl<'b> Cursor<'b> {
-        fn take(&mut self, n: usize) -> Result<&'b [u8], Malformed> {
-            let at = self.at;
-            let end = at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(Malformed::EndsAt(at))?;
-            self.at = end;
-            Ok(&self.bytes[at..end])
-        }
-        fn u32(&mut self) -> Result<u32, Malformed> {
-            let b = self.take(4)?;
-            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }
-        fn u8(&mut self) -> Result<u8, Malformed> {
-            Ok(self.take(1)?[0])
-        }
-        fn string(&mut self) -> Result<&'b [u8], Malformed> {
-            let len = self.u32()? as usize;
-            self.take(len)
-        }
-        fn text(&mut self, what: &'static str) -> Result<String, Malformed> {
-            let bytes = self.string()?;
-            String::from_utf8(bytes.to_vec()).map_err(|_| Malformed::NotUtf8(what))
-        }
-    }
-    let mut c = Cursor { bytes, at: 0 };
-    let argc = c.u32()?;
+    let ends = |err: cursor::Error| Malformed::EndsAt(err.at);
+    let text = |r: &mut cursor::Reader<'_>, what: &'static str| -> Result<String, Malformed> {
+        r.str_u32().map(str::to_owned).map_err(|err| match err.wanted {
+            cursor::Wanted::Utf8 { .. } => Malformed::NotUtf8(what),
+            _ => Malformed::EndsAt(err.at),
+        })
+    };
+    let mut r = cursor::Reader::new(bytes);
+    let argc = r.u32().map_err(ends)?;
     if argc > 1 << 16 {
         return Err(Malformed::Arguments(argc));
     }
     let mut argv = Vec::new();
     for _ in 0..argc {
-        argv.push(c.text("an argument")?);
+        argv.push(text(&mut r, "an argument")?);
     }
-    let env_clear = c.u8()? != 0;
+    let env_clear = r.u8().map_err(ends)? != 0;
     let mut env_ops = Vec::new();
     // Each operation takes at least nine bytes, so a count past the request's length ends at
     // its end (`EndsAt`) rather than growing the list without bound.
-    for _ in 0..c.u32()? {
-        let set = c.u8()? != 0;
-        let name = c.text("an environment name")?;
-        let value = c.text("an environment value")?;
+    for _ in 0..r.u32().map_err(ends)? {
+        let set = r.u8().map_err(ends)? != 0;
+        let name = text(&mut r, "an environment name")?;
+        let value = text(&mut r, "an environment value")?;
         env_ops.push((set, name, value));
     }
-    let has_cwd = c.u8()? != 0;
-    let cwd = c.text("the folder")?;
-    let stdin = c.string()?.to_vec();
-    let modes = c.take(2)?;
-    Ok(Decoded { argv, env_clear, env_ops, cwd: has_cwd.then_some(cwd), stdin, modes: [modes[0], modes[1]] })
+    let has_cwd = r.u8().map_err(ends)? != 0;
+    let cwd = text(&mut r, "the folder")?;
+    let stdin = r.bytes_u32().map_err(ends)?.to_vec();
+    let &modes = r.array::<2>().map_err(ends)?;
+    Ok(Decoded { argv, env_clear, env_ops, cwd: has_cwd.then_some(cwd), stdin, modes })
 }
 
 /// The child's environment by std's `Command` semantics: the script's own unless `env_clear`,
@@ -444,9 +425,8 @@ pub(crate) fn file_digest(bytes: &[u8]) -> ContentId {
 pub(crate) fn tree_digest(files: &[(String, Vec<u8>)]) -> ContentId {
     let mut bytes = Vec::with_capacity(files.len() * 48);
     for (path, file) in files {
-        bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(path.as_bytes());
-        bytes.extend_from_slice(&file_digest(file).0);
+        bytes.put_bytes_u32(path.as_bytes());
+        bytes.put_bytes(&file_digest(file).0);
     }
     ContentId::of(blaze_spawn::digest::TREE_DOMAIN, &bytes)
 }
@@ -606,11 +586,9 @@ impl ScriptSandbox {
     /// The reply the shim reads: code i32 LE, then stdout and stderr each u32 length-first.
     pub(crate) fn set_reply(&mut self, code: i32, stdout: &[u8], stderr: &[u8]) {
         self.reply.clear();
-        self.reply.extend_from_slice(&code.to_le_bytes());
-        for bytes in [stdout, stderr] {
-            self.reply.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            self.reply.extend_from_slice(bytes);
-        }
+        self.reply.put_i32(code);
+        self.reply.put_bytes_u32(stdout);
+        self.reply.put_bytes_u32(stderr);
     }
 
     fn stderr_push(&mut self, bytes: &[u8]) {

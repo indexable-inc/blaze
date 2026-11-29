@@ -1,15 +1,15 @@
-//! Zero-pre-zeroing byte output cursor over a [`Vec<u8, A>`]'s initialized prefix and
-//! uninitialized spare capacity.
+//! Zero-`unsafe` byte output cursor over a [`Vec<u8, A>`], reverse bitstream reader
+//! ([`RevBitCursor`], [`RevBitSlack8`]), slice writer ([`SliceWriter`]), and SWAR
+//! [`common_prefix_len`].
 //!
 //! Designed for high-throughput compression/decompression (`bstd::zstd`, `bstd::lz4`,
-//! `bstd::snappy`) and serializers: callers get safe, register-resident writes, 16-byte wild
-//! literal copies, and LZ77 overlapping match copies directly into spare capacity without ever
-//! paying a pre-zeroing pass (`memset(0)`) over the output buffer.
+//! `bstd::snappy`) and serializers using safe slice operations (`split_first_chunk`,
+//! `split_first_chunk_mut`, `split_last_chunk`, `split_at_mut_checked`, `from_le_bytes`,
+//! `copy_from_slice`) with zero `unsafe` blocks.
+
+#![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
-use core::marker::PhantomData;
-use core::ptr;
-use core::slice;
 
 use crate::{AllocFailure, Int, Vec};
 
@@ -44,133 +44,92 @@ pub enum SeqLeafResult {
     BadOffset,
 }
 
-/// A register-cached, zero-pre-zeroing append cursor over a [`Vec<u8, A>`].
-///
-/// Maintains `0..self.len` as initialized bytes within `self.base` (`self.len <= self.cap <=
-/// self.vec.capacity()`) and `self.len..self.cap` as valid allocated spare capacity belonging to
-/// `self.vec`. On [`Drop`] (and [`Self::finish`]), `self.vec.set_len(self.len)` commits the
-/// initialized prefix.
+/// A safe, zero-pre-zeroing append cursor over a [`Vec<u8, A>`].
 pub struct ByteCursor<'a, A: Allocator> {
     vec: &'a mut Vec<u8, A>,
-    base: *mut u8,
-    len: usize,
-    cap: usize,
 }
 
 impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// Open a [`ByteCursor`] appending at the current end of `vec`.
     #[inline]
     pub fn new(vec: &'a mut Vec<u8, A>) -> Self {
-        let base = vec.as_mut_ptr();
-        let len = vec.len();
-        let cap = vec.capacity();
-        Self { vec, base, len, cap }
+        Self { vec }
     }
 
     /// Number of initialized bytes currently in the underlying vector.
     #[inline(always)]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.vec.len()
     }
 
     /// Returns `true` when zero bytes have been written.
     #[inline(always)]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.vec.is_empty()
     }
 
     /// Total allocated capacity of the underlying vector in bytes.
     #[inline(always)]
     #[must_use]
     pub const fn cap(&self) -> usize {
-        self.cap
+        self.vec.capacity()
     }
 
     /// Allocated spare bytes remaining before a reallocation is required.
     #[inline(always)]
     #[must_use]
     pub const fn spare(&self) -> usize {
-        self.cap - self.len
+        self.vec.capacity() - self.vec.len()
     }
 
     /// Borrow the initialized prefix `0..self.len`.
     #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `0..self.len` is initialized inside `self.base` (cursor invariant).
-        unsafe { slice::from_raw_parts(self.base, self.len) }
+        self.vec.as_slice()
     }
 
     /// Ensure at least `additional` spare bytes are available without zeroing them.
     #[inline(always)]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
-        if additional <= self.cap - self.len {
-            return Ok(());
-        }
-        self.reserve_cold(additional)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reserve_cold(&mut self, additional: usize) -> Result<(), AllocFailure> {
-        // SAFETY: `0..self.len` is initialized and `self.len <= self.vec.capacity()`.
-        unsafe { self.vec.set_len(self.len) };
-        self.vec.try_reserve(additional)?;
-        self.base = self.vec.as_mut_ptr();
-        self.cap = self.vec.capacity();
-        Ok(())
+        self.vec.try_reserve(additional)
     }
 
     /// Append a single byte if at least 1 spare byte is available. Returns `false` if out of room.
     #[inline(always)]
     pub fn push_within_cap(&mut self, byte: u8) -> bool {
-        if self.len >= self.cap {
+        if self.vec.len() >= self.vec.capacity() {
             return false;
         }
-        // SAFETY: `self.len < self.cap`, so `self.base.add(self.len)` is valid spare capacity.
-        unsafe { ptr::write(self.base.add(self.len), byte) };
-        self.len += 1;
+        self.vec.push(byte);
         true
     }
 
     /// Append a single byte, reserving capacity if needed.
     #[inline(always)]
     pub fn try_push(&mut self, byte: u8) -> Result<(), AllocFailure> {
-        self.try_reserve(1)?;
-        // SAFETY: `try_reserve(1)` guarantees `self.len < self.cap`.
-        unsafe { ptr::write(self.base.add(self.len), byte) };
-        self.len += 1;
-        Ok(())
+        self.vec.try_push(byte).map_err(|r| r.why)
     }
 
     /// Append `bytes` if enough spare capacity is already reserved. Returns `false` otherwise.
     #[inline(always)]
     pub fn write_array_within_cap<const N: usize>(&mut self, bytes: [u8; N]) -> bool {
-        if N > self.cap - self.len {
+        if N > self.spare() {
             return false;
         }
-        // SAFETY: `N <= self.cap - self.len`, so `self.base.add(self.len)` has `N` writable bytes
-        // non-overlapping with the stack array `bytes`.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(self.len), N) };
-        self.len += N;
+        self.vec.extend_from_slice(&bytes);
         true
     }
 
     /// Append all bytes of `src`, reserving capacity if needed.
     #[inline(always)]
     pub fn try_write_slice(&mut self, src: &[u8]) -> Result<(), AllocFailure> {
-        let n = src.len();
-        if n == 0 {
+        if src.is_empty() {
             return Ok(());
         }
-        self.try_reserve(n)?;
-        // SAFETY: `try_reserve(n)` guarantees `n <= self.cap - self.len`; `src` is an immutable
-        // borrow distinct from `self.vec`'s exclusive buffer.
-        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(self.len), n) };
-        self.len += n;
-        Ok(())
+        self.vec.try_extend_from_slice(src)
     }
 
     /// Append `count` copies of `byte` directly into spare capacity, reserving if needed.
@@ -179,166 +138,71 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if count == 0 {
             return Ok(());
         }
-        self.try_reserve(count)?;
-        // SAFETY: `try_reserve(count)` guarantees `count <= self.cap - self.len`.
-        unsafe { ptr::write_bytes(self.base.add(self.len), byte, count) };
-        self.len += count;
+        self.vec.try_reserve(count)?;
+        let pat = [byte; 64];
+        let mut rem = count;
+        while rem > 0 {
+            let chunk = rem.min(pat.len());
+            if let Some(src) = pat.get(..chunk) {
+                self.vec.extend_from_slice(src);
+            }
+            rem -= chunk;
+        }
         Ok(())
     }
 
-    /// Copy `lit_len` bytes from `literals[lit_pos..]` into spare capacity using 16-byte / 32-byte
-    /// wild copies when spare and source slack allow. Returns `false` if `literals` or spare
-    /// capacity is insufficient.
+    /// Copy `lit_len` bytes from `literals[lit_pos..]` into spare capacity.
+    /// Returns `false` if `literals` or spare capacity is insufficient.
     #[inline(always)]
     pub fn write_lits_wild(&mut self, literals: &[u8], lit_pos: usize, lit_len: usize) -> bool {
         if lit_len == 0 {
             return true;
         }
-        let spare = self.cap - self.len;
-        let Some(src_rem) = literals.len().checked_sub(lit_pos) else {
+        let Some(end) = lit_pos.checked_add(lit_len) else {
             return false;
         };
-        if lit_len <= 16 && src_rem >= 16 && spare >= 16 {
-            // SAFETY: `lit_pos + 16 <= literals.len()` and `self.len + 16 <= self.cap`; the 16
-            // bytes written include `0..lit_len` (committed) and `lit_len..16` (harmless spare).
-            unsafe {
-                ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), self.base.add(self.len), 16);
-            }
-            self.len += lit_len;
-            return true;
-        }
-        if lit_len <= 32 && src_rem >= 32 && spare >= 32 {
-            // SAFETY: `lit_pos + 32 <= literals.len()` and `self.len + 32 <= self.cap`.
-            unsafe {
-                ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), self.base.add(self.len), 32);
-            }
-            self.len += lit_len;
-            return true;
-        }
-        if lit_len > src_rem || lit_len > spare {
+        let Some(src) = literals.get(lit_pos..end) else {
+            return false;
+        };
+        if lit_len > self.spare() {
             return false;
         }
-        // SAFETY: `lit_pos + lit_len <= literals.len()` and `self.len + lit_len <= self.cap`.
-        unsafe {
-            ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), self.base.add(self.len), lit_len);
-        }
-        self.len += lit_len;
+        self.vec.extend_from_slice(src);
         true
     }
 
     /// Copy an LZ77 back-reference of `match_len` bytes from `self.len - offset` into spare
     /// capacity (`self.len..self.len + match_len`).
     ///
-    /// Uses a single-branch 16-byte unconditional wildcopy loop when `offset >= 16` and at least
-    /// `match_len + 16` spare bytes exist, NEON `memset` for `offset == 1`, and exponential
-    /// doubling for overlapping short offsets. Returns `false` if `offset == 0`,
-    /// `offset > self.len`, or `match_len > self.spare()`.
+    /// Returns `false` if `offset == 0`, `offset > self.len`, or `match_len > self.spare()`.
     #[inline(always)]
     pub fn copy_match_within_cap(&mut self, offset: usize, match_len: usize) -> bool {
-        if offset == 0 || offset > self.len {
+        if offset == 0 || offset > self.vec.len() {
             return false;
         }
-        let spare = self.cap - self.len;
-        if match_len > spare {
+        if match_len > self.spare() {
             return false;
         }
-        if match_len == 0 {
-            return true;
-        }
-
-        // Fast path: `offset >= 16` with >= 16 bytes wildcopy slack -> single-branch 16-byte loop.
-        if offset >= 16 && spare.saturating_sub(match_len) >= 16 {
-            // SAFETY:
-            // - `offset <= self.len` so `src` is inside initialized `0..self.len`.
-            // - `dst - src == offset >= 16`, so every 16-byte chunk at `(src + k, dst + k)` is
-            //   strictly non-overlapping and reads only initialized bytes (`src + k + 16 <= dst + k`).
-            // - For any `match_len >= 1`, the final 16-byte write ends at `<= dst + match_len + 15
-            //   < self.base + self.cap` because `spare >= match_len + 16`.
-            unsafe {
-                let mut src = self.base.add(self.len - offset);
-                let mut dst = self.base.add(self.len);
-                ptr::copy_nonoverlapping(src, dst, 16);
-                if match_len > 16 {
-                    let end = dst.add(match_len);
-                    src = src.add(16);
-                    dst = dst.add(16);
-                    while dst < end {
-                        ptr::copy_nonoverlapping(src, dst, 16);
-                        src = src.add(16);
-                        dst = dst.add(16);
-                    }
-                }
-            }
-            self.len += match_len;
-            return true;
-        }
-
-        if offset >= 8 && match_len <= 16 && spare >= 16 {
-            // SAFETY: `offset >= 8` makes the first 8-byte copy non-overlapping, and after it
-            // `dst + 0..8` is initialized, making the second 8-byte copy (`src + 8..16 <= dst + 8`)
-            // non-overlapping and reading only initialized bytes; `self.len + 16 <= self.cap`.
-            unsafe {
-                let src = self.base.add(self.len - offset);
-                let dst = self.base.add(self.len);
-                ptr::copy_nonoverlapping(src, dst, 8);
-                if match_len > 8 {
-                    ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
-                }
-            }
-            self.len += match_len;
-            return true;
-        }
-
-        self.copy_match_cold(offset, match_len);
+        copy_match_safe(self.vec, offset, match_len);
         true
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn copy_match_cold(&mut self, offset: usize, match_len: usize) {
-        // SAFETY: Caller verified `1 <= offset <= self.len` and `match_len <= self.cap - self.len`.
-        unsafe {
-            let src = self.base.add(self.len - offset);
-            let dst = self.base.add(self.len);
-            if offset == 1 {
-                let byte = *src;
-                ptr::write_bytes(dst, byte, match_len);
-            } else if offset >= match_len {
-                ptr::copy_nonoverlapping(src, dst, match_len);
-            } else {
-                ptr::copy_nonoverlapping(src, dst, offset);
-                let mut copied = offset;
-                while copied < match_len {
-                    let chunk = copied.min(match_len - copied);
-                    ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
-                    copied += chunk;
-                }
-            }
-        }
-        self.len += match_len;
     }
 
     /// Write an 8-byte little-endian word into spare capacity and advance `self.len` by `adv`
-    /// (`adv <= 8`). Enables branchless single-store bitstream flushes (`adv = bits >> 3`).
-    /// Returns `false` if `adv > 8` or fewer than 8 spare bytes remain.
+    /// (`adv <= 8`). Returns `false` if `adv > 8` or fewer than 8 spare bytes remain.
     #[inline(always)]
     pub fn write_u64_le_adv(&mut self, word: u64, adv: usize) -> bool {
-        if adv > 8 || self.cap - self.len < 8 {
+        if adv > 8 || self.spare() < 8 {
             return false;
         }
-        // SAFETY: `self.len + 8 <= self.cap`, so `self.base.add(self.len)` has 8 writable spare
-        // bytes; advancing by `adv <= 8` commits the `adv` filled bytes into `0..self.len`.
-        unsafe {
-            ptr::write_unaligned(self.base.add(self.len).cast::<u64>(), word.to_le());
-        }
-        self.len += adv;
+        let bytes = word.to_le_bytes();
+        let Some(chunk) = bytes.get(..adv) else {
+            return false;
+        };
+        self.vec.extend_from_slice(chunk);
         true
     }
 
-    /// Fused Zstandard sequence execution (`literals` + `match`) in a single bounds check:
-    /// uses 128-bit NEON wildcopy for both literals (`<= 16` single copy or `> 16` 16B loop) and
-    /// matches (`offset >= 16` single copy or `> 16` 16B loop) without bouncing through separate
-    /// bounds checks.
+    /// Fused Zstandard sequence execution (`literals` + `match`) in a single bounds check.
     ///
     /// Returns `true` on success, `false` if bounds/capacity are violated.
     #[inline(always)]
@@ -350,68 +214,37 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         offset: usize,
         match_len: usize,
     ) -> bool {
-        let Some(src_rem) = literals.len().checked_sub(lit_pos) else {
+        let Some(lit_end) = lit_pos.checked_add(lit_len) else {
             return false;
         };
-        if lit_len > src_rem {
+        let Some(src_lits) = literals.get(lit_pos..lit_end) else {
             return false;
-        }
+        };
         let Some(seq_out) = lit_len.checked_add(match_len) else {
             return false;
         };
-        let spare = self.cap - self.len;
-        if seq_out > spare {
+        if seq_out > self.spare() {
             return false;
         }
-        let after_lit = self.len + lit_len;
+        let after_lit = self.vec.len() + lit_len;
         if offset == 0 || offset > after_lit {
             return false;
         }
-
-        if lit_len <= 16 && match_len <= 16 && offset >= 16 && spare >= 48 && src_rem >= 16 {
-            // SAFETY:
-            // - `lit_pos + 16 <= literals.len()` (`src_rem >= 16`) and `self.len + 16 <= self.cap`.
-            // - `offset >= 16` and `offset <= after_lit`, so `after_lit - offset` has 16 readable
-            //   initialized bytes strictly non-overlapping with `after_lit`.
-            // - `after_lit + 16 <= self.len + 32 < self.cap` (`spare >= 48`).
-            unsafe {
-                ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), self.base.add(self.len), 16);
-                ptr::copy_nonoverlapping(
-                    self.base.add(after_lit - offset),
-                    self.base.add(after_lit),
-                    16,
-                );
-            }
-            self.len = after_lit + match_len;
-            return true;
+        if !src_lits.is_empty() {
+            self.vec.extend_from_slice(src_lits);
         }
-
-        // Pass fields by value so `&mut self` never escapes into the cold helper (preserves SROA).
-        self.len = exec_seq_general_raw(
-            self.base,
-            self.len,
-            self.cap,
-            literals,
-            lit_pos,
-            lit_len,
-            offset,
-            match_len,
-            src_rem,
-            spare,
-        );
+        copy_match_safe(self.vec, offset, match_len);
         true
     }
 
-    /// Call-free inline fast path for executing one decoded LZ77 sequence inside a zero-call
-    /// fused decoder loop (`decode_exec_leaf`).
+    /// Call-free inline fast path for executing one decoded LZ77 sequence inside a fused decoder
+    /// loop (`decode_exec_leaf`).
     ///
-    /// Executes inline with 16B/32B NEON wildcopies (plus 8B/16B inline copies for `8 <= offset
-    /// < 16` and an inline 16B match wildcopy loop for `match_len > 32`) whenever `lit_len <= 32`,
-    /// `lit_pos <= literals.len().saturating_sub(32)`, `after_lit + match_len <=
-    /// self.cap.saturating_sub(48)`, and `offset <= after_lit`.
-    /// Returns `false` without mutating `self.len` on rare cases (`lit_len > 32`, `offset < 8`,
-    /// `offset < 16 && match_len > 16`, or final 32B literal slack) so the caller can dispatch
-    /// that single sequence out-of-line without placing any `bl` call inside the hot leaf loop.
+    /// Executes whenever `lit_len <= 32`, `lit_pos <= literals.len().saturating_sub(32)`,
+    /// `after_lit + match_len <= self.cap.saturating_sub(48)`, `offset <= after_lit`,
+    /// `offset >= 8`, and `!(offset < 16 && match_len > 16)`.
+    /// Returns `false` without mutating `self.len` on rare cases so the caller can dispatch
+    /// that single sequence out-of-line.
     #[inline(always)]
     pub fn try_exec_seq_leaf(
         &mut self,
@@ -421,108 +254,33 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         offset: usize,
         match_len: usize,
     ) -> bool {
-        let len = self.len;
+        let len = self.vec.len();
+        let cap = self.vec.capacity();
         let after_lit = len.saturating_add(lit_len);
         let next_out = after_lit.saturating_add(match_len);
         if lit_len > 32
             || literals.len() < 32
             || lit_pos > literals.len() - 32
-            || self.cap < 48
-            || next_out > self.cap - 48
+            || cap < 48
+            || next_out > cap - 48
             || offset == 0
             || offset > after_lit
         {
             return false;
         }
-        if (lit_len | match_len) <= 16 && offset >= 16 {
-            // SAFETY:
-            // - `lit_pos + 32 <= literals.len()` and `len + 32 < self.cap`, so 16B literal
-            //   wildcopy stays strictly in bounds and non-overlapping.
-            // - `16 <= offset <= after_lit` and `next_out + 48 <= self.cap`, so 16B match
-            //   wildcopy reads initialized history non-overlapping with `dst` and writes in bounds.
-            unsafe {
-                let ls = literals.as_ptr().add(lit_pos);
-                let ld = self.base.add(len);
-                ptr::write_unaligned(ld.cast::<u128>(), ptr::read_unaligned(ls.cast::<u128>()));
-                let ms = self.base.add(after_lit - offset);
-                let md = self.base.add(after_lit);
-                ptr::write_unaligned(md.cast::<u128>(), ptr::read_unaligned(ms.cast::<u128>()));
-            }
-            self.len = next_out;
-            return true;
+        if offset < 16 && (offset < 8 || match_len > 16) {
+            return false;
         }
-        if offset < 16 {
-            if offset < 8 || match_len > 16 {
-                return false;
-            }
-            // SAFETY:
-            // - `lit_pos + 32 <= literals.len()` and `len + 32 < self.cap`.
-            // - `8 <= offset <= after_lit`, `match_len <= 16`, and `after_lit + 16 < self.cap`,
-            //   so each 8B copy is non-overlapping and reads initialized history.
-            unsafe {
-                let ls = literals.as_ptr().add(lit_pos);
-                let ld = self.base.add(len);
-                ptr::write_unaligned(ld.cast::<u128>(), ptr::read_unaligned(ls.cast::<u128>()));
-                if lit_len > 16 {
-                    ptr::write_unaligned(
-                        ld.add(16).cast::<u128>(),
-                        ptr::read_unaligned(ls.add(16).cast::<u128>()),
-                    );
-                }
-                let ms = self.base.add(after_lit - offset);
-                let md = self.base.add(after_lit);
-                ptr::write_unaligned(md.cast::<u64>(), ptr::read_unaligned(ms.cast::<u64>()));
-                if match_len > 8 {
-                    ptr::write_unaligned(
-                        md.add(8).cast::<u64>(),
-                        ptr::read_unaligned(ms.add(8).cast::<u64>()),
-                    );
-                }
-            }
-            self.len = next_out;
-            return true;
+        let Some(lit_end) = lit_pos.checked_add(lit_len) else {
+            return false;
+        };
+        let Some(src_lits) = literals.get(lit_pos..lit_end) else {
+            return false;
+        };
+        if !src_lits.is_empty() {
+            self.vec.extend_from_slice(src_lits);
         }
-        // SAFETY:
-        // - `lit_pos + 32 <= literals.len()` and `len + 32 < self.cap`, so 1x16B and 2x16B
-        //   wildcopies of literals stay strictly in bounds and non-overlapping.
-        // - `16 <= offset <= after_lit` and `next_out + 48 <= self.cap`, so every 16B match
-        //   wildcopy chunk reads initialized history non-overlapping with `dst` and writes
-        //   strictly inside `self.base..self.base + self.cap`.
-        unsafe {
-            let ls = literals.as_ptr().add(lit_pos);
-            let ld = self.base.add(len);
-            ptr::write_unaligned(ld.cast::<u128>(), ptr::read_unaligned(ls.cast::<u128>()));
-            if lit_len > 16 {
-                ptr::write_unaligned(
-                    ld.add(16).cast::<u128>(),
-                    ptr::read_unaligned(ls.add(16).cast::<u128>()),
-                );
-            }
-
-            let ms = self.base.add(after_lit - offset);
-            let md = self.base.add(after_lit);
-            ptr::write_unaligned(md.cast::<u128>(), ptr::read_unaligned(ms.cast::<u128>()));
-            if match_len > 16 {
-                ptr::write_unaligned(
-                    md.add(16).cast::<u128>(),
-                    ptr::read_unaligned(ms.add(16).cast::<u128>()),
-                );
-                if match_len > 32 {
-                    let mut sp = ms.add(32);
-                    let mut dp = md.add(32);
-                    let end = md.add(match_len);
-                    while dp < end {
-                        ptr::write_unaligned(
-                            dp.cast::<u128>(),
-                            ptr::read_unaligned(sp.cast::<u128>()),
-                        );
-                        sp = sp.add(16);
-                        dp = dp.add(16);
-                    }
-                }
-            }
-        }
-        self.len = next_out;
+        copy_match_safe(self.vec, offset, match_len);
         true
     }
 
@@ -530,10 +288,8 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
     /// sequence execution.
     ///
     /// Verifies literal bounds, `block_out_limit`, capacity slack, and window-clamped `offset`
-    /// bounds once up front, then executes inline using unaligned 128-bit (`u128`) and 64-bit
-    /// (`u64`) wildcopies without placing any out-of-line call in the hot leaf loop.
-    ///
-    /// On any non-[`SeqLeafResult::Done`] outcome, `self.len` is left unchanged.
+    /// bounds once up front, then executes inline. On any non-[`SeqLeafResult::Done`] outcome,
+    /// `self.len` is left unchanged.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn exec_seq_leaf_checked(
@@ -548,7 +304,8 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         win_usize: usize,
         full_window: bool,
     ) -> SeqLeafResult {
-        let len = self.len;
+        let len = self.vec.len();
+        let cap = self.vec.capacity();
         let after_lit = len.saturating_add(lit_len);
         let next_out = after_lit.saturating_add(match_len);
         let max_off = if full_window {
@@ -559,8 +316,8 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         if lit_len > 32
             || literals.len() < 32
             || lit_pos > literals.len() - 32
-            || self.cap < 48
-            || next_out > block_out_limit.min(self.cap - 48)
+            || cap < 48
+            || next_out > block_out_limit.min(cap - 48)
             || offset.wrapping_sub(1) >= max_off
         {
             let Some(lit_end) = lit_pos.checked_add(lit_len) else {
@@ -589,109 +346,24 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
             return SeqLeafResult::Pending;
         }
 
-        if (lit_len | match_len) <= 16 && offset >= 16 {
-            // SAFETY:
-            // - `literals.len() >= 32` and `lit_pos <= literals.len() - 32`, so `lit_pos + 16 <= literals.len()`.
-            // - `self.cap >= 48` and `next_out <= self.cap - 48`, so `after_lit == len + lit_len`,
-            //   `next_out == after_lit + match_len`, `len + 16 < self.cap`, and `after_lit + 16 < self.cap`.
-            // - `16 <= offset <= max_off <= after_lit`, so `after_lit - offset` points to 16 initialized
-            //   bytes strictly before `after_lit`.
-            unsafe {
-                let ls = literals.as_ptr().add(lit_pos);
-                let ld = self.base.add(len);
-                ptr::write_unaligned(ld.cast::<u128>(), ptr::read_unaligned(ls.cast::<u128>()));
-                let ms = self.base.add(after_lit - offset);
-                let md = self.base.add(after_lit);
-                ptr::write_unaligned(md.cast::<u128>(), ptr::read_unaligned(ms.cast::<u128>()));
-            }
-            self.len = next_out;
-            return SeqLeafResult::Done;
+        if offset < 16 && (offset < 8 || match_len > 16) {
+            return SeqLeafResult::Pending;
         }
 
-        if offset < 16 {
-            if offset < 8 || match_len > 16 {
-                return SeqLeafResult::Pending;
-            }
-            // SAFETY:
-            // - `lit_pos + 32 <= literals.len()` and `len + 32 < self.cap`, so up to 2x16B literal
-            //   wildcopies stay strictly in bounds.
-            // - `8 <= offset <= max_off <= after_lit`, `match_len <= 16`, and `after_lit + 16 < self.cap`,
-            //   so the first 8B load reads initialized history before `after_lit`, and after storing
-            //   `md..md + 8` the optional second 8B load at `ms + 8` also reads initialized bytes.
-            unsafe {
-                let ls = literals.as_ptr().add(lit_pos);
-                let ld = self.base.add(len);
-                ptr::write_unaligned(ld.cast::<u128>(), ptr::read_unaligned(ls.cast::<u128>()));
-                if lit_len > 16 {
-                    ptr::write_unaligned(
-                        ld.add(16).cast::<u128>(),
-                        ptr::read_unaligned(ls.add(16).cast::<u128>()),
-                    );
-                }
-                let ms = self.base.add(after_lit - offset);
-                let md = self.base.add(after_lit);
-                ptr::write_unaligned(md.cast::<u64>(), ptr::read_unaligned(ms.cast::<u64>()));
-                if match_len > 8 {
-                    ptr::write_unaligned(
-                        md.add(8).cast::<u64>(),
-                        ptr::read_unaligned(ms.add(8).cast::<u64>()),
-                    );
-                }
-            }
-            self.len = next_out;
-            return SeqLeafResult::Done;
+        let Some(lit_end) = lit_pos.checked_add(lit_len) else {
+            return SeqLeafResult::LitOverflow;
+        };
+        let Some(src_lits) = literals.get(lit_pos..lit_end) else {
+            return SeqLeafResult::LitOverflow;
+        };
+        if !src_lits.is_empty() {
+            self.vec.extend_from_slice(src_lits);
         }
-
-        // SAFETY:
-        // - `lit_pos + 32 <= literals.len()` and `len + 32 < self.cap`, so 1x16B / 2x16B literal
-        //   wildcopies stay strictly in bounds.
-        // - `16 <= offset <= max_off <= after_lit` and `next_out + 48 <= self.cap`, so every 16B
-        //   match wildcopy chunk reads initialized history strictly before its destination (`sp + 16 <= dp`)
-        //   and writes strictly inside `self.base..self.base + self.cap` (`dp + 16 <= base + next_out + 15 < base + cap`).
-        unsafe {
-            let ls = literals.as_ptr().add(lit_pos);
-            let ld = self.base.add(len);
-            ptr::write_unaligned(ld.cast::<u128>(), ptr::read_unaligned(ls.cast::<u128>()));
-            if lit_len > 16 {
-                ptr::write_unaligned(
-                    ld.add(16).cast::<u128>(),
-                    ptr::read_unaligned(ls.add(16).cast::<u128>()),
-                );
-            }
-
-            let ms = self.base.add(after_lit - offset);
-            let md = self.base.add(after_lit);
-            ptr::write_unaligned(md.cast::<u128>(), ptr::read_unaligned(ms.cast::<u128>()));
-            if match_len > 16 {
-                ptr::write_unaligned(
-                    md.add(16).cast::<u128>(),
-                    ptr::read_unaligned(ms.add(16).cast::<u128>()),
-                );
-                if match_len > 32 {
-                    let mut sp = ms.add(32);
-                    let mut dp = md.add(32);
-                    let end = md.add(match_len);
-                    while dp < end {
-                        ptr::write_unaligned(
-                            dp.cast::<u128>(),
-                            ptr::read_unaligned(sp.cast::<u128>()),
-                        );
-                        sp = sp.add(16);
-                        dp = dp.add(16);
-                    }
-                }
-            }
-        }
-        self.len = next_out;
+        copy_match_safe(self.vec, offset, match_len);
         SeqLeafResult::Done
     }
 
-    /// Execute a batch of decoded LZ77 sequences (`&[SeqOp]`) back-to-back in a tight
-    /// register-resident 128-bit NEON wildcopy loop.
-    ///
-    /// Pre-verifies the entire batch's literal and output slack once up front so the 99% hot
-    /// loop runs with zero per-sequence bounds checks, inline 16B/32B NEON literal & match
-    /// wildcopies (never calling `_memcpy`), and a single unsigned offset check.
+    /// Execute a batch of decoded LZ77 sequences (`&[SeqOp]`) back-to-back.
     ///
     /// Returns `false` if any sequence violates `literals`, `self.spare()`, or `offset` bounds.
     #[inline(never)]
@@ -701,217 +373,60 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         lit_pos: &mut usize,
         seqs: &[SeqOp],
     ) -> bool {
-        let base = self.base;
-        let cap = self.cap;
-        let mut len = self.len;
-        let lit_base = literals.as_ptr();
         let lit_total = literals.len();
         let mut lp = *lit_pos;
         if lp > lit_total {
             return false;
         }
 
-        // Verify once whether the entire batch has >= 32B literal slack and >= 48B output slack.
-        // For batches `<= 64`, `sum_lits` and `sum_out` in `u64` cannot overflow (`<= 128 * u32::MAX`).
-        let mut sum_lits_u64: u64 = 0;
-        let mut sum_out_u64: u64 = 0;
-        let fits_fast = seqs.len() <= 64;
-        if fits_fast {
-            for seq in seqs {
-                let ll = u64::from(seq.lit_len);
-                let ml = u64::from(seq.match_len);
-                sum_lits_u64 += ll;
-                sum_out_u64 += ll + ml;
-            }
-        }
-        let (Ok(sum_lits), Ok(sum_out)) =
-            (sum_lits_u64.narrow::<usize>(), sum_out_u64.narrow::<usize>())
-        else {
-            return self.exec_seq_batch_tail(literals, lit_pos, seqs);
-        };
-
-        let lit_slack_ok = fits_fast && lit_total - lp >= sum_lits.saturating_add(32);
-        let out_slack_ok = fits_fast && cap - len >= sum_out.saturating_add(48);
-        if lit_slack_ok && out_slack_ok {
-            for seq in seqs {
-                let lit_len = seq.lit_len.widen_to::<usize>();
-                let match_len = seq.match_len.widen_to::<usize>();
-                let offset = seq.offset.widen_to::<usize>();
-
-                // 1. Copy literals: 1x16B for <= 16, 2x16B for 17..=32, cold helper for > 32.
-                // SAFETY: Batch pre-check guarantees `lp + lit_len + 32 <= lit_total` and
-                // `len + lit_len + 48 <= cap`.
-                unsafe {
-                    let s = lit_base.add(lp);
-                    let d = base.add(len);
-                    ptr::copy_nonoverlapping(s, d, 16);
-                    if lit_len > 16 {
-                        ptr::copy_nonoverlapping(s.add(16), d.add(16), 16);
-                        if lit_len > 32 {
-                            copy_lit_tail_raw(s.add(32), d.add(32), lit_len - 32);
-                        }
-                    }
-                }
-                lp += lit_len;
-                let after_lit = len + lit_len;
-
-                // Single unsigned compare rejects both `offset == 0` and `offset > after_lit`.
-                if offset.wrapping_sub(1) >= after_lit {
-                    self.len = after_lit;
-                    *lit_pos = lp;
-                    return false;
-                }
-
-                // 2. Copy match: 1x16B for <= 16, 2x16B for 17..=32, wildcopy loop for > 32.
-                if offset >= 16 {
-                    // SAFETY: `16 <= offset <= after_lit` and `after_lit + match_len + 48 <= cap`.
-                    unsafe {
-                        let s = base.add(after_lit - offset);
-                        let d = base.add(after_lit);
-                        ptr::copy_nonoverlapping(s, d, 16);
-                        if match_len > 16 {
-                            ptr::copy_nonoverlapping(s.add(16), d.add(16), 16);
-                            if match_len > 32 {
-                                let mut sp = s.add(32);
-                                let mut dp = d.add(32);
-                                let end = d.add(match_len);
-                                while dp < end {
-                                    ptr::copy_nonoverlapping(sp, dp, 16);
-                                    sp = sp.add(16);
-                                    dp = dp.add(16);
-                                }
-                            }
-                        }
-                    }
-                } else if offset >= 8 && match_len <= 16 {
-                    // SAFETY: `8 <= offset <= after_lit` and `after_lit + 16 <= cap`.
-                    unsafe {
-                        let s = base.add(after_lit - offset);
-                        let d = base.add(after_lit);
-                        ptr::copy_nonoverlapping(s, d, 8);
-                        if match_len > 8 {
-                            ptr::copy_nonoverlapping(s.add(8), d.add(8), 8);
-                        }
-                    }
-                } else if match_len > 0 {
-                    copy_match_overlap_raw(base, after_lit, offset, match_len);
-                }
-                len = after_lit + match_len;
-            }
-            self.len = len;
-            *lit_pos = lp;
-            return true;
-        }
-
-        self.exec_seq_batch_tail(literals, lit_pos, seqs)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn exec_seq_batch_tail(
-        &mut self,
-        literals: &[u8],
-        lit_pos: &mut usize,
-        seqs: &[SeqOp],
-    ) -> bool {
-        let base = self.base;
-        let cap = self.cap;
-        let mut len = self.len;
-        let lit_base = literals.as_ptr();
-        let lit_total = literals.len();
-        let mut lp = *lit_pos;
-        if lp > lit_total {
-            return false;
-        }
-        // Tail fallback for the final batch of a block where < 32B literal slack remains.
         for seq in seqs {
             let lit_len = seq.lit_len.widen_to::<usize>();
             let match_len = seq.match_len.widen_to::<usize>();
             let offset = seq.offset.widen_to::<usize>();
 
-            let src_rem = lit_total - lp;
-            let spare = cap - len;
-            let Some(seq_out) = lit_len.checked_add(match_len) else {
-                self.len = len;
+            let Some(lit_end) = lp.checked_add(lit_len) else {
                 *lit_pos = lp;
                 return false;
             };
-            if lit_len > src_rem || seq_out > spare {
-                self.len = len;
+            let Some(src_lits) = literals.get(lp..lit_end) else {
+                *lit_pos = lp;
+                return false;
+            };
+            let Some(seq_out) = lit_len.checked_add(match_len) else {
+                *lit_pos = lp;
+                return false;
+            };
+            if seq_out > self.spare() {
                 *lit_pos = lp;
                 return false;
             }
-            let after_lit = len + lit_len;
+            let after_lit = self.vec.len() + lit_len;
             if offset.wrapping_sub(1) >= after_lit {
-                self.len = len;
                 *lit_pos = lp;
                 return false;
             }
 
-            if lit_len <= 16 && src_rem >= 16 && spare >= 16 {
-                // SAFETY: `lp + 16 <= lit_total` and `len + 16 <= cap`.
-                unsafe {
-                    ptr::copy_nonoverlapping(lit_base.add(lp), base.add(len), 16);
-                }
-            } else if lit_len > 0 {
-                // SAFETY: `lp + lit_len <= lit_total` and `len + lit_len <= cap`.
-                unsafe {
-                    copy_lit_tail_raw(lit_base.add(lp), base.add(len), lit_len);
-                }
+            if !src_lits.is_empty() {
+                self.vec.extend_from_slice(src_lits);
             }
-            lp += lit_len;
-
-            let spare_m = cap - after_lit;
-            if offset >= 16 && spare_m - match_len >= 16 {
-                // SAFETY: `16 <= offset <= after_lit` and `spare_m >= match_len + 16`.
-                unsafe {
-                    let mut s = base.add(after_lit - offset);
-                    let mut d = base.add(after_lit);
-                    ptr::copy_nonoverlapping(s, d, 16);
-                    if match_len > 16 {
-                        let end = d.add(match_len);
-                        s = s.add(16);
-                        d = d.add(16);
-                        while d < end {
-                            ptr::copy_nonoverlapping(s, d, 16);
-                            s = s.add(16);
-                            d = d.add(16);
-                        }
-                    }
-                }
-            } else if offset >= 8 && match_len <= 16 && spare_m >= 16 {
-                // SAFETY: `8 <= offset <= after_lit` and `after_lit + 16 <= cap`.
-                unsafe {
-                    let s = base.add(after_lit - offset);
-                    let d = base.add(after_lit);
-                    ptr::copy_nonoverlapping(s, d, 8);
-                    if match_len > 8 {
-                        ptr::copy_nonoverlapping(s.add(8), d.add(8), 8);
-                    }
-                }
-            } else if match_len > 0 {
-                copy_match_overlap_raw(base, after_lit, offset, match_len);
-            }
-            len = after_lit + match_len;
+            lp = lit_end;
+            copy_match_safe(self.vec, offset, match_len);
         }
 
-        self.len = len;
         *lit_pos = lp;
         true
     }
 
-    /// Open a pointer-based, register-resident [`SeqExecCtx`] for fused Zstandard sequence
-    /// decoding.
+    /// Open a [`SeqExecCtx`] for fused Zstandard sequence decoding.
     ///
     /// Specializes window bounds via `WINDOW_FULL`:
-    /// - `WINDOW_FULL == false`: bounds `offset <= after_lit - window_base` (1 subtract + 1
-    ///   compare, zero `max_window` register or `min`). Callers should cap `block_out_limit` at
-    ///   `frame_start + max_window` when the block straddles the window boundary.
+    /// - `WINDOW_FULL == false`: bounds `offset <= after_lit - window_base`. Callers should cap
+    ///   `block_out_limit` at `frame_start + max_window` when the block straddles the window
+    ///   boundary.
     /// - `WINDOW_FULL == true`: verifies once that `self.len - frame_start >= max_window`, then
-    ///   bounds `offset <= max_window` (1 compare, zero `window_base` register or `min`).
+    ///   bounds `offset <= max_window`.
     ///
-    /// Call [`SeqExecCtx::commit`] (or [`SeqExecCtx::finish`]) after the loop to commit the
-    /// updated output length back to this cursor.
+    /// Call [`SeqExecCtx::commit`] (or [`SeqExecCtx::finish`]) after the loop.
     #[inline(always)]
     #[must_use]
     pub fn seq_exec_ctx<'b, const WINDOW_FULL: bool>(
@@ -922,25 +437,14 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         frame_start: usize,
         max_window: usize,
     ) -> SeqExecCtx<'b, 'a, A, WINDOW_FULL> {
-        let out_base = self.base;
-        let cur_len = self.len;
-        // SAFETY: `cur_len <= self.cap` (`ByteCursor` invariant).
-        let out_ptr = unsafe { out_base.add(cur_len) };
+        let cur_len = self.vec.len();
+        let cap = self.vec.capacity();
+        let window_base = frame_start.min(cur_len);
 
-        let clamped_frame = frame_start.min(cur_len);
-        // SAFETY: `clamped_frame <= cur_len <= self.cap`.
-        let window_base: *const u8 = unsafe { out_base.add(clamped_frame) };
-
-        // For `WINDOW_FULL == true`, prove once that at least `max_window` initialized history
-        // bytes exist after `clamped_frame` (hence also `max_window <= cur_len`), so every
-        // `offset <= max_window` stays within initialized `out_base..after_lit`.
-        let window_ok = !WINDOW_FULL || cur_len - clamped_frame >= max_window;
-        let out_limit_idx = if window_ok && self.cap >= 48 {
-            let safe_idx = block_out_limit.min(self.cap - 48);
+        let window_ok = !WINDOW_FULL || cur_len - window_base >= max_window;
+        let out_limit = if window_ok && cap >= 48 {
+            let safe_idx = block_out_limit.min(cap - 48);
             if cur_len <= safe_idx {
-                // `safe_idx + 1 <= self.cap - 47 <= self.cap` (strictly in bounds); strict `<`
-                // in `exec_leaf_fast` proves `next_out <= safe_idx` and forces bail even when
-                // `lit_len + match_len == 0` if slack or window verification failed (`out_limit == out_ptr`).
                 safe_idx + 1
             } else {
                 cur_len
@@ -948,223 +452,132 @@ impl<'a, A: Allocator> ByteCursor<'a, A> {
         } else {
             cur_len
         };
-        // SAFETY: `out_limit_idx <= self.cap` in all branches.
-        let out_limit = unsafe { out_base.add(out_limit_idx) };
 
-        let lit_base = literals.as_ptr();
         let lit_total = literals.len();
         let clamped_lit = lit_pos.min(lit_total);
-        // SAFETY: `clamped_lit <= lit_total`.
-        let lit_ptr = unsafe { lit_base.add(clamped_lit) };
-        let lit_limit_idx = if lit_total >= 32 && clamped_lit <= lit_total - 32 {
-            // `lit_total - 31 <= lit_total` (strictly in bounds); strict `<` in `exec_leaf_fast`
-            // guarantees at least 32 readable bytes at `lit_ptr`.
+        let lit_limit = if lit_total >= 32 && clamped_lit <= lit_total - 32 {
             lit_total - 31
         } else {
             clamped_lit
         };
-        // SAFETY: `lit_limit_idx <= lit_total` in all branches.
-        let lit_limit = unsafe { lit_base.add(lit_limit_idx) };
 
         SeqExecCtx {
             cursor: self,
-            out_base,
-            out_ptr,
-            out_limit,
-            lit_base,
-            lit_ptr,
+            literals,
+            lit_pos: clamped_lit,
             lit_limit,
+            out_limit,
             window_base,
             max_window,
-            _lit: PhantomData,
         }
     }
 
     /// Commit the written length back into the underlying [`Vec<u8, A>`].
     #[inline(always)]
     pub fn finish(self) {
-        drop(self);
+        let _ = self;
     }
 }
 
-/// Copy 32 unaligned bytes as paired 16-byte loads followed by paired 16-byte stores
-/// (`ldp q, q; stp q, q` on AArch64 in both `blaze` and LLVM).
-#[inline(always)]
-unsafe fn copy_32_unaligned_pair(src: *const u8, dst: *mut u8) {
-    // SAFETY: Caller guarantees `src..src + 32` is readable and `dst..dst + 32` is writable.
-    unsafe {
-        let v0 = ptr::read_unaligned(src.cast::<u128>());
-        let v1 = ptr::read_unaligned(src.add(16).cast::<u128>());
-        ptr::write_unaligned(dst.cast::<u128>(), v0);
-        ptr::write_unaligned(dst.add(16).cast::<u128>(), v1);
-    }
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn copy_lit_tail_raw(src: *const u8, dst: *mut u8, len: usize) {
-    // SAFETY: Caller verified `src..src + len` and `dst..dst + len` are valid and non-overlapping.
-    unsafe {
-        ptr::copy_nonoverlapping(src, dst, len);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn copy_match_overlap_raw(base: *mut u8, after_lit: usize, offset: usize, match_len: usize) {
-    // SAFETY: Caller verified `1 <= offset <= after_lit` and `after_lit + match_len <= cap`.
-    unsafe {
-        let src = base.add(after_lit - offset);
-        let dst = base.add(after_lit);
-        if offset == 1 {
-            let byte = *src;
-            ptr::write_bytes(dst, byte, match_len);
-        } else if offset >= match_len {
-            ptr::copy_nonoverlapping(src, dst, match_len);
-        } else {
-            ptr::copy_nonoverlapping(src, dst, offset);
-            let mut copied = offset;
-            while copied < match_len {
-                let chunk = copied.min(match_len - copied);
-                ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
-                copied += chunk;
-            }
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn exec_seq_general_raw(
-    base: *mut u8,
-    len: usize,
-    cap: usize,
-    literals: &[u8],
-    lit_pos: usize,
-    lit_len: usize,
-    offset: usize,
-    match_len: usize,
-    src_rem: usize,
-    spare: usize,
-) -> usize {
-    let after_lit = len + lit_len;
-    // 1. Copy literals into `len..after_lit` (16B NEON wildcopy when slack allows).
-    if lit_len <= 16 && src_rem >= 16 && spare >= 16 {
-        // SAFETY: `lit_pos + 16 <= literals.len()` and `len + 16 <= cap`.
-        unsafe {
-            ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), base.add(len), 16);
-        }
-    } else if lit_len > 0 {
-        if src_rem.saturating_sub(lit_len) >= 16 && spare.saturating_sub(lit_len) >= 16 {
-            // SAFETY: Both source and destination have at least `lit_len + 16` accessible
-            // bytes, so 16-byte wildcopy chunks stay strictly in bounds and non-overlapping.
-            unsafe {
-                let mut src = literals.as_ptr().add(lit_pos);
-                let mut dst = base.add(len);
-                let end = dst.add(lit_len);
-                while dst < end {
-                    ptr::copy_nonoverlapping(src, dst, 16);
-                    src = src.add(16);
-                    dst = dst.add(16);
-                }
-            }
-        } else {
-            // SAFETY: `lit_pos + lit_len <= literals.len()` and `len + lit_len <= cap`.
-            unsafe {
-                ptr::copy_nonoverlapping(literals.as_ptr().add(lit_pos), base.add(len), lit_len);
-            }
-        }
-    }
-
-    // 2. Copy match into `after_lit..after_lit + match_len`.
-    let spare_match = cap - after_lit;
-    if offset >= 16 && spare_match.saturating_sub(match_len) >= 16 {
-        // SAFETY:
-        // - `offset <= after_lit` and `offset >= 16`, so `src = after_lit - offset` is
-        //   strictly non-overlapping with `dst = after_lit` for every 16-byte chunk.
-        // - `spare_match >= match_len + 16`, so the final 16-byte wild write stays `< cap`.
-        unsafe {
-            let mut src = base.add(after_lit - offset);
-            let mut dst = base.add(after_lit);
-            ptr::copy_nonoverlapping(src, dst, 16);
-            if match_len > 16 {
-                let end = dst.add(match_len);
-                src = src.add(16);
-                dst = dst.add(16);
-                while dst < end {
-                    ptr::copy_nonoverlapping(src, dst, 16);
-                    src = src.add(16);
-                    dst = dst.add(16);
-                }
-            }
-        }
-        return after_lit + match_len;
-    }
-    if offset >= 8 && match_len <= 16 && spare_match >= 16 {
-        // SAFETY: `offset >= 8` makes each 8-byte copy non-overlapping and reading only
-        // initialized bytes; `after_lit + 16 <= cap`.
-        unsafe {
-            let src = base.add(after_lit - offset);
-            let dst = base.add(after_lit);
-            ptr::copy_nonoverlapping(src, dst, 8);
-            if match_len > 8 {
-                ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
-            }
-        }
-        return after_lit + match_len;
-    }
-    if match_len > 0 {
-        // SAFETY: Caller verified `1 <= offset <= after_lit` and `match_len <= cap - after_lit`.
-        unsafe {
-            let src = base.add(after_lit - offset);
-            let dst = base.add(after_lit);
-            if offset == 1 {
-                let byte = *src;
-                ptr::write_bytes(dst, byte, match_len);
-            } else if offset >= match_len {
-                ptr::copy_nonoverlapping(src, dst, match_len);
-            } else {
-                ptr::copy_nonoverlapping(src, dst, offset);
-                let mut copied = offset;
-                while copied < match_len {
-                    let chunk = copied.min(match_len - copied);
-                    ptr::copy_nonoverlapping(dst, dst.add(copied), chunk);
-                    copied += chunk;
-                }
-            }
-        }
-    }
-    after_lit + match_len
-}
-
-impl<A: Allocator> Drop for ByteCursor<'_, A> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        // SAFETY: `0..self.len` is initialized inside `self.vec`'s buffer (cursor invariant).
-        unsafe { self.vec.set_len(self.len) };
-    }
-}
-
-/// Pointer-based, register-resident sequence execution cursor for fused Zstandard decoding.
+/// Safe, zero-`unsafe` LZ77 back-reference copy into `vec`'s already-reserved spare capacity.
 ///
-/// Holds raw write/read cursors (`out_ptr`, `lit_ptr`) and slack limits (`out_limit`, `lit_limit`)
-/// plus one active window bound (`window_base` when `!WINDOW_FULL`, `max_window` when
-/// `WINDOW_FULL`) so only 5 registers from this context are live inside the hot sequence loop.
-/// Intentionally implements no [`Drop`] so hot leaf loops emit zero drop-glue landing pads; call
-/// [`SeqExecCtx::commit`] or [`SeqExecCtx::finish`] on loop exit to commit the output length back
-/// to the parent [`ByteCursor`].
+/// Caller verifies `1 <= offset <= vec.len()` and `match_len <= vec.capacity() - vec.len()`.
+#[inline(always)]
+fn copy_match_safe<A: Allocator>(vec: &mut Vec<u8, A>, offset: usize, match_len: usize) {
+    if match_len == 0 {
+        return;
+    }
+    let len = vec.len();
+    if offset == 0 || offset > len {
+        return;
+    }
+
+    // Fast path 1: non-overlapping short match (`<= 32` bytes) stays in 1-2 NEON registers.
+    if offset >= match_len && match_len <= 32 {
+        let mut tmp = [0u8; 32];
+        let src_start = len - offset;
+        if let (Some(src), Some(dst)) =
+            (vec.as_slice().get(src_start..src_start + match_len), tmp.get_mut(..match_len))
+        {
+            dst.copy_from_slice(src);
+            vec.extend_from_slice(dst);
+        }
+        return;
+    }
+
+    // Fast path 2: RLE (`offset == 1`).
+    if offset == 1 {
+        if let Some(&byte) = vec.as_slice().last() {
+            let pat = [byte; 64];
+            let mut rem = match_len;
+            while rem > 0 {
+                let chunk = rem.min(pat.len());
+                if let Some(src) = pat.get(..chunk) {
+                    vec.extend_from_slice(src);
+                }
+                rem -= chunk;
+            }
+        }
+        return;
+    }
+
+    // Fast path 3: overlapping short repeat (`2 <= offset < 64` and `offset < match_len`).
+    // Double the period in a 64-byte stack buffer so `filled == offset * 2^k <= 64` is an exact
+    // multiple of `offset`, then emit in chunks of `filled`.
+    if offset < 64 && offset < match_len {
+        let mut pat = [0u8; 64];
+        if let (Some(seed), Some(dst)) =
+            (vec.as_slice().get(len - offset..len), pat.get_mut(..offset))
+        {
+            dst.copy_from_slice(seed);
+        }
+        let mut filled = offset;
+        while filled * 2 <= pat.len() && filled < match_len {
+            pat.copy_within(0..filled, filled);
+            filled *= 2;
+        }
+        let mut rem = match_len;
+        while rem > 0 {
+            let chunk = rem.min(filled);
+            if let Some(src) = pat.get(..chunk) {
+                vec.extend_from_slice(src);
+            }
+            rem -= chunk;
+        }
+        return;
+    }
+
+    // General path (`offset >= 64` or `offset >= match_len`): copy in 64-byte chunks.
+    // Because `vec.len() - src_pos == offset >= chunk` is invariant on every step, `src_pos..src_pos + chunk`
+    // is always strictly within the initialized prefix.
+    let mut buf = [0u8; 64];
+    let mut src_pos = len - offset;
+    let mut rem = match_len;
+    while rem > 0 {
+        let chunk = rem.min(buf.len()).min(offset);
+        if let (Some(src), Some(dst)) =
+            (vec.as_slice().get(src_pos..src_pos + chunk), buf.get_mut(..chunk))
+        {
+            dst.copy_from_slice(src);
+            vec.extend_from_slice(dst);
+        }
+        src_pos += chunk;
+        rem -= chunk;
+    }
+}
+
+/// Safe sequence execution cursor for fused Zstandard decoding.
+///
+/// Specializes window bounds via `WINDOW_FULL` (`false`: growing window relative to `window_base`;
+/// `true`: full `max_window` history verified up front).
 pub struct SeqExecCtx<'b, 'a, A: Allocator, const WINDOW_FULL: bool> {
     cursor: &'b mut ByteCursor<'a, A>,
-    out_base: *mut u8,
-    out_ptr: *mut u8,
-    out_limit: *mut u8,
-    lit_base: *const u8,
-    lit_ptr: *const u8,
-    lit_limit: *const u8,
-    window_base: *const u8,
+    literals: &'b [u8],
+    lit_pos: usize,
+    lit_limit: usize,
+    out_limit: usize,
+    window_base: usize,
     max_window: usize,
-    _lit: PhantomData<&'b [u8]>,
 }
 
 impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
@@ -1172,63 +585,46 @@ impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
     #[inline(always)]
     #[must_use]
     pub fn len(&self) -> usize {
-        // SAFETY: `self.out_ptr >= self.out_base` within `self.cursor`'s buffer (struct invariant).
-        unsafe { self.out_ptr.offset_from_unsigned(self.out_base) }
+        self.cursor.len()
     }
 
     /// Returns `true` when zero bytes have been written so far.
     #[inline(always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.out_ptr == self.out_base
+        self.cursor.is_empty()
     }
 
     /// Current byte offset within the `literals` slice passed to [`ByteCursor::seq_exec_ctx`].
     #[inline(always)]
     #[must_use]
     pub fn lit_pos(&self) -> usize {
-        // SAFETY: `self.lit_ptr >= self.lit_base` within `literals` (struct invariant).
-        unsafe { self.lit_ptr.offset_from_unsigned(self.lit_base) }
+        self.lit_pos
     }
 
-    /// Commit the register-cached output length back to the parent [`ByteCursor`] without moving
-    /// `self` by value, keeping SROA scalar promotion intact.
+    /// Commit the cursor state back to the parent [`ByteCursor`].
     #[inline(always)]
-    pub fn commit(&mut self) {
-        self.cursor.len = self.len();
-    }
+    pub fn commit(&mut self) {}
 
-    /// Consume this context and commit the register-cached output length back to the parent
-    /// [`ByteCursor`].
+    /// Consume this context and commit back to the parent [`ByteCursor`].
     #[inline(always)]
     pub fn finish(mut self) {
         self.commit();
     }
 
-    /// Execute one decoded sequence inline using pointer-resident bounds and NEON wildcopies:
-    /// - `lit_len <= 32`: unconditional 32-byte (`2x16B`) NEON wildcopy (zero `lit_len <= 16`
-    ///   branch).
-    /// - `lit_len > 32`: inline 32-byte-per-iteration (`2x16B`) NEON wildcopy loop whenever
-    ///   `lit_len <= lit_limit - lit_ptr` (zero out-of-line `memcpy` calls, keeping callers true
-    ///   call-free leaf functions).
-    /// - Matches: unconditional 32-byte NEON wildcopy for `offset >= 32` (with stride-32 `2x16B`
-    ///   loop for `match_len > 32`), 16B wildcopy loop for `16 <= offset < 32`, inline
-    ///   8B/doubled-16B copy for `8 <= offset < 16`, inline 64-bit pattern splat + paired 2x8B
-    ///   wildcopy for `offset in {1, 2, 4}`, and period-multiple seed + 8B wildcopy for
-    ///   `offset in {3, 5, 6, 7}`.
+    /// Execute one decoded sequence inline using safe slice copies.
     ///
-    /// Returns `true` when executed inline (`self.out_ptr` advanced by `lit_len + match_len`,
-    /// `self.lit_ptr` advanced by `lit_len`). Returns `false` without mutating `self.out_ptr`,
-    /// `self.lit_ptr`, or output memory whenever `offset == 0`, literal/output slack is exhausted
-    /// (including `lit_len > lit_limit - lit_ptr` for `lit_len > 32`), or `offset` exceeds the
-    /// active window, letting the caller classify and execute the sequence outside the hot loop.
+    /// Returns `true` when executed (`self.len` advanced by `lit_len + match_len`, `self.lit_pos`
+    /// advanced by `lit_len`). Returns `false` without mutating `self.len`, `self.lit_pos`, or
+    /// output memory whenever `offset == 0`, literal/output slack is exhausted (including
+    /// `lit_len > lit_limit - lit_pos` for `lit_len > 32`), or `offset` exceeds the active window.
     #[inline(always)]
     pub fn exec_leaf_fast(&mut self, lit_len: u32, offset: u32, match_len: u32) -> bool {
-        if self.lit_ptr >= self.lit_limit {
+        if self.lit_pos >= self.lit_limit {
             return false;
         }
-        // SAFETY: `self.out_ptr <= self.out_limit` within `self.cursor`'s buffer (struct invariant).
-        let avail_out = unsafe { self.out_limit.offset_from_unsigned(self.out_ptr) };
+        let cur_len = self.cursor.len();
+        let avail_out = self.out_limit.saturating_sub(cur_len);
         let total_u64 = u64::from(lit_len) + u64::from(match_len);
         if total_u64 >= avail_out.widen_to::<u64>() {
             return false;
@@ -1238,227 +634,57 @@ impl<A: Allocator, const WINDOW_FULL: bool> SeqExecCtx<'_, '_, A, WINDOW_FULL> {
         let ml = match_len.widen_to::<usize>();
         let off = offset.widen_to::<usize>();
 
-        // SAFETY: `ll <= total_u64 < avail_out`, so `after_lit < self.out_limit <= out_cap_end`.
-        let after_lit = unsafe { self.out_ptr.add(ll) };
+        let after_lit = cur_len + ll;
         let max_off = if WINDOW_FULL {
             self.max_window
         } else {
-            // SAFETY: `after_lit >= self.out_ptr >= self.window_base` within the same allocation.
-            unsafe { after_lit.offset_from_unsigned(self.window_base) }
+            after_lit.saturating_sub(self.window_base)
         };
-        // Single unsigned compare rejects both `off == 0` (`usize::MAX >= max_off` since
-        // `max_off <= isize::MAX`) and `off > max_off`.
         if off.wrapping_sub(1) >= max_off {
             return false;
         }
 
-        if ll <= 32 {
-            // SAFETY:
-            // - `self.lit_ptr < self.lit_limit == lit_base + lit_total - 31` guarantees
-            //   `self.lit_ptr..self.lit_ptr + 32` lies strictly inside `literals` (immutable
-            //   borrow, non-overlapping with `self.out_ptr`).
-            // - `total_u64 < avail_out` guarantees `self.out_ptr + ll + ml <= min(block_out_limit,
-            //   cap - 48)`, so `self.out_ptr + 32 <= out_ptr + ll + ml + 48 <= cap_end`.
-            // - Writes exact `ll <= 32` literal bytes into `self.out_ptr..after_lit`; any wild
-            //   bytes sit at `after_lit..self.out_ptr + 32` and are never read by the match copy.
-            unsafe {
-                copy_32_unaligned_pair(self.lit_ptr, self.out_ptr);
-            }
-        } else {
-            // SAFETY: `self.lit_ptr < self.lit_limit` within `literals` (checked above).
-            let lit_slack = unsafe { self.lit_limit.offset_from_unsigned(self.lit_ptr) };
+        if ll > 32 {
+            let lit_slack = self.lit_limit - self.lit_pos;
             if ll > lit_slack {
                 return false;
             }
-            // SAFETY:
-            // - `self.lit_ptr < self.lit_limit` implies `self.lit_limit == lit_base + lit_total - 31`,
-            //   and `ll <= lit_slack = lit_limit - lit_ptr` proves `self.lit_ptr + ll <= lits_end - 31`,
-            //   i.e. `self.lit_ptr + ll + 31 <= lits_end`.
-            // - Because `ll > 32`, `dp = self.out_ptr < after_lit` strictly holds on entry; in
-            //   every iteration of the bottom-tested loop, `k = dp - self.out_ptr <= ll - 1`, so:
-            //   * Source reads `[self.lit_ptr + k .. self.lit_ptr + k + 32]` and steps `sp` to
-            //     `self.lit_ptr + k + 32 <= self.lit_ptr + ll + 31 <= lits_end` (in bounds).
-            //   * Dest writes `[self.out_ptr + k .. self.out_ptr + k + 32]` and steps `dp` to
-            //     `self.out_ptr + k + 32 <= self.out_ptr + ll + 31 <= self.out_ptr + ll + ml + 31
-            //     <= cap_end - 17 < cap_end` (strictly in bounds; 2x16B stride-32 stores prevent
-            //     LLVM LoopIdiomRecognize from lowering the loop to a `memcpy` call).
-            // - All `ll` literal bytes in `self.out_ptr..after_lit` are initialized; any wild
-            //   bytes sit strictly at or past `after_lit` and are never read by the match copy.
-            unsafe {
-                let mut sp = self.lit_ptr;
-                let mut dp = self.out_ptr;
-                loop {
-                    copy_32_unaligned_pair(sp, dp);
-                    sp = sp.add(32);
-                    dp = dp.add(32);
-                    if dp >= after_lit {
-                        break;
-                    }
-                }
-            }
         }
 
-        // SAFETY:
-        // - All early exits have passed; `self.lit_ptr + ll <= lits_end` (`<= lits_end` for
-        //   `ll <= 32` and `<= self.lit_limit < lits_end` for `ll > 32`), and
-        //   `end = after_lit + ml < self.out_limit <= out_base + cap - 47`.
-        // - `out_base..after_lit` is initialized with the exact `ll` literal bytes (wild bytes
-        //   from literal copy sit strictly at or past `after_lit`, never read because `off >= 1`).
-        // - `total_u64 < avail_out` guarantees `end <= min(block_out_limit, cap - 48)`, leaving
-        //   at least 48 writable spare bytes past `end` (`after_lit + 32 <= cap_end - 16`, even
-        //   when `ml == 0`).
-        // - `1 <= off <= max_off`:
-        //   * When `!WINDOW_FULL`: `max_off = after_lit - window_base`, `window_base >= out_base`.
-        //   * When `WINDOW_FULL`: constructor proved `initial_out_ptr - out_base >= max_window`,
-        //     and `after_lit >= self.out_ptr >= initial_out_ptr`.
-        //   Hence `msrc = after_lit.sub(off)` lies inside initialized `out_base..after_lit`:
-        //   * `off >= 32`: `msrc + 32 <= after_lit`, so unconditional 32B match wildcopy reads
-        //     only initialized history; any `ml > 32` bottom-tested stride-32 loop enters with
-        //     `dp = after_lit + 32 < end`, maintains `dp - sp == off >= 32` (so `sp + 32 <= dp`,
-        //     strictly non-overlapping and reading only initialized bytes), and writes
-        //     `<= end + 31 <= cap_end - 17 < cap_end`.
-        //   * `16 <= off < 32`: `msrc + 16 <= after_lit`, so the initial 16B copy and any `ml > 16`
-        //     bottom-tested 16B wildcopy loop (`dp = after_lit + 16 < end` on entry) maintain
-        //     `dp - sp == off >= 16` and write `<= end + 15`.
-        //   * `8 <= off < 16`: two 8B copies initialize `after_lit..after_lit + 16` with
-        //     `dp - sp == off >= 8`; for `ml > 16`, doubling to period `2 * off >= 16` enters the
-        //     bottom-tested loop with `dp = after_lit + 16 < end` and
-        //     `sp = msrc.add(16 - off) >= msrc + 1 >= out_base` (`dp - sp == 2 * off >= 16`),
-        //     reading strictly initialized bytes and ending at `<= end + 15`.
-        //   * `off in {1, 2, 4}`: `after_lit.sub(off)..after_lit` holds `off` initialized bytes;
-        //     splatting them to `word: u64` repeats the exact period across 8 bytes in native
-        //     endianness. The initial 8B store and any `ml > 8` bottom-tested paired 2x8B
-        //     stride-16 loop (`dp = after_lit + 8 < end` on entry; preventing
-        //     `LoopIdiomRecognize` from emitting `memset`/`memset_pattern16`) write up to
-        //     `end + 15 <= cap_end - 33 < cap_end`.
-        //   * `off in {3, 5, 6, 7}`: `step = if off == 3 { 9 } else { off << 1 }` is an exact
-        //     multiple of `off` with `9 <= step <= 14`. Seeding `0..step` (`step >= 9 > 0`) reads
-        //     only initialized `msrc + i < after_lit + i` and writes `after_lit..after_lit + step`
-        //     (`<= end + 14 <= cap_end - 34`). For `ml > step`, the bottom-tested loop enters with
-        //     `dp = after_lit + step < end`; each 8B copy from `dp.sub(step)` reads strictly
-        //     already-written bytes (`step >= 9 > 8`) at an exact multiple of `off`, writing up
-        //     to `end + 7 <= cap_end - 41 < cap_end`.
-        // - Finally, `self.lit_ptr` and `self.out_ptr` advance to their exact post-sequence
-        //   positions (`self.out_ptr = end < self.out_limit`, preserving `self.out_ptr <= self.out_limit`).
-        unsafe {
-            self.lit_ptr = self.lit_ptr.add(ll);
-            let end = after_lit.add(ml);
-            self.out_ptr = end;
+        let Some(lit_end) = self.lit_pos.checked_add(ll) else {
+            return false;
+        };
+        let Some(src_lits) = self.literals.get(self.lit_pos..lit_end) else {
+            return false;
+        };
 
-            if off >= 32 {
-                let msrc = after_lit.sub(off);
-                copy_32_unaligned_pair(msrc, after_lit);
-                if ml > 32 {
-                    let mut sp = msrc.add(32);
-                    let mut dp = after_lit.add(32);
-                    loop {
-                        copy_32_unaligned_pair(sp, dp);
-                        sp = sp.add(32);
-                        dp = dp.add(32);
-                        if dp >= end {
-                            break;
-                        }
-                    }
-                }
-            } else if off >= 16 {
-                let msrc = after_lit.sub(off);
-                let m0 = ptr::read_unaligned(msrc.cast::<u128>());
-                ptr::write_unaligned(after_lit.cast::<u128>(), m0);
-                if ml > 16 {
-                    let mut sp = msrc.add(16);
-                    let mut dp = after_lit.add(16);
-                    loop {
-                        let v = ptr::read_unaligned(sp.cast::<u128>());
-                        ptr::write_unaligned(dp.cast::<u128>(), v);
-                        sp = sp.add(16);
-                        dp = dp.add(16);
-                        if dp >= end {
-                            break;
-                        }
-                    }
-                }
-            } else if off >= 8 {
-                let msrc = after_lit.sub(off);
-                let m0 = ptr::read_unaligned(msrc.cast::<u64>());
-                ptr::write_unaligned(after_lit.cast::<u64>(), m0);
-                if ml > 8 {
-                    let m1 = ptr::read_unaligned(msrc.add(8).cast::<u64>());
-                    ptr::write_unaligned(after_lit.add(8).cast::<u64>(), m1);
-                    if ml > 16 {
-                        let mut sp = msrc.add(16 - off);
-                        let mut dp = after_lit.add(16);
-                        loop {
-                            let v = ptr::read_unaligned(sp.cast::<u128>());
-                            ptr::write_unaligned(dp.cast::<u128>(), v);
-                            sp = sp.add(16);
-                            dp = dp.add(16);
-                            if dp >= end {
-                                break;
-                            }
-                        }
-                    }
-                }
-            } else if off == 1 || off == 2 || off == 4 {
-                let word = if off == 1 {
-                    u64::from(*after_lit.sub(1)).wrapping_mul(0x0101_0101_0101_0101)
-                } else if off == 2 {
-                    u64::from(ptr::read_unaligned(after_lit.sub(2).cast::<u16>()))
-                        .wrapping_mul(0x0001_0001_0001_0001)
-                } else {
-                    let q = u64::from(ptr::read_unaligned(after_lit.sub(4).cast::<u32>()));
-                    q | (q << 32)
-                };
-                ptr::write_unaligned(after_lit.cast::<u64>(), word);
-                if ml > 8 {
-                    let mut dp = after_lit.add(8);
-                    loop {
-                        ptr::write_unaligned(dp.cast::<u64>(), word);
-                        ptr::write_unaligned(dp.add(8).cast::<u64>(), word);
-                        dp = dp.add(16);
-                        if dp >= end {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let step = if off == 3 { 9usize } else { off << 1 };
-                let msrc = after_lit.sub(off);
-                let mut i = 0usize;
-                loop {
-                    *after_lit.add(i) = *msrc.add(i);
-                    i += 1;
-                    if i >= step {
-                        break;
-                    }
-                }
-                if ml > step {
-                    let mut dp = after_lit.add(step);
-                    loop {
-                        let v = ptr::read_unaligned(dp.sub(step).cast::<u64>());
-                        ptr::write_unaligned(dp.cast::<u64>(), v);
-                        dp = dp.add(8);
-                        if dp >= end {
-                            break;
-                        }
-                    }
-                }
-            }
+        if !src_lits.is_empty() {
+            self.cursor.vec.extend_from_slice(src_lits);
         }
+        self.lit_pos = lit_end;
+        copy_match_safe(self.cursor.vec, off, ml);
         true
     }
 }
 
-/// Safe pointer-based reverse bitstream reader for RFC 8878 Zstandard (Huffman & FSE).
+/// Reads a little-endian `u64` starting at `bytes[pos..pos + 8]` using `split_first_chunk`.
+#[inline(always)]
+fn read_u64_le_at(bytes: &[u8], pos: usize) -> Option<u64> {
+    let tail = bytes.get(pos..)?;
+    let (&chunk, _) = tail.split_first_chunk::<8>()?;
+    Some(u64::from_le_bytes(chunk))
+}
+
+/// Safe slice-based reverse bitstream reader for RFC 8878 Zstandard (Huffman & FSE).
 ///
-/// Maintains `self.start <= self.ptr`, and whenever `self.ptr > self.start` the original borrowed
-/// slice has length `>= 8` with `self.ptr..self.ptr + 8` strictly within that slice.
+/// Maintains `self.pos <= self.bytes.len()`, and whenever `self.pos > 0` the borrowed slice has
+/// length `>= 8` with `self.pos..self.pos + 8` strictly within `self.bytes`.
 #[derive(Clone, Copy)]
 pub struct RevBitCursor<'a> {
-    start: *const u8,
-    ptr: *const u8,
+    bytes: &'a [u8],
+    pos: usize,
     container: u64,
     bits_consumed: u32,
-    _marker: PhantomData<&'a [u8]>,
 }
 
 impl<'a> RevBitCursor<'a> {
@@ -1472,18 +698,12 @@ impl<'a> RevBitCursor<'a> {
         }
         let leading = last.leading_zeros();
         let n = bytes.len();
-        let start = bytes.as_ptr();
-        if n >= 8 {
-            // SAFETY: `n >= 8`, so `start.add(n - 8)` points to 8 readable bytes in `bytes`.
-            let ptr = unsafe { start.add(n - 8) };
-            // SAFETY: `ptr..ptr + 8` is inside `bytes`.
-            let container = u64::from_le(unsafe { ptr::read_unaligned(ptr.cast::<u64>()) });
+        if let Some((_, &tail)) = bytes.split_last_chunk::<8>() {
             Some(Self {
-                start,
-                ptr,
-                container,
+                bytes,
+                pos: n - 8,
+                container: u64::from_le_bytes(tail),
                 bits_consumed: leading + 1,
-                _marker: PhantomData,
             })
         } else {
             let mut buf = [0u8; 8];
@@ -1492,21 +712,19 @@ impl<'a> RevBitCursor<'a> {
             }
             let unused_high = (8 - n).truncate_to::<u32>();
             Some(Self {
-                start,
-                ptr: start,
+                bytes,
+                pos: 0,
                 container: u64::from_le_bytes(buf),
                 bits_consumed: unused_high * 8 + leading + 1,
-                _marker: PhantomData,
             })
         }
     }
 
-    /// Unread bytes strictly below `self.ptr` (`0` once the tail window is reached).
+    /// Unread bytes strictly below `self.pos` (`0` once the tail window is reached).
     #[inline(always)]
     #[must_use]
     pub fn avail_bytes(&self) -> usize {
-        // SAFETY: `self.ptr >= self.start` within the same slice allocation (struct invariant).
-        unsafe { self.ptr.offset_from_unsigned(self.start) }
+        self.pos
     }
 
     /// Number of top bits already consumed from `container` (`0..=64`).
@@ -1516,78 +734,71 @@ impl<'a> RevBitCursor<'a> {
         self.bits_consumed
     }
 
-    /// Bulk-refill `container` in one unaligned 64-bit load.
+    /// Bulk-refill `container` in one little-endian 64-bit load.
     ///
     /// Returns `true` on the fast path (`self.bits_consumed <= 7`, at least 57 bits live, and
-    /// `self.ptr > self.start` still holds). Returns `false` when the stream reaches the final
-    /// `<= 8` bytes (tail window); `container` is still updated to the exact tail state.
+    /// `self.pos > 0` still holds). Returns `false` when the stream reaches the final `<= 8` bytes
+    /// (tail window); `container` is still updated to the exact tail state.
     #[inline(always)]
     pub fn reload(&mut self) -> bool {
-        // SAFETY: `self.ptr >= self.start` (struct invariant).
-        let avail = unsafe { self.ptr.offset_from_unsigned(self.start) };
+        let avail = self.pos;
         let adv = (self.bits_consumed >> 3).widen_to::<usize>();
         if avail > adv {
-            // SAFETY: `avail > adv >= 0` guarantees `avail >= 1` (hence original `len >= 8` and
-            // `ptr` only moves down from `end - 8`) and `self.ptr.sub(adv) > self.start`, so
-            // `new_ptr..new_ptr + 8` is strictly within the borrowed slice.
-            unsafe {
-                self.ptr = self.ptr.sub(adv);
-                self.container = u64::from_le(ptr::read_unaligned(self.ptr.cast::<u64>()));
+            let next_pos = avail - adv;
+            if let Some(word) = read_u64_le_at(self.bytes, next_pos) {
+                self.pos = next_pos;
+                self.container = word;
+                self.bits_consumed &= 7;
+                return true;
             }
-            self.bits_consumed &= 7;
-            true
+            false
         } else {
             if avail > 0 {
-                // SAFETY: `avail > 0` implies original `len >= 8`, so `self.start..self.start + 8`
-                // is valid and readable; passing fields by value keeps `RevBitCursor` in registers
-                // (preserves LLVM SROA).
-                let (container, bits) = reload_tail_val(self.start, avail, self.bits_consumed);
-                self.ptr = self.start;
-                self.container = container;
-                self.bits_consumed = bits;
+                let step = avail.truncate_to::<u32>();
+                self.bits_consumed = self.bits_consumed.saturating_sub(step * 8);
+                self.pos = 0;
+                if let Some((&head, _)) = self.bytes.split_first_chunk::<8>() {
+                    self.container = u64::from_le_bytes(head);
+                }
             }
             false
         }
     }
 
     /// Call-free, branch-minimal reload for loops that guard `self.avail_bytes() >= 8` and
-    /// `self.bits_consumed() < 64`. Because `bits_consumed >> 3 <= 7 < 8 <= avail`, this compiles
-    /// to a single 4-instruction unaligned load with no clamping or tail call.
+    /// `self.bits_consumed() < 64`.
     /// Returns `false` if `< 8` unread bytes remain or `bits_consumed >= 64`.
     #[inline(always)]
     pub fn reload_if_slack8(&mut self) -> bool {
-        let avail = self.avail_bytes();
-        if avail < 8 || self.bits_consumed >= 64 {
+        if self.pos < 8 || self.bits_consumed >= 64 {
             return false;
         }
         let adv = (self.bits_consumed >> 3).widen_to::<usize>();
-        // SAFETY: `adv <= 7 < 8 <= avail = ptr - start`, so `ptr.sub(adv) > start` and
-        // `ptr.sub(adv)..ptr.sub(adv) + 8` lies strictly within the borrowed slice.
-        unsafe {
-            self.ptr = self.ptr.sub(adv);
-            self.container = u64::from_le(ptr::read_unaligned(self.ptr.cast::<u64>()));
-        }
+        let next_pos = self.pos - adv;
+        let Some(word) = read_u64_le_at(self.bytes, next_pos) else {
+            return false;
+        };
+        self.pos = next_pos;
+        self.container = word;
         self.bits_consumed &= 7;
         true
     }
 
     /// Call-free, branch-minimal reload for loops that already guard `self.avail_bytes() >= 16`.
-    /// Clamps safely to `self.start` if called with less slack, with zero out-of-line calls so
-    /// LLVM keeps every hot cursor register live with zero spills.
+    /// Clamps safely to `0` if called with less slack.
     #[inline(always)]
     pub fn reload_fast(&mut self) {
-        let avail = self.avail_bytes();
+        let avail = self.pos;
         if avail > 0 {
             let adv = (self.bits_consumed >> 3).widen_to::<usize>();
             let step = adv.min(avail);
-            // SAFETY: `avail > 0` implies original `len >= 8`, and `step <= avail = ptr - start`,
-            // so `self.ptr.sub(step)..self.ptr.sub(step) + 8` lies strictly inside the slice.
-            unsafe {
-                self.ptr = self.ptr.sub(step);
-                self.container = u64::from_le(ptr::read_unaligned(self.ptr.cast::<u64>()));
+            let next_pos = avail - step;
+            if let Some(word) = read_u64_le_at(self.bytes, next_pos) {
+                self.pos = next_pos;
+                self.container = word;
+                let step_bits = step.truncate_to::<u32>() << 3;
+                self.bits_consumed = self.bits_consumed.saturating_sub(step_bits);
             }
-            let step_bits = step.truncate_to::<u32>() << 3;
-            self.bits_consumed = self.bits_consumed.saturating_sub(step_bits);
         }
     }
 
@@ -1678,17 +889,17 @@ impl<'a> RevBitCursor<'a> {
     #[inline(always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ptr == self.start && self.bits_consumed == 64
+        self.pos == 0 && self.bits_consumed == 64
     }
 
-    /// Returns `true` when at least 8 unread bytes remain below `self.ptr` and `bits_consumed < 64`.
+    /// Returns `true` when at least 8 unread bytes remain below `self.pos` and `bits_consumed < 64`.
     #[inline(always)]
     #[must_use]
     pub fn has_slack8(&self) -> bool {
         self.avail_bytes() >= 8 && self.bits_consumed < 64
     }
 
-    /// Returns `true` when at least 16 unread bytes remain below `self.ptr` and
+    /// Returns `true` when at least 16 unread bytes remain below `self.pos` and
     /// `bits_consumed < 64`.
     #[inline(always)]
     #[must_use]
@@ -1696,7 +907,7 @@ impl<'a> RevBitCursor<'a> {
         self.avail_bytes() >= 16 && self.bits_consumed < 64
     }
 
-    /// Open a 3-word register-resident [`RevBitSlack8`] cursor from `self`.
+    /// Open a [`RevBitSlack8`] cursor from `self`.
     ///
     /// Callers check [`Self::has_slack8`] (or [`Self::has_slack16`]) before entering a hot loop
     /// and call [`RevBitSlack8::commit_to`] once on exit to write the position and reloaded
@@ -1704,115 +915,67 @@ impl<'a> RevBitCursor<'a> {
     #[inline(always)]
     #[must_use]
     pub fn open_slack8(&self) -> RevBitSlack8<'a> {
-        let limit: *const u8 = if self.avail_bytes() >= 8 {
-            // SAFETY: `self.avail_bytes() >= 8` proves `self.start + 8 <= self.ptr` within the
-            // borrowed slice `'a`, so `self.start.add(8)` is strictly in bounds and strictly
-            // below `usize::MAX` (since `self.ptr..self.ptr + 8` lies inside `'a`).
-            unsafe { self.start.add(8) }
-        } else {
-            // Sentinel `usize::MAX`: every valid slice pointer satisfies `self.ptr < limit`, so
-            // `reload_window_slack8` always returns `None` without mutating `self.ptr`.
-            ptr::without_provenance(usize::MAX)
-        };
         RevBitSlack8 {
-            limit,
-            ptr: self.ptr,
+            bytes: self.bytes,
+            pos: self.pos,
             bits_consumed: u64::from(self.bits_consumed),
-            _marker: PhantomData,
+            has_slack: self.pos >= 8,
         }
     }
 }
 
-/// Register-resident 3-word reverse bitstream cursor for hot loops with `>= 8` bytes of slack.
-///
-/// Omits the cached `container` word (reloading it once on [`Self::commit_to`]) and stores
-/// `limit = start + 8` (or sentinel `usize::MAX` when opened without 8-byte slack) plus
-/// `bits_consumed` as a native `u64`, keeping only 3 scalar registers `(limit, ptr,
-/// bits_consumed)` live across the copy body with a single `ptr < limit` check per reload (zero
-/// `sub`, zero temp register) and zero aggregate copies so SROA promotes every field to SSA
-/// registers.
+/// Safe reverse bitstream cursor for hot loops with `>= 8` bytes of slack.
 pub struct RevBitSlack8<'a> {
-    limit: *const u8,
-    ptr: *const u8,
+    bytes: &'a [u8],
+    pos: usize,
     bits_consumed: u64,
-    _marker: PhantomData<&'a [u8]>,
+    has_slack: bool,
 }
 
 impl<'a> RevBitSlack8<'a> {
-    /// Unread bytes strictly below `self.ptr` (`0` when opened without 8-byte slack).
+    /// Unread bytes strictly below `self.pos` (`0` when opened without 8-byte slack).
     #[inline(always)]
     #[must_use]
     pub fn avail_bytes(&self) -> usize {
-        if self.limit.addr() == usize::MAX {
-            return 0;
-        }
-        // SAFETY: Non-sentinel `self.limit == orig_start + 8` and `self.ptr > orig_start` within
-        // the same borrowed slice `'a` (struct invariant), so `self.limit.sub(8)` equals
-        // `orig_start <= self.ptr`.
-        unsafe { self.ptr.offset_from_unsigned(self.limit.sub(8)) }
+        if self.has_slack { self.pos } else { 0 }
     }
 
-    /// Reload an MSB-aligned 64-bit bit window when `self.ptr >= self.limit` (`avail_bytes() >= 8`)
-    /// and `bits_consumed < 64`, stepping `self.ptr` down by `bits_consumed >> 3` (`<= 7`) and
+    /// Reload an MSB-aligned 64-bit bit window when `self.avail_bytes() >= 8` and
+    /// `bits_consumed < 64`, stepping `self.pos` down by `bits_consumed >> 3` (`<= 7`) and
     /// reducing `bits_consumed` modulo 8 (`<= 7`, leaving `>= 57` live bits at the MSB).
     ///
     /// Returns `None` without mutating `self` if fewer than 8 unread bytes remain or
     /// `bits_consumed >= 64`.
     #[inline(always)]
     pub fn reload_window_slack8(&mut self) -> Option<u64> {
-        if self.ptr < self.limit {
-            return None;
-        }
-        if self.bits_consumed >= 64 {
+        if !self.has_slack || self.pos < 8 || self.bits_consumed >= 64 {
             return None;
         }
         let adv = (self.bits_consumed >> 3).truncate_to::<usize>();
-        // SAFETY: `self.ptr >= self.limit` rules out the `usize::MAX` sentinel and proves
-        // `self.ptr >= orig_start + 8`; `adv = self.bits_consumed >> 3 <= 7 < 8`, so
-        // `next_ptr = self.ptr.sub(adv) >= orig_start + 1 > orig_start` and
-        // `next_ptr..next_ptr + 8` lies strictly within the borrowed slice `'a`.
-        let container = unsafe {
-            let next_ptr = self.ptr.sub(adv);
-            self.ptr = next_ptr;
-            u64::from_le(ptr::read_unaligned(next_ptr.cast::<u64>()))
-        };
+        let next_pos = self.pos - adv;
+        let container = read_u64_le_at(self.bytes, next_pos)?;
+        self.pos = next_pos;
         let rem_bits = self.bits_consumed & 7;
         self.bits_consumed = rem_bits;
         Some(container << rem_bits)
     }
 
     /// Reload an MSB-aligned 64-bit bit window when `self.avail_bytes() >= 16` and
-    /// `bits_consumed < 64`, stepping `self.ptr` down by `bits_consumed >> 3` (`<= 7`) and
+    /// `bits_consumed < 64`, stepping `self.pos` down by `bits_consumed >> 3` (`<= 7`) and
     /// reducing `bits_consumed` modulo 8 (`<= 7`, leaving `>= 57` live bits at the MSB and
-    /// `>= 9` unread bytes of slack below `self.ptr` for a mid-sequence reload).
+    /// `>= 9` unread bytes of slack below `self.pos` for a mid-sequence reload).
     ///
     /// Returns `None` without mutating `self` if fewer than 16 unread bytes remain or
     /// `bits_consumed >= 64`.
     #[inline(always)]
     pub fn reload_window_slack16(&mut self) -> Option<u64> {
-        if self.limit.addr() == usize::MAX {
-            return None;
-        }
-        if self.bits_consumed >= 64 {
-            return None;
-        }
-        // SAFETY: Non-sentinel `self.limit == orig_start + 8` implies `open_slack8` observed
-        // `orig_ptr >= orig_start + 8` with `orig_ptr..orig_ptr + 8` inside `'a`, so the borrowed
-        // slice has length `>= 16` and `self.limit.add(8) == orig_start + 16` is in bounds (or
-        // one-past-end) of `'a`.
-        let limit16 = unsafe { self.limit.add(8) };
-        if self.ptr < limit16 {
+        if !self.has_slack || self.pos < 16 || self.bits_consumed >= 64 {
             return None;
         }
         let adv = (self.bits_consumed >> 3).truncate_to::<usize>();
-        // SAFETY: `self.ptr >= limit16 == orig_start + 16` and `adv = self.bits_consumed >> 3 <= 7`,
-        // so `next_ptr = self.ptr.sub(adv) >= orig_start + 9 > orig_start` and
-        // `next_ptr..next_ptr + 8` lies strictly within the borrowed slice `'a`.
-        let container = unsafe {
-            let next_ptr = self.ptr.sub(adv);
-            self.ptr = next_ptr;
-            u64::from_le(ptr::read_unaligned(next_ptr.cast::<u64>()))
-        };
+        let next_pos = self.pos - adv;
+        let container = read_u64_le_at(self.bytes, next_pos)?;
+        self.pos = next_pos;
         let rem_bits = self.bits_consumed & 7;
         self.bits_consumed = rem_bits;
         Some(container << rem_bits)
@@ -1824,89 +987,63 @@ impl<'a> RevBitSlack8<'a> {
         self.bits_consumed = self.bits_consumed.wrapping_add(n);
     }
 
-    /// Write the updated cursor position and reloaded 64-bit `container` back into `dst` using
-    /// scalar stores (zero aggregate struct copy).
+    /// Write the updated cursor position and reloaded 64-bit `container` back into `dst`.
     #[inline(always)]
     pub fn commit_to(&self, dst: &mut RevBitCursor<'a>) {
-        if self.limit.addr() != usize::MAX {
-            // SAFETY: Non-sentinel `self.limit == orig_start + 8` with `orig_start < self.ptr`
-            // and `self.ptr..self.ptr + 8` strictly within `'a` (preserved by
-            // `reload_window_slack8`), so `self.limit.sub(8)` is `orig_start` and reading 8 bytes
-            // at `self.ptr` is strictly in bounds.
-            let (orig_start, container) = unsafe {
-                (self.limit.sub(8), u64::from_le(ptr::read_unaligned(self.ptr.cast::<u64>())))
-            };
-            dst.start = orig_start;
-            dst.ptr = self.ptr;
-            dst.container = container;
-            dst.bits_consumed = self.bits_consumed.saturate::<u32>();
-        } else if ptr::eq(dst.ptr, self.ptr) {
+        if self.has_slack {
+            if let Some(container) = read_u64_le_at(self.bytes, self.pos) {
+                dst.bytes = self.bytes;
+                dst.pos = self.pos;
+                dst.container = container;
+                dst.bits_consumed = self.bits_consumed.saturate::<u32>();
+            }
+        } else if core::ptr::eq(dst.bytes.as_ptr(), self.bytes.as_ptr()) && dst.pos == self.pos {
             dst.bits_consumed = self.bits_consumed.saturate::<u32>();
         }
     }
 }
 
-#[cold]
-#[inline(never)]
-fn reload_tail_val(start: *const u8, avail: usize, bits_consumed: u32) -> (u64, u32) {
-    let step = avail.truncate_to::<u32>();
-    let bits = bits_consumed.saturating_sub(step * 8);
-    // SAFETY: Caller only invokes this when `avail > 0`, which guarantees `len >= 8`.
-    let container = u64::from_le(unsafe { ptr::read_unaligned(start.cast::<u64>()) });
-    (container, bits)
-}
-
-/// Safe pointer-based writer over a fixed `&'a mut [u8]` slice for batched 64-bit stores
+/// Safe slice-based writer over a fixed `&'a mut [u8]` slice for batched 64-bit stores
 /// (e.g., 4-stream `HUF_4X2` Huffman decoding).
 pub struct SliceWriter<'a> {
-    ptr: *mut u8,
-    end: *mut u8,
-    _marker: PhantomData<&'a mut [u8]>,
+    rest: &'a mut [u8],
 }
 
 impl<'a> SliceWriter<'a> {
-    /// Wrap a mutable byte slice for pointer-resident writes.
+    /// Wrap a mutable byte slice for safe batched writes.
     #[inline(always)]
     pub fn new(slice: &'a mut [u8]) -> Self {
-        let len = slice.len();
-        let ptr = slice.as_mut_ptr();
-        // SAFETY: `ptr.add(len)` is the one-past-end pointer of `slice`.
-        let end = unsafe { ptr.add(len) };
-        Self { ptr, end, _marker: PhantomData }
+        Self { rest: slice }
     }
 
     /// Remaining unwritten bytes in the slice.
     #[inline(always)]
     #[must_use]
     pub fn rem(&self) -> usize {
-        // SAFETY: `self.ptr <= self.end` within the same slice (struct invariant).
-        unsafe { self.end.offset_from_unsigned(self.ptr) }
+        self.rest.len()
     }
 
     /// Returns `true` when at least 8 bytes remain for a batched `u64` store.
     #[inline(always)]
     #[must_use]
     pub fn has_8(&self) -> bool {
-        self.rem() >= 8
+        self.rest.len() >= 8
     }
 
     /// Store `word` in little-endian order and advance the cursor by `adv.min(8)`.
     ///
     /// Returns `false` without writing if fewer than 8 bytes remain, or returns `false` after
-    /// clamping the advance to `8` if `adv > 8`. When callers already guard [`Self::has_8`] and
-    /// ignore the return value (e.g. 4-stream Huffman decoding where `adv <= 8` by construction),
-    /// this compiles to a branchless unaligned store + clamped pointer advance.
+    /// clamping the advance to `8` if `adv > 8`.
     #[inline(always)]
     pub fn write_u64_le_adv(&mut self, word: u64, adv: usize) -> bool {
-        if self.rem() < 8 {
+        let Some((head, _)) = self.rest.split_first_chunk_mut::<8>() else {
             return false;
-        }
+        };
+        *head = word.to_le_bytes();
         let step = adv.min(8);
-        // SAFETY: `self.rem() >= 8` guarantees `self.ptr..self.ptr + 8 <= self.end`, and
-        // `step <= 8` ensures `self.ptr.add(step) <= self.end` (preserving `self.ptr <= self.end`).
-        unsafe {
-            ptr::write_unaligned(self.ptr.cast::<u64>(), word.to_le());
-            self.ptr = self.ptr.add(step);
+        let taken = core::mem::take(&mut self.rest);
+        if let Some((_, tail)) = taken.split_at_mut_checked(step) {
+            self.rest = tail;
         }
         adv <= 8
     }
@@ -1915,51 +1052,47 @@ impl<'a> SliceWriter<'a> {
     #[inline(always)]
     #[must_use]
     pub fn into_rest(self) -> &'a mut [u8] {
-        let len = self.rem();
-        // SAFETY: `self.ptr..self.end` is the remaining exclusive sub-slice of the original `&mut [u8]`.
-        unsafe { slice::from_raw_parts_mut(self.ptr, len) }
+        self.rest
     }
 }
 
 /// Fast 8-byte SWAR common-prefix length between `input[a..]` and `input[b..limit_end]`.
 ///
 /// Used by LZ77 compressors (`bstd::zstd`, `bstd::lz4`, `bstd::snappy`) to measure match length
-/// in 64-bit chunks without slice-iterator bounds checks.
+/// in 64-bit chunks using safe `split_first_chunk::<8>()`.
 #[inline(always)]
 #[must_use]
 pub fn common_prefix_len(input: &[u8], a: usize, b: usize, limit_end: usize) -> usize {
     let end = limit_end.min(input.len());
-    if a >= input.len() || b >= end {
+    let Some(sa) = input.get(a..) else {
         return 0;
-    }
-    let max_len = (input.len() - a).min(end - b);
-    let base = input.as_ptr();
-    // SAFETY: `a + max_len <= input.len()` and `b + max_len <= end <= input.len()`.
-    unsafe {
-        let mut pa = base.add(a);
-        let mut pb = base.add(b);
-        let mut rem = max_len;
-        let mut len: usize = 0;
-        while rem >= 8 {
-            let va = u64::from_le(ptr::read_unaligned(pa.cast::<u64>()));
-            let vb = u64::from_le(ptr::read_unaligned(pb.cast::<u64>()));
-            let diff = va ^ vb;
-            if diff != 0 {
-                return len + (diff.trailing_zeros() >> 3).widen_to::<usize>();
-            }
-            pa = pa.add(8);
-            pb = pb.add(8);
-            len += 8;
-            rem -= 8;
+    };
+    let Some(sb) = input.get(b..end) else {
+        return 0;
+    };
+    let max_len = sa.len().min(sb.len());
+    let (Some(mut pa), Some(mut pb)) = (sa.get(..max_len), sb.get(..max_len)) else {
+        return 0;
+    };
+    let mut len: usize = 0;
+    while let (Some((ca, ra)), Some((cb, rb))) =
+        (pa.split_first_chunk::<8>(), pb.split_first_chunk::<8>())
+    {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() >> 3).widen_to::<usize>();
         }
-        while rem > 0 && *pa == *pb {
-            pa = pa.add(1);
-            pb = pb.add(1);
-            len += 1;
-            rem -= 1;
-        }
-        len
+        pa = ra;
+        pb = rb;
+        len += 8;
     }
+    for (&ba, &bb) in pa.iter().zip(pb.iter()) {
+        if ba != bb {
+            break;
+        }
+        len += 1;
+    }
+    len
 }
 
 #[cfg(test)]

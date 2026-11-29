@@ -31,13 +31,12 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, copy_remapped, each, filled},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
     func::BlockKind,
-    op::{Field, Layout},
     verify,
 };
 
@@ -178,11 +177,6 @@ fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
     let mut out = Vec::with_capacity_in(src.len(), alloc);
     out.extend_from_slice(src);
     out
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -1306,7 +1300,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
 fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(op));
+    func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
@@ -1367,129 +1361,6 @@ fn push_br<A: Allocator>(func: &mut Func<A>, cond: u32, t_blk: u32, t_args: &[u3
         func.extra.push(a);
     }
     push_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx);
-}
-
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: &[u32],
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attr = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at(val_map, to_idx(at(view.data, inst))),
-        Layout::Data(Field::Block) => at(blk_map, to_idx(at(view.data, inst))),
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at(val_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at(blk_map, to_idx(at(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(blk_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b = to_idx(at(view.extra, p));
-                        let n_u32 = at(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(at(blk_map, b));
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k));
-                            }
-                            p += w;
-                            let b = to_idx(at(view.extra, p));
-                            let an_u32 = at(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(at(blk_map, b));
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at(val_map, to_idx(at(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
 }
 
 fn pipeline_one_loop<A: Allocator + Copy>(
@@ -1570,7 +1441,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(at(view.block_kinds, b));
             for inst in range.start..term {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             match plan.pre_edge {
@@ -1645,7 +1516,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             }
             for &s0 in &plan.stage0_insts {
                 let si = to_idx(s0);
-                let mapped = copy_remapped(&view, si, &pro_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, si, &pro_map, Some(&blk_map), &mut func);
                 set_at(&mut pro_map, si, mapped);
             }
             let has_two = match (plan.shape, plan.cmp_cond) {
@@ -1692,7 +1563,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             set_at(&mut s0_map, to_idx(plan.iv_inst), i_next);
             for &s0 in &plan.stage0_insts {
                 let si = to_idx(s0);
-                let mapped = copy_remapped(&view, si, &s0_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, si, &s0_map, Some(&blk_map), &mut func);
                 set_at(&mut s0_map, si, mapped);
             }
 
@@ -1707,7 +1578,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             set_at(&mut s1_map, to_idx(plan.iv_next_inst), i_next);
             for &s1 in &plan.stage1_insts {
                 let si = to_idx(s1);
-                let mapped = copy_remapped(&view, si, &s1_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, si, &s1_map, Some(&blk_map), &mut func);
                 set_at(&mut s1_map, si, mapped);
             }
 
@@ -1760,7 +1631,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             set_at(&mut e_map, to_idx(plan.iv_next_inst), i_after);
             for &s1 in &plan.stage1_insts {
                 let si = to_idx(s1);
-                let mapped = copy_remapped(&view, si, &e_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, si, &e_map, Some(&blk_map), &mut func);
                 set_at(&mut e_map, si, mapped);
             }
 
@@ -1821,7 +1692,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
         if b_u32 == exit_blk && !plan.promoted_header_params.is_empty() {
             let params_end = view.params(Block(b_u32)).end;
             for inst in range.start..params_end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
             for &pos in &plan.promoted_header_params {
@@ -1830,12 +1701,12 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut val_map, h_params.start + pos, new_p);
             }
             for inst in params_end..range.end {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
         } else {
             for inst in range {
-                let mapped = copy_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
                 set_at(&mut val_map, inst, mapped);
             }
         }

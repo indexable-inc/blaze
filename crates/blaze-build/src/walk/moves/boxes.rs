@@ -490,8 +490,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// expression whose adjustments start with box dereferences not followed by a borrow (an
     /// autoderef by value). `None` for anything else, and for the operand of an overloaded `*`
     /// (its `*` is the expression that moves).
-    fn part_move_of(&mut self, e: ExprId, c: u32, parent: &[(u32, bool)]) -> Result<Option<(ExprId, u32, PTy)>, BuildError> {
-        let up = parent.get(c as usize).map_or(NO_EXPR, |&(up, _)| up);
+    fn part_move_of(&mut self, e: ExprId, c: u32) -> Result<Option<(ExprId, u32, PTy)>, BuildError> {
+        let up = self.expr_parent_of(c as usize).map_or(NO_EXPR, |(up, _)| up);
         if up != NO_EXPR
             && let Expr::Unary { op: UnOp::Deref, operand } = self.expr(ExprId(up))?
             && operand.0 == c
@@ -528,8 +528,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Whether the use whose outermost parenthesis is `c` is in place (borrowed, assigned to,
     /// the base of a further field or index, compared, matched, a `let` condition's
     /// scrutinee): it moves nothing.
-    fn used_in_place(&self, c: u32, parent: &[(u32, bool)]) -> Result<bool, BuildError> {
-        let up = parent.get(c as usize).map_or(NO_EXPR, |&(up, _)| up);
+    fn used_in_place(&self, c: u32) -> Result<bool, BuildError> {
+        let up = self.expr_parent_of(c as usize).map_or(NO_EXPR, |(up, _)| up);
         if up == NO_EXPR {
             return Ok(false);
         }
@@ -549,12 +549,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         })
     }
 
-    /// `scan_flags`, with `parent` per expression: a local some part of which is moved out by
-    /// a place expression in a value context (`let a = t.f;`, `let x = *b;`, `let y =
+    /// `scan_flags`, with `parent` per expression in `expr_state`: a local some part of which is
+    /// moved out by a place expression in a value context (`let a = t.f;`, `let x = *b;`, `let y =
     /// (*b).a;`, `b.consume()` through a box), of a type that needs drop, gets field flags
     /// (`partial`): the word its moves clear and its drops read. Replaces walk/moves.rs
     /// `scan_field_moves`, which saw fields only: one scan for every place path.
-    pub(in crate::walk) fn scan_part_moves(&mut self, parent: &[(u32, bool)]) -> Result<(), BuildError> {
+    pub(in crate::walk) fn scan_part_moves(&mut self) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
             let e = ExprId(i as u32);
             if let Expr::Paren(_) = self.expr(e)? {
@@ -562,14 +562,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             // The context: the parent of the outermost parenthesis around it.
             let mut c = i as u32;
-            while let Some(&(up, _)) = parent.get(c as usize)
+            while let Some((up, _)) = self.expr_parent_of(c as usize)
                 && up != NO_EXPR
                 && let Expr::Paren(_) = self.expr(ExprId(up))?
             {
                 c = up;
             }
-            let Some((start, derefs, moved)) = self.part_move_of(e, c, parent)? else { continue };
-            if self.used_in_place(c, parent)? {
+            let Some((start, derefs, moved)) = self.part_move_of(e, c)? else { continue };
+            if self.used_in_place(c)? {
                 continue;
             }
             let mark = self.moves.steps.len();
@@ -578,7 +578,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             let Some((x, _)) = root else { continue };
             let g = self.ground_ty(moved).map_err(|error| Self::ty_err(e, error))?;
             if self.needs_drop(g).map_err(|error| Self::ty_err(e, error))? {
-                *self.partial.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+                self.set_pat_flag(x.ix(), crate::walk::PAT_PARTIAL, true).ok_or(malformed("a local past `pats`"))?;
             }
         }
         Ok(())

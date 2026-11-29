@@ -227,14 +227,30 @@ promotes that check into a compiler-enforced boundary for sans-IO data:
 
 ## Implementation status
 
-- **Built (`crates/blaze-own`):** `Brand<'id>`, `with_brand`, `BrandedAlloc<'id, A>`,
-  `BrandedBump<'id, A>`, `DropWith<C>` (with impls for `Option<T>`, `Result<T, E>`, `(T, U)`),
-  sealed `LenIdx` (`u16`, `u32`, `usize`), `FrameVec<'id, T, I = u32>`,
-  `#[blaze::linear] UnmanagedVec<'id, T, I = u32>`, `Small*` / `Large*` aliases, and the
-  compressed-pointer tier (`ArenaBase<'id, A>`, 4-byte `Ref32<'id, T>`, 8-byte
-  `ArenaVec<'id, T, I = u16>`).
-- **Built (front end):** the `#[blaze::capability]` check on `#![blaze::sans_io]` ADTs
-  (`crates/blaze-typeck/src/rules/capability.rs`, lint `blaze::capability_in_sans_io`).
-- **Planned (front end):** drop-elaboration unique-binding resolution for
-  `DropWith<C>`, comptime reflection `DropWith` derivation over `fields_of` / `variants_of`,
-  and the optional `let v = .. with(cx);` disambiguator.
+- **Built (`crates/blaze-own`):**
+  - `Brand<'id>`, `with_brand`, `#[blaze::capability] BrandedAlloc<'id, A>`,
+    `#[blaze::capability] BrandedBump<'id, A>`, and `#[blaze::capability] ArenaBase<'id, A>`.
+    (`Alloc` and `SharedAlloc` are intentionally **not** marked `#[blaze::capability]` yet
+    because 342 legacy `#![blaze::sans_io]` files still store `AVec` until migrated to
+    `FrameVec` / `UnmanagedVec`; marking them happens once that migration finishes.)
+  - `DropWith<C>` (with impls for `Option<T>`, `Result<T, E>`, `(T, U)`), sealed `LenIdx`
+    (`u16`, `u32`, `usize`).
+  - `FrameVec<'id, T, I = u32>`, `#[blaze::linear] UnmanagedVec<'id, T, I = u32>` (including
+    `try_clone_in`/`clone_in`, `try_from_slice_in`/`from_slice_in`, `try_resize`/`resize`,
+    `try_extend_from_iter`/`extend_from_iter`, `Ord`/`PartialOrd`, and panic-safe reverse-order
+    `free_elements_with` for nested `DropWith` elements), plus `Small*` / `Large*` aliases.
+  - `FrameString<'id, I = u32>` and `#[blaze::linear] UnmanagedString<'id, I = u32>` (`16 B`
+    default, `12 B` `SmallFrameString`/`SmallUnmanagedString`, `24 B` `Large*`, zero stored
+    allocator, `DropWith<&BrandedAlloc<'id, A>>`).
+  - Compressed-pointer tier (`ArenaBase<'id, A>`, 4-byte `Ref32<'id, T>`, 8-byte
+    `ArenaVec<'id, T, I = u16>`).
+- **Built (front end & MIR):**
+  - The `#[blaze::capability]` check on `#![blaze::sans_io]` ADTs and `#[blaze::handle]` types,
+    including generic capability-parameter checks (`crates/blaze-typeck/src/rules/capability.rs`,
+    lint `blaze::capability_in_sans_io`).
+  - Unique-binding lexical scope resolver for `DropWith<C>`
+    (`crates/blaze-typeck/src/rules/drop_with.rs`).
+  - MIR `DropWith<C>` drop elaboration (`crates/blaze-body-drops`).
+- **Planned (front end):** comptime reflection `DropWith` derivation over `fields_of` /
+  `variants_of`, migrating legacy `#![blaze::sans_io]` `AVec` fields so `Alloc` / `SharedAlloc`
+  can be marked `#[blaze::capability]`, and the optional `let v = .. with(cx);` disambiguator.

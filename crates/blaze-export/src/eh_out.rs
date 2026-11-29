@@ -302,7 +302,7 @@ fn measure_tables(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 => {
             scratch_cie.clear();
             scratch_patches.clear();
             cie(&mut scratch_cie, None, &mut scratch_patches)?;
@@ -397,7 +397,6 @@ fn measure_tables(
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
         Platform::LinuxArm64 => 12 + 8 * u64::from(functions),
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
 
     let end = (eh_frame_at + eh_frame_len)
@@ -722,7 +721,7 @@ fn tables_par<'a, R: ExportRunner>(
     let mut cie_patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 => {
             let offset = cie_bytes.len();
             cie(&mut cie_bytes, None, &mut cie_patches)?;
             Some(offset)
@@ -897,7 +896,6 @@ fn tables_par<'a, R: ExportRunner>(
     match platform {
         Platform::MacosArm64 => write_unwind_info_par(covered, &given, outside, native_at, alloc, &mut unwind_info, runner)?,
         Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     }
     Ok(EhSections {
         platform,
@@ -1019,7 +1017,7 @@ fn tables<'a>(
     let mut patches: AVec<'_, (usize, PatchTo)> = Vec::new_in(alloc);
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 => {
             let offset = f.len();
             cie(&mut f, None, &mut patches)?;
             Some(offset)
@@ -1113,7 +1111,6 @@ fn tables<'a>(
     match platform {
         Platform::MacosArm64 => write_unwind_info(covered, &given, outside, native_at, alloc, &mut unwind_info)?,
         Platform::LinuxArm64 => write_eh_frame_hdr(covered, &given, outside, native_at, eh_frame_at, index_at, functions, &mut eh_frame_hdr)?,
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     }
     Ok(EhSections {
         platform,
@@ -1344,7 +1341,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let base = up(at, TABLES_ALIGN);
     let personality_at = personality.map(|_| 0u64);
     let page = match platform {
-        Platform::MacosArm64 | Platform::Wasm64 => NATIVE_PAGE,
+        Platform::MacosArm64 => NATIVE_PAGE,
         Platform::LinuxArm64 => crate::elf::PAGE,
     };
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
@@ -1371,7 +1368,7 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
     let mut eh_frame_len = 0u64;
     let plain_cie = match platform {
         Platform::MacosArm64 => None,
-        Platform::LinuxArm64 | Platform::Wasm64 => {
+        Platform::LinuxArm64 => {
             scratch_cie.clear();
             scratch_patches.clear();
             cie(&mut scratch_cie, None, &mut scratch_patches)?;
@@ -1495,7 +1492,6 @@ pub fn eh_room_with_par<'a, R: ExportRunner>(
             native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
         }
         Platform::LinuxArm64 => 12 + 8 * u64::from(fn_count),
-        Platform::Wasm64 => return Err(ExportError::Wasm64RequiresWasmProgram),
     };
 
     let measured_end = (eh_frame_at + eh_frame_len)
@@ -1790,7 +1786,6 @@ mod par_tests {
             let plan = match platform {
                 Platform::MacosArm64 => macho::plan(),
                 Platform::LinuxArm64 => elf::plan(),
-                Platform::Wasm64 => unreachable!(),
             };
             let room = eh_room(&members, Some(personality_sym), platform, alloc).unwrap();
             let laid = lay_out(&members, &[], main_sym, None, plan, room, alloc).unwrap();

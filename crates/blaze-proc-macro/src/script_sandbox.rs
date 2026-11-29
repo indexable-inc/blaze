@@ -32,7 +32,7 @@ use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
 use blaze_expand::seen::{MemberDirError, SeenRoot};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
-use blaze_wasi::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
+use crate::vfs::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
 pub use crate::sandbox::Read;
 

@@ -140,11 +140,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     }
 }
 
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
 /// One pure scalar integer e-node inside a single basic block's e-graph.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ENode {
@@ -953,7 +948,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
     let bits = ty.bits(ptr_bits);
     let idx = to_u32(func.ops.len());
     if bits <= 32 {
-        func.ops.push(op_byte(Op::Iconst));
+        func.ops.push(Op::Iconst.to_byte());
         func.flags.push(0);
         func.tys.push(ty.0);
         func.data.push(trunc_u32(value));
@@ -963,7 +958,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
     }
     match i32::try_from(sext(u128::from(value), bits)) {
         Ok(small) => {
-            func.ops.push(op_byte(Op::Iconst));
+            func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
             func.data.push(small.cast_unsigned());
@@ -974,7 +969,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
             let start = to_u32(func.extra.len());
             func.extra.push(trunc_u32(value));
             func.extra.push(trunc_u32(value >> 32));
-            func.ops.push(op_byte(Op::IconstWide));
+            func.ops.push(Op::IconstWide.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
             func.data.push(start);
@@ -1191,7 +1186,7 @@ fn materialize_class<A: Allocator + Copy>(
                     return None;
                 };
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(op));
+                func.ops.push(op.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(ma);
@@ -1214,7 +1209,7 @@ fn materialize_class<A: Allocator + Copy>(
                 func.extra.push(ma);
                 func.extra.push(mb);
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(op));
+                func.ops.push(op.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(start);
@@ -1249,6 +1244,25 @@ pub fn superopt_a64<A: Allocator + Copy>(
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
     }
 
+    let mut hot_blocks: Vec<bool, A> = Vec::new_in(alloc);
+    if opts.hot_only {
+        hot_blocks.reserve(view.blocks());
+        let mut any_hot = false;
+        for b in 0..view.blocks() {
+            let h = is_hot(to_u32(b));
+            if h {
+                any_hot = true;
+            }
+            hot_blocks.push(h);
+        }
+        if !any_hot {
+            return Ok(SuperoptOutput {
+                func: view.to_func_in(alloc),
+                stats: SuperoptStats::default(),
+            });
+        }
+    }
+
     let mut func = view.to_func_in(alloc);
     func.ops.clear();
     func.flags.clear();
@@ -1270,7 +1284,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         func.block_kinds.push(at(view.block_kinds, b));
         let range = view.block(Block(b_u32));
 
-        let run_block = !opts.hot_only || is_hot(b_u32);
+        let run_block = !opts.hot_only || hot_blocks.get(b).copied().unwrap_or(false);
         if !run_block {
             for inst in range.start..range.end {
                 let copied = copy_inst(&view, inst, &val_map, &mut func)?;

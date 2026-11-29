@@ -348,6 +348,7 @@ struct World {
 }
 
 /// One handle to the process's driver. Cloning it copies authority it holds and adds none.
+#[blaze::capability]
 pub struct Io {
     reach: Reach,
     offers: Offers,

@@ -1,17 +1,15 @@
-//! A build script's compiled `wasm64` (`memory64`) module, resolved and self-compiled on miss by
-//! a `MacroModule` task (decision D115 (c); ONE mechanism with proc-macro modules in `macros.rs`,
-//! rule 30).
+//! A build script's compiled native host binary (`script.bin`), resolved and self-compiled on
+//! miss by a `MacroModule` task (decision D115 (c); ONE mechanism with proc-macro modules in
+//! `macros.rs`, rule 30).
 //!
-//! - **Hit**: returns a record whose `out` is the module's `wasm-sha256` (or `bin-sha256` for
-//!   Tier-2 native host scripts) and whose payload is empty.
-//! - **Miss (`RanAs::Wasm`)**: self-compiles the pure-Rust `build.rs` crate and its build-dep
-//!   closure via `blaze-lir -> wasm64-blaze-wasip1` (`wasm64_compile::compile_build_script`, zero
-//!   `rustc`), atomically publishes the content-addressed record to
-//!   `<home>/.blaze/v2/build-script/modules/<key>`, and returns `Did::Done` immediately so wave 1
-//!   `Script` tasks execute it in the same command.
-//! - **Tier-2 (`RanAs::Native`) or unsupported native FFI**: fails with a clear, typed error
-//!   naming the crate, version, features, and unsupported native requirement (rules 1 & 3: no
-//!   fallback to `rustc`).
+//! - **Hit**: returns a record whose `out` is the module's `bin-sha256` and whose payload is empty.
+//! - **Miss**: self-compiles the `build.rs` crate and its build-dep closure directly to a signed
+//!   native host executable (`script.bin`) via `blaze-ladder -> blaze-emit -> blaze-export`
+//!   (`native_module_compile::compile_build_script`, zero `rustc`), atomically publishes the
+//!   content-addressed record to `<home>/.blaze/v2/build-script/modules/<key>`, and returns
+//!   `Did::Done` immediately so wave 1 `Script` tasks execute it in the same command.
+//! - **Unsupported native requirement**: fails with a clear, typed error naming the crate,
+//!   version, features, and cause (rules 1 & 3: no fallback to `rustc`).
 
 use blaze_drive::{Kind, Name, Task, TaskFailure, Why};
 use blaze_ids::ContentId;
@@ -26,21 +24,10 @@ use crate::scripts::RanAs;
 // (transitive build-dependencies, rule 21) so editing `build.rs` or any build-dependency
 // invalidates the module lookup and distinct packages never collide.
 const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 4";
-// "2": wasm build-script module lookups require `script_unit::MODULE_HEADER` (v4), invalidating
-// cached `MacroModule` task records that pointed at pre-v4 modules.
-// "3": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v5) after
-// `blaze-build` `bind_let_place` peeled-reference deref fix, invalidating cached `MacroModule`
-// task records that pointed at stale v4 wasm build-script modules.
-// "4": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v6:
-// wasm64-blaze-wasip1 target-specific dependency resolution + lock-closure deps digest),
-// invalidating cached `MacroModule` task records that pointed at pre-v6 modules.
-// "5": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v7) after
-// `blaze-build` `ScopeEnd`/`TempScopeEnd` adjusted-repr fix, invalidating cached `MacroModule`
-// task records that pointed at pre-v7 wasm64 build-script modules.
-// "6": wasm build-script module lookups require `script_unit::WASM_MODULE_HEADER` (v8) after
-// adding target-level `getrandom_backend="custom"` for `wasm64-blaze-wasip1` (Rule 21),
-// invalidating cached `MacroModule` task records that pointed at pre-v8 wasm64 modules.
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 6";
+// "7": build-script module lookups moved to direct native host binaries (`script.bin`,
+// `blaze build-script module native 1`), invalidating pre-native cached `MacroModule` task
+// records (Rule 21).
+const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 7";
 const OUT_DOMAIN: &str = "blaze-cli build-script module out 2";
 
 /// The rule a lookup's failure names.
@@ -91,7 +78,7 @@ pub(crate) fn part_source(graph_source: ContentId, subject: ContentId) -> Conten
     ContentId::of(SOURCE_DOMAIN, &source)
 }
 
-/// The lookup's part source when the build script's `wasm64-blaze-wasip1` closure executes
+/// The lookup's part source when the build script's host-unit closure executes
 /// dependency build scripts: mixes `probes_hex` into `part_source` so derived-fact pin or live
 /// C-probe answerer changes invalidate the `MacroModule` task itself (rules 21 and 60).
 pub(crate) fn part_source_with_dep_probes(
@@ -141,20 +128,21 @@ pub(crate) struct Wanted<'w> {
     pub files: Option<&'w str>,
     pub deps: Option<&'w str>,
     /// Planned dependency-probe identity frozen during planning (when this build script's
-    /// `wasm64-blaze-wasip1` closure executes dependency build scripts), verified again before
-    /// publishing on a cache miss (Rule 21).
-    pub expected_probes: Option<crate::wasm64_compile::Hex64>,
+    /// host-unit closure executes dependency build scripts), verified again before publishing
+    /// on a cache miss (Rule 21).
+    pub expected_probes: Option<crate::native_module_compile::Hex64>,
 }
 
-/// One build-script module lookup & on-miss `wasm64` self-compile: looks up
-/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a `RanAs::Wasm` miss
-/// self-compiles the build script directly via `blaze-lir -> wasm64-blaze-wasip1` (zero `rustc`).
+/// One build-script module lookup & on-miss native self-compile: looks up
+/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a cache miss
+/// self-compiles the build script directly to a signed native host executable (`script.bin`)
+/// via `blaze-ladder -> blaze-emit -> blaze-export` (zero `rustc`).
 #[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, compile inputs, live slot handle, task, and frame")]
 pub(crate) fn run<'b>(
     cx: &Cx,
     home: Option<&str>,
     wanted: Wanted<'_>,
-    compile: Option<crate::wasm64_compile::CompileInputs<'_>>,
+    compile: Option<crate::native_module_compile::CompileInputs<'_>>,
     slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     held: &'b bstd::mem::Frame,
@@ -168,10 +156,8 @@ pub(crate) fn run<'b>(
     let store = std::path::Path::new(home).join(".blaze/v2");
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
-    let (found, digest_file) = match ran_as {
-        RanAs::Wasm => (blaze_proc_macro::script_unit::module_of_files_and_deps(&store, package, version, features, files, deps), "wasm-sha256"),
-        RanAs::Native => (blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files), "bin-sha256"),
-    };
+    let found = blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files);
+    let digest_file = "bin-sha256";
     let unread = |error: &blaze_proc_macro::script_unit::ModuleLookupError| {
         let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
         Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held))
@@ -181,31 +167,29 @@ pub(crate) fn run<'b>(
         Err(error) => return Ok(unread(&error)),
     };
     let Some(record) = found else {
-        if ran_as == RanAs::Wasm
-            && let Some(inputs) = compile
-        {
-            let _compile_cx = cx.span("script module: self-compile build.rs to wasm64");
-            match crate::wasm64_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, deps, expected_probes, slot) {
-                Ok(wasm_sha256) => {
+        if let Some(inputs) = compile {
+            let _compile_cx = cx.span("script module: self-compile build.rs to native binary");
+            match crate::native_module_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes, slot) {
+                Ok(bin_sha256) => {
                     let mut made = Made::new_in(name, held);
-                    made.out = ContentId::of(OUT_DOMAIN, wasm_sha256.trim().as_bytes());
+                    made.out = ContentId::of(OUT_DOMAIN, bin_sha256.trim().as_bytes());
                     return Ok(Did::Done(made));
                 }
                 Err(why) => {
                     let words = bstd::mem::format_in!(
                         held,
-                        "the build script of {package} {version}: wasm64 self-compilation failed: {why}"
+                        "the build script of {package} {version}: native self-compilation failed: {why}"
                     );
                     if why.is_hole() {
                         return Ok(Did::Hole(
-                            refused("the wasm64 sysroot/module store could not be read"),
+                            refused("the host sysroot/module store could not be read"),
                             held_str(words.as_str(), held),
                         ));
                     }
                     let what = if why.is_tier2() {
-                        "build-script requires Tier-2 native/host features unsupported in wasm64"
+                        "build-script requires unsupported native/host build features"
                     } else {
-                        "build-script wasm64 self-compilation failed"
+                        "build-script native self-compilation failed"
                     };
                     return Ok(Did::FailedSaying(
                         refused(what),
@@ -231,16 +215,10 @@ pub(crate) fn run<'b>(
                 beside.push(';');
             }
         }
-        let (what, how) = match ran_as {
-            RanAs::Wasm => (
-                "a build-script module could not be self-compiled (no on-disk checkout)",
-                "wasm64 self-compilation requires an on-disk checkout (no rustc fallback, rules 1 & 3)",
-            ),
-            RanAs::Native => (
-                "Tier-2 native build script requires host C/native toolchain (unsupported in wasm64)",
-                "this build script is classified Tier-2 native (requires C compilation / host native tools for target host and cannot be self-compiled to wasm64; no rustc fallback, rules 1 & 3)",
-            ),
-        };
+        let (what, how) = (
+            "a build-script binary could not be self-compiled (no on-disk checkout)",
+            "native build-script self-compilation requires an on-disk checkout (no rustc fallback, rules 1 & 3)",
+        );
         let words = bstd::mem::format_in!(
             held,
             "the build script of {package} {version}: no build-script module of {package} {version} with features [{}] in {}: asked for the identity lines {};{beside} {how}",

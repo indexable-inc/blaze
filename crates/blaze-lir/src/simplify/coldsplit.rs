@@ -17,11 +17,13 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, copy_remapped_checked, each, filled, owners},
 };
 use crate::{
-    Block, BlockKind, Flags, Func, Op, Ty, View,
-    op::{Field, Layout},
+    Block, BlockKind, Flags, Func, Head, Op, Ty, View,
+    cfg::CfgAnalysis,
+    func::{CompoundRec, Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId, SigRec},
+    ty::Form,
     verify,
 };
 
@@ -84,151 +86,6 @@ fn set_at<T>(s: &mut [T], i: usize, val: T) {
     }
 }
 
-/// Copies instruction `inst` of `view` into `func`, remapping all value operands via `val_map`
-/// and all block operands via `block_map`.
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    block_map: &[u32],
-    func: &mut Func<A>,
-) -> Result<(), SimplifyError> {
-    let op = view.op(inst);
-    let flags = at(view.flags, inst, 0);
-    let ty = at(view.tys, inst, 0);
-    let attr = at(view.attrs, inst, 0);
-    let loc = at(view.locs, inst, 0);
-    let map_val = |v: u32| -> Result<u32, SimplifyError> {
-        match at(val_map, to_idx(v), NONE) {
-            NONE => Err(SimplifyError::Refused { inst, what: "a use of an unmapped value" }),
-            mapped => Ok(mapped),
-        }
-    };
-    let map_block = |b: u32| -> Result<u32, SimplifyError> {
-        match at(block_map, to_idx(b), NONE) {
-            NONE => Err(SimplifyError::Refused { inst, what: "an edge to an unmapped block" }),
-            mapped => Ok(mapped),
-        }
-    };
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => map_val(at(view.data, inst, 0))?,
-        Layout::Data(Field::Block) => map_block(at(view.data, inst, 0))?,
-        Layout::Data(_) => at(view.data, inst, 0),
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst, 0));
-            let dst = u32_of(func.extra.len());
-            let mut p = src;
-            let mut scrutinee = None;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let v = at(view.extra, p, 0);
-                        scrutinee = Some(v);
-                        func.extra.push(map_val(v)?);
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(map_block(at(view.extra, p, 0))?);
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(map_val(at(view.extra, p + k, 0))?);
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(map_block(at(view.extra, p + k, 0))?);
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(map_block(at(view.extra, p, 0))?);
-                        let n_u32 = at(view.extra, p + 1, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(map_val(at(view.extra, p + k, 0))?);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let w = to_idx(scrutinee.map_or(0, |s| Ty(at(view.tys, to_idx(s), 0)).const_words()));
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k, 0));
-                            }
-                            p += w;
-                            func.extra.push(map_block(at(view.extra, p, 0))?);
-                            let an_u32 = at(view.extra, p + 1, 0);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(map_val(at(view.extra, p + k, 0))?);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k, 0));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k, 0));
-                        }
-                        p += w;
-                    }
-                    Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(at(view.extra, p, 0));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(at(view.ops, inst, 0));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    Ok(())
-}
-
 /// Deterministically identifies cold basic blocks in `view` and partitions the function layout so
 /// all hot blocks appear contiguously first (entry block `0` always first, preserving relative
 /// order) and all cold blocks are packed contiguously at the tail.
@@ -249,32 +106,15 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         });
     }
 
-    // Build CFG predecessors and successors in deterministic block/edge order.
-    let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
+    // Build canonical flat CSR CFG and count raw incoming edges per block.
+    let cfg = CfgAnalysis::build(&view, alloc);
     let mut in_edges = filled(blocks, 0u32, &alloc);
-    for _ in 0..blocks {
-        succs.push(Vec::new_in(alloc));
-        preds.push(Vec::new_in(alloc));
-    }
     for b in 0..blocks {
-        let b_u32 = u32_of(b);
-        let term = view.terminator(Block(b_u32));
+        let term = view.terminator(Block(u32_of(b)));
         each(&view, term, |item| {
             if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(cnt) = in_edges.get_mut(tb) {
+                if let Some(cnt) = in_edges.get_mut(to_idx(edge.block)) {
                     *cnt += 1;
-                }
-                if let Some(sb) = succs.get_mut(b) {
-                    if sb.scan_for(&edge.block).is_none() {
-                        sb.push(edge.block);
-                    }
-                }
-                if let Some(ptb) = preds.get_mut(tb) {
-                    if ptb.scan_for(&b_u32).is_none() {
-                        ptb.push(b_u32);
-                    }
                 }
             }
         });
@@ -319,9 +159,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         // Check unlikely branch hint (`Flags::EXPECT_FALSE` on `then`, `Flags::EXPECT_TRUE` on
         // `otherwise`) when this block has only a single incoming branch edge.
         if at(&in_edges, b, 0) == 1
-            && let Some(pb) = preds.get(b)
-            && pb.len() == 1
-            && let Some(&pred0) = pb.first()
+            && let &[pred0] = cfg.preds(u32_of(b))
         {
             let pred_term = view.terminator(Block(pred0));
             if view.op(pred_term) == Op::Br {
@@ -349,12 +187,11 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
             if at(&cold, b, false) {
                 continue;
             }
-            let all_succs_cold = succs
-                .get(b)
-                .is_some_and(|s| !s.is_empty() && s.iter().all(|&x| at(&cold, to_idx(x), false)));
-            let all_preds_cold = preds
-                .get(b)
-                .is_some_and(|p| !p.is_empty() && p.iter().all(|&x| at(&cold, to_idx(x), false)));
+            let b_u32 = u32_of(b);
+            let s = cfg.succs(b_u32);
+            let all_succs_cold = !s.is_empty() && s.iter().all(|&x| at(&cold, to_idx(x), false));
+            let p = cfg.preds(b_u32);
+            let all_preds_cold = !p.is_empty() && p.iter().all(|&x| at(&cold, to_idx(x), false));
             if all_succs_cold || all_preds_cold {
                 set_at(&mut cold, b, true);
                 changed = true;
@@ -383,8 +220,8 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
             cold_count += 1;
         }
     }
-    if !is_order_dominator_valid(blocks, &succs, &order, alloc) {
-        order = compute_hot_first_rpo(blocks, &succs, &cold, alloc);
+    if !is_order_dominator_valid(&cfg, &order, alloc) {
+        order = compute_hot_first_rpo(&cfg, &cold, alloc);
     }
     let mut out_is_cold: Vec<bool, A> = Vec::with_capacity_in(blocks, alloc);
     for &old_b in order.iter() {
@@ -451,7 +288,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         };
         func.block_kinds.push(block_kind_byte(kind));
         for inst in view.block(old_blk) {
-            copy_remapped(&view, inst, &new_inst, &new_block, &mut func)?;
+            let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
     }
 
@@ -471,11 +308,11 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
 /// `pos[p] < pos[w]` must also be dominated by `u` (and `p != u` since `pos[p] < pos[w] < pos[u]`),
 /// contradicting minimality of `w`.
 fn is_order_dominator_valid<A: Allocator + Copy>(
-    blocks: usize,
-    succs: &[Vec<u32, A>],
+    cfg: &CfgAnalysis<A>,
     order: &[usize],
     alloc: A,
 ) -> bool {
+    let blocks = cfg.blocks;
     if blocks <= 1 {
         return true;
     }
@@ -486,40 +323,19 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
     for (p, &b) in order.iter().enumerate() {
         set_at(&mut pos, b, u32_of(p));
     }
-    // Mark blocks reachable from entry block `0` via iterative DFS.
-    let mut reachable = filled(blocks, false, &alloc);
-    let mut stack: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
-    set_at(&mut reachable, 0, true);
-    stack.push(0);
-    while let Some(b) = stack.pop() {
-        if let Some(sb) = succs.get(b) {
-            for &s in sb.iter() {
-                let si = to_idx(s);
-                if !at(&reachable, si, true) {
-                    set_at(&mut reachable, si, true);
-                    stack.push(si);
-                }
-            }
-        }
-    }
     let mut has_earlier_pred = filled(blocks, false, &alloc);
     set_at(&mut has_earlier_pred, 0, true);
-    for b in 0..blocks {
-        if !at(&reachable, b, false) {
-            continue;
-        }
-        let pb = at(&pos, b, NONE);
-        if let Some(sb) = succs.get(b) {
-            for &s in sb.iter() {
-                let si = to_idx(s);
-                if pb < at(&pos, si, 0) {
-                    set_at(&mut has_earlier_pred, si, true);
-                }
+    for &b_u32 in cfg.rpo.iter() {
+        let pb = at(&pos, to_idx(b_u32), NONE);
+        for &s in cfg.succs(b_u32) {
+            let si = to_idx(s);
+            if pb < at(&pos, si, 0) {
+                set_at(&mut has_earlier_pred, si, true);
             }
         }
     }
-    for b in 1..blocks {
-        if at(&reachable, b, false) && !at(&has_earlier_pred, b, false) {
+    for &b_u32 in cfg.rpo.iter().skip(1) {
+        if !at(&has_earlier_pred, to_idx(b_u32), false) {
             return false;
         }
     }
@@ -532,11 +348,11 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
 /// preserving dominator-before-dominated ordering for all reachable blocks (and any unreachable
 /// components appended at the tail).
 fn compute_hot_first_rpo<A: Allocator + Copy>(
-    blocks: usize,
-    succs: &[Vec<u32, A>],
+    cfg: &CfgAnalysis<A>,
     is_cold: &[bool],
     alloc: A,
 ) -> Vec<usize, A> {
+    let blocks = cfg.blocks;
     let mut visited = filled(blocks, false, &alloc);
     let mut post: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
     let mut stack: Vec<(usize, bool), A> = Vec::with_capacity_in(blocks, alloc);
@@ -555,23 +371,22 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
                 continue;
             }
             stack.push((b, true));
-            if let Some(sb) = succs.get(b) {
-                // LIFO stack: items pushed earlier are popped later, finish later in post-order,
-                // and therefore appear EARLIER in RPO. Push hot successors first (in edge order),
-                // then cold successors (in edge order) so cold blocks finish first and sink last.
-                for &s in sb.iter() {
-                    let si = to_idx(s);
-                    if !at(is_cold, si, false) && !at(&visited, si, true) {
-                        set_at(&mut visited, si, true);
-                        stack.push((si, false));
-                    }
+            let sb = cfg.succs(u32_of(b));
+            // LIFO stack: items pushed earlier are popped later, finish later in post-order,
+            // and therefore appear EARLIER in RPO. Push hot successors first (in edge order),
+            // then cold successors (in edge order) so cold blocks finish first and sink last.
+            for &s in sb.iter() {
+                let si = to_idx(s);
+                if !at(is_cold, si, false) && !at(&visited, si, true) {
+                    set_at(&mut visited, si, true);
+                    stack.push((si, false));
                 }
-                for &s in sb.iter() {
-                    let si = to_idx(s);
-                    if at(is_cold, si, false) && !at(&visited, si, true) {
-                        set_at(&mut visited, si, true);
-                        stack.push((si, false));
-                    }
+            }
+            for &s in sb.iter() {
+                let si = to_idx(s);
+                if at(is_cold, si, false) && !at(&visited, si, true) {
+                    set_at(&mut visited, si, true);
+                    stack.push((si, false));
                 }
             }
         }
@@ -597,34 +412,22 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
+    let cfg = CfgAnalysis::build(&view, alloc);
     let mut is_cold = filled(blocks, false, &alloc);
     let mut identity: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
     for b in 0..blocks {
-        succs.push(Vec::new_in(alloc));
         identity.push(b);
         let blk = Block(u32_of(b));
         if b > 0 && view.block_kind(blk) != BlockKind::Normal {
             set_at(&mut is_cold, b, true);
         }
     }
-    for b in 0..blocks {
-        let term = view.terminator(Block(u32_of(b)));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item
-                && let Some(sb) = succs.get_mut(b)
-                && sb.scan_for(&edge.block).is_none()
-            {
-                sb.push(edge.block);
-            }
-        });
-    }
 
-    if is_order_dominator_valid(blocks, &succs, &identity, alloc) {
+    if is_order_dominator_valid(&cfg, &identity, alloc) {
         return Ok(None);
     }
 
-    let order = compute_hot_first_rpo(blocks, &succs, &is_cold, alloc);
+    let order = compute_hot_first_rpo(&cfg, &is_cold, alloc);
     let mut new_block = filled(blocks, NONE, &alloc);
     let mut new_inst = filled(len, NONE, &alloc);
     let mut old_inst_of_new: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
@@ -654,7 +457,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         let old_blk = Block(u32_of(old_b));
         func.block_kinds.push(block_kind_byte(view.block_kind(old_blk)));
         for inst in view.block(old_blk) {
-            copy_remapped(&view, inst, &new_inst, &new_block, &mut func)?;
+            let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
     }
 

@@ -1160,7 +1160,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     root: &Dir<ReadWrite>,
     blocks: impl Iterator<Item = (Name, &'b [u8])>,
     shown: &mut print::Shown<'f>,
-    alloc: SharedAlloc<'_>,
+    _alloc: SharedAlloc<'_>,
     frame: &'f Frame,
     out: &O,
     files: &mut F,
@@ -1170,15 +1170,18 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     let listed = erased.handle();
     let frame_at = frame.used();
     let listed_at = shown.listed.len();
-    // One a finding or a file: the project's size, so in the request's arena, never the frame.
-    let mut prints: SVec<'_, Print<'_>> = SVec::new_in(alloc);
-    let mut wanted: SVec<'_, print::Wanted<'f>> = SVec::new_in(alloc);
+    // All printing tables are function-local (dropped when `print_with` returns): hold them in a
+    // short-lived scratch frame so they never inflate `RequestMem` (`Tag::Api`).
+    let scratch_frame = Frame::new(bstd::mem::Tag::Diagnostics)
+        .map_err(|_| CliError::Text { what: "the print scratch frame could not be reserved (engine_lines.rs `print_with`)" })?;
+    let mut prints: Vec<Print<'_>, &Frame> = Vec::new_in(&scratch_frame);
+    let mut wanted: Vec<print::Wanted<'f>, &Frame> = Vec::new_in(&scratch_frame);
     // (path, first print, past the last): each file's findings are neighbours.
-    let mut runs: SVec<'_, (Option<&'f str>, usize, usize)> = SVec::new_in(alloc);
-    let mut seen: SMap<'_, Seen<'f>, usize> = SMap::new_in(alloc);
+    let mut runs: Vec<(Option<&'f str>, usize, usize), &Frame> = Vec::new_in(&scratch_frame);
+    let mut seen: blaze_own::BTreeMap<Seen<'f>, usize, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
     // The waiters, and the failures' own words by task: what a waiter's cause line names.
     let mut waits: Vec<crate::not_checked::waited::Wait<'f>, &'f Frame> = Vec::new_in(frame);
-    let mut failed: SMap<'_, Name, &'f str> = SMap::new_in(alloc);
+    let mut failed: blaze_own::BTreeMap<Name, &'f str, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
     // The noted findings of a `Kind::Grouped` rule (a body under a refused call or the plan's
     // refusal), printed a line a cause key ([`grouped_lines`]) unless `--each`.
     let mut grouped: Vec<blaze_report::finding::Finding<'f>, &'f Frame> = Vec::new_in(frame);
@@ -1188,17 +1191,17 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // base name; each printed finding's rows (print, body, place among the units); and each note
     // of a body said once, by (body, its entry's bytes): a body is one item, whatever number of
     // its rows say the same.
-    let mut views_of: SMap<'_, Name, RowView<'b>> = SMap::new_in(alloc);
-    let mut held_by: SVec<'_, (usize, Name, u32)> = SVec::new_in(alloc);
-    let mut said_once: SSet<'_, (Name, &'b [u8])> = SSet::new_in(alloc);
+    let mut views_of: blaze_own::BTreeMap<Name, RowView<'b>, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
+    let mut held_by: Vec<(usize, Name, u32), &Frame> = Vec::new_in(&scratch_frame);
+    let mut said_once: blaze_own::BTreeSet<(Name, &'b [u8]), &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
     // D191, A BODY IS COUNTED ONCE: the bodies (by base name) already counted not checked, and
     // those already counted with their borrows refused. Rows of one body whose notes differ in
     // bytes (each unit's item keys are its own) still print each note, but the summary's "could
     // not check N items" and "N bodies ... had the move and borrow check refused" count bodies,
     // never rows. A block with no view entry is a body one unit holds: counted as before.
-    let mut unchecked_bodies: SSet<'_, Name> = SSet::new_in(alloc);
-    let mut borrows_bodies: SSet<'_, Name> = SSet::new_in(alloc);
-    fn first_of_body(bodies: &mut SSet<'_, Name>, view: Option<RowView<'_>>) -> bool {
+    let mut unchecked_bodies: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
+    let mut borrows_bodies: blaze_own::BTreeSet<Name, &Frame> = blaze_own::BTreeSet::new_in(&scratch_frame);
+    fn first_of_body(bodies: &mut blaze_own::BTreeSet<Name, &Frame>, view: Option<RowView<'_>>) -> bool {
         view.is_none_or(|at| bodies.insert(at.base))
     }
     for (name, block) in blocks {
@@ -1424,7 +1427,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // one file's findings of two bodies could be two runs with another file's between; each
     // file is one run now, the fileless first, a file's in the order they came (the printer
     // then draws a run by place: [`by_place`]).
-    by_file(&mut prints, &mut wanted, &mut runs, alloc);
+    by_file(&mut prints, &mut wanted, &mut runs, &scratch_frame);
     // Where the bodies' own notes are, before the findings.
     grouped_lines(cx, &mut grouped, shown, frame, out)?;
     let mut scratch = print::Scratch::new(work::Sizes::USUAL.scratch)?;
@@ -1448,14 +1451,14 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
 /// The findings `prints` (with their `wanted`, one each) put in path order, the fileless
 /// first and each path's in the order they came, and `runs` made again: one a path. Moved in
 /// place, cycle by cycle (no second list of the project's findings).
-fn by_file<'f>(prints: &mut SVec<'_, Print<'_>>, wanted: &mut SVec<'_, print::Wanted<'f>>, runs: &mut SVec<'_, (Option<&'f str>, usize, usize)>, alloc: SharedAlloc<'_>) {
+fn by_file<'f>(prints: &mut [Print<'_>], wanted: &mut [print::Wanted<'f>], runs: &mut Vec<(Option<&'f str>, usize, usize), &Frame>, scratch: &Frame) {
     let n = prints.len();
-    let mut order: SVec<'_, usize> = SVec::new_in(alloc);
+    let mut order: Vec<usize, &Frame> = Vec::with_capacity_in(n, scratch);
     order.extend(0..n);
     // Unique keys: in place, no buffer (the stable sort's is the ambient heap's).
     order.sort_unstable_by_key(|&i| (wanted[i].path, i));
     // Position `k` takes the finding at `order[k]`: each cycle of the permutation by swaps.
-    let mut moved: SVec<'_, bool> = SVec::new_in(alloc);
+    let mut moved: Vec<bool, &Frame> = Vec::with_capacity_in(n, scratch);
     moved.resize(n, false);
     for start in 0..n {
         if moved[start] {
@@ -1541,7 +1544,7 @@ fn grouped_lines<'f>(cx: &Cx, grouped: &mut Vec<blaze_report::finding::Finding<'
 fn waited_lines<'f>(
     cx: &Cx,
     waits: &mut Vec<crate::not_checked::waited::Wait<'f>, &'f Frame>,
-    failed: &SMap<'_, Name, &'f str>,
+    failed: &blaze_own::BTreeMap<Name, &'f str, &Frame>,
     shown: &mut print::Shown<'f>,
     scratch: &mut print::Scratch,
     frame: &'f Frame,

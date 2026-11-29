@@ -43,6 +43,7 @@ pub mod stub;
 pub mod symbols;
 pub mod tls_index;
 pub mod trap;
+pub mod unified;
 
 #[cfg(test)]
 mod tests;

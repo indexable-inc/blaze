@@ -36,7 +36,7 @@ use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
 use crate::overlay::{Fold, Work};
 use crate::sim::{Crates, POISON, Pools, alloc, edit, first_world, oracle, request};
 
-/// The bugs the controls plant: two in the engine's overlay (`Plant`), one in this form's fold.
+/// The bugs the controls plant: three in the engine's overlay (`Plant`), one in this form's fold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bug {
     None,
@@ -44,6 +44,8 @@ pub(crate) enum Bug {
     IdenticalMoves,
     /// `Plant::GenSawIgnoresRequest`.
     SawIgnoresRequest,
+    /// `Plant::SkipGenerationBump`: a cell whose digest moved keeps its stale `moved_at` generation.
+    SkipGenerationBump,
     /// The fold stamps every row put with the request's serial, stale or not.
     SerialAtEnd,
 }
@@ -53,6 +55,7 @@ impl Bug {
         match self {
             Bug::IdenticalMoves => Plant::GenIdenticalMoves,
             Bug::SawIgnoresRequest => Plant::GenSawIgnoresRequest,
+            Bug::SkipGenerationBump => Plant::SkipGenerationBump,
             Bug::None | Bug::SerialAtEnd => Plant::None,
         }
     }
@@ -552,6 +555,14 @@ fn control_identical_remakes_moving_are_caught() {
 #[test]
 fn control_saw_ignoring_the_request_is_caught() {
     control(SimConfig::cases(300), Bug::None, Bug::SawIgnoresRequest, "", |tape, bug| gen_twin(tape, bug, &mut Tally::default()));
+}
+
+/// Skipping a cell's `moved_at` generation bump on a real digest change leaves generation-checked
+/// readers falsely standing (`cell.moved_at <= row.serial`): the twin oracle catches the stale
+/// answer immediately (Rule 43 planted-bug control).
+#[test]
+fn control_skip_generation_bump_is_caught() {
+    control(SimConfig::cases(300), Bug::None, Bug::SkipGenerationBump, "", |tape, bug| gen_twin(tape, bug, &mut Tally::default()));
 }
 
 /// The fixture's tool, file and two heads: `SECOND` reads `FIRST`'s cell, both at Heads wave 0.

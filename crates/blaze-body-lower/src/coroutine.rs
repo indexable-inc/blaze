@@ -337,19 +337,19 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))
     }
 
-    /// Evaluates `Expr::AsyncBlock` `e` into `dest`: borrows or moves each captured binding into
-    /// a `Value::Aggregate { kind: AggregateKind::Coroutine, ty, operands }` in capture order.
+    /// Evaluates `Expr::AsyncBlock` `e` into `dest`: borrows or moves each captured binding or
+    /// RFC 2229 place into a `Value::Aggregate { kind: AggregateKind::Coroutine, ty, operands }`
+    /// in capture order.
     pub(crate) fn coroutine_into(&mut self, dest: Place, e: ExprId) -> Result<(), LowerError> {
         let span = self.span(e);
         let at = At::Expr(e);
         let raw_ty = self.expr_ty(e)?;
         let ty = self.canonical_ty(raw_ty, at)?;
-        let caps = self.captures_of(e)?;
+        let caps = self.env_fields_of(e);
         let mut ops: Vec<Operand, A> = Vec::new_in(self.alloc);
-        for &(p, kind) in caps.iter() {
-            let place = self.bound(p, e)?;
-            let vt = self.local_ty(p)?;
-            let op = match kind {
+        for &ef in caps.iter() {
+            let (place, vt) = self.project_env_field(ef, e)?;
+            let op = match ef.how {
                 CaptureKind::ByValue => {
                     if self.is_copy(vt, at)? {
                         Operand::Copy(place)
@@ -358,10 +358,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     }
                 }
                 CaptureKind::ByRef | CaptureKind::ByMutRef => {
-                    let rt = self.capture_ty(kind, vt, at)?;
+                    let rt = match ef.stored {
+                        Some(st) => self.canonical_ty(st, at)?,
+                        None => self.capture_ty(ef.how, vt, at)?,
+                    };
                     let t = self.temp(e, rt, Role::Borrow)?;
                     let o = self.b.origin(false);
-                    if kind == CaptureKind::ByRef {
+                    if ef.how == CaptureKind::ByRef {
                         self.b.borrow(t, BorrowKind::Shared, place, o, span);
                         Operand::Copy(t)
                     } else {
@@ -390,32 +393,44 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         }
         let out_ty = self.canonical_ty(output, at)?;
         self.return_place(out_ty);
-        let caps = self.captures_of(block)?;
-        for (index, &(p, kind)) in caps.iter().enumerate() {
-            let vt_raw = self.local_ty(p)?;
-            let vt = self.canonical_ty(vt_raw, At::Pat(p))?;
-            let arg_ty = self.capture_ty(kind, vt, at)?;
-            let mutbl = match kind {
-                CaptureKind::ByValue => match self.pat(p)? {
+        let caps = self.env_fields_of(block);
+        let has_projected = caps.iter().any(|f| !f.is_whole());
+        for (index, &ef) in caps.iter().enumerate() {
+            let vt_raw = ef.place_ty(self.ck).ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+            let vt = self.canonical_ty(vt_raw, at)?;
+            let arg_ty = match ef.stored {
+                Some(st) => self.canonical_ty(st, at)?,
+                None => self.capture_ty(ef.how, vt, at)?,
+            };
+            let mutbl = match ef.how {
+                CaptureKind::ByValue if ef.is_whole() => match self.pat(ef.base)? {
                     Pat::Bind { ann, .. } if ann.mutable => Mutbl::Mut,
                     _ => Mutbl::Not,
                 },
+                CaptureKind::ByValue => Mutbl::Mut,
                 CaptureKind::ByRef | CaptureKind::ByMutRef => Mutbl::Not,
             };
             let idx = u32::try_from(index).map_err(|_| self.error_at(Construct::Malformed, at))?;
             let local = self.b.new_local(LocalDecl { ty: arg_ty, kind: LocalKind::Arg(idx), mutbl });
             let arg_place = self.b.local_place(local);
-            match kind {
+            let place = match ef.how {
                 CaptureKind::ByValue => {
-                    let drops = self.needs_drop(vt_raw, At::Pat(p))?;
+                    let drops = self.needs_drop(vt_raw, at)?;
                     self.sched.push(Entry { local, place: arg_place, drops, storage: false, cleanup: None });
-                    self.bind(p, arg_place);
+                    arg_place
                 }
                 CaptureKind::ByRef | CaptureKind::ByMutRef => {
                     self.sched.push(Entry { local, place: arg_place, drops: false, storage: false, cleanup: None });
-                    let deref = self.b.project(arg_place, Proj::Deref);
-                    self.bind(p, deref);
+                    self.b.project(arg_place, Proj::Deref)
                 }
+            };
+            if ef.is_whole() {
+                self.bind(ef.base, place);
+            }
+            if has_projected {
+                self.env_fields.push(ef);
+                self.env_raw_places.push(arg_place);
+                self.env_places.push(place);
             }
         }
         Ok(())

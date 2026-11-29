@@ -1074,6 +1074,259 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     rebuild(view, &edit, alloc)
 }
 
+/// Deferred value-operand fixup recorded by [`copy_remapped_with_fixups`] when an operand
+/// references a value not yet emitted into `val_map` (`val_map[old] == NONE`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ValFixup {
+    Data { inst: usize, old_val: u32 },
+    Extra { pos: usize, old_val: u32 },
+}
+
+/// Core instruction copier: appends instruction `inst` from `view` into `func`, remapping every
+/// value operand via `map_val(old_val, is_extra, pos)` and every block operand via `map_blk`.
+fn copy_remapped_impl<A: Allocator, E>(
+    view: &View<'_>,
+    inst: usize,
+    func: &mut Func<A>,
+    mut map_val: impl FnMut(u32, bool, usize) -> Result<u32, E>,
+    mut map_blk: impl FnMut(u32) -> Result<u32, E>,
+) -> Result<u32, E> {
+    let op = view.op(inst);
+    let op_raw = view.ops.get(inst).copied().unwrap_or(0);
+    let flags = view.flags.get(inst).copied().unwrap_or(0);
+    let ty = view.tys.get(inst).copied().unwrap_or(0);
+    let attr = view.attrs.get(inst).copied().unwrap_or(0);
+    let loc = view.locs.get(inst).copied().unwrap_or(0);
+    let inst_data = view.data.get(inst).copied().unwrap_or(0);
+    let new_inst = func.ops.len();
+    let data = match op.info().layout {
+        Layout::None => 0,
+        Layout::Data(Field::Value) => map_val(inst_data, false, new_inst)?,
+        Layout::Data(Field::Block) => map_blk(inst_data)?,
+        Layout::Data(_) => inst_data,
+        Layout::Extra(fields) => {
+            let src = usize::try_from(inst_data).unwrap_or(usize::MAX);
+            let dst = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
+            let mut p = src;
+            let mut scrutinee = None;
+            for &f in fields {
+                match f {
+                    Field::Value => {
+                        let old = view.extra.get(p).copied().unwrap_or(0);
+                        scrutinee = Some(old);
+                        let pos = func.extra.len();
+                        let mapped = map_val(old, true, pos)?;
+                        func.extra.push(mapped);
+                        p = p.saturating_add(1);
+                    }
+                    Field::Values => {
+                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
+                        let n = usize::try_from(n_u32).unwrap_or(0);
+                        func.extra.push(n_u32);
+                        p = p.saturating_add(1);
+                        for k in 0..n {
+                            let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
+                            let pos = func.extra.len();
+                            let mapped = map_val(old, true, pos)?;
+                            func.extra.push(mapped);
+                        }
+                        p = p.saturating_add(n);
+                    }
+                    Field::Block => {
+                        let old = view.extra.get(p).copied().unwrap_or(0);
+                        func.extra.push(map_blk(old)?);
+                        p = p.saturating_add(1);
+                    }
+                    Field::Blocks => {
+                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
+                        let n = usize::try_from(n_u32).unwrap_or(0);
+                        func.extra.push(n_u32);
+                        p = p.saturating_add(1);
+                        for k in 0..n {
+                            let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
+                            func.extra.push(map_blk(old)?);
+                        }
+                        p = p.saturating_add(n);
+                    }
+                    Field::Target => {
+                        let blk = view.extra.get(p).copied().unwrap_or(0);
+                        func.extra.push(map_blk(blk)?);
+                        let n_u32 = view.extra.get(p.saturating_add(1)).copied().unwrap_or(0);
+                        let n = usize::try_from(n_u32).unwrap_or(0);
+                        func.extra.push(n_u32);
+                        p = p.saturating_add(2);
+                        for k in 0..n {
+                            let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
+                            let pos = func.extra.len();
+                            let mapped = map_val(old, true, pos)?;
+                            func.extra.push(mapped);
+                        }
+                        p = p.saturating_add(n);
+                    }
+                    Field::Cases => {
+                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
+                        let n = usize::try_from(n_u32).unwrap_or(0);
+                        func.extra.push(n_u32);
+                        p = p.saturating_add(1);
+                        let w = scrutinee
+                            .and_then(|s| view.tys.get(usize::try_from(s).unwrap_or(usize::MAX)).copied())
+                            .map_or(0, |raw| usize::try_from(Ty(raw).const_words()).unwrap_or(0));
+                        for _ in 0..n {
+                            for k in 0..w {
+                                func.extra.push(view.extra.get(p.saturating_add(k)).copied().unwrap_or(0));
+                            }
+                            p = p.saturating_add(w);
+                            let blk = view.extra.get(p).copied().unwrap_or(0);
+                            func.extra.push(map_blk(blk)?);
+                            let an_u32 = view.extra.get(p.saturating_add(1)).copied().unwrap_or(0);
+                            let an = usize::try_from(an_u32).unwrap_or(0);
+                            func.extra.push(an_u32);
+                            p = p.saturating_add(2);
+                            for k in 0..an {
+                                let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
+                                let pos = func.extra.len();
+                                let mapped = map_val(old, true, pos)?;
+                                func.extra.push(mapped);
+                            }
+                            p = p.saturating_add(an);
+                        }
+                    }
+                    Field::Mask => {
+                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
+                        let n = usize::try_from(n_u32).unwrap_or(0);
+                        func.extra.push(n_u32);
+                        p = p.saturating_add(1);
+                        for k in 0..n {
+                            func.extra.push(view.extra.get(p.saturating_add(k)).copied().unwrap_or(0));
+                        }
+                        p = p.saturating_add(n);
+                    }
+                    Field::Const => {
+                        let w = usize::try_from(Ty(ty).const_words()).unwrap_or(0);
+                        for k in 0..w {
+                            func.extra.push(view.extra.get(p.saturating_add(k)).copied().unwrap_or(0));
+                        }
+                        p = p.saturating_add(w);
+                    }
+                    Field::Imm
+                    | Field::Offset
+                    | Field::IntCond
+                    | Field::FloatCond
+                    | Field::Rmw
+                    | Field::Ref
+                    | Field::Sig
+                    | Field::Slot
+                    | Field::Intrinsic
+                    | Field::Asm => {
+                        func.extra.push(view.extra.get(p).copied().unwrap_or(0));
+                        p = p.saturating_add(1);
+                    }
+                }
+            }
+            dst
+        }
+    };
+    func.ops.push(op_raw);
+    func.flags.push(flags);
+    func.tys.push(ty);
+    func.data.push(data);
+    func.attrs.push(attr);
+    func.locs.push(loc);
+    Ok(u32::try_from(new_inst).unwrap_or(u32::MAX))
+}
+
+/// Copies instruction `inst` of `view` into `func`, remapping all value operands through `val_map`
+/// and (when `blk_map` is `Some`) all block operands through `blk_map`.
+pub(crate) fn copy_remapped<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    blk_map: Option<&[u32]>,
+    func: &mut Func<A>,
+) -> u32 {
+    match copy_remapped_impl::<A, core::convert::Infallible>(
+        view,
+        inst,
+        func,
+        |v, _, _| Ok(val_map.get(usize::try_from(v).unwrap_or(usize::MAX)).copied().unwrap_or(0)),
+        |b| {
+            Ok(match blk_map {
+                Some(m) => m.get(usize::try_from(b).unwrap_or(usize::MAX)).copied().unwrap_or(0),
+                None => b,
+            })
+        },
+    ) {
+        Ok(out) => out,
+        Err(never) => match never {},
+    }
+}
+
+/// Copies instruction `inst` of `view` into `func`, recording a [`ValFixup`] whenever a value
+/// operand maps to [`NONE`] in `val_map`.
+pub(crate) fn copy_remapped_with_fixups<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    blk_map: Option<&[u32]>,
+    func: &mut Func<A>,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    match copy_remapped_impl::<A, core::convert::Infallible>(
+        view,
+        inst,
+        func,
+        |v, is_extra, pos| {
+            let mapped = val_map.get(usize::try_from(v).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
+            if mapped == NONE {
+                if is_extra {
+                    fixups.push(ValFixup::Extra { pos, old_val: v });
+                } else {
+                    fixups.push(ValFixup::Data { inst: pos, old_val: v });
+                }
+                Ok(0)
+            } else {
+                Ok(mapped)
+            }
+        },
+        |b| {
+            Ok(match blk_map {
+                Some(m) => m.get(usize::try_from(b).unwrap_or(usize::MAX)).copied().unwrap_or(0),
+                None => b,
+            })
+        },
+    ) {
+        Ok(out) => out,
+        Err(never) => match never {},
+    }
+}
+
+/// Copies instruction `inst` of `view` into `func`, returning [`SimplifyError::Refused`] if any
+/// referenced value or block maps to [`NONE`].
+pub(crate) fn copy_remapped_checked<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    blk_map: Option<&[u32]>,
+    func: &mut Func<A>,
+) -> Result<u32, SimplifyError> {
+    copy_remapped_impl(
+        view,
+        inst,
+        func,
+        |v, _, _| match val_map.get(usize::try_from(v).unwrap_or(usize::MAX)).copied() {
+            Some(NONE) | None => Err(SimplifyError::Refused { inst, what: "a use of an unmapped value" }),
+            Some(mapped) => Ok(mapped),
+        },
+        |b| match blk_map {
+            Some(m) => match m.get(usize::try_from(b).unwrap_or(usize::MAX)).copied() {
+                Some(NONE) | None => Err(SimplifyError::Refused { inst, what: "an edge to an unmapped block" }),
+                Some(mapped) => Ok(mapped),
+            },
+            None => Ok(b),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;

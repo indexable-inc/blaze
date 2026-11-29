@@ -6,7 +6,7 @@ use core::fmt;
 use blaze_code::eh::EhError;
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
-use blaze_code::record::{RecordError, Symbol, Target};
+use blaze_code::record::{DecodeError, RecordError, Symbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
 use blaze_native::unwind::UnwindInfoError;
@@ -86,6 +86,8 @@ pub enum ExportError {
     HeaderRoom { what: &'static str, need: u64, room: u64 },
     /// A start record this crate makes broke the record's form: a bug here, named.
     StartRecord(RecordError),
+    /// A synthesized start record could not be decoded back into a [`blaze_code::record::CodeView`].
+    StartRecordDecode(DecodeError),
     /// A `bzcode02` record of `symbol` (a start record brought into the form by
     /// optimized.rs `v1_to_v2`) broke the form's rules (blaze-tier record/form.rs).
     Record { symbol: Symbol, error: FormError },
@@ -101,8 +103,11 @@ pub enum ExportError {
     /// The file's one `__unwind_info` (Rust rows and the native image's) was refused by its
     /// writer (blaze-native unwind.rs).
     NativeUnwind { error: UnwindInfoError },
-    /// `Platform::Wasm64` takes Wasm64 IR via [`crate::wasm64::export_wasm64`], not AArch64 machine code records.
-    Wasm64RequiresWasmProgram,
+    /// An exported symbol requested for a dylib (`export_dylib`) is neither a placed function nor
+    /// a placed static/vtable.
+    ExportNotPlaced { symbol: Symbol },
+    /// A dylib export name or install name is invalid (empty, holds a NUL byte, or is duplicated).
+    InvalidExportName { what: &'static str },
 }
 
 impl From<ImageError> for ExportError {
@@ -213,6 +218,7 @@ impl fmt::Display for ExportError {
                 "export: {what}'s header and load commands need {need} bytes and the layout kept {room} before the code (blaze-export macho.rs `command_room`)"
             ),
             ExportError::StartRecord(error) => write!(f, "export: the start record blaze-export made is not a record: {error}"),
+            ExportError::StartRecordDecode(error) => write!(f, "export: the start record blaze-export made could not be decoded: {error}"),
             ExportError::Record { symbol, error } => {
                 write!(f, "export: function {symbol}: its bzcode02 record breaks the form (blaze-tier record/form.rs): {error}")
             }
@@ -226,8 +232,11 @@ impl fmt::Display for ExportError {
             ExportError::NativeUnwind { error } => {
                 write!(f, "export: the unwind index over the program's and the native image's rows is refused: {error:?} (NATIVE.md 3.9)")
             }
-            ExportError::Wasm64RequiresWasmProgram => {
-                write!(f, "export: Platform::Wasm64 takes a Wasm64Program via blaze_export::export_wasm64, not AArch64 code records")
+            ExportError::ExportNotPlaced { symbol } => {
+                write!(f, "export: dylib exported symbol {symbol} is neither a placed function nor a placed static/vtable")
+            }
+            ExportError::InvalidExportName { what } => {
+                write!(f, "export: invalid {what} (empty, contains NUL, or duplicated)")
             }
         }
     }

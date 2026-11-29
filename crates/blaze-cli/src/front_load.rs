@@ -1052,12 +1052,13 @@ impl<'r> ScopeRecords<'r> {
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
-        self.cached_pack_file_items_cx(None, world_at, nfiles, file, expected_surface, edition, text, verify_digest, bump)
+        self.cached_pack_file_items_cx(None, world_at, nfiles, file, expected_surface, edition, text, None, verify_digest, bump)
     }
 
-    /// [`Self::cached_pack_file_items`] carrying the worker's [`Cx`] so singleflight waits stop
-    /// promptly on cancellation or deadline.
-    #[expect(clippy::too_many_arguments, reason = "pack file items lookup: cx, crate slot, file, expected surface, edition, text, verify flag, bump")]
+    /// [`Self::cached_pack_file_items`] carrying the worker's [`Cx`] and an optional precomputed
+    /// digest (`known_digest`, e.g. pack-stored BLAKE3) so singleflight waits stop promptly on
+    /// cancellation/deadline and pack files skip redundant full-file BLAKE3 hashing.
+    #[expect(clippy::too_many_arguments, reason = "pack file items lookup: cx, crate slot, file, expected surface, edition, text, digest, verify flag, bump")]
     pub(crate) fn cached_pack_file_items_cx<'s>(
         &'s self,
         cx: Option<&Cx>,
@@ -1067,6 +1068,7 @@ impl<'r> ScopeRecords<'r> {
         expected_surface: ContentId,
         edition: blaze_surface::Edition,
         text: &'s str,
+        known_digest: Option<ContentId>,
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
@@ -1081,7 +1083,7 @@ impl<'r> ScopeRecords<'r> {
                 expected_surface,
                 edition,
                 text,
-                None,
+                known_digest,
                 verify_digest,
                 self.clock,
                 cx,
@@ -1190,9 +1192,10 @@ pub(crate) trait OpenByNeed: Sync {
         None
     }
 
-    /// [`OpenByNeed::pack_file_items`] carrying the worker's [`Cx`] so singleflight waits stop
-    /// promptly on cancellation or deadline.
-    #[expect(clippy::too_many_arguments, reason = "pack file items lookup: cx, crate slot, file, expected surface, edition, text, verify flag, bump")]
+    /// [`OpenByNeed::pack_file_items`] carrying the worker's [`Cx`] and an optional precomputed
+    /// digest (`known_digest`) so singleflight waits stop promptly on cancellation/deadline and
+    /// packed files reuse pack-stored BLAKE3 digests without re-hashing full file texts.
+    #[expect(clippy::too_many_arguments, reason = "pack file items lookup: cx, crate slot, file, expected surface, edition, text, digest, verify flag, bump")]
     fn pack_file_items_with_cx<'s>(
         &'s self,
         _cx: Option<&Cx>,
@@ -1202,6 +1205,7 @@ pub(crate) trait OpenByNeed: Sync {
         expected_surface: ContentId,
         edition: blaze_surface::Edition,
         text: &'s str,
+        _known_digest: Option<ContentId>,
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
@@ -1237,10 +1241,11 @@ impl OpenByNeed for ScopeRecords<'_> {
         expected_surface: ContentId,
         edition: blaze_surface::Edition,
         text: &'s str,
+        known_digest: Option<ContentId>,
         verify_digest: bool,
         bump: Bump<'s>,
     ) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
-        self.cached_pack_file_items_cx(cx, world_at, nfiles, file, expected_surface, edition, text, verify_digest, bump)
+        self.cached_pack_file_items_cx(cx, world_at, nfiles, file, expected_surface, edition, text, known_digest, verify_digest, bump)
     }
 }
 
@@ -1288,15 +1293,204 @@ impl<'n> CratesFrom<'n> {
     }
 }
 
-/// Optional lookup of precomputed checkout file digests (`crate::sweep::FILE_DOMAIN`),
-/// implemented by [`crate::job_texts::JobTexts`] when backed by [`crate::body_types::SyncLazyTrees`].
+/// Number of hash buckets in [`SharedExpansionCache`] (power of two).
+const EXPANSION_CACHE_BUCKETS: usize = 4096;
+/// Maximum distinct decompressed expansion records held in [`SharedExpansionCache`] (Rule 18).
+const MOST_CACHED_EXPANSIONS: usize = 32_768;
+/// Maximum total decompressed bytes (`text + column`) held in [`SharedExpansionCache`] (Rule 18).
+const MOST_CACHED_EXPANSION_BYTES: usize = 256 << 20;
+
+/// Owned decompressed macro expansion record (`text` + `column`) stored behind an `Arc` inside
+/// [`SharedExpansionCache`] so 5,540+ expansion demands across stretches decompress each distinct
+/// record at most once and allocate 0 bytes in `BODIES_FRAME`.
+pub(crate) struct DecompressedExpansion {
+    text: blaze_own::Box<str, SharedAlloc<'static>>,
+    column: blaze_own::Box<[u8], SharedAlloc<'static>>,
+}
+
+impl DecompressedExpansion {
+    fn as_record(&self) -> ExpansionRecord<'_> {
+        ExpansionRecord { text: &self.text, column: &self.column }
+    }
+}
+
+struct ExpansionCacheNode {
+    key: Key,
+    slot: SingleflightSlot<blaze_own::Arc<DecompressedExpansion, SharedAlloc<'static>>>,
+    next: bstd::sync::PublishOnce<blaze_own::Box<ExpansionCacheNode, SharedAlloc<'static>>>,
+}
+
+impl Drop for ExpansionCacheNode {
+    fn drop(&mut self) {
+        // Iterative teardown avoids deep recursive drop stacks on long chains.
+        let mut next = core::mem::replace(&mut self.next, bstd::sync::PublishOnce::new()).into_inner();
+        while let Some(mut node) = next {
+            next = core::mem::replace(&mut node.next, bstd::sync::PublishOnce::new()).into_inner();
+        }
+    }
+}
+
+/// Bounded stage-wide cache mapping expansion record [`Key`] -> `Arc<DecompressedExpansion>`
+/// with lock-free singleflight deduplication across workers (Rule 18 bounded, Rule 70 stage-drop).
+pub(crate) struct SharedExpansionCache {
+    heap: &'static blaze_own::Heap,
+    clock: Option<&'static bstd::clock::Clock>,
+    buckets: SingleflightSlot<Vec<bstd::sync::PublishOnce<blaze_own::Box<ExpansionCacheNode, SharedAlloc<'static>>>, SharedAlloc<'static>>>,
+    entries: CachePadded<core::sync::atomic::AtomicUsize>,
+    bytes: CachePadded<core::sync::atomic::AtomicUsize>,
+}
+
+impl SharedExpansionCache {
+    pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
+        Self {
+            heap,
+            clock: None,
+            buckets: SingleflightSlot::new(),
+            entries: CachePadded::new(core::sync::atomic::AtomicUsize::new(0)),
+            bytes: CachePadded::new(core::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn bucket_of(key: Key) -> usize {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&key.0.0[..8]);
+        let h = u64::from_le_bytes(word);
+        usize::try_from(h ^ (h >> 16)).unwrap_or(0) & (EXPANSION_CACHE_BUCKETS - 1)
+    }
+
+    fn node_for(&self, key: Key) -> Option<&ExpansionCacheNode> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let buckets = self.buckets.get_or_init("expansion_cache.buckets", self.clock, || {
+            Vec::from_iter_in((0..EXPANSION_CACHE_BUCKETS).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared())
+        });
+        let mut slot = buckets.get(Self::bucket_of(key))?;
+        loop {
+            if let Some(node) = slot.get() {
+                if node.key == key {
+                    return Some(node);
+                }
+                slot = &node.next;
+                continue;
+            }
+            if self.entries.load(Relaxed) >= MOST_CACHED_EXPANSIONS
+                || self.bytes.load(Relaxed) >= MOST_CACHED_EXPANSION_BYTES
+            {
+                return None;
+            }
+            let candidate = blaze_own::Box::new_in(
+                ExpansionCacheNode {
+                    key,
+                    slot: SingleflightSlot::new(),
+                    next: bstd::sync::PublishOnce::new(),
+                },
+                self.heap.shared(),
+            );
+            match slot.set(candidate) {
+                Ok(()) => {
+                    self.entries.fetch_add(1, Relaxed);
+                    if let Some(node) = slot.get() {
+                        return Some(node);
+                    }
+                }
+                Err(_) => {
+                    bstd::sync::SpinWait::until("expansion_cache.chain_node", || slot.get().is_some());
+                }
+            }
+        }
+    }
+
+    /// Returns a stage-lived [`ExpansionRecord`] for compressed record `bytes` under `key`,
+    /// decompressing at most once across all workers into `SharedAlloc<'static>` (0 bytes in
+    /// `BODIES_FRAME`). Returns `Ok(None)` when the cache has reached its Rule 18 cap so callers
+    /// fall back to local bump decompression.
+    fn get_or_decompress<'s>(
+        &'s self,
+        key: Key,
+        bytes: &[u8],
+        cx: Option<&Cx>,
+    ) -> Result<Option<ExpansionRecord<'s>>, ExpansionRecordsError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let Some(node) = self.node_for(key) else {
+            return Ok(None);
+        };
+        if let Some(arc) = node.slot.get() {
+            return Ok(Some(arc.as_record()));
+        }
+        let shared = self.heap.shared();
+        let got = node.slot.get_or_try_make(
+            "expansion_cache.singleflight",
+            self.clock,
+            cx,
+            || {
+                blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
+                    let erased = blaze_own::Erased::new(scratch);
+                    let record = ExpansionRecord::open_in(bytes, erased.bump())?;
+                    let payload_bytes = record.text.len().saturating_add(record.column.len());
+                    if self.bytes.load(Relaxed).saturating_add(payload_bytes) > MOST_CACHED_EXPANSION_BYTES {
+                        return Ok(SlotBuild::Uncached(()));
+                    }
+                    let text = blaze_own::String::from_str_in(record.text, shared).into_boxed_str();
+                    let mut col = Vec::with_capacity_in(record.column.len(), shared);
+                    col.extend_from_slice(record.column);
+                    let column = col.into_boxed_slice();
+                    let arc = blaze_own::Arc::new_in(DecompressedExpansion { text, column }, shared);
+                    self.bytes.fetch_add(payload_bytes, Relaxed);
+                    Ok(SlotBuild::Publish(arc))
+                })
+            },
+            || ExpansionRecordsError::Short { what: "an expansion record (singleflight wait stopped)", len: 0, want: 1 },
+        )?;
+        match got {
+            SlotGot::Cached(arc) => Ok(Some(arc.as_record())),
+            SlotGot::Uncached(()) => Ok(None),
+        }
+    }
+}
+
+/// Returns `true` when expansion record `bytes` has a compressed payload (`flags != 0` in header
+/// bytes `12..16`), so raw records stay zero-copy straight from `StoreSnapshot`.
+#[inline]
+fn is_compressed_expansion(bytes: &[u8]) -> bool {
+    bytes
+        .get(12..16)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .is_some_and(|w| u32::from_le_bytes(w) != 0)
+}
+
+/// Optional lookup of precomputed checkout file digests (`crate::sweep::FILE_DOMAIN`) and
+/// pack-stored file digests (`PackView::find_entry`), implemented by
+/// [`crate::job_texts::JobTexts`].
 pub(crate) trait DigestLookup {
     fn checkout_digest(&self, inner: &str) -> Option<ContentId>;
+    fn pack_digest(&self, _full: &str) -> Option<ContentId> {
+        None
+    }
+}
+
+/// Parses a packed dependency world path `"/<tree>/<inner>"` (`tree >= 1`) and returns the
+/// pack-stored BLAKE3 digest (`FileEntry::blake3`) without re-hashing the file's bytes.
+pub(crate) fn pack_entry_digest(texts: &crate::job_texts::JobTexts<'_>, full: &str) -> Option<ContentId> {
+    let rest = full.strip_prefix('/')?;
+    let (tree_str, inner) = rest.split_once('/')?;
+    let tree: usize = tree_str.parse().ok()?;
+    if tree == 0 {
+        return None;
+    }
+    if texts.corrected.iter().any(|&(t, p, _)| usize::try_from(t).ok() == Some(tree) && p == inner) {
+        return None;
+    }
+    let pack = texts.packs.tree(texts.cx, texts.frame, tree)?;
+    let entry = pack.find_entry(inner)?;
+    Some(ContentId(entry.blake3.0))
 }
 
 impl DigestLookup for crate::job_texts::JobTexts<'_> {
     fn checkout_digest(&self, inner: &str) -> Option<ContentId> {
         crate::job_texts::JobTexts::checkout_digest(self, inner)
+    }
+
+    fn pack_digest(&self, full: &str) -> Option<ContentId> {
+        pack_entry_digest(self, full)
     }
 }
 
@@ -1336,6 +1530,7 @@ pub(crate) struct StoreLoad<'n> {
     cx: Option<&'n Cx>,
     snapshot: Option<&'n StoreSnapshot>,
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
+    expansion_cache: Option<&'n SharedExpansionCache>,
     outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
     /// Each (crate, call) whose expansion was asked and none was served, with why when its
     /// directory names one ([`ExpansionRecordsError::Missing`]: the store lacks its record; a
@@ -1421,7 +1616,14 @@ impl<'n> StoreLoad<'n> {
             }
             CratesFrom::Opened(list) => CratesFrom::Opened(list),
         };
-        StoreLoad { crates, refused: core::cell::Cell::new(None), packages, texts, digests, cx, snapshot, expansion_keys, outlines, unserved: RefCell::new(AVec::new_in(alloc)), alloc, bump }
+        StoreLoad { crates, refused: core::cell::Cell::new(None), packages, texts, digests, cx, snapshot, expansion_keys, expansion_cache: None, outlines, unserved: RefCell::new(AVec::new_in(alloc)), alloc, bump }
+    }
+
+    /// Attaches a stage-wide bounded [`SharedExpansionCache`] so compressed expansion records are
+    /// decompressed at most once across stretches and allocate 0 bytes in `BODIES_FRAME`.
+    pub(crate) fn with_expansion_cache(mut self, cache: &'n SharedExpansionCache) -> Self {
+        self.expansion_cache = Some(cache);
+        self
     }
 
     /// The crates' keys in reader order: `Records::new`'s `keys`.
@@ -1494,7 +1696,14 @@ impl<'n> StoreLoad<'n> {
         }
         let bytes = snapshot.expansion_get(key).map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
             .ok_or(ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
-        let record = ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record)?;
+        let record = if let Some(cache) = self.expansion_cache
+            && is_compressed_expansion(bytes)
+            && let Some(cached) = cache.get_or_decompress(key, bytes, self.cx).map_err(ExpansionReadError::Record)?
+        {
+            cached
+        } else {
+            ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record)?
+        };
         let text = entry.text(&record).map_err(ExpansionReadError::Record)?;
         Ok(Some(LoadedExpansion { text, origins: Some((entry.call_part, record.column)) }))
     }
@@ -1538,10 +1747,15 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                         Some((one.world_at, nfiles))
                     })
                 };
-                if let Some((world_at, nfiles)) = target
-                    && let Some(res) = records.pack_file_items_with_cx(self.cx, world_at, nfiles, index, surface, edition, text, full.starts_with("/0/"), bump)
-                {
-                    return res.map(Some);
+                if let Some((world_at, nfiles)) = target {
+                    let known_digest = if full.starts_with("/0/") {
+                        None
+                    } else {
+                        self.digests.and_then(|d| d.pack_digest(&full))
+                    };
+                    if let Some(res) = records.pack_file_items_with_cx(self.cx, world_at, nfiles, index, surface, edition, text, known_digest, full.starts_with("/0/"), bump) {
+                        return res.map(Some);
+                    }
                 }
             }
             return CurrentFile::from_text(index, text, edition, bump).map(Some);

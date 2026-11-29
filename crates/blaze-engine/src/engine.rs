@@ -795,6 +795,8 @@ pub struct Answer<'a> {
     pub cells: CellTable<'a, (ContentId, Gen)>,
     /// Each cell's readers, stored flat as sorted keys + [`Csr`] (zero per-cell B-tree nodes).
     pub readers: Readers<'a>,
+    /// Optional 128-bit `ModBloom` filters attached to `(ModNames/ModExports cell, reader)` edges.
+    pub reader_blooms: SMap<'a, (CellId, Name), crate::overlay::ModBloom>,
     /// Each file's planned tasks, sorted.
     pub by_file: SMap<'a, Name, SVec<'a, Name>>,
     /// Cells that moved while a reader of them was not run, with the request they moved in.
@@ -816,10 +818,24 @@ impl<'a> Answer<'a> {
             rows: BTreeMap::new_in(alloc),
             cells: CellTable::new_in(alloc),
             readers: Readers::new_in(alloc),
+            reader_blooms: BTreeMap::new_in(alloc),
             by_file: BTreeMap::new_in(alloc),
             owed_cells: BTreeMap::new_in(alloc),
             owed_tasks: BTreeMap::new_in(alloc),
             with_findings: BTreeSet::new_in(alloc),
+        }
+    }
+
+    /// Attaches a 128-bit `ModBloom` filter to `(cell, reader)` in both the full answer map
+    /// (`save_edit`) and the incremental `Work` delta (`save_changes`), coalescing via bitwise OR.
+    pub fn insert_reader_bloom(&mut self, cell: CellId, reader: Name, bloom: crate::overlay::ModBloom) {
+        let combined = match self.reader_blooms.get(&(cell, reader)) {
+            Some(&prev) => prev.union(bloom),
+            None => bloom,
+        };
+        self.reader_blooms.insert((cell, reader), combined);
+        if let Some(work) = self.work.as_mut() {
+            work.reader_blooms.insert((cell, reader), Some(combined));
         }
     }
 
@@ -986,6 +1002,15 @@ pub enum Plant {
     /// left standing on its key and reads instead of owed (invariants 7 and 13): owed_rows_sim.rs's
     /// control.
     PushedOwedLeftStanding,
+    /// Drops one bit from a `ModBloom` wake mask or reader bloom filter, causing a false negative
+    /// on Bloom-filtered `ModNames`/`ModExports` wake (pages_sim.rs & readers_sim.rs control).
+    DropBloomBit,
+    /// Reuses a tombstoned `TaskId` in `TaskTable` for a newly interned `Name` (pages_sim.rs
+    /// control).
+    StaleTaskIdReuse,
+    /// Skips bumping a moved cell's generation in `Work::generations`, leaving a generation-checked
+    /// reader falsely standing (last_gen_sim.rs & pages_sim.rs control).
+    SkipGenerationBump,
 }
 
 /// What one request did.

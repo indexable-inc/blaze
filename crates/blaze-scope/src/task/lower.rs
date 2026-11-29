@@ -2226,7 +2226,7 @@ const HARNESS_CLIENT: &str = "::proc_macro::bridge::client::Client::";
 /// One `#[proc_macro]`, `#[proc_macro_attribute]`, or `#[proc_macro_derive(..)]` function
 /// declared in a proc-macro crate's root module (either directly in `lib.rs` or via a
 /// root-level macro expansion such as `derive_more-impl`'s `create_derive!`). Used to build
-/// both the crate's `_DECLS` harness static and the wasm64 module's `macros` export manifest
+/// both the crate's `_DECLS` harness static and the native proc-macro export manifest
 /// in identical order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcHarnessEntry<'a> {

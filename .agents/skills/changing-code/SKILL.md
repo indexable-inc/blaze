@@ -102,54 +102,51 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 
 Pursue the longest-term best design by default, not the least work (assume infinite time, even if
 out of distribution): own the layer or port the language's rule properly, and show unitless
-proportional effort bars (`[████████░░]`) when comparing options. Build only what you are proud of,
-on the first iteration too: the first version of a design is already the one you would defend, never
-a placeholder; then iterate. When something is behind the state of the art, do not improve it a
-notch at a time. (1) Aim at the floor from the start; missing it is allowed, aiming lower is not.
-The floor is what an oracle that already knows exactly which results changed would do: redo those
-and the direct readers of each changed value (a reader must rerun to learn whether its own value
-changed), plus unavoidable I/O (a process start, a socket round trip, the bytes of the result). The
-bar is bookkeeping of at most max(10% of that work, a few milliseconds). Before building, write the
-floor for each operation the design serves (no-op, comment edit, body edit, interface edit under
-many dependents, restart, idle memory, peak memory, bytes on disk) and the design's cost beside it
-as a formula in the things that grow (entries, reads, files, dependents); reject a cost that grows
-with what is reachable where the floor grows with what changed; count constants too (a check that
-costs microseconds where a mark costs nanoseconds is off by a hundred); where two measures trade,
-pick the point and say which pays; say plainly what no design reaches (direct readers rerun; every
-instantiation of an edited generic is recompiled; a restart on Linux stats every file). After
-building, every edit-loop measurement reports results changed, direct readers rerun, everything else
-touched, and the ratio of the last to the first two; a ratio over 1.1 is a defect with an owner. The
-compiler's own throughput (type checking, codegen) has no theoretical floor and is compared with the
-best existing tools instead. (2) Work out the best known design (read the competitor's code, the
-literature, the profile) and write the end state before more code: one short spec that starts from
-what the thing must do, states the invariant, covers the whole path the symptom runs through and not
-only the component the last bug was in, and says how the best existing systems solve it (name the
-file); someone outside the work reviews it and its cost table before the build. Then build that end
-state directly: split it into its independent pieces and run them at once in parallel lanes
-(`agents-are-a-cost`), merge them into one tree, verify, measure. An intermediate version is built
-only where the end state cannot be reached without it or where it is itself the measurement that
-decides the design; it is never the plan. Delete what the end state replaces in the same piece of
-work: a new mechanism beside the old ones (a fourth validity check, a third store for one thing, a
-second way a crate is loaded), or a switch between the old path and the new one kept longer than the
-build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes
-can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the
-second fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or
-for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that
-misses) stops all work on it, yours and every lane's, before that second fix lands. The stop ends
-only with an outside verdict: someone outside the work (a fresh agent given the code and the best
-competing system's source but not your reasoning, or a person) says whether the mechanism should
-exist at all; one that should not is deleted with what made it needed, not fixed. Other signs to
-stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
-a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
-fix whose explanation was a guess; work described as written and not compiled for more than one
-round. The speed of the next fix is never a reason to keep the design. (4) Prove the result where it
-counts, judged by end-to-end measurements on a quiet machine before and after: the real target
-projects build and pass their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth first,
-`verify-on-real-projects`), blaze's own invariants are tested and simulated (`testing` skill),
-parsers of hostile bytes are fuzzed, and the head-to-head against the best competitor on the same
-machine is won on every row (`incremental-first` says which rows come first). A change is not
-finished at "the micro-benchmark improved"; it is finished when the real targets work and the
-comparison is won, or when what still blocks that is written down with its evidence.
+proportional effort bars (`[████████░░]`) when comparing options. Go straight to the ideal end-state
+in one parallel sweep (`agents-are-a-cost`, `fan-out-write-only`) and test everything all at once at
+the end — never step through piecemeal intermediate versions or per-wave check/profile loops. Build
+only what you are proud of, on the first iteration too: the first version of a design is already the
+one you would defend, never a placeholder. When something is behind the state of the art, do not
+improve it a notch at a time. (1) Aim at the floor from the start; missing it is allowed, aiming
+lower is not. The floor is what an oracle that already knows exactly which results changed would do:
+redo those and the direct readers of each changed value (a reader must rerun to learn whether its
+own value changed), plus unavoidable I/O (a process start, a socket round trip, the bytes of the
+result). The bar is bookkeeping of at most max(10% of that work, a few milliseconds). Before
+building, write the floor for each operation the design serves (no-op, comment edit, body edit,
+interface edit under many dependents, restart, idle memory, peak memory, bytes on disk) and the
+design's cost beside it as a formula in the things that grow (entries, reads, files, dependents);
+reject a cost that grows with what is reachable where the floor grows with what changed; count
+constants too (a check that costs microseconds where a mark costs nanoseconds is off by a hundred);
+where two measures trade, pick the point and say which pays; say plainly what no design reaches
+(direct readers rerun; every instantiation of an edited generic is recompiled; a restart on Linux
+stats every file). After building, every edit-loop measurement reports results changed, direct
+readers rerun, everything else touched, and the ratio of the last to the first two; a ratio over 1.1
+is a defect with an owner. The compiler's own throughput (type checking, codegen) has no theoretical
+floor and is compared with the best existing tools instead. (2) Work out the best known design (read
+the competitor's code, the literature, the profile) and build that ideal end state directly in one
+sweep: split it into disjoint write-only lanes running in parallel (`agents-are-a-cost`), wire all
+pieces together, and then build, verify, and measure everything all at once. Never build
+intermediate stopgap waves. Delete what the end state replaces in the same piece of work: a new
+mechanism beside the old ones (a fourth validity check, a third store for one thing, a second way a
+crate is loaded), or a switch between the old path and the new one kept longer than the build of the
+new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes can stay
+inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the second
+fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or for one
+symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that misses)
+stops all work on it, yours and every lane's, before that second fix lands. The stop ends only with
+an outside verdict: someone outside the work (a fresh agent given the code and the best competing
+system's source but not your reasoning, or a person) says whether the mechanism should exist at all;
+one that should not is deleted with what made it needed, not fixed. Other signs to stop on: a fast
+path that is an exception to a slower default and must survive a list of conditions; a list of
+special cases that keeps growing; a second mechanism added to cover the first one's gap; a fix whose
+explanation was a guess. The speed of the next fix is never a reason to keep the design. (4) Prove
+the result where it counts, judged by end-to-end measurements on a quiet machine before and after:
+the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
+paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants are tested and simulated
+(`testing` skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best
+competitor on the same machine is won on every row (`incremental-first` says which rows come first).
+A change is not finished at "the micro-benchmark improved"; it is finished when the real targets
+work and the comparison is won, or when what still blocks that is written down with its evidence.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -330,5 +327,27 @@ unambiguous name that makes the real behavior obvious at the call site (e.g. `un
 `drain_by_variant`, `insert_shift`, `remove_swap`, `write_unsynced`) and port all callers in one
 batch (`whole-ports`). Never leave a misleading name behind with a doc comment hoping the next
 reader checks the body.
+
+## no-manual-enum-from (rule 93)
+
+Never hand-write repetitive `impl From<Inner> for Enum` boilerplate (or manual tag/variant dispatch
+tables) for enum variants. Use `bstd::define_union!` for concrete error/value union enums (which
+generates `From<Member>`, `Display`, `Error`, `narrow`, and `widen_into` in one declaration),
+`bstd::enum_from!` (`bstd::comptime`) for generic/lifetime/mixed enums, `bstd::enum_tags!` for dense
+variant tags/names, or Blaze's `#[comptime]` reflection (`inline for` over variants). For
+`#![no_std]` leaf crates below `bstd`, define a tiny local declarative `macro_rules!` helper rather
+than repeating `impl From<T> for E` blocks by hand.
+
+## soa-for-parallel-vecs (rule 95)
+
+Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
+indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
+parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
+power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
+columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
+`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
+`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
+append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
+(`narrow-collection-views`).
 
 <!-- End of the generated rules. Hand-written notes follow. -->

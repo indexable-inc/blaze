@@ -515,11 +515,7 @@ impl fmt::Display for WireError {
     }
 }
 
-impl From<cbor::Error> for WireError {
-    fn from(error: cbor::Error) -> WireError {
-        WireError::Cbor(error)
-    }
-}
+crate::feed::enum_from!(WireError { Cbor(cbor::Error) });
 
 /// The frame's length word, then its body, appended: `body` writes the CBOR array.
 fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)) {

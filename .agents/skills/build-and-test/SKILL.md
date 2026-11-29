@@ -66,43 +66,20 @@ See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wor
 
 ## fan-out-write-only (rule 35)
 
-A lane is a writer. It edits only the paths its brief gives it, in the one directory
-(`one-directory-for-lanes`), with the edit tools or `ast-grep` only (`edit-rust-by-syntax`), commits
-its own piece, and does nothing else: it runs no build, check or test, no cargo, rustc, miri, blaze
-or built binary, starts no helper process, and does not poll or wait on anything. It says plainly
-that its code has not been compiled, lists the tests it wrote and what each should show, and stops
-or goes on writing the next piece. A shared signature changes with all its callers in one pass
-(`whole-ports`), and a base crate is never left half-edited between commits. The coordinator owns
-the build: it builds, checks and tests once, with blaze, owns the green head and every measurement,
-and sends each error to the lane whose file it names; the lane fixes by writing. Bias: writing does
-not wait for compiling. When pieces are independent, start them all now; a lane writes its next
-piece without waiting for the last to compile. A tree that does not compile for a while is normal
-while lanes are mid-piece and stops no one. Do not ask whether to start work that follows from what
-was decided: start it and say so. The head is always green: one head has been built, checked and
-tested whole by blaze, and a lane's piece joins it alone. To admit a piece without stopping the
-other lanes, the coordinator reads the green head's tree into a scratch index, adds only the
-reporting lane's paths as they are on disk, and builds that one commit (`git read-tree <green>`,
-`git add -A -- <the lane's paths>`, `git write-tree`, `git commit-tree`); it becomes the head only
-if it passes, and otherwise its errors are that lane's and go back to it. A cut never takes several
-lanes' uncompiled files at once, and no lane is told to build on another lane's piece until that
-piece is in the green head. The day's measurement table (the test table against main and the
-edit-loop table) is taken on the green head on a quiet machine BEFORE the first piece of the day is
-admitted, so every later number has a baseline. Code a redesign supersedes is reverted from the
-head, not left for nobody to build on. An uncompiled tree stops new work: while the head does not
-compile, or a reported piece has neither joined it nor gone back to its lane, no new lane starts and
-no lane is told to write on top; the coordinator builds, sends the errors back or reverts, and only
-then starts the next wave. Waiting is the waste this rule removes: thirty-eight lanes each waiting
-on its own build is thirty-eight agents not writing, and their separate results had to be redone on
-the combined tree anyway. On the green head the coordinator runs rounds: it builds the whole tree
-once and runs everything at once (the edit-loop table beside the reference, the stale-answer run,
-new project, restart, memory, disk, the revision tests, the unit tests of the crates touched, each
-test a lane named), and every failure goes to the lane whose file it names, with the tree's commit,
-the command and the output. A lane writes so that its piece can join alone: new code beside the old
-until it is switched over, nothing half-applied across files it does not own, each piece with its
-test. What a lane needs to see at run time (a profile's rows, what a command prints, whether a guess
-is right) it asks for as a line in its report: the coordinator runs it in the next round and sends
-the answer. A green head is not yet main: main takes it, or a part of it, when a round is clean on
-that exact commit and the smoke run has passed on it (`proof-before-merge`).
+A lane is strictly write-only. It edits only the disjoint paths its brief gives it, in the one
+directory (`one-directory-for-lanes`), with the edit tools or `ast-grep` only
+(`edit-rust-by-syntax`), and does nothing else: it runs no build, check, test, or profile, no cargo,
+rustc, miri, blaze or built binary, starts no helper process, and does not poll or wait on anything.
+It says plainly that its code has not been compiled, lists the tests it wrote and any cross-lane
+touchpoints, and stops. A shared signature changes with all its callers in one pass (`whole-ports`).
+The coordinator owns verification: fan out all disjoint write-only lanes in parallel to write the
+full ideal end-state in one sweep (`sota-first`, `agents-are-a-cost`), wire any remaining cross-lane
+glue, and then build, check, test, and smoke the entire tree all at once at the end. Send any
+compile or test errors back to the owning lane by file name; never waste cycles building or
+profiling intermediate piecemeal waves while the end-state is still being written. Waiting on
+per-lane or per-wave builds is the waste this rule removes: every separate build has to be redone on
+the combined tree anyway. A clean combined tree joins main only after the full test suite, merge
+gate, and Rule-68 release smoke (`proof-before-merge`) pass on that exact commit.
 
 ## one-directory-for-lanes (rule 36)
 
@@ -149,22 +126,17 @@ See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
 
 Spawn tasks as subagents by default so the coordinator stays free for incoming tasks. An agent costs
 its whole context, and its report loses detail both ways, so the coordinator does tiny
-reads/deletions itself and never starts a fleet just to summarise. But work that splits into
-independent, large pieces is done in parallel (`sota-first`): one lane per piece, with a brief that
-states its outcome, its check and its paths (`one-directory-for-lanes` says how lanes share one
-directory; `fan-out-write-only` how their pieces are built and admitted). There is no cap on the
-number of lanes: what limits them is disjoint files and a tree that compiles. A lane that finds
-itself appending to a list every other lane appends to has found a duplicated fact: say so, and the
-list becomes one declaration. A rewrite of a part is not split across lanes editing the old code in
-place (`interfaces-first`). Do not give one lane a numbered list of pieces that do not depend on
-each other: it will do the first and the rest wait unstarted for hours. When you write such a list,
-ask of each item whether it needs another item's result; each one that does not is its own lane,
-started in the same message or in the next free slot, with its own files and its own check. The same
-holds for you: when you say a piece is "queued", "next" or "when a lane frees up", and nothing it
-needs is missing and a slot is free, start it instead; when you hold something back, say which limit
-holds it (a file that would collide, a tree that does not compile). Review the lanes' lists when
-they report: a "not started" item that could have run beside the others is moved to a lane of its
-own.
+reads/deletions itself and never starts a fleet just to summarise. Work that splits into
+independent, large pieces is fanned out in parallel as write-only subagents (`sota-first`,
+`fan-out-write-only`): one lane per piece on strictly disjoint files in one directory
+(`one-directory-for-lanes`), writing the entire ideal end-state in one sweep with zero intermediate
+per-lane builds, checks, tests, or profiles — then the coordinator builds and tests everything all
+at once at the end and cleans up. There is no cap on the number of lanes: what limits them is
+disjoint files. A lane that finds itself appending to a list every other lane appends to has found a
+duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
+of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
+full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
+or "when a lane frees up", and nothing it needs is missing, start it instead.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 

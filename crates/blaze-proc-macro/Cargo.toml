@@ -1,6 +1,6 @@
 [package]
 name = "blaze-proc-macro"
-description = "Proc macros as wasm32-wasip1 modules in Wasmtime: the module records, a fresh sandboxed instance per call, blaze's server of the pinned proc_macro bridge over blaze-expand's tokens, and expansion records keyed by the module's digest and the input, with the reads each run made"
+description = "Direct in-process native ARM64/host proc macros (dlopen + dlsym over BlazePmHostCallbacks) and confined native build scripts: module records, blaze's server of the pinned proc_macro bridge over blaze-expand's tokens, and expansion records keyed by module digest and input with tracked reads"
 publish = false
 
 version.workspace = true
@@ -10,7 +10,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
-# Decision D105: an expansion runs a proc macro's wasm here, so this crate is the expander's too.
+# Decision D105: an expansion runs a proc macro's native module here, so this crate is the expander's too.
 [package.metadata.blaze]
 producer = ["expander"]
 
@@ -18,10 +18,10 @@ producer = ["expander"]
 doctest = false
 
 [features]
-# Running a module: Wasmtime, the bridge server, the host, the hook and build scripts. Without
-# it: a module's identity and key, the module store's lookup and the expansion records' key and
-# lookup (what a command that expands nothing asks).
-runtime = ["dep:wasmtime", "dep:tracing", "dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools"]
+# Running a module: the native host, the bridge server, the hook and confined native build scripts.
+# Without it: a module's identity and key, the module store's lookup and the expansion records'
+# key and lookup (what a command that expands nothing asks).
+runtime = ["dep:tracing", "dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools"]
 default = ["runtime"]
 
 [dependencies]
@@ -59,9 +59,6 @@ blaze-sha256.workspace = true
 blaze-mem.workspace = true
 # The bridge's byte cursor (`wire.rs`).
 blaze-format = { workspace = true, optional = true }
-# WASI preview 1's calls, over the sandbox's `System`.
-blaze-wasi.workspace = true
-wasmtime = { workspace = true, optional = true }
 # The span a worker waiting on another's load of a module opens (`host.rs`).
 tracing = { workspace = true, optional = true }
 # `script_unit.rs`: a unit graph's build-script units, run for the units they serve.
@@ -106,9 +103,6 @@ blaze-lower.workspace = true
 blaze-surface.workspace = true
 # `tempo_pipeline`: each body checked as blaze-real's stage h does (`to_typeck`'s table).
 blaze-typeck.workspace = true
-# `wasm64_runtime`: live end-to-end `blaze-lir -> wasm64 -> Wasmtime` oracle tests against `blaze_lir::eval`.
-blaze-export.workspace = true
-blaze-lir = { workspace = true, features = ["eval"] }
 
 # N7 (D112): a native script's `sw_vers` answered by the fact shim; the test binary is both the
 # script and the shim (argv[0]), so it has its own main.

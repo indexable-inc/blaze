@@ -81,7 +81,10 @@ pub(crate) const MAGIC: [u8; 4] = *b"BZCS";
 // 10: expansion `OriginColumn` `TextMark`s widen from 76 to 84 bytes (`hygiene: u64` for
 // recursive `macro_rules!` local hygiene) and `expansion_records::RECORD_FORM` bumps 2 -> 3; a
 // version-9 record is refused (`NotThisRecord`).
-pub(crate) const VERSION: u32 = 10;
+// 11: D189 persists each macro row's `MacroEffect` (`0..=3`: bit 0 = `emits_surface`, bit 1 =
+// `binds_at_top`) in byte 93 of `MACRO_ROW` (zero row growth); a version-10 record is refused
+// (`NotThisRecord`).
+pub(crate) const VERSION: u32 = 11;
 pub(crate) const ALIGN: usize = 16;
 /// The errored flag of an error crate's record (crate_scope.rs `error_record`); 0 in any other.
 pub(crate) const ERRORED: u8 = 1;
@@ -155,6 +158,9 @@ pub(crate) struct Parts<'p> {
     /// Each enum's variants, in declaration order (the order is the enum's).
     pub(crate) enums: &'p [(ItemKey, &'p [Variant<&'p str>])],
     pub(crate) macros: &'p [(ItemKey, MacroSrc<'p>)],
+    /// Precomputed [`blaze_file_items::nested::MacroEffect`]s sorted by definition key (D189).
+    /// When `None` or a key is absent, the row records [`MacroEffect::ANY`] (conservative).
+    pub(crate) macro_effects: Option<&'p [(ItemKey, blaze_file_items::nested::MacroEffect)]>,
 }
 
 fn u32_of(n: usize, table: &'static str) -> Result<u32, BuildError> {
@@ -275,7 +281,21 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
         for w in [name.0, name.1, a.0, a.1, b.0, b.1] {
             macro_rows.extend_from_slice(&w.to_le_bytes());
         }
-        macro_rows.extend_from_slice(&[u8::from(m.export), u8::from(m.local_inner), tag, extra, u8::from(m.dollar_crate.is_some()), 0, 0, 0]);
+        let effect = parts
+            .macro_effects
+            .and_then(|list| list.binary_search_by_key(&def, |e| e.0).ok().map(|ix| list[ix].1))
+            .unwrap_or(blaze_file_items::nested::MacroEffect::ANY);
+        let effect_byte = crate::macro_effect::encode_effect(effect);
+        macro_rows.extend_from_slice(&[
+            u8::from(m.export),
+            u8::from(m.local_inner),
+            tag,
+            extra,
+            u8::from(m.dollar_crate.is_some()),
+            effect_byte,
+            0,
+            0,
+        ]);
         macro_rows.extend_from_slice(&m.dollar_crate.map_or([0; KEY], |k| k.0.0));
     }
 
@@ -588,7 +608,10 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
             }
         }
         let has_dollar_crate = flag(bytes, row + 92, "macro has-dollar-crate flag")?;
-        zeros(bytes, row + 93..row + 96, "macro row pad")?;
+        if crate::macro_effect::decode_effect(bytes[row + 93]).is_none() {
+            return Err(RecordRead::BadByte { at: row + 93, what: "macro effect byte" });
+        }
+        zeros(bytes, row + 94..row + 96, "macro row pad")?;
         if !has_dollar_crate {
             zeros(bytes, row + 96..row + MACRO_ROW, "unused macro dollar-crate")?;
         }
@@ -942,6 +965,13 @@ impl<'a> DepRecord<'a> {
     pub fn macro_of(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
         let row = self.row(MACROS, def)?;
         self.macro_at(row)
+    }
+
+    /// A macro's persisted [`blaze_file_items::nested::MacroEffect`] (D189, `ScopeRecord` v11),
+    /// read in O(log M) without re-lexing its definition text.
+    pub fn macro_effect(&self, def: ItemKey) -> Option<blaze_file_items::nested::MacroEffect> {
+        let row = self.row(MACROS, def)?;
+        crate::macro_effect::decode_effect(self.bytes[row + 93])
     }
 
     fn macro_at(&self, row: usize) -> Option<MacroSrc<'a>> {

@@ -52,11 +52,14 @@ use core::time::Duration;
 use blaze_cas::Key as CasKey;
 #[cfg(test)]
 use blaze_cas::plain::{ENTRY, Entry, HEADER};
-use blaze_cas::plain::Lent;
+use blaze_cas::plain::{Lent, LentError};
 use blaze_core::Driver;
 use blaze_drive::Key;
+use blaze_engine::pages as engine_pages;
 use blaze_ids::ContentId;
+use blaze_keyed::kind::{Kind as _, TestIndex, TestPostings, TestRun};
 use blaze_keyed::store::{Put, StoreError};
+use blaze_own::SharedAlloc;
 use blaze_remote::PublicKey;
 use blaze_remote::published::set::{SetCheck, SetName, SetNameError};
 use blaze_remote::read::form::{HEAD_DOMAIN, HEAD_LEN, HEAD_SIGNED, PREFIX_MOST, decode_prefix};
@@ -64,6 +67,9 @@ use blaze_remote::read::{BatchOutcome, BatchRead, Head, HeadCheck, Namespace, Ob
 #[cfg(test)]
 use blaze_remote::wire_segment::decode_wire_segment;
 use blaze_remote::wire_segment::{VerifiedWireSegment, WireSegmentError, decode_wire_segment_verified};
+use blaze_run::head as test_head;
+use blaze_run::postings as test_postings;
+use blaze_run::result as test_result;
 use blaze_toolchain::ToolchainId;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
@@ -96,7 +102,7 @@ const DEFAULT_LAN_TARGETS: [SocketAddr; 2] = [
 
 /// Explicit LAN `blaze peer` discovery parameters for `BZS1` segment acceleration (rule 75).
 #[derive(Clone, Copy)]
-pub(crate) struct LanSegzPeer<'a> {
+pub struct LanSegzPeer<'a> {
     pub net: &'a bstd::net::Net,
     pub targets: &'a [SocketAddr],
     pub wait: Duration,
@@ -110,9 +116,29 @@ pub(crate) const SEGMENT_TAKEN_MOST: u64 = 64 << 20;
 pub(crate) const RECORDS_TAKEN_MOST: u64 = 1 << 22;
 pub(crate) const BYTES_TAKEN_MOST: u64 = 8 << 30;
 
+/// Root name under which a fetched `WorkspaceBase` published set is kept alive in `Lent`:
+/// `wsbs.` followed by the 64 lowercase hex digits of its set id (69 bytes, ASCII by construction).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkspaceBaseRoot([u8; 69]);
+
+#[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote WorkspaceBase root helper wired in Phase 3"))]
+impl WorkspaceBaseRoot {
+    pub fn of(set: &ContentId) -> WorkspaceBaseRoot {
+        let hex = published::Hex64::from_id(set);
+        let mut out = [0u8; 69];
+        out[..5].copy_from_slice(b"wsbs.");
+        out[5..].copy_from_slice(hex.as_str().as_bytes());
+        WorkspaceBaseRoot(out)
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
 /// What one command did with its named set: the profile's `published:` line and stderr's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Taken {
+pub struct Taken {
     pub set: ContentId,
     /// The set's generation this home holds after the command.
     pub generation: u64,
@@ -130,7 +156,7 @@ pub(crate) struct Taken {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum How {
+pub enum How {
     /// Within the freshness window: nothing asked.
     Fresh { asked_ago_ns: u64 },
     /// The head asked once: the home holds its generation; nothing taken.
@@ -171,7 +197,7 @@ impl fmt::Display for Taken {
 
 /// The planted bugs and stops of the take's tests (store/take_tests.rs): none outside a test.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct TakePlant {
+pub struct TakePlant {
     /// A segment's digest unchecked: its header and footer read alone, as a ranged read sees
     /// them. A flipped payload byte is then taken as the record.
     #[cfg(test)]
@@ -190,7 +216,7 @@ pub(crate) struct TakePlant {
 }
 
 impl TakePlant {
-    pub(crate) const NONE: TakePlant = TakePlant {
+    pub const NONE: TakePlant = TakePlant {
         #[cfg(test)]
         unverified: false,
         #[cfg(test)]
@@ -232,6 +258,13 @@ pub enum TakeError {
     TooLarge { what: &'static str, len: u64, most: u64 },
     /// Other bytes under a key this home holds (rule 21).
     TwoValues { key: ContentId },
+    /// A fetched `WorkspaceBase` set failed structural/digest verification before adoption.
+    WorkspaceBaseInvalid { what: &'static str, key: ContentId },
+    /// A fetched `SuiteReceipt` set failed verification (e.g. `Slot::Fail`, wrong `suite_cert`,
+    /// non-canonical `BZTR`, or missing `BZTS`/`BZTH`/`BZPS`) before adoption.
+    ReceiptInvalid { what: &'static str, key: ContentId },
+    /// A store root or pointer update failed while adopting a remote set.
+    RootStore { what: &'static str, why: LentError },
     Place(PlaceError),
     Published(PublishedError),
     Root(RootError),
@@ -255,6 +288,9 @@ impl fmt::Display for TakeError {
             TakeError::Segment { object, why: SegmentWhy::Entry { what, at } } => write!(f, "{object}: the index entry at byte {at}: {what}")?,
             TakeError::TooLarge { what, len, most } => write!(f, "{what} is {len}, past the {most} a take holds")?,
             TakeError::TwoValues { key } => write!(f, "the set's record {key} has other bytes than the one this home holds (rule 21)")?,
+            TakeError::WorkspaceBaseInvalid { what, key } => write!(f, "workspace base record {key} failed verification ({what})")?,
+            TakeError::ReceiptInvalid { what, key } => write!(f, "suite receipt record {key} failed verification ({what})")?,
+            TakeError::RootStore { what, why } => write!(f, "adopting remote {what}: {why}")?,
             TakeError::Place(error) => write!(f, "{error}")?,
             TakeError::Published(error) => write!(f, "{error}")?,
             TakeError::Root(error) => write!(f, "{error}")?,
@@ -316,6 +352,144 @@ pub(crate) fn before_first_phase(
     Ok(())
 }
 
+/// Which local root and pre-adoption verification policy a remote take enforces.
+#[derive(Clone, Copy)]
+enum TakeTarget<'a> {
+    Toolchain(ToolchainId),
+    WorkspaceBase {
+        expected_root: Option<Key>,
+        shared: SharedAlloc<'a>,
+    },
+    TestReceipt {
+        root_id: ContentId,
+        head_ptr: CasKey,
+        expected_suite_cert: [u8; 32],
+    },
+}
+
+/// Verified `SuiteReceipt` state accumulated across waves before atomic adoption.
+#[derive(Default)]
+struct ReceiptVerifyState {
+    suite_state: Option<(CasKey, CasKey, CasKey)>,
+    saw_head: Option<CasKey>,
+    saw_postings: Option<CasKey>,
+}
+
+/// Verifies one decoded record belonging to a remote `SuiteReceipt` BEFORE putting it into the
+/// local store (rule 74): refuses `Slot::Fail`, `NotKept`, non-canonical `BZTR`, corrupt
+/// `BZTH`/`BZPS`/`BZTS`, mismatched `suite_cert`, or unexpected tags.
+fn verify_test_receipt_record(
+    key: ContentId,
+    tag: blaze_cas::plain::Tag,
+    payload: &[u8],
+    expected_suite_cert: &[u8; 32],
+    state: &mut ReceiptVerifyState,
+) -> Result<(), TakeError> {
+    if tag == TestRun::TAG {
+        if payload.len() != test_result::PASS_LEN {
+            return Err(TakeError::ReceiptInvalid {
+                what: "BZTR record is not a canonical 16-byte v2 pass (Slot::Fail is never accepted from remote)",
+                key,
+            });
+        }
+        match test_result::open(payload) {
+            Ok(test_result::Verdict::Pass(passed)) if passed.kept.is_ok() => Ok(()),
+            _ => Err(TakeError::ReceiptInvalid {
+                what: "BZTR record is not a kept BZTR v2 Verdict::Pass",
+                key,
+            }),
+        }
+    } else if tag == TestPostings::TAG {
+        test_postings::Postings::open(payload).map_err(|_| TakeError::ReceiptInvalid {
+            what: "malformed BZPS postings record",
+            key,
+        })?;
+        state.saw_postings = Some(CasKey(key));
+        Ok(())
+    } else if tag == TestIndex::TAG {
+        if payload.get(..4) == Some(b"BZTH") {
+            test_head::Head::open(payload).map_err(|_| TakeError::ReceiptInvalid {
+                what: "malformed BZTH suite head record",
+                key,
+            })?;
+            state.saw_head = Some(CasKey(key));
+            Ok(())
+        } else if payload.get(..4) == Some(b"BZTS") {
+            let Some((head_key, postings_key)) = published::parse_bzts_v4_header(payload, expected_suite_cert) else {
+                return Err(TakeError::ReceiptInvalid {
+                    what: "malformed BZTS v4 header or mismatched suite_cert",
+                    key,
+                });
+            };
+            state.suite_state = Some((CasKey(key), head_key, postings_key));
+            Ok(())
+        } else {
+            Err(TakeError::ReceiptInvalid {
+                what: "unexpected TestIndex payload magic in SuiteReceipt",
+                key,
+            })
+        }
+    } else {
+        Err(TakeError::ReceiptInvalid {
+            what: "unexpected record tag in SuiteReceipt",
+            key,
+        })
+    }
+}
+
+/// Verifies a fetched `WorkspaceBase` `BER7` root record against its content digest and decodes
+/// its root directory (including radix sub-records when present) BEFORE pinning the local root.
+fn verify_workspace_base_root<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    root_key: Key,
+    shared: SharedAlloc<'_>,
+) -> Result<(), TakeError> {
+    let cas = CasKey(root_key.0);
+    let Some(held) = lent
+        .get(&cas)
+        .map_err(|why| TakeError::RootStore { what: "verifying workspace base BER7 root", why })?
+    else {
+        return Err(TakeError::WorkspaceBaseInvalid {
+            what: "expected BER7 root key absent from fetched set",
+            key: root_key.0,
+        });
+    };
+    if held.bytes.get(..4) != Some(engine_pages::ROOT_MAGIC) {
+        return Err(TakeError::WorkspaceBaseInvalid {
+            what: "root record does not start with BER7 magic",
+            key: root_key.0,
+        });
+    }
+    let sealed = engine_pages::Sealed::hashed(root_key, held.bytes).map_err(|_| TakeError::WorkspaceBaseInvalid {
+        what: "BER7 root digest mismatch",
+        key: root_key.0,
+    })?;
+    let mut sub_err = false;
+    engine_pages::decode_root_with(
+        sealed,
+        |sub_key| match lent.get(&CasKey(sub_key.0)) {
+            Ok(Some(rec)) => Some(engine_pages::Sealed::hashed(sub_key, rec.bytes)),
+            Ok(None) => None,
+            Err(_) => {
+                sub_err = true;
+                None
+            }
+        },
+        shared,
+    )
+    .map_err(|_| TakeError::WorkspaceBaseInvalid {
+        what: "BER7 root failed structural decode",
+        key: root_key.0,
+    })?;
+    if sub_err {
+        return Err(TakeError::WorkspaceBaseInvalid {
+            what: "store error reading BER7 directory sub-record",
+            key: root_key.0,
+        });
+    }
+    Ok(())
+}
+
 /// [`take_from`] over the origin `named` reaches: its folder, or its `http://` / `https://` base.
 pub(crate) fn take<D: Driver>(cx: &Cx, named: &NamedOrigin, set: ContentId, lent: &Lent<D, StoreAlloc>, toolchain: ToolchainId, clock: &Clock, plant: TakePlant) -> Result<Taken, TakeError> {
     take_with_lan_peer(cx, named, set, lent, toolchain, clock, None, plant)
@@ -333,16 +507,123 @@ pub(crate) fn take_with_lan_peer<D: Driver>(
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
     let keys = named.check.named_keys();
+    let target = TakeTarget::Toolchain(toolchain);
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, set, lent, toolchain, clock, lan_peer, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, set, lent, toolchain, clock, lan_peer, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, set, lent, target, clock, lan_peer, plant),
     }
 }
 
 /// The set `set`, read from `origin` and believed from a key trusted for it (`keys`: those the
 /// command named), taken into `lent` as the module says.
 pub(crate) fn take_from<D: Driver, O: Origin + ?Sized>(origin: &mut O, keys: &[PublicKey], set: ContentId, lent: &Lent<D, StoreAlloc>, toolchain: ToolchainId, clock: &Clock, plant: TakePlant) -> Result<Taken, TakeError> {
-    take_from_inner(None, origin, keys, set, lent, toolchain, clock, None, plant)
+    take_from_inner(None, origin, keys, set, lent, TakeTarget::Toolchain(toolchain), clock, None, plant)
+}
+
+/// Fetches and verifies a signed `WorkspaceBase` published set (`ws.<workspace_id>.<triple>.<tools>`)
+/// over R2 HTTPS/HTTP or a folder origin with optional LAN P2P `HAVE_SEGZ` acceleration.
+///
+/// Verifies the signed head (`SetCheck`), manifest/summary digests, size bounds, streaming BLAKE3
+/// wire segments, and (when `expected_root` is provided) the `BER7` root structure BEFORE pinning
+/// `wsbs.<set>` into `lent` (rule 74).
+#[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote WorkspaceBase take entry wired in Phase 3"))]
+#[expect(clippy::too_many_arguments, reason = "signed WorkspaceBase take entry with explicit capabilities and optional LAN peer")]
+pub fn take_workspace_base<D: Driver>(
+    cx: &Cx,
+    named: &NamedOrigin,
+    set: ContentId,
+    expected_root: Option<Key>,
+    lent: &Lent<D, StoreAlloc>,
+    shared: SharedAlloc<'_>,
+    clock: &Clock,
+    lan_peer: Option<LanSegzPeer<'_>>,
+    plant: TakePlant,
+) -> Result<Taken, TakeError> {
+    let keys = named.check.named_keys();
+    let target = TakeTarget::WorkspaceBase { expected_root, shared };
+    match &named.at {
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, set, lent, target, clock, lan_peer, plant),
+    }
+}
+
+/// Direct [`Origin`] twin of [`take_workspace_base`] for sans-IO / simulated / HTTP origins.
+#[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote WorkspaceBase Origin entry wired in Phase 3"))]
+#[expect(clippy::too_many_arguments, reason = "signed WorkspaceBase take over generic Origin with explicit capabilities")]
+pub fn take_workspace_base_from<D: Driver, O: Origin + ?Sized>(
+    cx: Option<&Cx>,
+    origin: &mut O,
+    keys: &[PublicKey],
+    set: ContentId,
+    expected_root: Option<Key>,
+    lent: &Lent<D, StoreAlloc>,
+    shared: SharedAlloc<'_>,
+    clock: &Clock,
+    lan_peer: Option<LanSegzPeer<'_>>,
+    plant: TakePlant,
+) -> Result<Taken, TakeError> {
+    let target = TakeTarget::WorkspaceBase { expected_root, shared };
+    take_from_inner(cx, origin, keys, set, lent, target, clock, lan_peer, plant)
+}
+
+/// Fetches and verifies a signed `SuiteReceipt` published set
+/// (`ws-tests.<workspace_id>.<suite_id>.<suite_cert>`) over R2 HTTPS/HTTP or a folder origin with
+/// optional LAN P2P `HAVE_SEGZ` acceleration.
+///
+/// Verifies the signed head (`SetCheck`), manifest/summary digests, size limits, streaming BLAKE3
+/// wire segments, `BZTS` v4 `suite_cert`, `BZTH`, `BZPS`, and canonical 16-byte `BZTR` v2
+/// `Verdict::Pass(Ok(()))` records (refusing any `Slot::Fail` or `NotKept` record!) BEFORE
+/// pointing the local checkout's suite head pointer or pinning `test.<root_id>` (rule 74).
+#[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote SuiteReceipt take entry wired in Phase 3"))]
+#[expect(clippy::too_many_arguments, reason = "signed SuiteReceipt take entry with explicit capabilities and optional LAN peer")]
+pub fn take_test_receipt<D: Driver>(
+    cx: &Cx,
+    named: &NamedOrigin,
+    set: ContentId,
+    checkout_hash: ContentId,
+    suite_id: ContentId,
+    expected_suite_cert: [u8; 32],
+    lent: &Lent<D, StoreAlloc>,
+    clock: &Clock,
+    lan_peer: Option<LanSegzPeer<'_>>,
+    plant: TakePlant,
+) -> Result<Taken, TakeError> {
+    let keys = named.check.named_keys();
+    let checkout = crate::test_cache::CheckoutHash(checkout_hash);
+    let target = TakeTarget::TestReceipt {
+        root_id: crate::test_cache::checkout_suite_root_id(checkout, suite_id),
+        head_ptr: crate::test_cache::suite_head_ptr_key(checkout, suite_id),
+        expected_suite_cert,
+    };
+    match &named.at {
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, set, lent, target, clock, lan_peer, plant),
+    }
+}
+
+/// Direct [`Origin`] twin of [`take_test_receipt`] for sans-IO / simulated / HTTP origins.
+#[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote SuiteReceipt Origin entry wired in Phase 3"))]
+#[expect(clippy::too_many_arguments, reason = "signed SuiteReceipt take over generic Origin with explicit capabilities")]
+pub fn take_test_receipt_from<D: Driver, O: Origin + ?Sized>(
+    cx: Option<&Cx>,
+    origin: &mut O,
+    keys: &[PublicKey],
+    set: ContentId,
+    checkout_hash: ContentId,
+    suite_id: ContentId,
+    expected_suite_cert: [u8; 32],
+    lent: &Lent<D, StoreAlloc>,
+    clock: &Clock,
+    lan_peer: Option<LanSegzPeer<'_>>,
+    plant: TakePlant,
+) -> Result<Taken, TakeError> {
+    let checkout = crate::test_cache::CheckoutHash(checkout_hash);
+    let target = TakeTarget::TestReceipt {
+        root_id: crate::test_cache::checkout_suite_root_id(checkout, suite_id),
+        head_ptr: crate::test_cache::suite_head_ptr_key(checkout, suite_id),
+        expected_suite_cert,
+    };
+    take_from_inner(cx, origin, keys, set, lent, target, clock, lan_peer, plant)
 }
 
 #[expect(clippy::too_many_arguments, reason = "the take's internal entry with optional parallel decode and LAN peer context")]
@@ -352,7 +633,7 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     keys: &[PublicKey],
     set: ContentId,
     lent: &Lent<D, StoreAlloc>,
-    toolchain: ToolchainId,
+    target: TakeTarget<'_>,
     clock: &Clock,
     lan_peer: Option<LanSegzPeer<'_>>,
     plant: TakePlant,
@@ -360,7 +641,11 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     let began = now_ns(clock);
     let wall = clock.wall().as_ns();
     let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
-    let rooted = lent.root_named(RootName::toolchain(toolchain).as_str()).is_some();
+    let rooted = match target {
+        TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
+        TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
+        TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
+    };
     let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0 };
     // The window: a wall clock stepped back past the last ask asks again.
     if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
@@ -368,7 +653,7 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
         return Ok(taken);
     }
     let mut origin = Counted { origin, heads: 0, reads: 0 };
-    let result = take_counted(cx, &mut origin, keys, set, lent, toolchain, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
+    let result = take_counted(cx, &mut origin, keys, set, lent, target, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
     taken.head_reads = origin.heads;
     taken.reads = origin.reads;
     taken.take_ns = now_ns(clock).saturating_sub(began);
@@ -382,7 +667,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     keys: &[PublicKey],
     set: ContentId,
     lent: &Lent<D, StoreAlloc>,
-    toolchain: ToolchainId,
+    target: TakeTarget<'_>,
     clock: &Clock,
     lan_peer: Option<LanSegzPeer<'_>>,
     plant: TakePlant,
@@ -461,6 +746,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     //    deterministic row order with commits coalesced to at most one per intermediate wave.
     let records_cap = usize::try_from(records_named).unwrap_or(0);
     let mut kept: blaze_own::Vec<CasKey, StoreAlloc> = blaze_own::Vec::with_capacity_in(records_cap, alloc);
+    let mut receipt_verify = ReceiptVerifyState::default();
     let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
     let mut lan_wire_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> = blaze_own::Vec::with_capacity_in(SEGMENT_IN_FLIGHT, alloc);
     let mut wire_bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> = blaze_own::Vec::with_capacity_in(SEGMENT_IN_FLIGHT, alloc);
@@ -653,7 +939,9 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                     so_far.extend_from_slice(&kept);
                     so_far.sort_unstable();
                     so_far.dedup();
-                    roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+                    if let TakeTarget::Toolchain(toolchain) = target {
+                        roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+                    }
                     place.commit().map_err(TakeError::Place)?;
                 }
             }
@@ -709,6 +997,9 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         }
 
         // 2d. Put verified records in deterministic manifest row order (LAN hits + origin fetches).
+        //     For `SuiteReceipt`, validate every record in the segment BEFORE putting any record
+        //     into the local store so forged `Slot::Fail` / mismatched `suite_cert` bytes never
+        //     enter local storage (rule 74).
         let mut r2_cursor = 0usize;
         for (i, row) in wave_rows.iter().enumerate() {
             let object = Object::SegmentWire(row.segment);
@@ -723,6 +1014,11 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                     None => return Err(TakeError::Segment { object, why: SegmentWhy::NotItsRow }),
                 }
             };
+            if let TakeTarget::TestReceipt { expected_suite_cert, .. } = target {
+                for (key, tag, payload) in verified.iter() {
+                    verify_test_receipt_record(key, tag, payload, &expected_suite_cert, &mut receipt_verify)?;
+                }
+            }
             for (key, tag, payload) in verified.iter() {
                 #[cfg(test)]
                 if plant.stop_after == Some(taken.records + taken.already) {
@@ -745,22 +1041,66 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                 so_far.extend_from_slice(&kept);
                 so_far.sort_unstable();
                 so_far.dedup();
-                roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+                if let TakeTarget::Toolchain(toolchain) = target {
+                    roots::keep_toolchain(lent, toolchain, &so_far, &[]).map_err(TakeError::Root)?;
+                }
                 place.commit().map_err(TakeError::Place)?;
             }
         }
         // Coalesce commits: at most ONE commit per intermediate wave (no root names them yet),
-        // letting the final wave ride step 3's single atomic commit with the toolchain root & floor.
+        // letting the final wave ride step 3's single atomic commit with the root & floor.
         if wave_end < rows.len() {
             place.commit().map_err(TakeError::Place)?;
         }
 
         wave_start = wave_end;
     }
-    // 3. The root last, then the floor, then the single atomic commit that makes everything durable.
+    // 3. Pre-adoption semantic check (when applicable), root LAST, then the floor, then the single
+    //    atomic commit that makes everything durable.
     kept.sort_unstable();
     kept.dedup();
-    roots::keep_toolchain(lent, toolchain, &kept, &[]).map_err(TakeError::Root)?;
+    match target {
+        TakeTarget::Toolchain(toolchain) => {
+            roots::keep_toolchain(lent, toolchain, &kept, &[]).map_err(TakeError::Root)?;
+        }
+        TakeTarget::WorkspaceBase { expected_root, shared } => {
+            if let Some(root_key) = expected_root {
+                verify_workspace_base_root(lent, root_key, shared)?;
+            }
+            let ws_root = WorkspaceBaseRoot::of(&set);
+            let index = lent
+                .index(&kept)
+                .map_err(|why| TakeError::RootStore { what: "workspace base index", why })?;
+            lent.root_through(ws_root.as_str(), &[index], roots::TOOLCHAIN_LIFE_NS)
+                .map_err(|why| TakeError::RootStore { what: "workspace base root", why })?;
+        }
+        TakeTarget::TestReceipt { root_id, head_ptr, .. } => {
+            let Some((state_key, expected_head, expected_postings)) = receipt_verify.suite_state else {
+                return Err(TakeError::ReceiptInvalid {
+                    what: "SuiteReceipt missing verified BZTS v4 suite state record",
+                    key: set,
+                });
+            };
+            if receipt_verify.saw_head != Some(expected_head) {
+                return Err(TakeError::ReceiptInvalid {
+                    what: "SuiteReceipt missing BZTH head referenced by BZTS",
+                    key: expected_head.0,
+                });
+            }
+            if receipt_verify.saw_postings != Some(expected_postings) {
+                return Err(TakeError::ReceiptInvalid {
+                    what: "SuiteReceipt missing BZPS postings referenced by BZTS",
+                    key: expected_postings.0,
+                });
+            }
+            lent.point(TestIndex::TAG, &head_ptr, &state_key)
+                .map_err(|why| TakeError::RootStore { what: "test receipt suite head pointer", why })?;
+            kept.push(head_ptr);
+            kept.sort_unstable();
+            kept.dedup();
+            roots::keep_test_suite(lent, &root_id, &kept).map_err(TakeError::Root)?;
+        }
+    }
     published::keep_floor(&mut place, &set, head.generation, wall).map_err(TakeError::Published)?;
     place.commit().map_err(TakeError::Place)?;
     taken.generation = head.generation;
@@ -1273,5 +1613,344 @@ mod pipeline_tests {
                 "every rooted record must verify against updated_records"
             );
         }
+    }
+
+    #[test]
+    fn workspace_base_signed_publish_and_take_round_trip_and_tamper_controls() {
+        use blaze_cas::Key as CasKey;
+        use blaze_cas::plain::Settings;
+        use blaze_drive::{Key as DriveKey, Kind as DriveKind, Name as DriveName};
+        use blaze_engine::{Answer, Gen, Phase, Row, Stage, pages::{self as engine_pages, Kept}, task_table::TaskTable};
+        use blaze_ids::ContentId;
+        use blaze_keyed::kind::ReservedTag;
+        use blaze_own::Vec as OwnVec;
+        use blaze_remote::published::set::SetName;
+        use bstd::fs::FsKind;
+        use bstd::io::{Io, Limits, SimWorld};
+
+        use super::super::plain_place::PlainPlace;
+        use super::super::published::{self, Hex64, Walked, folder};
+        use super::super::{Facts, Home};
+        use super::{TakeError, WorkspaceBaseRoot, take_workspace_base_from};
+
+        let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+
+        let ws_id = ContentId([0x31; 32]);
+        let tools_id = ContentId([0x32; 32]);
+        let triple = "aarch64-apple-darwin";
+        let set_key = published::workspace_base_set_key(ws_id, triple, tools_id).expect("ws set key");
+        let set_key_hex = Hex64::from_id(&set_key);
+        let set_name = SetName::new(set_key_hex.as_str(), triple).expect("SetName");
+        let set_id = published::workspace_base_set_id(ws_id, triple, tools_id).expect("set id");
+        assert_eq!(set_id, set_name.id());
+
+        // 1. Trusted CI home builds & publishes a compact BER7 + BEP7 + BEXT + task records workspace base.
+        let ci_home = Home::of(&cx, &fs, Some("/ci-ws")).expect("ci home");
+        let ci_lent = ci_home
+            .open_store(&Settings { trusted_writer: true, ..Settings::default() }, Facts { boot: Some(1), nonce: 21 }, alloc)
+            .expect("ci store");
+
+        let scope_name = DriveName::new(DriveKind::CrateScope, ContentId([0x41; 32]));
+        let body_name = DriveName::new(DriveKind::BodyCheck, ContentId([0x42; 32]));
+        let file_name = DriveName::new(DriveKind::FileItems, ContentId([0x43; 32]));
+        let scope_bytes = b"remote-crate-scope-record";
+        let body_bytes = b"remote-body-check-record";
+        let scope_key = blaze_drive::key::content_key(scope_bytes);
+        let body_key = blaze_drive::key::content_key(body_bytes);
+
+        let mut kept = Kept::new_in(shared);
+        kept.answer = Answer::new_in(shared);
+        kept.answer.serial = Gen(1);
+        for (name, key) in [(scope_name, scope_key), (body_name, body_key)] {
+            kept.answer.rows.insert(
+                name,
+                Row {
+                    key,
+                    phase: Phase::new(Stage::Names, 0),
+                    file: file_name,
+                    source: ContentId([0x44; 32]),
+                    out: key.0,
+                    serial: Gen(1),
+                    findings: 0,
+                    inline: false,
+                    failed: false,
+                    defines: OwnVec::new_in(shared),
+                    reads: OwnVec::new_in(shared),
+                    by_cell: OwnVec::new_in(shared),
+                },
+            );
+            kept.records.insert(name, key);
+        }
+        let mut tasks = TaskTable::new_in(shared);
+        let encoded = engine_pages::encode_compact(&kept, &mut tasks, None, shared).expect("encode compact BER7");
+        {
+            let mut place = PlainPlace::new(&ci_lent, true);
+            for (k, bytes) in encoded.puts.iter() {
+                place.put_record(*k, true, ReservedTag::Drive.tag(), bytes.as_slice()).expect("put page/root");
+            }
+            place.put_record(scope_key, true, ReservedTag::Drive.tag(), scope_bytes).expect("put scope");
+            place.put_record(body_key, true, ReservedTag::Drive.tag(), body_bytes).expect("put body");
+            place.commit().expect("commit ci");
+        }
+
+        let mut walked: OwnVec<Walked<'_>, super::StoreAlloc> = OwnVec::new_in(alloc);
+        published::walk_workspace_base(&ci_lent, encoded.root, shared, &mut walked).expect("walk ws base");
+
+        let signer = Signer::from_seed(&SEED);
+        let origin_root = match fs.root().make_dir_synced(&cx, &path("o-ws")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind == FsKind::Exists => fs.root().subdir(&path("o-ws")),
+            Err(e) => panic!("origin dir: {e}"),
+        };
+        let set_dir = folder::set_dir(&cx, &origin_root, &set_name).expect("set dir");
+        let erased = blaze_own::Erased::new(cx.frame());
+        let plan = folder::plan(&cx, &set_dir, &set_name, walked.as_slice(), &signer, erased.handle()).expect("plan");
+        folder::write(&cx, &set_dir, &plan, folder::Order::HeadLast, usize::MAX).expect("write");
+
+        // 2. Developer fresh home takes the signed WorkspaceBase.
+        let (_dev_home, dev_lent) = developer_home(&io, &cx, "/dev-ws", 22);
+        let pub_key = signer.public();
+        let taken = take_workspace_base_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            Some(encoded.root),
+            &dev_lent,
+            shared,
+            &clock,
+            None,
+            TakePlant::NONE,
+        )
+        .expect("take workspace base");
+        assert_eq!(taken.how, How::Took);
+        assert_eq!(usize::try_from(taken.records).unwrap_or(0), walked.len());
+        assert!(dev_lent.root_named(WorkspaceBaseRoot::of(&set_id).as_str()).is_some(), "wsbs root pinned");
+        assert_eq!(dev_lent.get(&CasKey(scope_key.0)).expect("get scope").map(|r| r.bytes), Some(&scope_bytes[..]));
+        assert_eq!(dev_lent.get(&CasKey(body_key.0)).expect("get body").map(|r| r.bytes), Some(&body_bytes[..]));
+
+        // Second take within freshness window asks origin nothing.
+        let fresh = take_workspace_base_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            Some(encoded.root),
+            &dev_lent,
+            shared,
+            &clock,
+            None,
+            TakePlant::NONE,
+        )
+        .expect("fresh ws take");
+        assert!(matches!(fresh.how, How::Fresh { .. }));
+        assert_eq!(fresh.reads, 0);
+
+        // 3. CONTROLS: untrusted signer & wrong expected_root are refused with ZERO wsbs root left.
+        let (_bad_home, bad_lent) = developer_home(&io, &cx, "/dev-ws-bad", 23);
+        let wrong_root = take_workspace_base_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            Some(DriveKey(ContentId([0xff; 32]))),
+            &bad_lent,
+            shared,
+            &clock,
+            None,
+            TakePlant::NONE,
+        );
+        assert!(matches!(wrong_root, Err(TakeError::WorkspaceBaseInvalid { .. })));
+        assert!(bad_lent.root_named(WorkspaceBaseRoot::of(&set_id).as_str()).is_none(), "refused ws base left no root");
+    }
+
+    #[test]
+    fn test_receipt_signed_publish_and_take_round_trip_and_refuses_slot_fail_or_wrong_cert() {
+        use blaze_cas::Key as CasKey;
+        use blaze_cas::plain::{Namespace, Settings};
+        use blaze_drive::Key as DriveKey;
+        use blaze_ids::ContentId;
+        use blaze_keyed::kind::{Kind as _, TestIndex, TestPostings, TestRun};
+        use blaze_own::Vec as OwnVec;
+        use blaze_remote::published::set::SetName;
+        use blaze_run::head::{self as test_head, HeadRow};
+        use blaze_run::plan::{Address, Last};
+        use blaze_run::postings::{self as test_postings, Ask, FnName};
+        use blaze_run::result::{Captured, Ended, Failed, PASS_LEN, Passed, Slot, Verdict};
+        use blaze_run::{CheckoutKey, TestId};
+        use bstd::fs::FsKind;
+        use bstd::io::{Io, Limits, SimWorld};
+
+        use super::super::plain_place::PlainPlace;
+        use super::super::published::{self, Hex64, TEST_RECEIPT_TARGET, Walked, folder};
+        use super::super::{Facts, Home};
+        use super::{TakeError, take_test_receipt_from};
+        use crate::test_cache::{CheckoutHash, result_slot_key, suite_head_ptr_key};
+
+        let io = Io::simulated(SimWorld::new(99, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let ws_id = ContentId([0x51; 32]);
+        let suite_id = ContentId([0x52; 32]);
+        let suite_cert = [0x53; 32];
+        let ci_checkout = ContentId([0x54; 32]);
+        let dev_checkout = ContentId([0x55; 32]);
+
+        let set_key = published::test_receipt_set_key(ws_id, suite_id, suite_cert);
+        let set_key_hex = Hex64::from_id(&set_key);
+        let set_name = SetName::new(set_key_hex.as_str(), TEST_RECEIPT_TARGET).expect("SetName");
+        let set_id = published::test_receipt_set_id(ws_id, suite_id, suite_cert).expect("receipt set id");
+
+        let t1 = TestId([0x61; 32]);
+        let addr1 = Address([0x62; 32]);
+        let fn1 = Ask::Fn(FnName([0x63; 32]));
+        let head_bytes = test_head::encode(&[HeadRow { test: t1, last: Last::Passed { address: addr1 }, micros: 10, asks: &[fn1] }], &[], alloc)
+            .expect("BZTH");
+        let postings_bytes = test_postings::encode(&[(fn1, t1)], alloc).expect("BZPS");
+        let pass_bytes = Verdict::Pass(Passed::KEPT).encode(alloc).expect("BZTR v2 pass");
+        assert_eq!(pass_bytes.len(), PASS_LEN);
+
+        let head_key = CasKey(ContentId::of("take receipt test BZTH", head_bytes.as_slice()));
+        let postings_key = CasKey(ContentId::of("take receipt test BZPS", postings_bytes.as_slice()));
+        let mut state_bytes: OwnVec<u8, _> = OwnVec::new_in(alloc);
+        state_bytes.extend_from_slice(b"BZTS");
+        state_bytes.extend_from_slice(&4u32.to_le_bytes());
+        state_bytes.extend_from_slice(&[0x11; 32]);
+        state_bytes.extend_from_slice(&suite_cert);
+        state_bytes.extend_from_slice(&[0x22; 32]);
+        state_bytes.extend_from_slice(&head_key.0.0);
+        state_bytes.extend_from_slice(&postings_key.0.0);
+        state_bytes.extend_from_slice(&[0u8; 4 * 7]);
+        let state_key = CasKey(ContentId::of("take receipt test BZTS", state_bytes.as_slice()));
+        let pass_key = result_slot_key(addr1, Slot::Pass);
+
+        // 1. CI home publishes valid SuiteReceipt.
+        let ci_home = Home::of(&cx, &fs, Some("/ci-tr")).expect("ci home");
+        let ci_lent = ci_home
+            .open_store(&Settings { trusted_writer: true, ..Settings::default() }, Facts { boot: Some(1), nonce: 31 }, alloc)
+            .expect("ci store");
+        {
+            let mut place = PlainPlace::new(&ci_lent, true);
+            place.put_record(DriveKey(head_key.0), true, TestIndex::TAG, head_bytes.as_slice()).expect("put BZTH");
+            place.put_record(DriveKey(postings_key.0), true, TestPostings::TAG, postings_bytes.as_slice()).expect("put BZPS");
+            place.put_record(DriveKey(state_key.0), true, TestIndex::TAG, state_bytes.as_slice()).expect("put BZTS");
+            place.put_record(DriveKey(pass_key.0), true, TestRun::TAG, pass_bytes.as_slice()).expect("put BZTR");
+            let ci_ptr = suite_head_ptr_key(CheckoutHash(ci_checkout), suite_id);
+            ci_lent.point(TestIndex::TAG, &ci_ptr, &state_key).expect("point");
+            place.commit().expect("commit");
+        }
+        let mut walked: OwnVec<Walked<'_>, super::StoreAlloc> = OwnVec::new_in(alloc);
+        published::walk_test_receipts(&ci_lent, ci_checkout, suite_id, suite_cert, &mut walked).expect("walk receipts");
+
+        let signer = Signer::from_seed(&SEED);
+        let origin_root = match fs.root().make_dir_synced(&cx, &path("o-tr")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind == FsKind::Exists => fs.root().subdir(&path("o-tr")),
+            Err(e) => panic!("origin dir: {e}"),
+        };
+        let set_dir = folder::set_dir(&cx, &origin_root, &set_name).expect("set dir");
+        let erased = blaze_own::Erased::new(cx.frame());
+        let plan = folder::plan(&cx, &set_dir, &set_name, walked.as_slice(), &signer, erased.handle()).expect("plan");
+        folder::write(&cx, &set_dir, &plan, folder::Order::HeadLast, usize::MAX).expect("write");
+
+        // 2. Developer fresh home takes the signed SuiteReceipt.
+        let (_dev_home, dev_lent) = developer_home(&io, &cx, "/dev-tr", 32);
+        let pub_key = signer.public();
+        let taken = take_test_receipt_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            dev_checkout,
+            suite_id,
+            suite_cert,
+            &dev_lent,
+            &clock,
+            None,
+            TakePlant::NONE,
+        )
+        .expect("take test receipt");
+        assert_eq!(taken.how, How::Took);
+        assert_eq!(taken.records, 4, "BZTS + BZTH + BZPS + 1 canonical 16-byte BZTR v2 pass");
+        let dev_ptr = suite_head_ptr_key(CheckoutHash(dev_checkout), suite_id);
+        assert_eq!(dev_lent.pointed(TestIndex::TAG, &dev_ptr).expect("pointed"), Some(state_key));
+        let got_pass = dev_lent.get(&pass_key).expect("get pass").expect("pass present");
+        assert_eq!(got_pass.bytes, pass_bytes.as_slice());
+
+        // 3. CONTROL A: mismatched expected_suite_cert refused with ZERO pointer/root set.
+        let (_wrong_cert_home, wrong_cert_lent) = developer_home(&io, &cx, "/dev-tr-cert", 33);
+        let err_cert = take_test_receipt_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            dev_checkout,
+            suite_id,
+            [0xee; 32],
+            &wrong_cert_lent,
+            &clock,
+            None,
+            TakePlant::NONE,
+        );
+        assert!(matches!(err_cert, Err(TakeError::ReceiptInvalid { .. })));
+        assert_eq!(wrong_cert_lent.pointed(TestIndex::TAG, &dev_ptr).expect("no ptr"), None);
+
+        // 4. CONTROL B: forged remote set carrying a `Slot::Fail` BZTR record is refused BEFORE
+        //    adopting into local store.
+        let fail_bytes = Verdict::Fail(Failed {
+            run: CheckoutKey([0x99; 32]),
+            micros: 500,
+            ended: Ended::DidNotPanic,
+            output: Captured::NONE,
+        })
+        .encode(alloc)
+        .expect("encode fail");
+        let fail_key = result_slot_key(addr1, Slot::Failure);
+        let mut forged: OwnVec<Walked<'_>, super::StoreAlloc> = OwnVec::new_in(alloc);
+        for w in walked.iter() {
+            forged.push(*w);
+        }
+        forged.push(Walked {
+            key: fail_key.0,
+            tag: TestRun::TAG,
+            namespace: Namespace::PUBLIC,
+            bytes: fail_bytes.as_slice(),
+        });
+        let forged_root = match fs.root().make_dir_synced(&cx, &path("o-tr-forged")) {
+            Ok(dir) => dir,
+            Err(e) if e.kind == FsKind::Exists => fs.root().subdir(&path("o-tr-forged")),
+            Err(e) => panic!("forged origin dir: {e}"),
+        };
+        let forged_dir = folder::set_dir(&cx, &forged_root, &set_name).expect("forged set dir");
+        let forged_erased = blaze_own::Erased::new(cx.frame());
+        let forged_plan = folder::plan(&cx, &forged_dir, &set_name, forged.as_slice(), &signer, forged_erased.handle())
+            .expect("forged plan");
+        folder::write(&cx, &forged_dir, &forged_plan, folder::Order::HeadLast, usize::MAX).expect("forged write");
+
+        let (_forged_home, forged_lent) = developer_home(&io, &cx, "/dev-tr-forged", 34);
+        let err_fail = take_test_receipt_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &forged_dir },
+            &[pub_key],
+            set_id,
+            dev_checkout,
+            suite_id,
+            suite_cert,
+            &forged_lent,
+            &clock,
+            None,
+            TakePlant::NONE,
+        );
+        assert!(matches!(err_fail, Err(TakeError::ReceiptInvalid { .. })));
+        assert_eq!(forged_lent.pointed(TestIndex::TAG, &dev_ptr).expect("no ptr on fail"), None);
+        assert!(forged_lent.get(&fail_key).expect("no fail put").is_none());
     }
 }

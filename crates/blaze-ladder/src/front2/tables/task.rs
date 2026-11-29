@@ -1467,7 +1467,18 @@ fn record_body_observed<'n, 'w>(
     if let Err(differ) = compare_repeats(tables, task, frame, work, RepeatsPlant::Clean) {
         panic!("{differ}");
     }
-    record_body_as(tables, task, frame, work, recorder, keyer, coverage, report, super::super::asks::AsksMet::Again, stretch_store)
+    record_body_as(
+        tables,
+        task,
+        frame,
+        work,
+        recorder,
+        keyer,
+        coverage,
+        report,
+        super::super::asks::AsksMet::Once(super::super::asks::AsksPlant::Clean),
+        stretch_store,
+    )
 }
 
 /// Two answers of one body, one per side of D161 step 3's seam (front2 asks.rs `AsksMet`), that
@@ -1860,12 +1871,16 @@ struct BodyWorldGuard<'v, 'n, 'w, 's> {
 
 impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
     #[inline(never)]
-    fn finish(mut self) {
-        let Some(world) = self.world.take() else { return };
+    fn finish(mut self, tables: Tables<'_, 'n>, recorder: &Recorder<'_>, keyer: Option<&dyn ReadKeyer>) -> Result<(), TaskError> {
+        let Some(world) = self.world.take() else { return Ok(()) };
         if let Some(hold) = self.reuse.take() {
             let (mut store, mut keys, bucket_index) = blaze_own::Box::into_inner(world).into_store_and_keys();
+            let mut flush_err = None;
             let bucket_index = if hold.reuse_buckets {
                 bucket_index.map(|mut ix| {
+                    if let Err(err) = ix.flush_bulk_tables_cache_reads(tables, recorder, keyer) {
+                        flush_err = Some(err);
+                    }
                     ix.end_body_reuse(hold.heads_alloc);
                     ix
                 })
@@ -1886,7 +1901,11 @@ impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
                 },
                 status,
             );
+            if let Some(err) = flush_err {
+                return Err(err);
+            }
         }
+        Ok(())
     }
 }
 
@@ -1936,6 +1955,7 @@ impl Drop for BodyWorldGuard<'_, '_, '_, '_> {
 fn body_world<'v, 'n, 'w, 's>(
     view: Tables<'v, 'n>,
     sink: &dyn ReadSink,
+    bulk_tables_cache: bool,
     name: Name,
     own: ItemKey,
     frame: &BodyFrame<'n>,
@@ -1988,6 +2008,11 @@ fn body_world<'v, 'n, 'w, 's>(
             let (buckets, reuse_buckets) = if view.impl_tables().is_some() {
                 let mut ix = bucket_index.unwrap_or_else(|| super::super::buckets::BucketIndex::lazy_in(view, heads_alloc));
                 ix.begin_body_reuse(world_alloc);
+                if bulk_tables_cache {
+                    ix.enable_bulk_tables_cache_reads();
+                } else {
+                    ix.disable_bulk_tables_cache_reads();
+                }
                 (Some(super::super::buckets::Buckets::from_index_in(ix, world_alloc)), true)
             } else {
                 drop(bucket_index);
@@ -2056,7 +2081,8 @@ fn record_body_as<'n, 'w>(
     };
     // In its own frame and behind a box: this frame rides under the whole check (the guard:
     // tests/front2_alias_opaques.rs `a_seeded_body_checks_on_a_small_stack`).
-    let mut guard = body_world(view, &observed, name, own, frame, asks, alloc, stretch_store)?;
+    let bulk_tables_cache = keyer.is_some() && !recorder.has_plant_drop();
+    let mut guard = body_world(view, &observed, bulk_tables_cache, name, own, frame, asks, alloc, stretch_store)?;
     drop(setup);
     let root = Listed { body, at: None, entry: None };
     let mut goal_hits = AVec::new_in(alloc);
@@ -2272,7 +2298,7 @@ fn collect_body_reads<'v, 'n, 'w>(
     if let Some(error) = observed.error.borrow_mut().take() {
         return Err(error);
     }
-    guard.finish();
+    guard.finish(observed.tables, recorder, observed.keyer)?;
     let _ = view;
     // The root's verdict bytes, then each local fn's (a root with no local fn keeps its bytes).
     let digest = ContentId::of(OUT_DOMAIN, bytes.as_bytes());

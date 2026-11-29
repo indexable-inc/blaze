@@ -184,7 +184,7 @@ impl<'n> RunProcs<'n, '_> {
             return Err(said(format_args!("no proc-macro runner: the workspace has no `Cargo.lock` the units read, so no macro crate is located (units.rs `Laid::lock`)")));
         };
         let members = crate::names::member_dirs(Some(&laid));
-        let names = crate::names::world(cx, self.root, sections.graph, sections.wasm_graph, Some(lockfile.lock), members, env)
+        let names = crate::names::world(cx, self.root, sections.graph, Some(lockfile.lock), members, env)
             .map_err(|error| said(format_args!("no proc-macro runner: the names world: {error}")))?;
         let world = names.made().ok_or_else(|| said(format_args!("no proc-macro runner: the names world was made and not kept (names.rs `world`)")))?;
         if let Some(checkout_dirs) = members {
@@ -720,43 +720,104 @@ fn decode_shard_from_store<'a, 'm>(
     .ok())
 }
 
+fn decode_task_table_from_store<'m>(
+    cx: &Cx,
+    store: &mut dyn crate::store::Store<'m>,
+    chunk_keys: &[Key],
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> Result<Option<blaze_engine::TaskTable<'static>>, CliError> {
+    if chunk_keys.is_empty() {
+        return Ok(None);
+    }
+    let mut store_err: Option<CliError> = None;
+    let decoded = blaze_engine::TaskTable::decode_all(
+        chunk_keys,
+        |key| {
+            if store_err.is_some() {
+                return None;
+            }
+            match store.get(cx, key) {
+                Ok(Some(held)) => Some(Ok(blaze_engine::pages::Sealed::by_store(key, held.bytes, held.proof))),
+                Ok(None) => None,
+                Err(error) => {
+                    store_err = Some(error);
+                    None
+                }
+            }
+        },
+        alloc,
+    );
+    if let Some(error) = store_err {
+        return Err(error);
+    }
+    Ok(decoded.ok())
+}
+
 /// Inspects `Name::unit_graph()` directly on `prev_page_key` and `curr_page_key` when `ug_page`'s
 /// page key moved: returns `Ok(true)` iff the `UnitGraph` row's `out`, `key`, and stored record key
 /// are bit-for-bit identical (meaning `ug_page` moved solely due to a hash-bucket collision with an
 /// unrelated task, so delta `BZRI` remains 100% sound under rule 21).
+#[expect(clippy::too_many_arguments, reason = "explicit prev/curr page keys and TaskTable chunks for compact BEP7")]
 fn unit_graph_row_unchanged<'m>(
     cx: &Cx,
     store: &mut dyn crate::store::Store<'m>,
     prev_page_key: Key,
     curr_page_key: Key,
+    prev_task_chunks: &[Key],
+    curr_task_chunks: &[Key],
     ug_page: u32,
     bits: u8,
+    scratch: blaze_own::SharedAlloc<'static>,
 ) -> Result<bool, CliError> {
     if prev_page_key == Key::default() || curr_page_key == Key::default() {
         return Ok(false);
     }
-    let Some(prev_held) = store.get(cx, prev_page_key)? else { return Ok(false) };
-    let Some(curr_held) = store.get(cx, curr_page_key)? else { return Ok(false) };
-    let Ok(prev_page) = blaze_engine::pages::VerifiedPage::open(
-        blaze_engine::pages::Sealed::by_store(prev_page_key, prev_held.bytes, prev_held.proof),
-        ug_page,
-        bits,
-    ) else {
-        return Ok(false);
-    };
-    let Ok(curr_page) = blaze_engine::pages::VerifiedPage::open(
-        blaze_engine::pages::Sealed::by_store(curr_page_key, curr_held.bytes, curr_held.proof),
-        ug_page,
-        bits,
-    ) else {
-        return Ok(false);
+    let same_chunks = prev_task_chunks == curr_task_chunks;
+    let prev_tasks = decode_task_table_from_store(cx, store, prev_task_chunks, scratch)?;
+    let curr_tasks = if same_chunks {
+        None
+    } else {
+        decode_task_table_from_store(cx, store, curr_task_chunks, scratch)?
     };
     let ug = blaze_drive::Name::unit_graph();
-    let Some(prev_row) = prev_page.row(ug) else { return Ok(false) };
-    let Some(curr_row) = curr_page.row(ug) else { return Ok(false) };
-    Ok(prev_row.facts.out == curr_row.facts.out
-        && prev_row.facts.key == curr_row.facts.key
-        && prev_page.record(ug) == curr_page.record(ug))
+    let prev_sig = {
+        let Some(prev_held) = store.get(cx, prev_page_key)? else { return Ok(false) };
+        let Ok(prev_page) = blaze_engine::pages::VerifiedPage::open(
+            blaze_engine::pages::Sealed::by_store(prev_page_key, prev_held.bytes, prev_held.proof),
+            ug_page,
+            bits,
+        ) else {
+            return Ok(false);
+        };
+        if prev_page.is_compact() {
+            let Some(tasks) = prev_tasks.as_ref() else { return Ok(false) };
+            let Some(row) = prev_page.row_with_tasks(ug, tasks) else { return Ok(false) };
+            (row.facts.out, row.facts.key, prev_page.record_with_tasks(ug, tasks))
+        } else {
+            let Some(row) = prev_page.row(ug) else { return Ok(false) };
+            (row.facts.out, row.facts.key, prev_page.record(ug))
+        }
+    };
+    let curr_sig = {
+        let Some(curr_held) = store.get(cx, curr_page_key)? else { return Ok(false) };
+        let Ok(curr_page) = blaze_engine::pages::VerifiedPage::open(
+            blaze_engine::pages::Sealed::by_store(curr_page_key, curr_held.bytes, curr_held.proof),
+            ug_page,
+            bits,
+        ) else {
+            return Ok(false);
+        };
+        if curr_page.is_compact() {
+            let curr_tasks_ref = if same_chunks { prev_tasks.as_ref() } else { curr_tasks.as_ref() };
+            let Some(tasks) = curr_tasks_ref else { return Ok(false) };
+            let Some(row) = curr_page.row_with_tasks(ug, tasks) else { return Ok(false) };
+            (row.facts.out, row.facts.key, curr_page.record_with_tasks(ug, tasks))
+        } else {
+            let Some(row) = curr_page.row(ug) else { return Ok(false) };
+            (row.facts.out, row.facts.key, curr_page.record(ug))
+        }
+    };
+    Ok(prev_sig == curr_sig)
 }
 
 fn build_page_reuse_oracle<'a, 'm>(
@@ -781,7 +842,7 @@ fn build_page_reuse_oracle<'a, 'm>(
         let prev_ug = prev.pages.get(ug_page).copied().unwrap_or_default();
         let curr_ug = curr.pages.get(ug_page).copied().unwrap_or_default();
         let ug_unchanged = if prev_ug != curr_ug {
-            unit_graph_row_unchanged(cx, store, prev_ug, curr_ug, ug_page_u32, curr.bits)?
+            unit_graph_row_unchanged(cx, store, prev_ug, curr_ug, &prev.task_chunks, &curr.task_chunks, ug_page_u32, curr.bits, scratch)?
         } else {
             false
         };
@@ -835,7 +896,7 @@ fn build_page_reuse_oracle<'a, 'm>(
         }
     }
     if PageReuseOracle::is_page_changed(changed_pages.as_slice(), ug_page)
-        && !unit_graph_row_unchanged(cx, store, prev_ug_key, curr_ug_key, ug_page_u32, curr.bits)?
+        && !unit_graph_row_unchanged(cx, store, prev_ug_key, curr_ug_key, &prev.task_chunks, &curr.task_chunks, ug_page_u32, curr.bits, scratch)?
     {
         return Ok((None, Some(curr)));
     }
@@ -1574,12 +1635,58 @@ pub(crate) fn run_tests_status(
         drop(digest_ctx);
         drop(curr_root);
         let lent = standing.lent;
+        let checkout_id = standing.place.served.root_text().unwrap_or(standing.place.checkout);
+        let checkout_hash = crate::test_cache::CheckoutHash::of_path(checkout_id);
+        let read_source = crate::test_cache::FsEnvReadSource {
+            cx,
+            checkout: Some(root),
+            env: launch.env,
+            bins: &[],
+            frame,
+            alloc,
+        };
         let prep_erased = blaze_own::Erased::new(frame);
         let prep_bump = prep_erased.bump();
-        let prepared = crate::test_drive::prepare_suites(
-            cx, clock, launch.out, specs.as_slice(), &ids, &certificate, tools_digest, config, launch.args, lent, watch, prep_bump,
-        )
-        .map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?;
+        let open_opts = crate::test_cache::OpenOpts {
+            checkout: checkout_hash,
+            changed_items: None,
+            reads: &read_source,
+            #[cfg(test)]
+            plant: crate::test_cache::TestCachePlant::None,
+        };
+        let prepared = {
+            let sel_cx = cx.span("blaze test: check test cache");
+            let now = || blaze_run::Nanos(u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX));
+            let mut print = |bytes: &[u8]| -> Result<(), crate::test_drive::DriveError> {
+                watch.see(blaze_screen::Step::Says);
+                for chunk in bytes.utf8_chunks() {
+                    out.write(&sel_cx, chunk.valid()).map_err(|_| crate::test_drive::DriveError::Print)?;
+                    if !chunk.invalid().is_empty() {
+                        out.write(&sel_cx, "\u{FFFD}").map_err(|_| crate::test_drive::DriveError::Print)?;
+                    }
+                }
+                Ok(())
+            };
+            watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Testing));
+            let prepared = crate::test_drive::prepare_suites_with_opts(
+                specs.as_slice(),
+                &ids,
+                &certificate,
+                tools_digest,
+                config,
+                launch.args,
+                lent,
+                open_opts,
+                &now,
+                &mut print,
+                prep_bump,
+            )
+            .map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?;
+            if matches!(prepared, crate::test_drive::PreparedSuites::Done(_)) {
+                watch.see(blaze_screen::Step::Says);
+            }
+            prepared
+        };
         phases.mark_cx(cx, "test_prepare", frame);
         match prepared {
             // Zero-spawn fast path: every targeted test hit `TestCache` (or was filtered/ignored);

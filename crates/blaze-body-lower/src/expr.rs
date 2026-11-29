@@ -691,6 +691,23 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
 
     /// The place place expression `e` names, before `e`'s own adjustments.
     fn place_unadjusted(&mut self, e: ExprId) -> Result<Place, LowerError> {
+        if !self.env_fields.is_empty()
+            && let Ok(Some(path)) = blaze_typeck::env_fields::use_path(self.body, self.ck, e, 0)
+        {
+            match blaze_typeck::env_fields::cover(self.ck, &self.env_fields, &path) {
+                blaze_typeck::env_fields::Cover::Exact(j) => {
+                    if let Some(&p) = self.env_places.get(j) {
+                        return Ok(p);
+                    }
+                }
+                blaze_typeck::env_fields::Cover::RefOf(j) => {
+                    if let Some(&p) = self.env_raw_places.get(j) {
+                        return Ok(p);
+                    }
+                }
+                _ => {}
+            }
+        }
         match self.expr(e)? {
             Expr::Local(p) => self.bound(p, e),
             Expr::Paren(x) => self.place(x),
@@ -874,7 +891,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         let ty = self.expr_ty(e)?;
         let facts: &'b F = self.facts;
         let bits = match l {
-            Lit::Bool(b) => b as u128,
+            Lit::Bool(b) => u128::from(b),
             Lit::Int(_) => match self.body.call_arg_ints.iter().find(|(x, _)| *x == e) {
                 Some(&(_, v)) => v,
                 None => match facts.int_lit(e) {
@@ -896,10 +913,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             }
             Lit::CStr => {
                 let Some(bytes) = facts.str_lit(e) else { return self.refuse(Construct::NoLiteralValue, e) };
+                if bytes.last() == Some(&0) && !bytes.get(..bytes.len().saturating_sub(1)).is_some_and(|h| h.contains(&0)) {
+                    return Ok(Operand::Const(self.b.new_c_str(bytes, ty)));
+                }
                 let mut nul = Vec::with_capacity_in(bytes.len() + 1, self.alloc);
                 nul.extend_from_slice(bytes);
                 nul.push(0);
-                return Ok(Operand::Const(self.b.new_bytes(&nul, ty)));
+                return Ok(Operand::Const(self.b.new_c_str(&nul, ty)));
             }
         };
         Ok(self.scalar(bits, ty))
@@ -957,7 +977,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             Expr::Continue { target } => self.continue_(e, target),
             Expr::Return { value } => self.return_(e, value),
             Expr::Become { value } => self.become_(e, value),
-            Expr::Let { .. } => self.refuse(Construct::LetChain, e),
+            Expr::Let { pat, init } => self.let_expr_into(dest, e, pat, init),
             Expr::Call { callee, args } => self.call_into(dest, e, callee, args),
             Expr::MethodCall { receiver, args, .. } => self.method_into(dest, e, receiver, args),
             Expr::Unary { op, operand } => self.unary_into(dest, e, op, operand),
@@ -985,11 +1005,12 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             Expr::Struct { fields, base, .. } => self.struct_into(dest, e, fields, base),
             Expr::Record { fields, base } => self.record_into(dest, e, fields, base),
             Expr::Closure { .. } => self.closure_into(dest, e),
-            Expr::FormatArgs { .. } => self.refuse(Construct::FormatArgs, e),
+            Expr::FormatArgs { args, uses } => self.format_args_into(dest, e, args, uses),
             Expr::Await(operand) => self.await_into(dest, e, operand),
-            Expr::Do(_) | Expr::Defer(_) => self.refuse(Construct::Await, e),
+            Expr::Do(operand) => self.do_into(dest, e, operand),
+            Expr::Defer(body_expr) => self.defer_into(dest, e, body_expr),
             Expr::AsyncBlock { .. } => self.coroutine_into(dest, e),
-            Expr::OffsetOf { .. } => self.refuse(Construct::OffsetOf, e),
+            Expr::OffsetOf { ty, fields } => self.offset_of_into(dest, e, ty, fields),
             Expr::Asm { arch, pieces, operands, options, clobber_abis } => {
                 self.asm_into(dest, e, arch, pieces, operands, options, clobber_abis)
             }
@@ -1693,7 +1714,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             _ => return self.refuse(Construct::Malformed, e),
         };
         let kind = match self.tys.value_u64(len) {
-            Some(n) => ConstKind::Scalar { bits: n as u128 },
+            Some(n) => ConstKind::Scalar { bits: u128::from(n) },
             None => match self.node(len, at)? {
                 PNode::ConstParam(i) => ConstKind::Param(i),
                 _ => return self.refuse(Construct::Malformed, e),
@@ -2082,7 +2103,8 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                         };
                         self.scalar(raw.wrapping_neg(), ty)
                     } else {
-                        return self.refuse(Construct::InlineAsm, x);
+                        let ty = self.expr_ty(x)?;
+                        Operand::Const(self.b.new_const(ConstDecl { kind: ConstKind::Anon(x), ty }))
                     };
                     in_ops.push(c_op);
                     AsmOpInput {
@@ -2167,5 +2189,260 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             self.unit(dest, ty, At::Expr(e), span)?;
         }
         Ok(())
+    }
+
+    /// Lowers a standalone `let pat = init` boolean expression into `dest`.
+    fn let_expr_into(&mut self, dest: Place, e: ExprId, pat: PatId, init: ExprId) -> Result<(), LowerError> {
+        let span = self.span(e);
+        let ty = self.adjusted_ty(init)?;
+        let p = self.place(init)?;
+        let fail = self.b.new_block(BlockKind::Normal);
+        let join = self.b.new_block(BlockKind::Normal);
+        let mut out = Vec::new_in(self.alloc);
+        self.match_and_bind(pat, p, ty, fail, e, &mut out)?;
+        self.schedule(&out);
+        let bty = self.bool_ty(At::Expr(e))?;
+        let t_val = self.scalar(1, bty);
+        self.b.assign(dest, Value::Use(t_val), span);
+        self.goto(join, span);
+        self.b.start(fail);
+        let f_val = self.scalar(0, bty);
+        self.b.assign(dest, Value::Use(f_val), span);
+        self.goto(join, span);
+        self.b.start(join);
+        Ok(())
+    }
+
+    /// Iteratively imports a `PTy` from `self.body.types` (written syntax type table) into the
+    /// lowered body's checked/overlay type table.
+    fn import_body_ty(&mut self, root: PTy, at: At) -> Result<PTy, LowerError> {
+        enum Step {
+            Visit(PTy),
+            Build { node: PNode, list_len: usize },
+        }
+        let body_tys = self.body.types;
+        let mut work: Vec<Step, A> = Vec::new_in(self.alloc);
+        let mut vals: Vec<PTy, A> = Vec::new_in(self.alloc);
+        work.push(Step::Visit(root));
+        let mut steps = 0u32;
+        while let Some(step) = work.pop() {
+            steps += 1;
+            if steps > crate::MOST_POSITIONS {
+                return self.refuse_at(Construct::Bound, at);
+            }
+            match step {
+                Step::Visit(t) => {
+                    let node = body_tys.node(t).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                    match node {
+                        PNode::Ref(_, inner)
+                        | PNode::Ptr(_, inner)
+                        | PNode::Slice(inner)
+                        | PNode::ConstValue { ty: inner, .. } => {
+                            work.push(Step::Build { node, list_len: 0 });
+                            work.push(Step::Visit(inner));
+                        }
+                        PNode::Array(elem, len) => {
+                            work.push(Step::Build { node, list_len: 0 });
+                            work.push(Step::Visit(len));
+                            work.push(Step::Visit(elem));
+                        }
+                        PNode::Future(_, a, b) => {
+                            work.push(Step::Build { node, list_len: 0 });
+                            work.push(Step::Visit(b));
+                            work.push(Step::Visit(a));
+                        }
+                        PNode::Tuple(l)
+                        | PNode::Record(_, l)
+                        | PNode::Union(l)
+                        | PNode::Adt(_, l)
+                        | PNode::FnDef(_, l)
+                        | PNode::FnPtr(l, _)
+                        | PNode::Closure { args: l, .. }
+                        | PNode::Coroutine { args: l, .. }
+                        | PNode::Dynamic(l)
+                        | PNode::ExTrait(_, l)
+                        | PNode::Alias { args: l, .. }
+                        | PNode::Opaque(_, l) => {
+                            let entries = body_tys.list(l).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                            work.push(Step::Build { node, list_len: entries.len() });
+                            for &c in entries.iter().rev() {
+                                work.push(Step::Visit(c));
+                            }
+                        }
+                        PNode::Pat(base, l) => {
+                            let entries = body_tys.list(l).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                            work.push(Step::Build { node, list_len: entries.len() });
+                            for &c in entries.iter().rev() {
+                                work.push(Step::Visit(c));
+                            }
+                            work.push(Step::Visit(base));
+                        }
+                        PNode::ExProj { args: l, term, .. } => {
+                            let entries = body_tys.list(l).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                            work.push(Step::Build { node, list_len: entries.len() });
+                            work.push(Step::Visit(term));
+                            for &c in entries.iter().rev() {
+                                work.push(Step::Visit(c));
+                            }
+                        }
+                        leaf => vals.push(self.find_ty(leaf, at)?),
+                    }
+                }
+                Step::Build { node, list_len } => {
+                    let built = match node {
+                        PNode::Ref(m, _) => {
+                            let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::Ref(m, inner), at)?
+                        }
+                        PNode::Ptr(m, _) => {
+                            let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::Ptr(m, inner), at)?
+                        }
+                        PNode::Slice(_) => {
+                            let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::Slice(inner), at)?
+                        }
+                        PNode::ConstValue { bits, .. } => {
+                            let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::ConstValue { ty: inner, bits }, at)?
+                        }
+                        PNode::Array(..) => {
+                            let n = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            let e = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::Array(e, n), at)?
+                        }
+                        PNode::Future(fe, ..) => {
+                            let b = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            let a = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::Future(fe, a, b), at)?
+                        }
+                        PNode::Pat(..) => {
+                            let start = vals.len().checked_sub(list_len).ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            let nl = self.b.intern_list(vals.get(start..).unwrap_or(&[])).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                            vals.truncate(start);
+                            let base = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::Pat(base, nl), at)?
+                        }
+                        PNode::ExProj { trait_, name, .. } => {
+                            let term = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            let start = vals.len().checked_sub(list_len).ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            let nl = self.b.intern_list(vals.get(start..).unwrap_or(&[])).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                            vals.truncate(start);
+                            self.find_ty(PNode::ExProj { trait_, name, args: nl, term }, at)?
+                        }
+                        other => {
+                            let start = vals.len().checked_sub(list_len).ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            let nl = self.b.intern_list(vals.get(start..).unwrap_or(&[])).map_err(|_| self.error_at(Construct::Malformed, at))?;
+                            vals.truncate(start);
+                            let n = match other {
+                                PNode::Tuple(_) => PNode::Tuple(nl),
+                                PNode::Record(s, _) => PNode::Record(s, nl),
+                                PNode::Union(_) => PNode::Union(nl),
+                                PNode::Adt(k, _) => PNode::Adt(k, nl),
+                                PNode::FnDef(k, _) => PNode::FnDef(k, nl),
+                                PNode::FnPtr(_, h) => PNode::FnPtr(nl, h),
+                                PNode::Closure { owner, ordinal, .. } => PNode::Closure { owner, ordinal, args: nl },
+                                PNode::Coroutine { owner, ordinal, .. } => PNode::Coroutine { owner, ordinal, args: nl },
+                                PNode::Dynamic(_) => PNode::Dynamic(nl),
+                                PNode::ExTrait(k, _) => PNode::ExTrait(k, nl),
+                                PNode::Alias { trait_, name, .. } => PNode::Alias { trait_, name, args: nl },
+                                PNode::Opaque(k, _) => PNode::Opaque(k, nl),
+                                _ => return self.refuse_at(Construct::Malformed, at),
+                            };
+                            self.find_ty(n, at)?
+                        }
+                    };
+                    vals.push(built);
+                }
+            }
+        }
+        vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))
+    }
+
+    /// Lowers `core::mem::offset_of!(ty, f0.f1...)` into `Value::OffsetOf`.
+    fn offset_of_into(&mut self, dest: Place, e: ExprId, ty: PTy, fields: List) -> Result<(), LowerError> {
+        if fields.len == 0 {
+            return self.refuse(Construct::OffsetOf, e);
+        }
+        let Some(segs) = self.body.segments.get(fields.range()) else {
+            return self.refuse(Construct::Malformed, e);
+        };
+        let mut names: Vec<blaze_typeck::Name, A> = Vec::with_capacity_in(segs.len(), self.alloc);
+        for seg in segs {
+            names.push(seg.name);
+        }
+        let imported = self.import_body_ty(ty, At::Expr(e))?;
+        let cty = self.canonical_ty(imported, At::Expr(e))?;
+        let (fields_start, fields_len) = self.b.new_offset_of_fields(&names);
+        let span = self.span(e);
+        self.b.assign(dest, Value::OffsetOf { ty: cty, fields_start, fields_len }, span);
+        Ok(())
+    }
+
+    /// Lowers `format_args!(..)` into `Value::FormatArgs { template, args }`, evaluating each
+    /// argument left-to-right and borrowing it into the argument operand list.
+    fn format_args_into(&mut self, dest: Place, e: ExprId, args: List, uses: List) -> Result<(), LowerError> {
+        let span = self.span(e);
+        let ids = self.exprs_in(args, e)?;
+        let Some(use_rows) = self.body.fmt_uses.get(uses.range()) else {
+            return self.refuse(Construct::Malformed, e);
+        };
+        let mut arg_ops: Vec<Operand, A> = Vec::with_capacity_in(ids.len(), self.alloc);
+        for &arg in ids {
+            arg_ops.push(self.borrowed(arg, Mutbl::Not)?);
+        }
+        let pieces_start = u32::try_from(self.fmt_data.len()).unwrap_or(u32::MAX);
+        for u in use_rows {
+            self.fmt_data.extend_from_slice(&u.arg.to_le_bytes());
+            let tag = match u.trait_ {
+                blaze_typeck::FmtTrait::Display => 0u8,
+                blaze_typeck::FmtTrait::Debug => 1,
+                blaze_typeck::FmtTrait::LowerHex => 2,
+                blaze_typeck::FmtTrait::UpperHex => 3,
+                blaze_typeck::FmtTrait::Octal => 4,
+                blaze_typeck::FmtTrait::Binary => 5,
+                blaze_typeck::FmtTrait::LowerExp => 6,
+                blaze_typeck::FmtTrait::UpperExp => 7,
+                blaze_typeck::FmtTrait::Pointer => 8,
+                blaze_typeck::FmtTrait::Count => 9,
+            };
+            self.fmt_data.extend_from_slice(&[tag, 0, 0, 0]);
+        }
+        let pieces_len = u32::try_from(self.fmt_data.len()).unwrap_or(u32::MAX).saturating_sub(pieces_start);
+        let template = u32::try_from(self.fmt_templates.len()).unwrap_or(u32::MAX);
+        self.fmt_templates.push(blaze_body::FmtTemplateRow {
+            literals_start: 0,
+            literals_len: 0,
+            pieces_start,
+            pieces_len,
+            flags: 0,
+        });
+        let ops = self.b.operands(&arg_ops);
+        self.b.assign(dest, Value::FormatArgs { template, args: ops }, span);
+        Ok(())
+    }
+
+    /// Lowers `operand.do` (one-shot lexical algebraic effect suspension) into `StmtKind::Do`.
+    fn do_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> {
+        let span = self.span(e);
+        let op = self.operand(operand)?;
+        let resume = self.b.new_block(BlockKind::Normal);
+        let cancel = self.b.new_block(BlockKind::Normal);
+        self.b.terminate(StmtKind::Do { operand: op, dest, resume, cancel }, span);
+        self.b.start(cancel);
+        self.emit_exit(0, span)?;
+        self.b.terminate(StmtKind::Cancelled, span);
+        self.b.start(resume);
+        Ok(())
+    }
+
+    /// Lowers `defer { body_expr }` by registering `body_expr` for LIFO execution when leaving
+    /// the enclosing lexical scope.
+    fn defer_into(&mut self, dest: Place, e: ExprId, body_expr: ExprId) -> Result<(), LowerError> {
+        let span = self.span(e);
+        let at_sched = self.marks.last().map_or(0, |&m| m as usize);
+        self.defers.push((at_sched, body_expr));
+        let ty = self.expr_ty(e)?;
+        self.unit(dest, ty, At::Expr(e), span)
     }
 }

@@ -18,7 +18,7 @@ use crate::fse::{
     encode_ml_fast, encode_of_fast, normalize_fse_counts, write_fse_header,
 };
 use crate::huffman::{HuffEncCache, encode_huffman_literals_into};
-use crate::xxh64::xxh64;
+use blaze_own::xxhash::xxh64;
 use crate::{CompressOpts, Level, MAX_BLOCK_SIZE, ZSTD_MAGIC, ZstdError};
 
 /// 1 MiB sliding window for `Level::Fast` (matches C `zstd -1`, `wlog = 20`).

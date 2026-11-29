@@ -27,6 +27,7 @@ mod native;
 mod personality;
 pub mod run;
 mod thread_locals;
+pub mod tier_up;
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;

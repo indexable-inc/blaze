@@ -82,7 +82,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         while let Some(p) = todo.pop() {
             match self.pat(p)? {
                 blaze_typeck::Pat::Bind { sub, .. } => {
-                    if let Some((home, _)) = self.slots.get(p.ix()).copied().flatten() {
+                    if let Some((home, _)) = self.pat_state.slots().get(p.ix()).copied().flatten() {
                         let s = match home {
                             super::Home::Slot(s) => Some(s),
                             super::Home::At(v, off) => self.whole_slot((v, off)),
@@ -92,7 +92,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             slots.push(s);
                         }
                     }
-                    if let Some(super::LocalOwn::KeptFlags(s)) = self.owned.get(p.ix()).copied() {
+                    if let Some(super::LocalOwn::KeptFlags(s)) = self.pat_state.owned().get(p.ix()).copied() {
                         slots.push(s);
                     }
                     todo.extend(sub);
@@ -212,7 +212,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let Some(i) = self.super_temps.iter().position(|q| q.0 == p.0) else { return Ok(false) };
         self.super_temps.remove(i);
         self.drop_held(h, true)?;
-        self.owned[p.ix()] = super::LocalOwn::None;
+        self.pat_state.owned_mut()[p.ix()] = super::LocalOwn::None;
         Ok(true)
     }
 }

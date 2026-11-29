@@ -96,12 +96,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// The fields of variant `variant` of `adt` at `place`: through `Downcast` for an enum; a
-    /// field of a type with a `Drop` impl is marked.
+    /// field of a type with a `Drop` impl is marked. Unions share offset 0 without a discriminant.
     fn variant_base(&mut self, adt: ItemKey, variant: u32, place: Place, p: PatId) -> Result<(Place, bool), LowerError> {
         let f = self.adt_facts(adt, At::Pat(p))?;
-        if f.union {
-            return self.refuse_pat(Construct::Union, p);
-        }
         if f.is_enum {
             Ok((self.b.project(place, Proj::Downcast(variant)), f.drop_impl))
         } else {
@@ -332,7 +329,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     }
                     Lit::Float(_) => self.test_float_pat(p, negated, place, ty, fail, e, span),
                     Lit::Str | Lit::ByteStr(_) => self.test_str_pat(p, matches!(l, Lit::ByteStr(_)), place, ty, fail, e, span),
-                    Lit::CStr => self.refuse_pat(Construct::ValuePattern, p),
+                    Lit::CStr => self.test_cstr_pat(p, place, ty, fail, e, span),
                 }
             }
             Pat::Path(_) => match self.pat_def(p) {
@@ -480,6 +477,38 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             let bp = self.b.project(seq_place, Proj::ConstIndex { offset, min_length: len_u32, from_end: false });
             self.switch_eq(Operand::Copy(bp), u128::from(byte), fail, span);
         }
+        Ok(())
+    }
+
+    /// Tests a C-string literal pattern (`c"..."`) against `place` (`&CStr`): emits a canonical
+    /// `ConstKind::CStr` constant and tests equality (`==`).
+    fn test_cstr_pat(
+        &mut self,
+        p: PatId,
+        place: Place,
+        ty: PTy,
+        fail: Block,
+        e: ExprId,
+        span: Span,
+    ) -> Result<(), LowerError> {
+        let Some(bytes) = self.facts.str_pat(p) else {
+            return self.refuse_pat(Construct::ValuePattern, p);
+        };
+        let c = if bytes.last() == Some(&0) && !bytes.get(..bytes.len().saturating_sub(1)).is_some_and(|h| h.contains(&0)) {
+            self.b.new_c_str(bytes, ty)
+        } else {
+            let mut nul = Vec::with_capacity_in(bytes.len() + 1, self.alloc);
+            nul.extend_from_slice(bytes);
+            nul.push(0);
+            self.b.new_c_str(&nul, ty)
+        };
+        let bool_ty = self.bool_ty(At::Pat(p))?;
+        let eq = self.scratch(e, bool_ty);
+        self.b.assign(eq, Value::Binary { op: BBin::Eq, lhs: Operand::Copy(place), rhs: Operand::Const(c) }, span);
+        let ok = self.b.new_block(BlockKind::Normal);
+        let cases = self.b.cases(&[(0, fail)]);
+        self.b.terminate(StmtKind::Switch { on: Operand::Move(eq), cases, otherwise: ok }, span);
+        self.b.start(ok);
         Ok(())
     }
 
@@ -1224,9 +1253,118 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
-    /// `match scrutinee { arms }` into `dest`, arm by arm (the module's rule). An arm's guard
-    /// runs with its bindings made (each must be `Copy`: a guard over a by-move binding is
-    /// refused) and the scrutinee shallowly borrowed, so the guard cannot change what matched.
+    /// Whether pattern `root` has any by-value binding whose type is not `Copy`.
+    fn pat_has_move_binding(&self, root: PatId) -> Result<bool, LowerError> {
+        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+        work.push(root);
+        let mut steps = 0u32;
+        while let Some(q) = work.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return self.refuse_pat(Construct::Bound, root);
+            }
+            match self.pat(q)? {
+                Pat::Bind { ann, sub, .. } => {
+                    let lt = self.local_ty(q)?;
+                    let pt = self.pat_ty(q)?;
+                    let by_value = ann.by_ref.is_none() && lt == pt;
+                    if by_value && !self.is_copy(lt, At::Pat(q))? {
+                        return Ok(true);
+                    }
+                    if let Some(s) = sub {
+                        work.push(s);
+                    }
+                }
+                Pat::Ref { inner, .. } => work.push(inner),
+                Pat::Tuple { elems, .. }
+                | Pat::TupleStruct { elems, .. }
+                | Pat::Slice { elems, .. }
+                | Pat::Or { alts: elems } => work.extend_from_slice(self.pats_in(elems, q)?),
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    for fp in self.field_pats_in(fields, q)? {
+                        work.push(fp.pat);
+                    }
+                }
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Binds pattern `root` in-place to its scrutinee sub-places for guard evaluation without
+    /// moving any non-`Copy` values out of `place` (so a failed guard leaves the scrutinee intact
+    /// for subsequent arms).
+    fn bind_in_place_for_guard(
+        &mut self,
+        root: PatId,
+        root_place: Place,
+        root_ty: PTy,
+        out: &mut Vec<Binding, A>,
+    ) -> Result<(), LowerError> {
+        let mut work: Vec<(PatId, Place, PTy), A> = Vec::new_in(self.alloc);
+        work.push((root, root_place, root_ty));
+        let mut steps = 0u32;
+        while let Some((p, raw_place, raw_ty)) = work.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return self.refuse_pat(Construct::Bound, root);
+            }
+            let (place, ty) = self.peel(p, raw_place, raw_ty)?;
+            let span = self.pat_span(p);
+            match self.pat(p)? {
+                Pat::Missing => return self.refuse_pat(Construct::Malformed, p),
+                Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Bind { ann, name, sub, .. } => {
+                    let lt = self.local_ty(p)?;
+                    let by_ref = match ann.by_ref {
+                        Some(m) => Some(m),
+                        None if lt != ty => match self.node(lt, At::Pat(p))? {
+                            PNode::Ref(m, inner) if inner == ty => Some(m),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    if let Some(m) = by_ref {
+                        self.bind_value(p, name, place, lt, Some(m), span, out, None)?;
+                    } else {
+                        self.bind(p, place);
+                    }
+                    if let Some(s) = sub {
+                        work.push((s, place, ty));
+                    }
+                }
+                Pat::Ref { inner, .. } => {
+                    let it = self.pointee(ty, At::Pat(p))?;
+                    let ip = self.b.project(place, Proj::Deref);
+                    work.push((inner, ip, it));
+                }
+                Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. } => {
+                    let (base, marked, subs) = self.sub_fields(p, place, ty)?;
+                    for &(index, s, fty) in subs.iter().rev() {
+                        let fp = self.b.project_marked(base, Proj::Field { index, ty: fty }, marked);
+                        work.push((s, fp, fty));
+                    }
+                }
+                Pat::Slice { elems, rest } => {
+                    let (_, _, parts) = self.slice_elems(p, elems, rest, ty)?;
+                    for &(proj, sub, sub_ty) in parts.iter().rev() {
+                        if matches!(self.pat(sub)?, Pat::Wild) {
+                            continue;
+                        }
+                        let sp = self.b.project(place, proj);
+                        work.push((sub, sp, sub_ty));
+                    }
+                }
+                Pat::Or { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `match scrutinee { arms }` into `dest`, arm by arm (the module's rule). For an arm with a
+    /// guard and non-`Copy` by-move bindings, bindings are referenced in-place during guard
+    /// evaluation (holding a shallow borrow on the scrutinee) and moved into the arm's locals
+    /// only after the guard succeeds.
     pub(crate) fn match_into(&mut self, dest: Place, e: ExprId, scrutinee: ExprId, arms: List) -> Result<(), LowerError> {
         let span = self.span(e);
         // The Reference, [destructors.scope.temporary]: the scrutinee of a `match` expression is
@@ -1240,7 +1378,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             let fail = self.b.new_block(BlockKind::Normal);
             let bm = self.open();
             let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
-            let guard_or_resume: Option<(Place, Vec<Block, A>)> = if arm.guard.is_some() && self.pat_has_binding_or(arm.pat)? {
+            let has_binding_or = self.pat_has_binding_or(arm.pat)?;
+            let defer_move_bind = arm.guard.is_some() && !has_binding_or && self.pat_has_move_binding(arm.pat)?;
+            let guard_or_resume: Option<(Place, Vec<Block, A>)> = if arm.guard.is_some() && has_binding_or {
                 let firsts = self.first_binds(arm.pat)?;
                 let mut map: Vec<(Name, Place), A> = Vec::with_capacity_in(firsts.len(), self.alloc);
                 for &(name, first_pat) in firsts.iter() {
@@ -1284,6 +1424,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.goto(fail, span);
                 self.b.start(matched);
                 Some((idx_place, resume_blocks))
+            } else if defer_move_bind {
+                self.test_pat(arm.pat, sp, sty, fail, e)?;
+                self.bind_in_place_for_guard(arm.pat, sp, sty, &mut out)?;
+                None
             } else {
                 self.match_and_bind(arm.pat, sp, sty, fail, e, &mut out)?;
                 None
@@ -1291,11 +1435,6 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             self.schedule(&out);
             let mut guard_let_open = false;
             if let Some(g) = arm.guard {
-                for x in out.iter() {
-                    if !self.is_copy(x.ty, At::Pat(arm.pat))? {
-                        return self.refuse_pat(Construct::GuardBindsByMove, arm.pat);
-                    }
-                }
                 let rty = self.find_ty(PNode::Ref(Mutbl::Not, sty), At::Expr(g))?;
                 let fb = self.scratch(g, rty);
                 let o = self.b.origin(false);
@@ -1372,6 +1511,11 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     self.emit_exit(gm, span)?;
                     self.pop_scope();
                     self.b.push(StmtKind::FakeRead(fb), span);
+                }
+                if defer_move_bind {
+                    let mut post_out: Vec<Binding, A> = Vec::new_in(self.alloc);
+                    self.bind_pat(arm.pat, sp, sty, &mut post_out)?;
+                    self.schedule(&post_out);
                 }
             }
             self.lower_into(dest, arm.body)?;

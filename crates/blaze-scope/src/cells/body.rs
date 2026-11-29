@@ -96,6 +96,50 @@ impl<'a> Outside<&'a str> for FinishedScopes<'_, 'a> {
     }
 }
 
+/// The crate's finished scopes as a body solve's tree source ([`Outside`]): every module of the
+/// crate answered from its persisted [`crate::names_record::NamesRecord`] in place (D189 Step 2),
+/// each module the solve read noted.
+pub(crate) struct RecordFinishedScopes<'a> {
+    record: crate::names_record::NamesRecord<'a>,
+    read: RefCell<AVec<'a, ItemKey>>,
+}
+
+impl<'a> RecordFinishedScopes<'a> {
+    pub(crate) fn new(record: crate::names_record::NamesRecord<'a>, alloc: Alloc<'a>) -> RecordFinishedScopes<'a> {
+        RecordFinishedScopes { record, read: RefCell::new(AVec::new_in(alloc)) }
+    }
+
+    /// Every module whose finished scope the solve read, sorted, without repeats.
+    pub(crate) fn read(self) -> AVec<'a, ItemKey> {
+        let mut read = self.read.into_inner();
+        read.sort_unstable();
+        read.dedup();
+        read
+    }
+}
+
+impl<'a> Outside<&'a str> for RecordFinishedScopes<'a> {
+    fn fill(&self, key: ItemKey, into: &mut Filled<'_, &'a str>) -> Result<Option<ContentId>, MemberRefusal> {
+        let Some(view) = self.record.scope(key) else { return Ok(None) };
+        self.read.borrow_mut().push(key);
+        into.bindings.extend(view.bindings());
+        into.globs.extend(blaze_surface::ScopeView::globs(&view));
+        into.defs.extend(blaze_surface::ScopeView::textual(&view));
+        into.marks.extend(view.marks());
+        into.macro_exports = false;
+        let digest = ContentId::of(FINISHED_DOMAIN, &key.0.0);
+        into.textual = Some(digest);
+        Ok(Some(digest))
+    }
+
+    fn chain(&self, key: ItemKey) -> Option<&[ItemKey]> {
+        if self.record.scope(key).is_none() {
+            return None;
+        }
+        self.record.chain(key)
+    }
+}
+
 /// The crate's enums as a body solve reads them, each enum read noted (its variants are in the
 /// body record's read list).
 pub(crate) struct LoggedEnums<'r, 'a> {
@@ -176,7 +220,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     facts: &F,
     built: &Built<'_, 'a>,
     enums: &dyn EnumNames<&'a str>,
-    finished: &FinishedScopes<'_, 'a>,
+    finished: &dyn Outside<&'a str>,
     root: ItemKey,
     tree: BodyTree<'_, 'a>,
     expand: &dyn Fn(ItemKey, Def),
@@ -256,17 +300,17 @@ impl<N: crate::Name> Cells<'_, N> {
     /// here, or a `#[macro_use]` child before the place has no sequence here.
     pub(crate) fn textual_len_at(&self, owner: ItemKey, pos: u32) -> Option<u32> {
         let target = match self.by_key.get(&owner) {
-            Some(&m) => self.modules[m as usize].text,
+            Some(&m) => self.modules.get(m as usize)?.text,
             None => {
                 let &j = self.call_ids.get(&owner)?;
-                self.items[j as usize].expansion?
+                self.items.get(j as usize)?.expansion?
             }
         };
         if target == FragId::MAX {
             return None;
         }
-        let module = self.frags[target as usize].module;
-        let start = self.modules[module as usize].text;
+        let module = self.frags.get(target as usize)?.module;
+        let start = self.modules.get(module as usize)?.text;
         if start == FragId::MAX {
             return None;
         }
@@ -274,7 +318,7 @@ impl<N: crate::Name> Cells<'_, N> {
         let mut stack: AVec<'_, (FragId, usize)> = AVec::new_in(self.alloc);
         stack.push((start, 0));
         while let Some(&(f, si)) = stack.last() {
-            let next = self.frags[f as usize].slots.get(si).copied();
+            let next = self.frags.get(f as usize)?.slots.get(si).copied();
             if f == target && next.is_none_or(|(at, _)| at > pos) {
                 return Some(count);
             }
@@ -293,7 +337,7 @@ impl<N: crate::Name> Cells<'_, N> {
                 }
                 Slot::Mod(_, false) => {}
                 Slot::Mod(child, true) => {
-                    let c = &self.modules[child as usize];
+                    let c = self.modules.get(child as usize)?;
                     if c.foreign || c.unread {
                         continue;
                     }
@@ -305,7 +349,7 @@ impl<N: crate::Name> Cells<'_, N> {
                     }
                 }
                 Slot::Call(j) => {
-                    if let Some(e) = self.items[j as usize].expansion {
+                    if let Some(e) = self.items.get(j as usize).and_then(|it| it.expansion) {
                         stack.push((e, 0));
                     }
                 }

@@ -4127,6 +4127,65 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     }
 }
 
+/// Why [`lower_and_encode_bzir01`] could not produce a drop-elaborated `BZIR01` record.
+#[derive(Debug)]
+pub enum LowerBzirError {
+    /// Body-bundle lowering (`blaze_body_lower::lower_bundle`) refused a construct.
+    Lower(blaze_body_lower::LowerError),
+    /// The lowered root body failed `blaze_body::verify_ref` before drop elaboration.
+    Verify(blaze_body::VerifyError),
+    /// Drop elaboration (`blaze_body_drops::elaborate_with_inits`) failed.
+    Elaborate(blaze_body_drops::ElabError),
+    /// Encoding the drop-elaborated bundle into `BZIR01` failed.
+    Encode(blaze_body::UnifiedError),
+}
+
+impl core::fmt::Display for LowerBzirError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LowerBzirError::Lower(e) => write!(f, "BZIR01 bundle lowering failed: {e:?}"),
+            LowerBzirError::Verify(e) => write!(f, "BZIR01 root body verification failed: {e:?}"),
+            LowerBzirError::Elaborate(e) => write!(f, "BZIR01 drop elaboration failed: {e:?}"),
+            LowerBzirError::Encode(e) => write!(f, "BZIR01 record encoding failed: {e:?}"),
+        }
+    }
+}
+
+impl core::error::Error for LowerBzirError {}
+
+/// Single-lowering Pillar #1 pipeline: lowers a checked body (`view`, `ck`) via
+/// [`blaze_body_lower::lower_bundle`], verifies its root body once (rule 74), runs drop
+/// elaboration via [`blaze_body_drops::elaborate_with_inits`] using sorted `(Stmt, MoveInitState)`
+/// answers from `blaze-flow::moves::inits`, marks [`blaze_body::unified_flags::DROP_ELABORATED`],
+/// and encodes one deterministic `BZIR01` record buffer in `alloc`.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_and_encode_bzir01<A, F, K, N, P>(
+    view: &tc::BodyView<'_>,
+    ck: &tc::Checked<'_>,
+    facts: &F,
+    keys: &K,
+    drop_states: &[(blaze_body::Stmt, blaze_body_drops::MoveInitState)],
+    bool_ty: tc::PTy,
+    needs_drop: N,
+    project_ty: P,
+    alloc: A,
+) -> Result<blaze_own::Vec<u8, A>, LowerBzirError>
+where
+    A: Allocator + Copy,
+    F: blaze_body_lower::BodyFacts,
+    K: blaze_body_lower::BundleKeys,
+    N: Fn(tc::PTy) -> blaze_body_drops::NeedsDrop,
+    P: Fn(tc::PTy, blaze_body::Proj) -> Option<tc::PTy>,
+{
+    let mut bundle = blaze_body_lower::lower_bundle(view, ck, facts, keys, alloc).map_err(LowerBzirError::Lower)?;
+    let verified = blaze_body::verify_ref(bundle.root.view()).map_err(LowerBzirError::Verify)?;
+    let elaborated = blaze_body_drops::elaborate_with_inits(verified, drop_states, bool_ty, needs_drop, project_ty, alloc)
+        .map_err(LowerBzirError::Elaborate)?;
+    bundle.root = elaborated;
+    bundle.flags |= blaze_body::unified_flags::DROP_ELABORATED;
+    bundle.encode_bzir01(ck.types.view(), alloc).map_err(LowerBzirError::Encode)
+}
+
 /// A fn's signature regions reach the borrow check from its head record (D148, piece L3), the
 /// whole path: the program's text, its heads made and their regions filed (L1a, L2), the body's
 /// facts gathered with no signature text read, the lowering reading the column through

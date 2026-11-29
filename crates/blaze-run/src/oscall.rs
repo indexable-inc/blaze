@@ -35,8 +35,297 @@
 
 #![blaze::sans_io]
 
+use blaze_own::AString;
+
 use crate::plan::NotKept;
+use crate::postings::ReadName;
 use crate::result::Refusal;
+
+/// Domain string for hashing outside reads into deterministic [`ReadName`] keys (matches
+/// `crate::child::read_name`, rule 30).
+pub const READ_NAME_DOMAIN: &str = "blaze 2026-11-16 test outside read";
+
+/// Maximum distinct outside reads recorded per test run; exceeding this bound marks the run
+/// `NotKept::Untraced` rather than growing unboundedly (rule 18).
+pub const MAX_READS_PER_TEST: usize = 4096;
+
+/// Logical kind of an outside read persisted in `ReadCatalog` (`BZTS` v4) and evaluated by
+/// `TestCache`. Every variant carries strictly checkout-relative or logical names — never a host
+/// absolute path (rule 21).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum ReadKind {
+    /// Checkout-relative file bytes (BLAKE3 of file contents, or `ABSENT`).
+    FileBytes = 0,
+    /// Checkout-relative file stat facts `(kind, len, exec_bit)` (never mtime/inode).
+    FileStat = 1,
+    /// Checkout-relative directory listing (sorted entry names).
+    DirListing = 2,
+    /// Test-visible environment variable (value or `ABSENT`; excludes `TMPDIR`/`HOME`/`PWD`).
+    EnvVar = 3,
+    /// Spawned workspace binary (`CARGO_BIN_EXE_<n>`): logical binary name.
+    WorkspaceBin = 4,
+}
+
+impl ReadKind {
+    /// Stable catalog wire tag persisted in `BZTS` v4 `ReadCatalog`.
+    pub const fn tag(self) -> u8 {
+        match self {
+            ReadKind::FileBytes => 0,
+            ReadKind::FileStat => 1,
+            ReadKind::DirListing => 2,
+            ReadKind::EnvVar => 3,
+            ReadKind::WorkspaceBin => 4,
+        }
+    }
+
+    /// Decodes a catalog wire tag from `BZTS` v4 `ReadCatalog`.
+    pub const fn from_tag(byte: u8) -> Option<ReadKind> {
+        match byte {
+            0 => Some(ReadKind::FileBytes),
+            1 => Some(ReadKind::FileStat),
+            2 => Some(ReadKind::DirListing),
+            3 => Some(ReadKind::EnvVar),
+            4 => Some(ReadKind::WorkspaceBin),
+            _ => None,
+        }
+    }
+
+    /// Domain-separation tag matching [`crate::child::read_name`] so `ReadKind::read_name` and
+    /// `child::read_name` produce identical [`ReadName`]s for `File`/`Facts`/`Listing`/`Var`, and a
+    /// disjoint tag (`7`) for `WorkspaceBin`.
+    const fn hash_tag(self) -> u8 {
+        match self {
+            ReadKind::FileBytes => 0,
+            ReadKind::FileStat => 1,
+            ReadKind::DirListing => 2,
+            ReadKind::EnvVar => 6,
+            ReadKind::WorkspaceBin => 7,
+        }
+    }
+
+    /// Computes the canonical, machine-free [`ReadName`] for `(self, name)`.
+    pub fn read_name(self, name: &str) -> ReadName {
+        let mut hasher = blaze_blake3::Hasher::new_derive_key(READ_NAME_DOMAIN);
+        hasher.update(&[self.hash_tag()]);
+        hasher.update(name.as_bytes());
+        ReadName(hasher.finalize())
+    }
+}
+
+/// One logical, checkout-relative outside read observed by the sandboxed test wrapper.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReadSpec<'p> {
+    pub kind: ReadKind,
+    pub name: &'p str,
+}
+
+impl ReadSpec<'_> {
+    /// Deterministic [`ReadName`] of this read.
+    pub fn read_name(&self) -> ReadName {
+        self.kind.read_name(self.name)
+    }
+}
+
+/// Checkout-relative classification of an observed OS call for incremental caching: never emits
+/// host absolute paths into [`ReadName`] (rule 21).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CheckoutClass<'p> {
+    /// Cacheable checkout-relative or logical outside read.
+    Ask(ReadSpec<'p>),
+    /// Process-private (`Temp`, `Constant`, `Random`, `TMPDIR`, `CLOCK_MONOTONIC`, `CLOCK_CPU`,
+    /// own loopback socket): contributes no external ask.
+    Own,
+    /// Impure or host-dependent call: test pass is not cached and always reruns naming `NotKept`.
+    NotKept(NotKept),
+    /// Disallowed side effect: wrapper fails with `EPERM` and records the refusal.
+    Refused { refusal: Refusal, what: &'p str },
+}
+
+/// Returns `true` for host-identity or launcher-internal environment variables that must never be
+/// hashed into a machine-free [`ReadName`] (`HOME`, `PWD`, `OLDPWD`, `USER`, `LOGNAME`,
+/// `HOSTNAME`, `SHELL`, `SHLVL`, `_`, `BLAZE_LAUNCH_*`). Note `TMPDIR` is handled separately as
+/// [`CheckoutClass::Own`] because each test gets an isolated temporary directory.
+pub fn is_host_env_var(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME" | "PWD" | "OLDPWD" | "USER" | "LOGNAME" | "HOSTNAME" | "SHELL" | "SHLVL" | "_"
+    ) || name.starts_with("BLAZE_LAUNCH_")
+}
+
+/// Validates that `path` is strictly checkout-relative: no leading `/`, no `.` or `..` segments,
+/// no empty segments (`//`), and no NUL bytes (`""` represents the checkout root itself).
+pub fn is_valid_checkout_rel_path(path: &str) -> bool {
+    if path.as_bytes().contains(&0) {
+        return false;
+    }
+    if path.is_empty() {
+        return true;
+    }
+    if path.starts_with('/') {
+        return false;
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Normalizes `raw` (resolving relative paths against `cwd`, collapsing `.`, `..`, and `//`) into
+/// `out` and classifies it as `Constant`, `Random`, `Temp`, checkout-relative `Root(rel)` (with
+/// zero host prefix), or `Outside(abs)`.
+pub fn resolve_path<'a>(
+    raw: &str,
+    cwd: &str,
+    checkout_root: &str,
+    temp_dir: &str,
+    out: &'a mut AString<'_>,
+) -> Where<'a> {
+    out.clear();
+    if raw.is_empty() {
+        return Where::Outside("");
+    }
+    let push_part = |buf: &mut AString<'_>, part: &str| {
+        for seg in part.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some(last_slash) = buf.as_str().rfind('/') {
+                    buf.truncate(last_slash);
+                } else {
+                    buf.clear();
+                }
+            } else {
+                buf.push('/');
+                buf.push_str(seg);
+            }
+        }
+    };
+    if raw.starts_with('/') {
+        push_part(out, raw);
+    } else {
+        push_part(out, cwd);
+        push_part(out, raw);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+
+    match out.as_str() {
+        "/dev/null" | "/dev/zero" => return Where::Constant,
+        "/dev/random" | "/dev/urandom" => return Where::Random,
+        _ => {}
+    }
+
+    let strip_prefix_dir = |candidate: &str, base: &str| -> Option<usize> {
+        let base = base.trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        if candidate == base {
+            return Some(candidate.len());
+        }
+        if let Some(rest) = candidate.strip_prefix(base)
+            && rest.starts_with('/')
+        {
+            return Some(base.len() + 1);
+        }
+        None
+    };
+
+    // Match `temp_dir` before `checkout_root` so a temp dir under the checkout stays `Where::Temp`.
+    if !temp_dir.is_empty() {
+        let cand = out.as_str();
+        let trimmed_temp = temp_dir.trim_end_matches('/');
+        let temp_match = strip_prefix_dir(cand, trimmed_temp).is_some()
+            || cand
+                .strip_prefix("/private")
+                .is_some_and(|stripped| strip_prefix_dir(stripped, trimmed_temp).is_some())
+            || trimmed_temp
+                .strip_prefix("/private")
+                .is_some_and(|stripped| strip_prefix_dir(cand, stripped).is_some());
+        if temp_match {
+            out.clear();
+            return Where::Temp;
+        }
+    }
+
+    if !checkout_root.is_empty() {
+        let trimmed_root = checkout_root.trim_end_matches('/');
+        let rel_start = strip_prefix_dir(out.as_str(), trimmed_root).or_else(|| {
+            out.as_str()
+                .strip_prefix("/private")
+                .and_then(|s| strip_prefix_dir(s, trimmed_root).map(|off| off + "/private".len()))
+        });
+        if let Some(start) = rel_start {
+            return Where::Root(out.as_str().get(start..).unwrap_or(""));
+        }
+    }
+
+    Where::Outside(out.as_str())
+}
+
+/// Classifies an observed OS operation for checkout-relative incremental caching without leaking
+/// host absolute paths into [`ReadName`].
+///
+/// `bins` pairs `(stub_abs_path, logical_bin_name)` for each `CARGO_BIN_EXE_<n>` exposed to the
+/// test.
+pub fn classify_checkout_op<'p>(op: &Op<'p>, bins: &[(&'p str, &'p str)]) -> CheckoutClass<'p> {
+    match *op {
+        Op::Open { at: Where::Root(rel), access: Access::Read } => {
+            if is_valid_checkout_rel_path(rel) {
+                CheckoutClass::Ask(ReadSpec { kind: ReadKind::FileBytes, name: rel })
+            } else {
+                CheckoutClass::NotKept(NotKept::Untraced)
+            }
+        }
+        Op::Stat { at: Where::Root(rel) } => {
+            if is_valid_checkout_rel_path(rel) {
+                CheckoutClass::Ask(ReadSpec { kind: ReadKind::FileStat, name: rel })
+            } else {
+                CheckoutClass::NotKept(NotKept::Untraced)
+            }
+        }
+        Op::ReadDir { at: Where::Root(rel) } => {
+            if is_valid_checkout_rel_path(rel) {
+                CheckoutClass::Ask(ReadSpec { kind: ReadKind::DirListing, name: rel })
+            } else {
+                CheckoutClass::NotKept(NotKept::Untraced)
+            }
+        }
+        Op::Open { at: Where::Outside(_), access: Access::Read }
+        | Op::Stat { at: Where::Outside(_) }
+        | Op::ReadDir { at: Where::Outside(_) } => CheckoutClass::NotKept(NotKept::Foreign),
+        Op::Env { name } => {
+            if name == "TMPDIR" {
+                CheckoutClass::Own
+            } else if let Some(bin) = name.strip_prefix("CARGO_BIN_EXE_") {
+                if !bin.is_empty() {
+                    CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: bin })
+                } else {
+                    CheckoutClass::NotKept(NotKept::Untraced)
+                }
+            } else if is_host_env_var(name) {
+                CheckoutClass::NotKept(NotKept::Untraced)
+            } else {
+                CheckoutClass::Ask(ReadSpec { kind: ReadKind::EnvVar, name })
+            }
+        }
+        Op::Spawn { program } => match bins.iter().find(|(stub, _)| *stub == program) {
+            Some((_, bin_name)) => CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: bin_name }),
+            None => CheckoutClass::NotKept(NotKept::Foreign),
+        },
+        _ => match classify(op) {
+            Class::Own => CheckoutClass::Own,
+            Class::NotKept(why) => CheckoutClass::NotKept(why),
+            Class::Refused { refusal, what } => CheckoutClass::Refused { refusal, what },
+            Class::Ask(_) => CheckoutClass::NotKept(NotKept::Untraced),
+        },
+    }
+}
 
 /// Where a path is, as the wrapper resolved it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -449,5 +738,83 @@ mod tests {
         assert_eq!(rule(Kind::ClockCpu, Site::None), Some(Rule::Own));
         assert_eq!(classify(&Op::Clock(Clock::Wall)), Class::NotKept(NotKept::Clock));
         assert_eq!(classify_with(&Op::Clock(Clock::Wall), &bins), Class::NotKept(NotKept::Clock));
+    }
+
+    #[test]
+    fn resolve_path_canonicalizes_checkout_relative_without_host_prefix() {
+        use blaze_own::{Alloc, String};
+
+        use super::{Where, is_valid_checkout_rel_path, resolve_path};
+
+        let root = "/Users/dev/worktrees/wt-a";
+        let cwd = "/Users/dev/worktrees/wt-a/crates/foo";
+        let temp = "/tmp/blaze-test/row-0";
+        let mut buf = String::new_in(Alloc::global());
+
+        assert_eq!(resolve_path("../bar/./fixtures//a.json", cwd, root, temp, &mut buf), Where::Root("crates/bar/fixtures/a.json"));
+        assert!(is_valid_checkout_rel_path("crates/bar/fixtures/a.json"));
+        assert!(!is_valid_checkout_rel_path("/Users/dev/worktrees/wt-a/Cargo.toml"));
+        assert!(!is_valid_checkout_rel_path("../escape"));
+
+        assert_eq!(resolve_path("/Users/dev/worktrees/wt-a/Cargo.toml", cwd, root, temp, &mut buf), Where::Root("Cargo.toml"));
+        assert_eq!(resolve_path("/Users/dev/worktrees/wt-a", cwd, root, temp, &mut buf), Where::Root(""));
+        assert_eq!(resolve_path("/tmp/blaze-test/row-0/scratch.bin", cwd, root, temp, &mut buf), Where::Temp);
+        assert_eq!(resolve_path("/dev/null", cwd, root, temp, &mut buf), Where::Constant);
+        assert_eq!(resolve_path("/dev/urandom", cwd, root, temp, &mut buf), Where::Random);
+        assert_eq!(resolve_path("/etc/hosts", cwd, root, temp, &mut buf), Where::Outside("/etc/hosts"));
+    }
+
+    #[test]
+    fn classify_checkout_op_handles_reads_clocks_env_and_matches_child_read_name() {
+        use super::{Access, Asked, CheckoutClass, ReadKind, ReadSpec, Where, classify_checkout_op};
+        use crate::child::read_name;
+        use crate::result::Refusal;
+
+        let bins = [("/wt/.blaze/v2/bin/helper", "helper")];
+        assert_eq!(
+            classify_checkout_op(&Op::Open { at: Where::Root("tests/fixture.txt"), access: Access::Read }, &bins),
+            CheckoutClass::Ask(ReadSpec { kind: ReadKind::FileBytes, name: "tests/fixture.txt" }),
+        );
+        assert_eq!(
+            classify_checkout_op(&Op::Stat { at: Where::Root("tests/fixture.txt") }, &bins),
+            CheckoutClass::Ask(ReadSpec { kind: ReadKind::FileStat, name: "tests/fixture.txt" }),
+        );
+        assert_eq!(
+            classify_checkout_op(&Op::ReadDir { at: Where::Root("tests") }, &bins),
+            CheckoutClass::Ask(ReadSpec { kind: ReadKind::DirListing, name: "tests" }),
+        );
+        assert_eq!(
+            classify_checkout_op(&Op::Open { at: Where::Outside("/etc/passwd"), access: Access::Read }, &bins),
+            CheckoutClass::NotKept(NotKept::Foreign),
+        );
+        assert_eq!(
+            classify_checkout_op(&Op::Open { at: Where::Root("Cargo.toml"), access: Access::Write }, &bins),
+            CheckoutClass::Refused { refusal: Refusal::Write, what: "Cargo.toml" },
+        );
+        assert_eq!(classify_checkout_op(&Op::Env { name: "TMPDIR" }, &bins), CheckoutClass::Own);
+        assert_eq!(classify_checkout_op(&Op::Env { name: "HOME" }, &bins), CheckoutClass::NotKept(NotKept::Untraced));
+        assert_eq!(classify_checkout_op(&Op::Env { name: "PWD" }, &bins), CheckoutClass::NotKept(NotKept::Untraced));
+        assert_eq!(
+            classify_checkout_op(&Op::Env { name: "MY_FIXTURE" }, &bins),
+            CheckoutClass::Ask(ReadSpec { kind: ReadKind::EnvVar, name: "MY_FIXTURE" }),
+        );
+        assert_eq!(
+            classify_checkout_op(&Op::Env { name: "CARGO_BIN_EXE_helper" }, &bins),
+            CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: "helper" }),
+        );
+        assert_eq!(
+            classify_checkout_op(&Op::Spawn { program: "/wt/.blaze/v2/bin/helper" }, &bins),
+            CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: "helper" }),
+        );
+        assert_eq!(classify_checkout_op(&Op::Clock(Clock::Monotonic), &bins), CheckoutClass::Own);
+        assert_eq!(classify_checkout_op(&Op::Clock(Clock::Cpu), &bins), CheckoutClass::Own);
+        assert_eq!(classify_checkout_op(&Op::Clock(Clock::Wall), &bins), CheckoutClass::NotKept(NotKept::Clock));
+
+        // Verify ReadKind::read_name matches child::read_name byte-for-byte.
+        assert_eq!(ReadKind::FileBytes.read_name("tests/a.txt"), read_name(&Asked::File("tests/a.txt")));
+        assert_eq!(ReadKind::FileStat.read_name("tests/a.txt"), read_name(&Asked::Facts("tests/a.txt")));
+        assert_eq!(ReadKind::DirListing.read_name("tests"), read_name(&Asked::Listing("tests")));
+        assert_eq!(ReadKind::EnvVar.read_name("MY_FIXTURE"), read_name(&Asked::Var("MY_FIXTURE")));
+        assert_ne!(ReadKind::WorkspaceBin.read_name("helper"), ReadKind::EnvVar.read_name("helper"));
     }
 }

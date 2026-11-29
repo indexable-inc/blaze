@@ -89,11 +89,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn str(&mut self) -> Result<&'a str, Malformed> {
-        let len = self.usize()?;
-        let len = usize::try_from(len).map_err(|_| short("a string"))?;
-        let bytes = self.bytes.take(len).map_err(|_| short("a string"))?;
-        std::str::from_utf8(bytes)
-            .map_err(|_| Malformed::NotUtf8)
+        self.bytes.str_u64().map_err(|err| match err.wanted {
+            cursor::Wanted::Utf8 { .. } => Malformed::NotUtf8,
+            _ => short("a string"),
+        })
     }
 
     /// The tag of an `Option`: whether it is `Some`.
@@ -116,12 +115,8 @@ impl<'a> Reader<'a> {
 
     /// The length of a `Vec`.
     pub(crate) fn count(&mut self) -> Result<usize, Malformed> {
-        let len = self.usize()?;
         // Each element is at least a byte: a length past the bytes left is no request.
-        match usize::try_from(len) {
-            Ok(len) if len <= self.bytes.left() => Ok(len),
-            _ => Err(short("a list")),
-        }
+        self.bytes.count_u64(1).map_err(|_| short("a list"))
     }
 }
 
@@ -134,7 +129,7 @@ impl Writer<'_> {
     /// Writes `value` over the `usize` written at `at`: a count known only once what it
     /// counts is written.
     pub(crate) fn set_usize(&mut self, at: usize, value: u64) {
-        self.out[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        self.out.patch_u64(at, value);
     }
 
     pub(crate) fn u8(&mut self, value: u8) {
@@ -142,7 +137,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn bool(&mut self, value: bool) {
-        self.out.put_u8(value as u8);
+        self.out.put_u8(u8::from(value));
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
@@ -160,8 +155,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn str(&mut self, value: &str) {
-        self.usize(value.len() as u64);
-        self.out.put_bytes(value.as_bytes());
+        self.out.put_bytes_u64(value.as_bytes());
     }
 
     pub(crate) fn some(&mut self, some: bool) {

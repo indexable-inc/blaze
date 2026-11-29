@@ -173,6 +173,9 @@ pub mod automation;
 pub mod blobs;
 /// Block devices (D182): `Block` over a `Device` (a file, the simulated device, a raw device).
 pub mod block;
+/// Safe single-threaded linear startup capability (`Boot`), `POSIX_SPAWN_SETSID` daemonization
+/// planner (`DaemonOpts`, `DaemonPlan`, `DaemonSpawnAction`), and deterministic `BootMachine`.
+pub mod boot;
 /// Budgets: the byte limit of a `Net` and the quota of a `Dir`, and the `Over` each ends in.
 pub mod budget;
 #[expect(
@@ -197,6 +200,8 @@ pub mod crypto;
 /// Standard 5-field cron schedule parser and next-occurrence iterator over [`time::DateTime`].
 pub mod cron;
 pub mod cx;
+/// Lexical context parameters (`using!` / `with_cx!` / `CxBundle`), zero-TLS explicit threading.
+pub mod context;
 /// The device capabilities: `Camera`, `Screen`, `Location`, `Bluetooth`, `Usb`, `Serial`,
 /// `Clipboard`, `Notify`.
 pub mod device;
@@ -243,6 +248,8 @@ pub mod git;
 /// The simulated host behind the capabilities blaze-core has no effect for, and how a call
 /// on one fails.
 pub mod hosted;
+/// Zero-cost guaranteed-inlined visitor control flow (`inline_visit!` / `VisitControl`) and `PureWitness`.
+pub mod inline_visit;
 /// Standard input: `In`, the byte stream a program was started with.
 pub mod input;
 pub mod io;
@@ -308,15 +315,15 @@ pub mod guest;
 pub mod hosting;
 // The `dry` and `ask` layers and the `fake` providers, at the host's seam (run.md).
 pub mod layers;
-/// High-performance Wasmtime 64 (`memory64`) batched sans-IO host/guest ring ABI (`blaze_host_v1`).
-pub mod wasm64;
 /// Compile-time reflection & zero-proc-macro derive bridge (`cfg(blaze)` comptime-first).
 pub mod comptime;
 /// Order-independent, zero-overhead compile-time Type Sets with safe disjoint borrows & `Lacks<T>`.
 pub mod type_set;
 /// Anonymous Union Types (`A | B | C`) with small local tags, by-value widening & narrowing.
 pub mod union_ty;
-/// Zero-cost, `#![forbid(unsafe_code)]` View Types (`bstd::views!`, `ProjectView`, `DisjointSplit`).
+/// Zero-cost, `#![forbid(unsafe_code)]` View Types & packed SoA bitflags
+/// (`bstd::views!`, `bstd::define_view!`, `bstd::packed_flags!`, `bstd::soa_bitflags!`,
+/// `ProjectView`, `ProjectViewMut`, `DisjointSplit`).
 pub mod view;
 /// Structural Records (`{ a: T, b: U }`) and named-argument functions with defaults (`bstd::record_fn!`, `bstd::call!`).
 pub mod record_ty;

@@ -167,72 +167,76 @@ pub fn xxhash64_slice(data: &[u8], seed: u64) -> u64 {
     avalanche(h)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME64_5, avalanche, merge_round, round,
-        xxhash64_slice, xxhash64_stripes,
-    };
-    use crate::Int;
+/// Streaming 64-bit xxHash (`XXH64`), used by RFC 8878 Zstandard content checksums and
+/// `bstd::digest`.
+#[derive(Clone, Copy, Debug)]
+pub struct Xxh64 {
+    seed: u64,
+    total_len: u64,
+    v: [u64; 4],
+    buf: [u8; 32],
+    buf_len: usize,
+}
 
-    fn fill_pattern(buf: &mut [u8]) {
-        for (i, slot) in buf.iter_mut().enumerate() {
-            *slot = (i.wrapping_mul(31).wrapping_add(7) & 0xFF).truncate_to::<u8>();
+impl Xxh64 {
+    /// Initialize a streaming `XXH64` hasher with `seed`.
+    #[inline]
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            total_len: 0,
+            v: [
+                seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
+                seed.wrapping_add(PRIME64_2),
+                seed,
+                seed.wrapping_sub(PRIME64_1),
+            ],
+            buf: [0u8; 32],
+            buf_len: 0,
         }
     }
 
-    fn stream_xxhash64(data: &[u8], seed: u64, chunk_size: usize) -> u64 {
-        let mut v = [
-            seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2),
-            seed.wrapping_add(PRIME64_2),
-            seed,
-            seed.wrapping_sub(PRIME64_1),
-        ];
-        let mut buf = [0u8; 32];
-        let mut buf_len = 0usize;
-        let mut total_len = 0u64;
+    /// Feed `bytes` into the hasher.
+    pub fn update(&mut self, mut bytes: &[u8]) -> &mut Self {
+        self.total_len = self.total_len.wrapping_add(bytes.len().widen_to::<u64>());
 
-        let step = chunk_size.max(1);
-        let mut pos = 0usize;
-        while pos < data.len() {
-            let end = pos.saturating_add(step).min(data.len());
-            let mut chunk = data.get(pos..end).unwrap_or(&[]);
-            pos = end;
-            total_len = total_len.wrapping_add(chunk.len().widen_to::<u64>());
-
-            if buf_len > 0 {
-                let need = 32usize.saturating_sub(buf_len);
-                if chunk.len() < need {
-                    if let Some(dst) = buf.get_mut(buf_len..buf_len + chunk.len()) {
-                        dst.copy_from_slice(chunk);
-                    }
-                    buf_len += chunk.len();
-                    continue;
+        if self.buf_len > 0 {
+            let need = 32usize.saturating_sub(self.buf_len);
+            if bytes.len() < need {
+                if let Some(dst) = self.buf.get_mut(self.buf_len..self.buf_len + bytes.len()) {
+                    dst.copy_from_slice(bytes);
                 }
-                if let Some((head, tail)) = chunk.split_at_checked(need) {
-                    if let Some(dst) = buf.get_mut(buf_len..32) {
-                        dst.copy_from_slice(head);
-                    }
-                    let stripe = buf;
-                    assert_eq!(xxhash64_stripes(&mut v, &stripe), 32);
-                    buf_len = 0;
-                    chunk = tail;
-                }
+                self.buf_len += bytes.len();
+                return self;
             }
-
-            let consumed = xxhash64_stripes(&mut v, chunk);
-            assert_eq!(consumed, chunk.len() & !31usize);
-            let rem = chunk.get(consumed..).unwrap_or(&[]);
-            if !rem.is_empty() {
-                if let Some(dst) = buf.get_mut(..rem.len()) {
-                    dst.copy_from_slice(rem);
+            if let Some((head, tail)) = bytes.split_at_checked(need) {
+                if let Some(dst) = self.buf.get_mut(self.buf_len..32) {
+                    dst.copy_from_slice(head);
                 }
-                buf_len = rem.len();
+                let stripe = self.buf;
+                let _ = xxhash64_stripes(&mut self.v, &stripe);
+                self.buf_len = 0;
+                bytes = tail;
             }
         }
 
-        let mut h = if total_len >= 32 {
-            let [v1, v2, v3, v4] = v;
+        let consumed = xxhash64_stripes(&mut self.v, bytes);
+        let rem = bytes.get(consumed..).unwrap_or(&[]);
+        if !rem.is_empty() {
+            if let Some(dst) = self.buf.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.buf_len = rem.len();
+        }
+        self
+    }
+
+    /// Finalize and return the 64-bit `XXH64` hash without consuming the hasher state.
+    #[must_use]
+    pub fn finish(&self) -> u64 {
+        let [v1, v2, v3, v4] = self.v;
+        let mut h = if self.total_len >= 32 {
             let acc = v1
                 .rotate_left(1)
                 .wrapping_add(v2.rotate_left(7))
@@ -243,11 +247,11 @@ mod tests {
             let acc = merge_round(acc, v3);
             merge_round(acc, v4)
         } else {
-            seed.wrapping_add(PRIME64_5)
+            self.seed.wrapping_add(PRIME64_5)
         };
-        h = h.wrapping_add(total_len);
+        h = h.wrapping_add(self.total_len);
 
-        let mut rem = buf.get(..buf_len).unwrap_or(&[]);
+        let mut rem = self.buf.get(..self.buf_len).unwrap_or(&[]);
         while let Some((head, tail)) = rem.split_at_checked(8) {
             if let Ok(arr) = <[u8; 8]>::try_from(head) {
                 let k1 = round(0, u64::from_le_bytes(arr));
@@ -272,7 +276,40 @@ mod tests {
                 .rotate_left(11)
                 .wrapping_mul(PRIME64_1);
         }
+
         avalanche(h)
+    }
+}
+
+/// Compute the canonical one-shot 64-bit xxHash (`XXH64`) of `bytes` with `seed`.
+#[inline]
+#[must_use]
+pub fn xxh64(bytes: &[u8], seed: u64) -> u64 {
+    xxhash64_slice(bytes, seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PRIME64_1, Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};
+    use crate::Int;
+
+    fn fill_pattern(buf: &mut [u8]) {
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = (i.wrapping_mul(31).wrapping_add(7) & 0xFF).truncate_to::<u8>();
+        }
+    }
+
+    fn stream_xxhash64(data: &[u8], seed: u64, chunk_size: usize) -> u64 {
+        let mut hasher = Xxh64::new(seed);
+        let step = chunk_size.max(1);
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let end = pos.saturating_add(step).min(data.len());
+            let chunk = data.get(pos..end).unwrap_or(&[]);
+            hasher.update(chunk);
+            pos = end;
+        }
+        hasher.finish()
     }
 
     #[test]
@@ -330,6 +367,7 @@ mod tests {
                 for align in 0..8usize {
                     let slice = &raw[align..align + len];
                     let oneshot = xxhash64_slice(slice, seed);
+                    assert_eq!(xxh64(slice, seed), oneshot);
                     for &chunk in &chunk_sizes {
                         assert_eq!(
                             stream_xxhash64(slice, seed, chunk),
