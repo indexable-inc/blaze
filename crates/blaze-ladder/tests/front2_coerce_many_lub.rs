@@ -68,6 +68,72 @@ fn neg_incompatible_elements(s: String) {
     with_labels(&[&s, &42i32]);
 }
 
+// An array of tuples with no expected element type: each later tuple is checked with the
+// site's merged type as its hint, so its fields coerce field-wise (rustc `check_expr_array`).
+// blaze-c `RenderKey::of`: `&[u8; 5]` unsizes to the first tuple's `&[u8]`.
+fn pos_tuple_field_unsize(v: Vec<u8>, w: Vec<u8>) {
+    for (_label, _list) in [(b"allow" as &[u8], &v), (b"block", &w)] {}
+}
+
+// blaze-leb128 `dwarf_tables`: integer literals take `u64`, `&[127]` unsizes to `&[u8]`.
+fn pos_tuple_int_and_slice() {
+    for (_value, _bytes) in [(2u64, &[2u8][..]), (127, &[127]), (128, &[0x80, 1])] {}
+}
+
+fn add(a: f64, b: f64) -> f64 {
+    a + b
+}
+fn sub(a: f64, b: f64) -> f64 {
+    a - b
+}
+
+// blaze-emit `float_arithmetic_crosses_in_vector_registers`: a fn item and a closure in a later
+// tuple coerce to the first tuple's `fn(f64, f64) -> f64` (the closure's signature from it).
+fn pos_tuple_fn_pointers() {
+    for (_op, _f) in [(1u8, add as fn(f64, f64) -> f64), (2, sub), (3, |a, b| a * b)] {}
+}
+
+// blaze-fmt `qualified_paths_run_from_the_innermost_qualifier`: `Option<_>` decided by a later
+// tuple, `&[&str; N]` unsizing to `&[&str]`.
+fn pos_tuple_option_slice() {
+    let _xs = [(None, &["a"][..]), (None, &["a", "b", "c"]), (Some(1usize), &["z"])];
+}
+
+// ring 0.17.14 build.rs:477: `&String` deref-coerces to `&str`, `&[]` unsizes to `&[String]`.
+fn pos_tuple_deref_and_empty(name: &str, srcs: Vec<String>) {
+    let _libs = [(name, &srcs[..], &srcs[..]), (&(String::from(name) + "_test"), &srcs[..], &[])];
+}
+
+// The same shapes under an annotated element type (each tuple gets the expected fields).
+fn pos_tuple_annotated() {
+    let _xs: [(u64, &[u8]); 2] = [(1, &[1]), (2, &[2, 3])];
+}
+
+// `break` values share the same hint (rustc `check_expr_break`: `coerce.expected_ty()`, bound
+// by the first `break`): the second tuple's `&[u8; 3]` unsizes to `&[u8]`.
+fn pos_break_tuple_unsize(c: bool) {
+    take(loop {
+        if c {
+            break (b"ab" as &[u8], 1u8);
+        }
+        break (b"xyz", 2);
+    });
+}
+
+// Controls that stay errors: the hint never makes incompatible tuples agree.
+fn neg_tuple_int_kinds() {
+    let _xs = [(1u8, "a"), (2u16, "b")];
+}
+
+fn neg_tuple_arity() {
+    let _xs = [(1u8, "a"), (2u8, "b", 3u8)];
+}
+
+// No unsizing target in the first tuple: `&[u8; 3]` does not coerce to `&[u8; 2]`.
+fn neg_tuple_array_lengths() {
+    let _xs = [(b"ab", 1u8), (b"xyz", 2u8)];
+}
+
 fn main() {}
 "#;
 
@@ -113,6 +179,16 @@ fn coerce_many_unconstrained_expected_positive_and_negative_controls() {
         ("pos_diverging_rpit_if", none),
         ("neg_concrete_string_slice", &["E0308"][..]),
         ("neg_incompatible_elements", &["E0308"][..]),
+        ("pos_tuple_field_unsize", none),
+        ("pos_tuple_int_and_slice", none),
+        ("pos_tuple_fn_pointers", none),
+        ("pos_tuple_option_slice", none),
+        ("pos_tuple_deref_and_empty", none),
+        ("pos_tuple_annotated", none),
+        ("pos_break_tuple_unsize", none),
+        ("neg_tuple_int_kinds", &["E0308"][..]),
+        ("neg_tuple_arity", &["E0308"][..]),
+        ("neg_tuple_array_lengths", &["E0308"][..]),
     ] {
         let matching: Vec<BodyRef<'_>> = bodies
             .iter()
