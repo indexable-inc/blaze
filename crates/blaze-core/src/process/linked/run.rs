@@ -179,6 +179,41 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         extra[at] = (copy.as_raw_fd(), *target as RawFd);
         copies[at] = Some(copy);
     }
+    // Relocate confinement descriptors past `highest` so `dup2(source, target)` for standard and
+    // inherited descriptors (`0..=highest`) never overwrites the Landlock ruleset or verified
+    // `execveat` descriptor in the child before `confine::enter` and `execveat` run.
+    #[cfg(target_os = "linux")]
+    let mut confine_copies: [Option<blaze_sys::linux::OwnedFd>; 2] = [None, None];
+    #[cfg(target_os = "linux")]
+    let adjusted_confine = match link.confine {
+        Some(c) => {
+            let ruleset = if c.ruleset.raw() >= 0 && c.ruleset.raw() <= highest {
+                let copy = blaze_sys::posix::io::dup_at_least(c.ruleset, highest + 1, true)
+                    .map_err(|errno| refuse(LinkOp::Copy, i32::from(errno.raw())))?;
+                let fd = copy.fd();
+                confine_copies[0] = Some(copy);
+                fd
+            } else {
+                c.ruleset
+            };
+            let exec_fd = match c.exec_fd {
+                Some(fd) if fd.raw() >= 0 && fd.raw() <= highest => {
+                    let copy = blaze_sys::posix::io::dup_at_least(fd, highest + 1, true)
+                        .map_err(|errno| refuse(LinkOp::Copy, i32::from(errno.raw())))?;
+                    let moved = copy.fd();
+                    confine_copies[1] = Some(copy);
+                    Some(moved)
+                }
+                other => other,
+            };
+            Some(ChildConfine { ruleset, filter: c.filter, limits: c.limits, exec_fd })
+        }
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let confine_arg = adjusted_confine.as_ref();
+    #[cfg(not(target_os = "linux"))]
+    let confine_arg = link.confine;
     let program = super::super::spawn::Program {
         program: &command.program,
         args: &command.args,
@@ -192,7 +227,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         group: link.own_group,
         session: false,
         parent_death: link.parent_death == ParentDeath::Kernel,
-        confine: link.confine,
+        confine: confine_arg,
     };
     let spawned = super::super::spawn::streams::spawn_streams(&program, &start).map_err(|error| match error {
         super::super::spawn::StartError::Io(error) => refuse(LinkOp::Spawn, os_of(&error)),
@@ -200,6 +235,8 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         super::super::spawn::StartError::Confine { step, errno } => refuse(LinkOp::Confine(step), i32::from(errno.raw())),
     })?;
     drop(copies);
+    #[cfg(target_os = "linux")]
+    drop(confine_copies);
     let run = super::super::RUNS.fetch_add(1, Ordering::Relaxed);
     let listed = super::super::Listed::new(spawned.pid, run, &command.program);
     #[cfg(target_os = "macos")]
@@ -451,6 +488,62 @@ mod tests {
         let err = start_run(&missing, &link(&[], Streams::PIPED)).err().expect("missing binary must fail");
         assert_eq!(err.op, LinkOp::Spawn);
         assert_eq!(err.os, i32::from(blaze_sys::Errno::NoEnt.raw()), "expected ENOENT, got {err}");
+    }
+
+    /// When an inherited descriptor target equals the Landlock ruleset fd, `start_run` must
+    /// relocate the confinement fd past `highest` before `dup2` runs in the child — while still
+    /// forwarding negative/invalid ruleset fds to `confine::enter` so they fail as
+    /// `LinkOp::Confine(Step::Landlock)`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_run_relocates_colliding_confine_fd_and_preserves_invalid_ruleset_error() {
+        use blaze_sys::linux::{
+            AccessFs, CWD, OpenFlags, PathBeneath, RulesetAttr, SockFilter,
+            confine::{Filter, MOST_FILTER, Resource, Rlimit, Step, build},
+            landlock_add_rule_path, landlock_create_ruleset, openat,
+        };
+        let attr = RulesetAttr { handled_access_fs: AccessFs::READ_FILE.bits(), handled_access_net: 0, scoped: 0 };
+        let ruleset = landlock_create_ruleset(&attr).expect("Landlock ruleset");
+        let root = openat(CWD, blaze_sys::Path::new(c"/"), OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC), 0)
+            .expect("open root");
+        let rule = PathBeneath { allowed_access: AccessFs::READ_FILE.bits(), parent_fd: root.fd().raw() };
+        landlock_add_rule_path(ruleset.fd(), &rule).expect("add root rule");
+        let mut filter_buf = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
+        let filter = build(Filter { processes: true }, &mut filter_buf);
+        let limits = [(Resource::Core, Rlimit { soft: 0, hard: 0 })];
+
+        // Force exact collision: inherited target == ruleset fd number.
+        let target = u32::try_from(ruleset.fd().raw()).expect("ruleset fd >= 0");
+        assert!(target >= 3, "ruleset fd should be past stdio");
+        let (parent, end) = channel::pair().expect("socket pair");
+        let given = [(end.as_fd(), target)];
+        let confine = ChildConfine { ruleset: ruleset.fd(), filter, limits: &limits, exec_fd: None };
+        let run_link = RunLink {
+            inherit: &given,
+            own_group: true,
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            arg0: None,
+            parent_death: ParentDeath::Kernel,
+            confine: Some(&confine),
+        };
+        let started = start_run(&sh("exit 0"), &run_link).expect("colliding ruleset fd relocated cleanly");
+        drop(end);
+        assert_eq!(ended(started.child, Deadline::at(Duration::from_secs(20))), Exit::Exited(0));
+        drop(parent);
+        drop(root);
+
+        // Invalid negative ruleset fd must still reach `confine::enter` and report Landlock step.
+        let broken = ChildConfine { ruleset: blaze_sys::Fd::new(-1), filter, limits: &limits, exec_fd: None };
+        let broken_link = RunLink {
+            inherit: &[],
+            own_group: true,
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            arg0: None,
+            parent_death: ParentDeath::Kernel,
+            confine: Some(&broken),
+        };
+        let err = start_run(&sh("exit 0"), &broken_link).err().expect("invalid ruleset must fail");
+        assert_eq!(err.op, LinkOp::Confine(Step::Landlock));
     }
 }
 

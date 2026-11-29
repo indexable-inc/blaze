@@ -104,11 +104,14 @@ fn profile_with_fork<'a>(plan: &Plan<'_>, allow_fork: bool, alloc: Alloc<'a>) ->
 }
 
 /// Samples current CPU time and physical memory footprint of process group `pid` on macOS.
-pub(super) fn sample_group_usage(pid: i32, timebase: (u32, u32)) -> Result<Usage, Fault> {
+/// Returns `Ok(None)` when the group leader `pid` has already exited (`ESRCH`) before its usage
+/// could be sampled, so callers can decide whether to treat exit as complete (`Hermetic::run`) or
+/// fail closed (`check_group_budget`).
+pub(super) fn sample_group_usage(pid: i32, timebase: (u32, u32)) -> Result<Option<Usage>, Fault> {
     let mut pids = [0i32; GROUP_PID_CAP];
     let count = match blaze_sys::seatbelt::group_pids(pid, &mut pids) {
         Ok(count) => count,
-        // Benign exit race: the process group disappeared before metering ran.
+        // Exit race: the process group disappeared before metering ran.
         Err(blaze_sys::Errno::Srch) => 0,
         Err(errno) => return Err(Fault::Host { call: "proc_listpgrppids", code: errno.raw() }),
     };
@@ -116,6 +119,7 @@ pub(super) fn sample_group_usage(pid: i32, timebase: (u32, u32)) -> Result<Usage
     let mut total_ticks: u64 = 0;
     let mut total_memory: u64 = 0;
     let mut leader_seen = false;
+    let mut leader_sampled = false;
 
     for &member in listed {
         if member == pid {
@@ -123,10 +127,13 @@ pub(super) fn sample_group_usage(pid: i32, timebase: (u32, u32)) -> Result<Usage
         }
         match blaze_sys::seatbelt::child_usage(member) {
             Ok(info) => {
+                if member == pid {
+                    leader_sampled = true;
+                }
                 total_ticks = total_ticks.saturating_add(info.total_cpu_ticks());
                 total_memory = total_memory.saturating_add(info.footprint());
             }
-            // Benign exit race: a process exited between enumeration and rusage query.
+            // Exit race: a process exited between enumeration and rusage query.
             Err(blaze_sys::Errno::Srch) => continue,
             Err(errno) => return Err(Fault::Host { call: "proc_pid_rusage", code: errno.raw() }),
         }
@@ -134,6 +141,7 @@ pub(super) fn sample_group_usage(pid: i32, timebase: (u32, u32)) -> Result<Usage
     if !leader_seen {
         match blaze_sys::seatbelt::child_usage(pid) {
             Ok(info) => {
+                leader_sampled = true;
                 total_ticks = total_ticks.saturating_add(info.total_cpu_ticks());
                 total_memory = total_memory.saturating_add(info.footprint());
             }
@@ -141,32 +149,24 @@ pub(super) fn sample_group_usage(pid: i32, timebase: (u32, u32)) -> Result<Usage
             Err(errno) => return Err(Fault::Host { call: "proc_pid_rusage", code: errno.raw() }),
         }
     }
+    if !leader_sampled {
+        return Ok(None);
+    }
 
     let (numer, denom) = timebase;
     let nanos = u128::from(total_ticks) * u128::from(numer) / u128::from(denom.max(1));
     // Saturated: a CPU time past u64 nanoseconds (584 years) is past every budget.
     let cpu = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-    Ok(Usage { cpu, memory: total_memory, steps: None })
+    Ok(Some(Usage { cpu, memory: total_memory, steps: None }))
 }
 
 /// Samples current CPU time and physical memory footprint of process group `pid` on macOS and
 /// enforces `budget.cpu` and `budget.memory`, returning `Fault::Stopped(Stop::Budget(..))` when
-/// either cap is exceeded.
+/// either cap is exceeded, or failing closed (`Fault::Host` with `ESRCH`) if the leader exited
+/// before usage could be sampled.
 pub(super) fn check_group_budget(pid: i32, budget: super::Budget) -> Result<Usage, Fault> {
-    let usage = sample_group_usage(pid, blaze_sys::macos::timebase())?;
-    if usage.cpu > budget.cpu {
-        return Err(Fault::Stopped(super::Stop::Budget(super::Over::Cpu {
-            used: usage.cpu,
-            most: budget.cpu,
-        })));
-    }
-    if usage.memory > budget.memory {
-        return Err(Fault::Stopped(super::Stop::Budget(super::Over::Memory {
-            used: usage.memory,
-            most: budget.memory,
-        })));
-    }
-    Ok(usage)
+    let sample = sample_group_usage(pid, blaze_sys::macos::timebase())?;
+    super::enforce_sampled_group_budget(sample, budget)
 }
 
 /// The macOS confiner: `sandbox-exec` with the plan's profile, and the process-group rusage meter.
@@ -202,7 +202,9 @@ impl Confiner for Seatbelt {
     }
 
     fn meter(&mut self, pid: i32) -> Result<Option<Usage>, Fault> {
-        let sampled = sample_group_usage(pid, self.timebase)?;
+        let Some(sampled) = sample_group_usage(pid, self.timebase)? else {
+            return Ok(None);
+        };
         self.peak_cpu = self.peak_cpu.max(sampled.cpu);
         Ok(Some(Usage { cpu: self.peak_cpu, memory: sampled.memory, steps: None }))
     }

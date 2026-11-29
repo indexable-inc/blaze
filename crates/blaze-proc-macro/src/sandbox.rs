@@ -519,7 +519,7 @@ fn is_cancelled(cancel: Option<&bstd::sync::Flag>) -> bool {
 fn run_with_snapshot_timeout<T: Send + 'static>(
     timeout: Duration,
     threads: Option<SnapshotThreads>,
-    clock: Option<&dyn blaze_core::wait::Clock>,
+    clock: &dyn blaze_core::wait::Clock,
     work: impl FnOnce(blaze_own::Arc<bstd::sync::Flag, blaze_own::SharedAlloc<'static>>) -> T
         + Send
         + 'static,
@@ -527,7 +527,7 @@ fn run_with_snapshot_timeout<T: Send + 'static>(
     if timeout.is_zero() {
         return Err(SnapshotDeadlineError::TimedOut);
     }
-    let started = clock.map(blaze_core::wait::Clock::now);
+    let started = clock.now();
     let slot = match threads {
         Some(pool) => match pool.acquire(timeout) {
             Some(guard) => guard,
@@ -535,10 +535,7 @@ fn run_with_snapshot_timeout<T: Send + 'static>(
         },
         None => SnapshotSlotGuard(None),
     };
-    let remaining = match (clock, started) {
-        (Some(clk), Some(t0)) => timeout.saturating_sub(clk.now().saturating_sub(t0)),
-        _ => timeout,
-    };
+    let remaining = timeout.saturating_sub(clock.now().saturating_sub(started));
     if remaining.is_zero() {
         return Err(SnapshotDeadlineError::TimedOut);
     }
@@ -720,7 +717,7 @@ impl Files {
         max_total_bytes: u64,
         timeout: Option<Duration>,
         threads: Option<&SnapshotThreads>,
-        clock: Option<&dyn blaze_core::wait::Clock>,
+        clock: &dyn blaze_core::wait::Clock,
     ) -> SnapshotOutcome {
         let Some(t) = timeout else {
             return self.snapshot_granted_roots_sync(
@@ -928,7 +925,7 @@ pub(crate) fn snapshot_disk_tree(
     max_total_bytes: u64,
     timeout: Option<Duration>,
     threads: Option<&SnapshotThreads>,
-    clock: Option<&dyn blaze_core::wait::Clock>,
+    clock: &dyn blaze_core::wait::Clock,
 ) -> SnapshotOutcome {
     Files::Folder(disk_root.to_path_buf()).snapshot_granted_roots(
         rel_roots,
@@ -951,7 +948,7 @@ pub(crate) fn verify_materialized_listed_tree(
     files: &Files,
     timeout: Option<Duration>,
     threads: Option<&SnapshotThreads>,
-    clock: Option<&dyn blaze_core::wait::Clock>,
+    clock: &dyn blaze_core::wait::Clock,
 ) -> MaterializedCheck {
     if timeout.is_some_and(|t| t.is_zero()) {
         return MaterializedCheck::TimedOut;
@@ -1304,7 +1301,7 @@ impl Sandbox {
         max_total_bytes: u64,
         timeout: Option<Duration>,
         threads: Option<&SnapshotThreads>,
-        clock: Option<&dyn blaze_core::wait::Clock>,
+        clock: &dyn blaze_core::wait::Clock,
     ) -> SnapshotOutcome {
         self.package.files.snapshot_granted_roots(
             rel_roots,
@@ -2912,12 +2909,20 @@ mod dir_fd_tests {
         // SAFETY: `pipe(2)` returned two owned open file descriptors.
         let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
 
+        struct StdClock(Instant);
+        impl blaze_core::wait::Clock for StdClock {
+            fn now(&self) -> Duration {
+                self.0.elapsed()
+            }
+        }
+
         let pool = SnapshotThreads::new(16);
+        let clock = StdClock(Instant::now());
         let start = Instant::now();
         let res = run_with_snapshot_timeout(
             Duration::from_millis(80),
             Some(pool.share()),
-            None,
+            &clock,
             move |cancel| {
                 let mut rem = 64 * 1024u64;
                 stream_reader_digest(&mut read_end, 64 * 1024, &mut rem, Some(&cancel))
@@ -2975,6 +2980,13 @@ mod dir_fd_tests {
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o111)).expect("chmod 0111");
         let guard = RestorePerm(hidden.clone());
 
+        struct StdClock(std::time::Instant);
+        impl blaze_core::wait::Clock for StdClock {
+            fn now(&self) -> std::time::Duration {
+                self.0.elapsed()
+            }
+        }
+        let clock = StdClock(std::time::Instant::now());
         let files = Files::Folder(dir.clone());
         let outcome = files.snapshot_granted_roots(
             &[Path::new("")],
@@ -2983,7 +2995,7 @@ mod dir_fd_tests {
             4 * 1024 * 1024,
             Some(std::time::Duration::from_secs(5)),
             None,
-            None,
+            &clock,
         );
         assert!(
             matches!(outcome, SnapshotOutcome::Uncacheable),
@@ -2999,7 +3011,7 @@ mod dir_fd_tests {
             4 * 1024 * 1024,
             Some(std::time::Duration::from_secs(5)),
             None,
-            None,
+            &clock,
         );
         assert!(
             matches!(clean, SnapshotOutcome::Complete(ref reads) if reads.iter().any(|r| r.subject == "file:hidden/secret.sql")),
@@ -3038,7 +3050,7 @@ mod dir_fd_tests {
         let ok = run_with_snapshot_timeout(
             Duration::from_secs(1),
             Some(pool.share()),
-            Some(&clock),
+            &clock,
             |_cancel| 42u32,
         );
         assert_eq!(ok, Ok(42), "caller must wait for slot to free up before deadline and succeed");
@@ -3058,7 +3070,7 @@ mod dir_fd_tests {
         let timed_out = run_with_snapshot_timeout(
             Duration::from_millis(50),
             Some(pool.share()),
-            Some(&clock),
+            &clock,
             |_cancel| 99u32,
         );
         let elapsed2 = start2.elapsed();
@@ -3068,6 +3080,40 @@ mod dir_fd_tests {
             "expected prompt timeout around 50ms while slot stayed occupied, elapsed={elapsed2:?}"
         );
         h2.join().expect("join h2");
+        assert_eq!(pool.active(), 0);
+
+        // 3. Slot-wait time MUST be subtracted from the remaining walk budget: total timeout is
+        //    120ms, slot is held for 80ms (leaving ~40ms for the walk), and the walk takes 150ms.
+        //    Total wall time MUST end around ~120ms (well under 80ms + 120ms = 200ms)!
+        let (entered_tx3, entered_rx3) = mpsc::sync_channel(1);
+        let holder_pool3 = pool.share();
+        let h3 = thread::spawn(move || {
+            let _slot = holder_pool3.acquire(Duration::from_secs(1)).expect("acquire slot 3");
+            let _ = entered_tx3.send(());
+            thread::sleep(Duration::from_millis(80));
+        });
+        entered_rx3.recv().expect("holder 3 entered");
+        let start3 = Instant::now();
+        let sub_res = run_with_snapshot_timeout(
+            Duration::from_millis(120),
+            Some(pool.share()),
+            &clock,
+            |_cancel| {
+                thread::sleep(Duration::from_millis(150));
+                7u32
+            },
+        );
+        let elapsed3 = start3.elapsed();
+        assert_eq!(sub_res, Err(SnapshotDeadlineError::TimedOut));
+        assert!(
+            elapsed3 >= Duration::from_millis(100) && elapsed3 < Duration::from_millis(190),
+            "slot-wait (80ms) must be subtracted from 120ms budget so total stays ~120ms, elapsed={elapsed3:?}"
+        );
+        h3.join().expect("join h3");
+        let drain_limit = Instant::now() + Duration::from_secs(2);
+        while pool.active() > 0 && Instant::now() < drain_limit {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(pool.active(), 0);
     }
 }

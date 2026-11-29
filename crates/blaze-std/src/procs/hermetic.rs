@@ -1926,11 +1926,41 @@ pub fn start_served_read_only_with_exec(
     spawner.start_served_confined(cx, spec, &prepared.confine()).map_err(Fault::Run)
 }
 
+/// Enforces `budget` against an optional macOS process-group usage sample.
+///
+/// Fails closed when `sample` is `None` (`ESRCH`: the worker process disappeared before its CPU
+/// and memory footprint could be sampled) rather than silently treating missing usage as zero.
+pub(crate) fn enforce_sampled_group_budget(
+    sample: Option<Usage>,
+    budget: Budget,
+) -> Result<Usage, Fault> {
+    let Some(usage) = sample else {
+        return Err(Fault::Host {
+            call: "proc_pid_rusage (process exited before budget verification)",
+            code: 3,
+        });
+    };
+    if usage.cpu > budget.cpu {
+        return Err(Fault::Stopped(Stop::Budget(Over::Cpu {
+            used: usage.cpu,
+            most: budget.cpu,
+        })));
+    }
+    if usage.memory > budget.memory {
+        return Err(Fault::Stopped(Stop::Budget(Over::Memory {
+            used: usage.memory,
+            most: budget.memory,
+        })));
+    }
+    Ok(usage)
+}
+
 /// Checks the live CPU and memory budget of a confined served worker started by
 /// [`start_served_read_only`]:
 /// - On macOS: meters the worker's process group (`proc_listpgrppids` + `proc_pid_rusage`) and
 ///   returns `Err(Fault::Stopped(Stop::Budget(..)))` when `budget.cpu` or `budget.memory` is
-///   exceeded so the caller kills the worker immediately.
+///   exceeded, or fails closed (`Fault::Host` with `ESRCH`) if the worker exited before usage
+///   could be sampled.
 /// - On Linux: returns `Ok(None)` because the kernel enforces `RLIMIT_CPU` and `RLIMIT_AS`
 ///   directly via `prlimit64` in `ChildConfine`.
 pub fn check_served_budget(
@@ -2199,5 +2229,42 @@ mod effect_policy_tests {
                 "SYS_CLOCK_GETTIME must remain allowed on {arch:?}"
             );
         }
+    }
+
+    #[test]
+    fn enforce_sampled_group_budget_refuses_esrch_missing_usage_and_over_budget() {
+        let budget = Budget {
+            cpu: Duration::from_secs(5),
+            memory: 64 << 20,
+            steps: None,
+        };
+        // 1. ESRCH (None sample: worker exited before usage could be sampled) MUST fail closed!
+        let esrch_err = super::enforce_sampled_group_budget(None, budget)
+            .expect_err("missing usage (ESRCH) must never be treated as zero usage");
+        assert!(
+            matches!(esrch_err, super::Fault::Host { code: 3, .. }),
+            "expected ESRCH Host fault, got {esrch_err:?}"
+        );
+        // 2. Within budget -> Ok
+        let ok = super::enforce_sampled_group_budget(
+            Some(super::Usage { cpu: Duration::from_secs(1), memory: 1 << 20, steps: None }),
+            budget,
+        )
+        .expect("within budget must pass");
+        assert_eq!(ok.cpu, Duration::from_secs(1));
+        // 3. Over CPU -> Stop::Budget(Over::Cpu)
+        let cpu_err = super::enforce_sampled_group_budget(
+            Some(super::Usage { cpu: Duration::from_secs(6), memory: 1 << 20, steps: None }),
+            budget,
+        )
+        .expect_err("over CPU must fail");
+        assert!(matches!(cpu_err, super::Fault::Stopped(super::Stop::Budget(super::Over::Cpu { .. }))));
+        // 4. Over memory -> Stop::Budget(Over::Memory)
+        let mem_err = super::enforce_sampled_group_budget(
+            Some(super::Usage { cpu: Duration::from_secs(1), memory: 128 << 20, steps: None }),
+            budget,
+        )
+        .expect_err("over memory must fail");
+        assert!(matches!(mem_err, super::Fault::Stopped(super::Stop::Budget(super::Over::Memory { .. }))));
     }
 }

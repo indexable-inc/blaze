@@ -721,19 +721,32 @@ impl<'r> ProcMacros<'r> {
             let canon_bin = fs::canonicalize(native_bin).unwrap_or_else(|_| native_bin.to_path_buf());
             let canon_manifest = raw_manifest_dir.and_then(&canon_str);
             let canon_workspace = raw_workspace_root.and_then(&canon_str);
-            // Grant the full served tree root read-only (for `Files::Member`, the full workspace
-            // root so sibling reads like `../shared/schema.sql` match Wasm's `/workspace` view;
-            // for `Files::Folder`/`Files::Listed`, the package root) and snapshot that exact root
-            // (`Path::new("")`) pre+post in `NativeBinServer::expand` (marking uncacheable if the
-            // bounded snapshot cap is exceeded or any file mutates mid-expansion).
+            // Grant and snapshot ONLY the focal package's manifest directory (`CARGO_MANIFEST_DIR`)
+            // — never the entire workspace root — so large multi-crate workspaces stay well within
+            // bounded snapshot caps and participate in full incremental caching. For `Files::Member`
+            // and `Files::Repo`, `granted_rel_roots` names the member's relative subdir inside the
+            // virtual tree so recorded read subjects match `answer_now` 1:1.
+            let member_rel_owned: Option<blaze_own::AString<'_>> = match &package.files {
+                crate::sandbox::Files::Member { root, .. } => {
+                    let seen = root.seen().to_string();
+                    let rel = seen.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
+                    Some(blaze_own::AString::from_str_in(rel, alloc))
+                }
+                crate::sandbox::Files::Repo { root, .. } => {
+                    let seen = root.seen().to_string();
+                    let rel = seen.strip_prefix("/repo").unwrap_or("").trim_start_matches('/');
+                    Some(blaze_own::AString::from_str_in(rel, alloc))
+                }
+                crate::sandbox::Files::Folder(_) | crate::sandbox::Files::Listed(_) => None,
+            };
             let mut read_roots: blaze_own::AVec<'_, &str> = blaze_own::AVec::new_in(alloc);
             let mut granted_rel_roots: blaze_own::AVec<'_, &Path> = blaze_own::AVec::new_in(alloc);
-            if let Some(ref ws) = canon_workspace {
-                read_roots.push(ws.as_str());
-                granted_rel_roots.push(Path::new(""));
-            } else if let Some(ref m) = canon_manifest {
+            if let Some(ref m) = canon_manifest {
                 read_roots.push(m.as_str());
-                granted_rel_roots.push(Path::new(""));
+                let rel_path = member_rel_owned
+                    .as_deref()
+                    .map_or_else(|| Path::new(""), Path::new);
+                granted_rel_roots.push(rel_path);
             }
             let paths = crate::native_bin::NativePaths {
                 manifest_dir: canon_manifest.as_deref(),

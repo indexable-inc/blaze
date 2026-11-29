@@ -36,8 +36,6 @@ use bstd::{
 };
 #[cfg(target_os = "linux")]
 use bstd::procs::hermetic::{VerifiedExec, start_served_read_only_with_exec};
-#[cfg(not(target_os = "linux"))]
-use bstd::procs::hermetic::start_served_read_only;
 
 use crate::{
     host::{CallError, Limits},
@@ -183,24 +181,11 @@ pub trait NativeBinTransport {
 pub struct ServedTransport {
     served: Served,
     budget: Budget,
-    #[cfg(target_os = "macos")]
-    _verified_copy: Option<VerifiedMacExec>,
 }
 
 impl ServedTransport {
     pub fn new(served: Served, budget: Budget) -> Self {
-        Self {
-            served,
-            budget,
-            #[cfg(target_os = "macos")]
-            _verified_copy: None,
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn with_verified_copy(mut self, copy: VerifiedMacExec) -> Self {
-        self._verified_copy = Some(copy);
-        self
+        Self { served, budget }
     }
 
     fn check_budget(&self) -> Result<(), TransportError> {
@@ -363,7 +348,7 @@ fn take_disk_snapshot(
     cfg: NativeBinConfig,
     timeout: Duration,
     snapshot_threads: Option<&SnapshotThreads>,
-    clock: Option<&dyn Clock>,
+    clock: &dyn Clock,
 ) -> SnapshotOutcome {
     if granted_rel_roots.is_empty() {
         return SnapshotOutcome::Complete(OwnVec::new_in(native_shared_alloc()));
@@ -415,15 +400,10 @@ fn prepare_pre_snapshot(
     cfg: NativeBinConfig,
     timeout: Duration,
     snapshot_threads: Option<&SnapshotThreads>,
-    clock: Option<&dyn Clock>,
+    clock: &dyn Clock,
 ) -> Result<PreSnapshot, CallError> {
-    let deadline = clock.map(|c| Deadline::after(c.now(), timeout));
-    let remaining = || -> Duration {
-        match (clock, deadline) {
-            (Some(c), Some(d)) => d.left(c.now()),
-            _ => timeout,
-        }
-    };
+    let deadline = Deadline::after(clock.now(), timeout);
+    let remaining = || deadline.left(clock.now());
     let is_listed_tree = !granted_rel_roots.is_empty()
         && matches!(sandbox.package().files, Files::Listed(_) | Files::Repo { .. })
         && paths.workspace_root.or(paths.manifest_dir).is_some();
@@ -582,149 +562,15 @@ fn verify_and_seal_native_bin(
     Ok(verified)
 }
 
-#[cfg(target_os = "macos")]
-struct VerifiedMacExec {
-    root_dir: Dir<ReadWrite>,
-    rel: bstd::path::Path,
-    bin: OwnString<SharedAlloc<'static>>,
-}
-
-#[cfg(target_os = "macos")]
-impl VerifiedMacExec {
-    fn open_and_copy(
-        root_dir: &Dir<ReadWrite>,
-        cx: &bstd::cx::Cx,
-        bin_path: &Path,
-        expected_sha256: &str,
-        alloc: Alloc<'_>,
-    ) -> Result<Self, CallError> {
-        use core::fmt::Write as _;
-        if !is_valid_sha256_hex(expected_sha256) {
-            return Err(CallError::Refused(
-                fmt_err(format_args!(
-                    "invalid expected SHA-256 digest `{expected_sha256}` for native proc-macro binary"
-                ))
-                .as_str()
-                .into(),
-            ));
-        }
-        let Some(bin_str) = bin_path.to_str() else {
-            return Err(err_text(format_args!("native proc-macro binary path is not valid UTF-8")).into());
-        };
-        let Some(src_rel_str) = bin_str.strip_prefix('/') else {
-            return Err(CallError::Refused(
-                fmt_err(format_args!(
-                    "native proc-macro binary path `{bin_str}` must be absolute before verification"
-                ))
-                .as_str()
-                .into(),
-            ));
-        };
-        let Some(parent_str) = bin_path.parent().and_then(Path::to_str) else {
-            return Err(CallError::Refused(
-                fmt_err(format_args!("native proc-macro binary path has no UTF-8 parent directory"))
-                    .as_str()
-                    .into(),
-            ));
-        };
-        let Some(parent_rel_str) = parent_str.strip_prefix('/') else {
-            return Err(CallError::Refused(
-                fmt_err(format_args!("native proc-macro parent path must be absolute"))
-                    .as_str()
-                    .into(),
-            ));
-        };
-        let src_rel = bstd::path::Path::new(src_rel_str).map_err(|err| {
-            CallError::Refused(
-                fmt_err(format_args!("invalid native proc-macro binary path `{bin_str}`: {err:?}"))
-                    .as_str()
-                    .into(),
-            )
-        })?;
-        let src = root_dir.open_read(cx, &src_rel).map_err(|err| {
-            err_text(format_args!("failed to open native proc-macro binary `{bin_str}`: {err:?}")).into()
-        })?;
-
-        let nonce = core::ptr::from_ref(&src) as usize;
-        let shared = native_shared_alloc();
-        let mut dst_rel_buf = OwnString::new_in(shared);
-        let _ = write!(&mut dst_rel_buf, "{parent_rel_str}/.verified-exec-{nonce:x}.bin");
-        let dst_rel = bstd::path::Path::new(dst_rel_buf.as_str()).map_err(|err| {
-            err_text(format_args!("invalid verified exec staging path: {err:?}")).into()
-        })?;
-        let mut bin = OwnString::new_in(shared);
-        let _ = write!(&mut bin, "/{}", dst_rel_buf.as_str());
-
-        let dst = root_dir.create(cx, &dst_rel).map_err(|err| {
-            err_text(format_args!("failed to create verified exec copy: {err:?}")).into()
-        })?;
-        let mut hasher = blaze_sha256::Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut offset = 0u64;
-        loop {
-            let n = match src.read_into(&mut buf, offset).wait(cx) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) => {
-                    drop(dst);
-                    let _ = root_dir.remove_unsynced(cx, &dst_rel, bstd::fs::Unsynced::BestEffort);
-                    return Err(err_text(format_args!("failed reading native proc-macro binary: {err:?}")).into());
-                }
-            };
-            if let Some(chunk) = buf.get(..n) {
-                hasher.update(chunk);
-                if let Err(err) = dst.write_at_unsynced(cx, offset, chunk, bstd::fs::Unsynced::BestEffort) {
-                    drop(dst);
-                    let _ = root_dir.remove_unsynced(cx, &dst_rel, bstd::fs::Unsynced::BestEffort);
-                    return Err(err_text(format_args!("failed writing verified exec copy: {err:?}")).into());
-                }
-                offset = offset.saturating_add(u64::try_from(n).unwrap_or(0));
-            }
-        }
-        if let Err(err) = dst.close_synced(cx) {
-            let _ = root_dir.remove_unsynced(cx, &dst_rel, bstd::fs::Unsynced::BestEffort);
-            return Err(err_text(format_args!("failed sealing verified exec copy: {err:?}")).into());
-        }
-        let found_hex = blaze_hex::encode_in(&hasher.finish(), alloc);
-        if found_hex.as_str() != expected_sha256 {
-            let _ = root_dir.remove_unsynced(cx, &dst_rel, bstd::fs::Unsynced::BestEffort);
-            return Err(CallError::Refused(
-                fmt_err(format_args!(
-                    "native proc-macro binary SHA-256 mismatch (expected {expected_sha256}, found {})",
-                    found_hex.as_str()
-                ))
-                .as_str()
-                .into(),
-            ));
-        }
-        let mut cpath = OwnVec::with_capacity_in(bin.len() + 1, shared);
-        cpath.extend_from_slice(bin.as_bytes());
-        cpath.push(0);
-        // SAFETY: `cpath` is a NUL-terminated path pointing to the private file we just created.
-        let rc = unsafe { libc::chmod(cpath.as_ptr().cast(), 0o500) };
-        if rc != 0 {
-            let _ = root_dir.remove_unsynced(cx, &dst_rel, bstd::fs::Unsynced::BestEffort);
-            return Err(err_text(format_args!("failed chmod 0500 on verified exec copy")).into());
-        }
-        Ok(Self {
-            root_dir: blaze_own::Share::share(root_dir),
-            rel: dst_rel,
-            bin,
-        })
-    }
-
-    fn bin_path(&self) -> &str {
-        self.bin.as_str()
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for VerifiedMacExec {
-    fn drop(&mut self) {
-        if let Ok(cx) = self.root_dir.world().cx(Duration::from_secs(2), TASK_FRAME) {
-            let _ = self.root_dir.remove_unsynced(&cx, &self.rel, bstd::fs::Unsynced::BestEffort);
-        }
-    }
+#[cfg(not(target_os = "linux"))]
+fn unsupported_verified_exec_error(bin_str: &str) -> CallError {
+    CallError::Refused(
+        fmt_err(format_args!(
+            "confined Tier-2 native proc-macro execution for `{bin_str}` requires fd-bound verified exec (currently supported on Linux via kernel-sealed memfd + execveat)"
+        ))
+        .as_str()
+        .into(),
+    )
 }
 
 fn fmt_err(args: fmt::Arguments<'_>) -> OwnString<SharedAlloc<'static>> {
@@ -1073,7 +919,7 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
                     cfg,
                     deadline.left(clock.now()),
                     snapshot_threads,
-                    Some(&clock),
+                    &clock,
                 )?
             }
         };
@@ -1194,7 +1040,7 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
                 cfg,
                 post_timeout,
                 snapshot_threads,
-                Some(&post_clock),
+                &post_clock,
             ) {
                 SnapshotOutcome::TimedOut => return Err(snapshot_timeout_err()),
                 SnapshotOutcome::Complete(post) if post == pre => {
@@ -1223,7 +1069,7 @@ impl<T: NativeBinTransport> NativeBinServer<T> {
                     &sandbox.package().files,
                     Some(post_timeout),
                     snapshot_threads,
-                    Some(&post_clock),
+                    &post_clock,
                 ) {
                     MaterializedCheck::Matched => {}
                     MaterializedCheck::TimedOut => return Err(snapshot_timeout_err()),
@@ -1521,48 +1367,10 @@ impl NativeBinPool {
             ServedTransport::new(started.child, self.config.worker_budget)
         };
 
-        #[cfg(target_os = "macos")]
-        let transport = {
-            let verified_copy = VerifiedMacExec::open_and_copy(root_dir, &cx, bin_path, bin_sha256, alloc)?;
-            let spec = RunSpec {
-                program: verified_copy.bin_path(),
-                arg0: None,
-                args: &[],
-                env: &[],
-                dir: cwd,
-                streams: Streams {
-                    stdin: Input::Null,
-                    stdout: Output::Null,
-                    stderr: Output::Null,
-                },
-                own_group: false,
-                parent_death: ParentDeath::Channel,
-            };
-            let started = start_served_read_only(
-                &spawner,
-                &cx,
-                &spec,
-                sorted_roots,
-                self.config.worker_budget,
-                alloc,
-            )
-            .map_err(|fault| {
-                err_text(format_args!(
-                    "failed to start confined Tier-2 proc-macro worker `{bin_str}`: {fault:?}"
-                ))
-                .into()
-            })?;
-            ServedTransport::new(started.child, self.config.worker_budget)
-                .with_verified_copy(verified_copy)
-        };
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let transport = {
+        #[cfg(not(target_os = "linux"))]
+        let transport: ServedTransport = {
             let _ = (root_dir, bin_path, bin_sha256, spawner, cx, sorted_roots, cwd, alloc);
-            return Err(err_text(format_args!(
-                "confined Tier-2 proc-macro worker unsupported on this OS for `{bin_str}`"
-            ))
-            .into());
+            return Err(unsupported_verified_exec_error(bin_str));
         };
 
         let mut server = NativeBinServer::new(transport, self.config)
@@ -1625,11 +1433,19 @@ impl NativeBinPool {
 
         let _slot = self.acquire_slot(self.config.call_timeout)?;
 
+        // Initialize the host clock eagerly before pre-snapshot so snapshot-slot waiting time is
+        // ALWAYS subtracted from the walk deadline, even on the very first call to `NativeBinPool`.
+        let (io, _) = self.world()?;
+        let io_clock = BstdClock(io.clock().ok_or_else(|| {
+            err_text(format_args!(
+                "native clock capability unavailable for Tier-2 proc macro"
+            ))
+            .into()
+        })?);
+
         // Snapshot granted trees and verify any materialized listed/repo directory strictly BEFORE
         // spawning the worker so no untrusted executable or its static initializers can ever run
         // before pre-snapshot or against tampered files.
-        let io_clock_opt = self.world.get().and_then(|(io, _)| io.clock()).map(BstdClock);
-        let clock_ref: Option<&dyn Clock> = io_clock_opt.as_ref().map(|c| c as &dyn Clock);
         let pre = prepare_pre_snapshot(
             &sandbox,
             paths,
@@ -1637,7 +1453,7 @@ impl NativeBinPool {
             self.config,
             self.config.call_timeout,
             Some(&self.snapshot_threads),
-            clock_ref,
+            &io_clock,
         )?;
 
         let mut worker = self.spawn_worker(
@@ -2582,15 +2398,18 @@ mod tests {
     }
 
     #[test]
-    fn loopback_workspace_member_tracks_sibling_relative_read() {
+    fn loopback_workspace_member_snapshots_only_manifest_dir_ignoring_huge_sibling() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let ws = std::env::temp_dir().join(format!("blaze-native-bin-ws-member-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
-        std::fs::create_dir_all(ws.join("crates/app/src")).expect("mkdir app");
-        std::fs::create_dir_all(ws.join("crates/shared")).expect("mkdir shared");
+        std::fs::create_dir_all(ws.join("crates/app/.sqlx")).expect("mkdir app");
+        std::fs::create_dir_all(ws.join("crates/unrelated")).expect("mkdir unrelated");
         std::fs::write(ws.join("crates/app/Cargo.toml"), b"[package]\nname=\"app\"\n").expect("app toml");
-        std::fs::write(ws.join("crates/shared/schema.sql"), b"CREATE TABLE t (id INT);").expect("schema");
+        std::fs::write(ws.join("crates/app/.sqlx/q1.json"), b"{\"sql\":\"SELECT 1\"}").expect("q1");
+        // Huge unrelated sibling file exceeding the snapshot byte cap (4 KiB > 1 KiB cap):
+        // must NOT trip the focal member's snapshot or prevent incremental caching!
+        std::fs::write(ws.join("crates/unrelated/huge.bin"), vec![0xEEu8; 4096]).expect("huge sibling");
 
         let root = crate::script_sandbox::ScriptRoot::member("crates/app").expect("member root");
         let pkg = Arc::new(
@@ -2604,6 +2423,11 @@ mod tests {
         let input = lex("", Edition::E2021, alloc).expect("lex");
         let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("crates/app/src/lib.rs"), call_path: blaze_expand::CallPath::Written };
 
+        let cfg = NativeBinConfig {
+            snapshot_max_file_bytes: 1024,
+            snapshot_max_total_bytes: 2048,
+            ..NativeBinConfig::STANDARD
+        };
         let (mut srv, h) = run_loopback_peer(
             |mut fd| {
                 let mut buf = Vec::new();
@@ -2621,7 +2445,7 @@ mod tests {
                 write_child_msg(&mut fd, &ChildMsg::Output { bytes: &out_bytes });
                 let _ = read_host_frame(&mut fd, &mut buf);
             },
-            NativeBinConfig::STANDARD,
+            cfg,
         );
         let app_dir = ws.join("crates/app");
         let exp = srv
@@ -2635,12 +2459,15 @@ mod tests {
                     manifest_dir: Some(app_dir.to_str().expect("utf8")),
                     workspace_root: Some(ws.to_str().expect("utf8")),
                 },
-                &[Path::new("")],
+                &[Path::new("crates/app")],
                 heap.alloc(),
                 alloc,
             )
             .expect("expand");
-        assert!(exp.cacheable);
+        assert!(
+            exp.cacheable,
+            "member snapshot scoped to manifest_dir must stay cacheable despite huge unrelated workspace sibling"
+        );
         srv.shutdown();
         h.join().expect("join");
 
@@ -2652,11 +2479,19 @@ mod tests {
             })
         };
         assert!(all_reads_hold(&pkg, &exp.produced.reads), "initial workspace member must hold");
-        // Mutating sibling `../shared/schema.sql` MUST invalidate cached reads!
-        std::fs::write(ws.join("crates/shared/schema.sql"), b"CREATE TABLE t (id BIGINT);").expect("edit schema");
+
+        // Editing an unrelated sibling outside `crates/app` must NOT invalidate `crates/app` reads.
+        std::fs::write(ws.join("crates/unrelated/huge.bin"), vec![0xFFu8; 4096]).expect("edit unrelated");
+        assert!(
+            all_reads_hold(&pkg, &exp.produced.reads),
+            "unrelated sibling outside member manifest_dir must not be snapshotted or invalidate cache"
+        );
+
+        // Editing a file INSIDE the focal member's `manifest_dir` MUST invalidate cached reads!
+        std::fs::write(ws.join("crates/app/.sqlx/q1.json"), b"{\"sql\":\"SELECT 2\"}").expect("edit q1");
         assert!(
             !all_reads_hold(&pkg, &exp.produced.reads),
-            "editing workspace sibling `../shared/schema.sql` must invalidate cached reads"
+            "editing file inside focal member manifest_dir must invalidate cached reads"
         );
         let _ = std::fs::remove_dir_all(&ws);
     }
