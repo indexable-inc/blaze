@@ -98,7 +98,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds, checks and tests blaze and every demo; never cargo or rustc; fix what blaze lacks.
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Fan out independent large pieces in parallel on disjoint files without asking; clean up when done.
+- **48. agents-are-a-cost**: Write disjoint files in parallel in one dir (no worktrees, no blueprint pass, no piecemeal fixes—build whole once).
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)
