@@ -197,6 +197,38 @@ impl SdkKey {
     }
 }
 
+/// Retained Linux host sysroot resolution inputs + initial 32-byte content digest so deferred C
+/// compilation and process-tree execution revalidate that the live host sysroot did not mutate
+/// before committing outputs under the keyed `Setup::sdk_digest` (Rule 21, Rule 25).
+struct LinuxSysrootPin {
+    dir: AString<'static>,
+    lib_dir: Option<AString<'static>>,
+    dynamic_linker: Option<AString<'static>>,
+    rpaths: AVec<'static, AString<'static>>,
+    expected_digest: [u8; 32],
+}
+
+impl LinuxSysrootPin {
+    fn verify_unchanged<'a>(&self, host: &str, alloc: Alloc<'a>) -> Result<(), AString<'a>> {
+        let mut rpaths: AVec<'a, &str> = Vec::with_capacity_in(self.rpaths.len(), alloc);
+        for rpath in self.rpaths.iter() {
+            rpaths.push(rpath.as_str());
+        }
+        let link = LinuxLinkInputs {
+            lib_dir: self.lib_dir.as_deref(),
+            dynamic_linker: self.dynamic_linker.as_deref(),
+            rpaths: rpaths.as_slice(),
+        };
+        blaze_proc_macro::native_setting::verify_linux_sysroot_unchanged(
+            self.dir.as_str(),
+            link,
+            host,
+            self.expected_digest,
+            alloc,
+        )
+    }
+}
+
 /// The C toolchain of one command's image, set up at the first crate that has requests.
 struct Setup {
     setting: OwnedNativeSetting<'static>,
@@ -209,6 +241,7 @@ struct Setup {
     sysroot: blaze_build_script::toolchain::Sysroot,
     sdk_key: SdkKey,
     sdk_digest: [u8; 32],
+    linux_pin: Option<LinuxSysrootPin>,
 }
 
 /// What [`built_for`] reads beyond one crate: handed by engine_native.rs `image_for`, for the
@@ -307,19 +340,30 @@ fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scr
     let real = std::fs::canonicalize(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
     let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", area.as_str())))?;
     let area = String::from_str_in(real, alloc);
-    let sdk_key = match sdk {
-        TargetSdk::Macos(sdk) => SdkKey::Macos(sdk.identity().key()),
+    let (sdk_key, linux_pin) = match sdk {
+        TargetSdk::Macos(sdk) => (SdkKey::Macos(sdk.identity().key()), None),
         TargetSdk::LinuxHost(_) => {
             let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
                 .ok()
                 .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
-            SdkKey::LinuxHost(bytes)
+            let mut pin_rpaths: AVec<'static, AString<'static>> = Vec::with_capacity_in(link.rpaths.len(), alloc);
+            for rpath in link.rpaths {
+                pin_rpaths.push(String::from_str_in(rpath, alloc));
+            }
+            let pin = LinuxSysrootPin {
+                dir: String::from_str_in(sdk_folder, alloc),
+                lib_dir: link.lib_dir.map(|s| String::from_str_in(s, alloc)),
+                dynamic_linker: link.dynamic_linker.map(|s| String::from_str_in(s, alloc)),
+                rpaths: pin_rpaths,
+                expected_digest: bytes,
+            };
+            (SdkKey::LinuxHost(bytes), Some(pin))
         }
     };
     let mut digest = Hasher::new("blaze-cli c tasks sdk root 1");
     digest.update(sdk_key.as_bytes());
     let sysroot = setting.sysroot;
-    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0 })
+    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0, linux_pin })
 }
 
 /// The command's store as c_tasks' [`CStore`]; the first refusal is kept to be named.
@@ -569,6 +613,11 @@ pub(crate) fn built_for<'s, 'm: 's>(
         deadline: COMPILE_DEADLINE,
         heap: c.heap,
     };
+    if let Some(pin) = setup.linux_pin.as_ref()
+        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        return Err(CTaskWhy::Built { words: kept(scratch, format_args!("{}", why.as_str())) });
+    }
     let mut on = OnCStore { store, cx: &cx, failed: None };
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
@@ -587,6 +636,14 @@ pub(crate) fn built_for<'s, 'm: 's>(
             return Err(CTaskWhy::Tasks { words });
         }
     };
+    // Revalidate the live Linux host sysroot after deferred C/process-tree execution and BEFORE
+    // committing the built record to the store so mid-run sysroot edits cannot persist stale bytes
+    // under the earlier key (Rule 21, Rule 25).
+    if let Some(pin) = setup.linux_pin.as_ref()
+        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        return Err(CTaskWhy::Built { words: kept(scratch, format_args!("{}", why.as_str())) });
+    }
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;
     // The built record: the magic, then a `Script` payload (how it ran, the outputs).
     let mut body: AVec<'_, u8> = Vec::new_in(alloc);

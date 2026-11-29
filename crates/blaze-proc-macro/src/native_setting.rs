@@ -473,22 +473,57 @@ const FHS_LIBC_FILES: &[&str] = &[
 ];
 
 const FHS_LIBC_MARKERS: &[&str] = &["crt1.o", "Scrt1.o", "libc.so", "libc.so.6"];
-const FHS_GCC_CRT_BEGIN: &[&str] = &["crtbeginS.o", "crtbegin.o"];
-const FHS_GCC_CRT_END: &[&str] = &["crtendS.o", "crtend.o"];
-const FHS_GCC_LIBGCC: &[&str] = &["libgcc.a"];
+const FHS_GCC_REQUIRED: &[&str] = &["crtbegin.o", "crtbeginS.o", "crtend.o", "crtendS.o", "libgcc.a"];
 const FHS_GCC_UNWIND: &[&str] = &["libgcc_s.so", "libgcc_s.so.1", "libgcc_eh.a"];
+const FHS_GCC_LIBSTDCXX: &[&str] = &["libstdc++.so", "libstdc++.a"];
 
-/// Whether `dir` holds a complete host GCC runtime (CRT start & end objects, `libgcc.a`, and
-/// unwind/shared libgcc support), so a partial newer GCC directory never shadows a complete older
-/// install.
+/// Whether `dir` holds a complete host GCC runtime covering every supported link mode (both
+/// non-PIE `crtbegin.o`/`crtend.o` and PIE `crtbeginS.o`/`crtendS.o`, `libgcc.a`, unwind/shared
+/// libgcc support, and C++ `libstdc++`), so an incomplete newer GCC directory never shadows a
+/// complete older install.
 fn has_complete_fhs_gcc_runtime(dir: &str, alloc: Alloc<'_>) -> bool {
-    let has_any = |names: &[&str]| {
-        names.iter().any(|name| {
-            let p = text(&[dir, "/", name], alloc);
-            stat_meta(p.as_str()).is_ok_and(|m| m.is_file())
-        })
+    let exists_file = |name: &str| {
+        let p = text(&[dir, "/", name], alloc);
+        stat_meta(p.as_str()).is_ok_and(|m| m.is_file())
     };
-    has_any(FHS_GCC_CRT_BEGIN) && has_any(FHS_GCC_CRT_END) && has_any(FHS_GCC_LIBGCC) && has_any(FHS_GCC_UNWIND)
+    FHS_GCC_REQUIRED.iter().all(|name| exists_file(name))
+        && FHS_GCC_UNWIND.iter().any(|name| exists_file(name))
+        && FHS_GCC_LIBSTDCXX.iter().any(|name| exists_file(name))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SysrootEntryKind {
+    File,
+    Dir,
+    Link,
+    Other,
+}
+
+/// Unfiltered, deterministic listing of every direct entry in a granted sysroot directory (no
+/// `target`/`.git`/`.blaze` exclusions and including subdirectories/empty directories), sorted by
+/// entry name.
+fn list_sysroot_dir_unfiltered<'a>(dir: &str, alloc: Alloc<'a>) -> io::Result<AVec<'a, (AString<'a>, SysrootEntryKind)>> {
+    let mut out: AVec<'a, (AString<'a>, SysrootEntryKind)> = Vec::new_in(alloc);
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        };
+        let ft = entry.file_type()?;
+        let kind = if ft.is_symlink() {
+            SysrootEntryKind::Link
+        } else if ft.is_dir() {
+            SysrootEntryKind::Dir
+        } else if ft.is_file() {
+            SysrootEntryKind::File
+        } else {
+            SysrootEntryKind::Other
+        };
+        out.push((String::from_str_in(name, alloc), kind));
+    }
+    out.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    Ok(out)
 }
 
 /// Host-architecture-specific FHS library directory, ELF loader, and GCC triple candidates so
@@ -700,43 +735,65 @@ pub fn resolve_linux_sysroot<'a>(
                         external_reads: &mut AVec<'a, AString<'a>>|
          -> Result<(), NativeSettingError<'a>> {
             const MAX_LINK_DEPTH: usize = 16;
+            const MAX_DIR_DEPTH: usize = 64;
             let root_real = resolved(&String::from_str_in(root_dir, alloc), |path, error| NativeSettingError::NoSdk { path, error }, alloc)?;
             let mut init_anc: AVec<'a, AString<'a>> = Vec::new_in(alloc);
             init_anc.push(String::from_str_in(root_real.as_str(), alloc));
-            let mut stack: AVec<'a, (AString<'a>, AString<'a>, AVec<'a, AString<'a>>)> = Vec::new_in(alloc);
-            stack.push((String::from_str_in("", alloc), String::from_str_in(root_real.as_str(), alloc), init_anc));
+            let mut stack: AVec<'a, (AString<'a>, AString<'a>, AVec<'a, AString<'a>>, usize, usize)> = Vec::new_in(alloc);
+            stack.push((String::from_str_in("", alloc), String::from_str_in(root_real.as_str(), alloc), init_anc, 0, 0));
             sha.update(tag);
-            while let Some((prefix, cur_dir, ancestors)) = stack.pop() {
-                let listed = crate::native_script::listed_under(cur_dir.as_str()).map_err(|_| NativeSettingError::NoSdk {
+            while let Some((prefix, cur_dir, ancestors, link_depth, dir_depth)) = stack.pop() {
+                let listed = list_sysroot_dir_unfiltered(cur_dir.as_str(), alloc).map_err(|error| NativeSettingError::NoSdk {
                     path: String::from_str_in(cur_dir.as_str(), alloc),
-                    error: io::Error::from(io::ErrorKind::Other),
+                    error,
                 })?;
                 sha.update(b"D");
                 sha.update(&u64::try_from(prefix.len()).unwrap_or(u64::MAX).to_le_bytes());
                 sha.update(prefix.as_bytes());
                 sha.update(&u64::try_from(listed.len()).unwrap_or(u64::MAX).to_le_bytes());
-                let mut sub_dirs: AVec<'a, (AString<'a>, AString<'a>, AVec<'a, AString<'a>>)> = Vec::new_in(alloc);
-                for entry in listed {
-                    let name = entry.name.as_str();
+                let mut sub_dirs: AVec<'a, (AString<'a>, AString<'a>, AVec<'a, AString<'a>>, usize, usize)> = Vec::new_in(alloc);
+                for (name_s, kind) in listed {
+                    let name = name_s.as_str();
                     let full = text(&[cur_dir.as_str(), "/", name], alloc);
                     if discover_loader.is_none()
                         && prefix.is_empty()
-                        && !name.contains('/')
                         && name.starts_with("ld-linux")
                         && name.contains(".so")
-                        && matches!(entry.kind, bstd::fs::EntryKind::File | bstd::fs::EntryKind::Link)
+                        && matches!(kind, SysrootEntryKind::File | SysrootEntryKind::Link)
                     {
                         *discover_loader = Some(String::from_str_in(full.as_str(), alloc));
                     }
-                    match entry.kind {
-                        bstd::fs::EntryKind::File => {
+                    match kind {
+                        SysrootEntryKind::File => {
                             sha.update(b"F");
                             sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
                             sha.update(name.as_bytes());
                             hash_regular(sha, full.as_str())
                                 .map_err(|error| NativeSettingError::NoSdk { path: full, error })?;
                         }
-                        bstd::fs::EntryKind::Link => {
+                        SysrootEntryKind::Dir => {
+                            if dir_depth >= MAX_DIR_DEPTH {
+                                return Err(NativeSettingError::NoSdk {
+                                    path: full,
+                                    error: io::Error::from(io::ErrorKind::InvalidInput),
+                                });
+                            }
+                            sha.update(b"S");
+                            sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+                            sha.update(name.as_bytes());
+                            let mut next_anc: AVec<'a, AString<'a>> = Vec::with_capacity_in(ancestors.len() + 1, alloc);
+                            for a in ancestors.iter() {
+                                next_anc.push(String::from_str_in(a.as_str(), alloc));
+                            }
+                            next_anc.push(String::from_str_in(full.as_str(), alloc));
+                            let next_prefix = if prefix.is_empty() {
+                                String::from_str_in(name, alloc)
+                            } else {
+                                text(&[prefix.as_str(), "/", name], alloc)
+                            };
+                            sub_dirs.push((next_prefix, full, next_anc, link_depth, dir_depth + 1));
+                        }
+                        SysrootEntryKind::Link => {
                             sha.update(b"L");
                             sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
                             sha.update(name.as_bytes());
@@ -760,7 +817,8 @@ pub fn resolve_linux_sysroot<'a>(
                                     |path, err| NativeSettingError::NoSdk { path, error: err },
                                     alloc,
                                 )?;
-                                if ancestors.len() >= MAX_LINK_DEPTH
+                                if link_depth >= MAX_LINK_DEPTH
+                                    || dir_depth >= MAX_DIR_DEPTH
                                     || ancestors.iter().any(|a| a.as_str() == real_target.as_str())
                                 {
                                     return Err(NativeSettingError::NoSdk {
@@ -782,7 +840,7 @@ pub fn resolve_linux_sysroot<'a>(
                                 } else {
                                     text(&[prefix.as_str(), "/", name], alloc)
                                 };
-                                sub_dirs.push((next_prefix, real_target, next_anc));
+                                sub_dirs.push((next_prefix, real_target, next_anc, link_depth + 1, dir_depth + 1));
                             } else {
                                 return Err(NativeSettingError::NoSdk {
                                     path: full,
@@ -790,7 +848,7 @@ pub fn resolve_linux_sysroot<'a>(
                                 });
                             }
                         }
-                        _ => {
+                        SysrootEntryKind::Other => {
                             sha.update(b"O");
                             sha.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
                             sha.update(name.as_bytes());
@@ -954,6 +1012,33 @@ pub fn resolve_linux_sysroot<'a>(
         sdk_version,
         sdk_digest,
     })
+}
+
+/// Re-hashes the Linux host sysroot using the exact inputs (`sdk`, `link`, `host`) that produced
+/// `expected_digest`, returning `Ok(())` only if the live host sysroot still resolves to the
+/// identical 32-byte content digest. Refuses with a clear error when the sysroot mutated or
+/// became unreadable between initial resolution and output commit (Rule 21, Rule 25).
+pub fn verify_linux_sysroot_unchanged<'a>(
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    host: &str,
+    expected_digest: [u8; 32],
+    alloc: Alloc<'a>,
+) -> Result<(), AString<'a>> {
+    let current = resolve_linux_sysroot(sdk, link, host, alloc).map_err(|err| {
+        blaze_own::format_in!(alloc, "Linux host sysroot revalidation failed before commit: {err}")
+    })?;
+    if current.sdk_digest != expected_digest {
+        let before = blaze_hex::encode_in(&expected_digest, alloc);
+        let after = blaze_hex::encode_in(&current.sdk_digest, alloc);
+        return Err(blaze_own::format_in!(
+            alloc,
+            "Linux host sysroot at `{sdk}` changed during execution (expected digest {}, observed {}): refusing to commit outputs under a stale key",
+            before.as_str(),
+            after.as_str(),
+        ));
+    }
+    Ok(())
 }
 
 /// Borrowed view of an already-resolved and content-keyed [`ResolvedLinuxSysroot`] so commands

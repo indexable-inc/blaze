@@ -467,7 +467,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let fhs_lib_x86 = fhs_full.join("lib/x86_64-linux-gnu");
         let fhs_gcc_arm_12 = fhs_full.join("lib/gcc/aarch64-linux-gnu/12");
         let fhs_gcc_arm_14 = fhs_full.join("lib/gcc/aarch64-linux-gnu/14");
-        let fhs_gcc_arm_15_partial = fhs_full.join("lib/gcc/aarch64-linux-gnu/15");
+        let fhs_gcc_arm_15_no_pie = fhs_full.join("lib/gcc/aarch64-linux-gnu/15");
+        let fhs_gcc_arm_16_no_cxx = fhs_full.join("lib/gcc/aarch64-linux-gnu/16");
         let fhs_gcc_x86_14 = fhs_full.join("lib/gcc/x86_64-linux-gnu/14");
         for dir in [
             &fhs_inc_clang,
@@ -477,7 +478,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
             &fhs_lib_x86,
             &fhs_gcc_arm_12,
             &fhs_gcc_arm_14,
-            &fhs_gcc_arm_15_partial,
+            &fhs_gcc_arm_15_no_pie,
+            &fhs_gcc_arm_16_no_cxx,
             &fhs_gcc_x86_14,
         ] {
             fs::create_dir_all(dir).expect("fhs dir");
@@ -495,25 +497,43 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::write(fhs_lib_arm.join("libgcc_s.so.1"), b"fhs-arm-libgcc_s-v1").expect("fhs arm libgcc_s");
         fs::write(fhs_lib_arm.join("ld-linux-aarch64.so.1"), b"fhs-arm-ldso-v1").expect("fhs arm ldso");
         fs::write(fhs_lib_arm.join("libunrelated-desktop.so"), b"desktop-blob").expect("unrelated so");
+        fs::write(fhs_gcc_arm_12.join("crtbegin.o"), b"gcc12-crtbegin").expect("gcc12 crtbegin");
         fs::write(fhs_gcc_arm_12.join("crtbeginS.o"), b"gcc12-crtbeginS").expect("gcc12 crtbeginS");
+        fs::write(fhs_gcc_arm_12.join("crtend.o"), b"gcc12-crtend").expect("gcc12 crtend");
         fs::write(fhs_gcc_arm_12.join("crtendS.o"), b"gcc12-crtendS").expect("gcc12 crtendS");
         fs::write(fhs_gcc_arm_12.join("libgcc.a"), b"gcc12-libgcc").expect("gcc12 libgcc");
         fs::write(fhs_gcc_arm_12.join("libgcc_s.so"), b"gcc12-libgcc_s").expect("gcc12 libgcc_s");
+        fs::write(fhs_gcc_arm_12.join("libstdc++.so"), b"gcc12-libstdcxx").expect("gcc12 libstdcxx");
+        fs::write(fhs_gcc_arm_14.join("crtbegin.o"), b"gcc14-crtbegin-v1").expect("gcc14 crtbegin");
         fs::write(fhs_gcc_arm_14.join("crtbeginS.o"), b"gcc14-crtbeginS-v1").expect("gcc14 crtbeginS");
+        fs::write(fhs_gcc_arm_14.join("crtend.o"), b"gcc14-crtend-v1").expect("gcc14 crtend");
         fs::write(fhs_gcc_arm_14.join("crtendS.o"), b"gcc14-crtendS-v1").expect("gcc14 crtendS");
         fs::write(fhs_gcc_arm_14.join("libgcc.a"), b"gcc14-libgcc-v1").expect("gcc14 libgcc");
         fs::write(fhs_gcc_arm_14.join("libgcc_s.so"), b"gcc14-libgcc_s-v1").expect("gcc14 libgcc_s");
         std::os::unix::fs::symlink(fhs_lib_arm.join("libstdc++.so.6.0.33"), fhs_gcc_arm_14.join("libstdc++.so")).expect("symlink gcc14 libstdc++.so");
-        // Partial newer GCC 15 directory (only `crtbeginS.o`, missing `crtendS.o`/`libgcc.a`/`libgcc_s.so`):
-        // must be skipped in favor of complete GCC 14.
-        fs::write(fhs_gcc_arm_15_partial.join("crtbeginS.o"), b"gcc15-partial-crtbeginS").expect("gcc15 partial crtbeginS");
+        // Incomplete newer GCC 15 (has non-PIE crtbegin/crtend + libgcc + libstdc++ but lacks PIE
+        // crtbeginS.o/crtendS.o) and GCC 16 (has PIE + non-PIE + libgcc but lacks libstdc++.so):
+        // both must be skipped in favor of complete GCC 14.
+        fs::write(fhs_gcc_arm_15_no_pie.join("crtbegin.o"), b"gcc15-crtbegin").expect("gcc15 crtbegin");
+        fs::write(fhs_gcc_arm_15_no_pie.join("crtend.o"), b"gcc15-crtend").expect("gcc15 crtend");
+        fs::write(fhs_gcc_arm_15_no_pie.join("libgcc.a"), b"gcc15-libgcc").expect("gcc15 libgcc");
+        fs::write(fhs_gcc_arm_15_no_pie.join("libgcc_s.so"), b"gcc15-libgcc_s").expect("gcc15 libgcc_s");
+        fs::write(fhs_gcc_arm_15_no_pie.join("libstdc++.so"), b"gcc15-libstdcxx").expect("gcc15 libstdcxx");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtbegin.o"), b"gcc16-crtbegin").expect("gcc16 crtbegin");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtbeginS.o"), b"gcc16-crtbeginS").expect("gcc16 crtbeginS");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtend.o"), b"gcc16-crtend").expect("gcc16 crtend");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("crtendS.o"), b"gcc16-crtendS").expect("gcc16 crtendS");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("libgcc.a"), b"gcc16-libgcc").expect("gcc16 libgcc");
+        fs::write(fhs_gcc_arm_16_no_cxx.join("libgcc_s.so"), b"gcc16-libgcc_s").expect("gcc16 libgcc_s");
 
         // Foreign cross-libc (x86_64) present beside aarch64: each host triple must pick ONLY its own arch.
         fs::write(fhs_lib_x86.join("crt1.o"), b"fhs-x86-crt1").expect("fhs x86 crt1.o");
         fs::write(fhs_lib_x86.join("libc.so"), b"GROUP ( libc.so.6 )\n").expect("fhs x86 libc.so");
         fs::write(fhs_lib_x86.join("libc.so.6"), b"fhs-x86-libc6").expect("fhs x86 libc.so.6");
         fs::write(fhs_lib_x86.join("ld-linux-x86-64.so.2"), b"fhs-x86-ldso").expect("fhs x86 ldso");
+        fs::write(fhs_gcc_x86_14.join("crtbegin.o"), b"x86-gcc14-crtbegin").expect("x86 gcc14 crtbegin");
         fs::write(fhs_gcc_x86_14.join("crtbeginS.o"), b"x86-gcc14-crtbeginS").expect("x86 gcc14 crtbeginS");
+        fs::write(fhs_gcc_x86_14.join("crtend.o"), b"x86-gcc14-crtend").expect("x86 gcc14 crtend");
         fs::write(fhs_gcc_x86_14.join("crtendS.o"), b"x86-gcc14-crtendS").expect("x86 gcc14 crtendS");
         fs::write(fhs_gcc_x86_14.join("libgcc.a"), b"x86-gcc14-libgcc").expect("x86 gcc14 libgcc");
         fs::write(fhs_gcc_x86_14.join("libgcc_s.so"), b"x86-gcc14-libgcc_s").expect("x86 gcc14 libgcc_s");
@@ -600,6 +620,69 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let fhs_owned_v3 = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(fhs_owned_v2e.sdk_version.as_str(), fhs_owned_v3.sdk_version.as_str(), "updating external symlinked header must invalidate sdk_version");
+
+        // Unfiltered sysroot traversal: empty directories AND `target/`/`.git`/`.blaze` subtrees
+        // inside granted sysroot directories must ALL change `sdk_digest` (Rule 21).
+        fs::create_dir_all(fhs_full.join("include/empty_dir")).expect("empty_dir");
+        let fhs_owned_v3_empty = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(
+            fhs_owned_v3.sdk_version.as_str(),
+            fhs_owned_v3_empty.sdk_version.as_str(),
+            "adding an empty directory under granted <sdk>/include must invalidate sdk_version"
+        );
+
+        fs::create_dir_all(fhs_full.join("include/target")).expect("include/target");
+        fs::write(fhs_full.join("include/target/probe.h"), b"#define TARGET_PROBE 1\n").expect("target/probe.h");
+        let fhs_owned_v3_target = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(
+            fhs_owned_v3_empty.sdk_version.as_str(),
+            fhs_owned_v3_target.sdk_version.as_str(),
+            "adding a file under granted <sdk>/include/target/ must invalidate sdk_version"
+        );
+
+        fs::create_dir_all(fhs_full.join("include/.git")).expect("include/.git");
+        fs::write(fhs_full.join("include/.git/HEAD"), b"ref: refs/heads/main\n").expect(".git/HEAD");
+        let fhs_owned_v3_git = command_native_setting(home_s, fhs_s, "test", LINUX_HOST, alloc)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(
+            fhs_owned_v3_target.sdk_version.as_str(),
+            fhs_owned_v3_git.sdk_version.as_str(),
+            "adding a file under granted <sdk>/include/.git/ must invalidate sdk_version"
+        );
+
+        // Pre-commit revalidation (`verify_linux_sysroot_unchanged`): passes when sysroot is
+        // unchanged, and refuses loudly if the sysroot mutates between resolution and commit.
+        let resolved_before = crate::native_setting::resolve_linux_sysroot(
+            fhs_s,
+            crate::native_setting::LinuxLinkInputs::default(),
+            LINUX_HOST,
+            alloc,
+        )
+        .expect("resolve before");
+        crate::native_setting::verify_linux_sysroot_unchanged(
+            fhs_s,
+            crate::native_setting::LinuxLinkInputs::default(),
+            LINUX_HOST,
+            resolved_before.sdk_digest,
+            alloc,
+        )
+        .expect("unchanged sysroot must pass pre-commit revalidation");
+        fs::write(fhs_full.join("include/target/probe.h"), b"#define TARGET_PROBE 2\n").expect("mutate target/probe.h");
+        let changed_err = crate::native_setting::verify_linux_sysroot_unchanged(
+            fhs_s,
+            crate::native_setting::LinuxLinkInputs::default(),
+            LINUX_HOST,
+            resolved_before.sdk_digest,
+            alloc,
+        )
+        .expect_err("mutated sysroot must be refused before commit");
+        assert!(
+            changed_err.as_str().contains("changed during execution") && changed_err.as_str().contains("refusing to commit outputs"),
+            "unexpected sysroot mutation error: {}",
+            changed_err.as_str()
+        );
 
         // Negative control: a symlink loop on `<sdk>/include/linux` propagates `NoSdk` naming
         // `include/linux` instead of silently dropping `sdk_extra`.

@@ -341,6 +341,9 @@ pub(crate) struct Shared<'f> {
     /// until an SDK resolves, which moves the key. Never a hole, which left tempo's answer
     /// uncertified and every dependent walked again each command (check-g043851: 37 s a no-op).
     no_sdk: bool,
+    /// Resolved Linux host sysroot inputs and digest retained for pre-commit revalidation after
+    /// native build-script execution (Rule 21, Rule 25).
+    linux_sysroot: Option<crate::sdk::ResolvedLinuxHost<'f>>,
     /// The graph record's bytes, decoded again on each worker (its `Alloc` is a task's).
     graph_record: &'f [u8],
 }
@@ -755,13 +758,14 @@ impl<'f> Scripts<'f> {
         // The edge's resolved root, copied into the frame the shared state lives in: never
         // resolved again here.
         let checkout = env.served.within(frame);
+        let linux_sysroot = env.linux_sysroot.ok().flatten().map(|linux| linux.within(frame));
         let no_sdk = sdk_identity(env).is_none();
         let c_probes = match probes.c_probes(cx) {
             Ok(Some(c_probes)) => c_probes,
             Ok(None) => return Err(SetupError::NoHome),
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
         };
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, macro_table, spawn, c_probes, native, no_sdk, graph_record }, frame));
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, macro_table, spawn, c_probes, native, no_sdk, linux_sysroot, graph_record }, frame));
         Ok(shared)
     }
 
@@ -1891,6 +1895,16 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Ok(ran) => ran,
         Err(error) => return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), failed_hole),
     };
+    if ran_as == RanAs::Native
+        && let Some(linux) = shared.linux_sysroot
+        && let Err(why) = linux.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        return failed(
+            "the Linux host sysroot changed during build-script execution",
+            format_args!("the build script of {package} cannot commit outputs: {}", why.as_str()),
+            true,
+        );
+    }
     if let Some(error) = ran.outputs.errors.first() {
         let probed = ran.reads.iter().any(|read| blaze_build_script::facts::parse_cc_probe_subject(read.subject.as_str()).is_some());
         return failed("a build script printed `cargo::error`", format_args!("the build script of {package} failed: cargo::error={}", error.as_str()), failed_hole || probed);

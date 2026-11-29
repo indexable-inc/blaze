@@ -929,8 +929,10 @@ pub(crate) struct LinuxHostSysroot<'f> {
 }
 
 /// Resolved Linux host sysroot together with its canonical roots and 32-byte content identity
-/// (`sdk_version` SHA-256) computed once at the command's edge and reused by both `Script` task
-/// keying and native execution without re-hashing (Rule 21, Rule 75).
+/// (`sdk_version` SHA-256) computed once at the command's edge for `Script` task keying and native
+/// execution, and revalidated via [`ResolvedLinuxHost::verify_unchanged`] immediately before
+/// committing native outputs so mid-run mutations on live host paths can never persist stale bytes
+/// under the earlier key (Rule 21, Rule 25, Rule 75).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ResolvedLinuxHost<'f> {
     pub(crate) sysroot: LinuxHostSysroot<'f>,
@@ -946,7 +948,7 @@ pub(crate) struct ResolvedLinuxHost<'f> {
 }
 
 impl<'f> ResolvedLinuxHost<'f> {
-    /// Borrows this already-verified Linux host sysroot snapshot for
+    /// Borrows this already-verified Linux host sysroot record for
     /// `native_setting::command_native_setting_from_resolved_linux`.
     pub(crate) fn as_setting(&self) -> blaze_proc_macro::native_setting::ResolvedLinuxSetting<'f> {
         blaze_proc_macro::native_setting::ResolvedLinuxSetting {
@@ -960,11 +962,56 @@ impl<'f> ResolvedLinuxHost<'f> {
             sdk_version: self.sdk_version,
         }
     }
+
+    /// Copies this resolved Linux host sysroot record into `frame` so shared worker state can
+    /// revalidate it before committing native build-script outputs.
+    pub(crate) fn within<'g>(&self, frame: &'g Frame) -> ResolvedLinuxHost<'g> {
+        let mut sys_rpaths = blaze_own::Vec::with_capacity_in(self.sysroot.rpaths.len(), frame);
+        for r in self.sysroot.rpaths {
+            sys_rpaths.push(crate::work::held_str(r, frame));
+        }
+        let mut rpaths = blaze_own::Vec::with_capacity_in(self.sdk_rpaths.len(), frame);
+        for r in self.sdk_rpaths {
+            rpaths.push(crate::work::held_str(r, frame));
+        }
+        let mut extra_reads = blaze_own::Vec::with_capacity_in(self.sdk_extra_reads.len(), frame);
+        for p in self.sdk_extra_reads {
+            extra_reads.push(crate::work::held_str(p, frame));
+        }
+        ResolvedLinuxHost {
+            sysroot: LinuxHostSysroot {
+                dir: crate::work::held_str(self.sysroot.dir, frame),
+                lib_dir: self.sysroot.lib_dir.map(|s| crate::work::held_str(s, frame)),
+                dynamic_linker: self.sysroot.dynamic_linker.map(|s| crate::work::held_str(s, frame)),
+                rpaths: sys_rpaths.into_bump_slice(),
+            },
+            canonical_sdk: crate::work::held_str(self.canonical_sdk, frame),
+            sdk_extra: self.sdk_extra.map(|s| crate::work::held_str(s, frame)),
+            sdk_lib: self.sdk_lib.map(|s| crate::work::held_str(s, frame)),
+            sdk_gcc_lib: self.sdk_gcc_lib.map(|s| crate::work::held_str(s, frame)),
+            sdk_dynamic_linker: self.sdk_dynamic_linker.map(|s| crate::work::held_str(s, frame)),
+            sdk_rpaths: rpaths.into_bump_slice(),
+            sdk_extra_reads: extra_reads.into_bump_slice(),
+            sdk_version: crate::work::held_str(self.sdk_version, frame),
+            id: self.id,
+        }
+    }
+
+    /// Re-hashes the live Linux host sysroot immediately before committing outputs, failing if
+    /// any hashed file, directory, or symlink changed since initial resolution.
+    pub(crate) fn verify_unchanged<'a>(&self, host: &str, alloc: blaze_own::Alloc<'a>) -> Result<(), blaze_own::AString<'a>> {
+        let link = blaze_proc_macro::native_setting::LinuxLinkInputs {
+            lib_dir: self.sysroot.lib_dir,
+            dynamic_linker: self.sysroot.dynamic_linker,
+            rpaths: self.sysroot.rpaths,
+        };
+        blaze_proc_macro::native_setting::verify_linux_sysroot_unchanged(self.sysroot.dir, link, host, self.id, alloc)
+    }
 }
 
 /// Computes the canonical roots and 32-byte content digest (`sdk_version` SHA-256) of a resolved
-/// [`LinuxHostSysroot`] once at the command's edge, retaining the complete snapshot in `frame` so
-/// execution never re-walks or re-hashes the sysroot.
+/// [`LinuxHostSysroot`] at the command's edge, retaining the inputs and digest in `frame` so
+/// execution reuses the resolved paths and revalidates the digest before committing outputs.
 pub(crate) fn linux_host_with_id<'f>(
     resolved: Result<Option<LinuxHostSysroot<'f>>, LinuxSysrootError<'f>>,
     alloc: blaze_own::Alloc<'_>,

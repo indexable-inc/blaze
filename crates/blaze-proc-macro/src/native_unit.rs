@@ -421,14 +421,18 @@ fn ensure_private_parent_dir(path: &str) -> Result<(), ()> {
 }
 
 /// Atomically creates a private mode-`0700` staging directory `<base>/<rel>` under the first
-/// trusted user-owned whitespace-free candidate in `candidates` (`(base, create_leaf_if_missing)`).
+/// trusted user-owned whitespace-free candidate in `candidates` (`(base, create_leaf_if_missing)`),
+/// requiring exact mode `0o700` AND ownership by `expected_uid` (`st_uid == geteuid()`).
 /// Never touches shared `/tmp`, never probes `exists()` or removes an existing directory before
 /// creation, and returns a typed error when no private whitespace-free parent is available.
 fn create_private_cfg_dir_in<'a>(
     candidates: &[(&str, bool)],
     tag: &str,
+    expected_uid: u32,
     alloc: Alloc<'a>,
 ) -> Result<(AString<'a>, AString<'a>), AString<'a>> {
+    #[cfg(not(unix))]
+    let _ = expected_uid;
     for &(base, create_leaf) in candidates {
         if base.is_empty() || !base.starts_with('/') || base.bytes().any(|b| b.is_ascii_whitespace()) {
             continue;
@@ -441,7 +445,7 @@ fn create_private_cfg_dir_in<'a>(
             continue;
         }
         #[cfg(unix)]
-        if (meta.mode() & 0o077) != 0 {
+        if (meta.mode() & 0o777) != 0o700 || meta.uid() != expected_uid {
             continue;
         }
         for attempt in 0u32..64 {
@@ -482,7 +486,11 @@ pub(crate) fn create_private_cfg_dir<'a>(tag: &str, alloc: Alloc<'a>) -> Result<
     if let Some(dir) = home_cfg.as_deref() {
         candidates.push((dir, true));
     }
-    create_private_cfg_dir_in(candidates.as_slice(), tag, alloc)
+    #[cfg(unix)]
+    let expected_uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let expected_uid = 0u32;
+    create_private_cfg_dir_in(candidates.as_slice(), tag, expected_uid, alloc)
 }
 
 /// Stages a Linux `clang.cfg` (and optional `ld.lld` symlink when the shelf only has `bin/lld`)
@@ -1651,11 +1659,14 @@ mod tests {
 
         let shared_s = shared_dir.to_str().expect("utf8");
         let private_s = private_dir.to_str().expect("utf8");
+        let my_uid = std::fs::symlink_metadata(&private_dir).expect("private meta").uid();
 
-        // 1. Non-private (0o755) parent and whitespace parent are skipped; private 0o700 succeeds.
+        // 1. Non-private (0o755) parent and whitespace parent are skipped; private 0o700 owned by
+        //    `my_uid` succeeds.
         let (base, rel) = super::create_private_cfg_dir_in(
             &[("/tmp", false), (shared_s, false), ("/path with spaces", false), (private_s, false)],
             "blaze-test-cfg",
+            my_uid,
             alloc,
         )
         .expect("private 0700 parent must succeed");
@@ -1665,13 +1676,19 @@ mod tests {
 
         // 2. Subsequent call creates a distinct atomic dir without touching the earlier one.
         std::fs::write(created.join("sentinel"), b"keep").expect("sentinel");
-        let (base2, rel2) = super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", alloc).expect("second dir");
+        let (base2, rel2) = super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", my_uid, alloc).expect("second dir");
         assert_eq!(base2.as_str(), private_s);
         assert_ne!(rel.as_str(), rel2.as_str());
         assert_eq!(std::fs::read(created.join("sentinel")).expect("sentinel intact"), b"keep");
 
-        // 3. When only shared/world-writable or whitespace paths are offered, refuses loudly.
-        let err = super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", alloc)
+        // 3. A mode-0700 parent owned by a different uid is refused loudly.
+        let wrong_uid = my_uid.wrapping_add(1);
+        let uid_err = super::create_private_cfg_dir_in(&[(private_s, false)], "blaze-test-cfg", wrong_uid, alloc)
+            .expect_err("mode-0700 directory owned by another uid must be refused");
+        assert!(uid_err.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", uid_err.as_str());
+
+        // 4. When only shared/world-writable or whitespace paths are offered, refuses loudly.
+        let err = super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", my_uid, alloc)
             .expect_err("must refuse when no private whitespace-free parent exists");
         assert!(err.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.as_str());
 
