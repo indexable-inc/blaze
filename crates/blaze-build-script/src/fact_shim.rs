@@ -157,6 +157,7 @@ fn push_hex32(bytes: &[u8; 32], out: &mut AString<'_>) {
 /// - `--emit` is strictly within `{dep-info, llvm-ir, metadata}` (never `link`, `obj`, `asm`,
 ///   `llvm-bc`, `mir`, or default `link`),
 /// - `-o` is absent or `/dev/null` (never a named output file or `-` stdout),
+/// - `--out-dir` is absent (never writes artifacts into an output directory),
 /// - no `--emit` item specifies a per-kind output path other than `/dev/null`,
 /// - `--test` is not requested.
 /// Returns `Some(reason)` when the invocation asks for a real artifact the shim does not
@@ -180,6 +181,9 @@ fn compile_output_refusal(args: &[&str], compile: &probe_ask::Compile<'_, '_>) -
         && out != "/dev/null"
     {
         return Some("`-o <path>` requests a named output artifact the fact shim does not materialize");
+    }
+    if compile.out_dir.is_some() {
+        return Some("`--out-dir <path>` requests output files in a directory the fact shim does not materialize");
     }
     let mut i = 0;
     while i < args.len() {
@@ -621,12 +625,16 @@ mod tests {
         assert_eq!((print_cfg.code, print_cfg.answered), (REFUSED_CODE, false));
         assert!(print_cfg.stderr.as_str().contains("--print cfg"), "{}", print_cfg.stderr.as_str());
 
-        // 5. Invocations requesting real output artifacts (`-o <path>`, `-o -`, `--emit=link`,
-        //    default `--emit` (`link`), `--emit=obj`, `--emit=metadata=<path>`, `--crate-type=bin`)
-        //    MUST be refused with exit 127 instead of returning exit 0 without creating outputs.
+        // 5. Invocations requesting real output artifacts (`-o <path>`, `-o -`, `--out-dir <dir>`,
+        //    `--out-dir=<dir>`, `--emit=link`, default `--emit` (`link`), `--emit=obj`,
+        //    `--emit=metadata=<path>`, `--crate-type=bin`) MUST be refused with exit 127 instead
+        //    of returning exit 0 without creating outputs.
         for artifact_args in [
             &["--crate-type=lib", "--emit=metadata", "-o", "/out/libfoo.rmeta", "-"][..],
             &["--crate-type=rlib", "--emit=metadata", "-o", "-", "-"][..],
+            &["--crate-type=lib", "--emit=metadata", "--out-dir", "/tmp/out", "-"][..],
+            &["--crate-type=lib", "--emit=metadata", "--out-dir=/tmp/out", "-"][..],
+            &["--crate-type=lib", "--emit=llvm-ir", "--out-dir", "/tmp/out", "-"][..],
             &["--crate-type=lib", "-"][..],
             &["--crate-type=lib", "--emit=link", "-"][..],
             &["--crate-type=lib", "--emit=obj", "-"][..],

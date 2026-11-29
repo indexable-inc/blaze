@@ -6382,7 +6382,6 @@ dependencies = [
  "blaze-mem",
  "blaze-own",
  "blaze-pins",
- "blaze-proc-macro",
  "blaze-roots",
  "blaze-script",
  "blaze-sha256",

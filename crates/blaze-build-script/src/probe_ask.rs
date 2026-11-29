@@ -251,6 +251,8 @@ pub struct Compile<'a, 's> {
     /// `-o`'s value: where the output goes (`-` is the child's standard output), never in the
     /// key; `probe_check` refuses a line whose output the script reads.
     pub out: Option<&'s str>,
+    /// `--out-dir`'s value: directory where outputs would be written, never in the key.
+    pub out_dir: Option<&'s str>,
 }
 
 /// One argument, read.
@@ -330,7 +332,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
     let mut flags: AVec<'a, (u8, &'s str)> = Vec::new_in(alloc);
     let (mut emitted, mut codegen, mut test) = (false, false, false);
     let mut emits = Emits(0);
-    let (mut crate_name, mut out): (Option<&'s str>, Option<&'s str>) = (None, None);
+    let (mut crate_name, mut out, mut out_dir): (Option<&'s str>, Option<&'s str>, Option<&'s str>) = (None, None, None);
     let mut at = 0;
     while at < args.len() {
         let (arg, took) = read(args, at)?;
@@ -375,6 +377,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
                     match flag {
                         Flag::CrateName => crate_name = Some(value),
                         Flag::Out => out = Some(value),
+                        Flag::OutDir => out_dir = Some(value),
                         _ => {}
                     }
                 }
@@ -443,6 +446,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
         emits: if emitted { emits } else { Emits::LINK_ONLY },
         crate_name,
         out,
+        out_dir,
     }))
 }
 
