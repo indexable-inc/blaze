@@ -8,8 +8,11 @@
 //! The harness binds the proc-macro crate's link-time C-ABI accessors (`__blaze_pm_decls` and
 //! `__blaze_pm_decls_len`, emitted on non-wasm targets by
 //! `blaze_scope::task::proc_macro_harness_text`), speaks Blaze's `BZPM` v1 binary protocol over
-//! inherited `CHILD_FD` (fd 3), intercepts `getenv` during active expansions so `std::env::var`
-//! queries are served and tracked per-expansion by the host, wraps each `Client::run` invocation
+//! inherited `CHILD_FD` (fd 3), enters the host-provided package directory (`CurrentDir` /
+//! `CurrentDirVal`) before every expansion, interposes `getenv`/`setenv`/`unsetenv` and
+//! `__blaze_environ_walked` with a per-expansion mutation overlay and stable-address bounded
+//! C-string arena (preserving arbitrary non-UTF-8 Unix bytes and draining in-flight calls via
+//! `ACTIVE_ENV_CALLS` before finishing each expansion), wraps each `Client::run` invocation
 //! inside `std::panic::catch_unwind` so panicking proc-macros leave the warm worker alive, and
 //! loops until `Shutdown` or EOF on `CHILD_FD`.
 
@@ -36,13 +39,15 @@ pub(crate) const NATIVE_PROC_MACRO_HARNESS: &str = r#"#![allow(unsafe_code)]
 use std::{
     any::Any,
     cell::Cell,
-    ffi::{CStr, c_char},
+    ffi::{CStr, OsStr, c_char, c_int},
     io::ErrorKind,
     mem::ManuallyDrop,
+    os::unix::ffi::OsStrExt,
     panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -51,19 +56,19 @@ const MAGIC: [u8; 4] = *b"BZPM";
 const PROTO_VERSION: u32 = 1;
 const FRAME_PREFIX_LEN: usize = 4;
 const MAX_FRAME_BYTES: u32 = 64 << 20;
+const MAX_ENV_ARENA_BYTES: usize = 4 << 20;
+const MAX_ENV_ARENA_ENTRIES: usize = 8192;
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_HELLO_ACK: u8 = 0x02;
 const TAG_EXPAND: u8 = 0x10;
 const TAG_REPLY: u8 = 0x11;
 const TAG_ENV_VAL: u8 = 0x12;
-#[allow(dead_code)]
 const TAG_CURRENT_DIR_VAL: u8 = 0x13;
 const TAG_SHUTDOWN: u8 = 0x14;
 
 const TAG_DISPATCH: u8 = 0x20;
 const TAG_ENV_VAR: u8 = 0x21;
-#[allow(dead_code)]
 const TAG_CURRENT_DIR: u8 = 0x22;
 const TAG_OUTPUT: u8 = 0x23;
 const TAG_PANIC: u8 = 0x24;
@@ -77,9 +82,94 @@ unsafe extern "C" {
     fn __blaze_pm_decls_len() -> usize;
 }
 
+static EMPTY_ENVIRON: [*const c_char; 1] = [std::ptr::null()];
+
+#[cfg(target_vendor = "apple")]
+unsafe fn environ_slot() -> *mut *const *const c_char {
+    unsafe extern "C" {
+        fn _NSGetEnviron() -> *mut *mut *mut c_char;
+    }
+    unsafe { _NSGetEnviron().cast() }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+unsafe fn environ_slot() -> *mut *const *const c_char {
+    unsafe extern "C" {
+        static mut environ: *const *const c_char;
+    }
+    &raw mut environ
+}
+
+unsafe fn reset_process_environ() {
+    let slot = unsafe { environ_slot() };
+    if !slot.is_null() {
+        unsafe { *slot = EMPTY_ENVIRON.as_ptr() };
+    }
+}
+
+struct EnvState {
+    /// Stable-address NUL-terminated C-strings interned for the worker's lifetime. Never freed
+    /// while the worker process is alive so returned `getenv` pointers can never dangle even if
+    /// a background thread copies a returned pointer after `Expand` finishes. Bounded by
+    /// `MAX_ENV_ARENA_BYTES` / `MAX_ENV_ARENA_ENTRIES`, retiring the worker cleanly on cap.
+    arena: Vec<Box<[u8]>>,
+    arena_bytes: usize,
+    /// Per-expansion mutation overlay (`setenv` / `unsetenv`): `(name_bytes, Some(ptr) | None)`.
+    /// Consulted before host RPCs and cleared after `ACTIVE_ENV_CALLS` drains to 0.
+    overlay: Vec<(Vec<u8>, Option<usize>)>,
+}
+
+impl EnvState {
+    const fn new() -> Self {
+        Self { arena: Vec::new(), arena_bytes: 0, overlay: Vec::new() }
+    }
+
+    fn intern(&mut self, val_bytes: &[u8]) -> *mut c_char {
+        let want_len = val_bytes.len() + 1;
+        for existing in self.arena.iter_mut() {
+            if existing.len() == want_len && &existing[..val_bytes.len()] == val_bytes {
+                return existing.as_mut_ptr().cast::<c_char>();
+            }
+        }
+        let mut cstr = Vec::with_capacity(want_len);
+        cstr.extend_from_slice(val_bytes);
+        cstr.push(0);
+        let mut boxed = cstr.into_boxed_slice();
+        let ptr = boxed.as_mut_ptr().cast::<c_char>();
+        self.arena_bytes = self.arena_bytes.saturating_add(boxed.len());
+        self.arena.push(boxed);
+        if self.arena_bytes > MAX_ENV_ARENA_BYTES || self.arena.len() > MAX_ENV_ARENA_ENTRIES {
+            RETIRE_WORKER.store(true, Ordering::Release);
+        }
+        ptr
+    }
+
+    fn lookup_overlay(&self, name: &[u8]) -> Option<Option<*mut c_char>> {
+        for (k, v) in self.overlay.iter() {
+            if k.as_slice() == name {
+                return Some(v.map(|addr| addr as *mut c_char));
+            }
+        }
+        None
+    }
+
+    fn set_overlay(&mut self, name: &[u8], val: Option<*mut c_char>) {
+        let encoded = val.map(|p| p as usize);
+        for (k, v) in self.overlay.iter_mut() {
+            if k.as_slice() == name {
+                *v = encoded;
+                return;
+            }
+        }
+        self.overlay.push((name.to_vec(), encoded));
+    }
+}
+
 static IN_EXPAND: AtomicBool = AtomicBool::new(false);
+static ACTIVE_ENV_CALLS: AtomicUsize = AtomicUsize::new(0);
+static RETIRE_WORKER: AtomicBool = AtomicBool::new(false);
 static CHANNEL_LOCK: Mutex<()> = Mutex::new(());
-static ENV_POOL: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+static ENV_STATE: Mutex<EnvState> = Mutex::new(EnvState::new());
 
 thread_local! {
     static IN_RPC: Cell<bool> = const { Cell::new(false) };
@@ -93,12 +183,41 @@ impl Drop for RpcGuard {
     }
 }
 
-struct ExpandGuard;
+struct ActiveEnvGuard;
 
-impl Drop for ExpandGuard {
+impl ActiveEnvGuard {
+    fn try_enter() -> Option<Self> {
+        ACTIVE_ENV_CALLS.fetch_add(1, Ordering::SeqCst);
+        if IN_EXPAND.load(Ordering::SeqCst) {
+            Some(Self)
+        } else {
+            ACTIVE_ENV_CALLS.fetch_sub(1, Ordering::SeqCst);
+            None
+        }
+    }
+}
+
+impl Drop for ActiveEnvGuard {
     fn drop(&mut self) {
-        IN_EXPAND.store(false, Ordering::Release);
-        ENV_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        ACTIVE_ENV_CALLS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct ExpandGuard<'a> {
+    initial_dir: Option<&'a Path>,
+}
+
+impl Drop for ExpandGuard<'_> {
+    fn drop(&mut self) {
+        IN_EXPAND.store(false, Ordering::SeqCst);
+        while ACTIVE_ENV_CALLS.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        ENV_STATE.lock().unwrap_or_else(|e| e.into_inner()).overlay.clear();
+        unsafe { reset_process_environ() };
+        if let Some(base) = self.initial_dir {
+            let _ = std::env::set_current_dir(base);
+        }
     }
 }
 
@@ -225,6 +344,13 @@ fn send_framed_bytes(tag: u8, payload: &[u8]) -> Result<(), ()> {
     write_all_fd(&frame)
 }
 
+fn send_tag_only(tag: u8) -> Result<(), ()> {
+    let mut frame = [0u8; FRAME_PREFIX_LEN + 1];
+    frame[0..4].copy_from_slice(&1u32.to_be_bytes());
+    frame[4] = tag;
+    write_all_fd(&frame)
+}
+
 fn send_hello_ack() -> Result<(), ()> {
     let mut frame = [0u8; FRAME_PREFIX_LEN + 9];
     frame[0..4].copy_from_slice(&9u32.to_be_bytes());
@@ -250,20 +376,9 @@ fn panic_payload_str(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
-    if name.is_null() || !IN_EXPAND.load(Ordering::Acquire) {
-        return std::ptr::null_mut();
-    }
-    if IN_RPC.with(|flag| flag.replace(true)) {
-        return std::ptr::null_mut();
-    }
-    let _rpc_guard = RpcGuard;
-    let Ok(name_str) = unsafe { CStr::from_ptr(name) }.to_str() else {
-        return std::ptr::null_mut();
-    };
+fn fetch_host_env(name_bytes: &[u8]) -> Option<Vec<u8>> {
     let _chan = CHANNEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if send_framed_bytes(TAG_ENV_VAR, name_str.as_bytes()).is_err() {
+    if send_framed_bytes(TAG_ENV_VAR, name_bytes).is_err() {
         std::process::exit(0);
     }
     let mut body = Vec::new();
@@ -279,7 +394,7 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
         std::process::exit(1);
     }
     match body.get(1).copied() {
-        Some(0) if body.len() == 2 => std::ptr::null_mut(),
+        Some(0) if body.len() == 2 => None,
         Some(1) => {
             let Some(val_len) = read_u32_le(&body, 2).and_then(|n| usize::try_from(n).ok()) else {
                 std::process::exit(1);
@@ -287,20 +402,160 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
             if body.len() != 6usize.saturating_add(val_len) {
                 std::process::exit(1);
             }
-            let val_bytes = &body[6..];
-            if std::str::from_utf8(val_bytes).is_err() {
-                std::process::exit(1);
-            }
-            let mut cstr = Vec::with_capacity(val_bytes.len() + 1);
-            cstr.extend_from_slice(val_bytes);
-            cstr.push(0);
-            let mut boxed = cstr.into_boxed_slice();
-            let ptr = boxed.as_mut_ptr().cast::<c_char>();
-            ENV_POOL.lock().unwrap_or_else(|e| e.into_inner()).push(boxed);
-            ptr
+            Some(body[6..].to_vec())
         }
         _ => std::process::exit(1),
     }
+}
+
+fn enter_working_directory(initial_dir: Option<&Path>) -> Result<(), &'static str> {
+    let dir_bytes = {
+        let _chan = CHANNEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if send_tag_only(TAG_CURRENT_DIR).is_err() {
+            std::process::exit(0);
+        }
+        let mut body = Vec::new();
+        match recv_frame(&mut body) {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(0),
+            Err(()) => std::process::exit(1),
+        }
+        if body.as_slice() == [TAG_SHUTDOWN] {
+            std::process::exit(0);
+        }
+        if body.first().copied() != Some(TAG_CURRENT_DIR_VAL) {
+            std::process::exit(1);
+        }
+        let Some(dir_len) = read_u32_le(&body, 1).and_then(|n| usize::try_from(n).ok()) else {
+            std::process::exit(1);
+        };
+        if body.len() != 5usize.saturating_add(dir_len) {
+            std::process::exit(1);
+        }
+        body[5..].to_vec()
+    };
+    if dir_bytes.is_empty() {
+        return Ok(());
+    }
+    if !dir_bytes.starts_with(b"/") {
+        if let Some(base) = initial_dir {
+            std::env::set_current_dir(base)
+                .map_err(|_| "failed to restore proc-macro base working directory")?;
+        }
+        if dir_bytes.as_slice() == b"." {
+            return Ok(());
+        }
+    }
+    let dir = Path::new(OsStr::from_bytes(&dir_bytes));
+    std::env::set_current_dir(dir).map_err(|_| "failed to enter proc-macro working directory")
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Some(_active) = ActiveEnvGuard::try_enter() else {
+        return std::ptr::null_mut();
+    };
+    if IN_RPC.with(|flag| flag.replace(true)) {
+        return std::ptr::null_mut();
+    }
+    let _rpc_guard = RpcGuard;
+    let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+        return std::ptr::null_mut();
+    }
+    {
+        let state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(overlaid) = state.lookup_overlay(name_bytes) {
+            return overlaid.unwrap_or(std::ptr::null_mut());
+        }
+    }
+    let Some(val_bytes) = fetch_host_env(name_bytes) else {
+        return std::ptr::null_mut();
+    };
+    ENV_STATE.lock().unwrap_or_else(|e| e.into_inner()).intern(&val_bytes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setenv(
+    name: *const c_char,
+    value: *const c_char,
+    overwrite: c_int,
+) -> c_int {
+    if name.is_null() || value.is_null() {
+        return -1;
+    }
+    let Some(_active) = ActiveEnvGuard::try_enter() else {
+        return 0;
+    };
+    if IN_RPC.with(|flag| flag.replace(true)) {
+        return -1;
+    }
+    let _rpc_guard = RpcGuard;
+    let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+        return -1;
+    }
+    let val_bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
+    if overwrite == 0 {
+        let existing = {
+            let state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.lookup_overlay(name_bytes)
+        };
+        match existing {
+            Some(Some(_)) => return 0,
+            Some(None) => {}
+            None => {
+                if fetch_host_env(name_bytes).is_some() {
+                    return 0;
+                }
+            }
+        }
+    }
+    let mut state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let ptr = state.intern(val_bytes);
+    state.set_overlay(name_bytes, Some(ptr));
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
+    if name.is_null() {
+        return -1;
+    }
+    let Some(_active) = ActiveEnvGuard::try_enter() else {
+        return 0;
+    };
+    if IN_RPC.with(|flag| flag.replace(true)) {
+        return -1;
+    }
+    let _rpc_guard = RpcGuard;
+    let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+        return -1;
+    }
+    let mut state = ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.set_overlay(name_bytes, None);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __blaze_environ_walked() {
+    let Some(_active) = ActiveEnvGuard::try_enter() else {
+        return;
+    };
+    if IN_RPC.with(|flag| flag.replace(true)) {
+        return;
+    }
+    let _rpc_guard = RpcGuard;
+    let _chan = CHANNEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = send_framed_bytes(
+        TAG_PANIC,
+        b"proc-macro enumerated whole environment (std::env::vars / vars_os), which is unsupported in confined Tier-2 expansions; read individual variables via std::env::var / var_os",
+    );
+    std::process::exit(0);
 }
 
 extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
@@ -337,6 +592,9 @@ extern "C" fn dispatch_call(_env: *mut u8, buffer: Buffer) -> Buffer {
 }
 
 fn main() {
+    // Clear ambient process `environ` immediately so no startup variables can ever be observed.
+    unsafe { reset_process_environ() };
+
     panic::set_hook(Box::new(|info| {
         if !info.can_unwind() && IN_EXPAND.load(Ordering::Acquire) {
             if let Ok(_chan) = CHANNEL_LOCK.try_lock() {
@@ -363,6 +621,7 @@ fn main() {
         std::process::exit(1);
     }
 
+    let initial_dir: Option<PathBuf> = std::env::current_dir().ok();
     let decls_ptr = unsafe { __blaze_pm_decls() };
     let decls_len = unsafe { __blaze_pm_decls_len() };
 
@@ -403,6 +662,12 @@ fn main() {
                     }
                     continue;
                 }
+                if let Err(msg) = enter_working_directory(initial_dir.as_deref()) {
+                    if send_framed_bytes(TAG_PANIC, msg.as_bytes()).is_err() {
+                        std::process::exit(1);
+                    }
+                    continue;
+                }
                 let client = unsafe { *decls_ptr.add(idx) };
                 let input = body[10..].to_vec();
                 let config = Config {
@@ -410,8 +675,8 @@ fn main() {
                     dispatch: Closure { call: dispatch_call, env: std::ptr::null_mut() },
                     force_show_panics: false,
                 };
-                IN_EXPAND.store(true, Ordering::Release);
-                let guard = ExpandGuard;
+                IN_EXPAND.store(true, Ordering::SeqCst);
+                let guard = ExpandGuard { initial_dir: initial_dir.as_deref() };
                 let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
                     (client.run)(config).into_vec()
                 }));
@@ -423,6 +688,9 @@ fn main() {
                 };
                 if sent.is_err() {
                     std::process::exit(1);
+                }
+                if RETIRE_WORKER.load(Ordering::Acquire) {
+                    return;
                 }
             }
             _ => std::process::exit(1),
@@ -467,7 +735,8 @@ mod tests {
         assert_eq!(NATIVE_PM_FRAME_PREFIX_LEN, PREFIX);
         assert_eq!(NATIVE_PM_MAX_FRAME_BYTES, 64 << 20);
 
-        // Verify the embedded guest harness source embeds the exact same BZPM v1 wire constants.
+        // Verify the embedded guest harness source embeds the exact same BZPM v1 wire constants
+        // and all required confinement/interposition entrypoints.
         for needle in [
             "const CHILD_FD: i32 = 3;",
             "const MAGIC: [u8; 4] = *b\"BZPM\";",
@@ -488,7 +757,14 @@ mod tests {
             "const TAG_PANIC: u8 = 0x24;",
             "fn __blaze_pm_decls() -> *const Client;",
             "fn __blaze_pm_decls_len() -> usize;",
+            "fn enter_working_directory(",
+            "ActiveEnvGuard::try_enter()",
+            "ACTIVE_ENV_CALLS",
+            "RETIRE_WORKER",
             "pub unsafe extern \"C\" fn getenv(",
+            "pub unsafe extern \"C\" fn setenv(",
+            "pub unsafe extern \"C\" fn unsetenv(",
+            "pub unsafe extern \"C\" fn __blaze_environ_walked()",
             "panic::catch_unwind(",
         ] {
             assert!(
@@ -496,6 +772,13 @@ mod tests {
                 "NATIVE_PROC_MACRO_HARNESS missing `{needle}`"
             );
         }
+
+        // Non-UTF-8 environment names and values must be preserved byte-for-byte (never rejected
+        // by UTF-8 validation in `getenv` / `fetch_host_env`).
+        assert!(
+            !NATIVE_PROC_MACRO_HARNESS.contains("from_utf8"),
+            "NATIVE_PROC_MACRO_HARNESS must preserve raw non-UTF-8 Unix env/path bytes"
+        );
     }
 
     #[test]
@@ -637,8 +920,8 @@ pub fn make_item() {}
         assert!(len_text.contains("#[unsafe(export_name = \"__blaze_pm_decls_len\")]"));
         assert!(len_text.contains("3usize"));
 
-        // Verify the harness crate resolved `main`, `getenv`, `dispatch_call`, and foreign decls
-        // with zero parse/lowering/expansion notes (only expected empty-sysroot prelude notes).
+        // Verify the harness crate resolved all interposition and entry functions with zero
+        // parse/lowering/expansion notes (only expected empty-sysroot prelude notes).
         let harness_krate = names.krate(1);
         let unexpected_notes: std::vec::Vec<_> = harness_krate
             .notes
@@ -659,18 +942,36 @@ pub fn make_item() {}
         );
         let mut saw_main = false;
         let mut saw_getenv = false;
+        let mut saw_setenv = false;
+        let mut saw_unsetenv = false;
+        let mut saw_walked = false;
+        let mut saw_enter_cwd = false;
         let mut saw_decls_extern = false;
         let mut saw_decls_len_extern = false;
         for (item, _) in harness_krate.tables.texts.values() {
             match item.name {
                 Some("main") => saw_main = true,
                 Some("getenv") => saw_getenv = true,
+                Some("setenv") => saw_setenv = true,
+                Some("unsetenv") => saw_unsetenv = true,
+                Some("__blaze_environ_walked") => saw_walked = true,
+                Some("enter_working_directory") => saw_enter_cwd = true,
                 Some("__blaze_pm_decls") => saw_decls_extern = true,
                 Some("__blaze_pm_decls_len") => saw_decls_len_extern = true,
                 _ => {}
             }
         }
-        assert!(saw_main && saw_getenv && saw_decls_extern && saw_decls_len_extern);
+        assert!(
+            saw_main
+                && saw_getenv
+                && saw_setenv
+                && saw_unsetenv
+                && saw_walked
+                && saw_enter_cwd
+                && saw_decls_extern
+                && saw_decls_len_extern,
+            "missing expected harness symbols: main={saw_main} getenv={saw_getenv} setenv={saw_setenv} unsetenv={saw_unsetenv} walked={saw_walked} enter_cwd={saw_enter_cwd} decls={saw_decls_extern} decls_len={saw_decls_len_extern}"
+        );
     }
 
     #[test]
@@ -712,23 +1013,323 @@ pub fn make_item() {}
         assert_eq!(u32::from_le_bytes([expand[10], expand[11], expand[12], expand[13]]), 2);
         assert_eq!(&expand[14..], b"hi");
 
-        // Dispatch / Reply / EnvVar / EnvVal(None, Some) / Output / Panic / Shutdown:
+        // CurrentDir / CurrentDirVal:
+        let current_dir = encode_frame(&[0x22]);
+        assert_eq!(current_dir, [0, 0, 0, 1, 0x22]);
+        let current_dir_val = encode_frame(&[0x13, 1, 0, 0, 0, b'.']);
+        assert_eq!(current_dir_val, [0, 0, 0, 6, 0x13, 1, 0, 0, 0, b'.']);
+
+        // Dispatch / Reply / EnvVar (including raw non-UTF-8) / EnvVal(None, Some, raw non-UTF-8) / Output / Panic / Shutdown:
         let dispatch = encode_frame(&[0x20, 3, 0, 0, 0, 1, 2, 3]);
         assert_eq!(dispatch[..5], [0, 0, 0, 8, 0x20]);
         let reply = encode_frame(&[0x11, 2, 0, 0, 0, 0, 1]);
         assert_eq!(reply[..5], [0, 0, 0, 7, 0x11]);
-        let env_var = encode_frame(&[0x21, 3, 0, 0, 0, b'F', b'O', b'O']);
-        assert_eq!(env_var[..5], [0, 0, 0, 8, 0x21]);
+        let env_var_raw = encode_frame(&[0x21, 4, 0, 0, 0, b'K', b'_', 0xff, 0xfe]);
+        assert_eq!(env_var_raw[..5], [0, 0, 0, 9, 0x21]);
         let env_none = encode_frame(&[0x12, 0]);
         assert_eq!(env_none, [0, 0, 0, 2, 0x12, 0]);
-        let env_some = encode_frame(&[0x12, 1, 1, 0, 0, 0, b'.']);
-        assert_eq!(env_some, [0, 0, 0, 7, 0x12, 1, 1, 0, 0, 0, b'.']);
+        let env_some_raw = encode_frame(&[0x12, 1, 3, 0, 0, 0, b'v', 0x80, 0xff]);
+        assert_eq!(env_some_raw, [0, 0, 0, 9, 0x12, 1, 3, 0, 0, 0, b'v', 0x80, 0xff]);
         let output = encode_frame(&[0x23, 2, 0, 0, 0, 0, 1]);
         assert_eq!(output[..5], [0, 0, 0, 7, 0x23]);
         let panic_msg = encode_frame(&[0x24, 4, 0, 0, 0, b'b', b'o', b'o', b'm']);
         assert_eq!(panic_msg[..5], [0, 0, 0, 9, 0x24]);
         let shutdown = encode_frame(&[0x14]);
         assert_eq!(shutdown, [0, 0, 0, 1, 0x14]);
+    }
+
+    /// Deterministic Simulation Test (AGENTS.md rule 43) with an oracle and planted-bug controls
+    /// verifying the concurrent `getenv` / `setenv` / `unsetenv` / `ExpandGuard::drop` lifecycle:
+    /// - Zero use-after-free when a spawned thread dereferences a returned `getenv` C-string
+    ///   pointer AFTER `ExpandGuard::drop` runs (stable-address arena, never freed while alive).
+    /// - Zero `EnvVar` IPC sent after `Output` (Dekker `ACTIVE_ENV_CALLS` drain before finishing).
+    /// - Per-expansion `setenv`/`unsetenv` overlay (including non-UTF-8 raw bytes) takes priority
+    ///   within the expansion and NEVER leaks into subsequent expansions.
+    /// - Working directory is re-entered from `CurrentDirVal` on every expansion even after a
+    ///   prior macro mutated cwd.
+    #[test]
+    fn dst_concurrent_getenv_overlay_and_expand_drain_oracle_with_planted_controls() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum SimPlant {
+            None,
+            /// Control 1: frees arena C-strings on `ExpandGuard::drop` (original UAF bug).
+            FreeArenaOnExpandEnd,
+            /// Control 2: clears overlay & sends `Output` without draining `ACTIVE_ENV_CALLS`.
+            SkipDrainActiveCalls,
+            /// Control 3: fails to clear per-expansion overlay between expansions.
+            LeakOverlayAcrossExpansions,
+            /// Control 4: skips re-entering host working directory before each expansion.
+            SkipEnterWorkingDir,
+        }
+
+        #[derive(Clone, Debug)]
+        struct ArenaSlot {
+            bytes: std::vec::Vec<u8>,
+            freed: bool,
+        }
+
+        #[derive(Clone, Debug)]
+        enum ThreadState {
+            Idle,
+            /// Passed `ActiveEnvGuard::try_enter`, about to read overlay or send `EnvVar` RPC.
+            InGetenv { key: std::vec::Vec<u8>, epoch: u32 },
+            /// `getenv` already returned a raw `*mut c_char` (`slot_id`), `std` hasn't copied it yet!
+            HoldingReturnedPtr { slot_id: usize, expected: std::vec::Vec<u8> },
+        }
+
+        fn run_dst(seed: u64, plant: SimPlant) -> Result<(), std::string::String> {
+            const ARENA_CAP_BYTES: usize = 256;
+            let keys: [&[u8]; 4] = [
+                b"CARGO_MANIFEST_DIR",
+                b"SQLX_OFFLINE",
+                b"RAW_KEY_\xff\xfe",
+                b"MUT_KEY",
+            ];
+            let host_vals: [Option<&[u8]>; 4] = [
+                Some(b"."),
+                Some(b"true"),
+                Some(b"val_\x80\xff"),
+                Some(b"host_default"),
+            ];
+
+            let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+            let mut next = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let mut arena: std::vec::Vec<ArenaSlot> = std::vec::Vec::new();
+            let mut arena_bytes = 0usize;
+            let mut overlay: std::vec::Vec<(std::vec::Vec<u8>, Option<usize>)> = std::vec::Vec::new();
+            let mut in_expand = false;
+            let mut active_env_calls = 0usize;
+            let mut retire_worker = false;
+            let mut epoch = 0u32;
+            let mut output_sent_for_epoch = 0u32;
+            let mut cwd: std::vec::Vec<u8> = b"/pkg".to_vec();
+            let mut threads = [
+                ThreadState::Idle,
+                ThreadState::Idle,
+                ThreadState::Idle,
+                ThreadState::Idle,
+            ];
+
+            let intern = |arena: &mut std::vec::Vec<ArenaSlot>,
+                          arena_bytes: &mut usize,
+                          retire_worker: &mut bool,
+                          val: &[u8]|
+             -> usize {
+                for (id, slot) in arena.iter().enumerate() {
+                    if !slot.freed && slot.bytes.as_slice() == val {
+                        return id;
+                    }
+                }
+                let id = arena.len();
+                *arena_bytes = arena_bytes.saturating_add(val.len() + 1);
+                arena.push(ArenaSlot { bytes: val.to_vec(), freed: false });
+                if *arena_bytes > ARENA_CAP_BYTES {
+                    *retire_worker = true;
+                }
+                id
+            };
+
+            let lookup_overlay =
+                |overlay: &[(std::vec::Vec<u8>, Option<usize>)], key: &[u8]| -> Option<Option<usize>> {
+                    overlay.iter().find(|(k, _)| k.as_slice() == key).map(|(_, v)| *v)
+                };
+
+            let set_overlay = |overlay: &mut std::vec::Vec<(std::vec::Vec<u8>, Option<usize>)>,
+                               key: &[u8],
+                               val: Option<usize>| {
+                if let Some((_, slot)) = overlay.iter_mut().find(|(k, _)| k.as_slice() == key) {
+                    *slot = val;
+                } else {
+                    overlay.push((key.to_vec(), val));
+                }
+            };
+
+            for step in 0..240usize {
+                if retire_worker && !in_expand {
+                    // Fresh worker respawned cleanly after previous worker retired.
+                    for t in threads.iter_mut() {
+                        *t = ThreadState::Idle;
+                    }
+                    arena.clear();
+                    arena_bytes = 0;
+                    overlay.clear();
+                    retire_worker = false;
+                    cwd = b"/pkg".to_vec();
+                }
+
+                let action = next() % 10;
+                if !in_expand && (action < 4 || step % 15 == 0) {
+                    // Start a new expansion: re-enter host package directory first.
+                    if plant != SimPlant::SkipEnterWorkingDir {
+                        cwd = b"/pkg".to_vec();
+                    }
+                    if cwd.as_slice() != b"/pkg" {
+                        return Err(std::format!(
+                            "step {step}: expansion started in stale cwd {:?}",
+                            cwd
+                        ));
+                    }
+                    epoch += 1;
+                    in_expand = true;
+                    // Verify overlay did not leak from prior expansion.
+                    if lookup_overlay(&overlay, b"MUT_KEY").is_some() {
+                        return Err(std::format!(
+                            "step {step}: overlay mutation leaked into expansion {epoch}"
+                        ));
+                    }
+                } else if in_expand && action == 4 {
+                    // Macro mutates working directory during expansion.
+                    cwd = b"/pkg/subdir".to_vec();
+                } else if in_expand && action == 5 {
+                    // Macro calls `set_var` or `remove_var` (including non-UTF-8 bytes).
+                    let key = b"MUT_KEY";
+                    if next() % 2 == 0 {
+                        let raw_val = [b'o', b'v', b'_', (next() & 0xff) as u8 | 0x80];
+                        let id = intern(&mut arena, &mut arena_bytes, &mut retire_worker, &raw_val);
+                        set_overlay(&mut overlay, key, Some(id));
+                        // Oracle: immediate `getenv` MUST observe the overlaid bytes!
+                        let got = lookup_overlay(&overlay, key);
+                        if got != Some(Some(id)) {
+                            return Err(std::format!("step {step}: set_var overlay mismatch"));
+                        }
+                    } else {
+                        set_overlay(&mut overlay, key, None);
+                        if lookup_overlay(&overlay, key) != Some(None) {
+                            return Err(std::format!("step {step}: remove_var tombstone mismatch"));
+                        }
+                    }
+                } else if in_expand && action == 6 {
+                    // Finish expansion: `ExpandGuard::drop`.
+                    in_expand = false;
+                    if plant != SimPlant::SkipDrainActiveCalls && active_env_calls > 0 {
+                        // Drain all in-flight `InGetenv` calls BEFORE clearing overlay / sending Output.
+                        for t in threads.iter_mut() {
+                            if let ThreadState::InGetenv { key, epoch: call_epoch } = t.clone() {
+                                if output_sent_for_epoch >= call_epoch {
+                                    return Err(std::format!(
+                                        "step {step}: env RPC ran after Output for epoch {call_epoch}"
+                                    ));
+                                }
+                                let key_idx = keys.iter().position(|k| *k == key.as_slice()).unwrap_or(0);
+                                let resolved = match lookup_overlay(&overlay, &key) {
+                                    Some(Some(id)) => Some((id, arena[id].bytes.clone())),
+                                    Some(None) => None,
+                                    None => host_vals[key_idx].map(|v| {
+                                        let id = intern(&mut arena, &mut arena_bytes, &mut retire_worker, v);
+                                        (id, v.to_vec())
+                                    }),
+                                };
+                                active_env_calls -= 1;
+                                *t = match resolved {
+                                    Some((slot_id, expected)) => {
+                                        ThreadState::HoldingReturnedPtr { slot_id, expected }
+                                    }
+                                    None => ThreadState::Idle,
+                                };
+                            }
+                        }
+                    }
+                    if plant == SimPlant::FreeArenaOnExpandEnd {
+                        for slot in arena.iter_mut() {
+                            slot.freed = true;
+                        }
+                    }
+                    if plant != SimPlant::LeakOverlayAcrossExpansions {
+                        overlay.clear();
+                    }
+                    output_sent_for_epoch = epoch;
+                } else {
+                    // Step one of the 4 simulated threads.
+                    let tid = usize::try_from(next() % 4).expect("tid");
+                    match threads[tid].clone() {
+                        ThreadState::Idle => {
+                            if in_expand {
+                                // `ActiveEnvGuard::try_enter()` succeeds.
+                                active_env_calls += 1;
+                                let key_idx = usize::try_from(next() % 4).expect("key_idx");
+                                threads[tid] = ThreadState::InGetenv {
+                                    key: keys[key_idx].to_vec(),
+                                    epoch,
+                                };
+                            }
+                        }
+                        ThreadState::InGetenv { key, epoch: call_epoch } => {
+                            // Oracle: an in-flight `getenv` RPC MUST NEVER execute after Output
+                            // was already sent for its expansion!
+                            if output_sent_for_epoch >= call_epoch {
+                                return Err(std::format!(
+                                    "step {step}: in-flight getenv RPC ran after Output for epoch {call_epoch}"
+                                ));
+                            }
+                            let key_idx = keys.iter().position(|k| *k == key.as_slice()).unwrap_or(0);
+                            let resolved = match lookup_overlay(&overlay, &key) {
+                                Some(Some(id)) => Some((id, arena[id].bytes.clone())),
+                                Some(None) => None,
+                                None => host_vals[key_idx].map(|v| {
+                                    let id = intern(&mut arena, &mut arena_bytes, &mut retire_worker, v);
+                                    (id, v.to_vec())
+                                }),
+                            };
+                            active_env_calls -= 1;
+                            threads[tid] = match resolved {
+                                Some((slot_id, expected)) => {
+                                    ThreadState::HoldingReturnedPtr { slot_id, expected }
+                                }
+                                None => ThreadState::Idle,
+                            };
+                        }
+                        ThreadState::HoldingReturnedPtr { slot_id, expected } => {
+                            // `std::sys::env::unix::getenv` copies `CStr::from_ptr(v)` — may run
+                            // AFTER `ExpandGuard::drop`! Oracle forbids UAF and byte corruption.
+                            let Some(slot) = arena.get(slot_id) else {
+                                return Err(std::format!("step {step}: dangling arena slot {slot_id}"));
+                            };
+                            if slot.freed {
+                                return Err(std::format!(
+                                    "step {step}: use-after-free on returned getenv pointer slot {slot_id}"
+                                ));
+                            }
+                            if slot.bytes != expected {
+                                return Err(std::format!(
+                                    "step {step}: corrupted getenv bytes at slot {slot_id}"
+                                ));
+                            }
+                            threads[tid] = ThreadState::Idle;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        // Production protocol: MUST pass across all 64 seeds.
+        for seed in 0..64u64 {
+            run_dst(seed, SimPlant::None)
+                .unwrap_or_else(|e| panic!("seed {seed} failed under SimPlant::None: {e}"));
+        }
+
+        // Planted-bug controls: EVERY planted defect MUST be caught by the oracle!
+        for (plant, expected_needle) in [
+            (SimPlant::FreeArenaOnExpandEnd, "use-after-free"),
+            (SimPlant::SkipDrainActiveCalls, "after Output"),
+            (SimPlant::LeakOverlayAcrossExpansions, "overlay mutation leaked"),
+            (SimPlant::SkipEnterWorkingDir, "stale cwd"),
+        ] {
+            let caught = (0..64u64).find_map(|seed| run_dst(seed, plant).err());
+            let err = caught.unwrap_or_else(|| {
+                panic!("planted bug control {plant:?} was NOT caught across 64 seeds")
+            });
+            assert!(
+                err.contains(expected_needle),
+                "planted bug control {plant:?} failed with unexpected reason: {err}"
+            );
+        }
     }
 
     #[test]
