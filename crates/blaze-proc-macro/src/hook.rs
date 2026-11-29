@@ -994,9 +994,9 @@ fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u6
     let ready = base.join(ready_name.as_str());
 
     if !(ready.is_file() && dir.is_dir()) {
-        let pid = std::process::id();
         let mut stage_name = blaze_own::AString::new_in(alloc);
-        let _ = write!(&mut stage_name, ".stage-{hex}-{pid}-{seq}");
+        let nonce = core::ptr::from_ref(&stage_name) as usize;
+        let _ = write!(&mut stage_name, ".stage-{hex}-{nonce:x}-{seq}");
         let stage = base.join(stage_name.as_str());
 
         let mk_dir = |p: &Path| create_private_dir_all(p);
@@ -1027,10 +1027,9 @@ fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u6
                 return None;
             }
         }
-        #[cfg(unix)]
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let _ = mk_dir(&dir);
         let mut ready_tmp_name = blaze_own::AString::new_in(alloc);
-        let _ = write!(&mut ready_tmp_name, ".ready-{hex}-{pid}-{seq}");
+        let _ = write!(&mut ready_tmp_name, ".ready-{hex}-{nonce:x}-{seq}");
         let ready_tmp = base.join(ready_tmp_name.as_str());
         if write_file(&ready_tmp, b"1").is_ok() {
             let _ = rename(&ready_tmp, &ready);

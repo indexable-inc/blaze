@@ -14,8 +14,8 @@
 //!   tree (by `..` or a link) stops the run with [`ProcLimit::Paths`], naming the path.
 //! - Standard output and error are dropped.
 
-use core::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
-use std::{ffi::{OsStr, OsString}, fs, io::{ErrorKind, Read as IoRead}, os::unix::{ffi::OsStrExt, fs::OpenOptionsExt as _}, path::{Component, Path, PathBuf}, sync::mpsc, thread};
+use core::time::Duration;
+use std::{ffi::{OsStr, OsString}, fs, io::{ErrorKind, Read as IoRead}, os::unix::{ffi::OsStrExt, fs::OpenOptionsExt as _}, path::{Component, Path, PathBuf}, sync::{Condvar, Mutex, mpsc}, thread};
 
 use blaze_expand::ProcLimit;
 use blaze_ids::ContentId;
@@ -306,6 +306,23 @@ impl Files {
             }
         }
     }
+
+    /// Strict directory listing for snapshot integrity: propagates ANY `read_dir`, entry, or
+    /// `file_type` error (including `EACCES` on execute-only `0o111` directories) as `Err(())` so
+    /// an unreadable directory can never silently masquerade as empty and produce a cacheable
+    /// snapshot.
+    fn listing_strict(&self, rel: &Path) -> Result<(PathBuf, Vec<(Vec<u8>, Filetype)>), ()> {
+        match self {
+            Files::Folder(root) | Files::Member { workspace: root, .. } => match self.real(root, rel).map_err(|_| ())? {
+                Real::Found(real, top) => {
+                    let entries = listing_strict(&real)?;
+                    Ok((real.strip_prefix(&top).map(Path::to_path_buf).unwrap_or_default(), entries))
+                }
+                Real::Missing | Real::Loop => Err(()),
+            },
+            Files::Listed(_) | Files::Repo { .. } => self.listing(rel).map_err(|_| ()),
+        }
+    }
 }
 
 /// What a run read, in the order of its first read: a subject and the digest of its answer
@@ -393,17 +410,84 @@ pub(crate) enum MaterializedCheck {
     TimedOut,
 }
 
-/// Shared in-flight helper-thread counter owned by the caller (e.g. `NativeBinPool`) to bound
-/// detached snapshot threads without a process-global mutable static.
-pub(crate) type SnapshotThreads = blaze_own::Arc<AtomicUsize, blaze_own::SharedAlloc<'static>>;
+/// Minimum helper-thread concurrency cap for bounded snapshot walks; callers (e.g.
+/// `NativeBinPool`) size [`SnapshotThreads`] to `max_workers.max(MIN_SNAPSHOT_THREADS)` so
+/// concurrent workers never starve each other for snapshot capacity.
+pub(crate) const MIN_SNAPSHOT_THREADS: usize = 16;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "bounded snapshot helper-thread semaphore with Condvar deadline wait"
+)]
+struct SnapshotPoolInner {
+    active: Mutex<usize>,
+    max_threads: usize,
+    slot_ready: Condvar,
+}
+
+/// Shared bounded helper-thread concurrency limiter owned by the caller (e.g. `NativeBinPool`),
+/// waiting via `Condvar::wait_timeout_while` up to the caller's remaining timeout instead of
+/// failing spuriously while budget remains.
+pub(crate) struct SnapshotThreads {
+    inner: blaze_own::Arc<SnapshotPoolInner, blaze_own::SharedAlloc<'static>>,
+}
+
+impl SnapshotThreads {
+    pub(crate) fn new(max_threads: usize) -> Self {
+        Self::with_cap(max_threads.max(MIN_SNAPSHOT_THREADS))
+    }
+
+    fn with_cap(max_threads: usize) -> Self {
+        let inner = SnapshotPoolInner {
+            active: Mutex::new(0),
+            max_threads: max_threads.max(1),
+            slot_ready: Condvar::new(),
+        };
+        Self { inner: blaze_own::Arc::new_in(inner, sandbox_shared_alloc()) }
+    }
+
+    pub(crate) fn share(&self) -> Self {
+        Self { inner: blaze_own::Share::share(&self.inner) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        match self.inner.active.lock() {
+            Ok(g) => *g,
+            Err(p) => *p.into_inner(),
+        }
+    }
+
+    fn acquire(&self, timeout: Duration) -> Option<SnapshotSlotGuard> {
+        let mut guard = match self.inner.active.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if *guard < self.inner.max_threads {
+            *guard += 1;
+            return Some(SnapshotSlotGuard(Some(self.share())));
+        }
+        let (mut guard, _) = match self
+            .inner
+            .slot_ready
+            .wait_timeout_while(guard, timeout, |active| *active >= self.inner.max_threads)
+        {
+            Ok(pair) => pair,
+            Err(p) => p.into_inner(),
+        };
+        if *guard < self.inner.max_threads {
+            *guard += 1;
+            return Some(SnapshotSlotGuard(Some(self.share())));
+        }
+        None
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SnapshotDeadlineError {
     TimedOut,
     Disconnected,
 }
-
-const MAX_INFLIGHT_SNAPSHOT_THREADS: usize = 16;
 
 fn sandbox_shared_alloc() -> blaze_own::SharedAlloc<'static> {
     blaze_own::SharedAlloc::global()
@@ -413,29 +497,13 @@ struct SnapshotSlotGuard(Option<SnapshotThreads>);
 
 impl Drop for SnapshotSlotGuard {
     fn drop(&mut self) {
-        if let Some(ref counter) = self.0 {
-            counter.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
-fn acquire_snapshot_thread_slot(threads: Option<SnapshotThreads>) -> Option<SnapshotSlotGuard> {
-    let Some(counter) = threads else {
-        return Some(SnapshotSlotGuard(None));
-    };
-    let mut cur = counter.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_INFLIGHT_SNAPSHOT_THREADS {
-            return None;
-        }
-        match counter.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return Some(SnapshotSlotGuard(Some(counter))),
-            Err(actual) => cur = actual,
+        if let Some(ref pool) = self.0 {
+            let mut guard = match pool.inner.active.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = guard.saturating_sub(1);
+            pool.inner.slot_ready.notify_one();
         }
     }
 }
@@ -445,11 +513,13 @@ fn is_cancelled(cancel: Option<&bstd::sync::Flag>) -> bool {
 }
 
 /// Runs a potentially blocking filesystem snapshot walk on a bounded helper thread and enforces
-/// `timeout` via `recv_timeout`, guaranteeing prompt `TimedOut` even if an underlying kernel
+/// `timeout` via `Condvar::wait_timeout_while` (for slot capacity) + `mpsc::recv_timeout` (for the
+/// walk itself), guaranteeing prompt `TimedOut` even if an underlying kernel
 /// `open`/`stat`/`read_dir`/`read` syscall stalls on FUSE or NFS.
 fn run_with_snapshot_timeout<T: Send + 'static>(
     timeout: Duration,
     threads: Option<SnapshotThreads>,
+    clock: Option<&dyn blaze_core::wait::Clock>,
     work: impl FnOnce(blaze_own::Arc<bstd::sync::Flag, blaze_own::SharedAlloc<'static>>) -> T
         + Send
         + 'static,
@@ -457,9 +527,21 @@ fn run_with_snapshot_timeout<T: Send + 'static>(
     if timeout.is_zero() {
         return Err(SnapshotDeadlineError::TimedOut);
     }
-    let Some(slot) = acquire_snapshot_thread_slot(threads) else {
-        return Err(SnapshotDeadlineError::TimedOut);
+    let started = clock.map(blaze_core::wait::Clock::now);
+    let slot = match threads {
+        Some(pool) => match pool.acquire(timeout) {
+            Some(guard) => guard,
+            None => return Err(SnapshotDeadlineError::TimedOut),
+        },
+        None => SnapshotSlotGuard(None),
     };
+    let remaining = match (clock, started) {
+        (Some(clk), Some(t0)) => timeout.saturating_sub(clk.now().saturating_sub(t0)),
+        _ => timeout,
+    };
+    if remaining.is_zero() {
+        return Err(SnapshotDeadlineError::TimedOut);
+    }
     let cancel = blaze_own::Arc::new_in(bstd::sync::Flag::new(), sandbox_shared_alloc());
     let worker_cancel = blaze_own::Share::share(&cancel);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -473,7 +555,7 @@ fn run_with_snapshot_timeout<T: Send + 'static>(
     if spawned.is_err() {
         return Err(SnapshotDeadlineError::TimedOut);
     }
-    match rx.recv_timeout(timeout) {
+    match rx.recv_timeout(remaining) {
         Ok(val) => Ok(val),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             cancel.set();
@@ -638,6 +720,7 @@ impl Files {
         max_total_bytes: u64,
         timeout: Option<Duration>,
         threads: Option<&SnapshotThreads>,
+        clock: Option<&dyn blaze_core::wait::Clock>,
     ) -> SnapshotOutcome {
         let Some(t) = timeout else {
             return self.snapshot_granted_roots_sync(
@@ -672,8 +755,8 @@ impl Files {
         for &r in rel_roots {
             owned_roots.push(r.to_path_buf());
         }
-        let shared_threads = threads.map(blaze_own::Share::share);
-        match run_with_snapshot_timeout(t, shared_threads, move |cancel| {
+        let shared_threads = threads.map(SnapshotThreads::share);
+        match run_with_snapshot_timeout(t, shared_threads, clock, move |cancel| {
             let mut refs = blaze_own::Vec::with_capacity_in(owned_roots.len(), shared);
             for p in owned_roots.iter() {
                 refs.push(p.as_path());
@@ -742,7 +825,7 @@ impl Files {
             if is_cancelled(cancel) {
                 return SnapshotOutcome::TimedOut;
             }
-            let Ok((canon, entries)) = self.listing(&dir_rel) else {
+            let Ok((canon, entries)) = self.listing_strict(&dir_rel) else {
                 return SnapshotOutcome::Uncacheable;
             };
             let list_digest = listing_digest(&canon, &entries);
@@ -845,6 +928,7 @@ pub(crate) fn snapshot_disk_tree(
     max_total_bytes: u64,
     timeout: Option<Duration>,
     threads: Option<&SnapshotThreads>,
+    clock: Option<&dyn blaze_core::wait::Clock>,
 ) -> SnapshotOutcome {
     Files::Folder(disk_root.to_path_buf()).snapshot_granted_roots(
         rel_roots,
@@ -853,6 +937,7 @@ pub(crate) fn snapshot_disk_tree(
         max_total_bytes,
         timeout,
         threads,
+        clock,
     )
 }
 
@@ -866,6 +951,7 @@ pub(crate) fn verify_materialized_listed_tree(
     files: &Files,
     timeout: Option<Duration>,
     threads: Option<&SnapshotThreads>,
+    clock: Option<&dyn blaze_core::wait::Clock>,
 ) -> MaterializedCheck {
     if timeout.is_some_and(|t| t.is_zero()) {
         return MaterializedCheck::TimedOut;
@@ -956,8 +1042,8 @@ pub(crate) fn verify_materialized_listed_tree(
     };
 
     if let Some(t) = timeout {
-        let shared_threads = threads.map(blaze_own::Share::share);
-        match run_with_snapshot_timeout(t, shared_threads, move |cancel| verify_sync(Some(&cancel))) {
+        let shared_threads = threads.map(SnapshotThreads::share);
+        match run_with_snapshot_timeout(t, shared_threads, clock, move |cancel| verify_sync(Some(&cancel))) {
             Ok(res) => res,
             Err(SnapshotDeadlineError::TimedOut) => MaterializedCheck::TimedOut,
             Err(SnapshotDeadlineError::Disconnected) => MaterializedCheck::Mismatch,
@@ -967,22 +1053,31 @@ pub(crate) fn verify_materialized_listed_tree(
     }
 }
 
-/// A folder's entries, sorted by name.
-fn listing(real: &Path) -> Vec<(Vec<u8>, Filetype)> {
+/// Strict directory listing: propagates any `read_dir`, entry iteration, or `file_type` error.
+fn listing_strict(real: &Path) -> Result<Vec<(Vec<u8>, Filetype)>, ()> {
+    let dir = fs::read_dir(real).map_err(|_| ())?;
     let mut entries = Vec::new();
-    if let Ok(dir) = std::fs::read_dir(real) {
-        for entry in dir.flatten() {
-            let filetype = match entry.file_type() {
-                Ok(ft) if ft.is_symlink() => Filetype::SymbolicLink,
-                Ok(ft) if ft.is_dir() => Filetype::Directory,
-                Ok(ft) if ft.is_file() => Filetype::RegularFile,
-                _ => Filetype::Unknown,
-            };
-            entries.push((entry.file_name().into_encoded_bytes(), filetype));
-        }
+    for entry_res in dir {
+        let entry = entry_res.map_err(|_| ())?;
+        let ft = entry.file_type().map_err(|_| ())?;
+        let filetype = if ft.is_symlink() {
+            Filetype::SymbolicLink
+        } else if ft.is_dir() {
+            Filetype::Directory
+        } else if ft.is_file() {
+            Filetype::RegularFile
+        } else {
+            Filetype::Unknown
+        };
+        entries.push((entry.file_name().into_encoded_bytes(), filetype));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+    Ok(entries)
+}
+
+/// A folder's entries, sorted by name.
+fn listing(real: &Path) -> Vec<(Vec<u8>, Filetype)> {
+    listing_strict(real).unwrap_or_default()
 }
 
 /// What a folder's read is answered by: its canonical in-tree path and its names, in order.
@@ -1209,6 +1304,7 @@ impl Sandbox {
         max_total_bytes: u64,
         timeout: Option<Duration>,
         threads: Option<&SnapshotThreads>,
+        clock: Option<&dyn blaze_core::wait::Clock>,
     ) -> SnapshotOutcome {
         self.package.files.snapshot_granted_roots(
             rel_roots,
@@ -1217,6 +1313,7 @@ impl Sandbox {
             max_total_bytes,
             timeout,
             threads,
+            clock,
         )
     }
 
@@ -2802,8 +2899,7 @@ mod dir_fd_tests {
         use std::thread;
         use std::time::{Duration, Instant};
         use super::{
-            AtomicUsize, Ordering, SnapshotDeadlineError, run_with_snapshot_timeout,
-            sandbox_shared_alloc, stream_reader_digest,
+            SnapshotDeadlineError, SnapshotThreads, run_with_snapshot_timeout, stream_reader_digest,
         };
 
         // Create a real blocking OS pipe (NO O_NONBLOCK!) whose write end stays open so
@@ -2816,11 +2912,12 @@ mod dir_fd_tests {
         // SAFETY: `pipe(2)` returned two owned open file descriptors.
         let write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
 
-        let counter = blaze_own::Arc::new_in(AtomicUsize::new(0), sandbox_shared_alloc());
+        let pool = SnapshotThreads::new(16);
         let start = Instant::now();
         let res = run_with_snapshot_timeout(
             Duration::from_millis(80),
-            Some(blaze_own::Share::share(&counter)),
+            Some(pool.share()),
+            None,
             move |cancel| {
                 let mut rem = 64 * 1024u64;
                 stream_reader_digest(&mut read_end, 64 * 1024, &mut rem, Some(&cancel))
@@ -2842,13 +2939,135 @@ mod dir_fd_tests {
         // and releases its snapshot thread slot cleanly.
         drop(write_end);
         let wait_limit = Instant::now() + Duration::from_secs(2);
-        while counter.load(Ordering::Acquire) > 0 && Instant::now() < wait_limit {
+        while pool.active() > 0 && Instant::now() < wait_limit {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            counter.load(Ordering::Acquire),
+            pool.active(),
             0,
             "unblocked helper thread must release its snapshot slot"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_only_directory_marks_snapshot_uncacheable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use super::SnapshotOutcome;
+
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("blaze-sandbox-exec-only-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hidden = dir.join("hidden");
+        std::fs::create_dir_all(&hidden).expect("mkdir hidden");
+        std::fs::write(hidden.join("secret.sql"), b"SELECT 1").expect("write secret");
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o111)).expect("chmod 0111");
+        let guard = RestorePerm(hidden.clone());
+
+        let files = Files::Folder(dir.clone());
+        let outcome = files.snapshot_granted_roots(
+            &[Path::new("")],
+            1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            Some(std::time::Duration::from_secs(5)),
+            None,
+            None,
+        );
+        assert!(
+            matches!(outcome, SnapshotOutcome::Uncacheable),
+            "execute-only (0o111) directory must NOT produce a cacheable snapshot"
+        );
+
+        // Restoring 0o700 allows full enumeration -> snapshot succeeds as Complete!
+        drop(guard);
+        let clean = files.snapshot_granted_roots(
+            &[Path::new("")],
+            1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            Some(std::time::Duration::from_secs(5)),
+            None,
+            None,
+        );
+        assert!(
+            matches!(clean, SnapshotOutcome::Complete(ref reads) if reads.iter().any(|r| r.subject == "file:hidden/secret.sql")),
+            "readable directory must snapshot hidden/secret.sql"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_thread_pool_waits_for_free_slot_before_deadline_and_times_out_after() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+        use super::{SnapshotDeadlineError, SnapshotThreads, run_with_snapshot_timeout};
+
+        struct StdClock(Instant);
+        impl blaze_core::wait::Clock for StdClock {
+            fn now(&self) -> Duration {
+                self.0.elapsed()
+            }
+        }
+
+        let pool = SnapshotThreads::with_cap(1);
+        let clock = StdClock(Instant::now());
+
+        // 1. Occupy the single slot for 70ms; a caller with 1s timeout MUST wait cleanly and succeed!
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let holder_pool = pool.share();
+        let h1 = thread::spawn(move || {
+            let _slot = holder_pool.acquire(Duration::from_secs(1)).expect("acquire slot");
+            let _ = entered_tx.send(());
+            thread::sleep(Duration::from_millis(70));
+        });
+        entered_rx.recv().expect("holder entered");
+        let start = Instant::now();
+        let ok = run_with_snapshot_timeout(
+            Duration::from_secs(1),
+            Some(pool.share()),
+            Some(&clock),
+            |_cancel| 42u32,
+        );
+        assert_eq!(ok, Ok(42), "caller must wait for slot to free up before deadline and succeed");
+        assert!(start.elapsed() >= Duration::from_millis(50), "expected wait while slot was held");
+        h1.join().expect("join h1");
+
+        // 2. Occupy the single slot for 250ms; a caller with 50ms timeout MUST return TimedOut promptly!
+        let (entered_tx2, entered_rx2) = mpsc::sync_channel(1);
+        let holder_pool2 = pool.share();
+        let h2 = thread::spawn(move || {
+            let _slot = holder_pool2.acquire(Duration::from_secs(1)).expect("acquire slot 2");
+            let _ = entered_tx2.send(());
+            thread::sleep(Duration::from_millis(250));
+        });
+        entered_rx2.recv().expect("holder 2 entered");
+        let start2 = Instant::now();
+        let timed_out = run_with_snapshot_timeout(
+            Duration::from_millis(50),
+            Some(pool.share()),
+            Some(&clock),
+            |_cancel| 99u32,
+        );
+        let elapsed2 = start2.elapsed();
+        assert_eq!(timed_out, Err(SnapshotDeadlineError::TimedOut));
+        assert!(
+            elapsed2 >= Duration::from_millis(35) && elapsed2 < Duration::from_millis(200),
+            "expected prompt timeout around 50ms while slot stayed occupied, elapsed={elapsed2:?}"
+        );
+        h2.join().expect("join h2");
+        assert_eq!(pool.active(), 0);
     }
 }

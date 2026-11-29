@@ -1810,8 +1810,8 @@ pub fn confinement<'a, 's>(spec: &'s HermeticSpec<'s>, files: &'s dyn RootFiles,
 /// Prepares a strictly read-only Linux Landlock + seccomp confinement (zero writable directories,
 /// `socket()` denied with `EPERM`, subprocess spawning and external process signaling denied while
 /// `clone(CLONE_THREAD)` / `epoll` / `eventfd2` / `pipe2` / `futex` / `getrandom` stay allowed)
-/// for a persistent served worker running `program` with read-only access to `read_roots` and its
-/// ELF runtime closure.
+/// for a served worker running `program` with read-only access to `read_roots` and its ELF runtime
+/// closure.
 #[cfg(target_os = "linux")]
 pub fn prepare_read_only(
     program: &str,
@@ -1819,11 +1819,25 @@ pub fn prepare_read_only(
     budget: Budget,
     alloc: Alloc<'_>,
 ) -> Result<PreparedConfine, Fault> {
+    prepare_read_only_with_exec(program, read_roots, budget, None, alloc)
+}
+
+/// Same as [`prepare_read_only`], optionally binding execution to a kernel-sealed [`VerifiedExec`]
+/// `memfd` executed via `execveat(..., AT_EMPTY_PATH)` so neither path replacement nor in-place
+/// writes to `program` can alter the verified bytes before execution.
+#[cfg(target_os = "linux")]
+pub fn prepare_read_only_with_exec(
+    program: &str,
+    read_roots: &[&str],
+    budget: Budget,
+    verified_exec: Option<&VerifiedExec>,
+    alloc: Alloc<'_>,
+) -> Result<PreparedConfine, Fault> {
     if budget.steps.is_some() {
         return Err(Fault::StepsNotMetered);
     }
     let plan = Plan::read_only(program, read_roots, &landlock::SYSTEM, alloc)?;
-    landlock::prepare_with_exec(&plan, budget, false, true, None, Some(alloc))
+    landlock::prepare_with_exec(&plan, budget, false, true, verified_exec.map(VerifiedExec::fd), Some(alloc))
 }
 
 /// Starts `spec` as a confined served child speaking bidirectional framed IPC over
@@ -1845,19 +1859,18 @@ pub fn start_served_read_only(
     budget: Budget,
     alloc: Alloc<'_>,
 ) -> Result<super::Started<super::Served>, Fault> {
-    if budget.steps.is_some() {
-        return Err(Fault::StepsNotMetered);
-    }
-    if budget.cpu.is_zero() || budget.memory == 0 {
-        return Err(Fault::Host { call: "start_served_read_only (zero budget)", code: 22 });
-    }
     #[cfg(target_os = "linux")]
     {
-        let prepared = prepare_read_only(spec.program, read_roots, budget, alloc)?;
-        spawner.start_served_confined(cx, spec, &prepared.confine()).map_err(Fault::Run)
+        start_served_read_only_with_exec(spawner, cx, spec, read_roots, budget, None, alloc)
     }
     #[cfg(target_os = "macos")]
     {
+        if budget.steps.is_some() {
+            return Err(Fault::StepsNotMetered);
+        }
+        if budget.cpu.is_zero() || budget.memory == 0 {
+            return Err(Fault::Host { call: "start_served_read_only (zero budget)", code: 22 });
+        }
         let plan = Plan::read_only(spec.program, read_roots, &seatbelt::SYSTEM, alloc)?;
         let profile = seatbelt::profile_no_fork(&plan, alloc)?;
         let text = profile
@@ -1888,6 +1901,29 @@ pub fn start_served_read_only(
         let _ = (spawner, cx, spec, read_roots, budget, alloc);
         Err(Fault::NoBackend { os: "neither Linux nor macOS" })
     }
+}
+
+/// Linux variant of [`start_served_read_only`] that optionally binds process execution to a
+/// kernel-sealed [`VerifiedExec`] `memfd` via `execveat(..., AT_EMPTY_PATH)` (zero TOCTOU between
+/// SHA-256 verification and `execve`).
+#[cfg(target_os = "linux")]
+pub fn start_served_read_only_with_exec(
+    spawner: &Spawner,
+    cx: &Cx,
+    spec: &super::RunSpec<'_>,
+    read_roots: &[&str],
+    budget: Budget,
+    verified_exec: Option<&VerifiedExec>,
+    alloc: Alloc<'_>,
+) -> Result<super::Started<super::Served>, Fault> {
+    if budget.steps.is_some() {
+        return Err(Fault::StepsNotMetered);
+    }
+    if budget.cpu.is_zero() || budget.memory == 0 {
+        return Err(Fault::Host { call: "start_served_read_only (zero budget)", code: 22 });
+    }
+    let prepared = prepare_read_only_with_exec(spec.program, read_roots, budget, verified_exec, alloc)?;
+    spawner.start_served_confined(cx, spec, &prepared.confine()).map_err(Fault::Run)
 }
 
 /// Checks the live CPU and memory budget of a confined served worker started by
