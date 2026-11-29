@@ -51,7 +51,7 @@ use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
 use bstd::path::{Path, PathError};
 
 use crate::run_bytes::{RECORD_OF, VTABLE_OF, pointer};
-use crate::run_parent::{Front, hex};
+use crate::run_parent::Front;
 use crate::start_list::{Certificate, Group, TodayGroup};
 use crate::store::plain_place::StoreAlloc;
 
@@ -281,7 +281,7 @@ impl ImageKey {
 
     /// File name under `<home>/.blaze/v2/run/records/`: `<64hex>.bzbi`.
     pub(crate) fn file_name(self) -> [u8; 69] {
-        let digits = hex(&self.0.0);
+        let digits: [u8; 64] = blaze_hex::encode_array(&self.0.0);
         let mut out = [0u8; 69];
         out[..64].copy_from_slice(&digits);
         out[64..69].copy_from_slice(b".bzbi");

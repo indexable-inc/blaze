@@ -51,6 +51,60 @@ cfg_select! {
 // Command
 ////////////////////////////////////////////////////////////////////////////////
 
+/// blaze: when the current process is restricted by `__BLAZE_GRANTS`, ensure every spawned or
+/// exec'd child receives the exact immutable startup `__BLAZE_GRANTS=<raw>` entry
+/// (`caps::child_grants_entry()`) BEFORE `posix_spawn` or `fork`/`do_exec` (never allocating after
+/// `fork`). This prevents a restricted process from escaping its capability policy via
+/// `Command::env_clear()`, `Command::env_remove("__BLAZE_GRANTS")`, or spoofing `__BLAZE_GRANTS`.
+fn inject_child_grants(envp: Option<CStringArray>) -> Option<CStringArray> {
+    let Some(grants_cstr) = crate::sys::provider::caps::child_grants_entry() else {
+        return envp;
+    };
+    const PREFIX: &[u8] = b"__BLAZE_GRANTS=";
+    let grants_owned = crate::ffi::CString::from(grants_cstr);
+    match envp {
+        Some(mut arr) => {
+            if let Some(idx) = arr.iter().position(|e| e.to_bytes().starts_with(PREFIX)) {
+                arr.write(idx, grants_owned);
+            } else {
+                arr.push(grants_owned);
+            }
+            Some(arr)
+        }
+        None => {
+            let _guard = sys::env::env_read_lock();
+            let mut arr = CStringArray::with_capacity(1);
+            let mut replaced = false;
+            // SAFETY: `environ` is a null-terminated array of pointers to nul-terminated strings,
+            // and holding `env_read_lock()` prevents std's writers from mutating it while we copy.
+            unsafe {
+                let environ_ptr = sys::env::environ();
+                if !environ_ptr.is_null() {
+                    let mut cursor = *environ_ptr;
+                    if !cursor.is_null() {
+                        while !(*cursor).is_null() {
+                            let entry = crate::ffi::CStr::from_ptr(*cursor);
+                            if entry.to_bytes().starts_with(PREFIX) {
+                                if !replaced {
+                                    arr.push(crate::ffi::CString::from(grants_cstr));
+                                    replaced = true;
+                                }
+                            } else {
+                                arr.push(crate::ffi::CString::from(entry));
+                            }
+                            cursor = cursor.add(1);
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                arr.push(grants_owned);
+            }
+            Some(arr)
+        }
+    }
+}
+
 impl Command {
     pub fn spawn(
         &mut self,
@@ -58,6 +112,9 @@ impl Command {
         needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
         const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
+
+        // blaze: capability gate for process spawning (`sys::provider::caps`).
+        crate::sys::provider::caps::check_proc_spawn(self.get_program())?;
 
         // blaze: under a given provider the child inherits a seed of its own; the guard keeps
         // another spawn from replacing it before this child has its environment
@@ -67,7 +124,7 @@ impl Command {
         // blaze: a child given `environ` whole is not a walk of it by this process: blaze's
         // interposer sees the spawn and hands the child what it was lent, and the child's reads
         // are its own (`crates/blaze-cargo/src/sandbox/linux_interpose.c`, `macos_interpose.c`).
-        let envp = self.capture_env();
+        let envp = inject_child_grants(self.capture_env());
 
         if self.saw_nul() {
             return Err(io::const_error!(
@@ -235,11 +292,16 @@ impl Command {
     }
 
     pub fn exec(&mut self, default: Stdio) -> io::Error {
+        // blaze: capability gate for process exec (`sys::provider::caps`).
+        if let Err(err) = crate::sys::provider::caps::check_proc_spawn(self.get_program()) {
+            return err;
+        }
+
         // blaze: as in `spawn`, the program that replaces this one has a seed of its own.
         let _provider = crate::sys::provider::spawning();
 
         // blaze: as in `spawn`, the program given `environ` whole reads it itself.
-        let envp = self.capture_env();
+        let envp = inject_child_grants(self.capture_env());
 
         if self.saw_nul() {
             return io::const_error!(ErrorKind::InvalidInput, "nul byte found in provided data");

@@ -33,6 +33,7 @@ mod fetch;
 mod fix;
 mod front_load;
 mod gc;
+mod grant_spec;
 mod home;
 mod jit_exec;
 mod job_texts;
@@ -64,6 +65,8 @@ mod phases;
 mod print;
 mod producers;
 mod program;
+// Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
+mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
 mod host_grants;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
@@ -243,6 +246,12 @@ pub enum CliError {
     /// A `--grant` that cannot reach a hosted program (host_grants.rs): before it starts, so
     /// [`program::NOT_RUN`] (L6).
     HostGrant(host_grants::HostGrantError),
+    /// Capability grant specification (`--grants` / `--grant`) failed to classify, load, parse,
+    /// validate, or encode (grant_spec.rs).
+    GrantSpec(grant_spec::GrantSpecError),
+    /// Remote GitHub repository checkout preparation failed (remote_checkout.rs). Boxed in the
+    /// process heap (`CliError`'s size cap).
+    RemoteCheckout(blaze_own::Box<remote_checkout::RemoteCheckoutError, blaze_own::Alloc<'static>>),
     /// A named origin's read path stopped the command (store.rs; a miss is not this).
     Remote(store::RemoteError),
     /// The one store under the home refused (store.rs `StoreFailure`: no `HOME`, the open, a
@@ -378,6 +387,8 @@ impl fmt::Display for CliError {
             CliError::OwnProcess(error) => write!(f, "{error}"),
             CliError::RunPackage(why) => write!(f, "{why}"),
             CliError::HostGrant(error) => write!(f, "{error}"),
+            CliError::GrantSpec(error) => write!(f, "{error}"),
+            CliError::RemoteCheckout(error) => write!(f, "{error}"),
             CliError::Remote(error) => write!(f, "{error}"),
             CliError::Store(failure) => write!(f, "{failure}"),
             CliError::BuildId(error) => write!(f, "{error}: blaze keys every record by its own code and will not run without that id"),
@@ -419,7 +430,7 @@ macro_rules! from {
     };
 }
 
-from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError));
+from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError), GrantSpec(grant_spec::GrantSpecError));
 
 /// `blaze run` and `test` fail on any finding, lints included (bottom.md 11); `check` reports.
 /// A body whose types were not checked (`body_types::TYPES_NOT_CHECKED`) says what the command
@@ -441,7 +452,7 @@ fn every_rule(rule: u16) -> bool {
 }
 
 /// What follows the command word.
-struct Flags<'a> {
+pub(crate) struct Flags<'a> {
     dir: Option<&'a str>,
     color: Choice,
     stats: bool,
@@ -453,8 +464,13 @@ struct Flags<'a> {
     verbose: bool,
     origin: Option<&'a str>,
     origin_key: Option<&'a str>,
-    /// `--grant name=value`, each a capability the program is given (run.md).
+    /// `--grant name=value` pairs for backward-compatible `bstd` hosted grants (run.md).
     grants: std::vec::Vec<(&'a str, &'a str)>,
+    /// Raw `--grants <spec>` arguments (inline `{...}`, `@file.json`, or `@-`).
+    pub(crate) grants_specs: std::vec::Vec<&'a str>,
+    /// Raw `--grant <spec>` arguments in command-line order (supports bare shorthands like
+    /// `all`, `net`, `time`, `env-write`, `fs=ro:.`, as well as `<param>=whole`).
+    pub(crate) raw_grants: std::vec::Vec<&'a str>,
     /// The words after `--`: the program's own arguments.
     program: std::vec::Vec<&'a str>,
     /// `--workers N`: at most N of a batch's tasks at once (default: one per core). For
@@ -477,10 +493,14 @@ struct Flags<'a> {
     output: Option<&'a str>,
     /// `--target <triple>`: target backend for `blaze build` (`native`).
     target: Option<&'a str>,
-    /// `--release` / `-r`: build a standalone AOT PGO-optimized release binary (`blaze build`).
+    /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot`).
     release: bool,
-    /// `--standalone`: build a standalone AOT binary instead of a JIT-on-call executable (`blaze build`).
-    standalone: bool,
+    /// `--jit`: build a fast JIT-on-call executable (`blaze build`).
+    pub(crate) jit: bool,
+    /// `--aot`: build a standalone AOT native executable (`blaze build`).
+    pub(crate) aot: bool,
+    /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
+    pub(crate) allow_unsafe: bool,
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
@@ -509,6 +529,8 @@ impl<'a> Flags<'a> {
             origin: None,
             origin_key: None,
             grants: std::vec::Vec::new(),
+            grants_specs: std::vec::Vec::new(),
+            raw_grants: std::vec::Vec::new(),
             program: std::vec::Vec::new(),
             workers: None,
             status_every: None,
@@ -518,7 +540,9 @@ impl<'a> Flags<'a> {
             output: None,
             target: None,
             release: false,
-            standalone: false,
+            jit: false,
+            aot: false,
+            allow_unsafe: false,
             names_oracle: engine_names::NamesOracle::Off,
             driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
@@ -630,9 +654,14 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if let Some(span) = parsed.span("fix") {
         flags.fix = Some(span);
     }
+    for spec in parsed.values("grants") {
+        flags.grants_specs.push(spec);
+    }
     for grant in parsed.values("grant") {
-        let pair = grant.split_once('=').ok_or(CliError::Usage("--grant takes name=value"))?;
-        flags.grants.push(pair);
+        flags.raw_grants.push(grant);
+        if let Some(pair) = grant.split_once('=') {
+            flags.grants.push(pair);
+        }
     }
     if parsed.has("stats") {
         flags.stats = true;
@@ -652,8 +681,14 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.has("release") {
         flags.release = true;
     }
-    if parsed.has("standalone") {
-        flags.standalone = true;
+    if parsed.has("jit") {
+        flags.jit = true;
+    }
+    if parsed.has("aot") {
+        flags.aot = true;
+    }
+    if parsed.has("allow-unsafe") {
+        flags.allow_unsafe = true;
     }
     if parsed.has("names-oracle") {
         flags.names_oracle = engine_names::NamesOracle::On;
@@ -895,6 +930,14 @@ fn words<'o>(command: Command, out: &'o Out, err: &'o Out) -> &'o Out {
     }
 }
 
+/// Prints the single-line `blaze <version> (<toolchain>)` banner to `out`.
+pub(crate) fn print_blaze_version(cx: &Cx, out: &Out) -> Result<(), CliError> {
+    let ver = BLAZE_VERSION;
+    let tc = include_str!("../../../pins/toolchain").trim();
+    out.line(cx, format_args!("blaze {ver} ({tc})"))?;
+    Ok(())
+}
+
 fn print_help(cx: &Cx, sub: Option<&str>, out: &Out) -> Result<Status, CliError> {
     let mut buf = blaze_own::String::new_in(cx.frame());
     if blaze_cli_spec::app::render_help(&blaze_cli_spec::blaze_app::BLAZE_APP, sub, &mut buf).is_err() {
@@ -926,9 +969,7 @@ fn command(
         "--help" | "-h" => return print_help(cx, None, out),
         "help" => return print_help(cx, args.get(2), out),
         "--version" | "-V" | "version" => {
-            let ver = BLAZE_VERSION;
-            let tc = include_str!("../../../pins/toolchain").trim();
-            out.line(cx, format_args!("blaze {ver} ({tc})"))?;
+            print_blaze_version(cx, out)?;
             return Ok(Status::OK);
         }
         _ => {}
@@ -2081,5 +2122,35 @@ mod tests {
         assert_eq!(print_help(&cx, Some("build"), &out).expect("build help"), Status::OK);
         let rendered = stdout(&io);
         assert!(rendered.contains("build"), "help lists build:\n{rendered}");
+
+        let jit_build = args_of(&["blaze", "build", "--jit", "--allow-unsafe", "--grants", "{\"net\":true}", "--grant", "fs=ro:."]);
+        let parsed = flags(&jit_build).expect("build --jit flags");
+        assert!(parsed.jit);
+        assert!(!parsed.aot);
+        assert!(parsed.allow_unsafe);
+        assert_eq!(parsed.grants_specs, ["{\"net\":true}"]);
+        assert_eq!(parsed.raw_grants, ["fs=ro:."]);
+        assert_eq!(parsed.grants, [("fs", "ro:.")]);
+
+        let aot_build = args_of(&["blaze", "build", "--aot"]);
+        let parsed = flags(&aot_build).expect("build --aot flags");
+        assert!(parsed.aot);
+        assert!(!parsed.jit);
+
+        let bare_grants = args_of(&["blaze", "run", "--grant", "all", "--grant", "net", "--grant", "time", "--grant", "env-write", "--grant", "fs=ro:.", "--grant", "files=whole"]);
+        let parsed = flags(&bare_grants).expect("run bare grants");
+        assert_eq!(parsed.raw_grants, ["all", "net", "time", "env-write", "fs=ro:.", "files=whole"]);
+        assert_eq!(parsed.grants, [("fs", "ro:."), ("files", "whole")]);
+
+        let standalone = args_of(&["blaze", "build", "--standalone"]);
+        assert!(matches!(flags(&standalone), Err(CliError::UsageText(_))));
+
+        let version_io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+        let vcx = version_io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let vout = version_io.need_out().expect("out");
+        print_blaze_version(&vcx, &vout).expect("print_blaze_version");
+        let banner = stdout(&version_io);
+        assert!(banner.starts_with("blaze "), "version banner starts with `blaze `: {banner:?}");
+        assert!(banner.contains('(') && banner.contains(')'), "version banner includes toolchain: {banner:?}");
     }
 }

@@ -356,11 +356,15 @@ pub struct LookupHost {
     original: *mut c::addrinfo,
     cur: *mut c::addrinfo,
     port: u16,
+    mocked: Option<crate::vec::IntoIter<SocketAddr>>,
 }
 
 impl Iterator for LookupHost {
     type Item = SocketAddr;
     fn next(&mut self) -> Option<SocketAddr> {
+        if let Some(ref mut mocked) = self.mocked {
+            return mocked.next();
+        }
         loop {
             unsafe {
                 let cur = self.cur.as_ref()?;
@@ -382,19 +386,40 @@ unsafe impl Send for LookupHost {}
 
 impl Drop for LookupHost {
     fn drop(&mut self) {
-        unsafe { c::freeaddrinfo(self.original) }
+        if !self.original.is_null() {
+            unsafe { c::freeaddrinfo(self.original) }
+        }
     }
 }
 
 pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
+    if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+        crate::sys::provider::caps::net_lookup_host(host, port)
+    {
+        return res.map(|addrs| LookupHost {
+            original: ptr::null_mut(),
+            cur: ptr::null_mut(),
+            port,
+            mocked: Some(addrs.into_iter()),
+        });
+    }
     init();
     run_with_cstr(host.as_bytes(), &|c_host| {
         let mut hints: c::addrinfo = unsafe { mem::zeroed() };
         hints.ai_socktype = c::SOCK_STREAM;
         let mut res = ptr::null_mut();
         unsafe {
-            cvt_gai(c::getaddrinfo(c_host.as_ptr(), ptr::null(), &hints, &mut res))
-                .map(|_| LookupHost { original: res, cur: res, port })
+            cvt_gai(c::getaddrinfo(c_host.as_ptr(), ptr::null(), &hints, &mut res))?;
+            // Record resolved IPs when restricted so subsequent hostname-granted connects succeed.
+            let mut cur = res;
+            while let Some(info) = cur.as_ref() {
+                cur = info.ai_next;
+                if let Ok(mut addr) = socket_addr_from_c(info.ai_addr.cast(), info.ai_addrlen as usize) {
+                    addr.set_port(port);
+                    crate::sys::provider::caps::note_resolved_addr(host, port, addr);
+                }
+            }
+            Ok(LookupHost { original: res, cur: res, port, mocked: None })
         }
     })
 }
@@ -413,6 +438,15 @@ impl TcpStream {
         return each_addr(addr, inner);
 
         fn inner(addr: &SocketAddr) -> io::Result<TcpStream> {
+            #[cfg(unix)]
+            if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+                crate::sys::provider::caps::net_connect(addr)
+            {
+                return res.map(|fd| TcpStream {
+                    inner: Socket::from_inner(crate::sys::fd::FileDesc::from_inner(fd)),
+                });
+            }
+            crate::sys::provider::caps::check_net(addr, crate::sys::provider::caps::NetOp::Connect)?;
             let sock = Socket::new(addr_family(addr), c::SOCK_STREAM)?;
             sock.connect(addr)?;
             Ok(TcpStream { inner: sock })
@@ -421,6 +455,15 @@ impl TcpStream {
 
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
         init();
+        #[cfg(unix)]
+        if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+            crate::sys::provider::caps::net_connect(addr)
+        {
+            return res.map(|fd| TcpStream {
+                inner: Socket::from_inner(crate::sys::fd::FileDesc::from_inner(fd)),
+            });
+        }
+        crate::sys::provider::caps::check_net(addr, crate::sys::provider::caps::NetOp::Connect)?;
 
         let sock = Socket::new(addr_family(addr), c::SOCK_STREAM | SOCK_NONBLOCK)?;
         if SOCK_NONBLOCK == 0 {
@@ -635,6 +678,7 @@ impl TcpListener {
         return each_addr(addr, inner);
 
         fn inner(addr: &SocketAddr) -> io::Result<TcpListener> {
+            crate::sys::provider::caps::check_net(addr, crate::sys::provider::caps::NetOp::Bind)?;
             let sock = Socket::new(addr_family(addr), c::SOCK_STREAM)?;
 
             // On platforms with Berkeley-derived sockets, this allows to quickly
@@ -786,6 +830,7 @@ impl UdpSocket {
         return each_addr(addr, inner);
 
         fn inner(addr: &SocketAddr) -> io::Result<UdpSocket> {
+            crate::sys::provider::caps::check_net(addr, crate::sys::provider::caps::NetOp::Bind)?;
             let sock = Socket::new(addr_family(addr), c::SOCK_DGRAM)?;
             let (addr, len) = socket_addr_to_c(addr);
             cvt(unsafe { c::bind(sock.as_raw(), addr.as_ptr(), len as _) })?;
@@ -819,6 +864,7 @@ impl UdpSocket {
     }
 
     pub fn send_to(&self, buf: &[u8], dst: &SocketAddr) -> io::Result<usize> {
+        crate::sys::provider::caps::check_net(dst, crate::sys::provider::caps::NetOp::SendTo)?;
         if buf.len() > MAX_SEND_LEN {
             return Err(io::Error::from_raw_os_error(c::EMSGSIZE));
         }
@@ -1040,6 +1086,7 @@ impl UdpSocket {
         return each_addr(addr, |addr| inner(self, addr));
 
         fn inner(this: &UdpSocket, addr: &SocketAddr) -> io::Result<()> {
+            crate::sys::provider::caps::check_net(addr, crate::sys::provider::caps::NetOp::Connect)?;
             let (addr, len) = socket_addr_to_c(addr);
             cvt_r(|| unsafe { c::connect(this.inner.as_raw(), addr.as_ptr(), len) }).map(drop)
         }

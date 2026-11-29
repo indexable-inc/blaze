@@ -24,10 +24,16 @@
 #[allow(dead_code, reason = "blaze's side uses the encoder and the streams std does not")]
 pub(crate) mod derive;
 
+#[allow(dead_code, reason = "shared wire parser for __BLAZE_GRANTS")]
+pub mod grants_wire;
+
 cfg_select! {
     any(target_os = "linux", target_os = "android", target_vendor = "apple") => {
         mod given;
         pub use given::{fill, hashmap_keys, init, spawning, wall};
+
+        #[allow(dead_code, reason = "capability gate and mockable host hooks")]
+        pub mod caps;
     }
     _ => {
         /// Nothing to read: the provider is the system's.
@@ -55,6 +61,132 @@ cfg_select! {
         #[inline]
         pub fn spawning() -> Option<()> {
             None
+        }
+
+        /// Zero-overhead unrestricted capability gate stubs for targets without Unix `environ`.
+        #[allow(dead_code, reason = "stub module matching Unix caps API")]
+        pub mod caps {
+            use crate::ffi::{CStr, OsStr, OsString};
+            use crate::io;
+            use crate::net::SocketAddr;
+            use crate::path::Path;
+
+            #[derive(Debug)]
+            pub enum HookOutcome<T> {
+                Passthrough,
+                Handled(T),
+            }
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum FsOp {
+                Read,
+                Write,
+                ReadWrite,
+            }
+
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum NetOp {
+                Connect,
+                Bind,
+                SendTo,
+                Lookup,
+            }
+
+            #[inline(always)]
+            pub fn init() {}
+
+            #[inline(always)]
+            pub fn env_get(_key: &OsStr) -> HookOutcome<Option<OsString>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn env_list() -> HookOutcome<crate::vec::Vec<(OsString, OsString)>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn env_set(_key: &OsStr, _val: &OsStr) -> HookOutcome<io::Result<()>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn env_unset(_key: &OsStr) -> HookOutcome<io::Result<()>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn check_fs(_path: &Path, _op: FsOp) -> io::Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub fn check_fs_c(_path: &CStr, _op: FsOp) -> io::Result<()> {
+                Ok(())
+            }
+
+            #[cfg(unix)]
+            #[inline(always)]
+            pub fn fs_open_c(
+                _path: &CStr,
+                _flags: crate::ffi::c_int,
+            ) -> HookOutcome<io::Result<crate::os::fd::OwnedFd>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn net_lookup_host(
+                _host: &str,
+                _port: u16,
+            ) -> HookOutcome<io::Result<crate::vec::Vec<SocketAddr>>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn note_resolved_addr(_host: &str, _port: u16, _addr: SocketAddr) {}
+
+            #[cfg(unix)]
+            #[inline(always)]
+            pub fn net_connect(
+                _addr: &SocketAddr,
+            ) -> HookOutcome<io::Result<crate::os::fd::OwnedFd>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn check_net(_addr: &SocketAddr, _op: NetOp) -> io::Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub fn check_net_unix(_path: &Path, _op: NetOp) -> io::Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub fn check_proc_spawn(_program: &OsStr) -> io::Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub fn child_grants_entry() -> Option<&'static CStr> {
+                None
+            }
+
+            #[inline(always)]
+            pub fn wall_time() -> HookOutcome<io::Result<(i64, u32)>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn monotonic_time() -> HookOutcome<io::Result<(i64, u32)>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn random_fill(_buf: &mut [u8]) -> bool {
+                false
+            }
         }
     }
 }

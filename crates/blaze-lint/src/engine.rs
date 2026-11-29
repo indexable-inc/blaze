@@ -988,6 +988,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             {
                 self.cost.add(Rule::SansIoCore);
                 self.push(Template::SansIoPath, t.start, t.end, None);
+            } else if matches!(len, 9 | 11 | 12)
+                && self.rules.runs(Rule::UnsafeDisallowed)
+                && matches!(self.str_of(t), "no_mangle" | "export_name" | "link_section")
+                && self.back(i, 1).is_some_and(|b| b.k == K::P(b'['))
+                && (self.back(i, 2).is_some_and(|b| b.k == K::P(b'#'))
+                    || (self.back(i, 2).is_some_and(|b| b.k == K::P(b'!'))
+                        && self.back(i, 3).is_some_and(|b| b.k == K::P(b'#'))))
+            {
+                self.cost.add(Rule::UnsafeDisallowed);
+                let start = if self.back(i, 2).is_some_and(|b| b.k == K::P(b'#')) {
+                    self.toks[i - 2].start
+                } else {
+                    self.toks[i - 3].start
+                };
+                self.push(Template::UnsafeDisallowed, start, t.end, None);
+            } else if matches!(len, 3 | 9 | 10)
+                && self.rules.runs(Rule::UnsafeDisallowed)
+                && matches!(self.str_of(t), "asm" | "global_asm" | "naked_asm")
+                && !self.method(i)
+                && let Some(bang) = self.tok(i + 1)
+                && bang.k == K::P(b'!')
+            {
+                self.cost.add(Rule::UnsafeDisallowed);
+                self.push(Template::UnsafeDisallowed, t.start, bang.end, None);
             }
             if self.rules.runs(Rule::Recursion) {
                 self.cost.add(Rule::Recursion);
@@ -1081,6 +1105,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.cost.add(Rule::WorkspaceUnsafe);
                         self.workspace_unsafe_word(i, t);
                     }
+                    if rules.runs(Rule::UnsafeDisallowed) {
+                        self.cost.add(Rule::UnsafeDisallowed);
+                        self.unsafe_disallowed_word(i, t);
+                    }
                 }
                 W_ORDERING if rules.runs(Rule::SeqCstUnexplained) => {
                     self.cost.add(Rule::SeqCstUnexplained);
@@ -1114,9 +1142,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.cost.add(Rule::TestAmbientLeak);
                     self.test_global_alloc(i, t);
                 }
-                W_EXTERN if rules.runs(Rule::TestAmbientLeak) => {
-                    self.cost.add(Rule::TestAmbientLeak);
-                    self.test_extern_std(i, t);
+                W_EXTERN => {
+                    if rules.runs(Rule::TestAmbientLeak) {
+                        self.cost.add(Rule::TestAmbientLeak);
+                        self.test_extern_std(i, t);
+                    }
+                    if rules.runs(Rule::UnsafeDisallowed) {
+                        self.cost.add(Rule::UnsafeDisallowed);
+                        self.unsafe_disallowed_extern(i, t);
+                    }
                 }
                 _ => {}
             }
@@ -1137,9 +1171,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.cost.add(Rule::Renamed);
                 self.renamed(i, t, self.str_of(t));
             }
-            if class & WC_STATIC != 0 && rules.runs(Rule::ProcessStatic) {
-                self.cost.add(Rule::ProcessStatic);
-                self.process_static(i, t, word_id);
+            if class & WC_STATIC != 0 {
+                if rules.runs(Rule::ProcessStatic) {
+                    self.cost.add(Rule::ProcessStatic);
+                    self.process_static(i, t, word_id);
+                }
+                if word_id != W_THREAD_LOCAL
+                    && rules.runs(Rule::UnsafeDisallowed)
+                    && let Some(m) = self.tok(i + 1)
+                    && self.is_word(Some(m), "mut")
+                {
+                    self.cost.add(Rule::UnsafeDisallowed);
+                    self.push(Template::UnsafeDisallowed, t.start, m.end, None);
+                }
             }
             if class & WC_SANS_IO != 0 && self.scope.sans_io && rules.runs(Rule::SansIoCore) {
                 self.cost.add(Rule::SansIoCore);
@@ -2870,6 +2914,43 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && matches!(self.back(i, 3), Some(p) if p.k == K::P(b'#'))));
         if is_item_or_block || is_attr {
             self.push(Template::WorkspaceUnsafe, t.start, t.end, None);
+        }
+    }
+
+    /// Stage-3 compiler-enforced `unsafe-disallowed` rule (`UnsafePolicy::ForbidNonBlessed`):
+    /// flags `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`, and
+    /// `#[unsafe(...)]` / `#![unsafe(...)]` regardless of `scope.trust_unsafe`.
+    fn unsafe_disallowed_word(&mut self, i: usize, t: Tok) {
+        let next = self.tok(i + 1);
+        let is_item_or_block = match next {
+            Some(n) if n.k == K::P(b'{') => true,
+            Some(n) if n.k == K::Ident => matches!(n.word, W_FN | W_IMPL | W_TRAIT | W_EXTERN),
+            _ => false,
+        };
+        let is_attr = matches!(next, Some(n) if n.k == K::P(b'('))
+            && matches!(self.back(i, 1), Some(b) if b.k == K::P(b'['))
+            && (matches!(self.back(i, 2), Some(p) if p.k == K::P(b'#'))
+                || (matches!(self.back(i, 2), Some(b) if b.k == K::P(b'!'))
+                    && matches!(self.back(i, 3), Some(p) if p.k == K::P(b'#'))));
+        if is_item_or_block || is_attr {
+            self.push(Template::UnsafeDisallowed, t.start, t.end, None);
+        }
+    }
+
+    /// Stage-3 compiler-enforced `unsafe-disallowed` rule on bare `extern {` or `extern "<abi>" {`
+    /// blocks (skipping `unsafe extern`, which [`Self::unsafe_disallowed_word`] already flagged).
+    fn unsafe_disallowed_extern(&mut self, i: usize, t: Tok) {
+        if matches!(self.back(i, 1), Some(b) if b.k == K::Ident && b.word == W_UNSAFE) {
+            return;
+        }
+        let next = self.tok(i + 1);
+        let is_block = match next {
+            Some(n) if n.k == K::P(b'{') => true,
+            Some(n) if n.k == K::Lit => matches!(self.tok(i + 2), Some(b) if b.k == K::P(b'{')),
+            _ => false,
+        };
+        if is_block {
+            self.push(Template::UnsafeDisallowed, t.start, t.end, None);
         }
     }
 

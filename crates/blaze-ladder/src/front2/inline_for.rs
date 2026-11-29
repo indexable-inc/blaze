@@ -102,8 +102,11 @@ pub fn subst_typeck_body(
         }
     }
     for site in typeck.inline_fors.iter_mut() {
-        if let InlineForKind::Variants { ty, .. } = &mut site.kind {
-            *ty = tys.subst(*ty, args)?;
+        match &mut site.kind {
+            InlineForKind::Variants { ty, .. } | InlineForKind::Fields { ty, .. } => {
+                *ty = tys.subst(*ty, args)?;
+            }
+            _ => {}
         }
     }
     if let Some(tc::CoroutineKind::Async { output }) = &mut typeck.coroutine {
@@ -1612,6 +1615,158 @@ fn render_variants_unrolled<'a>(
     Ok(out)
 }
 
+/// Which field metadata slot a `fields::<T>()` pattern binds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeFieldKind {
+    Name,
+    Index,
+    Offset,
+}
+
+/// One parsed binding from a `fields::<T>()` pattern.
+struct TypeFieldBind<'v> {
+    kind: TypeFieldKind,
+    pat_src: &'v str,
+}
+
+/// Parsed loop pattern of `inline for pat in fields::<T>() { body }`.
+enum FieldsMetaPat<'v, 'a> {
+    Wild,
+    Descriptor(&'v str),
+    Fields(AVec<'a, TypeFieldBind<'v>>),
+}
+
+/// Parses the loop pattern of `inline for pat in fields::<T>() { body }`.
+fn parse_fields_meta_pat<'v, 'a>(
+    view: &blaze_lower::View<'v>,
+    pat: tc::PatId,
+    alloc: Alloc<'a>,
+) -> Result<FieldsMetaPat<'v, 'a>, &'static str> {
+    match view.pat(pat).map_err(|_| "could not read `fields::<T>()` pattern")? {
+        blaze_lower::Pat::Wild => Ok(FieldsMetaPat::Wild),
+        blaze_lower::Pat::Record { fields, .. } => {
+            let rows = view.rows(fields).map_err(|_| "could not read record pattern in `fields::<T>()`")?;
+            let mut binds: AVec<'a, TypeFieldBind<'v>> = OwnVec::with_capacity_in(rows.len(), alloc);
+            for &row in rows {
+                let fp = blaze_lower::FieldPat::decode(row)
+                    .map_err(|_| "could not decode field pattern in `fields::<T>()`")?;
+                let field_name = view
+                    .name_text(fp.name)
+                    .map_err(|_| "could not read field pattern name in `fields::<T>()`")?;
+                let pat_range = view
+                    .pat_range(fp.pat)
+                    .map_err(|_| "could not read field binding range in `fields::<T>()`")?;
+                let pat_src = view
+                    .text_at(pat_range)
+                    .map_err(|_| "could not slice field binding in `fields::<T>()`")?;
+                let kind = match field_name {
+                    "name" => TypeFieldKind::Name,
+                    "index" => TypeFieldKind::Index,
+                    "offset" => TypeFieldKind::Offset,
+                    _ => return Err("`fields::<T>()` record patterns only support `name`, `index`, and `offset`"),
+                };
+                binds.push(TypeFieldBind { kind, pat_src });
+            }
+            Ok(FieldsMetaPat::Fields(binds))
+        }
+        blaze_lower::Pat::Tuple { elems, rest: None } => {
+            let ids = view.ids(elems).map_err(|_| "could not read tuple pattern in `fields::<T>()`")?;
+            let spec: &[TypeFieldKind] = match ids.len() {
+                2 => &[TypeFieldKind::Name, TypeFieldKind::Offset],
+                3 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset],
+                _ => {
+                    let pat_src = view
+                        .pat_range(pat)
+                        .ok()
+                        .and_then(|r| view.text_at(r).ok())
+                        .ok_or("could not slice `fields::<T>()` pattern")?;
+                    return Ok(FieldsMetaPat::Descriptor(pat_src));
+                }
+            };
+            let mut binds: AVec<'a, TypeFieldBind<'v>> = OwnVec::with_capacity_in(ids.len(), alloc);
+            for (&id, &kind) in ids.iter().zip(spec.iter()) {
+                let (_, pat_src) = slice_pat_elem(view, id)
+                    .map_err(|_| "could not slice tuple element in `fields::<T>()` pattern")?;
+                binds.push(TypeFieldBind { kind, pat_src });
+            }
+            Ok(FieldsMetaPat::Fields(binds))
+        }
+        _ => {
+            let pat_src = view
+                .pat_range(pat)
+                .ok()
+                .and_then(|r| view.text_at(r).ok())
+                .ok_or("could not slice `fields::<T>()` pattern")?;
+            Ok(FieldsMetaPat::Descriptor(pat_src))
+        }
+    }
+}
+
+/// Formats one type-level `inline for pat in fields::<T>() { body }` into straight-line blocks
+/// binding `{ name, index, offset }` (using `builtin # offset_of(T, field)`).
+fn render_fields_unrolled<'a>(
+    view: &blaze_lower::View<'_>,
+    site: InlineForSite,
+    ty_arg: blaze_lower::TypeId,
+    fields: &[FieldSpec<'a>],
+    alloc: Alloc<'a>,
+) -> Result<AString<'a>, &'static str> {
+    let pat = parse_fields_meta_pat(view, site.pat, alloc)?;
+    let ty_src = view
+        .type_range(ty_arg)
+        .ok()
+        .and_then(|r| view.text_at(r).ok())
+        .ok_or("could not slice type argument of `fields::<T>()`")?;
+    let body_src = view
+        .expr_range(site.body)
+        .ok()
+        .and_then(|r| view.text_at(r).ok())
+        .ok_or("could not slice body of `inline for .. in fields::<T>()`")?;
+    let mut out = OwnString::new_in(alloc);
+    if fields.is_empty() {
+        out.push_str("{}");
+        return Ok(out);
+    }
+    out.push('{');
+    for (idx, field) in fields.iter().enumerate() {
+        out.push_str(" { ");
+        match &pat {
+            FieldsMetaPat::Wild => {}
+            FieldsMetaPat::Descriptor(pat_src) => {
+                let _ = write!(
+                    out,
+                    "let {pat_src} = {{ name: \"{}\", index: {idx}usize, offset: builtin # offset_of({ty_src}, {}) }}; ",
+                    field.name.as_str(),
+                    field.access.as_str()
+                );
+            }
+            FieldsMetaPat::Fields(binds) => {
+                for b in binds.iter() {
+                    match b.kind {
+                        TypeFieldKind::Name => {
+                            let _ = write!(out, "let {}: &'static str = \"{}\"; ", b.pat_src, field.name.as_str());
+                        }
+                        TypeFieldKind::Index => {
+                            let _ = write!(out, "let {}: usize = {idx}usize; ", b.pat_src);
+                        }
+                        TypeFieldKind::Offset => {
+                            let _ = write!(
+                                out,
+                                "let {}: usize = builtin # offset_of({ty_src}, {}); ",
+                                b.pat_src,
+                                field.access.as_str()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = write!(out, "{body_src} }}");
+    }
+    out.push_str(" }");
+    Ok(out)
+}
+
 /// Formats one unrolled `inline for pat in zip_fields(lhs, rhs) { body }` expansion into `out`.
 fn render_zip_unrolled<'a>(
     view: &blaze_lower::View<'_>,
@@ -1954,6 +2109,63 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                         }
                     }
                 }
+                InlineForKind::Fields { ty, ty_arg } => {
+                    let is_ref = {
+                        let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
+                            CheckFail::Check { owner: body.owner, error }
+                        })?;
+                        matches!(body_tys.get(ty), Some(PNode::Ref(..)))
+                    };
+                    if is_ref {
+                        let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                        return Err(CheckFail::InlineFor {
+                            owner: body.owner,
+                            at,
+                            why: "fields::<T>() requires a struct, tuple, or record type (not a reference)",
+                        });
+                    }
+                    let field_res = {
+                        let view = body.lowered.view();
+                        let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
+                            owner: body.owner,
+                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                            why: "could not spell names for fields::<T>() expansion",
+                        })?;
+                        let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
+                            CheckFail::Check { owner: body.owner, error }
+                        })?;
+                        extract_fields(r, body_tys, ty, &spell, alloc)
+                    };
+                    match field_res {
+                        IterKind::Generic => {
+                            any_generic = true;
+                        }
+                        IterKind::Enum { .. } => {
+                            let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                            return Err(CheckFail::InlineFor {
+                                owner: body.owner,
+                                at,
+                                why: "fields::<T>() requires a struct, tuple, or record type (not an enum)",
+                            });
+                        }
+                        IterKind::NotIterable(why) => {
+                            let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                            return Err(CheckFail::InlineFor { owner: body.owner, at, why });
+                        }
+                        IterKind::Concrete { fields, .. } => {
+                            let view = body.lowered.view();
+                            let replacement =
+                                render_fields_unrolled(&view, site, ty_arg, &fields, alloc).map_err(|why| {
+                                    CheckFail::InlineFor {
+                                        owner: body.owner,
+                                        at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                        why,
+                                    }
+                                })?;
+                            rewrites.push(Rewrite { start, end, replacement });
+                        }
+                    }
+                }
             }
         }
         if rewrites.is_empty() {
@@ -2269,7 +2481,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 });
                 rewrites.push(Rewrite { start, end, replacement });
             }
-            InlineForKind::Variants { .. } => {}
+            InlineForKind::Variants { .. } | InlineForKind::Fields { .. } => {}
         }
     }
 
@@ -2321,6 +2533,9 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             qualifiers: orig_head.qualifiers,
             cost: orig_head.cost,
             effects: orig_head.effects,
+            linear_type_params: orig_head.linear_type_params,
+            consumes_params: orig_head.consumes_params,
+            effect_type_params: OwnVec::with_capacity_in(orig_head.effect_type_params.len(), head_alloc),
             legacy_const_generics: OwnVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
             inputs: OwnVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
             output: orig_head.output,
@@ -2332,6 +2547,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             self_: orig_head.self_,
             self_assoc: OwnVec::with_capacity_in(orig_head.self_assoc.len(), head_alloc),
         };
+        head.effect_type_params.extend_from_slice(&orig_head.effect_type_params);
         head.legacy_const_generics.extend_from_slice(&orig_head.legacy_const_generics);
         head.inputs.extend_from_slice(&orig_head.inputs);
         head.params.extend_from_slice(&orig_head.params);
@@ -2641,7 +2857,7 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
                 let _ = write!(out, "{body_src} }}");
                 rewrites.push(Rewrite { start, end, replacement: out });
             }
-            InlineForKind::Zip { .. } => {}
+            InlineForKind::Zip { .. } | InlineForKind::Fields { .. } => {}
         }
     }
 
@@ -2892,6 +3108,9 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         qualifiers,
         cost,
         effects,
+        linear_type_params: 0,
+        consumes_params: 0,
+        effect_type_params: OwnVec::new_in(alloc),
         legacy_const_generics: OwnVec::new_in(alloc),
         inputs: OwnVec::with_capacity_in(raw_inputs.len(), alloc),
         output: raw_output,

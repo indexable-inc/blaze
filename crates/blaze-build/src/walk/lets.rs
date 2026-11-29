@@ -32,7 +32,7 @@ use core::alloc::Allocator;
 use blaze_code::record::TrapKind;
 use blaze_lir::Block;
 use blaze_own::Vec;
-use blaze_typeck::{BinOp, Expr, ExprId, PNode, Stmt, StmtId};
+use blaze_typeck::{BinOp, Expr, ExprId, Stmt, StmtId};
 
 use super::{Held, Repr, Task, V, Walk, malformed, unsupported};
 use crate::BuildError;
@@ -161,12 +161,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Expr::Local(p) if self.local_drops(p) && self.adjust_rows(init).is_empty() => {
                 self.work.push(Task::Place(s));
             }
-            // An unsized scrutinee (`if let [a, b, c, d] = *chunk`, `let [head, ..] = *s else { .. }`):
-            // an unsized value is never copied, so its place (`V::Unsized`) is what is tested
-            // (mirrors walk.rs `Expr::Match`).
-            _ if self.is_place_expr(init)?
-                && matches!(self.node_at(init, self.adjusted_ty(init)?)?, PNode::Slice(_) | PNode::Str) =>
-            {
+            // An unsized scrutinee (`if let [a, b, c, d] = *chunk`, `let [head, ..] = *s else { .. }`,
+            // or a deref of an unsized-tail struct/tuple): an unsized value is never copied, so
+            // its place (`V::Unsized`) is what is tested (mirrors walk.rs `Expr::Match`).
+            _ if self.is_place_expr(init)? && self.is_unsized_expr(init)? => {
                 self.work.push(Task::Place(init));
             }
             // A place behind a pointer that needs drop (`if let Reach::Hosted = self.reach`):

@@ -213,9 +213,16 @@ pub enum Which {
     RawEq,
     /// `compare_bytes(left, right, bytes)`: [`byte_order`] of the two ranges.
     CompareBytes,
+    /// blaze's `blaze_code_id::<F>() -> [u8; 32]`: deterministic 32-byte code identity of a
+    /// concrete function item or closure (`fn` pointers refused; [`fn_code_id`] the rule).
+    BlazeCodeId,
     /// blaze's `blaze_field_count::<T>() -> usize`: compile-time field count of a structural
     /// record, tuple, or struct (`0` for enums, unions, and other types; [`field_count`] the rule).
     BlazeFieldCount,
+    /// blaze's `blaze_field_name::<T>(variant: usize, field: usize) -> &'static str`: identifier
+    /// of field `field` of variant `variant` of `T` (`""` if out of range or no fields;
+    /// consteval-only like `type_name`).
+    BlazeFieldName,
     /// blaze's `blaze_int_cast::<S, D>(x)`: `x as D` ([`int_cast_bits`] the rule).
     BlazeIntCast,
     /// blaze's `blaze_is_enum::<T>() -> bool`: whether `T` is an `enum` ADT ([`is_enum`] the rule).
@@ -229,6 +236,9 @@ pub enum Which {
     /// blaze's `blaze_records_disjoint::<A, B>() -> bool`: whether two structural record types
     /// share zero field names ([`records_disjoint`] the rule).
     BlazeRecordsDisjoint,
+    /// blaze's `blaze_type_schema_hash::<T>() -> [u8; 32]`: deterministic BLAKE3 structural
+    /// schema hash of persistable ground type `T` ([`crate::schema_hash::hash_type_schema`]).
+    BlazeTypeSchemaHash,
     /// blaze's `blaze_variant_count::<T>() -> usize`: number of declared variants of an `enum`
     /// ADT (`0` for non-enums; [`variant_count`] the rule).
     BlazeVariantCount,
@@ -288,13 +298,16 @@ pub const TABLE: &[Entry] = &[
     e("atomic_xsub", Which::AtomicXsub, "Subtract from the current value, returning the previous value.", "`atomic_rmw sub`"),
     e("bitreverse", Which::Bitreverse, "Reverses the bits in an integer type `T`.", "`bitrev`"),
     e("black_box", Which::BlackBox, "See documentation of [`std::hint::black_box`] for details.", "its argument"),
+    e("blaze_code_id", Which::BlazeCodeId, "blaze: deterministic 32-byte code identity of a concrete function item or closure (`fn` pointers refused).", "a constant `[u8; 32]` evaluated in `blaze-consteval`"),
     e("blaze_field_count", Which::BlazeFieldCount, "blaze: compile-time field count of a structural record, tuple, or struct (`0` for enums, unions, and other types).", "a constant `usize` from `field_count`"),
+    e("blaze_field_name", Which::BlazeFieldName, "blaze: compile-time identifier of field `field` of variant `variant` of `T` (`\"\"` when out of range or non-aggregate).", "a constant `&'static str` evaluated in `blaze-consteval`"),
     e("blaze_int_cast", Which::BlazeIntCast, "blaze: `x as D` between two integer types of any width, the standard ones and those of `#![blaze::arbitrary_ints]` (`u3`, `i24`): it truncates to `D`'s width, or extends by `S`'s sign, and never panics.", "`trunc`, or `sext`/`zext` by `S`'s sign, or the value itself at one width (`int_cast_bits` the rule)"),
     e("blaze_is_enum", Which::BlazeIsEnum, "blaze: compile-time check whether `T` is an `enum` ADT.", "a constant `bool` from `is_enum`"),
     e("blaze_is_unit_enum", Which::BlazeIsUnitEnum, "blaze: compile-time check whether `T` is a fieldless `enum` ADT.", "a constant `bool` from `is_unit_enum`"),
     e("blaze_record_schema_id", Which::BlazeRecordSchemaId, "blaze: canonical compile-time 64-bit structural schema ID of a record (`0` for non-records).", "a constant `u64` from `record_schema_id`"),
     e("blaze_records_disjoint", Which::BlazeRecordsDisjoint, "blaze: compile-time check that two structural record types share zero field names.", "a constant `bool` from `records_disjoint`"),
     e("blaze_type_name_of", Which::BlazeTypeNameOf, "The type `id` is of, as a diagnostic names it.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval prints the type as `type_name` does"),
+    e("blaze_type_schema_hash", Which::BlazeTypeSchemaHash, "blaze: deterministic 32-byte BLAKE3 structural schema hash of persistable ground type `T`.", "a constant `[u8; 32]` evaluated in `blaze-consteval` via `schema_hash::hash_type_schema`"),
     e("blaze_variant_count", Which::BlazeVariantCount, "blaze: compile-time variant count of an `enum` ADT (`0` for non-enums).", "a constant `usize` from `variant_count`"),
     e("blaze_variant_name", Which::BlazeVariantName, "blaze: compile-time display name of variant `idx` of an `enum` ADT (`\"\"` when out of range or non-enum).", "a constant `&'static str` evaluated in `blaze-consteval`"),
     e("bswap", Which::Bswap, "Reverses the bytes in an integer type `T`.", "`bswap` (a byte: itself)"),
@@ -1311,6 +1324,9 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
             Out::Scalar(s.usize(count))
         }
         W::BlazeVariantName => return Err(s.shape("`blaze_variant_name` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeFieldName => return Err(s.shape("`blaze_field_name` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeTypeSchemaHash => return Err(s.shape("`blaze_type_schema_hash` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeCodeId => return Err(s.shape("`blaze_code_id` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
     };
     Ok(out)
 }
@@ -1493,6 +1509,30 @@ pub fn variant_count(ty: PTy, tys: PTys<'_>, facts: &dyn LayoutFacts) -> Result<
         }
         _ => Ok(0),
     }
+}
+
+const CLOSURE_CODE_ID_DOMAIN: &str = "blaze-build closure code_id 1";
+
+/// `blaze_code_id::<F>()`'s rule: deterministic 32-byte code identity for a concrete function
+/// item (`closure_ordinal == None`) or closure (`closure_ordinal == Some(ordinal)`), covering
+/// its item code identity (`code`) and ground generic arguments (`args`).
+pub fn fn_code_id(
+    code: blaze_ids::ContentId,
+    closure_ordinal: Option<u32>,
+    args: blaze_typeck::List,
+    ground: PTys<'_>,
+    scratch: blaze_own::Alloc<'_>,
+) -> Result<[u8; 32], crate::BuildError> {
+    let effective_code = match closure_ordinal {
+        None => code,
+        Some(ordinal) => {
+            let mut h = blaze_ids::Hasher::new(CLOSURE_CODE_ID_DOMAIN);
+            h.id(&code);
+            h.update(&ordinal.to_le_bytes());
+            h.finish()
+        }
+    };
+    Ok(crate::instance::instance_key(effective_code, args, ground, scratch)?.0.0)
 }
 
 /// `discriminant_value::<T>(v)`: the tag at `v` decoded by `T`'s encoding, as the call's type.

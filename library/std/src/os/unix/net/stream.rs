@@ -116,9 +116,11 @@ impl UnixStream {
     /// ```
     #[stable(feature = "unix_socket", since = "1.10.0")]
     pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<UnixStream> {
+        let path = path.as_ref();
+        crate::sys::provider::caps::check_net_unix(path, crate::sys::provider::caps::NetOp::Connect)?;
         unsafe {
             let inner = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM)?;
-            let (addr, len) = sockaddr_un(path.as_ref())?;
+            let (addr, len) = sockaddr_un(path)?;
 
             cvt(libc::connect(inner.as_raw_fd(), (&raw const addr) as *const _, len))?;
             Ok(UnixStream(inner))
@@ -151,6 +153,10 @@ impl UnixStream {
     /// ```
     #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
     pub fn connect_addr(socket_addr: &SocketAddr) -> io::Result<UnixStream> {
+        crate::sys::provider::caps::check_net_unix(
+            socket_addr.as_pathname().unwrap_or(Path::new("")),
+            crate::sys::provider::caps::NetOp::Connect,
+        )?;
         unsafe {
             let inner = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM)?;
             cvt(libc::connect(

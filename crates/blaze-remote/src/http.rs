@@ -467,13 +467,25 @@ pub fn save_tickets<'d>(dir: &'d std::path::Path, tickets: &[blaze_http::h3::Tic
     let mut aside = path.clone();
     aside.extend_from_slice(b".new");
     let bytes = http3::encode_tickets(tickets, scratch);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(as_path(&aside))
-        .map_err(|why| TicketsError::Write { at, aside: true, why })?;
-    file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|why| TicketsError::Write { at, aside: true, why })?;
-    std::fs::rename(as_path(&aside), as_path(&path)).map_err(|why| TicketsError::Write { at, aside: false, why })
+    let mut created = false;
+    let mut committed = false;
+    defer {
+        if created && !committed {
+            _ = std::fs::remove_file(as_path(&aside));
+        }
+    }
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(as_path(&aside))
+            .map_err(|why| TicketsError::Write { at, aside: true, why })?;
+        created = true;
+        file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|why| TicketsError::Write { at, aside: true, why })?;
+    }
+    std::fs::rename(as_path(&aside), as_path(&path)).map_err(|why| TicketsError::Write { at, aside: false, why })?;
+    committed = true;
+    Ok(())
 }

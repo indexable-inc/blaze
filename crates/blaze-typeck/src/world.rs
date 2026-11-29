@@ -602,6 +602,17 @@ impl TypeAttrs {
     /// `#![blaze::sans_io]` ADTs, and itself checked by `capability-in-sans-io` to store no
     /// `#[blaze::capability]` field directly or transitively. Bit 25.
     pub const HANDLE: u32 = 1 << 25;
+    /// `#[blaze::coarse_key]` on a struct/enum/union/type alias: a coarse/graph-level key or
+    /// digest (`CoarseDigest`) that aggregates inputs coarser than a single item and is forbidden
+    /// (directly or transitively) as a parameter to any `#[blaze::item_query]` function
+    /// (`rules/capability.rs`). Bit 26.
+    pub const COARSE_KEY: u32 = 1 << 26;
+    /// `#[blaze::item_query]` on a function: an item-grained query whose parameters must not
+    /// directly or transitively reach any `#[blaze::coarse_key]` ADT (`rules/capability.rs`).
+    /// Bit 27.
+    pub const ITEM_QUERY: u32 = 1 << 27;
+    /// `#[blaze::pure]` on a function: a pure function checked by effect analysis. Bit 28.
+    pub const PURE: u32 = 1 << 28;
 
     /// Whether this item carries `#[blaze::capability]`.
     pub const fn is_capability(self) -> bool {
@@ -616,6 +627,21 @@ impl TypeAttrs {
     /// Whether this ADT is defined in a `#![blaze::sans_io]` crate/module or marked `#[blaze::sans_io]`.
     pub const fn is_sans_io(self) -> bool {
         (self.0 & Self::SANS_IO) != 0
+    }
+
+    /// Whether this item carries `#[blaze::coarse_key]`.
+    pub const fn is_coarse_key(self) -> bool {
+        (self.0 & Self::COARSE_KEY) != 0
+    }
+
+    /// Whether this item carries `#[blaze::item_query]`.
+    pub const fn is_item_query(self) -> bool {
+        (self.0 & Self::ITEM_QUERY) != 0
+    }
+
+    /// Whether this item carries `#[blaze::pure]`.
+    pub const fn is_pure(self) -> bool {
+        (self.0 & Self::PURE) != 0
     }
 
     /// These attributes with a complexity cost contract set.

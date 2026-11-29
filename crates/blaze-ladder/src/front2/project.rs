@@ -707,6 +707,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                     };
                     verdict.undecided.push(BodyUndecided { cause: u.says(), text, start: at.start, end: at.end });
                 }
+                if done.diags.is_empty() {
+                    run_effect_check(&mut r, prepared, &*lowered, &done, &mut verdict.diagnostics, alloc);
+                }
                 then(&mut r, &*lowered, &done);
             }
             Err(CheckFail::Diags { diags, .. }) => {
@@ -896,6 +899,32 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
                  sans-IO cores must return requests synchronously for a `#![blaze::driver]` to execute",
             );
         }
+        blaze_typeck::TypedFinding::CoarseKeyInItemQuery { func, param_index, coarse_adt, via_adt, borrowed, .. } => {
+            use core::fmt::Write as _;
+            let show_item = |text: &mut AString<'a>, k: blaze_typeck::ItemKey| {
+                let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
+                text.push_str("`");
+                match shown.path() {
+                    Some(path) => text.push_str(path),
+                    None => text.push_str(&shown.boxed()),
+                }
+                text.push_str("`");
+            };
+            show_item(&mut text, func);
+            let _ = write!(text, " is marked `#[blaze::item_query]` and parameter #{param_index} ");
+            if borrowed {
+                text.push_str("borrows");
+            } else {
+                text.push_str("takes");
+            }
+            text.push_str(" `#[blaze::coarse_key]` type ");
+            show_item(&mut text, coarse_adt);
+            if let Some(via) = via_adt {
+                text.push_str(" transitively through ");
+                show_item(&mut text, via);
+            }
+            text.push_str(": pass an item-grained key instead of a coarse crate/file container");
+        }
     }
     BodyLintFinding { lint: f.lint(), text, start: at.start, end: at.end }
 }
@@ -1039,4 +1068,724 @@ fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut Body
     }
     verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
 }
+
+/// Diagnostic code emitted for `blaze-effects` contract violations and malformed effect marks.
+pub const EFFECT_CODE: &str = "effect";
+
+/// Maximum dependency-materialization rounds in [`run_effect_check`] (rule 18: bounded progress).
+const MAX_EFFECT_ROUNDS: usize = 64;
+
+/// Maximum ADT nesting depth inspected when classifying whether a `static` holds `UnsafeCell`.
+const MAX_STATIC_CELL_DEPTH: usize = 16;
+
+struct CachedEffectBody<'a> {
+    body: blaze_body::Body<Alloc<'a>>,
+    /// Owned portable type table for callee bodies (`None` for closures inside the root body,
+    /// which reuse the root `Checked`'s table directly).
+    tys: Option<blaze_typeck::PortableTys<Alloc<'static>>>,
+}
+
+struct ProjectEffectProvider<'p, 'r, 'n, 'a, S: NamesSource<'n>> {
+    r: &'p Records<'r, 'n, S>,
+    unsafe_cell: Option<blaze_typeck::ItemKey>,
+    owned_box: Option<blaze_typeck::ItemKey>,
+    failed_heads: &'p blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>>,
+    failed_statics: &'p blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>>,
+    failed_bodies: &'p blaze_hash::HashSet<super::effects_driver::EffectInst, Alloc<'a>>,
+}
+
+impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, '_, S> {
+    fn is_allocator_fn(&self, key: blaze_typeck::ItemKey) -> Option<blaze_effects::EffectSet> {
+        let lib = self.r.keys.library_in(self.r.names, key)?;
+        match self.r.names.name_of(lib)? {
+            "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc" | "__rust_dealloc" => Some(blaze_effects::EffectSet::ALLOC),
+            "__rust_alloc_error_handler" => Some(blaze_effects::EffectSet::PANIC),
+            _ => None,
+        }
+    }
+
+    fn ty_has_unsafe_cell(&self, ty: blaze_typeck::PTy, args_env: &[blaze_typeck::PTy], depth: usize) -> bool {
+        if depth >= MAX_STATIC_CELL_DEPTH {
+            return true;
+        }
+        let tys = self.r.store.tys.view();
+        let Some(node) = tys.get(ty).copied() else {
+            return false;
+        };
+        match node {
+            blaze_typeck::PNode::Ref(..)
+            | blaze_typeck::PNode::Ptr(..)
+            | blaze_typeck::PNode::FnPtr(..)
+            | blaze_typeck::PNode::FnDef(..)
+            | blaze_typeck::PNode::Bool
+            | blaze_typeck::PNode::Char
+            | blaze_typeck::PNode::Int(_)
+            | blaze_typeck::PNode::Uint(_)
+            | blaze_typeck::PNode::Float(_)
+            | blaze_typeck::PNode::Str
+            | blaze_typeck::PNode::Never
+            | blaze_typeck::PNode::ConstValue { .. }
+            | blaze_typeck::PNode::ConstParam(_)
+            | blaze_typeck::PNode::Foreign(_) => false,
+            blaze_typeck::PNode::Param(ix) => {
+                usize::try_from(ix).ok().and_then(|i| args_env.get(i)).is_some_and(|&arg| self.ty_has_unsafe_cell(arg, &[], depth + 1))
+            }
+            blaze_typeck::PNode::Pat(inner, _)
+            | blaze_typeck::PNode::Array(inner, _)
+            | blaze_typeck::PNode::Slice(inner) => self.ty_has_unsafe_cell(inner, args_env, depth + 1),
+            blaze_typeck::PNode::Tuple(list) => tys
+                .list(list)
+                .ok()
+                .is_some_and(|elems| elems.iter().any(|&e| self.ty_has_unsafe_cell(e, args_env, depth + 1))),
+            blaze_typeck::PNode::Adt(adt, list) => {
+                if Some(adt) == self.unsafe_cell {
+                    return true;
+                }
+                let adt_args = tys.list(list).ok().unwrap_or(&[]);
+                if let Some(row) = self.r.store.adts.get(&adt) {
+                    row.fields.iter().any(|f| self.ty_has_unsafe_cell(f.ty, adt_args, depth + 1))
+                } else {
+                    adt_args.iter().any(|&a| self.ty_has_unsafe_cell(a, args_env, depth + 1))
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEffectProvider<'_, '_, 'n, '_, S> {
+    fn fn_summary(
+        &self,
+        key: blaze_typeck::ItemKey,
+    ) -> Result<blaze_effects::Answer<Option<super::effects_driver::FnEffectSummary<'_>>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
+        use blaze_effects::Answer;
+        use super::effects_driver::{EffectNeed, FnEffectSummary};
+        if let Some(head) = self.r.store.fns.get(&key) {
+            return Ok(Answer::Have(Some(FnEffectSummary {
+                declared: head.effects,
+                param_effects: &head.effect_type_params,
+                inputs: &head.inputs,
+                input_tys: self.r.store.tys.view(),
+            })));
+        }
+        if self.r.store.ctors.contains_key(&key) || self.failed_heads.contains(&key) {
+            return Ok(Answer::Have(None));
+        }
+        Ok(Answer::Need(EffectNeed::Head(key)))
+    }
+
+    fn static_kind(
+        &self,
+        key: blaze_typeck::ItemKey,
+    ) -> Result<blaze_effects::Answer<blaze_effects::StaticKind, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
+        use blaze_effects::{Answer, StaticKind};
+        use super::effects_driver::EffectNeed;
+        if let Some(&mutbl) = self.r.store.statics.get(&key) {
+            if mutbl == blaze_typeck::Mutbl::Mut {
+                return Ok(Answer::Have(StaticKind::Mutable));
+            }
+            let interior = self
+                .r
+                .store
+                .fns
+                .get(&key)
+                .is_some_and(|head| self.ty_has_unsafe_cell(head.output, &[], 0));
+            return Ok(Answer::Have(if interior { StaticKind::Interior } else { StaticKind::Frozen }));
+        }
+        if self.failed_statics.contains(&key) {
+            return Ok(Answer::Have(StaticKind::Mutable));
+        }
+        Ok(Answer::Need(EffectNeed::Static(key)))
+    }
+
+    fn resolve_callee(
+        &self,
+        callee: blaze_body::Callee,
+    ) -> Result<blaze_effects::Answer<blaze_effects::Target<super::effects_driver::EffectInst>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
+        use blaze_effects::facts::{RowFrom, Target, Unseen};
+        use blaze_effects::{Answer, Declared, EffectSet, ItemRow};
+        use super::effects_driver::{EffectDriverError, EffectInst, EffectNeed};
+        let (key, is_method, is_intrinsic) = match callee {
+            blaze_body::Callee::Value(_) => return Err(EffectDriverError::ValueCalleeDirectly),
+            blaze_body::Callee::FnItem { key, .. } => (key, false, false),
+            blaze_body::Callee::Method { key, .. } => (key, true, false),
+            blaze_body::Callee::Intrinsic { key, .. } => (key, false, true),
+        };
+        if self.r.store.ctors.contains_key(&key) {
+            return Ok(Answer::Have(Target::Row { row: EffectSet::PURE, from: RowFrom::Trusted }));
+        }
+        if let Some(row) = self.is_allocator_fn(key) {
+            return Ok(Answer::Have(Target::Row { row, from: RowFrom::Foreign }));
+        }
+        let Some(head) = self.r.store.fns.get(&key) else {
+            if self.failed_heads.contains(&key) {
+                return Ok(Answer::Have(Target::Unseen(Unseen::NoBody)));
+            }
+            return Ok(Answer::Need(EffectNeed::Head(key)));
+        };
+        if is_intrinsic {
+            return Ok(Answer::Have(match head.effects {
+                ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row)) => {
+                    Target::Row { row, from: RowFrom::Intrinsic }
+                }
+                _ => Target::Unseen(Unseen::Foreign),
+            }));
+        }
+        if !head.has_body {
+            return Ok(Answer::Have(match head.effects {
+                ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row)) => {
+                    Target::Row { row, from: RowFrom::Trusted }
+                }
+                _ if is_method => Target::Unseen(Unseen::Generic),
+                _ => Target::Unseen(Unseen::Foreign),
+            }));
+        }
+        let inst = EffectInst::Item(key);
+        if self.failed_bodies.contains(&inst) {
+            return Ok(Answer::Have(Target::Unseen(Unseen::NoBody)));
+        }
+        Ok(Answer::Have(Target::Body(inst)))
+    }
+
+    fn is_box_adt(&self, adt: blaze_typeck::ItemKey) -> bool {
+        self.owned_box == Some(adt)
+    }
+
+    fn format_inst(&self, inst: super::effects_driver::EffectInst, out: &mut AString<'_>) {
+        use core::fmt::Write as _;
+        match inst {
+            super::effects_driver::EffectInst::Item(k) => self.format_item(k, out),
+            super::effects_driver::EffectInst::Closure { owner, ordinal } => {
+                self.format_item(owner, out);
+                let _ = write!(out, "::{{closure#{ordinal}}}");
+            }
+        }
+    }
+
+    fn format_item(&self, key: blaze_typeck::ItemKey, out: &mut AString<'_>) {
+        let shown = super::item_shown::ItemShown::of(self.r.names, self.r.keys, key);
+        match shown.path() {
+            Some(path) => out.push_str(path),
+            None => out.push_str(&shown.boxed()),
+        }
+    }
+}
+
+struct ProjectEffectBodies<'b, 'n, 'a> {
+    root_inst: super::effects_driver::EffectInst,
+    root_body: Option<&'b blaze_body::Body<Alloc<'a>>>,
+    root_tys: blaze_typeck::PTys<'b>,
+    cached: &'b blaze_hash::HashMap<super::effects_driver::EffectInst, CachedEffectBody<'a>, Alloc<'a>>,
+    store: &'b Store<'n>,
+}
+
+impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_, 'a> {
+    fn ask_body(
+        &mut self,
+        inst: super::effects_driver::EffectInst,
+        _alloc: Alloc<'a>,
+    ) -> Result<blaze_effects::Answer<super::effects_driver::BodyOrSummary<'_, 'a>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
+        use blaze_effects::{Answer, ItemRow};
+        use super::effects_driver::{BodyOrSummary, EffectInst, EffectNeed, FnEffectSummary};
+        if inst == self.root_inst {
+            let Some(ir) = self.root_body else {
+                return Ok(Answer::Need(EffectNeed::Body(inst)));
+            };
+            let Ok(verified) = blaze_body::verify(ir) else {
+                return Ok(Answer::Need(EffectNeed::Body(inst)));
+            };
+            return Ok(Answer::Have(BodyOrSummary::RootBody(verified)));
+        }
+        let Some(entry) = self.cached.get(&inst) else {
+            return Ok(Answer::Need(EffectNeed::Body(inst)));
+        };
+        let Ok(verified) = blaze_body::verify(&entry.body) else {
+            return Ok(Answer::Need(EffectNeed::Body(inst)));
+        };
+        let tys = match &entry.tys {
+            Some(t) => t.view(),
+            None => self.root_tys,
+        };
+        let summary = match inst {
+            EffectInst::Item(key) => match self.store.fns.get(&key) {
+                Some(head) => FnEffectSummary {
+                    declared: head.effects,
+                    param_effects: &head.effect_type_params,
+                    inputs: &head.inputs,
+                    input_tys: self.store.tys.view(),
+                },
+                None => FnEffectSummary::unmarked(&[], self.store.tys.view()),
+            },
+            EffectInst::Closure { owner, .. } => match self.store.fns.get(&owner) {
+                Some(head) => FnEffectSummary {
+                    declared: ItemRow::Unmarked,
+                    param_effects: &head.effect_type_params,
+                    inputs: &[],
+                    input_tys: self.store.tys.view(),
+                },
+                None => FnEffectSummary::unmarked(&[], self.store.tys.view()),
+            },
+        };
+        Ok(Answer::Have(BodyOrSummary::Body { body: verified, tys, summary }))
+    }
+}
+
+fn parse_effect_float<'a>(text: &str, ty: blaze_typeck::PTy, tys: blaze_typeck::PTys<'_>, alloc: Alloc<'a>) -> Option<u128> {
+    let raw = text.trim();
+    let stripped = raw.strip_suffix("f32").or_else(|| raw.strip_suffix("f64")).unwrap_or(raw);
+    let mut clean = AString::with_capacity_in(stripped.len(), alloc);
+    for c in stripped.chars() {
+        if c != '_' {
+            clean.push(c);
+        }
+    }
+    match tys.get(ty).copied()? {
+        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F32) => clean.parse::<f32>().ok().map(|v| u128::from(v.to_bits())),
+        blaze_typeck::PNode::Float(blaze_typeck::FloatTy::F64) => clean.parse::<f64>().ok().map(|v| u128::from(v.to_bits())),
+        _ => None,
+    }
+}
+
+fn adt_discr_for(row: &super::heads::AdtRow, variant: usize) -> blaze_body_lower::Discr {
+    use blaze_body_lower::{Discr, DiscrInt};
+    use blaze_build::layout::IntRepr;
+    use blaze_typeck::{IntTy, UintTy};
+    let val = row.discrs.get(variant).copied().unwrap_or(variant as i128);
+    let (int, width): (DiscrInt, u32) = match row.repr.int {
+        Some(IntRepr::Signed(it)) => {
+            let w = match it {
+                IntTy::I8 => 8,
+                IntTy::I16 => 16,
+                IntTy::I32 => 32,
+                IntTy::I64 | IntTy::Isize => 64,
+                IntTy::I128 => 128,
+            };
+            (DiscrInt::Int(it), w)
+        }
+        Some(IntRepr::Unsigned(ut)) => {
+            let w = match ut {
+                UintTy::U8 => 8,
+                UintTy::U16 => 16,
+                UintTy::U32 => 32,
+                UintTy::U64 | UintTy::Usize => 64,
+                UintTy::U128 => 128,
+            };
+            (DiscrInt::Uint(ut), w)
+        }
+        None => (DiscrInt::Int(IntTy::Isize), 64),
+    };
+    let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+    Discr { int, bits: val.cast_unsigned() & mask }
+}
+
+fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    body: &Body<'n>,
+    done: &blaze_typeck::Checked<'_>,
+    closure: Option<blaze_typeck::ExprId>,
+    alloc: Alloc<'a>,
+) -> Result<blaze_body::Body<Alloc<'a>>, blaze_body_lower::LowerError> {
+    use blaze_typeck::{ExprId, PatId};
+    let langs = super::borrows::BorrowLangs::of(r.index);
+    let facts = super::borrows::gather_facts(r, body.owner, done, langs, alloc);
+    let read_by = facts.read_by(&blaze_flow_lower::NoRegions, r.store.tys.view());
+
+    let lview = body.lowered.view();
+    let t = &body.typeck;
+    let done_tys = done.types.view();
+
+    let mut ints: AVec<'a, (ExprId, u128)> = AVec::new_in(alloc);
+    let mut floats: AVec<'a, (ExprId, u128)> = AVec::new_in(alloc);
+    let mut chars: AVec<'a, (ExprId, u32)> = AVec::new_in(alloc);
+    let mut owned_strs: AVec<'a, (ExprId, AVec<'a, u8>)> = AVec::new_in(alloc);
+    for (e, x) in t.exprs.iter().enumerate() {
+        let blaze_typeck::Expr::Lit(lit) = x else { continue };
+        let id = ExprId(e as u32);
+        let Some(text) = lview.expr_range(id).ok().and_then(|rg| lview.text_at(rg).ok()) else { continue };
+        match lit {
+            blaze_typeck::Lit::Int(_) => {
+                if let Some(v) = crate::front_words::int_value(text) {
+                    ints.push((id, v));
+                }
+            }
+            blaze_typeck::Lit::Char => {
+                if let Some(v) = crate::front_words::int_value(text).and_then(|n| u32::try_from(n).ok()) {
+                    chars.push((id, v));
+                }
+            }
+            blaze_typeck::Lit::Float(_) => {
+                if let Some(&ty) = done.expr_ty.get(e)
+                    && let Some(bits) = parse_effect_float(text, ty, done_tys, alloc)
+                {
+                    floats.push((id, bits));
+                }
+            }
+            blaze_typeck::Lit::Str | blaze_typeck::Lit::ByteStr(_) | blaze_typeck::Lit::CStr => {
+                if let Some(bytes) = crate::front_words::string_bytes(text, alloc) {
+                    owned_strs.push((id, bytes));
+                }
+            }
+            blaze_typeck::Lit::Bool(_) => {}
+        }
+    }
+
+    let mut int_pats: AVec<'a, (PatId, u128)> = AVec::new_in(alloc);
+    let mut float_pats: AVec<'a, (PatId, u128)> = AVec::new_in(alloc);
+    let mut owned_str_pats: AVec<'a, (PatId, AVec<'a, u8>)> = AVec::new_in(alloc);
+    for (p, x) in t.pats.iter().enumerate() {
+        let (blaze_typeck::Pat::Lit(lit) | blaze_typeck::Pat::NegLit(lit)) = x else { continue };
+        let id = PatId(p as u32);
+        let Some(text) = lview.pat_range(id).ok().and_then(|rg| lview.text_at(rg).ok()) else { continue };
+        match lit {
+            blaze_typeck::Lit::Int(_) | blaze_typeck::Lit::Char => {
+                if let Some(v) = crate::front_words::int_value(text) {
+                    int_pats.push((id, v));
+                }
+            }
+            blaze_typeck::Lit::Float(_) => {
+                let mag = text.trim().trim_start_matches('-').trim();
+                if let Some(&ty) = done.pat_ty.get(p)
+                    && let Some(bits) = parse_effect_float(mag, ty, done_tys, alloc)
+                {
+                    float_pats.push((id, bits));
+                }
+            }
+            blaze_typeck::Lit::Str | blaze_typeck::Lit::ByteStr(_) => {
+                if let Some(bytes) = crate::front_words::string_bytes(text, alloc) {
+                    owned_str_pats.push((id, bytes));
+                }
+            }
+            blaze_typeck::Lit::CStr | blaze_typeck::Lit::Bool(_) => {}
+        }
+    }
+
+    let mut strs: AVec<'a, (ExprId, &[u8])> = AVec::with_capacity_in(owned_strs.len(), alloc);
+    for (id, bytes) in owned_strs.iter() {
+        strs.push((*id, bytes.as_slice()));
+    }
+    let mut str_pats: AVec<'a, (PatId, &[u8])> = AVec::with_capacity_in(owned_str_pats.len(), alloc);
+    for (id, bytes) in owned_str_pats.iter() {
+        str_pats.push((*id, bytes.as_slice()));
+    }
+
+    let mut enum_adts: AVec<'a, blaze_typeck::ItemKey> = AVec::new_in(alloc);
+    for &ty in done.expr_ty.iter().chain(done.pat_ty.iter()) {
+        if let Some(blaze_typeck::PNode::Adt(adt, _)) = done_tys.get(ty).copied() {
+            enum_adts.push(adt);
+        }
+    }
+    for &def in done.pat_defs.column::<1>().iter().chain(done.expr_defs.column::<1>().iter()) {
+        match def {
+            blaze_typeck::Def::Adt(adt) | blaze_typeck::Def::Ctor(adt, _) => enum_adts.push(adt),
+            _ => {}
+        }
+    }
+    enum_adts.sort_unstable();
+    enum_adts.dedup();
+    let mut discrs: AVec<'a, ((blaze_typeck::ItemKey, u32), blaze_body_lower::Discr)> = AVec::new_in(alloc);
+    for &adt in enum_adts.iter() {
+        if let Some(row) = r.store.adts.get(&adt)
+            && row.kind == blaze_typeck::AdtKind::Enum
+        {
+            for v in 0..row.variants.len() {
+                discrs.push(((adt, v as u32), adt_discr_for(row, v)));
+            }
+        }
+    }
+    discrs.sort_unstable_by_key(|&(k, _)| k);
+
+    let mut trait_items: AVec<'a, blaze_typeck::ItemKey> = AVec::new_in(alloc);
+    for &k in done.callees.column::<1>() {
+        if let Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) = r.keys.origin(k)
+            && let Some(container_lib) = r.keys.library_in(r.names, *container)
+            && matches!(r.names.detail_of(container_lib), Some(blaze_surface::ItemDetail::Trait))
+        {
+            trait_items.push(k);
+        }
+    }
+    trait_items.sort_unstable();
+    trait_items.dedup();
+
+    let lang_fn = |trait_lang: &str, method: &str| -> Option<blaze_typeck::ItemKey> {
+        let lib = r.index.lang(trait_lang)?;
+        r.keys.filed_member(checker_of(lib), MemberKind::Fn, method)
+    };
+    let deref_fns = [lang_fn("deref", "deref"), lang_fn("deref_mut", "deref_mut")];
+    let index_fns = [lang_fn("index", "index"), lang_fn("index_mut", "index_mut")];
+    let fn_trait_methods = [lang_fn("fn", "call"), lang_fn("fn_mut", "call_mut"), lang_fn("fn_once", "call_once")];
+
+    let mut closure_kinds: AVec<'a, ((blaze_typeck::ItemKey, u32), blaze_typeck::ClosureKind)> = AVec::new_in(alloc);
+    for (ord, &kind) in done.closures.column::<1>().iter().enumerate() {
+        closure_kinds.push(((body.owner, ord as u32), kind));
+    }
+
+    let values = super::tables::task::KeepValues {
+        ints: &ints,
+        floats: &floats,
+        chars: &chars,
+        strs: &strs,
+        int_pats: &int_pats,
+        float_pats: &float_pats,
+        str_pats: &str_pats,
+        discrs: &discrs,
+        trait_items: &trait_items,
+        deref_fns,
+        index_fns,
+        fn_trait_methods,
+        closure_kinds: &closure_kinds,
+        pointer_bits: 64,
+    };
+    let keep = super::tables::task::KeepFacts { flow: &read_by, values };
+    let view = body.typeck.view(body.tys.view(&r.store.tys));
+    match closure {
+        None => blaze_body_lower::lower(&view, done, &keep, alloc),
+        Some(expr) => blaze_body_lower::lower_closure(&view, done, &keep, expr, alloc),
+    }
+}
+
+fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) {
+    if let Some(w) = super::heads::member_head_want(r.names, r.keys, key) {
+        let _ = r.store.ensure(r.names, r.keys, w);
+        return;
+    }
+    if let Some(lib) = r.keys.library_in(r.names, key) {
+        let _ = r.store.ensure(r.names, r.keys, Want::Head(lib));
+    }
+}
+
+/// Runs `blaze-effects` (`effects_driver::check_body_effects`) for a body whose types checked
+/// clean, reporting any effect contract violation or malformed effect mark as a diagnostic.
+///
+/// Zero-cost fast path: unmarked bodies whose callees declare no generic parameter effect bounds
+/// return immediately without lowering or allocating.
+fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    prepared: &Prepares<'n>,
+    body: &Body<'n>,
+    done: &blaze_typeck::Checked<'_>,
+    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
+    alloc: Alloc<'a>,
+) {
+    use super::effects_driver::{EffectCheckOutcome, EffectInst, EffectNeed, FnEffectSummary, check_body_effects};
+    let Some(owner_head) = r.store.fns.get(&body.owner) else {
+        return;
+    };
+    let declared = owner_head.effects;
+    let has_owner_param_bounds = !owner_head.effect_type_params.is_empty();
+    let has_any_bounded_callee = done
+        .callees
+        .column::<1>()
+        .iter()
+        .any(|k| r.store.fns.get(k).is_some_and(|f| !f.effect_type_params.is_empty()));
+    if declared == blaze_effects::ItemRow::Unmarked && !has_owner_param_bounds && !has_any_bounded_callee {
+        return;
+    }
+
+    let root_inst = EffectInst::Item(body.owner);
+    let unsafe_cell = r.index.lang("unsafe_cell").map(checker_of);
+    let owned_box = r.index.lang("owned_box").map(checker_of);
+    let mut root_body: Option<blaze_body::Body<Alloc<'a>>> = None;
+    let mut cached_bodies: blaze_hash::HashMap<EffectInst, CachedEffectBody<'a>, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
+    let mut failed_heads: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
+    let mut failed_statics: blaze_hash::HashSet<blaze_typeck::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
+    let mut failed_bodies: blaze_hash::HashSet<EffectInst, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
+
+    for _ in 0..MAX_EFFECT_ROUNDS {
+        let outcome = {
+            let Some(head) = r.store.fns.get(&body.owner) else {
+                return;
+            };
+            let owner_summary = FnEffectSummary {
+                declared: head.effects,
+                param_effects: &head.effect_type_params,
+                inputs: &head.inputs,
+                input_tys: r.store.tys.view(),
+            };
+            let body_view = body.typeck.view(body.tys.view(&r.store.tys));
+            let provider = ProjectEffectProvider {
+                r: &*r,
+                unsafe_cell,
+                owned_box,
+                failed_heads: &failed_heads,
+                failed_statics: &failed_statics,
+                failed_bodies: &failed_bodies,
+            };
+            let mut bodies = ProjectEffectBodies {
+                root_inst,
+                root_body: root_body.as_ref(),
+                root_tys: done.types.view(),
+                cached: &cached_bodies,
+                store: &r.store,
+            };
+            check_body_effects(body_view, done, owner_summary, &provider, &mut bodies, alloc)
+        };
+        match outcome {
+            EffectCheckOutcome::Clean => return,
+            EffectCheckOutcome::Malformed(err) => {
+                diagnostics.push(BodyDiagnostic {
+                    code: EFFECT_CODE,
+                    text: blaze_own::format_in!(alloc, "malformed effect attribute: {err}"),
+                    start: 0,
+                    end: 0,
+                    notes: AVec::new_in(alloc),
+                });
+                return;
+            }
+            EffectCheckOutcome::Violations(findings) => {
+                for f in findings.into_iter() {
+                    diagnostics.push(BodyDiagnostic {
+                        code: EFFECT_CODE,
+                        text: f.message,
+                        start: f.span.lo,
+                        end: f.span.hi,
+                        notes: AVec::new_in(alloc),
+                    });
+                }
+                return;
+            }
+            EffectCheckOutcome::Error(err) => {
+                diagnostics.push(BodyDiagnostic {
+                    code: EFFECT_CODE,
+                    text: blaze_own::format_in!(alloc, "effect check error: {err}"),
+                    start: 0,
+                    end: 0,
+                    notes: AVec::new_in(alloc),
+                });
+                return;
+            }
+            EffectCheckOutcome::Need(EffectNeed::Head(key)) => {
+                ensure_effect_item(r, key);
+                if r.store.fns.get(&key).is_none() {
+                    failed_heads.insert(key);
+                }
+            }
+            EffectCheckOutcome::Need(EffectNeed::Static(key)) => {
+                ensure_effect_item(r, key);
+                if r.store.statics.get(&key).is_none() {
+                    failed_statics.insert(key);
+                }
+            }
+            EffectCheckOutcome::Need(EffectNeed::Body(inst)) => {
+                if inst == root_inst {
+                    match lower_effect_ir(r, body, done, None, alloc) {
+                        Ok(ir) if blaze_body::verify(&ir).is_ok() => root_body = Some(ir),
+                        Ok(_) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: AString::from_str_in("effect check body verification failed", alloc),
+                                start: 0,
+                                end: 0,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: blaze_own::format_in!(alloc, "effect check could not lower body ({:?})", err.construct),
+                                start: err.range.start,
+                                end: err.range.end,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                if let EffectInst::Closure { owner, ordinal } = inst
+                    && owner == body.owner
+                {
+                    let closure_expr = done.closures.column::<0>().get(ordinal as usize).copied();
+                    match closure_expr.map(|expr| lower_effect_ir(r, body, done, Some(expr), alloc)) {
+                        Some(Ok(ir)) if blaze_body::verify(&ir).is_ok() => {
+                            cached_bodies.insert(inst, CachedEffectBody { body: ir, tys: None });
+                        }
+                        Some(Err(err)) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: blaze_own::format_in!(alloc, "effect check could not lower closure ({:?})", err.construct),
+                                start: err.range.start,
+                                end: err.range.end,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                        _ => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: AString::from_str_in("effect check closure body unavailable or failed verification", alloc),
+                                start: 0,
+                                end: 0,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                let owner_key = inst.owner_key();
+                ensure_effect_item(r, owner_key);
+                let target = if let Some(lib) = r.keys.library_in(r.names, owner_key) {
+                    Some(LowerTarget::Free(lib))
+                } else if r.keys.origin(owner_key).is_some() {
+                    Some(LowerTarget::Member(owner_key))
+                } else {
+                    None
+                };
+                let materialized = target.and_then(|t| {
+                    let callee_body = lower_made(r, prepared, t).ok()?;
+                    let spell = Spelling::of(&callee_body.lowered.view());
+                    let scope = callee_body.scope(&spell);
+                    let callee_done = super::check::check_body(r, &callee_body, &scope).ok()?;
+                    if !callee_done.diags.is_empty() {
+                        return None;
+                    }
+                    let closure_expr = match inst {
+                        EffectInst::Item(_) => None,
+                        EffectInst::Closure { ordinal, .. } => Some(*callee_done.closures.column::<0>().get(ordinal as usize)?),
+                    };
+                    let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc).ok()?;
+                    blaze_body::verify(&ir).ok()?;
+                    Some(CachedEffectBody { body: ir, tys: Some(callee_done.types) })
+                });
+                match materialized {
+                    Some(entry) => {
+                        cached_bodies.insert(inst, entry);
+                    }
+                    None => {
+                        if matches!(inst, EffectInst::Closure { .. }) {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: AString::from_str_in("effect check could not materialize callee closure body", alloc),
+                                start: 0,
+                                end: 0,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                        failed_bodies.insert(inst);
+                    }
+                }
+            }
+            EffectCheckOutcome::Need(EffectNeed::DropGlue(_)) => {
+                diagnostics.push(BodyDiagnostic {
+                    code: EFFECT_CODE,
+                    text: AString::from_str_in("effect check requested unresolved drop glue", alloc),
+                    start: 0,
+                    end: 0,
+                    notes: AVec::new_in(alloc),
+                });
+                return;
+            }
+        }
+    }
+    diagnostics.push(BodyDiagnostic {
+        code: EFFECT_CODE,
+        text: AString::from_str_in("effect check exceeded round limit while resolving dependencies", alloc),
+        start: 0,
+        end: 0,
+        notes: AVec::new_in(alloc),
+    });
+}
+
 

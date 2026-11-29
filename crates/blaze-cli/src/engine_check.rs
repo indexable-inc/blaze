@@ -574,11 +574,11 @@ pub(crate) fn warm_toolchain(
     };
     let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "" };
     edge_at(cx, fs, env, net, host, out, err, phases, heap, &flags, None, Some(located), &request, |edge, phases| {
-        let Edge { root, opts, mut shown, err, frame, lazy_sdk, .. } = edge;
+        let Edge { root, opts, mut shown, err, frame, lazy_sdk, unsafe_policy, .. } = edge;
         shown.quiet = true;
         let mut check_opts = opts();
         check_opts.fresh = fresh;
-        let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
+        let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
         let tc_hex = blaze_toolchain::PINNED.hex();
         out.line(
             cx,
@@ -619,7 +619,7 @@ fn serve(
     let flags = crate::flags(args)?;
     let request = request_frame()?;
     let status = edge(cx, fs, env, net, host, out, err, phases, heap, &flags, why, &request, |edge, phases| {
-        let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, .. } = edge;
+        let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, unsafe_policy, .. } = edge;
         let Some(target) = why else {
             let checked = match flags.fix {
                 None => {
@@ -634,7 +634,7 @@ fn serve(
                     let ran = crate::run_line::watched(cx, err, clock, line, |watch, bg| {
                         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
                         let live = line.live.then_some(bg);
-                        let res = check_live(cx, fs, host, rng, Some(args), net, root, opts(), &mut shown, phases, out, err, live, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::ForgetForExit);
+                        let res = check_live(cx, fs, host, rng, Some(args), net, root, opts(), unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::ForgetForExit);
                         watch.see(blaze_screen::Step::Says);
                         res
                     }).map_err(CliError::RunLine)??;
@@ -650,7 +650,7 @@ fn serve(
                     if selectors.is_empty() {
                         selectors.push("all");
                     }
-                    let mut ask = |mut shown| check_live(cx, fs, host, rng, Some(args), net, root, opts(), &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop).map(|checked| (checked, shown));
+                    let mut ask = |mut shown| check_live(cx, fs, host, rng, Some(args), net, root, opts(), unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop).map(|checked| (checked, shown));
                     match crate::fix_then_check::<crate::fix::Atomic, Checked>(cx, root, &selectors, (caps, view, shown_root), frame, out, &mut ask)? {
                         crate::Fixed::Refused => None,
                         crate::Fixed::Checked(checked, _) => Some(checked),
@@ -810,12 +810,36 @@ pub(crate) struct Edge<'f> {
     /// The member's folder the command was given, relative to the root (run_package.rs
     /// `Located::member`).
     pub(crate) member: &'f str,
+    /// True when this checkout came from a remote GitHub repo (`github:owner/repo[@rev]` or
+    /// `https://github.com/owner/repo[@rev]`): defaults `unsafe_policy` to `ForbidNonBlessed`
+    /// unless `--allow-unsafe` or `GrantSpec.allow_unsafe` is set.
+    pub(crate) is_remote: bool,
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` across Stages 1, 2, and 3.
+    pub(crate) unsafe_policy: crate::names::UnsafePolicy,
     /// The check's stop and status signals (blaze-core run_signals.rs `Asked`), `None` for `why`.
     /// Owned here, not by `edge`'s frame, so a start drops them once its check has answered:
     /// the program's run and a suite's pool take the parent's signals themselves (D103), and
     /// both refuse while this is held (`SignalError::AlreadyHeld`).
     #[cfg(unix)]
     pub(crate) signals: Option<bstd::procs::Asked>,
+}
+
+/// Folds [`crate::names::UnsafePolicy`] into `CrateScope`, `BodyCheck`, and `Lint` tool identities
+/// (Rule 21) so certificates (`certifies_under(&tools)`) and task keys never collide across
+/// `--allow-unsafe` toggles, while leaving [`crate::names::UnsafePolicy::Allow`] unchanged.
+fn tools_with_unsafe_policy(
+    mut tools: blaze_engine::Tools,
+    policy: crate::names::UnsafePolicy,
+) -> blaze_engine::Tools {
+    if policy.forbids_non_blessed() {
+        for kind in [Kind::CrateScope, Kind::BodyCheck, Kind::Lint] {
+            let slot = &mut tools.0[kind.index()];
+            let mut h = blaze_ids::Hasher::new("blaze-cli unsafe policy tool tag 1");
+            h.update(&slot.0.0).update(&[policy.tag()]);
+            *slot = blaze_drive::Tool(h.finish());
+        }
+    }
+    tools
 }
 
 /// The edge of the command (`flags` parsed by its caller, `frame` the request's), then `then`.
@@ -866,20 +890,51 @@ fn edge_at<'l, R>(
     // layout whole (every member's manifest); the SDK is xcrun's, a process started, wherever
     // SDKROOT is unset.
     phases.mark_cx(cx, "open checkout: the origin named", frame);
-    // Single-file `.rs` script (`blaze run script.rs`, `blaze check script.rs`, `blaze test script.rs`),
+    // Remote GitHub repo (`github:owner/repo[@rev]` / `https://github.com/owner/repo[@rev]`),
+    // single-file `.rs` script (`blaze run script.rs`, `blaze check script.rs`, `blaze test script.rs`),
     // or a directory/workspace checkout walking up to its workspace root (run_package.rs `locate`, R3).
-    let located = match located_override {
-        Some(located) => located,
+    let (located, is_remote) = match located_override {
+        Some(located) => (located, false),
         None => match flags.dir {
+            Some(raw) if why.is_none() && blaze_fetch::github::is_remote_spec(raw) => {
+                let located = crate::remote_checkout::prepare(
+                    cx,
+                    fs,
+                    var("HOME")?,
+                    var("SSL_CERT_FILE")?,
+                    var("SSL_CERT_DIR")?,
+                    raw,
+                    err,
+                    heap,
+                    frame,
+                )?;
+                (located, true)
+            }
             Some(raw) if why.is_none() && crate::single_file::is_script_arg(raw) => {
-                crate::single_file::prepare(cx, fs, var("HOME")?, raw, frame)?
+                (crate::single_file::prepare(cx, fs, var("HOME")?, raw, frame)?, false)
             }
             _ => {
                 // `why`'s first word is its target, never a checkout: it stands where blaze was started.
                 let checkout = crate::checkout::checkout(if why.is_some() { None } else { flags.dir }, frame)?;
-                crate::run_package::locate(cx, fs, &checkout, frame)?
+                (crate::run_package::locate(cx, fs, &checkout, frame)?, false)
             }
         },
+    };
+    let mut spec_allow_unsafe = false;
+    if !flags.grants_specs.is_empty() {
+        let spec_erased = blaze_own::Erased::new(frame);
+        for spec_raw in flags.grants_specs.iter() {
+            let spec = crate::grant_spec::load_grants_spec(spec_raw, spec_erased.handle())
+                .map_err(CliError::GrantSpec)?;
+            if spec.allow_unsafe {
+                spec_allow_unsafe = true;
+            }
+        }
+    }
+    let unsafe_policy = if is_remote && !(flags.allow_unsafe || spec_allow_unsafe) {
+        crate::names::UnsafePolicy::ForbidNonBlessed
+    } else {
+        crate::names::UnsafePolicy::Allow
     };
     phases.mark_cx(cx, "open checkout: the workspace's root (run_package.rs `locate`: one manifest at a `[workspace]` root, else the layout whole)", frame);
     let (checkout_at, member): (&str, &str) = (located.at, located.member);
@@ -887,7 +942,10 @@ fn edge_at<'l, R>(
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
     let workers = flags.workers.unwrap_or(NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN));
     let producers = crate::producers::table(host.build_id()?.as_bytes());
-    let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
+    let tools = tools_with_unsafe_policy(
+        crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
+        unsafe_policy,
+    );
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
     let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
@@ -1031,7 +1089,7 @@ fn edge_at<'l, R>(
     };
     // `requests` is `&'static` (the handlers' one board), so the guard moves into the edge.
     let edge = Edge {
-        root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member,
+        root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member, is_remote, unsafe_policy,
         #[cfg(unix)]
         signals: asked,
     };
@@ -1093,6 +1151,8 @@ pub(crate) struct Standing<'r, 'm> {
     /// runners (`RunProcs`) so `run`/`test`/`export` reuse the exact probe/pin snapshot that
     /// keyed and produced the `MacroModule` records.
     probes: &'r crate::scripts::SharedCommandProbes,
+    /// True when the checkout came from a remote GitHub repo (`remote_checkout.rs`).
+    pub(crate) is_remote: bool,
 }
 
 /// Borrowed lazy macOS SDK handle handed to start-time proc-macro runners (`RunProcs`) so
@@ -2751,6 +2811,7 @@ pub(crate) fn open_pinned_standing<R>(
         linux_sysroot_resolver: &linux_sysroot_resolver,
         home_dir: Some(opened.home.dir()),
         probes: &command_probes,
+        is_remote: false,
     };
     let started = start(standing, phases, rng);
     if let Some((name, why)) = refused.get() {
@@ -3041,9 +3102,9 @@ fn check_and_open<R>(
     let request = request_frame()?;
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, None, &request, |edge, phases| {
         #[cfg(unix)]
-        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, signals, .. } = edge;
+        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, signals, .. } = edge;
         #[cfg(not(unix))]
-        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, .. } = edge;
+        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
         let mut fixes_applied: u32 = 0;
         let mut files_fixed: u32 = 0;
         // One store open shared across pre-check warm selection, `check_live`, and `Standing`
@@ -3101,7 +3162,7 @@ fn check_and_open<R>(
                     let mut first = print::Shown::new(caps, blaze_report::frame::plain::View::Agent, shown_root, frame);
                     first.quiet = true;
                     first.output_only = false;
-                    let _ = check_live(cx, fs, host, rng, args, net, root, opts(), &mut first, phases, out, err, None, Some(&lazy_sdk), None, Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
+                    let _ = check_live(cx, fs, host, rng, args, net, root, opts(), unsafe_policy, &mut first, phases, out, err, None, Some(&lazy_sdk), None, Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
                     if first.listed.iter().any(|l| l.fix.is_some())
                         && let Ok(applied) = crate::fix::apply(cx, root, &crate::fix::Atomic, &first.listed, &["all"], frame)?
                     {
@@ -3119,7 +3180,7 @@ fn check_and_open<R>(
         opts.scope = check_scope;
         let toolchain = opts.toolchain;
         let command_probes = crate::scripts::SharedCommandProbes::new();
-        let checked = check_live(cx, fs, host, rng, args, net, root, opts, &mut shown, phases, out, err, live, Some(&lazy_sdk), Some(&command_probes), Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
+        let checked = check_live(cx, fs, host, rng, args, net, root, opts, unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), Some(&command_probes), Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
         // The check has answered: its signals go back before the start, which takes the
         // parent's own (D103: run_loop.rs `Held::hold`; a suite's pool, test_drive.rs
         // `Signals`, once for the suite). Held into the start, the first run is refused.
@@ -3234,6 +3295,7 @@ fn check_and_open<R>(
                     linux_sysroot_resolver: &linux_sysroot_resolver,
                     home_dir: Some(opened.home.dir()),
                     probes: &command_probes,
+                    is_remote,
                 })
             }
             _ => None,
@@ -3528,7 +3590,7 @@ pub(crate) fn check<'f>(
     out: &Out,
     err: &Out,
 ) -> Result<Checked, CliError> {
-    check_live(cx, fs, host, rng, args, net, root, opts, shown, phases, out, err, None, None, None, None, crate::store::StoreTeardown::Drop)
+    check_live(cx, fs, host, rng, args, net, root, opts, crate::names::UnsafePolicy::Allow, shown, phases, out, err, None, None, None, None, crate::store::StoreTeardown::Drop)
 }
 
 /// The stored answer the live root `root` names, found unreadable at its OPEN (`why`): a hole
@@ -3768,6 +3830,7 @@ fn check_live<'f, 's: 'f>(
     net: Option<&bstd::net::Net>,
     root: &Dir<ReadWrite>,
     opts: Opts<'f>,
+    unsafe_policy: crate::names::UnsafePolicy,
     shown: &mut print::Shown<'f>,
     phases: &mut Phases,
     out: &Out,
@@ -3826,6 +3889,7 @@ fn check_live<'f, 's: 'f>(
                             net,
                             root,
                             &opts,
+                            unsafe_policy,
                             recovery,
                             prior,
                             &mut used_pointer,
@@ -3854,6 +3918,7 @@ fn check_live<'f, 's: 'f>(
                         net,
                         root,
                         &opts,
+                        unsafe_policy,
                         recovery,
                         prior,
                         &mut used_pointer,
@@ -4014,6 +4079,7 @@ fn checking<'f, 's: 'f>(
     net: Option<&bstd::net::Net>,
     root: &Dir<ReadWrite>,
     opts: &Opts<'f>,
+    unsafe_policy: crate::names::UnsafePolicy,
     recovery: StoredRecovery,
     prior_unreadable: Option<crate::engine_answer::Unreadable>,
     used_pointer: &mut Option<(blaze_drive::Key, bool)>,
@@ -4332,7 +4398,8 @@ fn checking<'f, 's: 'f>(
     // before it (as it was until 2026-11-20), an edit of the root manifest between the two was
     // linted under its old rules and saved under a place after the edit, a stale answer no
     // later request would enter. The end state is a type: only a `Checkout<Journaled>` reads.
-    let linting = crate::lints::of_root(cx, root, frame)?;
+    let mut linting = crate::lints::of_root(cx, root, frame)?;
+    linting.rules = crate::engine_lints::rules_with_unsafe_policy(linting.rules, unsafe_policy);
     shown.lints = linting.step;
     let answer_places = pointer.as_ref().map_or(crate::journal_sweep::Stored::NONE, |pointer| pointer.journal);
     let mut journal_counts = crate::journal_checkpoint::Counts::of(answer_places, &chosen, now_places.stored());
@@ -4858,6 +4925,7 @@ fn checking<'f, 's: 'f>(
         heap.shared(),
     );
     let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
+    bodies.set_unsafe_policy(unsafe_policy);
     bodies.set_pack_outlines(blaze_own::Share::share(&pack_outlines));
     bodies.grains_from(grains_record, last_serial);
     bodies.members_from(members_record, last_serial);
@@ -4951,6 +5019,8 @@ fn checking<'f, 's: 'f>(
                     return Ok(Err(ReadyRefused::Kind { name: stale_module }));
                 }
             }
+            let mut names = names;
+            names.set_unsafe_policy(unsafe_policy);
             let names = Some(NamesStage::new(names, frame));
             let graph = Some(graph);
             let plan_list = names.as_ref().and_then(|stage| stage.names.as_ref()).map(|world| world.list());
@@ -4973,6 +5043,13 @@ fn checking<'f, 's: 'f>(
             let mut planned: SVec<'_, Planned> = SVec::new_in(alloc);
             planned.extend(given_planned.iter().map(|(one, _, _)| *one));
             crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), &linting.rules, reach, alloc, &mut planned);
+            if unsafe_policy.forbids_non_blessed() {
+                for one in planned.iter_mut() {
+                    if one.name.kind == Kind::BodyCheck {
+                        one.source = crate::engine_bodies::source_with_unsafe_policy(one.source, unsafe_policy);
+                    }
+                }
+            }
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -5240,7 +5317,10 @@ fn checking<'f, 's: 'f>(
                 sweep::opened(slot, *probed, &mut rows);
             }
             phases.mark_cx(cx, "plan (files found and outlined)", frame);
-            let names = discovered.names.take().map(|world| NamesStage::new(world, frame));
+            let names = discovered.names.take().map(|mut world| {
+                world.set_unsafe_policy(unsafe_policy);
+                NamesStage::new(world, frame)
+            });
             for one in discovered.published.iter() {
                 planned.push(Planned { name: one.name, phase: Phase::new(Stage::Units, one.wave), source: one.source, file: one.name });
             }
@@ -5355,6 +5435,13 @@ fn checking<'f, 's: 'f>(
                 }
             }
             crate::engine_ready_edit::file_tasks(&outlined, &skipped.files, &skipped.external, names.is_some(), &linting.rules, reach, alloc, &mut planned);
+            if unsafe_policy.forbids_non_blessed() {
+                for one in planned.iter_mut() {
+                    if one.name.kind == Kind::BodyCheck {
+                        one.source = crate::engine_bodies::source_with_unsafe_policy(one.source, unsafe_policy);
+                    }
+                }
+            }
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -5744,6 +5831,7 @@ fn checking<'f, 's: 'f>(
         stamps,
         plants: OutlinePlants::now(Some(linting.rules)),
         found: &found_places,
+        unsafe_policy,
     };
     let jobs = if scripts.in_plan() && let Driving::Phases(engine, _) = &driving && [Stage::Units, Stage::Outlines, Stage::Scripts].into_iter().any(|stage| engine.has_pending_stage(stage)) {
         Some(Frame::with_reserve(frame.reserved(), bstd::mem::Tag::Other)
@@ -5756,7 +5844,7 @@ fn checking<'f, 's: 'f>(
     let scope = cx.scope();
     let mut pipeline = crate::engine_scripts::Pipeline::new(&scope, job_frame, job_alloc.handle(), &handles);
     // What the names say of the found files, set once by the drive ([`serve_found`]).
-    let serving = ServeFound { rules: linting.rules, skipped: &skipped.files, external: &skipped.external, places: &file_places, served: core::cell::OnceCell::new() };
+    let serving = ServeFound { rules: linting.rules, unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, served: core::cell::OnceCell::new() };
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
@@ -7011,6 +7099,8 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
 struct ServeFound<'d, 'r> {
     /// The lint rules a file's plan names (engine_ready_edit.rs `file_tasks`).
     rules: blaze_lint::RuleSet,
+    /// Policy governing `unsafe` blocks/items in dynamically found `BodyCheck` tasks (Rule 21).
+    unsafe_policy: crate::names::UnsafePolicy,
     /// The files of skipped targets only, sorted (their bodies are not planned).
     skipped: &'d [Name],
     /// The files of non-member checkout path packages only, sorted (outlined for `CrateScope`,
@@ -7542,6 +7632,13 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     }
     let mut plan_now: SVec<'r, Planned> = SVec::new_in(alloc);
     crate::engine_ready_edit::file_tasks(&merged, &skipped_now, &external_now, true, &serve.rules, reach, alloc, &mut plan_now);
+    if serve.unsafe_policy.forbids_non_blessed() {
+        for one in plan_now.iter_mut() {
+            if one.name.kind == Kind::BodyCheck {
+                one.source = crate::engine_bodies::source_with_unsafe_policy(one.source, serve.unsafe_policy);
+            }
+        }
+    }
     if rq.scoped.is_some() && !skipped_now.is_empty() {
         plan_now.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped_now.binary_search(&one.file).is_ok()));
     }

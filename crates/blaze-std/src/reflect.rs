@@ -127,6 +127,66 @@ pub const fn variant_name<T: ?Sized>(index: usize) -> &'static str {
     }
 }
 
+/// Compiler-backed intrinsic wrapper returning the declared name of field `field` of variant
+/// `variant` of `T` (with any `r#` prefix stripped; decimal index for tuple fields), or `""` if
+/// out of range or `T` has no fields.
+pub const fn blaze_field_name<T: ?Sized>(variant: usize, field: usize) -> &'static str {
+    #[cfg(blaze)]
+    {
+        extended::blaze_field_name::<T>(variant, field)
+    }
+    #[cfg(not(blaze))]
+    {
+        let _ = (variant, field);
+        ""
+    }
+}
+
+/// Compiler-backed intrinsic wrapper returning the deterministic 32-byte BLAKE3 structural schema
+/// hash of persistable ground type `T`.
+pub const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
+    #[cfg(blaze)]
+    {
+        extended::blaze_type_schema_hash::<T>()
+    }
+    #[cfg(not(blaze))]
+    {
+        [0u8; 32]
+    }
+}
+
+/// Compiler-backed intrinsic wrapper returning the deterministic 32-byte code identity of
+/// concrete function item or closure type `F` (refuses `fn` pointers at compile time).
+pub const fn blaze_code_id<F: ?Sized>() -> [u8; 32] {
+    #[cfg(blaze)]
+    {
+        extended::blaze_code_id::<F>()
+    }
+    #[cfg(not(blaze))]
+    {
+        [0u8; 32]
+    }
+}
+
+/// Returns the declared name of field `field` of variant `variant` of type `T` (with any `r#`
+/// prefix stripped; decimal index for tuple fields), or `""` if out of range or `T` has no
+/// fields.
+pub const fn field_name<T: 'static>(variant: usize, field: usize) -> &'static str {
+    blaze_field_name::<T>(variant, field)
+}
+
+/// Returns the deterministic 32-byte BLAKE3 structural schema hash of persistable type `T`.
+pub const fn type_schema_hash<T: 'static>() -> [u8; 32] {
+    blaze_type_schema_hash::<T>()
+}
+
+/// Returns the deterministic 32-byte code identity of concrete function item or closure `F`.
+///
+/// Passing a `fn` pointer is refused at compile time.
+pub const fn code_id_of<F: Copy>(_: F) -> [u8; 32] {
+    blaze_code_id::<F>()
+}
+
 #[inline(always)]
 const fn is_ascii_upper(b: u8) -> bool {
     b >= b'A' && b <= b'Z'

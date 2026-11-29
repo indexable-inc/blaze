@@ -41,12 +41,19 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(parent).map_err(fs_err(FsOp::CreateDir, parent))?;
     }
     let tmp = path.with_extension("tmp.bgit");
+    let mut committed = false;
+    defer {
+        if !committed {
+            _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+        }
+    }
     {
         let mut f = fs::File::create(&tmp).map_err(fs_err(FsOp::WriteTemp, &tmp))?;
         f.write_all(bytes).map_err(fs_err(FsOp::WriteTemp, &tmp))?;
         f.sync_all().map_err(fs_err(FsOp::SyncTemp, &tmp))?;
     }
     fs::rename(&tmp, path).map_err(fs_err(FsOp::RenameIntoPlace, path))?;
+    committed = true;
     Ok(())
 }
 
@@ -870,8 +877,15 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
             .map_err(git_err(GitOp::EncodeLooseObject(oid)))?;
         fs::create_dir_all(&dir).map_err(fs_err(FsOp::CreateDir, &dir))?;
         let tmp = dir.join(format!("tmp_bgit_{}", &hex_str[2..]));
+        let mut committed = false;
+        defer {
+            if !committed {
+                _ = remove_file_if_present(&tmp, FsOp::RemoveFile);
+            }
+        }
         fs::write(&tmp, loose.as_slice()).map_err(fs_err(FsOp::WriteLooseObject, &tmp))?;
         fs::rename(&tmp, &dst).map_err(fs_err(FsOp::RenameLooseObject, &dst))?;
+        committed = true;
     }
     Ok(())
 }
@@ -1881,6 +1895,11 @@ mod tests {
         if root.exists() {
             fs::remove_dir_all(&root).unwrap();
         }
+        defer {
+            if root.exists() {
+                _ = fs::remove_dir_all(&root);
+            }
+        }
         fs::create_dir_all(root.join(".git/refs")).unwrap();
         fs::write(root.join(".git/refs/heads"), b"planted").unwrap();
         let ref_path = root.join(".git/refs/heads/main");
@@ -1899,6 +1918,5 @@ mod tests {
 
         // An absent ref (and absent packed-refs) is the normal case for a delete, not an error.
         delete_ref_in_git(&root, "refs/tags/never-existed").unwrap();
-        fs::remove_dir_all(&root).unwrap();
     }
 }

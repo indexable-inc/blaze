@@ -161,22 +161,23 @@ mod tests {
         let rules = crate::lints::Lints::NONE.rules;
         let one = tools(&crate::producers::table(b"one build"), rules);
         let other = tools(&crate::producers::table(b"another build"), rules);
+        let decoupled = |k: Kind| !matches!(row_of(k), Row::Whole);
         for kind in Kind::ALL {
-            if kind == Kind::Code {
-                assert_eq!(one[kind.index()], other[kind.index()], "Kind::Code stays stable across LC_UUID-only rebuilds");
+            if decoupled(kind) {
+                assert_eq!(one[kind.index()], other[kind.index()], "{kind:?} stays stable across LC_UUID-only rebuilds");
             } else {
                 assert_ne!(one[kind.index()], other[kind.index()], "{kind:?} keeps its tool across builds");
             }
         }
         let (new_one, new_other) = (crate::engine_store::tools(&one), crate::engine_store::tools(&other));
         for kind in Kind::ALL {
-            if kind == Kind::Code {
-                assert_eq!(new_one.0[kind.index()], new_other.0[kind.index()], "Kind::Code engine tool stays stable across LC_UUID-only rebuilds");
+            if decoupled(kind) {
+                assert_eq!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool stays stable across LC_UUID-only rebuilds");
             } else {
                 assert_ne!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} keeps its engine tool across builds");
             }
         }
         assert_eq!(tools(&crate::producers::table(b"one build"), rules), one, "the control: one build, one table");
-        std::println!("home: another build moves all non-CodeBuilder kinds' tools and keeps CodeBuilder stable");
+        std::println!("home: another build moves Row::Whole kinds' tools and keeps all 5 decoupled producer rows stable");
     }
 }

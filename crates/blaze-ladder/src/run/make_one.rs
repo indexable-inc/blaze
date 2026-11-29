@@ -3315,6 +3315,8 @@ fn build_lir_phase<'f, P: FrontEnd>(
                 blaze_build::build_closure(view, done, of.ordinal, which, &program.sig(i), &mut subst, &adts, g)
             } else if Some(function.key) == program.fn_lang(FnLang::DropInPlace) {
                 blaze_build::build_drop_glue(view, done, &program.sig(i), &mut subst, &adts, g)
+            } else if blaze_build::has_do_exprs(view) {
+                build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
                 blaze_build::build(view, done, &program.sig(i), &mut subst, &adts, g)
             }
@@ -3327,6 +3329,115 @@ fn build_lir_phase<'f, P: FrontEnd>(
         work.times.build += c.now().saturating_sub(from);
     }
     Ok(Phase1::Built(BuiltPhase { own, from_coroutine }))
+}
+
+/// Parses a decimal `u32` literal (allowing `_` separators) with zero allocation.
+fn parse_u32_lit(s: &str) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut any = false;
+    for b in s.trim().bytes() {
+        match b {
+            b'0'..=b'9' => {
+                any = true;
+                val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+            }
+            b'_' => {}
+            _ => return None,
+        }
+    }
+    any.then_some(val)
+}
+
+/// Extracts an optional `#[blaze::max_state_bytes(N)]` ceiling from a function item's leading
+/// outer attributes (before its body `{`). Defaults to [`blaze_lir::coroutine_machine::MachineBudget::UNBOUNDED`].
+fn parse_max_state_bytes_budget(text: &str) -> blaze_lir::coroutine_machine::MachineBudget {
+    let header = text.split('{').next().unwrap_or(text);
+    let needle = "max_state_bytes";
+    let mut rest = header;
+    while let Some(pos) = rest.find(needle) {
+        let before = &rest[..pos];
+        let after = &rest[pos + needle.len()..];
+        if let Some(before_colon) = before.trim_end().strip_suffix("::")
+            && before_colon.trim_end().ends_with("blaze")
+            && let Some(inside) = after.trim_start().strip_prefix('(')
+            && let Some(close) = inside.find(')')
+            && let Some(n) = parse_u32_lit(&inside[..close])
+        {
+            return blaze_lir::coroutine_machine::MachineBudget::max_bytes(n);
+        }
+        rest = after;
+    }
+    blaze_lir::coroutine_machine::MachineBudget::UNBOUNDED
+}
+
+/// Lowers a `.do` workflow function (`blaze_build::has_do_exprs(view)`) through
+/// [`blaze_build::split_do_machine_body_bounded`] into a verified zero-`Pin` machine `step`
+/// entry (`(state: ptr, answer: ptr, out: ptr) -> (DO_STATUS_ASK | DO_STATUS_DONE, point)`),
+/// verifying both `step` and `on_cancel` plus `zero_pin_proven` before handing the built LIR to
+/// Phase 2 emission.
+fn build_do_machine_instance<'a>(
+    view: &blaze_typeck::BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &blaze_typeck::FnSig<'_>,
+    text: &str,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: Alloc<'a>,
+) -> Result<blaze_build::Built<Alloc<'a>>, BuildError> {
+    let budget = parse_max_state_bytes_budget(text);
+    let split = blaze_build::split_do_machine_body_bounded(
+        view,
+        checked,
+        sig,
+        subst,
+        adts,
+        0,
+        budget,
+        alloc,
+    )
+    .map_err(|err| match err {
+        blaze_build::DoMachineError::Build(e) => e,
+        blaze_build::DoMachineError::Machine(blaze_lir::coroutine_machine::MachineError::Inner(ce)) => {
+            BuildError::Coroutine(ce)
+        }
+        blaze_build::DoMachineError::Machine(
+            blaze_lir::coroutine_machine::MachineError::LocalSlotAddrAcrossSuspend { .. },
+        ) => BuildError::Malformed {
+            what: "a `.do` machine body keeps a local slot address live across a suspension point (violates zero-Pin Machine ABI)",
+        },
+        blaze_build::DoMachineError::Machine(
+            blaze_lir::coroutine_machine::MachineError::StateSizeExceeded { .. },
+        ) => BuildError::Malformed {
+            what: "a `.do` machine's suspended state exceeds its `#[blaze::max_state_bytes]` budget",
+        },
+        blaze_build::DoMachineError::Machine(
+            blaze_lir::coroutine_machine::MachineError::UnreachableResume { .. },
+        ) => BuildError::Malformed {
+            what: "a `.do` machine suspend point has an unreachable resume block",
+        },
+    })?;
+    if !split.graph.zero_pin_proven {
+        return Err(BuildError::Malformed {
+            what: "a `.do` machine split did not prove the zero-Pin relocation invariant",
+        });
+    }
+    let _on_cancel = blaze_lir::VerifiedFunc::new(split.on_cancel).map_err(BuildError::Verify)?;
+    let func = blaze_lir::VerifiedFunc::new(split.step).map_err(BuildError::Verify)?;
+    if !func.view().refs.is_empty() {
+        return Err(BuildError::Unsupported {
+            expr: view.root,
+            what: "a `.do` machine body with external function/static references in `make_one`",
+        });
+    }
+    Ok(blaze_build::Built {
+        func,
+        refs: std::vec::Vec::new_in(alloc),
+        statics: std::vec::Vec::new_in(alloc),
+        thread_locals: std::vec::Vec::new_in(alloc),
+        vtables: std::vec::Vec::new_in(alloc),
+        traps: std::vec::Vec::new_in(alloc),
+        copy_insts: 0,
+    })
 }
 
 /// Phase 2 of making one instance: resolves all call references and vtable datums over the
@@ -7719,5 +7830,139 @@ fn main() -> i32 {
             ptr_entry_c.as_slice(),
             "poly_usage cache hit must produce byte-identical entry to cache miss (Rule 25)"
         );
+    }
+
+    #[test]
+    fn make_one_routes_do_expr_body_through_split_do_machine_body_bounded() {
+        use crate::front2::program::lazy::LazyProgram;
+        use crate::front2::world_items::checker_of;
+        use crate::symbols::encode_instance;
+        use blaze_emit::{Isa, Os};
+        use blaze_scope::names::{self, Written};
+        use blaze_surface::{Namespace, PathKind};
+        use blaze_typeck::{List, PortableTys};
+
+        const SRC: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+impl Copy for u64 {}
+
+#[lang = "blaze_request"]
+trait Request {
+    type Answer;
+}
+
+struct Ping(u64);
+impl Copy for Ping {}
+
+impl Request for Ping {
+    type Answer = u64;
+}
+
+fn workflow(req: Ping) -> u64 {
+    let a = req.do;
+    let b = req.do;
+    a + b
+}
+
+#[blaze::max_state_bytes(1)]
+fn over_budget(req: Ping) -> u64 {
+    let a = req.do;
+    let b = req.do;
+    a + b
+}
+
+fn main() -> i32 {
+    0
+}
+"#;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let files = [SourceFile { path: "src/main.rs", text: SRC }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront {
+            package: "do_make_one",
+            edition: "blaze-2026.11",
+            shelf: None,
+            overflow: OverflowChecks::Off,
+        };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Abort)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let value_key = |name: &'static str| {
+            let segments: &[&str] = &[name];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc)
+                .unwrap_or_else(|e| panic!("`{name}`: {e:?}"));
+            checker_of(found.whole(1).unwrap_or_else(|| panic!("`{name}` whole")).key)
+        };
+        let main_key = value_key("main");
+        let wf_key = value_key("workflow");
+        let over_key = value_key("over_budget");
+
+        let ground = PortableTys::new_in(alloc);
+        let mut wf_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(wf_key, List::EMPTY, ground.view(), alloc, &mut wf_name).expect("wf name");
+        let mut over_name = blaze_own::Vec::new_in(alloc);
+        encode_instance(over_key, List::EMPTY, ground.view(), alloc, &mut over_name).expect("over name");
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc).expect("lazy");
+        let isa = Isa { lse: true, os: Os::MacOs };
+        let mut state = MakerState::new(
+            &lazy,
+            main_key,
+            isa,
+            OverflowChecks::Off,
+            blaze_build::UbChecks::Off,
+            blaze_build::Panic::Abort,
+            alloc,
+        )
+        .expect("state");
+        let mut typing = SecondCheck;
+        let mut checks = CheckCount::default();
+
+        // 1. Unbounded `.do` workflow builds and emits a valid machine-code entry through `make_one`.
+        let mut wf_entry = blaze_own::Vec::new_in(alloc);
+        make_instance(
+            &mut lazy,
+            &mut typing,
+            &mut state,
+            &mut checks,
+            wf_key,
+            wf_name.as_slice(),
+            &mut wf_entry,
+        )
+        .unwrap_or_else(|e| panic!("workflow `.do` make_instance failed: {e}"));
+        let view = EntryView::read(wf_entry.as_slice()).expect("emitted `.do` entry must decode");
+        assert!(!view.record.code().is_empty(), "emitted `.do` machine entry must contain code bytes");
+
+        // 2. `#[blaze::max_state_bytes(1)]` on `over_budget` is enforced via `split_do_machine_body_bounded`.
+        let mut over_entry = blaze_own::Vec::new_in(alloc);
+        let err = make_instance(
+            &mut lazy,
+            &mut typing,
+            &mut state,
+            &mut checks,
+            over_key,
+            over_name.as_slice(),
+            &mut over_entry,
+        )
+        .expect_err("over_budget `.do` workflow must fail `#[blaze::max_state_bytes(1)]`");
+        match err {
+            RunError::Build { error: BuildError::Malformed { what }, .. } => {
+                assert!(what.contains("max_state_bytes"), "expected max_state_bytes refusal, got: {what}");
+            }
+            other => panic!("expected max_state_bytes BuildError::Malformed, got: {other:?}"),
+        }
     }
 }

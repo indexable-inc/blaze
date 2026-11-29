@@ -76,6 +76,7 @@ const CHECK_FLAGS: &[ArgSpec] = &[
     flag_value("view", "view", None, "person|agent|json", "Diagnostic output format", false),
     flag_rest("fix", "fix", "[selector...]", "Apply fixes (id, code, path, or all)", false),
     flag_bool("each", "each", None, "Report each body individually", false),
+    flag_bool("allow-unsafe", "allow-unsafe", None, "Allow `unsafe` code without failing capability checks", false),
     flag_bool("verbose", "verbose", Some('v'), "Print verbose diagnostic notes (including cfg-excluded files)", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
     flag_value("status-every", "status-every", None, "<secs>", "Emit periodic progress lines", false),
@@ -90,8 +91,12 @@ const CHECK_FLAGS: &[ArgSpec] = &[
 const BUILD_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Package to build", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to build", false),
-    flag_bool("release", "release", Some('r'), "Build a standalone AOT PGO-optimized release binary", false),
-    flag_bool("standalone", "standalone", None, "Build a standalone AOT binary instead of JIT-on-call", false),
+    flag_bool("jit", "jit", None, "Build a fast JIT-on-call executable (recommended)", false),
+    flag_bool("aot", "aot", None, "Build a standalone AOT native executable (no blaze runtime needed)", false),
+    flag_bool("release", "release", Some('r'), "Deprecated: pass `--jit` (default/fastest) or `--aot` (standalone AOT)", false),
+    flag_bool("allow-unsafe", "allow-unsafe", None, "Allow `unsafe` code in the built program", false),
+    flag_multi("grants", "grants", None, "<spec>", "Capability grants policy (inline `{...}`, `@file.json`, or `@-`)", false),
+    flag_multi("grant", "grant", None, "<spec>", "Grant a capability shorthand (e.g. `all`, `net`, `fs=ro:.`, `time`)", false),
     flag_value("target", "target", None, "<triple>", "Build target triple (native)", false),
     flag_value("output", "output", Some('o'), "<path>", "Destination executable path", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
@@ -116,7 +121,9 @@ const RUN_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Package to run", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to run", false),
     flag_bool("quiet", "quiet", Some('q'), "Do not print status lines", false),
-    flag_multi("grant", "grant", None, "<k=v>", "Grant an environment/host capability", false),
+    flag_bool("allow-unsafe", "allow-unsafe", None, "Allow `unsafe` code in the run program", false),
+    flag_multi("grants", "grants", None, "<spec>", "Capability grants policy (inline `{...}`, `@file.json`, or `@-`)", false),
+    flag_multi("grant", "grant", None, "<spec>", "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)", false),
     flag_bool("open", "open", None, "Open Explore viewer in browser", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
     flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),
@@ -135,10 +142,12 @@ const RUN_FLAGS: &[ArgSpec] = &[
 const TEST_FLAGS: &[ArgSpec] = &[
     flag_multi("package", "package", Some('p'), "<name>", "Package to test", false),
     flag_value("bin", "bin", None, "<name>", "Binary target to test", false),
+    flag_bool("allow-unsafe", "allow-unsafe", None, "Allow `unsafe` code in tests", false),
+    flag_multi("grants", "grants", None, "<spec>", "Capability grants policy (inline `{...}`, `@file.json`, or `@-`)", false),
+    flag_multi("grant", "grant", None, "<spec>", "Grant a capability (`all`, `net`, `fs=ro:.`, or `<param>=whole`)", false),
     flag_value("workers", "workers", None, "<N>", "Maximum concurrent workers", false),
     flag_bool("stats", "stats", None, "Print telemetry summary at exit", false),
     flag_bool("verbose", "verbose", Some('v'), "Print verbose diagnostic notes (including cfg-excluded files)", false),
-    flag_multi("grant", "grant", None, "<k=v>", "Grant an environment/host capability", true),
     flag_value("color", "color", None, "auto|always|never", "Colorize diagnostics", true),
     flag_value("view", "view", None, "person|agent|json", "Diagnostic output format", true),
     flag_bool("each", "each", None, "Report each body individually", true),
@@ -237,7 +246,7 @@ const COMMANDS: &[CommandSpec] = &[
         name: "build",
         aliases: &[],
         hidden: false,
-        about: "Build a JIT-on-call executable (or standalone AOT with --release / --standalone)",
+        about: "Build an executable (`--jit` for fast JIT-on-call, or `--aot` for standalone AOT)",
         usage_args: "[dir] [options]",
         flags: BUILD_FLAGS,
         accepts_passthrough: false,
@@ -408,7 +417,7 @@ const COMMANDS: &[CommandSpec] = &[
 
 const EXAMPLES: &[&str] = &[
     "blaze check",
-    "blaze build -p app -o ./app",
+    "blaze build --jit -p app -o ./app",
     "blaze run -- --arg",
     "blaze test",
 ];
@@ -428,3 +437,83 @@ pub const BLAZE_APP: AppSpec = AppSpec {
     examples: EXAMPLES,
     renamed: RENAMED,
 };
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::{String, Vec};
+
+    use super::BLAZE_APP;
+    use crate::app::{ParseError, ParseOutcome, parse_argv, render_help};
+
+    #[test]
+    fn build_requires_jit_or_aot_flags_and_removes_standalone() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Command(jit)) = parse_argv(
+            &BLAZE_APP,
+            &["blaze", "build", "--jit", "--allow-unsafe", "--grants", "{\"net\":true}", "--grant", "fs=ro:.", "-o", "./app"],
+            alloc,
+        ) else {
+            panic!("expected Command for build --jit");
+        };
+        assert!(jit.has("jit"));
+        assert!(!jit.has("aot"));
+        assert!(jit.has("allow-unsafe"));
+        assert_eq!(jit.last_value("grants"), Some("{\"net\":true}"));
+        assert_eq!(jit.last_value("grant"), Some("fs=ro:."));
+        assert_eq!(jit.last_value("output"), Some("./app"));
+
+        let Ok(ParseOutcome::Command(aot)) = parse_argv(
+            &BLAZE_APP,
+            &["blaze", "build", "--aot", "-r", "-o", "./app"],
+            alloc,
+        ) else {
+            panic!("expected Command for build --aot -r");
+        };
+        assert!(aot.has("aot"));
+        assert!(aot.has("release"));
+
+        assert_eq!(
+            parse_argv(&BLAZE_APP, &["blaze", "build", "--standalone", "-o", "./app"], alloc),
+            Err(ParseError::UnknownFlag { command: "build", flag: "--standalone" })
+        );
+
+        let mut help = String::new_in(alloc);
+        render_help(&BLAZE_APP, Some("build"), &mut help).expect("render build help");
+        assert!(help.as_str().contains("--jit"));
+        assert!(help.as_str().contains("--aot"));
+        assert!(help.as_str().contains("--allow-unsafe"));
+        assert!(help.as_str().contains("--grants <spec>"));
+        assert!(help.as_str().contains("--grant <spec>"));
+        assert!(!help.as_str().contains("--standalone"));
+    }
+
+    #[test]
+    fn check_run_and_test_accept_grants_and_allow_unsafe() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Command(checked)) =
+            parse_argv(&BLAZE_APP, &["blaze", "check", "--allow-unsafe"], alloc)
+        else {
+            panic!("expected Command for check --allow-unsafe");
+        };
+        assert!(checked.has("allow-unsafe"));
+
+        for sub in ["run", "test"] {
+            let Ok(ParseOutcome::Command(parsed)) = parse_argv(
+                &BLAZE_APP,
+                &["blaze", sub, "--allow-unsafe", "--grants", "@policy.json", "--grants", "@-", "--grant", "all", "--grant", "time"],
+                alloc,
+            ) else {
+                panic!("expected Command for {sub}");
+            };
+            assert!(parsed.has("allow-unsafe"));
+            let mut specs = Vec::new_in(alloc);
+            specs.extend(parsed.values("grants"));
+            assert_eq!(specs.as_slice(), &["@policy.json", "@-"]);
+            let mut grants = Vec::new_in(alloc);
+            grants.extend(parsed.values("grant"));
+            assert_eq!(grants.as_slice(), &["all", "time"]);
+        }
+    }
+}

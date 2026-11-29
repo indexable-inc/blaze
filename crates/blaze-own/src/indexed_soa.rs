@@ -54,7 +54,7 @@ use core::{
 };
 
 use crate::{
-    BitCol, FrameVec, LenIdx, Soa, UnmanagedVec, Vec,
+    BitCol, FrameVecIdx, LenIdx, Soa, UnmanagedVecIdx, Vec,
     blaze_int::Cast,
     soa::{ColumnAt, Columns},
 };
@@ -1244,8 +1244,8 @@ pub fn with_soa_branded_mut<C: Columns, A: Allocator, R>(
 }
 
 /// Uniform binding adapter used by [`with_soa_cols!`] to bind immutable slices, mutable slices,
-/// [`Vec`], [`FrameVec`], [`UnmanagedVec`], arrays, [`Soa`], [`BitCol`], and [`soa!`]-generated
-/// tables without recursive macro dispatch.
+/// [`Vec`], [`FrameVec`](crate::FrameVec), [`UnmanagedVec`](crate::UnmanagedVec), arrays, [`Soa`],
+/// [`BitCol`], and [`soa!`]-generated tables without recursive macro dispatch.
 pub trait BindCol<'id>: Sized {
     /// The resulting branded column handle (`BrandedCol`, `BrandedColMut`, `BrandedSoa`,
     /// `BrandedSoaMut`, `BrandedBitCol`, or `BrandedBitColMut`).
@@ -1342,12 +1342,12 @@ impl<'a, 'id, T, A: Allocator> BindCol<'id> for &'a mut Vec<T, A> {
     }
 }
 
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a FrameVec<'f, T, I> {
+impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a FrameVecIdx<'f, T, I> {
     type Output = BrandedCol<'a, 'id, T>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
-        FrameVec::len(self)
+        FrameVecIdx::len(self)
     }
 
     #[inline(always)]
@@ -1356,12 +1356,12 @@ impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a FrameVec<'f, T, I> {
     }
 }
 
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut FrameVec<'f, T, I> {
+impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut FrameVecIdx<'f, T, I> {
     type Output = BrandedColMut<'a, 'id, T>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
-        FrameVec::len(self)
+        FrameVecIdx::len(self)
     }
 
     #[inline(always)]
@@ -1370,12 +1370,12 @@ impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut FrameVec<'f, T, I> {
     }
 }
 
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a UnmanagedVec<'f, T, I> {
+impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a UnmanagedVecIdx<'f, T, I> {
     type Output = BrandedCol<'a, 'id, T>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
-        UnmanagedVec::len(self)
+        UnmanagedVecIdx::len(self)
     }
 
     #[inline(always)]
@@ -1384,12 +1384,12 @@ impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a UnmanagedVec<'f, T, I> {
     }
 }
 
-impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut UnmanagedVec<'f, T, I> {
+impl<'a, 'f, 'id, T, I: LenIdx> BindCol<'id> for &'a mut UnmanagedVecIdx<'f, T, I> {
     type Output = BrandedColMut<'a, 'id, T>;
 
     #[inline(always)]
     fn col_len(&self) -> usize {
-        UnmanagedVec::len(self)
+        UnmanagedVecIdx::len(self)
     }
 
     #[inline(always)]

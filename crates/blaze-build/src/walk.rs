@@ -60,6 +60,7 @@ mod nounwind;
 mod coroutine_panics;
 mod unwind;
 mod unwind_ladder;
+mod unwind_share;
 mod val_stack;
 mod await_spill;
 mod state_names;
@@ -716,6 +717,8 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     owed: Vec<unwind_ladder::DropStep, A>,
     /// Where a drop call made now goes (walk/unwind_ladder.rs `drop_call`).
     rung: unwind_ladder::Rung,
+    /// Suffix-DAG cleanup sharing cache for unwind landing pads and chains (walk/unwind_share.rs).
+    cleanup_share: unwind_share::CleanupShare<A>,
     /// What the body was given of its caller's place (walk/track_caller.rs).
     track: track_caller::Track,
 }
@@ -1033,6 +1036,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         terminate: None,
         owed: Vec::new_in(alloc),
         rung: unwind_ladder::Rung::Off,
+        cleanup_share: unwind_share::CleanupShare::new_in(alloc),
         track: track_caller::Track::No,
     }
     }
@@ -2449,7 +2453,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `let World { driver, .. } = &mut *world;`): its recorded type is the peeled one, which
     /// is not the value's. Every other pattern's recorded type is `g`: [`Self::bind_value`].
     fn bind_value_of(&mut self, p: PatId, v: V, g: PTy) -> Result<(), BuildError> {
-        if self.peels_refs(p)? && matches!(self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))?, PNode::Ref(..)) {
+        if matches!(v, V::Unsized(..))
+            || (self.peels_refs(p)? && matches!(self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))?, PNode::Ref(..)))
+        {
             return self.bind_irrefutable_at(p, v, g);
         }
         self.bind_value(p, v)
@@ -6869,6 +6875,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     // the initializer as a scrutinee, a local in place (walk/lets.rs
                     // `push_scrutinee`; walk/matches/irrefutable.rs `bind_let_owned`).
                     self.push_scrutinee(init)?;
+                } else if self.is_place_expr(init)? && self.is_unsized_expr(init)? {
+                    // An unsized place (`let Packet { tag, .. } = *p;`): never loaded by value.
+                    self.work.push(Task::Place(init));
                 } else {
                     self.try_let_dest(pat, init)?;
                     self.work.push(Task::Eval(init));
@@ -7073,13 +7082,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         self.work.push(Task::Place(s));
                     }
                     // An unsized scrutinee (`match *w { [a, .., d] => .. }`, `w: Deref<Target =
-                    // [u8]>`, or `*s` of `s: &[u8]`): the Reference, "Match expressions": "A
-                    // match behaves differently depending on whether or not the scrutinee
-                    // expression is a place expression"; an unsized value is never copied, so
-                    // its place (`V::Unsized`, the wide pointer's memory) is what is tested.
-                    _ if self.is_place_expr(scrutinee)?
-                        && matches!(self.node_at(scrutinee, self.adjusted_ty(scrutinee)?)?, PNode::Slice(_) | PNode::Str) =>
-                    {
+                    // [u8]>`, `*s` of `s: &[u8]`, or `*p` of `p: &Packet`): the Reference, "Match
+                    // expressions": "A match behaves differently depending on whether or not the
+                    // scrutinee expression is a place expression"; an unsized value is never
+                    // copied, so its place (`V::Unsized`, the wide pointer's memory) is what is
+                    // tested.
+                    _ if self.is_place_expr(scrutinee)? && self.is_unsized_expr(scrutinee)? => {
                         self.work.push(Task::Place(scrutinee));
                     }
                     // A place behind a pointer whose type needs drop (`matches!(*self, Ok(_))`,

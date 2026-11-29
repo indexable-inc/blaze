@@ -88,8 +88,8 @@ pub use drop_impl::adt_drop_impl;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, TypedFinding};
 pub use rules::capability::{
-    CapabilityFinding, SansIoBodyFinding, check_adt_capabilities, check_body_syscall_policy,
-    check_sans_io_body, check_sans_io_effects,
+    CapabilityFinding, CoarseKeyFinding, SansIoBodyFinding, check_adt_capabilities,
+    check_body_syscall_policy, check_item_query_params, check_sans_io_body, check_sans_io_effects,
 };
 pub use rules::cost::{CostViolation, EffectiveCost, effective_cost, loop_effective_cost};
 pub use rules::unsafety::Undecided;
@@ -314,6 +314,8 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     m.capability_in_sans_io()?;
     // No `.do` suspension inside a `#![blaze::sans_io]` body (rules/capability.rs).
     m.suspend_in_sans_io()?;
+    // Item-grained query boundary: no `#[blaze::coarse_key]` parameter in `#[blaze::item_query]` fns.
+    m.coarse_key_in_item_query()?;
     // No local borrow held across a `.do` suspension point (rules/do_expr.rs).
     m.local_borrow_across_do()
 }

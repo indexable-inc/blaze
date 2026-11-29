@@ -92,10 +92,10 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             }
             StmtKind::Terminate => self.cannot_unwind(),
             StmtKind::Suspend { resume, cancel } => self.coroutine_suspend(resume, cancel),
-            StmtKind::Cancelled => self.coroutine_cancelled(),
+            StmtKind::Cancelled => self.cancelled(),
             StmtKind::InlineAsm { asm, operands, target, .. } => self.inline_asm(asm, operands, target),
             StmtKind::TailCall { callee, args } => self.tail_call(callee, args),
-            StmtKind::Do { .. } => Err(self.unsupported("effect suspension (`do`)")),
+            StmtKind::Do { operand, dest, resume, cancel } => self.do_suspend(operand, dest, resume, cancel),
             StmtKind::Assign { .. }
             | StmtKind::StorageLive(_)
             | StmtKind::StorageDead(_)
@@ -112,6 +112,128 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let args = self.args_for(to)?;
         self.b.jump((block, &args));
         Ok(())
+    }
+
+    /// Emits `Op::Cancelled` for `StmtKind::Cancelled` inside either an `async` coroutine build
+    /// (`self.co.is_some()`) or a `.do` effect-suspension body containing `StmtKind::Do`.
+    fn cancelled(&mut self) -> Result<(), BuildError> {
+        if self.co.is_some() {
+            return self.coroutine_cancelled();
+        }
+        let has_do = (0..self.v.stmts())
+            .any(|s| matches!(self.v.stmt(blaze_body::Stmt(s)).kind, StmtKind::Do { .. }));
+        if has_do {
+            self.b.cancelled();
+            Ok(())
+        } else {
+            self.coroutine_cancelled()
+        }
+    }
+
+    /// Lowers `StmtKind::Do { operand, dest, resume, cancel }` (one-shot lexical algebraic effect
+    /// suspension):
+    /// 1. Evaluates `operand` and yields the request value into the outgoing request slot (`sret`
+    ///    when building a coroutine/machine whose result buffer fits it, or a temporary request slot
+    ///    ended before suspension so no `Op::SlotAddr` crosses `Op::Suspend`).
+    /// 2. Emits `Op::Suspend` targeting zero-parameter `resume_bridge` and `cancel_bridge` blocks
+    ///    with pending return values matching the function's own LIR signature (`verify.rs`).
+    /// 3. In `cancel_bridge`, forwards the pre-suspend value-local SSA state directly to `cancel`.
+    /// 4. In `resume_bridge`, loads the resumed answer from the reply slot (`co.cx` in a coroutine
+    ///    build, or a temporary reply slot ended immediately after writing `dest`), writes it to
+    ///    `dest`, and jumps to `resume`.
+    fn do_suspend(
+        &mut self,
+        operand: Operand,
+        dest: Place,
+        resume: BodyBlock,
+        cancel: BodyBlock,
+    ) -> Result<(), BuildError> {
+        let (req_val, req_ty) = self.operand(operand)?;
+        let req_lay = self.layout(req_ty)?;
+        if !self.layouts.get(req_lay).is_zst() {
+            let store_in_sret = match (self.co, self.sret) {
+                (Some(co), Some(sret))
+                    if co.poll_lay.is_some_and(|pl| {
+                        self.layouts.get(req_lay).size <= self.layouts.get(pl).size
+                    }) =>
+                {
+                    Some(sret)
+                }
+                _ => None,
+            };
+            if let Some(sret) = store_in_sret {
+                self.store_v(sret, 0, req_lay, req_val)?;
+            } else {
+                let req_slot = self.new_slot(req_lay, SlotKind::Temp)?;
+                let req_ptr = self.b.slot_addr(req_slot);
+                self.store_v(req_ptr, 0, req_lay, req_val)?;
+                self.b.slot_dead(req_slot);
+            }
+        }
+
+        let point = if let Some(mut co) = self.co {
+            let p = co.points;
+            co.points = p
+                .checked_add(1)
+                .ok_or(self.malformed("a coroutine with more suspend points than a `u32` counts"))?;
+            self.co = Some(co);
+            p
+        } else {
+            let cur = self.row()?;
+            let mut count = 0u32;
+            for s in 0..cur.0 {
+                if matches!(self.v.stmt(blaze_body::Stmt(s)).kind, StmtKind::Do { .. }) {
+                    count = count
+                        .checked_add(1)
+                        .ok_or(self.malformed("a `.do` body with more suspend points than a `u32` counts"))?;
+                }
+            }
+            count
+        };
+
+        let resume_bridge = self.b.create_block(BlockKind::Normal);
+        let cancel_bridge = self.b.create_block(BlockKind::Normal);
+
+        let mut pending: Vec<Value, A> = Vec::with_capacity_in(2, self.alloc);
+        match self.ret {
+            Pass::Ignore | Pass::Ref | Pass::Memory { .. } => {}
+            Pass::Scalar { ty, .. } => pending.push(self.b.uninit(ty)),
+            Pass::Wide { metadata } => {
+                pending.push(self.b.uninit(Ty::PTR));
+                pending.push(self.b.uninit(metadata));
+            }
+            Pass::Words { size } => {
+                pending.push(self.b.uninit(Ty::I64));
+                if size > 8 {
+                    pending.push(self.b.uninit(Ty::I64));
+                }
+            }
+        }
+        self.b.suspend(point, resume_bridge, cancel_bridge, &pending);
+
+        // Emit `cancel_bridge` before `resume_bridge` so `self.cur` still holds the exact
+        // pre-suspend SSA values for any value locals.
+        self.b.begin(cancel_bridge);
+        self.goto(cancel)?;
+
+        self.b.begin(resume_bridge);
+        let dest_lay = self.dest_layout(dest)?;
+        let mut reply_slot = None;
+        let reply = if self.layouts.get(dest_lay).is_zst() {
+            V::None
+        } else if let Some(co) = self.co {
+            self.load_at(co.cx, 0, dest_lay)?
+        } else {
+            let slot = self.new_slot(dest_lay, SlotKind::Temp)?;
+            let ptr = self.b.slot_addr(slot);
+            reply_slot = Some(slot);
+            self.load_at(ptr, 0, dest_lay)?
+        };
+        self.write(dest, reply, dest_lay)?;
+        if let Some(slot) = reply_slot {
+            self.b.slot_dead(slot);
+        }
+        self.goto(resume)
     }
 
     fn switch(&mut self, on: Operand, cases: Ops, otherwise: BodyBlock) -> Result<(), BuildError> {

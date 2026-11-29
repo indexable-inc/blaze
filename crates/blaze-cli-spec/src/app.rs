@@ -946,7 +946,9 @@ mod tests {
         assert!(build_help.as_str().contains("blaze build [dir] [options]"));
         assert!(build_help.as_str().contains("-o, --output <path>"));
         assert!(build_help.as_str().contains("-r, --release"));
-        assert!(build_help.as_str().contains("--standalone"));
+        assert!(build_help.as_str().contains("--jit"));
+        assert!(build_help.as_str().contains("--aot"));
+        assert!(!build_help.as_str().contains("--standalone"));
         assert!(!build_help.as_str().contains("--names-oracle"));
         assert!(!top.as_str().contains("jit-exec"));
 
@@ -1051,13 +1053,13 @@ mod tests {
         assert_eq!(dry.last_value("driver"), Some("ready"));
 
         let Ok(ParseOutcome::Command(build_rel)) =
-            parse_argv(&BLAZE_APP, &["blaze", "build", "-r", "--standalone", "-o", "out/app"], alloc)
+            parse_argv(&BLAZE_APP, &["blaze", "build", "-r", "--aot", "-o", "out/app"], alloc)
         else {
-            panic!("expected Command for build -r --standalone");
+            panic!("expected Command for build -r --aot");
         };
         assert_eq!(build_rel.command, "build");
         assert!(build_rel.has("release"));
-        assert!(build_rel.has("standalone"));
+        assert!(build_rel.has("aot"));
         assert_eq!(build_rel.last_value("output"), Some("out/app"));
 
         let Ok(ParseOutcome::Command(jit)) = parse_argv(

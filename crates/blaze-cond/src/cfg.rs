@@ -125,16 +125,17 @@ impl<'s> Lexer<'s> {
 /// an `all`/`any`/`not` folds its operands' values into one, in order, and is closed over them.
 trait Sink<'s> {
     type Value: Copy;
+    type Cx: Copy;
     /// What `fun` holds before its first operand.
     fn start(&self, fun: Fun) -> Self::Value;
     /// `true` or `false`.
-    fn constant(&mut self, value: bool) -> Result<Self::Value, ParseError>;
+    fn constant(&mut self, cx: Self::Cx, value: bool) -> Result<Self::Value, ParseError>;
     /// `name` or `name = "value"`.
-    fn atom(&mut self, atom: Atom<'s>) -> Result<Self::Value, ParseError>;
+    fn atom(&mut self, cx: Self::Cx, atom: Atom<'s>) -> Result<Self::Value, ParseError>;
     /// `acc` with one more operand of `fun`.
     fn fold(&self, fun: Fun, acc: Self::Value, operand: Self::Value) -> Self::Value;
     /// `fun` closed over its `count` operands, folded into `acc`.
-    fn close(&mut self, fun: Fun, acc: Self::Value, count: u32) -> Result<Self::Value, ParseError>;
+    fn close(&mut self, cx: Self::Cx, fun: Fun, acc: Self::Value, count: u32) -> Result<Self::Value, ParseError>;
 }
 
 /// An `all`/`any`/`not` still open: where it starts, its operands so far and their fold.
@@ -148,7 +149,7 @@ struct Opened<V> {
 
 /// Reads one predicate at the start of `text` into `sink`: its value and the byte offset after
 /// it. The one reader of the grammar; its open functions are a fixed stack of [`MOST_DEPTH`].
-fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<(S::Value, usize), ParseError> {
+fn read<'s, S: Sink<'s>>(text: &'s str, cx: S::Cx, sink: &mut S) -> Result<(S::Value, usize), ParseError> {
     let mut open: FixedVec<Opened<S::Value>, MOST_DEPTH> = FixedVec::new();
     let mut lexer = Lexer { text, at: 0 };
     loop {
@@ -174,7 +175,7 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<(S::Value, usize
                         }
                         lexer.next();
                         let empty = sink.start(fun);
-                        sink.close(fun, empty, 0)?
+                        sink.close(cx, fun, empty, 0)?
                     } else {
                         let opened = Opened { fun, count: 0, at, acc: sink.start(fun) };
                         open.push(opened).map_err(|_| ParseError::TooDeep { at })?;
@@ -187,12 +188,12 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<(S::Value, usize
                     let Tok::Str(value) = value else {
                         return Err(if value == Tok::End { ParseError::End { at: vat } } else { ParseError::Unexpected { at: vat } });
                     };
-                    sink.atom(Atom::pair(name, value))?
+                    sink.atom(cx, Atom::pair(name, value))?
                 }
                 _ => match name {
-                    "true" => sink.constant(true)?,
-                    "false" => sink.constant(false)?,
-                    _ => sink.atom(Atom::flag(name))?,
+                    "true" => sink.constant(cx, true)?,
+                    "false" => sink.constant(cx, false)?,
+                    _ => sink.atom(cx, Atom::flag(name))?,
                 },
             },
             Tok::End => return Err(ParseError::End { at }),
@@ -229,14 +230,14 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<(S::Value, usize
             if fun == Fun::Not && count != 1 {
                 return Err(ParseError::NotArity { at: fat });
             }
-            value = sink.close(fun, acc, count)?;
+            value = sink.close(cx, fun, acc, count)?;
         }
     }
 }
 
 /// [`read`] of a whole predicate: nothing but space may follow it.
-fn read_whole<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<S::Value, ParseError> {
-    let (value, end) = read(text, sink)?;
+fn read_whole<'s, S: Sink<'s>>(text: &'s str, cx: S::Cx, sink: &mut S) -> Result<S::Value, ParseError> {
+    let (value, end) = read(text, cx, sink)?;
     let mut lexer = Lexer { text, at: end };
     match lexer.next() {
         (Tok::End, _) => Ok(value),
@@ -244,40 +245,42 @@ fn read_whole<'s, S: Sink<'s>>(text: &'s str, sink: &mut S) -> Result<S::Value, 
     }
 }
 
-/// The postfix ops, pushed into the arena as they are read. Holds the arena for the one
-/// [`parse`] it serves (UNMANAGED-RULES section 3's one-call adapter).
+/// The postfix ops, pushed into the arena as they are read.
 struct Postfix<'s, 'a> {
-    arena: Arena<'a>,
     ops: FrameVec<'a, Op<'s>>,
 }
 
-impl<'s> Postfix<'s, '_> {
-    fn push(&mut self, op: Op<'s>) -> Result<(), ParseError> {
-        self.ops.try_push(&self.arena, op).map_err(|refused| ParseError::Alloc(refused.why))
+impl<'s, 'a> Postfix<'s, 'a> {
+    fn push(&mut self, arena: Arena<'a>, op: Op<'s>) -> Result<(), ParseError> {
+        self.ops.try_push(&arena, op).map_err(|refused| ParseError::Alloc(refused.why))
     }
 }
 
-impl<'s> Sink<'s> for Postfix<'s, '_> {
+impl<'s, 'a> Sink<'s> for Postfix<'s, 'a> {
     type Value = ();
+    type Cx = Arena<'a>;
 
     fn start(&self, _: Fun) {}
 
-    fn constant(&mut self, value: bool) -> Result<(), ParseError> {
-        self.push(if value { Op::True } else { Op::False })
+    fn constant(&mut self, arena: Arena<'a>, value: bool) -> Result<(), ParseError> {
+        self.push(arena, if value { Op::True } else { Op::False })
     }
 
-    fn atom(&mut self, atom: Atom<'s>) -> Result<(), ParseError> {
-        self.push(Op::Atom(atom))
+    fn atom(&mut self, arena: Arena<'a>, atom: Atom<'s>) -> Result<(), ParseError> {
+        self.push(arena, Op::Atom(atom))
     }
 
     fn fold(&self, _: Fun, _: (), _: ()) {}
 
-    fn close(&mut self, fun: Fun, _: (), count: u32) -> Result<(), ParseError> {
-        self.push(match fun {
-            Fun::All => Op::All(count),
-            Fun::Any => Op::Any(count),
-            Fun::Not => Op::Not,
-        })
+    fn close(&mut self, arena: Arena<'a>, fun: Fun, _: (), count: u32) -> Result<(), ParseError> {
+        self.push(
+            arena,
+            match fun {
+                Fun::All => Op::All(count),
+                Fun::Any => Op::Any(count),
+                Fun::Not => Op::Not,
+            },
+        )
     }
 }
 
@@ -286,17 +289,18 @@ struct Holds<F>(F);
 
 impl<'s, F: Fn(Atom<'s>) -> bool> Sink<'s> for Holds<F> {
     type Value = bool;
+    type Cx = ();
 
     /// `all()` is true and `any()` false; `not`'s one operand replaces what it starts with.
     fn start(&self, fun: Fun) -> bool {
         fun == Fun::All
     }
 
-    fn constant(&mut self, value: bool) -> Result<bool, ParseError> {
+    fn constant(&mut self, (): (), value: bool) -> Result<bool, ParseError> {
         Ok(value)
     }
 
-    fn atom(&mut self, atom: Atom<'s>) -> Result<bool, ParseError> {
+    fn atom(&mut self, (): (), atom: Atom<'s>) -> Result<bool, ParseError> {
         Ok((self.0)(atom))
     }
 
@@ -308,7 +312,7 @@ impl<'s, F: Fn(Atom<'s>) -> bool> Sink<'s> for Holds<F> {
         }
     }
 
-    fn close(&mut self, fun: Fun, acc: bool, _: u32) -> Result<bool, ParseError> {
+    fn close(&mut self, (): (), fun: Fun, acc: bool, _: u32) -> Result<bool, ParseError> {
         Ok(match fun {
             Fun::Not => !acc,
             Fun::All | Fun::Any => acc,
@@ -321,16 +325,17 @@ struct Lone;
 
 impl<'s> Sink<'s> for Lone {
     type Value = Option<Atom<'s>>;
+    type Cx = ();
 
     fn start(&self, _: Fun) -> Option<Atom<'s>> {
         None
     }
 
-    fn constant(&mut self, _: bool) -> Result<Option<Atom<'s>>, ParseError> {
+    fn constant(&mut self, (): (), _: bool) -> Result<Option<Atom<'s>>, ParseError> {
         Ok(None)
     }
 
-    fn atom(&mut self, atom: Atom<'s>) -> Result<Option<Atom<'s>>, ParseError> {
+    fn atom(&mut self, (): (), atom: Atom<'s>) -> Result<Option<Atom<'s>>, ParseError> {
         Ok(Some(atom))
     }
 
@@ -338,7 +343,7 @@ impl<'s> Sink<'s> for Lone {
         None
     }
 
-    fn close(&mut self, _: Fun, _: Option<Atom<'s>>, _: u32) -> Result<Option<Atom<'s>>, ParseError> {
+    fn close(&mut self, (): (), _: Fun, _: Option<Atom<'s>>, _: u32) -> Result<Option<Atom<'s>>, ParseError> {
         Ok(None)
     }
 }
@@ -346,15 +351,15 @@ impl<'s> Sink<'s> for Lone {
 /// Parses one predicate at the start of `text` into `arena` and returns it with the byte offset
 /// after it, so `cfg_attr(pred, attrs)` can take its first argument.
 pub fn parse_prefix<'s, 'a>(arena: Arena<'a>, text: &'s str) -> Result<(Expr<'s, 'a>, usize), ParseError> {
-    let mut postfix = Postfix { arena, ops: FrameVec::new() };
-    let ((), end) = read(text, &mut postfix)?;
+    let mut postfix = Postfix { ops: FrameVec::new() };
+    let ((), end) = read(text, arena, &mut postfix)?;
     Ok((Expr { ops: postfix.ops.into_slice() }, end))
 }
 
 /// Parses a whole predicate into `arena`: nothing but space may follow it.
 pub fn parse<'s, 'a>(arena: Arena<'a>, text: &'s str) -> Result<Expr<'s, 'a>, ParseError> {
-    let mut postfix = Postfix { arena, ops: FrameVec::new() };
-    read_whole(text, &mut postfix)?;
+    let mut postfix = Postfix { ops: FrameVec::new() };
+    read_whole(text, arena, &mut postfix)?;
     Ok(Expr { ops: postfix.ops.into_slice() })
 }
 
@@ -363,13 +368,13 @@ pub fn parse<'s, 'a>(arena: Arena<'a>, text: &'s str) -> Result<Expr<'s, 'a>, Pa
 /// target's `--print cfg`, a config's `target.'cfg(..)'` table matched against it), where
 /// [`lower`] is the one over a space. A predicate that does not parse is the error naming where.
 pub fn holds<'s>(text: &'s str, has: impl Fn(Atom<'s>) -> bool) -> Result<bool, ParseError> {
-    read_whole(text, &mut Holds(has))
+    read_whole(text, (), &mut Holds(has))
 }
 
 /// The one atom the whole predicate `text` is, when it is a lone `name` or `name = "value"` (a
 /// rustc `--cfg` spec); `None` for `true`, `false` or any `all`/`any`/`not`. No allocation.
 pub fn lone_atom(text: &str) -> Result<Option<Atom<'_>>, ParseError> {
-    read_whole(text, &mut Lone)
+    read_whole(text, (), &mut Lone)
 }
 
 /// `expr`'s condition over `space`, in `bdd`, for a crate of `package` (whose `feature = "x"`

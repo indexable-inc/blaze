@@ -8,12 +8,12 @@
 //! a `+load` method, a constructor with no symbol bound), which this flag would drop.
 //! `tests/links.rs` holds the result: the binary links libSystem and nothing else.
 //!
-//! Also computes `CODE_BUILDER_SOURCE` (D105, `docs/v2/plan/design/producer-id.md`, Rule 21):
-//! a deterministic compile-time BLAKE3 digest of the transitive crate source closure of
-//! `Row::CodeBuilder` (via `blaze-producers`, excluding `blaze-export` and CLI glue) mixed with
-//! target/debug_assertions build settings, written to `$OUT_DIR/code_builder_producer.rs`.
-//! Rebuilding `blaze-cli` after editing `blaze-export` or CLI glue changes the binary's `LC_UUID`
-//! without invalidating cached `CodeRecord`s in `~/.blaze/v2`.
+//! Also computes all 5 compiler-stage source-closure digests (`EXPANDER_SOURCE`,
+//! `LOWERING_SOURCE`, `BODY_CHECKER_SOURCE`, `NAMES_SOURCE`, `CODE_BUILDER_SOURCE`; D105,
+//! `docs/v2/plan/design/producer-id.md`, Rule 21) via a single `blaze-producers` workspace walk
+//! mixed with target/debug_assertions build settings, written to `$OUT_DIR/stage_producers.rs`.
+//! Rebuilding `blaze-cli` after editing CLI/TUI/linker glue changes the binary's `LC_UUID`
+//! without invalidating cached compiler records in `~/.blaze/v2`.
 
 use core::fmt::Write as _;
 use std::fs;
@@ -25,7 +25,11 @@ use blaze_ids::Hasher;
 use blaze_ids::producer::Row;
 use blaze_producers::{Digest, Entry, Step, Walk};
 
-const BUILD_CFG_DOMAIN: &str = "blaze-cli code-builder cfg 1";
+const EXPANDER_CFG_DOMAIN: &str = "blaze-cli expander cfg 1";
+const LOWERING_CFG_DOMAIN: &str = "blaze-cli lowering cfg 1";
+const BODY_CHECKER_CFG_DOMAIN: &str = "blaze-cli body-checker cfg 1";
+const NAMES_CFG_DOMAIN: &str = "blaze-cli names cfg 1";
+const CODE_BUILDER_CFG_DOMAIN: &str = "blaze-cli code-builder cfg 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 1";
 const PACK_FILE_ITEMS_ROOTS: [&str; 2] = ["blaze-file-items", "blaze-drive"];
 const PACK_FILE_ITEMS_CLI_FILES: [&str; 3] = [
@@ -33,6 +37,28 @@ const PACK_FILE_ITEMS_CLI_FILES: [&str; 3] = [
     "crates/blaze-cli/src/front_load.rs",
     "crates/blaze-cli/src/sweep.rs",
 ];
+
+const fn row_cfg_domain(row: Row) -> &'static str {
+    match row {
+        Row::Expander => EXPANDER_CFG_DOMAIN,
+        Row::Lowering => LOWERING_CFG_DOMAIN,
+        Row::BodyChecker => BODY_CHECKER_CFG_DOMAIN,
+        Row::Names => NAMES_CFG_DOMAIN,
+        Row::CodeBuilder => CODE_BUILDER_CFG_DOMAIN,
+        Row::Whole => "blaze-cli whole cfg 1",
+    }
+}
+
+const fn row_const_name(row: Row) -> &'static str {
+    match row {
+        Row::Expander => "EXPANDER_SOURCE",
+        Row::Lowering => "LOWERING_SOURCE",
+        Row::BodyChecker => "BODY_CHECKER_SOURCE",
+        Row::Names => "NAMES_SOURCE",
+        Row::CodeBuilder => "CODE_BUILDER_SOURCE",
+        Row::Whole => "WHOLE_SOURCE",
+    }
+}
 
 fn cargo_directive(args: core::fmt::Arguments<'_>) {
     println!("cargo::{args}");
@@ -120,8 +146,7 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             walk.listed(Some(entries.as_slice())).map_err(|why| format!("{why}"))?;
         }
     };
-    let write_const = |file_name: &str, doc: &str, const_name: &str, digest: &[u8; 32], extra: &str| {
-        let mut generated = blaze_own::String::new_in(alloc);
+    let append_const = |generated: &mut blaze_own::String<blaze_own::Alloc<'_>>, doc: &str, const_name: &str, digest: &[u8; 32]| {
         generated.push_str(doc);
         let _ = write!(generated, "pub(crate) const {const_name}: [u8; 32] = [");
         for (i, b) in digest.iter().enumerate() {
@@ -131,43 +156,47 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let _ = write!(generated, "0x{b:02x}");
         }
         generated.push_str("];\n");
-        generated.push_str(extra);
+    };
+    let write_if_changed = |file_name: &str, content: &[u8]| {
         let out_path = out_dir_path.join(file_name);
-        let unchanged = read_opt(&out_path, file_name).ok().flatten().is_some_and(|old| old == generated.as_bytes());
+        let unchanged = read_opt(&out_path, file_name).ok().flatten().is_some_and(|old| old == content);
         if unchanged {
             Ok(())
         } else {
-            fs::write(&out_path, generated.as_bytes()).map_err(|e| format!("write {}: {e}", out_path.display()))
+            fs::write(&out_path, content).map_err(|e| format!("write {}: {e}", out_path.display()))
         }
     };
 
-    // 1. `CODE_BUILDER_SOURCE`: `Row::CodeBuilder` transitive closure + build cfg.
-    let mut cb_walk = Walk::for_row(Row::CodeBuilder, alloc).map_err(|why| format!("{why}"))?;
-    drive_walk(&mut cb_walk)?;
-    let single = cb_walk.finish_row(Row::CodeBuilder).map_err(|why| format!("{why}"))?;
-    let cb_row_digest = match single.digest {
-        Digest::Source(bytes) => bytes,
-        Digest::Refused(why) => return Err(format!("CodeBuilder row refused: {why}")),
-    };
-    for rel in single.watch.iter() {
+    // 1. All 5 compiler-stage producer rows (`Expander`, `Lowering`, `BodyChecker`, `Names`,
+    // `CodeBuilder`) via a single `blaze-producers` workspace walk + build cfg.
+    let mut stage_walk = Walk::new(alloc);
+    drive_walk(&mut stage_walk)?;
+    let digests = stage_walk.finish().map_err(|why| format!("{why}"))?;
+    for rel in digests.watch.iter() {
         cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
     }
-    let mut cb_hasher = Hasher::new(BUILD_CFG_DOMAIN);
-    cb_hasher
-        .part(&cb_row_digest)
-        .part(arch.as_bytes())
-        .part(os.as_bytes())
-        .part(env_name.as_bytes())
-        .part(&[u8::from(debug_assertions)]);
-    let cb_digest = cb_hasher.finish().0;
-    let cb_extra = format!("#[cfg(test)] pub(crate) const CODE_BUILDER_TARGET_ENV: &str = {env_name:?};\n");
-    write_const(
-        "code_builder_producer.rs",
-        "/// Compile-time `ProducerId<CodeBuilder>` digest from `blaze-producers` + build cfg (Rule 21).\n",
-        "CODE_BUILDER_SOURCE",
-        &cb_digest,
-        &cb_extra,
-    )?;
+    let mut stage_generated = blaze_own::String::new_in(alloc);
+    for (row, digest) in digests.rows {
+        let row_digest = match digest {
+            Digest::Source(bytes) => bytes,
+            Digest::Refused(why) => return Err(format!("{} row refused: {why}", row.name())),
+        };
+        let mut hasher = Hasher::new(row_cfg_domain(row));
+        hasher
+            .part(&row_digest)
+            .part(arch.as_bytes())
+            .part(os.as_bytes())
+            .part(env_name.as_bytes())
+            .part(&[u8::from(debug_assertions)]);
+        let mixed = hasher.finish().0;
+        let doc = format!(
+            "/// Compile-time `ProducerId` digest for `{}` from `blaze-producers` + build cfg (Rule 21).\n",
+            row.name()
+        );
+        append_const(&mut stage_generated, &doc, row_const_name(row), &mixed);
+    }
+    let _ = writeln!(stage_generated, "#[cfg(test)] pub(crate) const CODE_BUILDER_TARGET_ENV: &str = {env_name:?};");
+    write_if_changed("stage_producers.rs", stage_generated.as_bytes())?;
 
     // 2. `PACK_FILE_ITEMS_SOURCE`: dedicated pack `FileItems` closure (`blaze-file-items` +
     // `blaze-drive`) plus the exact `blaze-cli` pack `FileItems` encode/decode/domain files
@@ -200,12 +229,13 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         .part(env_name.as_bytes())
         .part(&[u8::from(debug_assertions)]);
     let pfi_digest = pfi_hasher.finish().0;
-    write_const(
-        "pack_file_items_producer.rs",
+    let mut pfi_generated = blaze_own::String::new_in(alloc);
+    append_const(
+        &mut pfi_generated,
         "/// Compile-time pack `FileItems` producer digest (`blaze-file-items` + `blaze-drive` closures + CLI pack `FileItems` files + build cfg; Rule 21, 52, 54).\n",
         "PACK_FILE_ITEMS_SOURCE",
         &pfi_digest,
-        "",
-    )?;
+    );
+    write_if_changed("pack_file_items_producer.rs", pfi_generated.as_bytes())?;
     Ok(())
 }

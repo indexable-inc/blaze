@@ -219,7 +219,11 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// byte after `sans_io` (docs/v2/plan/design/linear.md).
 /// 49: `AdtRow` carries `handle` (`#[blaze::handle]`, two-tier sans-IO firewall) after
 /// `capability` (main's form 46, renumbered past the branch's 47 and 48 in the merge).
-pub const VERSION: u32 = 49;
+/// 50: `FnHead` carries `linear_type_params` (`u64`), `consumes_params` (`u64`), and
+/// `effect_type_params` (`Vec<(u32, ItemRow)>`) after `effects`; `FnQualifiers` bits 9–10 carry
+/// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
+/// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
+pub const VERSION: u32 = 50;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1348,6 +1352,13 @@ fn encode_into_scratch<'b>(
             o.body.extend_from_slice(&head.qualifiers.bits().to_le_bytes());
             o.body.extend_from_slice(&head.cost.bits().to_le_bytes());
             o.body.extend_from_slice(&head.effects.to_bytes());
+            o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
+            o.body.extend_from_slice(&head.consumes_params.to_le_bytes());
+            o.count(head.effect_type_params.len(), "a fn's type-parameter effect bounds")?;
+            for &(idx, row) in &head.effect_type_params {
+                o.u32(idx);
+                o.body.extend_from_slice(&row.to_bytes());
+            }
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
@@ -1418,6 +1429,7 @@ fn encode_into_scratch<'b>(
             o.flag(row.capability);
             o.flag(row.handle);
             o.flag(row.sans_io);
+            o.flag(row.coarse_key);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.u32(row.lifetimes);
@@ -1478,6 +1490,12 @@ fn encode_into_scratch<'b>(
             }
             o.named_keys(&head.fns, "a trait's fns")?;
             o.u32(head.flags.0);
+            o.body.extend_from_slice(&head.linear_type_params.to_le_bytes());
+            o.count(head.effect_type_params.len(), "a trait's type-parameter effect bounds")?;
+            for &(idx, row) in &head.effect_type_params {
+                o.u32(idx);
+                o.body.extend_from_slice(&row.to_bytes());
+            }
             o.coherence_marks(head.marks);
             o.flag(head.all_self_defaults);
             o.count(head.members.len(), "a trait's member facts")?;
@@ -1604,6 +1622,12 @@ fn encode_into_scratch<'b>(
                 o.lib(f.module);
                 o.u32(f.generics);
                 o.flag(f.is_const);
+                o.body.extend_from_slice(&f.linear_type_params.to_le_bytes());
+                o.count(f.effect_type_params.len(), "a frame's type-parameter effect bounds")?;
+                for &(idx, row) in &f.effect_type_params {
+                    o.u32(idx);
+                    o.body.extend_from_slice(&row.to_bytes());
+                }
                 o.scope(&f.params, &f.consts, &f.bounds, f.self_)
             })?;
             o.container_life(life, slot)?;
@@ -3587,6 +3611,14 @@ impl<'r> In<'r, '_, '_, '_> {
         let cost = tc::CostContract::from_bits(cost_bits).ok_or(E::Shape { what: "a fn's cost contract" })?;
         let effects = blaze_effects::ItemRow::from_bytes(self.array("a fn's declared effect row")?)
             .ok_or(E::Shape { what: "a fn's declared effect row" })?;
+        let linear_type_params = u64::from_le_bytes(self.array("a fn's linear type parameters")?);
+        let consumes_params = u64::from_le_bytes(self.array("a fn's consumed parameters")?);
+        let effect_type_params = self.own("a fn's type-parameter effect bounds", |r| {
+            let idx = r.u32("an effect-bounded type parameter's index")?;
+            let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
+                .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
+            Ok((idx, row))
+        })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
@@ -3608,6 +3640,9 @@ impl<'r> In<'r, '_, '_, '_> {
                 qualifiers,
                 cost,
                 effects,
+                linear_type_params,
+                consumes_params,
+                effect_type_params,
                 legacy_const_generics,
                 inputs,
                 output,
@@ -3679,6 +3714,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let capability = self.flag("an ADT's `#[blaze::capability]` mark")?;
         let handle = self.flag("an ADT's `#[blaze::handle]` mark")?;
         let sans_io = self.flag("an ADT's `#![blaze::sans_io]` scope mark")?;
+        let coarse_key = self.flag("an ADT's `#[blaze::coarse_key]` mark")?;
         let linear_byte = self.u8("an ADT's linearity marks")?;
         let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
         let marks = self.coherence_marks()?;
@@ -3720,7 +3756,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, linear, marks, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
@@ -3834,11 +3870,18 @@ impl<'r> In<'r, '_, '_, '_> {
         let assoc = self.own("a trait's associated types", |r| r.name("an associated type's name"))?;
         let fns = self.named_keys_own("a trait's fns")?;
         let flags = tc::TraitFlags(self.u32("a trait's flags")?);
+        let linear_type_params = u64::from_le_bytes(self.array("a trait's linear type parameters")?);
+        let effect_type_params = self.own("a trait's type-parameter effect bounds", |r| {
+            let idx = r.u32("an effect-bounded type parameter's index")?;
+            let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
+                .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
+            Ok((idx, row))
+        })?;
         let marks = self.coherence_marks()?;
         let all_self_defaults = self.flag("a trait's parameters all default to Self")?;
         let members = self.own("a trait's member facts", |r| r.member())?;
         let self_outlives_params = self.own("a trait's `Self` outlives lifetime parameters", |r| r.u32("a trait's `Self` outlives lifetime parameter"))?;
-        let head = TraitHead { generics, defaults, assoc, fns, flags, members, marks, all_self_defaults, self_outlives_params };
+        let head = TraitHead { generics, defaults, assoc, fns, flags, linear_type_params, effect_type_params, members, marks, all_self_defaults, self_outlives_params };
         if head.all_self_defaults != super::heads::all_self_defaults(&head.defaults, self.tys.view()) {
             return Err(E::Shape { what: "a trait's Self-default flag disagrees with its parameter defaults" });
         }
@@ -3953,8 +3996,15 @@ impl<'r> In<'r, '_, '_, '_> {
             let module = r.lib("a frame's module")?;
             let generics = r.u32("a frame's generics")?;
             let is_const = r.flag("a frame's const")?;
+            let linear_type_params = u64::from_le_bytes(r.array("a frame's linear type parameters")?);
+            let effect_type_params = r.own("a frame's type-parameter effect bounds", |r| {
+                let idx = r.u32("an effect-bounded type parameter's index")?;
+                let row = blaze_effects::ItemRow::from_bytes(r.array("a type parameter's declared effect row")?)
+                    .ok_or(E::Shape { what: "a type parameter's declared effect row" })?;
+                Ok((idx, row))
+            })?;
             let (params, consts, bounds, self_) = r.scope_own()?;
-            Ok(MemberFrame { module, generics, is_const, params, consts, bounds, self_ })
+            Ok(MemberFrame { module, generics, is_const, linear_type_params, effect_type_params, params, consts, bounds, self_ })
         })?;
         let head = ImplHead { generics, self_ty, trait_, trait_args, assoc, fns, fn_self, fn_vis, unstable, consts, polarity };
         if head.fn_self.len() != head.fns.len() {
@@ -4065,6 +4115,9 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
             need!(h1.cost == h2.cost, "a fn's cost contract");
             need!(h1.effects == h2.effects, "a fn's declared effect row");
+            need!(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters");
+            need!(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters");
+            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds");
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
@@ -4097,6 +4150,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark");
             need!(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark");
             need!(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark");
+            need!(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark");
             need!(r1.linear == r2.linear, "an ADT's linearity marks");
             need!(r1.marks == r2.marks, "an ADT's coherence marks");
             need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");
@@ -4149,6 +4203,8 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.assoc[..] == h2.assoc[..], "a trait's associated types");
             need!(h1.fns[..] == h2.fns[..], "a trait's fns");
             need!(h1.flags == h2.flags, "a trait's flags");
+            need!(h1.linear_type_params == h2.linear_type_params, "a trait's linear type parameters");
+            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds");
             need!(h1.marks == h2.marks, "a trait's coherence marks");
             need!(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self");
             need!(h1.members[..] == h2.members[..], "a trait's member facts");
@@ -4179,6 +4235,9 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     (Some(x), Some(y)) => {
                         x.module == y.module
                             && x.generics == y.generics
+                            && x.is_const == y.is_const
+                            && x.linear_type_params == y.linear_type_params
+                            && x.effect_type_params[..] == y.effect_type_params[..]
                             && x.params[..] == y.params[..]
                             && x.consts[..] == y.consts[..]
                             && x.bounds.len() == y.bounds.len()
@@ -6291,16 +6350,87 @@ mod region_tests {
         assert!(control.is_ok(), "CONTROL: columns in name order were refused: {:?}", control.err().map(|e| std::format!("{e}")));
     }
 
-    /// A head record written with the previous layout version (`34`) is rejected cleanly.
+    /// A head record written with the previous layout version (`49`, as well as legacy `34`) is
+    /// rejected cleanly.
     #[test]
-    fn previous_version_34_is_rejected() {
+    fn previous_version_49_is_rejected() {
         let t = tys();
         let sig = ctor(&t);
         let filed = every_part(&t, RRegion::Param(0));
         let mut old = record(&t, &sig, Some(&filed));
+        old[4..8].copy_from_slice(&49u32.to_le_bytes());
+        let err = decode(&old, None, &tys_empty(), a()).err().expect("version 49 must be rejected");
+        assert_eq!(form_of(&err), Some(49));
         old[4..8].copy_from_slice(&34u32.to_le_bytes());
-        let err = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
-        assert_eq!(form_of(&err), Some(34));
+        let err34 = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
+        assert_eq!(form_of(&err34), Some(34));
+    }
+
+    /// Extended `BZHV` head records expose `FnHead::{effects, linear_type_params, consumes_params,
+    /// effect_type_params}` through their embedded `BZHD` v50 payload with exact round-trip fidelity.
+    #[test]
+    fn bzhv_extended_head_exposes_fn_effects_and_param_marks() {
+        let t = tys();
+        let mut effect_type_params = Vec::new_in(a());
+        effect_type_params.push((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::EMPTY))));
+        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F) {}";
+        let fn_key = ItemKey(0xfeed_face);
+        let lib_key = LibKey(ContentId([0x33; 32]));
+        let head = FnHead {
+            lib: lib_key,
+            text,
+            text_prefix: None,
+            text_inline: true,
+            container: None,
+            parent: 0,
+            own: 2,
+            declared: 2,
+            self_param: false,
+            header: RUST,
+            c_variadic: false,
+            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            cost: tc::CostContract::NONE,
+            effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::EMPTY)),
+            linear_type_params: 0b01,
+            consumes_params: 0b01,
+            effect_type_params,
+            legacy_const_generics: Vec::new_in(a()),
+            inputs: Vec::new_in(a()),
+            output: t.s,
+            has_body: true,
+            module: lib_key,
+            params: Vec::new_in(a()),
+            consts: Vec::new_in(a()),
+            bounds: Vec::new_in(a()),
+            self_: SelfTy::None,
+            self_assoc: Vec::new_in(a()),
+        };
+        let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
+        let bzhd = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode fn head: {e}"));
+        let ext = encode_extended_head(
+            &ExtendedHeadInput {
+                key: fn_key,
+                kind: HeadViewKind::Fn,
+                origin: DefOrigin::Item(lib_key),
+                fn_facts: Some(FnRowFacts::from_fn_head(&head, false, false)),
+                export_symbol: None,
+                link_symbol: None,
+                object_trait: None,
+                adt: None,
+                raw_bzhd: bzhd.as_slice(),
+            },
+            a(),
+        )
+        .unwrap_or_else(|e| panic!("encode BZHV: {e}"));
+        let view = HeadView::open_extended(ext.as_slice()).unwrap_or_else(|e| panic!("open BZHV: {e}"));
+        let decoded = decode(view.raw_bzhd(), Some(text), &tys_empty(), a()).unwrap_or_else(|e| panic!("decode raw_bzhd: {e}"));
+        let Head::Fn { head: back, .. } = &*decoded else {
+            panic!("expected Head::Fn");
+        };
+        assert_eq!(back.effects, head.effects);
+        assert_eq!(back.linear_type_params, 0b01);
+        assert_eq!(back.consumes_params, 0b01);
+        assert_eq!(back.effect_type_params.as_slice(), head.effect_type_params.as_slice());
     }
 
     /// Single-pass [`encode_with_digests_into`] reusing one [`EncodeScratch`] produces bytes,
@@ -6349,6 +6479,8 @@ mod region_tests {
                 assoc: Vec::new_in(a()),
                 fns: Vec::new_in(a()),
                 flags: tc::TraitFlags(tc::TraitFlags::LIFETIME_PARAMS),
+                linear_type_params: 0,
+                effect_type_params: Vec::new_in(a()),
                 members: Vec::new_in(a()),
                 self_outlives_params,
             }

@@ -1280,6 +1280,9 @@ impl IntrinsicClass {
             | Which::BlazeRecordsDisjoint
             | Which::BlazeVariantCount
             | Which::BlazeVariantName
+            | Which::BlazeFieldName
+            | Which::BlazeTypeSchemaHash
+            | Which::BlazeCodeId
             | Which::FieldRepresentingTypeName
             | Which::TypeIdVariantName
             | Which::TypeIdFunctionPtr

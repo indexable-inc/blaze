@@ -739,7 +739,7 @@ impl<'id> ComputeCluster<'id> {
             let req_guard = DropGuard::new(required_blobs, |v| v.free(alloc));
 
             let mut dedup_blobs =
-                match UnmanagedVec::try_with_capacity_in(req_guard.len(), alloc) {
+                match UnmanagedVec::try_with_capacity_in(alloc, req_guard.len()) {
                     Ok(v) => v,
                     Err(err) => return Err(err),
                 };
@@ -749,7 +749,7 @@ impl<'id> ComputeCluster<'id> {
             for &digest in req_guard.as_slice() {
                 match sorted_set_try_insert(&mut seen, digest, alloc) {
                     Ok(true) => {
-                        if let Err(refused) = dedup_blobs.try_push(digest, alloc) {
+                        if let Err(refused) = dedup_blobs.try_push(alloc, digest) {
                             dedup_err = Some(refused.why);
                             break;
                         }
@@ -850,7 +850,7 @@ impl<'id> ComputeCluster<'id> {
                     && self.all_task_slices_stalled(task, now_ms)
                 {
                     stragglers
-                        .try_push(task_idx, alloc)
+                        .try_push(alloc, task_idx)
                         .map_err(|refused| refused.why)?;
                 }
             }
@@ -1034,7 +1034,7 @@ impl<'id> ComputeCluster<'id> {
         if let Some(slice) = self.slices.get(slice_pos) {
             for &task_idx in slice.task_indices.as_slice() {
                 if let Some(task) = self.tasks.get(task_idx) {
-                    if let Err(refused) = req_tasks.try_push(task.spec, alloc) {
+                    if let Err(refused) = req_tasks.try_push(alloc, task.spec) {
                         req_tasks.free(alloc);
                         return Err(refused.why);
                     }
@@ -1413,7 +1413,7 @@ impl<'id> ComputeCluster<'id> {
             if let Some(task) = self.tasks.get(idx) {
                 if task.completed.is_none() && task.pending {
                     pending_indices
-                        .try_push(idx, alloc)
+                        .try_push(alloc, idx)
                         .map_err(|refused| refused.why)?;
                 }
             }
@@ -1537,7 +1537,7 @@ impl<'id> ComputeCluster<'id> {
             for &digest in task.required_blobs.as_slice() {
                 if sorted_set_contains(peer.known_blobs.as_slice(), &digest) {
                     saved = saved.saturating_add(1);
-                } else if let Err(refused) = missing.try_push(digest, alloc) {
+                } else if let Err(refused) = missing.try_push(alloc, digest) {
                     missing.free(alloc);
                     return Err(refused.why);
                 }
@@ -1545,14 +1545,14 @@ impl<'id> ComputeCluster<'id> {
             (peer.desc.peer_id, task.spec, missing, saved)
         };
 
-        let mut task_indices = match UnmanagedVec::try_with_capacity_in(1, alloc) {
+        let mut task_indices = match UnmanagedVec::try_with_capacity_in(alloc, 1) {
             Ok(v) => v,
             Err(err) => {
                 unconfirmed.free(alloc);
                 return Err(err);
             }
         };
-        if let Err(refused) = task_indices.try_push(task_idx, alloc) {
+        if let Err(refused) = task_indices.try_push(alloc, task_idx) {
             task_indices.free(alloc);
             unconfirmed.free(alloc);
             return Err(refused.why);
@@ -1560,14 +1560,14 @@ impl<'id> ComputeCluster<'id> {
 
         if unconfirmed.is_empty() {
             unconfirmed.free(alloc);
-            let mut req_tasks = match UnmanagedVec::try_with_capacity_in(1, alloc) {
+            let mut req_tasks = match UnmanagedVec::try_with_capacity_in(alloc, 1) {
                 Ok(v) => v,
                 Err(err) => {
                     task_indices.free(alloc);
                     return Err(err);
                 }
             };
-            if let Err(refused) = req_tasks.try_push(spec, alloc) {
+            if let Err(refused) = req_tasks.try_push(alloc, spec) {
                 req_tasks.free(alloc);
                 task_indices.free(alloc);
                 return Err(refused.why);
@@ -1647,7 +1647,7 @@ impl<'id> ComputeCluster<'id> {
         }
 
         if let Some(task) = self.tasks.get_mut(task_idx) {
-            if let Err(refused) = task.active_slices.try_push(slice_id, alloc) {
+            if let Err(refused) = task.active_slices.try_push(alloc, slice_id) {
                 if let Some(popped) = self.slices.pop() {
                     popped.drop_with(alloc);
                 }

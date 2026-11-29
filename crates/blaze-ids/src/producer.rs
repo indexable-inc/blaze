@@ -148,6 +148,7 @@ impl<P: Producer> fmt::Debug for ProducerId<P> {
 
 const BUILD_DOMAIN: &str = "blaze producer of the build";
 const SOURCE_DOMAIN: &str = "blaze producer of sources 1";
+const CODE_DOMAIN: &str = "blaze producer of code 1";
 const TEST_DOMAIN: &str = "blaze producer for a test";
 const TABLE_DOMAIN: &str = "blaze producer table";
 
@@ -175,6 +176,18 @@ impl Producers {
             if row != Row::Whole {
                 rows[row.index()] = row_digest(SOURCE_DOMAIN, row, &digest);
             }
+        }
+        Producers { rows }
+    }
+
+    /// Every row from `build_id`, overridden for each `(row, code_id)` entry under
+    /// [`CODE_DOMAIN`] (`"blaze producer of code 1"`), where `code_id` is a function's compile-time
+    /// behaviour identity (`core::reflect::code_id_of`). [`Row::Whole`] stays keyed by `build_id`
+    /// unless explicitly overridden in `entries`.
+    pub fn of_code(build_id: &[u8], entries: &[(Row, [u8; 32])]) -> Producers {
+        let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
+        for &(row, code_id) in entries {
+            rows[row.index()] = row_digest(CODE_DOMAIN, row, &code_id);
         }
         Producers { rows }
     }
@@ -270,6 +283,33 @@ mod tests {
         assert_ne!(one.get::<CodeBuilder>(), moved.get::<CodeBuilder>(), "changed source moves CodeBuilder");
         assert_ne!(one.get::<Whole>(), two.get::<Whole>(), "Whole always follows build_id");
         assert_ne!(one.get::<Names>(), two.get::<Names>(), "non-overridden rows follow build_id");
+        assert_ne!(one.get::<CodeBuilder>().id(), Producers::of_build(b"build-1").get::<CodeBuilder>().id());
+    }
+
+    /// Code-id rows (`Producers::of_code`) stay identical across different binary build ids under
+    /// `"blaze producer of code 1"`, are domain-separated from source/build rows, and keep
+    /// `Row::Whole` on `build_id` unless explicitly overridden.
+    #[test]
+    fn code_override_decouples_rows_and_allows_whole_override() {
+        let code_a = [0x33u8; 32];
+        let code_b = [0x44u8; 32];
+        let one = Producers::of_code(b"build-1", &[(Row::CodeBuilder, code_a), (Row::Names, code_a)]);
+        let two = Producers::of_code(b"build-2", &[(Row::CodeBuilder, code_a), (Row::Names, code_a)]);
+        let moved = Producers::of_code(b"build-1", &[(Row::CodeBuilder, code_b), (Row::Names, code_a)]);
+        let with_whole = Producers::of_code(b"build-1", &[(Row::Whole, code_a)]);
+        let with_whole_two = Producers::of_code(b"build-2", &[(Row::Whole, code_a)]);
+
+        assert_eq!(one.get::<CodeBuilder>(), two.get::<CodeBuilder>(), "same code id keeps CodeBuilder across builds");
+        assert_eq!(one.get::<Names>(), two.get::<Names>(), "same code id keeps Names across builds");
+        assert_ne!(one.get::<CodeBuilder>(), moved.get::<CodeBuilder>(), "changed code id moves CodeBuilder");
+        assert_eq!(one.get::<Names>(), moved.get::<Names>(), "unchanged code id keeps Names");
+        assert_ne!(one.get::<Whole>(), two.get::<Whole>(), "Whole stays on build_id when not overridden");
+        assert_eq!(with_whole.get::<Whole>(), with_whole_two.get::<Whole>(), "Whole follows code_id when explicitly overridden");
+        assert_ne!(
+            one.get::<CodeBuilder>().id(),
+            Producers::of_build_with_sources(b"build-1", &[(Row::CodeBuilder, code_a)]).get::<CodeBuilder>().id(),
+            "CODE_DOMAIN is distinct from SOURCE_DOMAIN"
+        );
         assert_ne!(one.get::<CodeBuilder>().id(), Producers::of_build(b"build-1").get::<CodeBuilder>().id());
     }
 }

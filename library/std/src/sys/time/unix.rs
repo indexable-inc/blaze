@@ -21,6 +21,19 @@ impl SystemTime {
     }
 
     pub fn now() -> SystemTime {
+        // blaze: capability gate and mockable host hook for wall clock (`sys::provider::caps`).
+        match crate::sys::provider::caps::wall_time() {
+            crate::sys::provider::caps::HookOutcome::Passthrough => {}
+            crate::sys::provider::caps::HookOutcome::Handled(Ok((secs, nanos))) => {
+                return SystemTime {
+                    t: Timespec::new(secs, nanos as i64)
+                        .expect("blaze capability provider returned invalid wall time"),
+                };
+            }
+            crate::sys::provider::caps::HookOutcome::Handled(Err(err)) => {
+                panic!("SystemTime::now() denied by blaze capability policy: {err}");
+            }
+        }
         // blaze: a process given a provider with a wall clock is told that time, whole
         // seconds, however often it asks (`sys::provider`); every other process reads the
         // system's clock, as the nightly's std does.
@@ -78,6 +91,19 @@ impl Instant {
     pub(crate) const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
     pub fn now() -> Instant {
+        // blaze: capability gate and mockable host hook for monotonic clock (`sys::provider::caps`).
+        match crate::sys::provider::caps::monotonic_time() {
+            crate::sys::provider::caps::HookOutcome::Passthrough => {}
+            crate::sys::provider::caps::HookOutcome::Handled(Ok((secs, nanos))) => {
+                return Instant {
+                    t: Timespec::new(secs, nanos as i64)
+                        .expect("blaze capability provider returned invalid monotonic time"),
+                };
+            }
+            crate::sys::provider::caps::HookOutcome::Handled(Err(err)) => {
+                panic!("Instant::now() denied by blaze capability policy: {err}");
+            }
+        }
         // https://pubs.opengroup.org/onlinepubs/9799919799/functions/clock_getres.html
         Instant { t: Timespec::now(Self::CLOCK_ID) }
     }

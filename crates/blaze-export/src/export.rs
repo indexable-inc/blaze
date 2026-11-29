@@ -440,7 +440,12 @@ pub fn export_dylib_par<'a, R: ExportRunner>(
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let init_plan = InitPlan { tls_init_fn: tls_init_sym, statics: program.inits, native_tail_len };
+    let init_plan = InitPlan {
+        tls_init_fn: tls_init_sym,
+        bootstrap_init_fn: program.bootstrap_init,
+        statics: program.inits,
+        native_tail_len,
+    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, alloc, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);

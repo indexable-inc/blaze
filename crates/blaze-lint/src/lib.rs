@@ -371,6 +371,15 @@ pub enum Rule {
     /// creating hidden `O(N²)` complexity. Default-on from [`Step::Suggest`] up.
     /// The lint `blaze::linear_in_loop`.
     LinearInLoop = 60,
+    /// A `#[blaze::coarse_key]` ADT passed (directly or transitively) as a parameter to a
+    /// `#[blaze::item_query]` function: a TYPED rule, decided by `blaze-typeck`
+    /// (`rules/capability.rs`), never by this crate's token pass ([`Rule::typed`]). Error at
+    /// every step ([`Step::levels`]). The lint `blaze::coarse_key_in_item_query`.
+    CoarseKeyInItemQuery = 61,
+    /// `unsafe` code (`unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`,
+    /// `#[unsafe(..)]`) disallowed when `--allow-unsafe` is not enabled. Error when enabled
+    /// ([`Step::levels`]). The lint `blaze::unsafe_disallowed`.
+    UnsafeDisallowed = 62,
 }
 
 impl Rule {
@@ -415,7 +424,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 51] = [
+    const BUILT_IN: [Rule; 53] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -467,6 +476,8 @@ impl Rule {
         Rule::LocalBorrowAcrossDo,
         Rule::SuspendInSansIo,
         Rule::LinearInLoop,
+        Rule::CoarseKeyInItemQuery,
+        Rule::UnsafeDisallowed,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -545,6 +556,8 @@ impl Rule {
             Rule::LocalBorrowAcrossDo => "local-borrow-across-do",
             Rule::SuspendInSansIo => "suspend-in-sans-io",
             Rule::LinearInLoop => "linear-in-loop",
+            Rule::CoarseKeyInItemQuery => "coarse-key-in-item-query",
+            Rule::UnsafeDisallowed => "unsafe-disallowed",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -597,6 +610,8 @@ impl Rule {
             Rule::LocalBorrowAcrossDo => Some("local_borrow_across_do"),
             Rule::SuspendInSansIo => Some("suspend_in_sans_io"),
             Rule::LinearInLoop => Some("linear_in_loop"),
+            Rule::CoarseKeyInItemQuery => Some("coarse_key_in_item_query"),
+            Rule::UnsafeDisallowed => Some("unsafe_disallowed"),
             _ => None,
         }
     }
@@ -619,6 +634,7 @@ impl Rule {
                 | Rule::CapabilityInSansIo
                 | Rule::LocalBorrowAcrossDo
                 | Rule::SuspendInSansIo
+                | Rule::CoarseKeyInItemQuery
         )
     }
 
@@ -656,7 +672,7 @@ impl Rule {
         }
         match self {
             Rule::Allocs => TestBits::CFG,
-            Rule::UnsafeComment | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
+            Rule::UnsafeComment | Rule::UnsafeDisallowed | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
             _ => TestBits::ANY,
         }
     }
@@ -875,6 +891,8 @@ pub enum Template {
     /// An `O(N)` linear scan (`.iter().{any,find,position,rposition}(..)`, `.iter().rev().find(..)`,
     /// `.scan_for(..)`, or `.contains(..)` on a `Vec`/slice) inside a loop body (`O(N²)` total).
     LinearScanInLoop = 431,
+    /// `unsafe` code disallowed when `--allow-unsafe` is not enabled.
+    UnsafeDisallowed = 440,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -936,6 +954,7 @@ impl Template {
             410 => Rule::HeapLeak,
             420 => Rule::ParallelVecs,
             430..=431 => Rule::LinearInLoop,
+            440 => Rule::UnsafeDisallowed,
             _ => match rules::by_template(self) {
                 Some(module) => module.rule,
                 None => Rule::VariantCount,
@@ -1039,6 +1058,7 @@ impl Template {
             Template::ParallelVecs => "parallel-vecs",
             Template::LinearShiftInLoop => "linear-shift-in-loop",
             Template::LinearScanInLoop => "linear-scan-in-loop",
+            Template::UnsafeDisallowed => "unsafe-disallowed",
             // A module rule's template: its rule's name (its kinds are its findings' first
             // argument, `kind_of`).
             module => match rules::by_template(module) {
@@ -1693,6 +1713,8 @@ impl Step {
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
             .with(Rule::SuspendInSansIo, Level::Error)
+            .with(Rule::CoarseKeyInItemQuery, Level::Error)
+            .with(Rule::UnsafeDisallowed, Level::Error)
     }
 }
 

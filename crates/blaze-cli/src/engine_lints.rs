@@ -110,6 +110,13 @@ const RULE: &str = "blaze-cli engine_lints.rs";
 /// Its source (rule 21): the file part's (every unit's name and key, lints.rs `file_part`; a
 /// unit's key holds its marks' key), the rule set's id (a change of the step or of `lints-add`
 /// relints every unit and nothing else) and the edition.
+pub(crate) fn rules_with_unsafe_policy(mut rules: RuleSet, policy: crate::names::UnsafePolicy) -> RuleSet {
+    if policy.forbids_non_blessed() {
+        rules = rules.with(Rule::UnsafeDisallowed);
+    }
+    rules
+}
+
 pub(crate) fn plan<'h>(outlined: &[Outlined<'_>], external: &[Name], rules: &RuleSet, alloc: SharedAlloc<'h>) -> SVec<'h, Planned> {
     let mut planned = SVec::new_in(alloc);
     let set = rules.id();

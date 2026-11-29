@@ -161,11 +161,35 @@ impl<'a> NativeInputs<'a> {
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.
-    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s NativeInput<'a>> + 's
+    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> Granted<'s, 'a>
     where
         'a: 's,
     {
-        self.inputs.iter().filter(move |input| input.granted(package, on))
+        Granted { iter: self.inputs.iter(), package, on }
+    }
+}
+
+/// Iterator over the [`NativeInput`]s granted to a package ([`NativeInputs::granted`]).
+pub struct Granted<'s, 'a> {
+    iter: core::slice::Iter<'s, NativeInput<'a>>,
+    package: &'s str,
+    on: &'s dyn Fn(&str) -> bool,
+}
+
+impl<'s, 'a> Iterator for Granted<'s, 'a> {
+    type Item = &'s NativeInput<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(input) = self.iter.next() {
+            if input.granted(self.package, self.on) {
+                return Some(input);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.iter.len()))
     }
 }
 

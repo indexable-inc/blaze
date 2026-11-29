@@ -12,6 +12,8 @@
 use blaze_drive::{Input, Name};
 use blaze_fetch::PackView;
 use blaze_ids::ContentId;
+use blaze_keyed::proof::{Snapshot, scope};
+use blaze_keyed::tracked::{BodyGrain, KeyProof, Tracked};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_scope::crate_env::EnvLent;
 use blaze_world::PackOrigin;
@@ -69,14 +71,30 @@ const SOURCE_DOMAIN: &str = "blaze-cli body check source 6";
 /// The body checker's identity is not typed in here (decision D105): it is the table's
 /// `Row::BodyChecker` (blaze_ids::producer), and it moves with the checker's code, never by hand.
 
-/// A body part's source: its item's text digest `item` alone. What else its check reads is in
-/// its read list: its file's `Surface` and the `Signature` of each head it used (D114 (d);
-/// `around_bodies`, the file's text around its bodies, is gone). The checker's own identity is
-/// in the tool (`Row::BodyChecker`, D105).
+/// Tracked read tag for a body item's text digest under [`BodyGrain`].
+const BODY_TEXT_FACT_TAG: u16 = 1;
+
+/// Seals a body part's item-grained key proof under [`BodyGrain`] in snapshot `'s`, recording the
+/// body item's text digest as its sole tracked read (D114 (d); rule 21).
+pub(crate) fn seal_body_source<'s>(snap: Snapshot<'s>, item: ContentId) -> KeyProof<'s, BodyGrain> {
+    let domain_subject = ContentId::of(SOURCE_DOMAIN, &item.0);
+    let mut tracked = Tracked::<'s, '_, BodyGrain, ContentId>::new(snap, &item, domain_subject);
+    let _ = tracked.read(BODY_TEXT_FACT_TAG, item, |&digest| ((), digest));
+    tracked.seal(domain_subject)
+}
+
+/// A body part's source: its item's text digest `item` alone, sealed through [`Tracked`] under
+/// [`BodyGrain`] (zero coarse graph inputs). What else its check reads is in its read list: its
+/// file's `Surface` and the `Signature` of each head it used (D114 (d); `around_bodies`, the
+/// file's text around its bodies, is gone). The checker's own identity is in the tool
+/// (`Row::BodyChecker`, D105).
 pub(crate) fn body_source(item: ContentId) -> ContentId {
-    let mut h = blaze_ids::Hasher::new(SOURCE_DOMAIN);
-    h.update(&item.0);
-    h.finish()
+    scope(|snap| {
+        let proof = seal_body_source(snap, item);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
 }
 
 /// The crate list of the command's `UnitGraph` and its trees, each opened once a command
@@ -1232,5 +1250,19 @@ mod shared_pack_tests {
         assert_eq!(fresh_entry.as_str(), Some("pub fn one() -> u32 { 2 }\n"));
         assert_eq!(fresh_entry.digest(), Some(expected_second));
         assert_eq!(fresh.get_digest("src/lib.rs"), Some(expected_second));
+    }
+
+    #[test]
+    fn body_source_seals_item_grain_proof_deterministically() {
+        let a = ContentId::of("body test", b"fn a() {}");
+        let b = ContentId::of("body test", b"fn b() {}");
+        assert_eq!(body_source(a), body_source(a));
+        assert_ne!(body_source(a), body_source(b));
+        scope(|snap| {
+            let proof = seal_body_source(snap, a);
+            assert_eq!(proof.read_count(), 1);
+            assert_eq!(proof.key(), body_source(a));
+            proof.discard();
+        });
     }
 }

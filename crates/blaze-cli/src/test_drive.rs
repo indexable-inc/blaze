@@ -3524,6 +3524,10 @@ pub(crate) struct Launched<'c, 'h, 'a> {
     /// Per-suite validated `Roots<'a>` populated by [`EntryCheck::refusal`] and consumed here
     /// synchronously before spawning (never held across `.await`, rule 27).
     pub roots_cache: &'c RefCell<RootsCache<'a>>,
+    /// Encoded `__BLAZE_GRANTS` wire string injected into each spawned test process when grants
+    /// are specified or a remote checkout is tested (`None` falls back to deny-all `"1:"` for
+    /// checkouts under `.blaze/v2/remote-checkouts`).
+    pub grants_wire: Option<&'c str>,
 }
 
 /// The test profile with the one grant a native image needs: `dlopen` maps `<store>/<64 hex>`
@@ -3915,12 +3919,22 @@ impl<'c> Launched<'c, '_, '_> {
             }
         }
         vars.extend_from_slice(bin_env_pairs.as_slice());
+        let effective_grants = self.grants_wire.or_else(|| {
+            self.place
+                .checkout
+                .contains(crate::remote_checkout::REMOTE_CHECKOUTS)
+                .then_some("1:")
+        });
         let command = self.env.iter().copied().filter(|(name, _)| {
             *name != "TMPDIR"
+                && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
                 && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
                 && !bin_env_pairs.iter().any(|(set, _)| set == name)
         });
         run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
+        if let Some(wire) = effective_grants {
+            vars.push((crate::grant_spec::VAR, wire));
+        }
         let lazy_native = self.native.filter(|_| !eager_native).map(|send| bstd::mem::format_in!(frame, "lazy:{}", send.hex));
         if let Some(send) = self.native {
             let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
@@ -5177,9 +5191,16 @@ pub(crate) struct DirtySuites<'a, 'm, D: blaze_core::Driver> {
     steps_left: usize,
     most: usize,
     alloc: Alloc<'a>,
+    grants_wire: Option<&'a str>,
 }
 
 impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
+    /// Attaches an encoded `__BLAZE_GRANTS` wire string to forward into every spawned test process.
+    pub(crate) fn with_grants_wire(mut self, grants_wire: Option<&'a str>) -> Self {
+        self.grants_wire = grants_wire;
+        self
+    }
+
     /// Whether suite `index` has at least one runnable test that missed `TestCache`.
     pub(crate) fn is_suite_dirty(&self, index: usize) -> bool {
         self.dirty_suites.get(index).copied().unwrap_or(false)
@@ -5452,6 +5473,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         steps_left: most.saturating_sub(steps_used),
         most,
         alloc,
+        grants_wire: None,
     }))
 }
 
@@ -5515,7 +5537,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                     run_dirty(
                         &sel_cx, fs, env, host, clock, err, suites, bins, ids, typed, certificate, config, args, lent,
                         tables, watch, make_watch, frame, self.alloc, Some(relay), &mut self.machine, self.pending_runs,
-                        self.steps_left, self.most, self.locations, &mut self.cache, &mut print,
+                        self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
                     )
                 })
             }
@@ -5523,7 +5545,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                 run_dirty(
                     &sel_cx, fs, env, host, clock, err, suites, bins, ids, typed, certificate, config, args, lent,
                     tables, watch, make_watch, frame, self.alloc, None, &mut self.machine, self.pending_runs,
-                    self.steps_left, self.most, self.locations, &mut self.cache, &mut print,
+                    self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
                 )
             }
         }?;
@@ -5747,6 +5769,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     args: &[&str], lent: &CommandLent, tables: Alloc<'static>, watch: &dyn Watch, make_watch: blaze_ladder::run::make_one::MakeWatch<'static>, frame: &Frame,
     alloc: Alloc<'a>, relay: Option<&CodeRelay<'_>>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
     steps_left: usize, most: usize, locations: &[Location], cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
+    grants_wire: Option<&str>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
 ) -> Result<Status, DriveError> {
     let env = env.ok_or(DriveError::Missing(bstd::io::Missing { capability: "env" }))?;
@@ -5875,6 +5898,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
             bins: bin_server.as_ref(),
             expose_bins: unit.expose_bins,
             roots_cache,
+            grants_wire,
         }));
         child_base += tests.len();
         checks.push(Some(EntryCheck {

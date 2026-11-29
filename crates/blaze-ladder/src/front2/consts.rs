@@ -1722,8 +1722,12 @@ impl<'n> Consts<'n> {
         // Lowering a member may make its head. Record the defining tokens even
         // on a refusal, retaining lowering's original diagnostic when it failed.
         let source = r.store.read_const_body(r.names, r.keys, item);
-        let lowered = lowered.map_err(|error| ConstFail::Body { item, error })?;
+        let mut lowered = lowered.map_err(|error| ConstFail::Body { item, error })?;
         source.map_err(|error| ConstFail::Body { item, error })?;
+        if !lowered.typeck.inline_fors.is_empty() {
+            super::inline_for::expand_concrete_body(r, prepared, &mut lowered)
+                .map_err(|error| ConstFail::Check { item, error })?;
+        }
         let (checked, lits) = {
             let view = lowered.lowered.view();
             let spell = Spelling::of(&view).map_err(|why| ConstFail::Spelling { item, why })?;

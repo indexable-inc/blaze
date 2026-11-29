@@ -111,6 +111,19 @@ pub enum TypedFinding {
         owner: ItemKey,
         at: Range,
     },
+    /// `coarse-key-in-item-query`: a `#[blaze::coarse_key]` ADT reached (directly or transitively,
+    /// owned or borrowed) by a parameter type of a `#[blaze::item_query]` function
+    /// (rules/capability.rs), forbidden because item-grained queries must not depend on coarse
+    /// graph-level digests.
+    CoarseKeyInItemQuery {
+        func: ItemKey,
+        param: crate::ids::Name,
+        param_index: u32,
+        coarse_adt: ItemKey,
+        via_adt: Option<ItemKey>,
+        borrowed: bool,
+        at: Range,
+    },
 }
 
 impl TypedFinding {
@@ -123,6 +136,7 @@ impl TypedFinding {
             TypedFinding::CapabilityInSansIo { .. } => "capability-in-sans-io",
             TypedFinding::LocalBorrowAcrossDo { .. } => "local-borrow-across-do",
             TypedFinding::SuspendInSansIo { .. } => "suspend-in-sans-io",
+            TypedFinding::CoarseKeyInItemQuery { .. } => "coarse-key-in-item-query",
         }
     }
 
@@ -134,7 +148,8 @@ impl TypedFinding {
             | TypedFinding::Cost { at, .. }
             | TypedFinding::CapabilityInSansIo { at, .. }
             | TypedFinding::LocalBorrowAcrossDo { at, .. }
-            | TypedFinding::SuspendInSansIo { at, .. } => at,
+            | TypedFinding::SuspendInSansIo { at, .. }
+            | TypedFinding::CoarseKeyInItemQuery { at, .. } => at,
         }
     }
 
@@ -148,6 +163,10 @@ impl TypedFinding {
             TypedFinding::CapabilityInSansIo { borrowed, at, .. } => (at.start, at.end, 3, if borrowed { 1 } else { 0 }),
             TypedFinding::LocalBorrowAcrossDo { at, .. } => (at.start, at.end, 4, 0),
             TypedFinding::SuspendInSansIo { at, .. } => (at.start, at.end, 5, 0),
+            TypedFinding::CoarseKeyInItemQuery { param_index, at, .. } => {
+                let sub = if param_index > u8::MAX as u32 { u8::MAX } else { param_index as u8 };
+                (at.start, at.end, 6, sub)
+            }
         }
     }
 }

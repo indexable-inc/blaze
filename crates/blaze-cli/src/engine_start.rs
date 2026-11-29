@@ -315,6 +315,16 @@ pub(crate) fn command(
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
     }
+    if flags.jit || flags.aot || flags.release {
+        return Err(CliError::Usage("--jit, --aot and --release are `blaze build`'s"));
+    }
+    if !flags.quiet {
+        match command {
+            Command::Run => crate::print_blaze_version(cx, err)?,
+            Command::Test => crate::print_blaze_version(cx, out)?,
+            Command::Check => {}
+        }
+    }
     let select = match command {
         Command::Test => run_package::Select { test_packages: packages.as_slice(), bin: flags.select.bin, ..run_package::Select::NONE },
         Command::Run | Command::Check => run_package::Select { test_packages: packages.as_slice(), ..flags.select },

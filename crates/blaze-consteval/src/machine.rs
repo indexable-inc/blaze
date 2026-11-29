@@ -2623,6 +2623,58 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 self.static_str(text.as_bytes())
             }
+            Intrinsic::BlazeFieldName => {
+                let t = t0.ok_or(malformed("`blaze_field_name` with no type"))?;
+                let raw_variant = int(0)?;
+                let raw_field = int(1)?;
+                self.intrinsic_blaze_field_name(t, raw_variant, raw_field)
+            }
+            Intrinsic::BlazeTypeSchemaHash => {
+                let t = t0.ok_or(malformed("`blaze_type_schema_hash` with no type"))?;
+                let digest = self.type_schema_hash(t)?;
+                self.write_bytes32(digest, rt)
+            }
+            Intrinsic::BlazeCodeId => {
+                let f = t0.ok_or(malformed("`blaze_code_id` with no type"))?;
+                let digest = match self.node(f)? {
+                    PNode::FnDef(item, args) => {
+                        let (resolved_item, resolved_args) = self.resolve(item, args)?;
+                        let code_id = self.world.code_id(resolved_item);
+                        self.read_add(code_id);
+                        blaze_build::intrinsics::fn_code_id(
+                            code_id,
+                            None,
+                            resolved_args,
+                            self.ground.view(),
+                            self.alloc,
+                        )
+                        .map_err(|_| malformed("`blaze_code_id` arguments past the ground table"))?
+                    }
+                    PNode::Closure { owner, ordinal, args } => {
+                        let code_id = self.world.code_id(owner);
+                        self.read_add(code_id);
+                        blaze_build::intrinsics::fn_code_id(
+                            code_id,
+                            Some(ordinal),
+                            args,
+                            self.ground.view(),
+                            self.alloc,
+                        )
+                        .map_err(|_| malformed("`blaze_code_id` closure arguments past the ground table"))?
+                    }
+                    PNode::FnPtr(..) => {
+                        return Err(unsupported(
+                            "`blaze_code_id` requires a concrete function item or closure type, not a `fn` pointer",
+                        ));
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            "`blaze_code_id` requires a concrete function item or closure type",
+                        ));
+                    }
+                };
+                self.write_bytes32(digest, rt)
+            }
             // `raw_eq::<T>(a, b)` ("Determines whether the raw bytes of the two values are
             // equal") and `compare_bytes(left, right, bytes)` ("Lexicographically compare ... as
             // unsigned bytes"): one bounds, init and provenance check per slice, then direct
@@ -2769,6 +2821,181 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.work.mem.write(p, 8, Scalar::Int(bits & u128::from(u64::MAX)))?;
         self.work.mem.write(p.at(8), 8, Scalar::Int(bits >> 64))?;
         Ok(Val::Mem(p))
+    }
+
+    fn write_bytes32(&mut self, bytes: [u8; 32], rt: PTy) -> R<'a, Val> {
+        let info = self.tyinfo(rt)?;
+        if info.repr != Repr::Mem(32) {
+            return Err(malformed("a 32-byte digest intrinsic result that is not `[u8; 32]`"));
+        }
+        let p = self.temp_i(info)?;
+        self.work.mem.fill(p.alloc, &bytes, &[])?;
+        Ok(Val::Mem(p))
+    }
+
+    fn intrinsic_blaze_field_name(&mut self, t: PTy, raw_variant: u128, raw_field: u128) -> R<'a, Val> {
+        let mut text = blaze_own::String::new_in(self.alloc);
+        if let (Ok(v_idx), Ok(f_idx)) = (u32::try_from(raw_variant), u32::try_from(raw_field)) {
+            match self.ground.view().get(t).copied() {
+                Some(PNode::Adt(adt_key, _)) => {
+                    self.read_add(self.world.code_id(adt_key));
+                    let adt = self
+                        .world
+                        .adt(adt_key)
+                        .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
+                    if let Some(v) = adt.variants.get(v_idx as usize)
+                        && f_idx < v.fields.len
+                    {
+                        if v.ctor == blaze_typeck::CtorKind::Tuple {
+                            push_decimal_u32(&mut text, f_idx);
+                        } else {
+                            let names = self
+                                .world
+                                .type_names()
+                                .ok_or(unsupported("`blaze_field_name` in a world that names no items (`ConstWorld::type_names`)"))?;
+                            let _ = names.field_name(adt_key, v_idx, f_idx, &mut |s| text.push_str(s));
+                        }
+                    }
+                }
+                Some(PNode::Tuple(l)) => {
+                    if v_idx == 0 && f_idx < l.len {
+                        push_decimal_u32(&mut text, f_idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.static_str(text.as_bytes())
+    }
+
+    fn type_schema_hash(&mut self, root: PTy) -> R<'a, [u8; 32]> {
+        use blaze_build::schema_hash::{
+            AdtSchemaInfo, FieldSchemaInfo, MAX_TY_WALK, VariantSchemaInfo, hash_type_schema,
+        };
+
+        let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seen_adts: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut adts: Vec<ResolvedSchemaAdt, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut variants: Vec<ResolvedSchemaVariant, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut fields: Vec<FieldSchemaInfo, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut steps: usize = 0;
+
+        work.push(root);
+        while let Some(ty) = work.pop() {
+            steps = steps.saturating_add(1);
+            if steps > MAX_TY_WALK {
+                break;
+            }
+            let Some(node) = self.ground.view().get(ty).copied() else {
+                continue;
+            };
+            match node {
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
+                    if let Ok(slice) = self.ground.view().list(l) {
+                        for &child in slice {
+                            work.push(child);
+                        }
+                    }
+                }
+                PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) | PNode::ConstValue { ty: elem, .. } => {
+                    work.push(elem);
+                }
+                PNode::Adt(adt_key, args_list) => {
+                    if seen_adts.contains(&ty) {
+                        continue;
+                    }
+                    seen_adts.push(ty);
+                    self.read_add(self.world.code_id(adt_key));
+                    if let Ok(slice) = self.ground.view().list(args_list) {
+                        for &arg in slice {
+                            work.push(arg);
+                        }
+                    }
+                    let (kind, variant_count, v_headers, f_names) = {
+                        let adt = self
+                            .world
+                            .adt(adt_key)
+                            .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
+                        let vc = u32::try_from(adt.variants.len()).map_err(|_| malformed("ADT variant count past u32"))?;
+                        if usize::try_from(vc).map_or(true, |n| n > MAX_TY_WALK.saturating_sub(steps)) {
+                            return Err(unsupported("type schema walk exceeded MAX_TY_WALK"));
+                        }
+                        let mut vh: Vec<(Name, blaze_typeck::CtorKind, u32, u32), Alloc<'a>> =
+                            Vec::with_capacity_in(adt.variants.len(), self.alloc);
+                        for v in adt.variants {
+                            vh.push((v.name, v.ctor, v.fields.start, v.fields.len));
+                        }
+                        let mut fnm: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(adt.fields.len(), self.alloc);
+                        for f in adt.fields {
+                            fnm.push(f.name);
+                        }
+                        (adt.kind, vc, vh, fnm)
+                    };
+                    let repr = self
+                        .world
+                        .repr(adt_key)
+                        .map_err(|m| Stop::Refused(Refusal::Missing { what: "ADT definition", item: m.item }))?;
+                    let mut discrs: Vec<i128, Alloc<'a>> = Vec::new_in(self.alloc);
+                    if kind == AdtKind::Enum && variant_count > 0 {
+                        let mut discr_reads = Vec::new_in(self.alloc);
+                        discriminants_planted(self.world, adt_key, variant_count, &mut discrs, &mut discr_reads, self.alloc, self.plant)?;
+                        for id in discr_reads.iter().copied() {
+                            self.read_add(id);
+                        }
+                    }
+                    let variants_start = variants.len();
+                    for v in 0..variant_count {
+                        let (v_name, v_ctor, f_start, f_len) = v_headers[v as usize];
+                        if usize::try_from(f_len).map_or(true, |n| n > MAX_TY_WALK.saturating_sub(steps)) {
+                            return Err(unsupported("type schema walk exceeded MAX_TY_WALK"));
+                        }
+                        let fields_start = fields.len();
+                        for f in 0..f_len {
+                            let f_name = f_names
+                                .get((f_start + f) as usize)
+                                .copied()
+                                .ok_or(malformed("ADT field past its fields table"))?;
+                            let f_ty = self.field_ty(ty, v, f)?;
+                            let offset = match self.field_offset(ty, v, f) {
+                                Ok(off) => Some(off),
+                                Err(Stop::Need(n)) => return Err(Stop::Need(n)),
+                                Err(Stop::Refused(Refusal::Missing { what, item })) => {
+                                    return Err(Stop::Refused(Refusal::Missing { what, item }));
+                                }
+                                Err(_) => None,
+                            };
+                            fields.push(FieldSchemaInfo { name: f_name, offset, ty: f_ty });
+                            work.push(f_ty);
+                        }
+                        let discriminant = if kind == AdtKind::Enum { discrs.get(v as usize).copied() } else { None };
+                        variants.push(ResolvedSchemaVariant {
+                            info: VariantSchemaInfo { name: v_name, ctor: v_ctor, discriminant, field_count: f_len },
+                            fields_start,
+                            fields_len: fields.len() - fields_start,
+                        });
+                    }
+                    adts.push(ResolvedSchemaAdt {
+                        adt: adt_key,
+                        args: args_list,
+                        info: AdtSchemaInfo { kind, repr, variant_count },
+                        variants_start,
+                        variants_len: variants.len() - variants_start,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let tys = self.ground.view();
+        let facts = ConstevalSchemaFacts {
+            world: self.world,
+            tys,
+            adts: &adts,
+            variants: &variants,
+            fields: &fields,
+        };
+        hash_type_schema(&facts, tys, root, self.alloc)
+            .map_err(|err| Stop::Refused(Refusal::Unsupported { what: err.what() }))
     }
 
     fn read_type_id(&mut self, v: Val) -> R<'a, u128> {
@@ -3427,6 +3654,129 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn permits(&mut self, check: blaze_build::intrinsics::validity::Check, t: PTy) -> R<'a, bool> {
         let (mut cx, l) = self.cx();
         Ok(l.permits(check, t, &mut cx)?)
+    }
+}
+
+fn push_decimal_u32(out: &mut blaze_own::String<Alloc<'_>>, mut n: u32) {
+    let mut digits = [0u8; 10];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&digits[at..]) {
+        out.push_str(s);
+    }
+}
+
+struct ResolvedSchemaAdt {
+    adt: ItemKey,
+    args: List,
+    info: blaze_build::schema_hash::AdtSchemaInfo,
+    variants_start: usize,
+    variants_len: usize,
+}
+
+struct ResolvedSchemaVariant {
+    info: blaze_build::schema_hash::VariantSchemaInfo,
+    fields_start: usize,
+    fields_len: usize,
+}
+
+struct ConstevalSchemaFacts<'w, 'g, 's, W: ConstWorld> {
+    world: &'w W,
+    tys: PTys<'g>,
+    adts: &'s [ResolvedSchemaAdt],
+    variants: &'s [ResolvedSchemaVariant],
+    fields: &'s [blaze_build::schema_hash::FieldSchemaInfo],
+}
+
+impl<W: ConstWorld> ConstevalSchemaFacts<'_, '_, '_, W> {
+    fn find_adt(&self, adt: ItemKey, args: &[PTy]) -> Result<&ResolvedSchemaAdt, blaze_build::schema_hash::SchemaHashError> {
+        self.adts
+            .iter()
+            .find(|entry| entry.adt == adt && self.tys.list(entry.args).ok() == Some(args))
+            .ok_or(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+                what: "ADT metadata not resolved for schema hash",
+            })
+    }
+}
+
+impl<W: ConstWorld> blaze_build::schema_hash::SchemaFacts for ConstevalSchemaFacts<'_, '_, '_, W> {
+    fn adt_info(
+        &self,
+        adt: ItemKey,
+        args: &[PTy],
+    ) -> Result<blaze_build::schema_hash::AdtSchemaInfo, blaze_build::schema_hash::SchemaHashError> {
+        Ok(self.find_adt(adt, args)?.info)
+    }
+
+    fn item_path(
+        &self,
+        adt: ItemKey,
+        out: &mut dyn FnMut(&str),
+    ) -> Result<(), blaze_build::schema_hash::SchemaHashError> {
+        let Some(names) = self.world.type_names() else {
+            return Err(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+                what: "`blaze_type_schema_hash` in a world that names no items (`ConstWorld::type_names`)",
+            });
+        };
+        if !names.item_path(adt, out) {
+            return Err(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+                what: "ADT item has no path in `TypeNames`",
+            });
+        }
+        Ok(())
+    }
+
+    fn variant_info(
+        &self,
+        adt: ItemKey,
+        args: &[PTy],
+        variant: u32,
+    ) -> Result<blaze_build::schema_hash::VariantSchemaInfo, blaze_build::schema_hash::SchemaHashError> {
+        let entry = self.find_adt(adt, args)?;
+        let idx = usize::try_from(variant).map_err(|_| blaze_build::schema_hash::SchemaHashError::FactsFailed {
+            what: "variant index overflow",
+        })?;
+        if idx >= entry.variants_len {
+            return Err(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+                what: "variant index past ADT variants",
+            });
+        }
+        Ok(self.variants[entry.variants_start + idx].info)
+    }
+
+    fn field_info(
+        &self,
+        adt: ItemKey,
+        args: &[PTy],
+        variant: u32,
+        field: u32,
+    ) -> Result<blaze_build::schema_hash::FieldSchemaInfo, blaze_build::schema_hash::SchemaHashError> {
+        let entry = self.find_adt(adt, args)?;
+        let v_idx = usize::try_from(variant).map_err(|_| blaze_build::schema_hash::SchemaHashError::FactsFailed {
+            what: "variant index overflow",
+        })?;
+        if v_idx >= entry.variants_len {
+            return Err(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+                what: "variant index past ADT variants",
+            });
+        }
+        let v = &self.variants[entry.variants_start + v_idx];
+        let f_idx = usize::try_from(field).map_err(|_| blaze_build::schema_hash::SchemaHashError::FactsFailed {
+            what: "field index overflow",
+        })?;
+        if f_idx >= v.fields_len {
+            return Err(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+                what: "field index past variant fields",
+            });
+        }
+        Ok(self.fields[v.fields_start + f_idx])
     }
 }
 

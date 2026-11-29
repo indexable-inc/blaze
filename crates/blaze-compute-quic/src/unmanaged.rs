@@ -37,7 +37,7 @@ pub(crate) fn try_push_linear<'a, 'id, T, A: Allocator>(
 where
     T: DropWith<&'a BrandedAlloc<'id, A>>,
 {
-    match vec.try_push(value, alloc) {
+    match vec.try_push(alloc, value) {
         Ok(()) => Ok(()),
         Err(refused) => {
             refused.value.drop_with(alloc);
@@ -51,8 +51,8 @@ pub(crate) fn try_clone_slice<'id, T: Copy, A: Allocator>(
     slice: &[T],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, T>, AllocFailure> {
-    let mut out = UnmanagedVec::try_with_capacity_in(slice.len(), alloc)?;
-    if let Err(err) = out.try_extend_from_slice(slice, alloc) {
+    let mut out = UnmanagedVec::try_with_capacity_in(alloc, slice.len())?;
+    if let Err(err) = out.try_extend_from_slice(alloc, slice) {
         out.free(alloc);
         return Err(err);
     }
@@ -77,7 +77,7 @@ pub(crate) fn insert_shift<'id, T, A: Allocator>(
     value: T,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), Refused<T>> {
-    vec.try_push(value, alloc)?;
+    vec.try_push(alloc, value)?;
     if let Some(tail) = vec.as_mut_slice().get_mut(index..) {
         tail.rotate_right(1);
     }

@@ -539,16 +539,9 @@ impl Region {
     /// # Errors
     ///
     /// On a sparse region ([`Region::reserve_sparse`]), whose bytes must stay readable.
-    pub fn discard_after(&mut self, keep: usize) -> io::Result<()> {
+    pub fn discard_after(&mut self, keep: usize) -> Result<(), OsError> {
         if self.sparse {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                // alloc: the error of a refused discard, once
-                format!(
-                    "a sparse {:?} region of {} bytes is never discarded: its owner reads past what it committed",
-                    self.tag, self.reserved
-                ),
-            ));
+            return Err(OsError::SparseDecommit { tag: self.tag, reserved: self.reserved });
         }
         let align = if self.pages.is_huge() && keep > huge_unit() {
             huge_unit()

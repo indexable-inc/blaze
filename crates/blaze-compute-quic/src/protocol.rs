@@ -638,7 +638,7 @@ impl<'id> WireFrame<'id> {
         if total_len > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge { len: total_len, limit: MAX_FRAME_BYTES });
         }
-        let mut out = UnmanagedVec::try_with_capacity_in(total_len, alloc)
+        let mut out = UnmanagedVec::try_with_capacity_in(alloc, total_len)
             .map_err(ProtocolError::AllocFailed)?;
         if let Err(err) = self.encode_into(&mut out, alloc) {
             out.free(alloc);
@@ -665,7 +665,7 @@ impl<'id> WireFrame<'id> {
             u32::try_from(payload_len).map_err(|_| ProtocolError::LengthOverflow)?;
 
         let start = out.len();
-        if let Err(err) = out.try_reserve_exact(total_len, alloc) {
+        if let Err(err) = out.try_reserve_exact(alloc, total_len) {
             return Err(ProtocolError::AllocFailed(err));
         }
 
@@ -760,7 +760,7 @@ impl<'id> WireFrame<'id> {
                         remaining: reader.remaining(),
                     });
                 }
-                let mut tasks = UnmanagedVec::try_with_capacity_in(count, alloc)
+                let mut tasks = UnmanagedVec::try_with_capacity_in(alloc, count)
                     .map_err(ProtocolError::AllocFailed)?;
                 let mut idx = 0usize;
                 while idx < count {
@@ -771,7 +771,7 @@ impl<'id> WireFrame<'id> {
                             return Err(err);
                         }
                     };
-                    if let Err(refused) = tasks.try_push(spec, alloc) {
+                    if let Err(refused) = tasks.try_push(alloc, spec) {
                         tasks.free(alloc);
                         return Err(ProtocolError::AllocFailed(refused.why));
                     }
@@ -798,7 +798,7 @@ impl<'id> WireFrame<'id> {
                         remaining: reader.remaining(),
                     });
                 }
-                let mut records = UnmanagedVec::try_with_capacity_in(count, alloc)
+                let mut records = UnmanagedVec::try_with_capacity_in(alloc, count)
                     .map_err(ProtocolError::AllocFailed)?;
                 let mut idx = 0usize;
                 while idx < count {
@@ -1037,7 +1037,7 @@ fn read_digest_list<'id, A: Allocator>(
         return Err(ProtocolError::Truncated { needed, remaining: reader.remaining() });
     }
     let mut digests =
-        UnmanagedVec::try_with_capacity_in(count, alloc).map_err(ProtocolError::AllocFailed)?;
+        UnmanagedVec::try_with_capacity_in(alloc, count).map_err(ProtocolError::AllocFailed)?;
     let mut idx = 0usize;
     while idx < count {
         let digest = match reader.read_array::<DIGEST_LEN>() {
@@ -1047,7 +1047,7 @@ fn read_digest_list<'id, A: Allocator>(
                 return Err(err);
             }
         };
-        if let Err(refused) = digests.try_push(digest, alloc) {
+        if let Err(refused) = digests.try_push(alloc, digest) {
             digests.free(alloc);
             return Err(ProtocolError::AllocFailed(refused.why));
         }
@@ -1062,7 +1062,7 @@ fn push_bytes<'dst, A: Allocator>(
     bytes: &[u8],
     alloc: &BrandedAlloc<'dst, A>,
 ) -> Result<(), ProtocolError> {
-    out.try_extend_from_slice(bytes, alloc)
+    out.try_extend_from_slice(alloc, bytes)
         .map_err(ProtocolError::AllocFailed)
 }
 

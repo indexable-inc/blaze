@@ -473,3 +473,435 @@ fn a_match_by_tests_moves_a_part_out_and_drops_the_rest_once() {
         let _ = (main, want, g);
     }
 }
+
+/// Matching a transparent DST wrapper (`#[repr(transparent)] struct Wrapper { inner: [u8] }`,
+/// like `std::ffi::OsStr` / `Slice` / `Path`) keeps the wide pointer `(data_ptr, len)` intact
+/// across `peel`/`deref_at`, `parts`, and `by_ref` bindings and never emits a thin-pointer
+/// `load.ptr` that would drop the metadata and double-dereference the slice bytes. Also covers
+/// binding an unsized-tail struct itself by `ref` (`Outer { inner }` -> `inner: &Wrapper`).
+/// ```text
+/// #[repr(transparent)] struct Wrapper { inner: [u8] }
+/// #[repr(transparent)] struct Outer { inner: Wrapper }
+/// fn unwrap_pair(a: &Wrapper, b: &Wrapper) -> (&[u8], &[u8]) {
+///     match (a, b) {
+///         (Wrapper { inner: x }, Wrapper { inner: y }) => (x, y),
+///     }
+/// }
+/// fn main() -> usize {
+///     let ba = [11u8, 22, 33, 44, 55];
+///     let bb = [66u8, 77, 88];
+///     let sa: &[u8] = &ba;
+///     let sb: &[u8] = &bb;
+///     let wa: &Wrapper = transmute(sa);
+///     let wb: &Wrapper = transmute(sb);
+///     let (x, y) = unwrap_pair(wa, wb);
+///     let px: (*const u8, usize) = transmute(x);
+///     let py: (*const u8, usize) = transmute(y);
+///     let oa: &Outer = transmute(sa);
+///     let inner_b: usize = match oa {
+///         Outer { inner } => match inner {
+///             Wrapper { inner: s } => s[2] as usize,
+///         },
+///     };
+///     px.1 * 1_000_000 + py.1 * 100_000 + x[0] as usize * 1_000 + y[2] as usize * 10 + inner_b
+/// }
+/// ```
+/// Expected: `5_311_913` and zero `Op::Load` of `Ty::PTR` in `unwrap_pair`.
+#[test]
+fn matching_transparent_dst_wrapper_keeps_wide_pointer_without_double_deref() {
+    const WRAPPER: ItemKey = ItemKey(41);
+    const OUTER: ItemKey = ItemKey(42);
+    const UNWRAP_PAIR: ItemKey = ItemKey(7);
+
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], USIZE);
+    w.bounds_fn();
+    w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
+    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    let u8_w = w.ty(U8);
+    w.strukt(41, "Wrapper", &[("inner", PNode::Slice(u8_w))]);
+    w.reprs.push((WRAPPER, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    w.strukt(42, "Outer", &[("inner", PNode::Adt(WRAPPER, List::EMPTY))]);
+    w.reprs.push((OUTER, ReprAttrs { transparent: true, ..ReprAttrs::RUST }));
+    let ref_wrapper_w = w.ref_(Mutbl::Not, PNode::Adt(WRAPPER, List::EMPTY));
+    let ref_slice_w = w.ref_(Mutbl::Not, PNode::Slice(u8_w));
+    let pair_slice_w = w.tuple(&[ref_slice_w, ref_slice_w]);
+    w.func(7, "unwrap_pair", &[ref_wrapper_w, ref_wrapper_w], pair_slice_w);
+
+    // fn unwrap_pair(a: &Wrapper, b: &Wrapper) -> (&[u8], &[u8])
+    let mut ub = BodyBuf::new();
+    let pa = ub.bind("a");
+    let pb = ub.bind("b");
+    ub.params.push(pa);
+    ub.params.push(pb);
+    let a_e = ub.local(pa);
+    let b_e = ub.local(pb);
+    let scr = ub.tuple(&[a_e, b_e]);
+    let x_pat = plain(&mut ub, "x");
+    let f0 = ub.field_pats.len() as u32;
+    ub.field_pats.push(FieldPat { name: Name::of("inner"), pat: x_pat });
+    let wp0 = ub.path("Wrapper");
+    let wpat0 = ub.pat(Pat::Struct { path: wp0, fields: List { start: f0, len: 1 }, rest: false });
+    let y_pat = plain(&mut ub, "y");
+    let f1 = ub.field_pats.len() as u32;
+    ub.field_pats.push(FieldPat { name: Name::of("inner"), pat: y_pat });
+    let wp1 = ub.path("Wrapper");
+    let wpat1 = ub.pat(Pat::Struct { path: wp1, fields: List { start: f1, len: 1 }, rest: false });
+    let arm_pat = tuple_pat(&mut ub, &[wpat0, wpat1]);
+    let x_e = ub.local(x_pat);
+    let y_e = ub.local(y_pat);
+    let arm_body = ub.tuple(&[x_e, y_e]);
+    let uarms = arms(&mut ub, &[(arm_pat, None, arm_body)]);
+    let umatch = ub.e(Expr::Match { scrutinee: scr, arms: uarms });
+    let uroot = ub.block(&[], Some(umatch));
+    let heap = blaze_own::testing::heap();
+    let mut g = PortableTys::new_in(heap.alloc());
+    let unwrap_pair = build_instance(&w, &ub, UNWRAP_PAIR, uroot, &[], &mut g).unwrap_or_else(|e| panic!("{e}"));
+    blaze_lir::verify(unwrap_pair.func.view()).unwrap_or_else(|e| panic!("unwrap_pair does not verify: {e}"));
+    let view = unwrap_pair.func.view();
+    let text = blaze_lir::print(view);
+    let ptr_loads = (0..view.ops.len())
+        .filter(|&i| view.op(i) == blaze_lir::Op::Load && view.ty(blaze_lir::Value(i as u32)) == Ty::PTR)
+        .count();
+    assert_eq!(ptr_loads, 0, "matching `&Wrapper` must keep the wide pointer without loading a thin pointer:\n{text}");
+
+    // fn main() -> usize
+    let mut b = BodyBuf::new();
+    let u8_ty = b.types.intern(U8).expect("a type interns");
+    let usize_ty = b.types.intern(USIZE).expect("a type interns");
+    let slice_u8 = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
+    let ref_slice = b.types.intern(PNode::Ref(Mutbl::Not, slice_u8)).expect("a type interns");
+    let p_u8 = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
+    let raw_pair_l = b.types.intern_list(&[p_u8, usize_ty]).expect("a list interns");
+    let raw_pair = b.types.intern(PNode::Tuple(raw_pair_l)).expect("a type interns");
+    let wrapper_ty = b.types.intern(PNode::Adt(WRAPPER, List::EMPTY)).expect("a type interns");
+    let ref_wrapper = b.types.intern(PNode::Ref(Mutbl::Not, wrapper_ty)).expect("a type interns");
+    let outer_ty = b.types.intern(PNode::Adt(OUTER, List::EMPTY)).expect("a type interns");
+    let ref_outer = b.types.intern(PNode::Ref(Mutbl::Not, outer_ty)).expect("a type interns");
+    let su8 = Some(IntSuffix::Uint(UintTy::U8));
+    let sus = Some(IntSuffix::Uint(UintTy::Usize));
+
+    let ba = b.bind("ba");
+    let a0 = b.int(11, su8);
+    let a1 = b.int(22, su8);
+    let a2 = b.int(33, su8);
+    let a3 = b.int(44, su8);
+    let a4 = b.int(55, su8);
+    let ba_init = b.array(&[a0, a1, a2, a3, a4]);
+    let bb = b.bind("bb");
+    let b0 = b.int(66, su8);
+    let b1 = b.int(77, su8);
+    let b2 = b.int(88, su8);
+    let bb_init = b.array(&[b0, b1, b2]);
+    let sa = b.bind("sa");
+    let ba_e = b.local(ba);
+    let sa_init = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: ba_e });
+    let sb = b.bind("sb");
+    let bb_e = b.local(bb);
+    let sb_init = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: bb_e });
+    let wa = b.bind("wa");
+    let sa_e = b.local(sa);
+    let wa_init = b.call("transmute", &[sa_e]);
+    let wb = b.bind("wb");
+    let sb_e = b.local(sb);
+    let wb_init = b.call("transmute", &[sb_e]);
+    let (x_loc, y_loc) = (b.bind("x"), b.bind("y"));
+    let xy_pat = tuple_pat(&mut b, &[x_loc, y_loc]);
+    let wa_e = b.local(wa);
+    let wb_e = b.local(wb);
+    let xy_init = b.call("unwrap_pair", &[wa_e, wb_e]);
+    let px = b.bind("px");
+    let x_e = b.local(x_loc);
+    let px_init = b.call("transmute", &[x_e]);
+    let py = b.bind("py");
+    let y_e = b.local(y_loc);
+    let py_init = b.call("transmute", &[y_e]);
+
+    // let oa: &Outer = transmute(sa);
+    // let inner_b = match oa { Outer { inner } => match inner { Wrapper { inner: s } => s[2] as usize } };
+    let oa = b.bind("oa");
+    let sa_e2 = b.local(sa);
+    let oa_init = b.call("transmute", &[sa_e2]);
+    let inner_pat = plain(&mut b, "inner");
+    let fo = b.field_pats.len() as u32;
+    b.field_pats.push(FieldPat { name: Name::of("inner"), pat: inner_pat });
+    let op = b.path("Outer");
+    let opat = b.pat(Pat::Struct { path: op, fields: List { start: fo, len: 1 }, rest: false });
+    let s_pat = plain(&mut b, "s");
+    let fw = b.field_pats.len() as u32;
+    b.field_pats.push(FieldPat { name: Name::of("inner"), pat: s_pat });
+    let wp = b.path("Wrapper");
+    let wpat = b.pat(Pat::Struct { path: wp, fields: List { start: fw, len: 1 }, rest: false });
+    let s_e = b.local(s_pat);
+    let two = b.int(2, sus);
+    let s2 = b.index(s_e, two);
+    let s2_us = b.e(Expr::Cast { operand: s2, ty: usize_ty });
+    let inner_arms = arms(&mut b, &[(wpat, None, s2_us)]);
+    let inner_e = b.local(inner_pat);
+    let inner_match = b.e(Expr::Match { scrutinee: inner_e, arms: inner_arms });
+    let outer_arms = arms(&mut b, &[(opat, None, inner_match)]);
+    let oa_e = b.local(oa);
+    let outer_match = b.e(Expr::Match { scrutinee: oa_e, arms: outer_arms });
+    let inner_b = b.bind("inner_b");
+
+    // px.1 * 1_000_000 + py.1 * 100_000 + x[0] as usize * 1_000 + y[2] as usize * 10 + inner_b
+    let px_e = b.local(px);
+    let px_len = b.tfield(px_e, 1);
+    let k1m = b.int(1_000_000, sus);
+    let t0 = b.bin(BinOp::Mul, px_len, k1m);
+    let py_e = b.local(py);
+    let py_len = b.tfield(py_e, 1);
+    let k100k = b.int(100_000, sus);
+    let t1 = b.bin(BinOp::Mul, py_len, k100k);
+    let x_e2 = b.local(x_loc);
+    let zero = b.int(0, sus);
+    let x0 = b.index(x_e2, zero);
+    let x0_us = b.e(Expr::Cast { operand: x0, ty: usize_ty });
+    let k1k = b.int(1_000, sus);
+    let t2 = b.bin(BinOp::Mul, x0_us, k1k);
+    let y_e2 = b.local(y_loc);
+    let two2 = b.int(2, sus);
+    let y2 = b.index(y_e2, two2);
+    let y2_us = b.e(Expr::Cast { operand: y2, ty: usize_ty });
+    let k10 = b.int(10, sus);
+    let t3 = b.bin(BinOp::Mul, y2_us, k10);
+    let ib_e = b.local(inner_b);
+    let sum = b.bin(BinOp::Add, t0, t1);
+    let sum = b.bin(BinOp::Add, sum, t2);
+    let sum = b.bin(BinOp::Add, sum, t3);
+    let sum = b.bin(BinOp::Add, sum, ib_e);
+
+    let root = b.block(
+        &[
+            Stmt::Let { pat: ba, ty: None, init: Some(ba_init), else_: None },
+            Stmt::Let { pat: bb, ty: None, init: Some(bb_init), else_: None },
+            Stmt::Let { pat: sa, ty: Some(ref_slice), init: Some(sa_init), else_: None },
+            Stmt::Let { pat: sb, ty: Some(ref_slice), init: Some(sb_init), else_: None },
+            Stmt::Let { pat: wa, ty: Some(ref_wrapper), init: Some(wa_init), else_: None },
+            Stmt::Let { pat: wb, ty: Some(ref_wrapper), init: Some(wb_init), else_: None },
+            Stmt::Let { pat: xy_pat, ty: None, init: Some(xy_init), else_: None },
+            Stmt::Let { pat: px, ty: Some(raw_pair), init: Some(px_init), else_: None },
+            Stmt::Let { pat: py, ty: Some(raw_pair), init: Some(py_init), else_: None },
+            Stmt::Let { pat: oa, ty: Some(ref_outer), init: Some(oa_init), else_: None },
+            Stmt::Let { pat: inner_b, ty: Some(usize_ty), init: Some(outer_match), else_: None },
+        ],
+        Some(sum),
+    );
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("main does not verify: {e}"));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        assert_eq!(run_native_with(&host, &[(UNWRAP_PAIR, None, &unwrap_pair), (MAIN, None, &built)]), 5_311_913);
+    }
+    let _ = (built, unwrap_pair);
+}
+
+/// Matching an unsized-tail struct (`#[repr(C)] struct Packet { tag: u32, tail: [u8] }`) and
+/// unsized tuple (`&(u32, [u8])`) extracts the sized prefix field `tag` from `*(data_ptr + 0)`
+/// and projects the unsized tail field `tail` as a wide pointer `(data_ptr + 4, meta)`. Covers:
+/// 1. `match p { Packet { tag, tail } => .. }` (peeling `&Packet` via `deref_at` + `parts`),
+/// 2. `match *p { Packet { tag, ref tail } => .. }` (explicit unsized scrutinee `Task::Place`),
+/// 3. `let Packet { tag, tail } = p;` (irrefutable pattern peeling `&Packet`),
+/// 4. `match tup { (tag, tail) => .. }` (`Pat::Tuple` on unsized `&(u32, [u8])`).
+/// Expected: `424_254_234_424_425`.
+#[test]
+fn matching_unsized_tail_struct_and_tuple_projects_prefix_and_tail() {
+    const PACKET: ItemKey = ItemKey(43);
+
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], USIZE);
+    w.bounds_fn();
+    w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
+    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    let u8_w = w.ty(U8);
+    w.strukt(43, "Packet", &[("tag", U32), ("tail", PNode::Slice(u8_w))]);
+    w.reprs.push((PACKET, ReprAttrs { c: true, ..ReprAttrs::RUST }));
+
+    let mut b = BodyBuf::new();
+    let u8_ty = b.types.intern(U8).expect("a type interns");
+    let u32_ty = b.types.intern(U32).expect("a type interns");
+    let usize_ty = b.types.intern(USIZE).expect("a type interns");
+    let p_u8 = b.types.intern(PNode::Ptr(Mutbl::Not, u8_ty)).expect("a type interns");
+    let slice_u8 = b.types.intern(PNode::Slice(u8_ty)).expect("a type interns");
+    let raw_pair_l = b.types.intern_list(&[p_u8, usize_ty]).expect("a list interns");
+    let raw_pair = b.types.intern(PNode::Tuple(raw_pair_l)).expect("a type interns");
+    let packet_ty = b.types.intern(PNode::Adt(PACKET, List::EMPTY)).expect("a type interns");
+    let ref_packet = b.types.intern(PNode::Ref(Mutbl::Not, packet_ty)).expect("a type interns");
+    let dst_tup_l = b.types.intern_list(&[u32_ty, slice_u8]).expect("a list interns");
+    let dst_tup = b.types.intern(PNode::Tuple(dst_tup_l)).expect("a type interns");
+    let ref_dst_tup = b.types.intern(PNode::Ref(Mutbl::Not, dst_tup)).expect("a type interns");
+    let su32 = Some(IntSuffix::Uint(UintTy::U32));
+    let sus = Some(IntSuffix::Uint(UintTy::Usize));
+
+    // let raw = [42u32, 0x0504_0302u32];  // bytes: 2A 00 00 00 | 02 03 04 05
+    // let q: *const u8 = transmute(&raw);
+    // let p: &Packet = transmute((q, 4usize));
+    let raw = b.bind("raw");
+    let r0 = b.int(42, su32);
+    let r1 = b.int(0x0504_0302, su32);
+    let raw_init = b.array(&[r0, r1]);
+    let q = b.bind("q");
+    let raw_e = b.local(raw);
+    let ref_raw = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: raw_e });
+    let q_init = b.call("transmute", &[ref_raw]);
+    let p = b.bind("p");
+    let q_e = b.local(q);
+    let four = b.int(4, sus);
+    let qn = b.tuple(&[q_e, four]);
+    let p_init = b.call("transmute", &[qn]);
+
+    // 1. match p { Packet { tag, tail } => { let t: (*const u8, usize) = transmute(tail); *tag as usize * 1000 + t.1 * 100 + tail[0] as usize * 10 + tail[3] as usize } }
+    let tag1 = plain(&mut b, "tag");
+    let tail1 = plain(&mut b, "tail");
+    let f1 = b.field_pats.len() as u32;
+    b.field_pats.push(FieldPat { name: Name::of("tag"), pat: tag1 });
+    b.field_pats.push(FieldPat { name: Name::of("tail"), pat: tail1 });
+    let pp1 = b.path("Packet");
+    let pat1 = b.pat(Pat::Struct { path: pp1, fields: List { start: f1, len: 2 }, rest: false });
+    let t_loc = b.bind("t");
+    let tail1_e = b.local(tail1);
+    let t_init = b.call("transmute", &[tail1_e]);
+    let tag1_d = deref(&mut b, tag1);
+    let tag1_us = b.e(Expr::Cast { operand: tag1_d, ty: usize_ty });
+    let k1000 = b.int(1_000, sus);
+    let a0 = b.bin(BinOp::Mul, tag1_us, k1000);
+    let t_e = b.local(t_loc);
+    let t_len = b.tfield(t_e, 1);
+    let k100 = b.int(100, sus);
+    let a1 = b.bin(BinOp::Mul, t_len, k100);
+    let tail1_e2 = b.local(tail1);
+    let i0 = b.int(0, sus);
+    let tb0 = b.index(tail1_e2, i0);
+    let tb0_us = b.e(Expr::Cast { operand: tb0, ty: usize_ty });
+    let k10 = b.int(10, sus);
+    let a2 = b.bin(BinOp::Mul, tb0_us, k10);
+    let tail1_e3 = b.local(tail1);
+    let i3 = b.int(3, sus);
+    let tb3 = b.index(tail1_e3, i3);
+    let tb3_us = b.e(Expr::Cast { operand: tb3, ty: usize_ty });
+    let a_sum = b.bin(BinOp::Add, a0, a1);
+    let a_sum = b.bin(BinOp::Add, a_sum, a2);
+    let a_sum = b.bin(BinOp::Add, a_sum, tb3_us);
+    let body1 = b.block(&[Stmt::Let { pat: t_loc, ty: Some(raw_pair), init: Some(t_init), else_: None }], Some(a_sum));
+    let arms1 = arms(&mut b, &[(pat1, None, body1)]);
+    let p_e1 = b.local(p);
+    let m1 = b.e(Expr::Match { scrutinee: p_e1, arms: arms1 });
+    let a_loc = b.bind("a");
+
+    // 2. match *p { Packet { tag, ref tail } => tag as usize * 100 + tail[1] as usize * 10 + tail[2] as usize }
+    let tag2 = plain(&mut b, "tag2");
+    let tail2 = b.pat(Pat::Bind {
+        ann: BindAnn { by_ref: Some(Mutbl::Not), mutable: false },
+        name: Name::of("tail2"),
+        sub: None,
+        ty: None,
+    });
+    let f2 = b.field_pats.len() as u32;
+    b.field_pats.push(FieldPat { name: Name::of("tag"), pat: tag2 });
+    b.field_pats.push(FieldPat { name: Name::of("tail"), pat: tail2 });
+    let pp2 = b.path("Packet");
+    let pat2 = b.pat(Pat::Struct { path: pp2, fields: List { start: f2, len: 2 }, rest: false });
+    let tag2_e = b.local(tag2);
+    let tag2_us = b.e(Expr::Cast { operand: tag2_e, ty: usize_ty });
+    let k100_2 = b.int(100, sus);
+    let b0 = b.bin(BinOp::Mul, tag2_us, k100_2);
+    let tail2_e = b.local(tail2);
+    let i1 = b.int(1, sus);
+    let tb1 = b.index(tail2_e, i1);
+    let tb1_us = b.e(Expr::Cast { operand: tb1, ty: usize_ty });
+    let k10_2 = b.int(10, sus);
+    let b1 = b.bin(BinOp::Mul, tb1_us, k10_2);
+    let tail2_e2 = b.local(tail2);
+    let i2 = b.int(2, sus);
+    let tb2 = b.index(tail2_e2, i2);
+    let tb2_us = b.e(Expr::Cast { operand: tb2, ty: usize_ty });
+    let b_sum = b.bin(BinOp::Add, b0, b1);
+    let b_sum = b.bin(BinOp::Add, b_sum, tb2_us);
+    let arms2 = arms(&mut b, &[(pat2, None, b_sum)]);
+    let p_deref = deref(&mut b, p);
+    let m2 = b.e(Expr::Match { scrutinee: p_deref, arms: arms2 });
+    let b_loc = b.bind("b");
+
+    // 3. let Packet { tag: ltag, tail: ltail } = p;
+    let ltag = plain(&mut b, "ltag");
+    let ltail = plain(&mut b, "ltail");
+    let f3 = b.field_pats.len() as u32;
+    b.field_pats.push(FieldPat { name: Name::of("tag"), pat: ltag });
+    b.field_pats.push(FieldPat { name: Name::of("tail"), pat: ltail });
+    let pp3 = b.path("Packet");
+    let pat3 = b.pat(Pat::Struct { path: pp3, fields: List { start: f3, len: 2 }, rest: false });
+    let p_e3 = b.local(p);
+    let ltag_d = deref(&mut b, ltag);
+    let ltag_us = b.e(Expr::Cast { operand: ltag_d, ty: usize_ty });
+    let k10_3 = b.int(10, sus);
+    let c0 = b.bin(BinOp::Mul, ltag_us, k10_3);
+    let ltail_e = b.local(ltail);
+    let i2_3 = b.int(2, sus);
+    let ltb2 = b.index(ltail_e, i2_3);
+    let ltb2_us = b.e(Expr::Cast { operand: ltb2, ty: usize_ty });
+    let c_init = b.bin(BinOp::Add, c0, ltb2_us);
+    let c_loc = b.bind("c");
+
+    // 4. let tup: &(u32, [u8]) = transmute((q, 4usize));
+    //    let d = match tup { (ttag, ttail) => *ttag as usize * 10 + ttail[3] as usize };
+    let tup = b.bind("tup");
+    let q_e2 = b.local(q);
+    let four2 = b.int(4, sus);
+    let qn2 = b.tuple(&[q_e2, four2]);
+    let tup_init = b.call("transmute", &[qn2]);
+    let ttag = plain(&mut b, "ttag");
+    let ttail = plain(&mut b, "ttail");
+    let pat4 = tuple_pat(&mut b, &[ttag, ttail]);
+    let ttag_d = deref(&mut b, ttag);
+    let ttag_us = b.e(Expr::Cast { operand: ttag_d, ty: usize_ty });
+    let k10_4 = b.int(10, sus);
+    let d0 = b.bin(BinOp::Mul, ttag_us, k10_4);
+    let ttail_e = b.local(ttail);
+    let i3_4 = b.int(3, sus);
+    let ttb3 = b.index(ttail_e, i3_4);
+    let ttb3_us = b.e(Expr::Cast { operand: ttb3, ty: usize_ty });
+    let d_body = b.bin(BinOp::Add, d0, ttb3_us);
+    let arms4 = arms(&mut b, &[(pat4, None, d_body)]);
+    let tup_e = b.local(tup);
+    let m4 = b.e(Expr::Match { scrutinee: tup_e, arms: arms4 });
+    let d_loc = b.bind("d");
+
+    // a * 10_000_000_000 + b * 1_000_000 + c * 1_000 + d
+    let a_e = b.local(a_loc);
+    let k10b = b.int(10_000_000_000, sus);
+    let s0 = b.bin(BinOp::Mul, a_e, k10b);
+    let b_e = b.local(b_loc);
+    let k1m = b.int(1_000_000, sus);
+    let s1 = b.bin(BinOp::Mul, b_e, k1m);
+    let c_e = b.local(c_loc);
+    let k1k = b.int(1_000, sus);
+    let s2 = b.bin(BinOp::Mul, c_e, k1k);
+    let d_e = b.local(d_loc);
+    let total = b.bin(BinOp::Add, s0, s1);
+    let total = b.bin(BinOp::Add, total, s2);
+    let total = b.bin(BinOp::Add, total, d_e);
+
+    let root = b.block(
+        &[
+            Stmt::Let { pat: raw, ty: None, init: Some(raw_init), else_: None },
+            Stmt::Let { pat: q, ty: Some(p_u8), init: Some(q_init), else_: None },
+            Stmt::Let { pat: p, ty: Some(ref_packet), init: Some(p_init), else_: None },
+            Stmt::Let { pat: a_loc, ty: Some(usize_ty), init: Some(m1), else_: None },
+            Stmt::Let { pat: b_loc, ty: Some(usize_ty), init: Some(m2), else_: None },
+            Stmt::Let { pat: pat3, ty: None, init: Some(p_e3), else_: None },
+            Stmt::Let { pat: c_loc, ty: Some(usize_ty), init: Some(c_init), else_: None },
+            Stmt::Let { pat: tup, ty: Some(ref_dst_tup), init: Some(tup_init), else_: None },
+            Stmt::Let { pat: d_loc, ty: Some(usize_ty), init: Some(m4), else_: None },
+        ],
+        Some(total),
+    );
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("main does not verify: {e}"));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        assert_eq!(run_native_with(&host, &[(MAIN, None, &built)]), 424_254_234_424_425);
+    }
+    let _ = built;
+}

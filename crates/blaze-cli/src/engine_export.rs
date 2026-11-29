@@ -326,19 +326,26 @@ fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
         Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: Some(batches.len().saturating_mul(8)) });
     for batch in batches.drain(..) {
         dep_typed_program.extend_from_slice(batch.hit_program.as_slice());
+        dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice());
         for put in batch.puts {
             let cas_key = blaze_cas::Key(put.key.0);
             if !seen_puts.insert(put.key.0.0) {
-                if matches!(put.class, blaze_ladder::code_records::CodeClass::Program) {
-                    dep_typed_program.push(cas_key);
+                match put.class {
+                    blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
+                    blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
+                        dep_typed_toolchain.push(cas_key);
+                    }
+                    blaze_ladder::code_records::CodeClass::Toolchain => {}
                 }
                 continue;
             }
-            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.bytes.as_slice())
+            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
                 .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
             match put.class {
                 blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
-                blaze_ladder::code_records::CodeClass::Toolchain if wrote => dep_typed_toolchain.push(cas_key),
+                blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
+                    dep_typed_toolchain.push(cas_key);
+                }
                 blaze_ladder::code_records::CodeClass::Toolchain => {}
             }
         }
@@ -457,9 +464,10 @@ fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
         let wrote = if exists.is_some() {
             false
         } else {
+            let ns = crate::engine_body_record::namespace_for_class(put.class);
             lent.put(
                 &put.key,
-                blaze_cas::plain::Namespace::LOCAL,
+                ns,
                 blaze_keyed::kind::ReservedTag::Drive.tag(),
                 put.bytes.as_slice(),
             )
@@ -468,7 +476,9 @@ fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
         };
         match put.class {
             blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(put.key),
-            blaze_ladder::code_records::CodeClass::Toolchain if wrote => dep_typed_toolchain.push(put.key),
+            blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
+                dep_typed_toolchain.push(put.key);
+            }
             blaze_ladder::code_records::CodeClass::Toolchain => {}
         }
     }
@@ -487,13 +497,16 @@ fn persist_worker_typed_batch<'a, D: blaze_core::Driver>(
 ) -> Result<(), CliError> {
     let Some(batch) = batch else { return Ok(()) };
     dep_typed_program.extend_from_slice(batch.hit_program.as_slice());
+    dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice());
     for put in batch.puts {
         let cas_key = blaze_cas::Key(put.key.0);
-        let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.bytes.as_slice())
+        let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
         match put.class {
             blaze_ladder::code_records::CodeClass::Program => dep_typed_program.push(cas_key),
-            blaze_ladder::code_records::CodeClass::Toolchain if wrote => dep_typed_toolchain.push(cas_key),
+            blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
+                dep_typed_toolchain.push(cas_key);
+            }
             blaze_ladder::code_records::CodeClass::Toolchain => {}
         }
     }
@@ -880,8 +893,8 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     if flags.each {
         return Err(CliError::Usage("--each is `blaze check`'s"));
     }
-    if !flags.grants.is_empty() || !flags.program.is_empty() {
-        return Err(CliError::Usage("--grant and the words after `--` are `blaze run`'s"));
+    if !flags.grants.is_empty() || !flags.raw_grants.is_empty() || !flags.grants_specs.is_empty() || !flags.program.is_empty() {
+        return Err(CliError::Usage("--grant/--grants and the words after `--` are `blaze run`'s"));
     }
     if flags.status_every.is_some() {
         return Err(CliError::Usage("--status-every is `blaze check`'s"));
@@ -906,19 +919,33 @@ fn parse_build_target(flag: Option<&str>) -> Result<BuildTarget, CliError> {
 }
 
 /// Build output mode selected for `blaze build`:
-/// - Default native build: fast JIT-on-call + persisted PGO launcher binary (no whole-program walk/LTO/link).
-/// - `--release` / `--standalone` native build: full standalone AOT Mach-O/ELF export with LTO + persisted PGO.
+/// - `--jit` native build: fast JIT-on-call + persisted PGO launcher binary (no whole-program walk/LTO/link).
+/// - `--aot` native build: full standalone AOT Mach-O/ELF export with LTO + persisted PGO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
     StandaloneAot,
 }
 
-/// Sans-IO build mode selector (Rule 14).
-const fn select_build_mode(target: BuildTarget, release: bool, standalone: bool) -> BuildMode {
+/// Sans-IO build mode selector (Rule 14): requires explicit `--jit` or `--aot`, refuses both,
+/// and guides users who pass legacy `--release` alone.
+fn select_build_mode(target: BuildTarget, jit: bool, aot: bool, release: bool) -> Result<BuildMode, CliError> {
+    if jit && aot {
+        return Err(CliError::Usage("pass either --jit or --aot, not both"));
+    }
+    if !jit && !aot {
+        if release {
+            return Err(CliError::Usage(
+                "`--release` alone is deprecated on `blaze build`: pass `--aot` for a standalone optimized AOT binary (already PGO/SOTA-optimized) or `--jit` for instant JIT-on-call builds",
+            ));
+        }
+        return Err(CliError::Usage(
+            "blaze build requires either --jit (instant JIT-on-call, recommended for dev) or --aot (standalone AOT binary)",
+        ));
+    }
     match target {
-        BuildTarget::Native if release || standalone => BuildMode::StandaloneAot,
-        BuildTarget::Native => BuildMode::JitOnCall,
+        BuildTarget::Native if aot => Ok(BuildMode::StandaloneAot),
+        BuildTarget::Native => Ok(BuildMode::JitOnCall),
     }
 }
 
@@ -974,7 +1001,22 @@ pub(crate) fn command(
     let flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = parse_build_target(flags.target)?;
-    let mode = select_build_mode(target, flags.release, flags.standalone);
+    let mode = select_build_mode(target, flags.jit, flags.aot, flags.release)?;
+    if !flags.quiet {
+        crate::print_blaze_version(cx, out)?;
+        if flags.aot {
+            err.line(
+                cx,
+                "note: `--aot` compiles the full standalone binary ahead-of-time; use `--jit` for sub-second edit-run iteration",
+            )?;
+            if flags.release {
+                err.line(
+                    cx,
+                    "warning: `--release` is redundant with `--aot` (`--aot` already emits PGO/SOTA-optimized standalone binaries)",
+                )?;
+            }
+        }
+    }
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
     let started_ns = phases.now();
     let stats = flags.stats;
@@ -983,9 +1025,8 @@ pub(crate) fn command(
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, false)?;
     let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
     let profile_tag = match target {
-        BuildTarget::Native if flags.release => "release",
-        BuildTarget::Native if flags.standalone => "standalone",
-        BuildTarget::Native => "dev",
+        BuildTarget::Native if flags.aot => "aot",
+        BuildTarget::Native => "jit",
     };
     let init_target_name = select.bin.or(select.package);
     let lined = crate::run_line::watched(cx, err, clock, line, |watch, bg| {
@@ -3492,9 +3533,14 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             self.keep_fault(LtoCacheFault::Commit { why });
             return;
         }
+        let ns = if is_toolchain && crate::store::TRUSTED_BUILDER {
+            blaze_cas::plain::Namespace::PUBLIC
+        } else {
+            blaze_cas::plain::Namespace::LOCAL
+        };
         match self.lent.put(
             &cas_key,
-            blaze_cas::plain::Namespace::LOCAL,
+            ns,
             blaze_keyed::kind::ReservedTag::Code.tag(),
             bytes,
         ) {
@@ -5040,9 +5086,14 @@ fn persist_walk_built_lir_keyed<'a, D: blaze_core::Driver>(
     if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
         lent.commit().map_err(|why| box_err(ExportCliError::KeepStore { class: "walk LTO LIR cache commit", why }, heap))?;
     }
+    let ns = if is_toolchain && crate::store::TRUSTED_BUILDER {
+        blaze_cas::plain::Namespace::PUBLIC
+    } else {
+        blaze_cas::plain::Namespace::LOCAL
+    };
     lent.put(
         &cas_key,
-        blaze_cas::plain::Namespace::LOCAL,
+        ns,
         blaze_keyed::kind::ReservedTag::Code.tag(),
         lir_bytes,
     )
@@ -6331,42 +6382,193 @@ fn build_jit_program<'f>(
         )
     })?;
 
-    let mut launcher_bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
-        box_err(
-            ExportCliError::JitLauncher {
-                shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
-            },
-            heap,
-        )
-    })?;
-    let launcher_digest = blaze_ids::ContentId::of("blaze-cli jit launcher binary 1", launcher_bytes.as_slice()).0;
+    let (bytes_written, unchanged) = if !cx.is_simulated() {
+        let (mtime_ns, size) = crate::launcher_stub::stat_file(launcher_path.as_str()).map_err(|why| {
+            box_err(
+                ExportCliError::JitLauncher {
+                    shown: owned_fmt(format_args!("stat `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                },
+                heap,
+            )
+        })?;
+        // Ensure `<store_home>/.blaze/v2/run` exists and compute the deterministic geometry sidecar path.
+        let run_dir_rel = Path::new(".blaze/v2/run").map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
+        let _ = fs.home(cx, store_home, &run_dir_rel);
+        let path_hash = blaze_blake3::hash(launcher_path.as_str().as_bytes());
+        let sidecar_path = bstd::mem::format_in!(
+            frame,
+            "{}/.blaze/v2/run/launcher-geom-{}.bin",
+            store_home.trim_end_matches('/'),
+            blaze_hex::Hex(&path_hash[..8]),
+        );
+        let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap_or(0);
+        // Load cached 128-byte geometry keyed by `(mtime_ns, size)` so repeat builds NEVER
+        // re-read, re-hash, or re-scan the ~25 MB template `blaze-launcher` binary.
+        let mut cached_launcher_bytes: Option<AVec<'_, u8>> = None;
+        let geom = if let Some(hit) = crate::launcher_stub::read_geometry_sidecar(sidecar_path.as_str())
+            .filter(|g| g.matches(mtime_ns, size))
+        {
+            hit
+        } else {
+            let bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
+                box_err(
+                    ExportCliError::JitLauncher {
+                        shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                    },
+                    heap,
+                )
+            })?;
+            let launcher_digest = blaze_ids::ContentId::of("blaze-cli jit launcher binary 1", bytes.as_slice()).0;
+            let slot_offset = crate::launcher_stub::find_stub_slot(bytes.as_slice()).map_err(|why| {
+                box_err(
+                    ExportCliError::JitLauncher {
+                        shown: owned_fmt(format_args!("locating EMBEDDED_STUB_SLOT in `{}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                    },
+                    heap,
+                )
+            })?;
+            let (codesig_off, page_hashes_off, page_size) = {
+                #[cfg(target_os = "macos")]
+                {
+                    match crate::launcher_stub::inspect_macho_fast_resign(
+                        bytes.as_slice(),
+                        slot_offset,
+                        crate::launcher_stub::STUB_SLOT_SIZE,
+                    ) {
+                        Ok(Some(info)) => (info.codesig_off, info.page_hashes_off, info.page_size),
+                        Ok(None) | Err(_) => (0, 0, 0),
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (0u64, 0u64, 0u32)
+                }
+            };
+            let fresh = crate::launcher_stub::LauncherGeometry {
+                mtime_ns,
+                size,
+                slot_off: slot_offset as u64,
+                codesig_off,
+                page_hashes_off,
+                page_size,
+                launcher_digest,
+            };
+            let _ = crate::launcher_stub::write_geometry_sidecar(sidecar_path.as_str(), &fresh, pid, alloc);
+            cached_launcher_bytes = Some(bytes);
+            fresh
+        };
 
-    let manifest = crate::launcher_stub::JitBuildManifest {
-        blaze: String::from_str_in(&blaze_exe, alloc),
-        checkout: String::from_str_in(checkout_abs, alloc),
-        store_home: String::from_str_in(store_home, alloc),
-        cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
-        sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
-        cert: standing.root.0,
-        package: String::from_str_in(picked.package, alloc),
-        bin: String::from_str_in(picked.bin, alloc),
-        manifest: String::from_str_in(picked.manifest, alloc),
-        root: String::from_str_in(picked.root, alloc),
-        edition: String::from_str_in(picked.edition, alloc),
-        scope_kind,
-        toolchain: standing.toolchain.0,
-        pgo_key: pgo_key.0.0,
-        launcher_digest,
-    };
-    let mut manifest_text = String::new_in(alloc);
-    manifest.encode(&mut manifest_text);
+        let manifest = crate::launcher_stub::JitBuildManifest {
+            blaze: String::from_str_in(&blaze_exe, alloc),
+            checkout: String::from_str_in(checkout_abs, alloc),
+            store_home: String::from_str_in(store_home, alloc),
+            cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
+            sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
+            cert: standing.root.0,
+            package: String::from_str_in(picked.package, alloc),
+            bin: String::from_str_in(picked.bin, alloc),
+            manifest: String::from_str_in(picked.manifest, alloc),
+            root: String::from_str_in(picked.root, alloc),
+            edition: String::from_str_in(picked.edition, alloc),
+            scope_kind,
+            toolchain: standing.toolchain.0,
+            pgo_key: pgo_key.0.0,
+            launcher_digest: geom.launcher_digest,
+        };
+        let mut manifest_text = String::new_in(alloc);
+        manifest.encode(&mut manifest_text);
 
-    let (bytes_written, unchanged) = if !cx.is_simulated()
-        && let Ok(existing) = crate::launcher_stub::read_file_bytes(output_path, alloc)
-        && crate::launcher_stub::read_patched_slot(existing.as_slice()) == Some(manifest_text.as_bytes())
-    {
-        (existing.len() as u64, true)
+        // Fast unchanged check: stat + single 16 KiB `pread` at `geom.slot_off` (zero 25 MB read).
+        let mut existing_slot = [0u8; crate::launcher_stub::STUB_SLOT_SIZE];
+        let is_unchanged = crate::launcher_stub::read_slot_at(output_path, geom.slot_off, geom.size, &mut existing_slot)
+            .ok()
+            .is_some_and(|present| {
+                present && crate::launcher_stub::decode_patched_slot(&existing_slot) == Some(manifest_text.as_bytes())
+            });
+        if is_unchanged {
+            (geom.size, true)
+        } else {
+            ensure_output_parent_dir(cx, fs, output_path, heap)?;
+            match crate::launcher_stub::clone_and_patch_launcher(
+                launcher_path.as_str(),
+                output_path,
+                &geom,
+                manifest_text.as_bytes(),
+                pid,
+                alloc,
+            ) {
+                Ok(crate::launcher_stub::ClonePatchOutcome::ClonedFast | crate::launcher_stub::ClonePatchOutcome::CopiedFast) => {
+                    (geom.size, false)
+                }
+                Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
+                    // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
+                    let mut launcher_bytes = match cached_launcher_bytes {
+                        Some(bytes) => bytes,
+                        None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
+                            box_err(
+                                ExportCliError::JitLauncher {
+                                    shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                                },
+                                heap,
+                            )
+                        })?,
+                    };
+                    let slot_offset = geom.slot_off as usize;
+                    crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
+                        box_err(
+                            ExportCliError::JitLauncher { shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()) },
+                            heap,
+                        )
+                    })?;
+                    #[cfg(target_os = "macos")]
+                    crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
+                        box_err(
+                            ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
+                            heap,
+                        )
+                    })?;
+                    write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
+                    (launcher_bytes.len() as u64, false)
+                }
+                Err(why) => {
+                    return Err(box_err(
+                        ExportCliError::JitLauncher {
+                            shown: owned_fmt(format_args!("cloning/patching `{}` -> `{output_path}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                        },
+                        heap,
+                    ));
+                }
+            }
+        }
     } else {
+        let mut launcher_bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
+            box_err(
+                ExportCliError::JitLauncher {
+                    shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                },
+                heap,
+            )
+        })?;
+        let launcher_digest = blaze_ids::ContentId::of("blaze-cli jit launcher binary 1", launcher_bytes.as_slice()).0;
+        let manifest = crate::launcher_stub::JitBuildManifest {
+            blaze: String::from_str_in(&blaze_exe, alloc),
+            checkout: String::from_str_in(checkout_abs, alloc),
+            store_home: String::from_str_in(store_home, alloc),
+            cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
+            sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
+            cert: standing.root.0,
+            package: String::from_str_in(picked.package, alloc),
+            bin: String::from_str_in(picked.bin, alloc),
+            manifest: String::from_str_in(picked.manifest, alloc),
+            root: String::from_str_in(picked.root, alloc),
+            edition: String::from_str_in(picked.edition, alloc),
+            scope_kind,
+            toolchain: standing.toolchain.0,
+            pgo_key: pgo_key.0.0,
+            launcher_digest,
+        };
+        let mut manifest_text = String::new_in(alloc);
+        manifest.encode(&mut manifest_text);
         let slot_offset = crate::launcher_stub::find_stub_slot(launcher_bytes.as_slice()).map_err(|why| {
             box_err(
                 ExportCliError::JitLauncher {
@@ -6934,6 +7136,11 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
         row_call_sources.push(call_src);
     }
     let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    if crate::store::TRUSTED_BUILDER {
+        // Trusted builders emit portable SOTA features so R2-published `std` + `bstd` SOTA
+        // records run on every arm64 Mac/Linux machine without SIGILL.
+        lto_opts.machine = crate::own_process::portable_sota_machine(isa);
+    }
     lto_opts.pgo_bytes = persisted_pgo.as_deref();
     let lto_runner = CliLtoRunner { cx, workers };
     let lto_progress = CliLtoProgress::new(
@@ -7064,11 +7271,57 @@ fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, D: blaze_core::Driver>(
     for row_res in lto_out.rows {
         match row_res {
             LtoRowResult::Cached { row, cache_key, .. } => {
+                let cas_key = blaze_cas::Key(blaze_ids::ContentId(cache_key));
+                if crate::store::TRUSTED_BUILDER
+                    && ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain)
+                    && let Some(base_key) = walk.key(row)
+                    && let Ok(Some(held)) = lent.get(&cas_key)
+                    && let Some(hdr) = decode_lto_scc_header(held.bytes)
+                    && CodeView::read(hdr.record).is_ok_and(|v| v.positions() == 0)
+                {
+                    let sota_key = crate::own_process::sota_ptr_key(
+                        walk.symbol(row).0,
+                        base_key.0.0,
+                        isa,
+                        lto_opts.machine.features,
+                    );
+                    if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
+                        lent.commit().map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain SOTA commit", why }, heap)
+                        })?;
+                    }
+                    let (saved, _) = crate::own_process::save_sota_cas_public(lent, sota_key, hdr.record).map_err(|why| {
+                        box_err(ExportCliError::KeepStore { class: "public toolchain SOTA code", why }, heap)
+                    })?;
+                    dep_typed_toolchain.push(saved);
+                }
                 if let Some(slot) = outcomes.get_mut(row) {
-                    *slot = RowOutcome::LtoCached(blaze_cas::Key(blaze_ids::ContentId(cache_key)));
+                    *slot = RowOutcome::LtoCached(cas_key);
                 }
             }
             LtoRowResult::Inline(body) => {
+                if crate::store::TRUSTED_BUILDER
+                    && ids.grain(walk.tabled(body.row)) == Some(crate::run_ids::Grain::Toolchain)
+                    && let Some(base_key) = walk.key(body.row)
+                    && CodeView::read(body.record.as_slice()).is_ok_and(|v| v.positions() == 0)
+                {
+                    let sota_key = crate::own_process::sota_ptr_key(
+                        walk.symbol(body.row).0,
+                        base_key.0.0,
+                        isa,
+                        lto_opts.machine.features,
+                    );
+                    if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
+                        lent.commit().map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain SOTA commit", why }, heap)
+                        })?;
+                    }
+                    let (saved, _) =
+                        crate::own_process::save_sota_cas_public(lent, sota_key, body.record.as_slice()).map_err(|why| {
+                            box_err(ExportCliError::KeepStore { class: "public toolchain SOTA code", why }, heap)
+                        })?;
+                    dep_typed_toolchain.push(saved);
+                }
                 if let Some(slot) = outcomes.get_mut(body.row) {
                     *slot = RowOutcome::Lto {
                         record: body.record,
@@ -8715,6 +8968,41 @@ fn parse_output_target(raw: &str) -> Result<OutputTarget<'_>, OutputPathIssue> {
     }
 }
 
+/// Ensures the parent directory of `output_path` exists before zero-copy cloning a JIT launcher
+/// directly into place.
+fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
+    let target = parse_output_target(output_path).map_err(|why| {
+        box_err(ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why }, heap)
+    })?;
+    match target {
+        OutputTarget::Relative(rel) => {
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                let mut cur = blaze_own::String::with_capacity_in(parent.len(), cx.frame());
+                for comp in parent.split('/') {
+                    if comp.is_empty() || comp == "." {
+                        continue;
+                    }
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(comp);
+                    let p = Path::new(cur.as_str()).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
+                    match fs.root().make_dir(cx, &p, Durable::No) {
+                        Ok(()) => {}
+                        Err(err) if err.kind == FsKind::Exists => {}
+                        Err(err) => return Err(box_err(ExportCliError::WriteOutput(err), heap)),
+                    }
+                }
+            }
+        }
+        OutputTarget::Absolute { parent, dir, .. } => {
+            let dir_path = Path::new(dir).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
+            let _ = fs.home(cx, parent, &dir_path).map_err(|e| box_err(ExportCliError::OutputHome(e), heap))?;
+        }
+    }
+    Ok(())
+}
+
 /// Atomically publishes `bytes` to `output_path` through `bstd::fs`, optionally marking the file
 /// executable (`0o755`) on real Unix hosts.
 fn write_output_file(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], executable: bool, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
@@ -9295,11 +9583,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_build_mode_picks_jit_by_default_and_aot_for_release_or_standalone() {
-        assert_eq!(select_build_mode(BuildTarget::Native, false, false), BuildMode::JitOnCall);
-        assert_eq!(select_build_mode(BuildTarget::Native, true, false), BuildMode::StandaloneAot);
-        assert_eq!(select_build_mode(BuildTarget::Native, false, true), BuildMode::StandaloneAot);
-        assert_eq!(select_build_mode(BuildTarget::Native, true, true), BuildMode::StandaloneAot);
+    fn select_build_mode_requires_explicit_jit_or_aot_and_refuses_both_or_neither() {
+        assert_eq!(select_build_mode(BuildTarget::Native, true, false, false).expect("--jit"), BuildMode::JitOnCall);
+        assert_eq!(select_build_mode(BuildTarget::Native, false, true, false).expect("--aot"), BuildMode::StandaloneAot);
+        assert_eq!(select_build_mode(BuildTarget::Native, false, true, true).expect("--aot --release"), BuildMode::StandaloneAot);
+        assert!(matches!(
+            select_build_mode(BuildTarget::Native, true, true, false),
+            Err(CliError::Usage(msg)) if msg.contains("not both")
+        ));
+        assert!(matches!(
+            select_build_mode(BuildTarget::Native, false, false, false),
+            Err(CliError::Usage(msg)) if msg.contains("--jit") && msg.contains("--aot")
+        ));
+        assert!(matches!(
+            select_build_mode(BuildTarget::Native, false, false, true),
+            Err(CliError::Usage(msg)) if msg.contains("--release") && msg.contains("--aot")
+        ));
     }
 
     #[test]
@@ -10585,7 +10884,13 @@ mod tests {
             for i in 200..204u32 {
                 let key = blaze_drive::Key(ContentId::of("pre-export dep typed", &i.to_le_bytes()));
                 let bytes = payload(i);
-                let wrote = crate::engine_body_record::put_dep_typed_if_absent(&lent, key, &bytes).expect("put dep typed");
+                let wrote = crate::engine_body_record::put_dep_typed_if_absent(
+                    &lent,
+                    key,
+                    blaze_ladder::code_records::CodeClass::Program,
+                    &bytes,
+                )
+                .expect("put dep typed");
                 assert!(wrote);
                 dep_typed_keys.push(CasKey(key.0));
             }

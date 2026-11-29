@@ -336,7 +336,9 @@ fn provisional_pending_assoc_cycle(
         }
     }
     for site in body.typeck.inline_fors.iter() {
-        if let blaze_lower::typeck::InlineForKind::Variants { ty, .. } = site.kind {
+        if let blaze_lower::typeck::InlineForKind::Variants { ty, .. }
+        | blaze_lower::typeck::InlineForKind::Fields { ty, .. } = site.kind
+        {
             work.push(ty);
         }
     }

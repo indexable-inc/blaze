@@ -68,11 +68,11 @@ mod tool_attrs {
             KNOWN.iter().all(|k| {
                 k.state == State::Unchecked
                     || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))
-                    || (matches!(k.name, "capability" | "handle" | "linear" | "consumes" | "holds" | "must_handle")
+                    || (matches!(k.name, "capability" | "coarse_key" | "handle" | "linear" | "consumes" | "holds" | "must_handle")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
                     || (k.name == "cost" && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
-                    || (k.name == "max_state_bytes" && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
-                    || (k.name == "syscalls" && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
+                    || (matches!(k.name, "item_query" | "max_state_bytes" | "pure" | "syscalls")
+                        && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
             }),
             "no stage checks a blaze attribute in this build yet but `args`, `capability`, `handle`, `cost`, the linearity marks, `max_state_bytes` and `syscalls`"
         );

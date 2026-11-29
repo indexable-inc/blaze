@@ -20,6 +20,8 @@ use std::alloc::Global;
 
 use blaze_drive::{Input, Kind, Name, Task, TaskFailure, Want, Why};
 use blaze_ids::ContentId;
+use blaze_keyed::proof::{Snapshot, scope};
+use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
 use blaze_own::Alloc;
 use blaze_manifest::lock::LockId;
 use blaze_proc_macro::module::{LockedPackages, ModuleError, find_module};
@@ -133,18 +135,67 @@ pub(crate) fn macro_subjects<'g>(graph: &'g blaze_unit_graph::UnitGraph<'_>) -> 
     graph.units.iter().filter(|unit| matches!(unit.kind, UnitKind::ProcMacro)).map(subject)
 }
 
+/// Tracked read tags for proc-macro module source keys under [`MacroGrain`].
+const GRAPH_SOURCE_FACT_TAG: u16 = 1;
+const MACRO_FILES_FACT_TAG: u16 = 2;
+const DEP_PROBES_FACT_TAG: u16 = 3;
+
+/// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] in snapshot `'s`, folding
+/// the explicit [`CoarseDigest`] unit-graph source through [`Tracked`].
+pub(crate) fn seal_part_source<'s>(
+    snap: Snapshot<'s>,
+    graph_source: CoarseDigest,
+    subject: ContentId,
+) -> KeyProof<'s, MacroGrain> {
+    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
+    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
+    tracked.seal(domain_subject)
+}
+
+/// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] covering both the
+/// explicit [`CoarseDigest`] unit-graph source and post-graph `MacroFiles` rows (rules 21 and 60).
+pub(crate) fn seal_part_source_with_files<'s>(
+    snap: Snapshot<'s>,
+    graph_source: CoarseDigest,
+    macro_files_digest: ContentId,
+    subject: ContentId,
+) -> KeyProof<'s, MacroGrain> {
+    let domain_subject = ContentId::of(SOURCE_DOMAIN, &subject.0);
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), domain_subject);
+    let _ = tracked.read(GRAPH_SOURCE_FACT_TAG, subject, |_| ((), graph_source.as_content_id()));
+    let _ = tracked.read(MACRO_FILES_FACT_TAG, subject, |_| ((), macro_files_digest));
+    tracked.seal(domain_subject)
+}
+
+/// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] mixing in the dependency
+/// build-script probe/pin digest (`probes_hex`) over an existing `base_source` (rules 21 and 60).
+pub(crate) fn seal_part_source_with_dep_probes<'s>(
+    snap: Snapshot<'s>,
+    base_source: ContentId,
+    probes_hex: &str,
+) -> KeyProof<'s, MacroGrain> {
+    let probes_digest = ContentId::of(SOURCE_DOMAIN, probes_hex.as_bytes());
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), base_source);
+    let _ = tracked.read(DEP_PROBES_FACT_TAG, base_source, |_| ((), probes_digest));
+    tracked.seal(base_source)
+}
+
 /// The `MacroModule` parts of the proc-macro crates `subjects` over the graph source
 /// `graph_source`: [`parts_of`] without the graph, for a reader of the crate list's macro table
 /// (crate_list.rs version 6, engine_units.rs `read_back`: no graph decoded under a standing
 /// graph). Sorted by subject, each once.
 pub(crate) fn parts_of_subjects<A: core::alloc::Allocator>(graph_source: ContentId, subjects: impl Iterator<Item = ContentId>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
+    let coarse_graph = CoarseDigest::new(graph_source);
     let mut parts = blaze_own::Vec::new_in(alloc);
-    for subject in subjects {
-        let mut source = [0u8; 64];
-        source[..32].copy_from_slice(&graph_source.0);
-        source[32..].copy_from_slice(&subject.0);
-        parts.push((Name::new(Kind::MacroModule, subject), ContentId::of(SOURCE_DOMAIN, &source)));
-    }
+    scope(|snap| {
+        for subject in subjects {
+            let proof = seal_part_source(snap, coarse_graph, subject);
+            let source = proof.key();
+            proof.discard();
+            parts.push((Name::new(Kind::MacroModule, subject), source));
+        }
+    });
     parts.sort_unstable_by_key(|(name, _)| name.subject);
     parts.dedup_by_key(|(name, _)| name.subject);
     parts
@@ -154,30 +205,25 @@ pub(crate) fn parts_of_subjects<A: core::alloc::Allocator>(graph_source: Content
 /// (`macro_files::rows_digest`): covers both the unit graph and the post-graph `MacroFiles`
 /// rows of `[patch.*]` path deps reached by actual proc-macro crates (rules 21 and 60).
 pub(crate) fn part_source_with_files(graph_source: ContentId, macro_files_digest: ContentId, subject: ContentId) -> ContentId {
-    let mut source = [0u8; 96];
-    source[..32].copy_from_slice(&graph_source.0);
-    source[32..64].copy_from_slice(&macro_files_digest.0);
-    source[64..].copy_from_slice(&subject.0);
-    ContentId::of(SOURCE_DOMAIN, &source)
+    let coarse_graph = CoarseDigest::new(graph_source);
+    scope(|snap| {
+        let proof = seal_part_source_with_files(snap, coarse_graph, macro_files_digest, subject);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
 }
 
 /// Mixes the dependency build-script probe/pin digest (`probes_hex`) into a proc-macro
 /// `MacroModule` task source so derived-fact pin or live C-probe answerer changes invalidate
 /// the `MacroModule` task itself (rules 21 and 60).
 pub(crate) fn part_source_with_dep_probes(source: ContentId, probes_hex: &str) -> ContentId {
-    let mut buf = [0u8; 97];
-    if let Some(dst) = buf.get_mut(..32) {
-        dst.copy_from_slice(&source.0);
-    }
-    if let Some(tag) = buf.get_mut(32) {
-        *tag = b'P';
-    }
-    let bytes = probes_hex.as_bytes();
-    let take = bytes.len().min(64);
-    if let (Some(dst), Some(src)) = (buf.get_mut(33..33 + take), bytes.get(..take)) {
-        dst.copy_from_slice(src);
-    }
-    ContentId::of(SOURCE_DOMAIN, &buf)
+    scope(|snap| {
+        let proof = seal_part_source_with_dep_probes(snap, source, probes_hex);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
 }
 
 /// Why the macro crates of a command could not be listed.
@@ -444,5 +490,47 @@ pub(crate) fn run<'b>(
             let words = bstd::mem::format_in!(held, "the proc-macro module store: {error}");
             Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tracked_key_tests {
+    use super::{
+        part_source_with_dep_probes, part_source_with_files, parts_of_subjects, seal_part_source,
+        seal_part_source_with_files, subject_of,
+    };
+    use blaze_ids::ContentId;
+    use blaze_keyed::proof::scope;
+    use blaze_keyed::tracked::CoarseDigest;
+
+    #[test]
+    fn macro_part_sources_seal_macro_grain_proofs_with_coarse_graph() {
+        let graph_a = ContentId::of("test macro graph", b"graph-a");
+        let graph_b = ContentId::of("test macro graph", b"graph-b");
+        let files_a = ContentId::of("test macro files", b"files-a");
+        let files_b = ContentId::of("test macro files", b"files-b");
+        let sub = subject_of("my_derive", "0.1.0");
+
+        let parts_a = parts_of_subjects(graph_a, core::iter::once(sub), blaze_own::testing::heap().alloc());
+        let parts_b = parts_of_subjects(graph_b, core::iter::once(sub), blaze_own::testing::heap().alloc());
+        assert_eq!(parts_a.len(), 1);
+        assert_ne!(parts_a[0].1, parts_b[0].1);
+
+        let wf_a = part_source_with_files(graph_a, files_a, sub);
+        let wf_b = part_source_with_files(graph_a, files_b, sub);
+        assert_ne!(wf_a, wf_b);
+        assert_ne!(part_source_with_dep_probes(wf_a, "p1"), part_source_with_dep_probes(wf_a, "p2"));
+
+        scope(|snap| {
+            let p1 = seal_part_source(snap, CoarseDigest::new(graph_a), sub);
+            assert_eq!(p1.read_count(), 1);
+            assert_eq!(p1.key(), parts_a[0].1);
+            p1.discard();
+
+            let p2 = seal_part_source_with_files(snap, CoarseDigest::new(graph_a), files_a, sub);
+            assert_eq!(p2.read_count(), 2);
+            assert_eq!(p2.key(), wf_a);
+            p2.discard();
+        });
     }
 }

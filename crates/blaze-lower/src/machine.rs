@@ -1905,12 +1905,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             TYPE_PARAM => {
+                let attrs = self.put_rows(f, ROW_ATTR);
                 let name = self.first(f, V::Name);
                 let bounds = self.list_of(f, L::Bounds).map_or(List { start: 0, len: 0 }, |l| l.0);
                 let default = self.first(f, V::Type).map(|v| TypeId(v.id));
                 self.done(f);
                 if let Some(name) = name {
-                    let p = GenericParam::Type { name: NameIdx(name.id), bounds, default };
+                    let p = GenericParam::Type { name: NameIdx(name.id), bounds, default, attrs };
                     self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
                 }
             }
@@ -3175,6 +3176,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn self_param(&mut self, f: &Frame, r: Range) {
+        let attrs = self.put_rows(f, ROW_ATTR);
         let amp = self.has_tok(f, AMP);
         let mutable = self.has_tok(f, MUT_KW) || (amp && self.has_tok(f, UNIQ_KW));
         let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
@@ -3194,7 +3196,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let pat = self.put_pat(Pat::Bind { ann, name, sub: None, shadows: None, ty: None }, r);
         let hash = self.local_key(name);
         self.push_pending(hash, pat);
-        let p = Param { pat: Some(pat), ty, self_kind, lifetime, variadic: false, attrs: List { start: 0, len: 0 } };
+        let p = Param { pat: Some(pat), ty, self_kind, lifetime, variadic: false, attrs };
         self.push_node(V::Row(ROW_PARAM), p.encode(), r);
     }
 

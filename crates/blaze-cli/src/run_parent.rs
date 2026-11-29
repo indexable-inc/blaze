@@ -631,6 +631,12 @@ pub(crate) trait Resolve {
     fn watch(&self) -> &dyn Watch {
         &Unwatched
     }
+    /// Canonical `start_list` record id for the last [`Self::publication`] answer when the wire
+    /// delivered a SOTA-upgraded `CodeRecord` whose bytes differ from the `-O0` entry stored under
+    /// `key` (so `start_list` persists the canonical `-O0` `RecordId` matching `store.get(key)`).
+    fn last_start_list_record(&self) -> Option<RecordId> {
+        None
+    }
 }
 
 /// THE GATE, asked before a row is stepped: the proof that the fn may run (run_ids.rs
@@ -791,6 +797,17 @@ pub(crate) trait Front: Publication {
         _machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
         _out: &mut AVec<'_, u8>,
     ) -> bool {
+        false
+    }
+    /// Checks CAS for a SOTA-compiled `CodeRecord` for `(symbol, base_key)` on first `Need`
+    /// BEFORE falling back to the `-O0` JIT baseline entry. When present, appends the SOTA
+    /// `CodeRecord` bytes to `out` and returns `true`.
+    fn sota_record_for(&mut self, _symbol: Symbol, _base_key: CodeKey, _out: &mut AVec<'_, u8>) -> bool {
+        false
+    }
+    /// Reads a SOTA-upgraded `CodeRecord` previously served by [`Self::sota_record_for`] for
+    /// crash-report trap decoding (`Lazy::read_record`). Returns `true` when copied into `into`.
+    fn read_sota_record(&self, _record: &RecordId, _into: &mut bstd::mem::Bytes<'_>) -> bool {
         false
     }
 }
@@ -1963,6 +1980,26 @@ struct Started<'a, S, I, M> {
     heavy: Option<Heavy<I, M>>,
 }
 
+/// Owned variant of [`start_list::Group`] used by [`Lazy::collect_unchanged_workspace_groups`]
+/// when overlaying unchanged workspace functions into a `BZBI01` boot image on `Held::Other`.
+pub(crate) struct OwnedGroup<'a> {
+    pub data: AVec<'a, Datum>,
+    pub named: AVec<'a, Symbol>,
+    pub values: AVec<'a, u8>,
+    pub code: Row,
+}
+
+impl<'a> OwnedGroup<'a> {
+    pub(crate) fn as_group(&self) -> start_list::Group<'_> {
+        start_list::Group {
+            data: self.data.as_slice(),
+            named: self.named.as_slice(),
+            values: self.values.as_slice(),
+            code: self.code,
+        }
+    }
+}
+
 /// THE LAZY PARENT (the module's doc): the one [`Resolve`].
 pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     cx: &'r Cx,
@@ -2012,6 +2049,11 @@ pub(crate) struct Lazy<'r, 'a, F: Front, D: Folder> {
     walked: usize,
     /// Under `Pooled`: the ready pass's work list (a row's statics, then theirs), reused.
     readying: AVec<'a, usize>,
+    /// Scratch buffer holding CAS-loaded SOTA `CodeRecord` bytes served on first `Need`.
+    sota_buf: AVec<'a, u8>,
+    /// Canonical `-O0` `RecordId` for `start_list` when the last `publication` served a SOTA
+    /// `CodeRecord` directly from CAS.
+    last_start_record: Option<RecordId>,
 }
 
 /// The row begun under [`Codes::Pooled`], its proof and symbol: what [`Lazy::made`] finishes.
@@ -2137,6 +2179,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             held_errors: Vec::new_in(alloc),
             walked: 0,
             readying: Vec::new_in(alloc),
+            sota_buf: Vec::new_in(alloc),
+            last_start_record: None,
         }
     }
 
@@ -2534,9 +2578,349 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     }
 
     /// The bytes of code record `record` into `into`, from where the folder keeps them (a crash
-    /// report reads the record the pc is in, run_fault.rs).
+    /// report reads the record the pc is in, run_fault.rs). Checks SOTA records served directly
+    /// from CAS on first `Need` before falling back to the folder's `-O0` entries.
     pub(crate) fn read_record(&self, record: &RecordId, into: &mut bstd::mem::Bytes<'_>) -> Result<(), ParentError> {
+        if self.front.read_sota_record(record, into) {
+            return Ok(());
+        }
         self.folder.read(record, &self.front, &*self.store, into)
+    }
+
+    /// Walks the program's roots and already-placed closed groups on `Held::Other`, then checks
+    /// every remaining `start_list` symbol via `walk.begin`:
+    /// - CAS hits (`Begun::Stepped(Found(under))`) are unchanged workspace functions whose entries
+    ///   are collected as [`OwnedGroup`]s (with their `Runnable` gate proof) to overlay directly
+    ///   into the `BZBI01` boot image slab;
+    /// - CAS misses (`Begun::Make(pending)`) are edited/new functions whose `pending` row is
+    ///   abandoned immediately so they stay stubbed in `BZBI01` and compile lazily on demand.
+    ///
+    /// Every stepped row is also queued in `self.ahead` so if `BZBI01` construction is skipped,
+    /// `Lazy::publication` serves those rows without double-stepping.
+    pub(crate) fn collect_unchanged_workspace_groups<'g>(
+        &mut self,
+        symbols: &[Symbol],
+        already_placed: &[([u8; 32], Runnable)],
+        available_statics_in: &[[u8; 32]],
+        alloc: Alloc<'g>,
+    ) -> Result<AVec<'g, (OwnedGroup<'g>, Runnable)>, ParentError> {
+        let mut out: AVec<'g, (OwnedGroup<'g>, Runnable)> = Vec::new_in(alloc);
+        if symbols.is_empty() {
+            return Ok(out);
+        }
+        let Lazy { front, folder, store, builder, alloc: lazy_alloc, started, ahead, .. } = self;
+        let started = ensure(started, front, *lazy_alloc)?;
+        let personality = started.start.head().personality;
+        let builder = *builder;
+
+        let mut placed_set: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
+            Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(already_placed.len()) });
+        let mut placed_sorted: AVec<'g, ([u8; 32], Runnable)> = Vec::with_capacity_in(already_placed.len(), alloc);
+        for &(sym, proof) in already_placed {
+            placed_set.insert(sym);
+            placed_sorted.push((sym, proof));
+        }
+        placed_sorted.sort_unstable_by_key(|p| p.0);
+
+        let mut avail_statics: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
+            Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(available_statics_in.len().saturating_add(16)) });
+        avail_statics.insert(blaze_ladder::symbols::tls_desc_symbol().0);
+        for &st in available_statics_in {
+            avail_statics.insert(st);
+        }
+
+        // 1. Step any already-placed closed rows reachable from the roots so their callees
+        // (including unchanged workspace functions in `symbols`) become visible in `started.walk`.
+        {
+            let heavy = heavy(front, &mut started.heavy, &started.start)?;
+            let mut at = 0usize;
+            while at < started.walk.len() {
+                if started.walk.how(at) == How::Waiting
+                    && let Some(cleared) = Cleared::placed(&started.walk, placed_sorted.as_slice(), at)
+                {
+                    let (WalkRow(row), _proof) = cleared.into_parts();
+                    let tabled = started.walk.tabled(row);
+                    let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
+                    front.set_local_enclosers(&mut heavy.maker, enclosers);
+                    match started.walk.begin(
+                        row,
+                        &heavy.ids,
+                        &mut **store,
+                        &builder,
+                        &builder.producer,
+                        &mut heavy.maker,
+                        front.form(),
+                        MOST_WALKED,
+                        &mut started.scratch,
+                    ) {
+                        Ok(body_ids::Begun::Stepped(_)) => {}
+                        Ok(body_ids::Begun::Make(pending)) => {
+                            let _ = started.walk.abandon::<RunError>(pending);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                at += 1;
+            }
+        }
+
+        // 2. Bounded multi-pass scan over `symbols`: unchanged workspace callers stepped in pass k
+        // reveal unchanged workspace callees in pass k + 1. Edited functions miss CAS and stay stubbed.
+        const OVERLAY_PASSES_MOST: usize = 8;
+        let mut collected: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
+            Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(symbols.len()) });
+        for _ in 0..OVERLAY_PASSES_MOST {
+            let mut progressed = false;
+            for &sym in symbols {
+                if placed_set.contains(&sym.0) || collected.contains(&sym.0) {
+                    continue;
+                }
+                let Some(row) = started.walk.row_of(&CodeSymbol(sym.0)) else {
+                    continue;
+                };
+                if started.walk.how(row) != How::Waiting || started.walk.kind(row) != RowKind::Instance {
+                    continue;
+                }
+                let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
+                let Ok(cleared) = Cleared::gated(&started.walk, &heavy_ref.ids, row) else {
+                    // Never fail speculatively before the child calls `sym`.
+                    continue;
+                };
+                let (WalkRow(row), proof) = cleared.into_parts();
+                let tabled = started.walk.tabled(row);
+                let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
+                front.set_local_enclosers(&mut heavy_ref.maker, enclosers);
+                let under = match started.walk.begin(
+                    row,
+                    &heavy_ref.ids,
+                    &mut **store,
+                    &builder,
+                    &builder.producer,
+                    &mut heavy_ref.maker,
+                    front.form(),
+                    MOST_WALKED,
+                    &mut started.scratch,
+                ) {
+                    Ok(body_ids::Begun::Stepped(one)) => match one.stepped {
+                        body_ids::Stepped::Found(under) => {
+                            ahead.push(Ahead::Found { row: WalkRow(row), key: under });
+                            under
+                        }
+                        body_ids::Stepped::Made(key) => {
+                            front.record_made(&mut heavy_ref.maker, &heavy_ref.ids, CodeSymbol(sym.0), tabled, started.walk.name(row), started.scratch.made(), key, &builder);
+                            ahead.push(ahead_of_step(row, Stepped::Made(Made::Put(key)), &started.scratch, *lazy_alloc));
+                            continue;
+                        }
+                        body_ids::Stepped::Unkeyed(u) => {
+                            ahead.push(ahead_of_step(row, Stepped::Made(Made::Unkeyed(u)), &started.scratch, *lazy_alloc));
+                            continue;
+                        }
+                    },
+                    Ok(body_ids::Begun::Make(pending)) => {
+                        let _ = started.walk.abandon::<RunError>(pending);
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                progressed = true;
+
+                // Copy entry bytes into `alloc` so `prepare_publication` and static resolution can
+                // borrow `front` / `store` freely.
+                let Ok(Some(entry_ref)) = store.get(under) else {
+                    continue;
+                };
+                let entry_owned = Vec::from_slice_in(entry_ref, alloc);
+                let Ok(record) = front.record_of(entry_owned.as_slice()) else {
+                    continue;
+                };
+                let mut values: AVec<'g, u8> = Vec::new_in(alloc);
+                if prepare_publication(front, personality, Some(tabled), sym.0, record, &mut values).is_err() {
+                    continue;
+                }
+                let mut named: AVec<'g, Symbol> = Vec::new_in(alloc);
+                if front.statics_named(entry_owned.as_slice(), &mut named).is_err() {
+                    continue;
+                }
+                let mut data: AVec<'g, Datum> = Vec::new_in(alloc);
+                let mut vtable_ok = true;
+                let mut new_statics: AVec<'g, [u8; 32]> = Vec::new_in(alloc);
+                let _ = front.each_vtable(sym.0, entry_owned.as_slice(), &mut |vtable, vbytes| {
+                    if !avail_statics.contains(&vtable.0) {
+                        let vrec = RecordId(blaze_blake3::hash(vbytes));
+                        if folder.kept(vrec, Kept::Vtable { under }, &mut **store).is_ok() {
+                            data.push(Datum { symbol: vtable, record: vrec });
+                            new_statics.push(vtable.0);
+                        } else {
+                            vtable_ok = false;
+                        }
+                    }
+                    Ok(())
+                });
+                if !vtable_ok {
+                    continue;
+                }
+                // Resolve any newly reached static/thread-local dependencies from CAS (never making).
+                let mut static_work: AVec<'g, usize> = Vec::new_in(alloc);
+                for &d in started.walk.declared(row) {
+                    let Ok(idx) = usize::try_from(d) else { continue };
+                    if matches!(started.walk.kind(idx), RowKind::Static | RowKind::ThreadLocal)
+                        && !avail_statics.contains(&started.walk.symbol(idx).0)
+                    {
+                        static_work.push(idx);
+                    }
+                }
+                let mut statics_ok = true;
+                let mut next = 0usize;
+                while next < static_work.len() {
+                    let sat = static_work[next];
+                    next += 1;
+                    let ssym = started.walk.symbol(sat).0;
+                    if avail_statics.contains(&ssym) || new_statics.contains(&ssym) {
+                        continue;
+                    }
+                    if started.walk.how(sat) != How::Waiting {
+                        statics_ok = false;
+                        break;
+                    }
+                    let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
+                    let Ok(scleared) = Cleared::gated(&started.walk, &heavy_ref.ids, sat) else {
+                        statics_ok = false;
+                        break;
+                    };
+                    let (WalkRow(srow), _) = scleared.into_parts();
+                    let sunder = match started.walk.begin(
+                        srow,
+                        &heavy_ref.ids,
+                        &mut **store,
+                        &builder,
+                        &builder.producer,
+                        &mut heavy_ref.maker,
+                        front.form(),
+                        MOST_WALKED,
+                        &mut started.scratch,
+                    ) {
+                        Ok(body_ids::Begun::Stepped(one)) => match one.stepped {
+                            body_ids::Stepped::Found(sunder) => {
+                                ahead.push(Ahead::Found { row: WalkRow(srow), key: sunder });
+                                sunder
+                            }
+                            body_ids::Stepped::Made(key) => {
+                                ahead.push(ahead_of_step(srow, Stepped::Made(Made::Put(key)), &started.scratch, *lazy_alloc));
+                                statics_ok = false;
+                                break;
+                            }
+                            body_ids::Stepped::Unkeyed(u) => {
+                                ahead.push(ahead_of_step(srow, Stepped::Made(Made::Unkeyed(u)), &started.scratch, *lazy_alloc));
+                                statics_ok = false;
+                                break;
+                            }
+                        },
+                        Ok(body_ids::Begun::Make(pending)) => {
+                            let _ = started.walk.abandon::<RunError>(pending);
+                            statics_ok = false;
+                            break;
+                        }
+                        Err(_) => {
+                            statics_ok = false;
+                            break;
+                        }
+                    };
+                    let Ok(Some(sentry_ref)) = store.get(sunder) else {
+                        statics_ok = false;
+                        break;
+                    };
+                    let sentry_owned = Vec::from_slice_in(sentry_ref, alloc);
+                    let Ok(sdatum) = front.record_of(sentry_owned.as_slice()) else {
+                        statics_ok = false;
+                        break;
+                    };
+                    let srec = RecordId(blaze_blake3::hash(sdatum));
+                    if folder.kept(srec, Kept::Static { under: sunder }, &mut **store).is_err() {
+                        statics_ok = false;
+                        break;
+                    }
+                    data.push(Datum { symbol: Symbol(ssym), record: srec });
+                    new_statics.push(ssym);
+                    let _ = front.statics_named(sentry_owned.as_slice(), &mut named);
+                    let _ = front.each_vtable(ssym, sentry_owned.as_slice(), &mut |vtable, vbytes| {
+                        if !avail_statics.contains(&vtable.0) && !new_statics.contains(&vtable.0) {
+                            let vrec = RecordId(blaze_blake3::hash(vbytes));
+                            if folder.kept(vrec, Kept::Vtable { under: sunder }, &mut **store).is_ok() {
+                                data.push(Datum { symbol: vtable, record: vrec });
+                                new_statics.push(vtable.0);
+                            } else {
+                                statics_ok = false;
+                            }
+                        }
+                        Ok(())
+                    });
+                    for &d in started.walk.declared(srow) {
+                        let Ok(idx) = usize::try_from(d) else { continue };
+                        if matches!(started.walk.kind(idx), RowKind::Static | RowKind::ThreadLocal) {
+                            static_work.push(idx);
+                        }
+                    }
+                }
+                if !statics_ok {
+                    continue;
+                }
+                named.sort_unstable();
+                named.dedup();
+                let all_named_available = named
+                    .iter()
+                    .all(|n| avail_statics.contains(&n.0) || new_statics.contains(&n.0));
+                if !all_named_available {
+                    continue;
+                }
+                for st in &new_statics {
+                    avail_statics.insert(*st);
+                }
+                let rec_id = RecordId(blaze_blake3::hash(record));
+                collected.insert(sym.0);
+                out.push((
+                    OwnedGroup {
+                        data,
+                        named,
+                        values,
+                        code: Row { symbol: sym, key: under, record: rec_id },
+                    },
+                    proof,
+                ));
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Marks overlaid unchanged-workspace groups as already loaded into the child via `BZBI01`,
+    /// keeping `self.folder`, `self.placed`, `self.told`, `self.ahead`, and `self.tally` in sync.
+    pub(crate) fn note_boot_image_overlay_loaded(&mut self, groups: &[(OwnedGroup<'_>, Runnable)]) {
+        let mut rows = 0usize;
+        for (group, proof) in groups {
+            let code = group.code;
+            self.folder.note_preloaded(code.record, Some(code.key));
+            self.placed.push((code.symbol.0, *proof));
+            rows += 1;
+            for datum in group.data.iter() {
+                self.told.insert(datum.symbol.0);
+                rows += 1;
+            }
+        }
+        self.placed.sort_unstable_by_key(|p| p.0);
+        self.placed.dedup_by_key(|p| p.0);
+        if let Some(started) = self.started.as_ref() {
+            let placed = &self.placed;
+            let told = &self.told;
+            self.ahead.retain(|entry| {
+                let sym = started.walk.symbol(entry.row().0).0;
+                placed.binary_search_by_key(&sym, |p| p.0).is_err() && !told.contains(&sym)
+            });
+        }
+        self.tally.reached += rows;
+        self.tally.found += rows;
+        self.front.watch().see(Step::Placed { rows: u32::try_from(rows).unwrap_or(u32::MAX) });
     }
 
     /// The walked instance for `symbol` (when it is a walked fn, not a special record) and every
@@ -3073,7 +3457,8 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
     }
 
     fn publication(&mut self, symbol: &Symbol, values: &mut AVec<'_, u8>) -> Result<Resolved<'_>, ParentError> {
-        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, asked, prefetched, held_errors, walked, readying } = self;
+        let Lazy { cx, front, folder, store, builder, alloc, started, placed, declares, ahead, told, data, statics, named, tally, built, codes, asked, prefetched, held_errors, walked, readying, sota_buf, last_start_record } = self;
+        *last_start_record = None;
         let codes = *codes;
         // What the last answer queued and the one writer did not take is not on the wire.
         folder.begin();
@@ -3202,11 +3587,26 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, row, || ParentError::ResolvedTwice { symbol: symbol.0 })?;
         let entry = entry_of(&served, &**store, &started.scratch, symbol.0)?;
         let record = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
-        prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record, values)?;
         let under = stored(&served);
-        let id = folder.file_keyed(under, record)?;
         // An unkeyed instance's row in the next list: its entry's content key.
         let key = listed_key(&served, entry);
+        // Check CAS for a SOTA-compiled CodeRecord BEFORE serving the -O0 baseline entry.
+        // Only substitute for position-free records so `start_list` keeps exact canonical `-O0`
+        // `RecordId` + position values without diverging from `store.get(key)`.
+        sota_buf.clear();
+        let o0_position_free = blaze_code::record::CodeView::read(record).is_ok_and(|view| view.positions() == 0);
+        let (record_to_send, sota_hit) = if o0_position_free && front.sota_record_for(*symbol, key, sota_buf) {
+            (sota_buf.as_slice(), true)
+        } else {
+            (record, false)
+        };
+        prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record_to_send, values)?;
+        let id = if sota_hit {
+            *last_start_record = Some(RecordId(blaze_blake3::hash(record)));
+            folder.file(record_to_send)?
+        } else {
+            folder.file_keyed(under, record_to_send)?
+        };
         front.statics_named(entry, named).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         callees(&started.walk, row, declares, told, statics);
         // The vtables the record names: each a datum the entry carries, filed and sent in this
@@ -3220,7 +3620,11 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             Ok(())
         })?;
         // Where the record and its vtables' data are kept: the entry, when it was put.
-        folder.kept(id, Kept::Code(key), &mut **store)?;
+        if sota_hit {
+            folder.kept(id, Kept::Unkept, &mut **store)?;
+        } else {
+            folder.kept(id, Kept::Code(key), &mut **store)?;
+        }
         for datum in &data[vtables..] {
             folder.kept(datum.record, under.map_or(Kept::Unkept, |under| Kept::Vtable { under }), &mut **store)?;
         }
@@ -3261,6 +3665,10 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
 
     fn watch(&self) -> &dyn Watch {
         self.front.watch()
+    }
+
+    fn last_start_list_record(&self) -> Option<RecordId> {
+        self.last_start_record
     }
 }
 
@@ -3861,30 +4269,7 @@ impl<'a> Needs<'a> {
         view: &crate::boot_image::ImageView<'_>,
         groups: &[TodayGroup<'_>],
     ) -> Result<(), ParentError> {
-        let slot_count = view.slot_count();
-        for i in 0..slot_count {
-            let entry = view.slot(i);
-            let sym = Symbol(entry.symbol);
-            let slot = Slot(u32::try_from(i).map_err(|_| ParentError::Full)?);
-            if slot.0 >= MOST_SLOTS {
-                return Err(ParentError::Full);
-            }
-            self.slots.push(sym);
-            let met = if entry.code_off != crate::boot_image::NONE_U32 {
-                let record = RecordId(entry.record_id);
-                self.cleared.insert(record.0);
-                self.published = true;
-                Met::Published { slot, record }
-            } else {
-                Met::Declared(slot)
-            };
-            self.enter(sym, met)?;
-        }
-        for i in 0..view.static_count() {
-            if let Ok(st) = view.static_entry(i) {
-                self.sent.insert(st.symbol);
-            }
-        }
+        self.load_boot_image_head(view)?;
         // Record the pre-loaded groups into `self.first` and tallies so `start_list` written at
         // exit and the profile counts match `place_ahead` identically.
         for group in groups {
@@ -3909,6 +4294,62 @@ impl<'a> Needs<'a> {
             res?;
             self.placed += 1;
             self.placed_data += gview.data().len();
+        }
+        Ok(())
+    }
+
+    /// Variant of [`Self::load_boot_image`] taking [`start_list::Group`] items (used when a
+    /// `BZBI01` slab combines `Held::Other` closed groups with unchanged workspace overlay groups).
+    pub(crate) fn load_boot_image_groups<'g>(
+        &mut self,
+        view: &crate::boot_image::ImageView<'_>,
+        groups: impl Iterator<Item = start_list::Group<'g>>,
+    ) -> Result<(), ParentError> {
+        self.load_boot_image_head(view)?;
+        for group in groups {
+            self.batch.clear();
+            self.batch.extend_from_slice(group.data);
+            self.group_named.clear();
+            self.group_named.extend_from_slice(group.named);
+            if !group.values.is_empty() {
+                let values = Vec::from_slice_in(group.values, self.alloc);
+                self.positioned.insert(group.code.record.0, values);
+                self.placed_positioned += 1;
+            }
+            let named = core::mem::replace(&mut self.group_named, Vec::new_in(self.alloc));
+            let res = self.first_answer(group.code, named.as_slice());
+            self.group_named = named;
+            res?;
+            self.placed += 1;
+            self.placed_data += group.data.len();
+        }
+        Ok(())
+    }
+
+    fn load_boot_image_head(&mut self, view: &crate::boot_image::ImageView<'_>) -> Result<(), ParentError> {
+        let slot_count = view.slot_count();
+        for i in 0..slot_count {
+            let entry = view.slot(i);
+            let sym = Symbol(entry.symbol);
+            let slot = Slot(u32::try_from(i).map_err(|_| ParentError::Full)?);
+            if slot.0 >= MOST_SLOTS {
+                return Err(ParentError::Full);
+            }
+            self.slots.push(sym);
+            let met = if entry.code_off != crate::boot_image::NONE_U32 {
+                let record = RecordId(entry.record_id);
+                self.cleared.insert(record.0);
+                self.published = true;
+                Met::Published { slot, record }
+            } else {
+                Met::Declared(slot)
+            };
+            self.enter(sym, met)?;
+        }
+        for i in 0..view.static_count() {
+            if let Ok(st) = view.static_entry(i) {
+                self.sent.insert(st.symbol);
+            }
         }
         Ok(())
     }
@@ -3980,7 +4421,8 @@ impl<'a> Needs<'a> {
                         // the next list's group: those data, every static named, the row
                         // (start_list.rs version 4; run.md, "Statics in the run").
                         self.publish(slot, record, Stands::Answered { named, data }, out)?;
-                        self.first_answer(Row { symbol, key, record }, named).map(|()| true)
+                        let list_record = resolve.last_start_list_record().unwrap_or(record);
+                        self.first_answer(Row { symbol, key, record: list_record }, named).map(|()| true)
                     }
                 }
             }

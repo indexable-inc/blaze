@@ -314,6 +314,73 @@ const ENTRY_DOMAIN: &str = "blaze-cli engine bodies expansion entry 1";
 /// The domain of the CAS key for a member group's persisted `BSF1` [`StretchFront`] record.
 const STRETCH_FRONT_KEY_DOMAIN: &str = "blaze-cli engine stretch front 1";
 
+/// Domain folding [`crate::names::UnsafePolicy`] into a `BodyCheck` task's source key (Rule 21).
+const BODY_UNSAFE_POLICY_DOMAIN: &str = "blaze-cli engine bodies unsafe policy 1";
+
+/// Rule 21: folds [`crate::names::UnsafePolicy`] into a `BodyCheck` task's source digest so
+/// toggling `--allow-unsafe` never reuses a cached body verdict from the opposite policy, while
+/// leaving [`crate::names::UnsafePolicy::Allow`] completely unchanged.
+#[inline]
+pub(crate) fn source_with_unsafe_policy(source: ContentId, policy: crate::names::UnsafePolicy) -> ContentId {
+    if policy.forbids_non_blessed() {
+        let mut h = Hasher::new(BODY_UNSAFE_POLICY_DOMAIN);
+        h.update(&source.0).update(&[policy.tag()]);
+        h.finish()
+    } else {
+        source
+    }
+}
+
+/// Scans `text` via `blaze_lex` for Stage-2 disallowed constructs in non-blessed crates under
+/// [`crate::names::UnsafePolicy::ForbidNonBlessed`]: `unsafe {`, `unsafe fn`, `unsafe impl`,
+/// `unsafe trait`, and `asm!` / `global_asm!` / `naked_asm!`.
+fn scan_stage2_unsafe_tokens(text: &str) -> Option<(usize, usize, &'static str)> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+
+    let mut offset = 0usize;
+    let mut prev: Option<(TokenKind, usize, usize, &str)> = None;
+
+    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let len = token.len as usize;
+        let start = offset;
+        let end = offset.saturating_add(len);
+        let slice = text.get(start..end).unwrap_or("");
+        offset = end;
+
+        match token.kind {
+            TokenKind::Whitespace
+            | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. }
+            | TokenKind::Frontmatter { .. } => continue,
+            TokenKind::Eof => break,
+            _ => {}
+        }
+
+        if let Some((TokenKind::Ident, p_start, _, "unsafe")) = prev {
+            match token.kind {
+                TokenKind::OpenBrace => return Some((p_start, end, "`unsafe` block")),
+                TokenKind::Ident => match slice {
+                    "fn" => return Some((p_start, end, "`unsafe fn`")),
+                    "impl" => return Some((p_start, end, "`unsafe impl`")),
+                    "trait" => return Some((p_start, end, "`unsafe trait`")),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        if token.kind == TokenKind::Bang
+            && let Some((TokenKind::Ident, p_start, _, name)) = prev
+            && matches!(name, "asm" | "global_asm" | "naked_asm")
+        {
+            return Some((p_start, end, "inline assembly (`asm!`)"));
+        }
+
+        prev = Some((token.kind, start, end, slice));
+    }
+    None
+}
+
 // The most bodies a macro wrote that no entry covers named by label in the request's note
 // (the rest counted in it): a cap on the note, never on what is counted (rule 18). Its one
 // home is the member row's form, which keeps a member's first ones (engine_member_rows.rs).
@@ -3803,6 +3870,8 @@ pub(crate) struct BodiesStage<'f> {
     /// Command-scoped singleflight pack `FileItems` outline cache shared across `Heads` and
     /// `Bodies` within one command (zero cross-command state, rule 51).
     pack_outlines: Option<blaze_own::Arc<crate::front_load::SharedPackOutlines, SharedAlloc<'static>>>,
+    /// Policy governing `unsafe` blocks/items and `asm!` in non-blessed crates (Stage 2).
+    unsafe_policy: crate::names::UnsafePolicy,
 }
 
 /// Request-local cached `BLZMEMB` view (or refusal) keyed by its CAS key.
@@ -5474,6 +5543,7 @@ pub(crate) struct StageReads<'v> {
     source: Option<&'v dyn blaze_ladder::front2::buckets::ShelfSource>,
     heads_failed: &'v crate::engine_head_notes::Failed,
     scope_reads: crate::engine_scope_reads::ScopeReadsAs,
+    unsafe_policy: crate::names::UnsafePolicy,
 }
 
 /// What every body run of one setup reads but today's digests: the parts of [`Shared`] that are
@@ -5563,6 +5633,7 @@ impl<'v, 'f, 'r> BodyRunner<'v, 'f, 'r> {
             seeds: self.seeds,
             heads_failed: self.stage.heads_failed,
             scope_reads: self.stage.scope_reads,
+            unsafe_policy: self.stage.unsafe_policy,
             board: self.board,
             keep_scratch: self.keep_scratch,
             has_unread_outlines: self.has_unread_outlines,
@@ -5798,7 +5869,7 @@ impl<'f> BodiesStage<'f> {
     /// What a body run reads of this stage ([`StageReads`]): borrowed by the runs, on any
     /// worker, while the stage is read only.
     pub(crate) fn reads_view(&self) -> StageReads<'_> {
-        StageReads { shelf: &self.shelf, source: None, heads_failed: &self.heads_failed, scope_reads: self.scope_reads }
+        StageReads { shelf: &self.shelf, source: None, heads_failed: &self.heads_failed, scope_reads: self.scope_reads, unsafe_policy: self.unsafe_policy }
     }
 
     /// [`Self::reads_view`] whose runs read a crate the shelf lacks from `source` on their
@@ -5864,7 +5935,13 @@ impl<'f> BodiesStage<'f> {
             standing_views: core::cell::RefCell::new(None),
             members_cached: None,
             pack_outlines: None,
+            unsafe_policy: crate::names::UnsafePolicy::Allow,
         }
+    }
+
+    /// Sets the active [`crate::names::UnsafePolicy`] enforced during Stage-2 body checking.
+    pub(crate) fn set_unsafe_policy(&mut self, policy: crate::names::UnsafePolicy) {
+        self.unsafe_policy = policy;
     }
 
     /// Attaches the command-scoped [`crate::front_load::SharedPackOutlines`] cache shared with
@@ -9003,6 +9080,8 @@ struct Shared<'s, 'a, 'f, 'r, R: ?Sized + CellDigests> {
     heads_failed: &'s crate::engine_head_notes::Failed,
     /// How a body's names reads are kept (engine_scope_reads.rs).
     scope_reads: crate::engine_scope_reads::ScopeReadsAs,
+    /// Policy governing `unsafe` blocks/items and `asm!` in non-blessed crates (Stage 2).
+    unsafe_policy: crate::names::UnsafePolicy,
     board: &'s crate::engine_status::Board<'s>,
     /// PLANTED BUG when true, tests only ([`PLANT_KEEP_SCRATCH`]): a body's scratch is not
     /// reset when it ends.
@@ -11227,6 +11306,50 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             for &(from, at, shape, call, path) in &opened.sources.0.left.borrow()[left_at..] {
                 found.push(left_found((from, at, shape, call, path), package, one.place.item, item_text, sc));
                 findings = findings.saturating_add(1);
+            }
+            // Stage-2 unsafe policy enforcement: when `UnsafePolicy::ForbidNonBlessed` is active
+            // and this crate is not a trusted-origin blessed platform crate, forbid `unsafe`
+            // blocks, `unsafe fn`, `unsafe impl`, `unsafe trait`, and `asm!` (in both source and
+            // macro-expanded bodies), naming `--allow-unsafe` in the diagnostic.
+            let is_blessed_member = group.crates.world_at(0).is_some_and(|at| {
+                crate::names::is_blessed_platform_crate(
+                    CrateGraph::name(&group.list, at),
+                    CrateGraph::toolchain(&group.list, at),
+                )
+            });
+            if shared.unsafe_policy.forbids_non_blessed() && !is_blessed_member && said.is_none() {
+                let mut disallowed: Option<(FoundAt, &'static str)> = None;
+                if let Some((text, edition)) = item_text
+                    && let Some((start, end, label)) = scan_stage2_unsafe_tokens(text)
+                {
+                    let at = blaze_file_items::token_place(text, edition, start..end)
+                        .map_or(FoundAt::Start, FoundAt::Tokens);
+                    disallowed = Some((at, label));
+                }
+                if disallowed.is_none() {
+                    for item in one.items.iter() {
+                        if let Some(it) = NamesSource::text_of(opened.records, *item)
+                            && let Some((_, _, label)) = scan_stage2_unsafe_tokens(it.text)
+                        {
+                            disallowed = Some((FoundAt::Start, label));
+                            break;
+                        }
+                    }
+                }
+                if let Some((at, label)) = disallowed {
+                    let mut message: Vec<u8, &Frame> = Vec::new_in(sc);
+                    message.extend_from_slice(b"E0133\x1F");
+                    message.extend_from_slice(label.as_bytes());
+                    message.extend_from_slice(b" is disallowed in non-blessed crates without `--allow-unsafe`");
+                    let msg_bytes = &*message.into_bump_slice();
+                    whole.update(msg_bytes);
+                    found.push(BodyFinding { rule: crate::body_types::TYPES, at, message: msg_bytes });
+                    findings = findings.saturating_add(1);
+                    failed = true;
+                    typed.clear();
+                    body_ir.clear();
+                    single = Some(whole.finish());
+                }
             }
             // A scope crate opened by need whose record did not open (front_load.rs
             // `StoreLoad::refused`): the records answered this body, and every later one of the

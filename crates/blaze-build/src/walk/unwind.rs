@@ -63,33 +63,34 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         block
     }
 
-    /// Whether a call made now must land somewhere: the build unwinds, the call is not inside
-    /// a cleanup, and something of this frame needs drop. Refuses what cannot be exact.
-    fn needs_cleanup(&mut self) -> Result<bool, BuildError> {
-        if self.adts.panic() == Panic::Abort || self.cleanup || !self.live {
-            return Ok(false);
-        }
-        // An operand waiting on the value stack (walk/val_stack.rs): one the walk owns whose type
-        // needs drop joins the cleanup; one whose ownership it could not ground is refused there.
-        let waiting = self.waiting_owned()?;
-        // In an `async` body every call lands, even with nothing to drop: the cleanup's
-        // `resume` is where the coroutine pass stores `Panicked` (ASYNC.md D-A5).
-        Ok(self.co.is_some() || waiting || self.pending_from(0))
-    }
-
-    /// The call `emit_call` makes: an `invoke` whose cleanup drops what is live when
-    /// [`Self::needs_cleanup`] says so, else a plain call. Gives the call's value.
+    /// The call `emit_call` makes: an `invoke` whose cleanup drops what is live when unwinding
+    /// applies, else a plain call. Gives the call's value.
     pub(super) fn call_unwinding(&mut self, callee: Callee, sig: SigId, values: &[Value]) -> Result<Value, BuildError> {
         // A body whose ABI does not permit unwinding: no cleanup, the unwind ends in
         // `panic_cannot_unwind` (walk/nounwind.rs; the Reference, [items.fn.extern.abort]).
         if self.adts.panic() == Panic::Unwind && self.live && !self.cleanup && self.is_nounwind() {
             return self.call_terminating(callee, sig, values);
         }
-        if !self.needs_cleanup()? {
+        if self.adts.panic() == Panic::Abort || self.cleanup || !self.live {
             return Ok(match callee {
                 Callee::Direct(reference) => self.b.call(Flags::NONE, reference, sig, values),
                 Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
             });
+        }
+        // An operand waiting on the value stack (walk/val_stack.rs): one the walk owns whose type
+        // needs drop joins the cleanup; one whose ownership it could not ground is refused there.
+        let waiting = self.waiting_owned()?;
+        // In an `async` body every call lands, even with nothing to drop: the cleanup's
+        // `resume` is where the coroutine pass stores `Panicked` (ASYNC.md D-A5).
+        if !(self.co.is_some() || waiting || self.pending_from(0)) {
+            return Ok(match callee {
+                Callee::Direct(reference) => self.b.call(Flags::NONE, reference, sig, values),
+                Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
+            });
+        }
+        let below = self.scope_pats.len();
+        if self.can_share_cleanup() && !waiting {
+            return self.invoke_shared_cleanup(callee, sig, values, below);
         }
         let normal = self.create();
         let pad = self.landing_block(BlockKind::Cleanup);
@@ -102,12 +103,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.begin(pad);
         let exception = self.b.param(Ty::PTR);
         self.cleanup = true;
-        // The waiting operands first (the innermost temporary scope), top of the stack first,
-        // then every open scope (walk/val_stack.rs).
-        let dropped = self.drop_waiting().and_then(|()| self.drop_from(0));
-        self.cleanup = false;
-        dropped?;
-        self.b.resume(exception);
+        if waiting && self.can_share_cleanup() {
+            let dropped = self.drop_waiting();
+            self.cleanup = false;
+            dropped?;
+            self.jump_shared_frame(below, exception)?;
+        } else {
+            // The waiting operands first (the innermost temporary scope), top of the stack first,
+            // then every open scope (walk/val_stack.rs).
+            let dropped = self.drop_waiting().and_then(|()| self.drop_from(0));
+            self.cleanup = false;
+            dropped?;
+            self.b.resume(exception);
+        }
         self.begin(normal);
         Ok(r)
     }

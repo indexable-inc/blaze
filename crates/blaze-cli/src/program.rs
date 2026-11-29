@@ -83,7 +83,7 @@ pub(crate) fn run_builder(
 #[expect(clippy::too_many_arguments, reason = "the run's edge: each argument one handle or fact of it")]
 pub(crate) fn run<'h>(
     cx: &Cx,
-    _root: &Dir<ReadWrite>,
+    root: &Dir<ReadWrite>,
     launch: &Launch<'_>,
     picked: &crate::run_package::Program<'_>,
     units: blaze_drive::Key,
@@ -131,13 +131,86 @@ pub(crate) fn run<'h>(
     // program's, unchanged; a failure of the parent's own is `CliError::OwnProcess`, which
     // `run` ends with `NOT_RUN` (main.rs).
     let roots = blaze_own::Erased::new(frame);
+    let remote = is_remote_checkout(&cx, root)?;
+    let grants_wire = encode_launch_grants_wire(launch.grants, remote, roots.handle())?;
     // The Rust fns the program's C calls are roots of its walk (run_parent.rs `CommandFront`).
     let exports = native.map_or(&[][..], |send| send.items);
     // The make watch's clock starts here, at the command's edge (rule 75).
     let make_watch = crate::run_parent::command_make_watch();
     let front = crate::run_parent::CommandFront::new(names, ids, typed, builder, heap.alloc(), roots.handle(), watch, exports, make_watch, Some(verified));
-    crate::own_process::run_own(&cx, launch, package, builder, front, native, lent, today, overrides, run_verified_id, closed_crates_digest, counted, frame)
-        .map_err(move |error| CliError::OwnProcess(blaze_own::Box::new_in(error, heap.alloc())))
+    crate::own_process::run_own(
+        &cx,
+        launch,
+        package,
+        builder,
+        front,
+        native,
+        lent,
+        today,
+        overrides,
+        grants_wire.as_deref(),
+        run_verified_id,
+        closed_crates_digest,
+        counted,
+        frame,
+    )
+    .map_err(move |error| CliError::OwnProcess(blaze_own::Box::new_in(error, heap.alloc())))
+}
+
+/// Detects whether `root` is a remote GitHub checkout prepared by `remote_checkout.rs` (marked
+/// by [`crate::remote_checkout::COMPLETE_SENTINEL`]) so untrusted remote runs default fail-closed
+/// to `__BLAZE_GRANTS=1:` (deny-all) unless grants are explicitly passed.
+fn is_remote_checkout(cx: &Cx, root: &Dir<ReadWrite>) -> Result<bool, CliError> {
+    let sentinel = Path::new(crate::remote_checkout::COMPLETE_SENTINEL)?;
+    match root.stat(cx, &sentinel) {
+        Ok(Some(meta)) => Ok(!meta.dir),
+        Ok(None) => Ok(false),
+        Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::NotADirectory) => Ok(false),
+        Err(error) => Err(CliError::Fs(error)),
+    }
+}
+
+/// Encodes the child process's `__BLAZE_GRANTS` wire string from parsed CLI `flags` via
+/// [`crate::host_grants::build_grant_spec`]:
+/// - Returns `Ok(Some(wire))` whenever any `--grants` policy or capability `--grant` shorthand was
+///   configured OR `is_remote_checkout` is `true` (yielding fail-closed `"1:"` deny-all on a
+///   remote checkout with no grants);
+/// - Returns `Ok(None)` for local checkouts with no capability grants configured.
+#[allow(dead_code, reason = "entry point for full Flags (--grants / bare --grant / --allow-unsafe) wiring")]
+pub(crate) fn encode_grants_wire<'a>(
+    flags: &crate::Flags<'_>,
+    is_remote_checkout: bool,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<Option<blaze_own::AString<'a>>, CliError> {
+    let (spec, any_specified) = crate::host_grants::build_grant_spec(flags, alloc)?;
+    if !any_specified && !is_remote_checkout {
+        return Ok(None);
+    }
+    let wire = spec.encode_wire(alloc).map_err(CliError::GrantSpec)?;
+    Ok(Some(wire))
+}
+
+/// Builds the `__BLAZE_GRANTS` wire string from `Launch::grants` `(name, value)` pairs and
+/// `is_remote_checkout` through [`encode_grants_wire`] / [`crate::host_grants::build_grant_spec`].
+fn encode_launch_grants_wire<'a>(
+    launch_grants: &[(&str, &str)],
+    is_remote_checkout: bool,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<Option<blaze_own::AString<'a>>, CliError> {
+    let mut joined: blaze_own::AVec<'_, blaze_own::AString<'_>> =
+        blaze_own::Vec::with_capacity_in(launch_grants.len(), alloc);
+    for &(name, value) in launch_grants {
+        let mut s = blaze_own::String::with_capacity_in(name.len().saturating_add(1).saturating_add(value.len()), alloc);
+        s.push_str(name);
+        s.push('=');
+        s.push_str(value);
+        joined.push(s);
+    }
+    let mut flags = crate::Flags::empty();
+    for item in joined.iter() {
+        flags.raw_grants.push(item.as_str());
+    }
+    encode_grants_wire(&flags, is_remote_checkout, alloc)
 }
 
 /// The exit status of `blaze run` and `blaze test` for every failure before the program starts
@@ -205,3 +278,45 @@ pub fn dev_panic(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> Result<blaze_
 
 /// The workspace root's manifest, under the checkout's root.
 const ROOT_MANIFEST: &str = "Cargo.toml";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_grants_wire_fails_closed_on_remote_checkout_and_encodes_capabilities() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // Local checkout with no grants: no `__BLAZE_GRANTS` env var emitted.
+        assert_eq!(encode_launch_grants_wire(&[], false, alloc).expect("local empty"), None);
+        // Remote checkout with no grants: fail-closed `"1:"` deny-all.
+        let remote_empty = encode_launch_grants_wire(&[], true, alloc).expect("remote empty").expect("wire");
+        assert_eq!(remote_empty.as_str(), "1:");
+        // Pure bstd hosted `<param>=whole` is skipped for `__BLAZE_GRANTS` on local checkouts,
+        // and still fail-closed `"1:"` on remote checkouts.
+        assert_eq!(encode_launch_grants_wire(&[("files", "whole")], false, alloc).expect("hosted local"), None);
+        let remote_hosted = encode_launch_grants_wire(&[("files", "whole")], true, alloc).expect("hosted remote").expect("wire");
+        assert_eq!(remote_hosted.as_str(), "1:");
+        // Capability grant shorthand encodes via `host_grants::build_grant_spec`.
+        let cap = encode_launch_grants_wire(&[("fs", "ro:."), ("net", "example.com:443")], false, alloc)
+            .expect("cap grants")
+            .expect("wire");
+        assert!(cap.as_str().starts_with(crate::grant_spec::VERSION_PREFIX), "got: {}", cap.as_str());
+        assert!(cap.as_str().contains("fs-read=."), "got: {}", cap.as_str());
+        assert!(cap.as_str().contains("net=example.com:443"), "got: {}", cap.as_str());
+    }
+
+    #[test]
+    fn is_remote_checkout_detects_complete_sentinel() {
+        use bstd::fs::{Content, Durable};
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let io = Io::simulated(SimWorld::new(29, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let root = fs.root();
+        assert!(!is_remote_checkout(&cx, &root).expect("local dir"));
+        root.publish(&cx, &Path::new(crate::remote_checkout::COMPLETE_SENTINEL).expect("path"), Content::bytes(b""), Durable::No)
+            .expect("write sentinel");
+        assert!(is_remote_checkout(&cx, &root).expect("remote dir"));
+    }
+}

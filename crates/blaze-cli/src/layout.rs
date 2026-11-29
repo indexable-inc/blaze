@@ -121,7 +121,7 @@ pub const STORE: Row = home(crate::clean::HOME_STORE, "the store root: this blaz
 
 /// THE TABLE. A row's path is its writer's constant where the writer names it whole, else the
 /// writer's parts joined (the test below holds each equal to its writer's).
-pub const LAYOUT: [Row; 22] = [
+pub const LAYOUT: [Row; 23] = [
     CHECKOUT,
     Row {
         place: Place::Checkout,
@@ -134,6 +134,7 @@ pub const LAYOUT: [Row; 22] = [
     STORE,
     home(crate::toolchain::SHELF, "the toolchain shelf: the pinned std records and clang (toolchain.rs; blaze-proc-macro native_setting.rs `SHELF_DIR`)", true, Scope::Kept(Why::Fetched)),
     home(crate::fetch::SOURCES, "the locked dependency sources, one record a unit (fetch.rs)", true, Scope::Kept(Why::Fetched)),
+    home(crate::remote_checkout::REMOTE_CHECKOUTS, "content-addressed remote GitHub checkouts, `<40-hex-sha>` (remote_checkout.rs)", true, Scope::Kept(Why::Fetched)),
     home(crate::sdk::ANSWERS, "xcrun's answers, one file a key (sdk.rs)", true, Scope::All),
     home(crate::run_parent::RECORDS, "the code records a run's launcher reads, and its native libraries (run_parent.rs `RecordsDir`)", true, Scope::All),
     home(".blaze/v2/runs", "each run's telemetry and its viewer's files (own_process.rs, blaze-launch-rt viewer.rs)", false, Scope::Kept(Why::History)),
@@ -224,6 +225,7 @@ mod tests {
             std::format!("{blaze}/{}", crate::store::plain_place::STORE_ROOT),
             std::string::String::from(crate::toolchain::SHELF),
             std::string::String::from(crate::fetch::SOURCES),
+            std::string::String::from(crate::remote_checkout::REMOTE_CHECKOUTS),
             std::string::String::from(crate::sdk::ANSWERS),
             std::string::String::from(crate::run_parent::RECORDS),
             std::string::String::from(crate::test_drive::TEMPS),

@@ -379,6 +379,8 @@ pub(crate) struct Handles<'h, 'f> {
     /// The found files the walk took from the last answer's places, sorted by name
     /// (engine_check.rs `PLACE_FOUND`): a crate's names say which of them they read now.
     pub(crate) found: &'h [(Name, blaze_engine::pages::FilePlace)],
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Stage 1).
+    pub(crate) unsafe_policy: crate::names::UnsafePolicy,
 }
 
 /// What a crate's names worker is handed to serve the files its crate finds (D161,
@@ -799,6 +801,7 @@ impl<'f> NamesStage<'f> {
         let shared_prepares = crate::names::SharedPrepares::new(kept).ok();
         let oracle = handles.oracle;
         let serve = handles.serve();
+        let unsafe_policy = handles.unsafe_policy;
         let failed_out = self.failed_out;
         let mut exports = ReadExports { read, route: crate::engine_memory::route_now() };
         let phase_snap = store.snapshot()?;
@@ -945,7 +948,7 @@ impl<'f> NamesStage<'f> {
                                     }
                                 }
                             }
-                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, script: script_bytes, macro_module, home, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve };
+                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, script: script_bytes, macro_module, home, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve, unsafe_policy };
                             job.run(cx, root, task, outlined, alloc)
                         });
                         shown.end(board.now(clock));
@@ -2227,7 +2230,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, script: script_bytes, macro_module, home: handles.env.home, env, packs: columns.packs,
             corrected: columns.corrected, procs: gate.as_ref().ok().copied().flatten(), kept: handles.env.heap.shared(),
             shared_prepares: self.shared_prepares.as_ref().map(crate::names::SharedPrepares::share),
-            workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve() };
+            workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve(),
+            unsafe_policy: handles.unsafe_policy };
         self.order.insert((!feeds_names, core::cmp::Reverse(prio), task.planned.phase.wave, name), task);
         self.waiting.push(WaitingName { task, prio, scope, job, script, blocked: gate.err(), root: handles.root, clock: &handles.env.clock,
             board: handles.board, outlined: handles.outlined, alloc, waiter, submitted: crate::engine_times::ns(handles.env.clock.now().since_start()) });
@@ -2432,6 +2436,8 @@ struct Job<'j, 'd> {
     board: &'j crate::engine_status::Board<'j>,
     /// What it serves the files its crate finds by ([`Serve`]).
     serve: Serve<'j>,
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Stage 1).
+    unsafe_policy: crate::names::UnsafePolicy,
 }
 
 struct WorkerAnswer<'a> {
@@ -2759,6 +2765,27 @@ impl Job<'_, '_> {
                 });
             }
         };
+        // Stage 1 unsafe policy enforcement: forbid `extern` blocks, `#[no_mangle]`,
+        // `#[export_name]`, `#[link_section]`, and `static mut` in non-blessed crates when
+        // `UnsafePolicy::ForbidNonBlessed` is active (verified by `Origin::Toolchain(_)` origin,
+        // never trusting a crates.io/remote crate merely named `core`).
+        if self.unsafe_policy.forbids_non_blessed()
+            && !crate::names::is_blessed_platform_crate(input.name, matches!(krate.origin, blaze_world::Origin::Toolchain(_)))
+            && let Some(violation) = crate::names::check_stage1_unsafe_policy(
+                cx,
+                root,
+                self.packs.into(),
+                input.name,
+                resolved.payload(),
+                resolved.checkout_reads().0,
+                local,
+            )
+        {
+            return Ok(refuse(
+                "unsafe construct disallowed without `--allow-unsafe`",
+                blaze_own::String::from_str_in(&violation.detail, alloc),
+            ));
+        }
         // THE NEED (D161): the files the resolution read that no outline holds, with the resolved
         // crate still in hand, served here: each outlined on this worker as the walk outlines a
         // file it reaches (engine_check.rs `outline_found`, one code), `finish` run over them, and

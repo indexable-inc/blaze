@@ -358,11 +358,12 @@ pub(crate) struct PendingTypedPut {
     pub(crate) bytes: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
 }
 
-/// Per-job batch of encoded dependency/toolchain typed-body puts and program-class cache hits
-/// drained from a parallel export worker's [`SnapshotTyped`] into `ExportDone`.
+/// Per-job batch of encoded dependency/toolchain typed-body puts and cache hits drained from a
+/// parallel export worker's [`SnapshotTyped`] into `ExportDone`.
 pub(crate) struct WorkerTypedBatch {
     pub(crate) puts: blaze_own::Vec<PendingTypedPut, blaze_own::SharedAlloc<'static>>,
     pub(crate) hit_program: blaze_own::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
+    pub(crate) hit_toolchain: blaze_own::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
 }
 
 impl WorkerTypedBatch {
@@ -370,20 +371,34 @@ impl WorkerTypedBatch {
         Self {
             puts: blaze_own::Vec::new_in(shared),
             hit_program: blaze_own::Vec::new_in(shared),
+            hit_toolchain: blaze_own::Vec::new_in(shared),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.puts.is_empty() && self.hit_program.is_empty()
+        self.puts.is_empty() && self.hit_program.is_empty() && self.hit_toolchain.is_empty()
     }
 }
 
-/// Puts an encoded dependency/toolchain typed-body record into `lent` under `key` if absent,
-/// returning `Ok(true)` when a new write occurred and `Ok(false)` when already stored.
+/// Namespace for a persisted dependency/toolchain artifact (`Typed`, `BZIR01`, `BLZLIR02`, SOTA):
+/// `Namespace::PUBLIC` when `class == CodeClass::Toolchain && crate::store::TRUSTED_BUILDER`,
+/// `Namespace::LOCAL` otherwise.
+#[inline]
+pub(crate) fn namespace_for_class(class: blaze_ladder::code_records::CodeClass) -> blaze_keyed::kind::Namespace {
+    if class == blaze_ladder::code_records::CodeClass::Toolchain && crate::store::TRUSTED_BUILDER {
+        blaze_keyed::kind::Namespace::PUBLIC
+    } else {
+        blaze_keyed::kind::Namespace::LOCAL
+    }
+}
+
+/// Puts an encoded dependency/toolchain typed-body record into `lent` under `key` in `namespace`
+/// if absent, returning `Ok(true)` when a new write occurred and `Ok(false)` when already stored.
 /// Refuses loudly on any store error (including `TwoValues`, rules 3 and 21).
-pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
+pub(crate) fn put_dep_typed_if_absent_ns<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     key: Key,
+    namespace: blaze_keyed::kind::Namespace,
     bytes: &[u8],
 ) -> Result<bool, blaze_cas::plain::LentError> {
     let cas_key = blaze_cas::Key(key.0);
@@ -392,11 +407,24 @@ pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
     }
     lent.put(
         &cas_key,
-        blaze_keyed::kind::Namespace::LOCAL,
+        namespace,
         blaze_keyed::kind::ReservedTag::Drive.tag(),
         bytes,
     )?;
     Ok(true)
+}
+
+/// Puts an encoded dependency/toolchain typed-body record into `lent` under `key` if absent,
+/// placing `CodeClass::Toolchain` records (`std` + `bstd` transitive closure) in
+/// `Namespace::PUBLIC` when `TRUSTED_BUILDER` is set and `Namespace::LOCAL` otherwise.
+/// Refuses loudly on any store error (including `TwoValues`, rules 3 and 21).
+pub(crate) fn put_dep_typed_if_absent<D: blaze_core::Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
+    key: Key,
+    class: blaze_ladder::code_records::CodeClass,
+    bytes: &[u8],
+) -> Result<bool, blaze_cas::plain::LentError> {
+    put_dep_typed_if_absent_ns(lent, key, namespace_for_class(class), bytes)
 }
 
 /// `Send + Sync` typed-record lookup inputs shared read-only across all `CodePool` workers.
@@ -620,6 +648,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
     fn source(&mut self, key: blaze_typeck::ItemKey) -> Result<blaze_ladder::front2::program::lazy::typed::BodySource, blaze_ladder::front2::program::lazy::typed::TypedGap> {
         let lent = self.from.lent;
         let kept_program = &mut self.kept_program;
+        let kept_toolchain = &mut self.kept_toolchain;
         decode_body_source(
             self.from.cx,
             self.ids.lookup(),
@@ -630,10 +659,14 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
                 Ok(found) => Ok(found.map(|lend| lend.bytes)),
                 Err(why) => Err(TypedReadError::Store { body: check, key: at, why }),
             },
-            |dep_key, class| {
-                if class == blaze_ladder::code_records::CodeClass::Program {
+            |dep_key, class| match class {
+                blaze_ladder::code_records::CodeClass::Program => {
                     kept_program.push(blaze_cas::Key(dep_key.0));
                 }
+                blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
+                    kept_toolchain.push(blaze_cas::Key(dep_key.0));
+                }
+                blaze_ladder::code_records::CodeClass::Toolchain => {}
             },
         )
     }
@@ -655,8 +688,10 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         let cas_key = blaze_cas::Key(dep_key.0);
         match self.from.lent.tag_of(&cas_key) {
             Ok(Some(_)) => {
-                if class == CodeClass::Program {
-                    self.kept_program.push(cas_key);
+                match class {
+                    CodeClass::Program => self.kept_program.push(cas_key),
+                    CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => self.kept_toolchain.push(cas_key),
+                    CodeClass::Toolchain => {}
                 }
                 return;
             }
@@ -677,10 +712,10 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         ) else {
             return;
         };
-        match put_dep_typed_if_absent(self.from.lent, dep_key, encoded.as_slice()) {
+        match put_dep_typed_if_absent(self.from.lent, dep_key, class, encoded.as_slice()) {
             Ok(wrote) => match class {
                 CodeClass::Program => self.kept_program.push(cas_key),
-                CodeClass::Toolchain if wrote => self.kept_toolchain.push(cas_key),
+                CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => self.kept_toolchain.push(cas_key),
                 CodeClass::Toolchain => {}
             },
             Err(why) => self.keep_persist_error(why),
@@ -700,10 +735,16 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
             key,
             |check, at| snapshot.get(at).map_err(|why| TypedReadError::Snapshot { body: check, key: at, why }),
             |dep_key, class| {
-                if class == blaze_ladder::code_records::CodeClass::Program
-                    && let Some((_, batch)) = pending
-                {
-                    batch.borrow_mut().hit_program.push(blaze_cas::Key(dep_key.0));
+                if let Some((_, batch)) = pending {
+                    match class {
+                        blaze_ladder::code_records::CodeClass::Program => {
+                            batch.borrow_mut().hit_program.push(blaze_cas::Key(dep_key.0));
+                        }
+                        blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
+                            batch.borrow_mut().hit_toolchain.push(blaze_cas::Key(dep_key.0));
+                        }
+                        blaze_ladder::code_records::CodeClass::Toolchain => {}
+                    }
                 }
             },
         )
@@ -1182,5 +1223,28 @@ mod tests {
             super::open_body_ir(a_body(), k1, raw2.as_slice()),
             Err(super::BodyIrError::WrongBytes { found, .. }) if found == k2
         ));
+    }
+
+    #[test]
+    fn put_dep_typed_if_absent_ns_places_toolchain_in_public_and_program_in_local() {
+        use blaze_cas::plain::{Namespace, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let store_name = FileName::new("store").expect("store name");
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let cfg = config(store_name, &settings, Facts { boot: Some(1), nonce: 11 }, alloc);
+        let lent = open(Sim::new(11, Faults::default()), cfg, alloc).expect("open sim lent");
+
+        let tc_key = Key(ContentId([0x11; 32]));
+        let prog_key = Key(ContentId([0x22; 32]));
+        assert!(super::put_dep_typed_if_absent_ns(&lent, tc_key, Namespace::PUBLIC, b"bzchkd08-tc").expect("put tc"));
+        assert!(!super::put_dep_typed_if_absent_ns(&lent, tc_key, Namespace::PUBLIC, b"bzchkd08-tc").expect("dup tc"));
+        assert!(super::put_dep_typed_if_absent_ns(&lent, prog_key, Namespace::LOCAL, b"bzchkd08-prog").expect("put prog"));
+
+        assert_eq!(lent.get(&blaze_cas::Key(tc_key.0)).expect("get tc").expect("present").namespace, Namespace::PUBLIC);
+        assert_eq!(lent.get(&blaze_cas::Key(prog_key.0)).expect("get prog").expect("present").namespace, Namespace::LOCAL);
     }
 }

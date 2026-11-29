@@ -104,6 +104,299 @@ const ITEMS_OUT_DOMAIN: &str = "blaze-cli crate scope items out 1";
 /// The rule named by resolver refusals from both check drivers.
 pub(crate) const RULE: &str = "names.rs";
 
+/// Policy governing `unsafe`, FFI/ABI escapes, and inline assembly in non-blessed crates.
+///
+/// Folded into `CrateScope`, `BodyCheck`, and `Lint` keys/options (Rule 21) so toggling
+/// `--allow-unsafe` never reuses a cached verdict from the opposite policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum UnsafePolicy {
+    /// Standard Rust semantics: every crate may use `unsafe`, FFI, and inline assembly.
+    #[default]
+    Allow,
+    /// Default for remote GitHub repositories unless `--allow-unsafe` (or `"allow_unsafe": true`
+    /// in a grant spec) is passed: non-blessed crates may not use `unsafe`, `extern` blocks,
+    /// `#[no_mangle]`, `#[export_name]`, `#[link_section]`, `static mut`, or `asm!`.
+    ForbidNonBlessed,
+}
+
+impl UnsafePolicy {
+    /// Whether non-blessed crates are forbidden from using `unsafe`, FFI/ABI escapes, and `asm!`.
+    #[inline]
+    pub(crate) const fn forbids_non_blessed(self) -> bool {
+        matches!(self, UnsafePolicy::ForbidNonBlessed)
+    }
+
+    /// Single-byte key tag folded into task keys when policy enforcement is active.
+    #[inline]
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            UnsafePolicy::Allow => 0,
+            UnsafePolicy::ForbidNonBlessed => 1,
+        }
+    }
+}
+
+/// Platform crates blessed to contain `unsafe` even under [`UnsafePolicy::ForbidNonBlessed`],
+/// ONLY when verified to come from the trusted toolchain/sysroot origin (never trusting an
+/// arbitrary crates.io or remote checkout crate merely named `"core"` or `"std"`).
+pub(crate) const BLESSED_PLATFORM_CRATES: &[&str] = &[
+    "core",
+    "alloc",
+    "std",
+    "proc_macro",
+    "bstd",
+    "blaze_own",
+    "blaze_sys",
+    "blaze_std",
+];
+
+/// Anti-spoofing check: returns `true` iff `crate_name` is a blessed platform crate AND its
+/// origin is verified to be the trusted toolchain/sysroot (`Origin::Toolchain(_)` /
+/// `CrateGraph::toolchain`).
+#[inline]
+pub(crate) fn is_blessed_platform_crate(crate_name: &str, is_trusted_origin: bool) -> bool {
+    is_trusted_origin && BLESSED_PLATFORM_CRATES.contains(&crate_name)
+}
+
+/// A Stage-1 (crate-scope / FFI / ABI / `static mut`) violation of [`UnsafePolicy::ForbidNonBlessed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stage1UnsafeViolation {
+    pub(crate) construct: &'static str,
+    pub(crate) detail: String,
+}
+
+/// Token-scans `text` using `blaze_lex` for Stage-1 forbidden constructs:
+/// `extern` blocks (`extern {` / `extern "..." {`), `#[no_mangle]`, `#[export_name]`,
+/// `#[link_section]`, and `static mut`.
+pub(crate) fn scan_stage1_unsafe_tokens(text: &str) -> Option<(&'static str, &'static str)> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
+
+    let mut offset = 0usize;
+    let mut prev1: Option<(TokenKind, &str)> = None;
+    let mut prev2: Option<(TokenKind, &str)> = None;
+    let mut attr_depth: u32 = 0;
+
+    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let len = token.len as usize;
+        let slice = text.get(offset..offset + len).unwrap_or("");
+        offset = offset.saturating_add(len);
+
+        match token.kind {
+            TokenKind::Whitespace
+            | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. }
+            | TokenKind::Frontmatter { .. } => continue,
+            TokenKind::Eof => break,
+            _ => {}
+        }
+
+        // Track `# [ ... ]` / `# ! [ ... ]` attribute brackets.
+        if token.kind == TokenKind::OpenBracket {
+            let starts_attr = matches!(prev1, Some((TokenKind::Pound, _)))
+                || (matches!(prev1, Some((TokenKind::Bang, _)))
+                    && matches!(prev2, Some((TokenKind::Pound, _))));
+            if starts_attr {
+                attr_depth = attr_depth.saturating_add(1);
+            } else if attr_depth > 0 {
+                attr_depth = attr_depth.saturating_add(1);
+            }
+        } else if token.kind == TokenKind::CloseBracket && attr_depth > 0 {
+            attr_depth -= 1;
+        }
+
+        if attr_depth > 0 && token.kind == TokenKind::Ident {
+            match slice {
+                "no_mangle" => return Some(("#[no_mangle]", "symbol export attribute `#[no_mangle]`")),
+                "export_name" => return Some(("#[export_name]", "symbol export attribute `#[export_name]`")),
+                "link_section" => return Some(("#[link_section]", "linker section attribute `#[link_section]`")),
+                _ => {}
+            }
+        }
+
+        // `static mut`
+        if token.kind == TokenKind::Ident
+            && slice == "mut"
+            && matches!(prev1, Some((TokenKind::Ident, "static")))
+        {
+            return Some(("static mut", "mutable static item `static mut`"));
+        }
+
+        // `extern {` or `extern "<abi>" {`
+        if token.kind == TokenKind::OpenBrace {
+            let bare_extern = matches!(prev1, Some((TokenKind::Ident, "extern")));
+            let abi_extern = matches!(
+                prev1,
+                Some((
+                    TokenKind::Literal {
+                        kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. },
+                        ..
+                    },
+                    _,
+                ))
+            ) && matches!(prev2, Some((TokenKind::Ident, "extern")));
+            if bare_extern || abi_extern {
+                return Some(("extern block", "foreign `extern` block"));
+            }
+        }
+
+        prev2 = prev1;
+        prev1 = Some((token.kind, slice));
+    }
+    None
+}
+
+/// Stage-1 enforcement for [`UnsafePolicy::ForbidNonBlessed`] on a non-blessed crate's resolved
+/// `CrateScope` payload and source files.
+///
+/// Checks both the compiled `links` + `items` sections (catching macro-expanded `extern` blocks,
+/// `#[no_mangle]`, `#[export_name]`, and `#[link_section]` init statics) and the crate's source
+/// files via [`scan_stage1_unsafe_tokens`] (catching every `#[link_section]` and `static mut`).
+pub(crate) fn check_stage1_unsafe_policy(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    packs: crate::job_texts::Packs<'_>,
+    crate_name: &str,
+    payload: &[u8],
+    checkout_files: &[String],
+    alloc: Alloc<'_>,
+) -> Option<Stage1UnsafeViolation> {
+    let make = |construct: &'static str, detail: String| Stage1UnsafeViolation { construct, detail };
+
+    if let Ok(secs) = sections::sections(payload) {
+        // 1. Check Section 6 (`links`) for FFI decls, foreign symbols, exports, and init sections.
+        if !secs.links.is_empty()
+            && let Ok(blaze_ladder::native_links::Table::Links(links)) =
+                blaze_ladder::native_links::open_table(secs.links, alloc)
+        {
+            if let Some(decl) = links.decls.first() {
+                return Some(make(
+                    "extern block",
+                    std::format!(
+                        "crate `{crate_name}` links native library `{}` (`#[link]` / `extern` block), which is disallowed without `--allow-unsafe`",
+                        decl.name
+                    ),
+                ));
+            }
+            if let Some(foreign) = links.foreign.first() {
+                return Some(make(
+                    "extern block",
+                    std::format!(
+                        "crate `{crate_name}` declares foreign symbol `{foreign}` in an `extern` block, which is disallowed without `--allow-unsafe`"
+                    ),
+                ));
+            }
+            if let Some(export) = links.exports.first() {
+                return Some(make(
+                    "#[no_mangle] / #[export_name]",
+                    std::format!(
+                        "crate `{crate_name}` exports unmangled symbol `{}` (`#[no_mangle]` / `#[export_name]`), which is disallowed without `--allow-unsafe`",
+                        export.name
+                    ),
+                ));
+            }
+            if let Some(init) = links.inits.first() {
+                return Some(make(
+                    "#[link_section]",
+                    std::format!(
+                        "crate `{crate_name}` places an item in linker section `{}` (`#[link_section]`), which is disallowed without `--allow-unsafe`",
+                        init.section
+                    ),
+                ));
+            }
+        }
+
+        // 2. Check Section 3 (`items`) for `ExternBlock`, foreign items, and export attributes.
+        if !secs.items.is_empty()
+            && let Ok(items) = blaze_scope::items_record::ItemsRecord::open(secs.items, alloc)
+        {
+            for i in 0..items.items() {
+                let Ok(Some(row)) = items.item_at(i) else { continue };
+                if row.kind == blaze_surface::ItemKind::ExternBlock || row.foreign.is_some() {
+                    let sym = row.name.unwrap_or("<extern>");
+                    return Some(make(
+                        "extern block",
+                        std::format!(
+                            "crate `{crate_name}` contains an `extern` block / foreign item `{sym}`, which is disallowed without `--allow-unsafe`"
+                        ),
+                    ));
+                }
+                if row.export_no_mangle {
+                    let sym = row.name.unwrap_or("<item>");
+                    return Some(make(
+                        "#[no_mangle]",
+                        std::format!(
+                            "crate `{crate_name}` uses `#[no_mangle]` on `{sym}`, which is disallowed without `--allow-unsafe`"
+                        ),
+                    ));
+                }
+                if row.export_name {
+                    let sym = row.name.unwrap_or("<item>");
+                    return Some(make(
+                        "#[export_name]",
+                        std::format!(
+                            "crate `{crate_name}` uses `#[export_name]` on `{sym}`, which is disallowed without `--allow-unsafe`"
+                        ),
+                    ));
+                }
+            }
+
+            // 3. Token-scan every source file belonging to the crate (both `/0/` checkout files
+            //    and `/<pack>/` fetched crate files) for `#[link_section]`, `static mut`,
+            //    `#[no_mangle]`, `#[export_name]`, and `extern` blocks.
+            let mut file_buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy scan");
+            for i in 0..items.files() {
+                let Ok(Some(file)) = items.file_surface(i as u32) else { continue };
+                let path_str = file.path.as_str();
+                let Some(rest) = path_str.strip_prefix('/') else { continue };
+                let Some((tree_str, inner)) = rest.split_once('/') else { continue };
+                let Ok(tree_id) = tree_str.parse::<usize>() else { continue };
+                let text: Option<&str> = if tree_id == 0 {
+                    file_buf.clear();
+                    Path::new(inner)
+                        .ok()
+                        .and_then(|p| root.read_all(cx, &p, &mut file_buf).ok())
+                        .and_then(|()| core::str::from_utf8(file_buf.as_slice()).ok())
+                } else {
+                    packs
+                        .tree(cx, cx.frame(), tree_id)
+                        .and_then(|pack| pack.read_str_slice(inner, cx.frame()).ok().flatten())
+                };
+                if let Some(text) = text
+                    && let Some((construct, desc)) = scan_stage1_unsafe_tokens(text)
+                {
+                    return Some(make(
+                        construct,
+                        std::format!(
+                            "crate `{crate_name}` ({}) uses {desc}, which is disallowed without `--allow-unsafe`",
+                            file.shown
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 4. Fallback scan of explicitly read checkout files if `items` section was empty.
+    let mut buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy checkout scan");
+    for path in checkout_files {
+        buf.clear();
+        let Ok(rel) = Path::new(path.as_str()) else { continue };
+        if root.read_all(cx, &rel, &mut buf).is_ok()
+            && let Ok(text) = core::str::from_utf8(buf.as_slice())
+            && let Some((construct, desc)) = scan_stage1_unsafe_tokens(text)
+        {
+            return Some(make(
+                construct,
+                std::format!(
+                    "crate `{crate_name}` (`{path}`) uses {desc}, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+    }
+
+    None
+}
+
 
 /// Why the names world of a command could not be made.
 #[derive(Debug)]
@@ -1380,6 +1673,9 @@ pub struct Names<'f> {
     /// Crates whose names were resolved this command, and the unresolved paths among them.
     pub resolved: u32,
     pub unresolved: u64,
+    /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` in non-blessed crates (Rule 21:
+    /// folded into non-blessed `CrateScope` source keys by [`parts`]).
+    unsafe_policy: UnsafePolicy,
 }
 
 /// A crate's build-script module lookup as the list holds it: its subject (script_modules.rs
@@ -1594,7 +1890,18 @@ impl<'f> Names<'f> {
             procs: core::cell::Cell::new(None),
             resolved: 0,
             unresolved: 0,
+            unsafe_policy: UnsafePolicy::Allow,
         })
+    }
+
+    /// The active unsafe policy for this command.
+    pub(crate) fn unsafe_policy(&self) -> UnsafePolicy {
+        self.unsafe_policy
+    }
+
+    /// Sets the active unsafe policy before `CrateScope` keys are planned by [`parts`] (Rule 21).
+    pub(crate) fn set_unsafe_policy(&mut self, policy: UnsafePolicy) {
+        self.unsafe_policy = policy;
     }
 
     /// The crate list these names plan from.
@@ -2357,6 +2664,26 @@ pub(crate) fn crate_scope_source(key: blaze_id::CrateItemKey, proc_macro: bool) 
     }
 }
 
+/// Rule 21: folds [`UnsafePolicy`] into the `CrateScope` source key for non-blessed crates so
+/// toggling `--allow-unsafe` never reuses a cached scope verdict from the opposite policy, while
+/// leaving blessed platform crates and `UnsafePolicy::Allow` byte-identical to [`crate_scope_source`].
+pub(crate) fn crate_scope_source_with_policy(
+    key: blaze_id::CrateItemKey,
+    proc_macro: bool,
+    policy: UnsafePolicy,
+    is_blessed: bool,
+) -> ContentId {
+    if policy.forbids_non_blessed() && !is_blessed {
+        let mut tagged = [0u8; 34];
+        tagged[..32].copy_from_slice(&key.0.0);
+        tagged[32] = u8::from(proc_macro);
+        tagged[33] = policy.tag();
+        ContentId::of(SOURCE_DOMAIN, &tagged)
+    } else {
+        crate_scope_source(key, proc_macro)
+    }
+}
+
 /// The `CrateScope` parts the graph's record names: one per crate of the world, by subject,
 /// its source the same key's digest. Owed (drive.md): every part runs, so a
 /// `#![no_core]` workspace still resolves all 15 toolchain crates cold; a `Need` locates its
@@ -2364,10 +2691,12 @@ pub(crate) fn crate_scope_source(key: blaze_id::CrateItemKey, proc_macro: bool) 
 /// drive needs a part that is located but run only when wanted.
 pub(crate) fn parts(names: &Names<'_>) -> std::vec::Vec<(Name, ContentId), Global> {
     let list = &names.list;
+    let policy = names.unsafe_policy;
     let mut parts = std::vec::Vec::with_capacity(list.len());
     for r in 0..list.len() {
         let key = list.key(r);
-        let source = crate_scope_source(key, CrateGraph::proc_macro(list, r));
+        let is_blessed = is_blessed_platform_crate(CrateGraph::name(list, r), CrateGraph::toolchain(list, r));
+        let source = crate_scope_source_with_policy(key, CrateGraph::proc_macro(list, r), policy, is_blessed);
         parts.push((blaze_drive::key::crate_scope_name(&key), source));
     }
     parts.sort_unstable_by_key(|(name, _)| name.subject);

@@ -10,9 +10,26 @@ use core::{fmt, marker::PhantomData, mem::size_of};
 /// Zero-sized invariant lifetime brand.
 ///
 /// Constructible only inside [`with_brand`]; empty branded containers that need invariance without
-/// holding a brand value may store `PhantomData<Brand<'id>>`.
+/// holding a brand value may store [`Brand::PHANTOM`] or `PhantomData<Brand<'id>>`.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Brand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
+
+impl<'id> Brand<'id> {
+    /// Zero-sized invariant brand marker for empty branded containers (e.g. `FrameVec`,
+    /// `FrameDeque`, `IntoIter`) that hold no allocation yet and cannot outlive `'id`.
+    pub const PHANTOM: Brand<'id> = Brand(PhantomData);
+
+    /// The brand of an arena borrowed for `'id`: the borrow's own lifetime, not a generative one.
+    ///
+    /// # Safety
+    ///
+    /// The brand must be paired with a borrowed bump arena whose allocated blocks stay live for
+    /// all of `'id` and are never individually freed or reclaimed through a shared borrow.
+    #[inline(always)]
+    pub const unsafe fn of_arena_borrow() -> Brand<'id> {
+        Brand(PhantomData)
+    }
+}
 
 const _: () = assert!(size_of::<Brand<'_>>() == 0);
 

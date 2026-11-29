@@ -249,19 +249,24 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.call_terminating(callee, sig, values)?;
             return Ok(());
         }
-        let (pad, fresh) = match (unwinds, self.rung) {
-            (true, Rung::Lands(pad)) => (Some(pad), false),
+        let (pad, fresh, flush_shared) = match (unwinds, self.rung) {
+            (true, Rung::Lands(pad)) => (Some(pad), false, false),
             (true, Rung::Unasked) => {
                 if self.owes_anything()? {
-                    let pad = self.landing_block(BlockKind::Cleanup);
-                    self.rung = Rung::Lands(pad);
-                    (Some(pad), true)
+                    if let Some(pad) = self.reserve_ladder_landing()? {
+                        self.rung = Rung::Lands(pad);
+                        (Some(pad), false, true)
+                    } else {
+                        let pad = self.landing_block(BlockKind::Cleanup);
+                        self.rung = Rung::Lands(pad);
+                        (Some(pad), true, false)
+                    }
                 } else {
                     self.rung = Rung::Plain;
-                    (None, false)
+                    (None, false, false)
                 }
             }
-            _ => (None, false),
+            _ => (None, false, false),
         };
         let Some(pad) = pad else {
             match callee {
@@ -277,23 +282,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Callee::Direct(reference) => self.b.invoke(Flags::NONE, reference, sig, values, normal, pad),
             Callee::Pointer(p) => self.b.invoke_indirect(Flags::NONE, p, sig, values, normal, pad),
         };
-        if fresh {
+        if flush_shared {
+            self.flush_shared_cleanups()?;
+        } else if fresh {
             self.fill_ladder_pad(pad)?;
         }
         self.begin(normal);
         Ok(())
     }
 
-    /// Fills landing block `pad`: its exception, every owed step top first as cleanup code
-    /// (plain calls, state left as it was), then `resume`. The builder's current block must
-    /// have its terminator.
+    /// Fills landing block `pad`: its exception, every unshared owed step top first as cleanup
+    /// code (plain calls, state left as it was), then jumps to the shared cleanup tail (or
+    /// `resume`s). The builder's current block must have its terminator.
     fn fill_ladder_pad(&mut self, pad: Block) -> Result<(), BuildError> {
+        let tail = self.shared_ladder_tail()?;
         self.begin(pad);
         let exception = self.b.param(Ty::PTR);
         self.cleanup = true;
         let mut result = Ok(());
         // Cleanup code builds no ladder, so nothing pushes onto `owed` while it is read.
-        for i in (0..self.owed.len()).rev() {
+        for i in (tail.consumed..self.owed.len()).rev() {
             let step = self.owed[i];
             result = self.perform(step, false);
             if result.is_err() {
@@ -302,7 +310,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         self.cleanup = false;
         result?;
-        self.b.resume(exception);
+        match tail.end {
+            super::unwind_share::LadderEnd::Jump(entry) => self.jump(entry, &[exception]),
+            super::unwind_share::LadderEnd::Inline | super::unwind_share::LadderEnd::Resume => {
+                self.b.resume(exception);
+            }
+        }
         Ok(())
     }
 
@@ -427,5 +440,205 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.jump(header, &[next]);
         self.begin(exit);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_lir::builder::Variadic;
+    use blaze_lir::func::{BlockKind, Conv, RefKind, SlotKind};
+    use blaze_lir::{Block, Op};
+    use blaze_own::{Alloc, Vec};
+    use blaze_typeck::{
+        Adt, AdtKind, CtorKind, Field, ItemKey, List, Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Range, UintTy,
+        Variant,
+    };
+
+    use super::super::{Callee, Held, Home, LocalOwn, Owned, PAT_INIT, Walk, empty_record_for_tests, empty_view_for_tests};
+    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use crate::{Abi, Adts, BuildError, Instance, OverflowChecks, Panic, Subst, UbChecks};
+
+    const OWNER: ItemKey = ItemKey(1);
+    const DROP_ADT: ItemKey = ItemKey(10);
+    const DROP_FN: ItemKey = ItemKey(11);
+    const DROP_IN_PLACE: ItemKey = ItemKey(12);
+    const CALLEE: ItemKey = ItemKey(13);
+
+    struct ScalingAdts<'a> {
+        adt_tys: PortableTys<'a>,
+        variants: [Variant; 1],
+        fields: [Field; 1],
+    }
+
+    impl<'a> ScalingAdts<'a> {
+        fn new(alloc: Alloc<'a>) -> Self {
+            let mut adt_tys = PortableTys::new_in(alloc);
+            let u32_ty = adt_tys.intern(PNode::Uint(UintTy::U32)).expect("intern u32");
+            ScalingAdts {
+                adt_tys,
+                variants: [Variant {
+                    key: DROP_ADT,
+                    name: Name::of("G"),
+                    ctor: CtorKind::Braces,
+                    fields: List { start: 0, len: 1 },
+                }],
+                fields: [Field { name: Name::of("x"), ty: u32_ty }],
+            }
+        }
+    }
+
+    impl LayoutFacts for ScalingAdts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            (key == DROP_ADT).then(|| Adt {
+                kind: AdtKind::Struct,
+                generics: 0,
+                variants: &self.variants,
+                fields: &self.fields,
+                types: self.adt_tys.view(),
+            })
+        }
+
+        fn repr(&self, _key: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::default())
+        }
+
+        fn discriminant(&self, _key: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+
+        fn valid_range(&self, _key: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange { start: None, end: None })
+        }
+    }
+
+    impl Adts for ScalingAdts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            LayoutFacts::adt(self, key)
+        }
+
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+
+        fn panic(&self) -> Panic {
+            Panic::Unwind
+        }
+
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+
+        fn ub_checks(&self) -> UbChecks {
+            UbChecks::Off
+        }
+
+        fn lang_fn(&self, name: &str) -> Option<ItemKey> {
+            (name == "drop_in_place").then_some(DROP_IN_PLACE)
+        }
+
+        fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
+            match ground.view().get(ty).copied() {
+                Some(PNode::Adt(k, _)) if k == DROP_ADT => Ok(Some(DROP_FN)),
+                _ => Ok(None),
+            }
+        }
+
+        fn abi(&self, _item: ItemKey) -> Option<Abi> {
+            Some(Abi::Rust)
+        }
+    }
+
+    /// Builds a verified function with `live_locals` live dropping locals (`D`), `calls` unwinding
+    /// calls (`C`), and a full scope-exit drop ladder, returning `(cleanup_pads, cold_steps,
+    /// cleanup_drop_calls)`.
+    fn build_unwind_counts(live_locals: usize, calls: usize) -> (usize, usize, usize) {
+        let alloc = blaze_own::testing::heap().alloc();
+        let adts = ScalingAdts::new(alloc);
+        let mut pats = Vec::with_capacity_in(live_locals, alloc);
+        let mut pat_ranges = Vec::with_capacity_in(live_locals, alloc);
+        for i in 0..live_locals {
+            pats.push(Pat::Wild);
+            let start = i as u32;
+            pat_ranges.push(Range { start, end: start + 1 });
+        }
+        let mut body = empty_view_for_tests(OWNER, PTys::EMPTY);
+        body.pats = &pats;
+        body.pat_ranges = &pat_ranges;
+        let checked = empty_record_for_tests(alloc);
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let mut w = Walk::new(&body, &checked, &mut subst, &adts, alloc);
+        let void_sig = w.b.sig(Conv::C, Variadic::No, &[], &[]);
+        w.b.set_signature(void_sig);
+        let entry = w.create();
+        w.reach(entry);
+        w.begin(entry);
+
+        let g_ty = w.ground.intern(PNode::Adt(DROP_ADT, List::EMPTY)).expect("intern G");
+        let g_repr = w.repr(g_ty).unwrap_or_else(|_| panic!("layout G failed"));
+        for i in 0..live_locals {
+            let slot = w.b.slot(4, 2, SlotKind::Named);
+            w.b.slot_live(slot);
+            w.pat_state.slots_mut()[i] = Some((Home::Slot(slot), g_repr));
+            w.pat_state.owned_mut()[i] = LocalOwn::Drop(Owned { ty: g_ty, flag: None, rest: None });
+            w.pat_state.flags_mut()[i] |= PAT_INIT;
+            w.scope_pats.push(Held::Pat(PatId(i as u32)));
+        }
+
+        let place = w.refs.len() as u32;
+        w.refs.push(Instance { item: CALLEE, args: List::EMPTY });
+        let callee_ref = w.b.reference(RefKind::Func, place);
+        for _ in 0..calls {
+            w.call_unwinding(Callee::Direct(callee_ref), void_sig, &[]).expect("call_unwinding");
+        }
+        w.drop_scope(0, true).expect("drop_scope");
+        w.b.ret(&[]);
+
+        let built = w.into_built().expect("verified LIR");
+        let view = built.func.view();
+        let mut cleanup_pads = 0usize;
+        let mut cold_steps = 0usize;
+        let mut cleanup_drop_calls = 0usize;
+        for b in 0..view.blocks() {
+            let block = Block(b as u32);
+            match view.block_kind(block) {
+                BlockKind::Cleanup => {
+                    cleanup_pads += 1;
+                    cleanup_drop_calls += view
+                        .block(block)
+                        .filter(|&inst| view.ops[inst] == Op::Call as u8)
+                        .count();
+                }
+                BlockKind::Cold => {
+                    cold_steps += 1;
+                    cleanup_drop_calls += view
+                        .block(block)
+                        .filter(|&inst| view.ops[inst] == Op::Call as u8)
+                        .count();
+                }
+                _ => {}
+            }
+        }
+        (cleanup_pads, cold_steps, cleanup_drop_calls)
+    }
+
+    /// Suffix-DAG cleanup sharing keeps unwind blocks and cleanup drop calls strictly $O(D)$
+    /// across $C$ calls under $D$ live locals, rather than $O(C \times D + D^2)$.
+    #[test]
+    fn shared_cleanup_scales_linearly_in_live_locals_and_is_constant_in_calls() {
+        let (pads_small_c, cold_small_c, drops_small_c) = build_unwind_counts(24, 4);
+        let (pads_large_c, cold_large_c, drops_large_c) = build_unwind_counts(24, 40);
+        assert_eq!(cold_small_c, 24, "one shared cold step block per live local");
+        assert_eq!(pads_small_c, 24, "one shared pad for all calls plus D - 1 ladder pads");
+        assert_eq!(drops_small_c, 24, "each live local's cleanup drop emitted once");
+
+        // Growing C by 10x adds zero cleanup blocks and zero cleanup drop calls.
+        assert_eq!((pads_large_c, cold_large_c, drops_large_c), (pads_small_c, cold_small_c, drops_small_c));
+
+        // Doubling D from 24 to 48 doubles blocks linearly (48), not quadratically.
+        let (pads_double_d, cold_double_d, drops_double_d) = build_unwind_counts(48, 40);
+        assert_eq!(cold_double_d, 48);
+        assert_eq!(pads_double_d, 48);
+        assert_eq!(drops_double_d, 48);
     }
 }

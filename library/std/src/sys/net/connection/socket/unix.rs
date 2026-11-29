@@ -156,6 +156,7 @@ impl Socket {
     }
 
     pub fn connect(&self, addr: &SocketAddr) -> io::Result<()> {
+        crate::sys::provider::caps::check_net(addr, crate::sys::provider::caps::NetOp::Connect)?;
         let (addr, len) = socket_addr_to_c(addr);
         loop {
             let result = unsafe { libc::connect(self.as_raw_fd(), addr.as_ptr(), len) };

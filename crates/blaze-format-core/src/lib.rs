@@ -93,7 +93,7 @@ use blaze_ids::{ContentId, Fingerprint};
 pub use crate::offset::{Offset, Unfit};
 pub use crate::placed::Placed;
 pub use crate::verified::{Items, Text, Verified};
-pub use crate::schema::{Part, SCHEMA_DOMAIN, schema, schema_of};
+pub use crate::schema::{Part, SCHEMA_DOMAIN, schema, schema_hash_of, schema_of, schema_tag_of};
 pub use crate::writer::{
     AlignedIn, Own, Persist, WRITER_CAPACITY, WriteBuffer, Writer, WriterIn, WriterOpts,
     read_verified, to_bytes,

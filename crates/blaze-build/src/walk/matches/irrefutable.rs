@@ -67,12 +67,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// is the reference (`let Ending { fw, stream } = unsafe { &*p };`) names `g` itself:
     /// `bind_pattern_at` then follows the references (matches.rs `peel`).
     pub(in crate::walk) fn bind_irrefutable_at(&mut self, root: PatId, v: V, g: PTy) -> Result<(), BuildError> {
+        if let V::Unsized(p, off) = v {
+            return self.bind_pattern_at(root, At { at: (p, off), g, by_ref: false, copy: false, no_read: false }, false);
+        }
         let repr = self.repr(g).map_err(|error| Self::pat_ty_err(root, error))?;
         let place = match v {
             V::Place(p, off) => (p, off),
-            V::Unsized(..) => {
-                return Err(BuildError::UnsupportedPat { pat: root, what: "an irrefutable pattern over an unsized value" });
-            }
             // A scalar (a reference, an integer) or no value: put in a place of its own, so the
             // projection reads it like any other.
             v => {
@@ -114,10 +114,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 what: "a `ref` binding over a `let`'s or parameter's own value (it borrows the initializer's place, which the binder is not given)",
                             });
                         }
-                        match self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+                        if self.is_unsized_ground(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
                             // The wide pointer itself.
-                            PNode::Slice(_) | PNode::Str => V::Place(at.at.0, at.at.1),
-                            _ => V::Scalar(self.address(at.at)),
+                            V::Place(at.at.0, at.at.1)
+                        } else {
+                            V::Scalar(self.address(at.at))
                         }
                     } else {
                         if drops && !owned {

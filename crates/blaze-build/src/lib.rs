@@ -204,7 +204,8 @@
 //! materializes a `Location` row for the fn's own definition site ([`Adts::def_site`]), and calls
 //! the tracked fn with that location passed last.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 pub mod abi;
 pub mod cabi;
@@ -220,6 +221,7 @@ pub mod coroutine_state;
 mod normalize;
 #[cfg(any(test, feature = "testing"))]
 pub mod read_back;
+pub mod schema_hash;
 pub mod start;
 pub mod tls;
 pub mod type_name;

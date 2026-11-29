@@ -309,6 +309,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     lent: &crate::store::CommandLent,
     today: start_list::Today,
     overrides: OwnOverrides<'_>,
+    grants_wire: Option<&str>,
     run_verified_id: blaze_ids::ContentId,
     closed_crates_digest: [u8; 32],
     // The run's closing count, for the profile's `run` line on every run (phases.rs): set once
@@ -333,10 +334,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     let toolchain = builder.toolchain;
-    let machine = export_machine(builder.isa);
+    // Trusted builders compile portable SOTA features so R2-published `Namespace::PUBLIC` code
+    // runs on every machine of the target OS/ISA; developer runs target full host-native features
+    // while still hitting portable R2-fetched SOTA records via `load_sota_cas_for_machine`.
+    let machine = if crate::store::TRUSTED_BUILDER {
+        portable_sota_machine(builder.isa)
+    } else {
+        export_machine(builder.isa)
+    };
     let producer_id = builder.producer.id().0;
     let tier_arena = Arena::new(bstd::mem::Tag::Other);
-    let front = TierUpFront::new(front, machine, producer_id, alloc);
+    let front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
     let mut codes = HomeCodeStore::new(lent);
     // THE SEAM LINE: how the records reach the program (run_bytes.rs `Delivery`; `Inline` sends
     // them over descriptor 3 and files none).
@@ -370,6 +378,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut boot_image_path: Option<bstd::mem::String<&Frame>> = None;
     let mut boot_image_keys: Vec<(blaze_ids::ContentId, blaze_cas::Key, blaze_cas::Key), _> = Vec::new_in(alloc);
     let mut loaded_sota_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+    let mut pre_sota_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
     // The native library first: before any `Declare` (the child hands the entry over only once
     // it has loaded it).
     if let Some(send) = native {
@@ -386,21 +395,95 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             {
                 let img_key = crate::boot_image::ImageKey::full(&today.certificate, today_head, held_bytes, geom, builder.isa);
                 let name_buf = img_key.file_name();
-                if let Ok(name) = core::str::from_utf8(&name_buf)
-                    && let Ok(Some((ptr, rec, img_bytes))) = crate::boot_image::find_and_materialize(cx, &folder, lent, img_key)
-                    && let Ok(view) = crate::boot_image::ImageView::read(img_bytes)
-                    && view.header.entry_symbol == today_head.line.symbol.0
-                    && view.header.geometry == geom
-                {
+                if let Ok(name) = core::str::from_utf8(&name_buf) {
                     placed.extend(rows.groups());
-                    if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                        record_loaded_sota_symbols(&view, placed.as_slice(), &mut loaded_sota_symbols, alloc);
+                    let existing = crate::boot_image::find_and_materialize(cx, &folder, lent, img_key)
+                        .ok()
+                        .flatten();
+                    let existing_has_sota = existing
+                        .as_ref()
+                        .and_then(|(_, _, img_bytes)| crate::boot_image::ImageView::read(img_bytes).ok())
+                        .is_some_and(|view| {
+                            view.header.entry_symbol == today_head.line.symbol.0
+                                && view.header.geometry == geom
+                                && (view.header.flags & FLAG_SOTA_PROMOTED) != 0
+                        });
+                    // SOTA-first pre-spawn `BZBI01`: if no SOTA-promoted slab exists yet, check
+                    // CAS for SOTA records across the start list and pre-build the SOTA `BZBI01`
+                    // slab BEFORE spawning the child so run #1 already mmap-boots SOTA code.
+                    if existing.is_none() || !existing_has_sota {
+                        let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                        for group in placed.iter() {
+                            let row = group.code();
+                            if pre_sota.contains_key(&row.symbol.0) {
+                                continue;
+                            }
+                            if let Ok(Some((p, r, sota_bytes))) = load_sota_cas_for_machine(
+                                lent,
+                                row.symbol.0,
+                                row.key.0.0,
+                                builder.isa,
+                                machine.features,
+                            ) && CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0)
+                            {
+                                pre_sota_cas_keys.push((p, r));
+                                pre_sota.insert(
+                                    row.symbol.0,
+                                    SotaOverride {
+                                        record_id: blaze_blake3::hash(sota_bytes),
+                                        code_bytes: sota_bytes,
+                                        values: &[],
+                                    },
+                                );
+                            }
+                        }
+                        let should_build = existing.is_none() || !pre_sota.is_empty();
+                        if should_build && !placed.is_empty() {
+                            let (img_front, img_store) = lazy.image_sources();
+                            let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
+                            let mut img_buf = Vec::new_in(alloc);
+                            if let Ok(true) = crate::boot_image::build_from_today_groups_with_sota(
+                                today_head,
+                                placed.as_slice(),
+                                img_front,
+                                img_store,
+                                sota_arg,
+                                geom,
+                                false,
+                                alloc,
+                                &mut img_buf,
+                            ) && let Ok(view) = crate::boot_image::ImageView::read(img_buf.as_slice())
+                                && view.header.entry_symbol == today_head.line.symbol.0
+                                && view.header.geometry == geom
+                                && let Ok((ptr, rec)) = crate::boot_image::save_cas(lent, img_key, img_buf.as_slice())
+                                && crate::boot_image::materialize_file_replace(cx, &folder, img_key, img_buf.as_slice()).is_ok()
+                            {
+                                if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                                    record_loaded_sota_symbols(&view, placed.as_slice(), &mut loaded_sota_symbols, alloc);
+                                }
+                                needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
+                                lazy.note_boot_image_loaded(placed.as_slice());
+                                boot_image_keys.push((img_key.root_id(), ptr, rec));
+                                boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                                hit = true;
+                            }
+                        }
                     }
-                    needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
-                    lazy.note_boot_image_loaded(placed.as_slice());
-                    boot_image_keys.push((img_key.root_id(), ptr, rec));
-                    boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                    hit = true;
+                    if !hit
+                        && let Some((ptr, rec, img_bytes)) = existing
+                        && let Ok(view) = crate::boot_image::ImageView::read(img_bytes)
+                        && view.header.entry_symbol == today_head.line.symbol.0
+                        && view.header.geometry == geom
+                    {
+                        if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                            record_loaded_sota_symbols(&view, placed.as_slice(), &mut loaded_sota_symbols, alloc);
+                        }
+                        needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
+                        lazy.note_boot_image_loaded(placed.as_slice());
+                        boot_image_keys.push((img_key.root_id(), ptr, rec));
+                        boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                        hit = true;
+                    }
                 }
             }
             if hit {
@@ -410,24 +493,159 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 run_parent::ahead_of(Some(rows), &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?
             }
         }
-        // Another certificate's list: always derive today's fresh `StartHead` from `lazy.head()`,
-        // and pre-place ONLY groups whose code content key is proven closed under today's
-        // `closed_crates_digest` (zero workspace items in code, args, reads, declared, or positions).
-        // Enable `Codes::Pooled` during delta prewarm so invalidated workspace items compile ahead
-        // of child first-call, then drain `prefetched` and return to `Codes::Serial` before `run_loop`.
+        // Another certificate's list: derive today's fresh `StartHead` from `lazy.head()`, collect
+        // proven closed groups PLUS unchanged workspace functions hitting CAS (so a 1-line
+        // workspace edit keeps ~99% of the program in the instant-load SOTA-first `BZBI01` slab),
+        // and leave edited/new functions stubbed for lazy on-demand compile.
         Some(start_list::Held::Other(symbols)) => {
             listed = run_parent::ListHeld::Other;
             lazy.make_by(run_parent::Codes::Pooled);
             let closed = lazy.verified_closed_contents(alloc);
             let mut hit_head = None;
             if native.is_none()
-                && !closed.is_empty()
                 && let Some(geom) = boot_geom
             {
-                let closed_groups = crate::boot_image::filter_standing_groups(symbols.closed_groups(&closed), alloc);
-                if !closed_groups.is_empty() {
-                    let fresh_head = lazy.head().map_err(OwnError::Parent)?;
-                    if fresh_head.line.form != EntryForm::Comptime {
+                let closed_groups = if closed.is_empty() {
+                    Vec::new_in(alloc)
+                } else {
+                    crate::boot_image::filter_standing_groups(symbols.closed_groups(&closed), alloc)
+                };
+                let fresh_head = lazy.head().map_err(OwnError::Parent)?;
+                if fresh_head.line.form != EntryForm::Comptime {
+                    // Collect unchanged workspace functions from the prior start list that hit CAS.
+                    let mut all_syms: Vec<blaze_launch::wire::Symbol, _> = Vec::new_in(alloc);
+                    all_syms.extend(symbols.iter());
+                    let mut closed_placed: Vec<([u8; 32], crate::run_ids::Runnable), _> =
+                        Vec::with_capacity_in(closed_groups.len(), alloc);
+                    let mut closed_statics: Vec<[u8; 32], _> = Vec::new_in(alloc);
+                    for g in closed_groups.iter() {
+                        closed_placed.push((g.code().symbol.0, crate::run_ids::Runnable::listed(g)));
+                        for d in g.view().data() {
+                            closed_statics.push(d.symbol.0);
+                        }
+                    }
+                    let unchanged_ws = lazy
+                        .collect_unchanged_workspace_groups(
+                            all_syms.as_slice(),
+                            closed_placed.as_slice(),
+                            closed_statics.as_slice(),
+                            alloc,
+                        )
+                        .unwrap_or_else(|_| Vec::new_in(alloc));
+
+                    if !unchanged_ws.is_empty() {
+                        // Build a combined SOTA-first `BZBI01` slab containing closed groups +
+                        // unchanged workspace overlay groups; edited functions stay stubbed.
+                        let mut combined_owned: Vec<crate::run_parent::OwnedGroup<'_>, _> =
+                            Vec::with_capacity_in(closed_groups.len() + unchanged_ws.len(), alloc);
+                        let mut overlay_hash = Hasher::new("blaze-cli warm boot overlay key 1");
+                        for g in closed_groups.iter() {
+                            let v = g.view();
+                            let mut data = Vec::new_in(alloc);
+                            data.extend(v.data());
+                            let mut named = Vec::new_in(alloc);
+                            named.extend(v.named());
+                            let mut values = Vec::new_in(alloc);
+                            for chunk in v.values() {
+                                values.extend_from_slice(chunk);
+                            }
+                            let code = g.code();
+                            overlay_hash.part(&code.symbol.0).part(&code.key.0.0).part(&code.record.0);
+                            combined_owned.push(crate::run_parent::OwnedGroup { data, named, values, code });
+                        }
+                        for (og, _) in unchanged_ws.iter() {
+                            let code = og.code;
+                            overlay_hash.part(&code.symbol.0).part(&code.key.0.0).part(&code.record.0);
+                        }
+                        let overlay_tag = overlay_hash.finish();
+                        let overlay_key = crate::boot_image::ImageKey::full(
+                            &today.certificate,
+                            fresh_head,
+                            &overlay_tag.0,
+                            geom,
+                            builder.isa,
+                        );
+                        let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                        let mut lookup_sota = |code: start_list::Row| {
+                            if pre_sota.contains_key(&code.symbol.0) {
+                                return;
+                            }
+                            if let Ok(Some((p, r, sota_bytes))) = load_sota_cas_for_machine(
+                                lent,
+                                code.symbol.0,
+                                code.key.0.0,
+                                builder.isa,
+                                machine.features,
+                            ) && CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0)
+                            {
+                                pre_sota_cas_keys.push((p, r));
+                                pre_sota.insert(
+                                    code.symbol.0,
+                                    SotaOverride {
+                                        record_id: blaze_blake3::hash(sota_bytes),
+                                        code_bytes: sota_bytes,
+                                        values: &[],
+                                    },
+                                );
+                            }
+                        };
+                        for og in combined_owned.iter() {
+                            lookup_sota(og.code);
+                        }
+                        for (og, _) in unchanged_ws.iter() {
+                            lookup_sota(og.code);
+                        }
+                        let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
+                        let name_buf = overlay_key.file_name();
+                        let (img_front, img_store) = lazy.image_sources();
+                        let mut img_buf = Vec::new_in(alloc);
+                        let combined_iter = combined_owned
+                            .iter()
+                            .map(crate::run_parent::OwnedGroup::as_group)
+                            .chain(unchanged_ws.iter().map(|(og, _)| og.as_group()));
+                        if let Ok(name) = core::str::from_utf8(&name_buf)
+                            && let Ok(true) = crate::boot_image::build_from_groups_with_sota(
+                                fresh_head,
+                                combined_iter,
+                                img_front,
+                                img_store,
+                                sota_arg,
+                                geom,
+                                true,
+                                alloc,
+                                &mut img_buf,
+                            )
+                            && let Ok(view) = crate::boot_image::ImageView::read(img_buf.as_slice())
+                            && view.header.entry_symbol == fresh_head.line.symbol.0
+                            && view.header.geometry == geom
+                            && let Ok((ptr, rec)) = crate::boot_image::save_cas(lent, overlay_key, img_buf.as_slice())
+                            && crate::boot_image::materialize_file_replace(cx, &folder, overlay_key, img_buf.as_slice()).is_ok()
+                        {
+                            if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                                let rows_iter = combined_owned
+                                    .iter()
+                                    .map(|og| og.code)
+                                    .chain(unchanged_ws.iter().map(|(og, _)| og.code));
+                                record_loaded_sota_symbols_rows(&view, rows_iter, &mut loaded_sota_symbols, alloc);
+                            }
+                            let load_iter = combined_owned
+                                .iter()
+                                .map(crate::run_parent::OwnedGroup::as_group)
+                                .chain(unchanged_ws.iter().map(|(og, _)| og.as_group()));
+                            needs.load_boot_image_groups(&view, load_iter).map_err(OwnError::Parent)?;
+                            placed.extend_from_slice(closed_groups.as_slice());
+                            lazy.note_boot_image_loaded(placed.as_slice());
+                            lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
+                            boot_image_keys.push((overlay_key.root_id(), ptr, rec));
+                            boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                            let _ = lazy.prewarm_start_list(symbols, placed.as_slice());
+                            hit_head = Some(fresh_head);
+                        }
+                    }
+
+                    // Fallback when no unchanged workspace groups overlaid (or overlay build skipped):
+                    // use or SOTA-prebuild the closed-prefix `BZBI01` slab.
+                    if hit_head.is_none() && !closed_groups.is_empty() {
                         let closed_key = crate::boot_image::ImageKey::closed_prefix(
                             closed_crates_digest,
                             fresh_head,
@@ -436,22 +654,94 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             builder.isa,
                         );
                         let name_buf = closed_key.file_name();
-                        if let Ok(name) = core::str::from_utf8(&name_buf)
-                            && let Ok(Some((ptr, rec, img_bytes))) = crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key)
-                            && let Ok(view) = crate::boot_image::ImageView::read(img_bytes)
-                            && view.header.entry_symbol == fresh_head.line.symbol.0
-                            && view.header.geometry == geom
-                        {
-                            if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
-                                record_loaded_sota_symbols(&view, closed_groups.as_slice(), &mut loaded_sota_symbols, alloc);
+                        if let Ok(name) = core::str::from_utf8(&name_buf) {
+                            let existing = crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key)
+                                .ok()
+                                .flatten();
+                            let existing_has_sota = existing
+                                .as_ref()
+                                .and_then(|(_, _, img_bytes)| crate::boot_image::ImageView::read(img_bytes).ok())
+                                .is_some_and(|view| {
+                                    view.header.entry_symbol == fresh_head.line.symbol.0
+                                        && view.header.geometry == geom
+                                        && (view.header.flags & FLAG_SOTA_PROMOTED) != 0
+                                });
+                            if existing.is_none() || !existing_has_sota {
+                                let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                                for g in closed_groups.iter() {
+                                    let row = g.code();
+                                    if pre_sota.contains_key(&row.symbol.0) {
+                                        continue;
+                                    }
+                                    if let Ok(Some((p, r, sota_bytes))) = load_sota_cas_for_machine(
+                                        lent,
+                                        row.symbol.0,
+                                        row.key.0.0,
+                                        builder.isa,
+                                        machine.features,
+                                    ) && CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0)
+                                    {
+                                        pre_sota_cas_keys.push((p, r));
+                                        pre_sota.insert(
+                                            row.symbol.0,
+                                            SotaOverride {
+                                                record_id: blaze_blake3::hash(sota_bytes),
+                                                code_bytes: sota_bytes,
+                                                values: &[],
+                                            },
+                                        );
+                                    }
+                                }
+                                if existing.is_none() || !pre_sota.is_empty() {
+                                    let (img_front, img_store) = lazy.image_sources();
+                                    let sota_arg = (!pre_sota.is_empty()).then_some(&pre_sota);
+                                    let mut img_buf = Vec::new_in(alloc);
+                                    if let Ok(true) = crate::boot_image::build_from_today_groups_with_sota(
+                                        fresh_head,
+                                        closed_groups.as_slice(),
+                                        img_front,
+                                        img_store,
+                                        sota_arg,
+                                        geom,
+                                        true,
+                                        alloc,
+                                        &mut img_buf,
+                                    ) && let Ok(view) = crate::boot_image::ImageView::read(img_buf.as_slice())
+                                        && view.header.entry_symbol == fresh_head.line.symbol.0
+                                        && view.header.geometry == geom
+                                        && let Ok((ptr, rec)) = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())
+                                        && crate::boot_image::materialize_file_replace(cx, &folder, closed_key, img_buf.as_slice()).is_ok()
+                                    {
+                                        if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                                            record_loaded_sota_symbols(&view, closed_groups.as_slice(), &mut loaded_sota_symbols, alloc);
+                                        }
+                                        needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
+                                        placed.extend_from_slice(closed_groups.as_slice());
+                                        lazy.note_boot_image_loaded(placed.as_slice());
+                                        boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                                        boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                                        let _ = lazy.prewarm_start_list(symbols, placed.as_slice());
+                                        hit_head = Some(fresh_head);
+                                    }
+                                }
                             }
-                            needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
-                            placed.extend_from_slice(closed_groups.as_slice());
-                            lazy.note_boot_image_loaded(placed.as_slice());
-                            boot_image_keys.push((closed_key.root_id(), ptr, rec));
-                            boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
-                            let _ = lazy.prewarm_start_list(symbols, placed.as_slice());
-                            hit_head = Some(fresh_head);
+                            if hit_head.is_none()
+                                && let Some((ptr, rec, img_bytes)) = existing
+                                && let Ok(view) = crate::boot_image::ImageView::read(img_bytes)
+                                && view.header.entry_symbol == fresh_head.line.symbol.0
+                                && view.header.geometry == geom
+                            {
+                                if (view.header.flags & FLAG_SOTA_PROMOTED) != 0 {
+                                    record_loaded_sota_symbols(&view, closed_groups.as_slice(), &mut loaded_sota_symbols, alloc);
+                                }
+                                needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
+                                placed.extend_from_slice(closed_groups.as_slice());
+                                lazy.note_boot_image_loaded(placed.as_slice());
+                                boot_image_keys.push((closed_key.root_id(), ptr, rec));
+                                boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
+                                let _ = lazy.prewarm_start_list(symbols, placed.as_slice());
+                                hit_head = Some(fresh_head);
+                            }
                         }
                     }
                 }
@@ -479,10 +769,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         (None, Some(path)) => path.as_str(),
         (None, None) => unreachable!(),
     };
-    // 4. Its environment: the command's own, then the run mode's.
+    // 4. Its environment: the command's own, then the run mode's, then `__BLAZE_GRANTS`.
     let mut granted = [0u8; MOST_BYTES];
     let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
     start_env(env.each(), store.as_str(), entry.as_str(), line.form, launch.grants, &mut granted, frame, &mut vars)?;
+    apply_blaze_grants(&mut vars, grants_wire);
     // `launch_env` left out any `BLAZE_LAUNCH_NATIVE` / `BLAZE_LAUNCH_IMAGE` of the command's own.
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
@@ -705,9 +996,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             if sota_overrides.contains_key(&sym) {
                 continue;
             }
-            let ptr = sota_ptr_key(sym, group.code.key.0.0, builder.isa, machine.features);
-            if let Ok(Some((ptr, rec, sota_bytes))) = load_sota_cas(lent, ptr)
-                && CodeView::read(sota_bytes).is_ok_and(|view| view.positions() == 0)
+            if let Ok(Some((ptr, rec, sota_bytes))) = load_sota_cas_for_machine(
+                lent,
+                sym,
+                group.code.key.0.0,
+                builder.isa,
+                machine.features,
+            ) && CodeView::read(sota_bytes).is_ok_and(|view| view.positions() == 0)
             {
                 sota_cas_keys.push((ptr, rec));
                 sota_overrides.insert(
@@ -843,6 +1138,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
+    // Collect any SOTA CAS keys served directly on first `Need` before dropping `lazy`.
+    lazy.image_sources().0.collect_loaded_sota_keys(&mut sota_cas_keys);
     // The walk is over: what the code store served and made is final (the program root's half).
     drop(lazy);
     // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
@@ -858,6 +1155,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.push(ptr);
         walked.push(rec);
     }
+    for &(ptr, rec) in pre_sota_cas_keys.iter() {
+        walked.push(ptr);
+        walked.push(rec);
+    }
     for &(ptr, rec) in sota_cas_keys.iter() {
         walked.push(ptr);
         walked.push(rec);
@@ -865,7 +1166,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     for &key in blzlir_cas_keys.iter() {
         walked.push(key);
     }
-    let toolchain_made = codes.toolchain_made();
+    let mut toolchain_made = codes.toolchain_made();
+    if crate::store::TRUSTED_BUILDER {
+        // Root `Namespace::PUBLIC` SOTA code records under `tool.<toolchain>` so
+        // `blaze store publish` bundles them for R2 fetch.
+        for &(ptr, rec) in sota_cas_keys.iter() {
+            toolchain_made.push(ptr);
+            if rec != ptr {
+                toolchain_made.push(rec);
+            }
+        }
+    }
     if let Some(verified) = verified
         && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
     {
@@ -998,6 +1309,18 @@ fn explore_env<'e>(
 /// written by blaze-launch grants.rs `format` into `granted`. Any other form is given no grants
 /// variable, and a `--grant` for it is refused by count, never dropped.
 #[expect(clippy::too_many_arguments, reason = "the environment's one home: each argument one part of it")]
+/// Returns `true` when `(name, value)` is a capability shorthand pair (e.g. `fs=ro:.`,
+/// `net=example.com:443`, `time=1700000000`) intended for `__BLAZE_GRANTS` rather than a
+/// `bstd` hosted `<param>=whole` grant.
+fn is_capability_grant_pair(name: &str, value: &str) -> bool {
+    const WHOLE: &str = bstd::grant::Kind::Whole("").name();
+    value != WHOLE
+        || matches!(
+            name,
+            "all" | "fs" | "fs-read" | "fs-write" | "net" | "env" | "env-write" | "proc" | "time"
+        )
+}
+
 fn start_env<'e>(
     env: impl Iterator<Item = (&'e str, &'e str)>,
     store: &'e str,
@@ -1011,20 +1334,38 @@ fn start_env<'e>(
     let value = match form {
         EntryForm::Hosted => {
             let mut pairs: Vec<(&str, &str), &Frame> = Vec::with_capacity_in(grants.len(), frame);
-            for (at, (name, value)) in grants.iter().enumerate() {
+            for (at, &(name, value)) in grants.iter().enumerate() {
+                if is_capability_grant_pair(name, value) {
+                    continue;
+                }
                 pairs.push(host_grant(at + 1, name, value).map_err(OwnError::HostGrant)?);
             }
             Some(&*grants::format(&pairs, granted).map_err(OwnError::Grants)?)
         }
         EntryForm::Unit | EntryForm::CMain | EntryForm::Comptime => {
-            if !grants.is_empty() {
-                return Err(OwnError::GrantsNotHosted { count: grants.len(), form });
+            let hosted_count = grants.iter().filter(|&&(name, value)| !is_capability_grant_pair(name, value)).count();
+            if hosted_count > 0 {
+                return Err(OwnError::GrantsNotHosted { count: hosted_count, form });
             }
             None
         }
     };
     run_parent::launch_env(env, store, entry, value, out);
     Ok(())
+}
+
+/// Applies `__BLAZE_GRANTS=<wire>` onto the child's environment `vars` when `grants_wire` is
+/// `Some`, stripping any inherited `__BLAZE_GRANTS` first so ambient environment values can
+/// never override explicit `--grant`/`--grants` flags or remote-checkout fail-closed `"1:"`.
+fn apply_blaze_grants<'e>(
+    vars: &mut Vec<(&'e str, &'e str), &Frame>,
+    grants_wire: Option<&'e str>,
+) {
+    let Some(wire) = grants_wire else {
+        return;
+    };
+    vars.retain(|(k, _)| *k != crate::grant_spec::VAR);
+    vars.push((crate::grant_spec::VAR, wire));
 }
 
 /// Documented `caches.md` code-record pointer domain (`=blaze-ladder code record key`), tagged
@@ -1037,22 +1378,56 @@ const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v1";
 /// `BLZLIR02` cached LIR magic (matches `blaze-ladder` `export_lto.rs`).
 const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
 
-/// Wraps a [`Front`] to capture `symbol -> BLZLIR02 cache key` on every `record_made` call so
-/// the background SOTA tier-up worker can fetch pre-lowered LIR from CAS with zero front-end work.
-struct TierUpFront<'a, F> {
+/// Portable baseline [`ExportLtoMachine`] for `isa` (no M4-only extensions like SME/SME2/CSSC/SHA3)
+/// so `TRUSTED_BUILDER` publishes `Namespace::PUBLIC` SOTA records usable on every machine of the
+/// target OS/ISA without SIGILL, while developer machines still hit them via [`load_sota_cas_for_machine`].
+pub(crate) fn portable_sota_machine(isa: Isa) -> ExportLtoMachine {
+    use blaze_tier::{Arch, Machine, Os as TierOs};
+    let os = match isa.os {
+        Os::MacOs => TierOs::MacOs,
+        Os::Linux => TierOs::Linux,
+    };
+    let features = (if isa.lse { Machine::LSE } else { 0 })
+        | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
+    Machine { arch: Arch::Arm64, os, features }
+}
+
+/// Wraps a [`Front`] to:
+/// 1. Serve CAS-cached SOTA `CodeRecord`s on first `Need` BEFORE falling back to `-O0` baseline
+///    entries (`Front::sota_record_for`), keeping crash trap decoding working (`Front::read_sota_record`);
+/// 2. Capture `symbol -> BLZLIR02 cache key` on every `record_made` call so background SOTA
+///    tier-up can fetch pre-lowered LIR from CAS with zero front-end work.
+struct TierUpFront<'a, 'l, F, D: Driver> {
     inner: F,
+    lent: &'l Lent<D, StoreAlloc>,
+    isa: Isa,
     machine: ExportLtoMachine,
     producer: [u8; 32],
     blzlir_keys: RefCell<ByHash<[u8; 32], [u8; 32], Alloc<'a>>>,
+    loaded_sota_records: RefCell<ByHash<[u8; 32], &'l [u8], Alloc<'a>>>,
+    loaded_sota_keys: RefCell<AVec<'a, (CasKey, CasKey)>>,
+    loaded_sota_symbols: RefCell<ByHash<[u8; 32], (), Alloc<'a>>>,
 }
 
-impl<'a, F> TierUpFront<'a, F> {
-    fn new(inner: F, machine: ExportLtoMachine, producer: [u8; 32], alloc: Alloc<'a>) -> TierUpFront<'a, F> {
+impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
+    fn new(
+        inner: F,
+        lent: &'l Lent<D, StoreAlloc>,
+        isa: Isa,
+        machine: ExportLtoMachine,
+        producer: [u8; 32],
+        alloc: Alloc<'a>,
+    ) -> TierUpFront<'a, 'l, F, D> {
         TierUpFront {
             inner,
+            lent,
+            isa,
             machine,
             producer,
             blzlir_keys: RefCell::new(ByHash::new_in(alloc)),
+            loaded_sota_records: RefCell::new(ByHash::new_in(alloc)),
+            loaded_sota_keys: RefCell::new(Vec::new_in(alloc)),
+            loaded_sota_symbols: RefCell::new(ByHash::new_in(alloc)),
         }
     }
 
@@ -1063,15 +1438,25 @@ impl<'a, F> TierUpFront<'a, F> {
     fn producer(&self) -> [u8; 32] {
         self.producer
     }
+
+    fn is_sota_served_on_first_need(&self, symbol: &[u8; 32]) -> bool {
+        self.loaded_sota_symbols.borrow().contains_key(symbol)
+    }
+
+    fn collect_loaded_sota_keys(&self, out: &mut Vec<(CasKey, CasKey), Alloc<'_>>) {
+        for &pair in self.loaded_sota_keys.borrow().iter() {
+            out.push(pair);
+        }
+    }
 }
 
-impl<F: Publication> Publication for TierUpFront<'_, F> {
+impl<F: Publication, D: Driver> Publication for TierUpFront<'_, '_, F, D> {
     fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
         self.inner.for_publication(symbol, record, no_personality, values)
     }
 }
 
-impl<F: Front> Front for TierUpFront<'_, F> {
+impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
     type Start = F::Start;
     type Ids = F::Ids;
     type Maker = F::Maker;
@@ -1163,6 +1548,35 @@ impl<F: Front> Front for TierUpFront<'_, F> {
     ) -> bool {
         self.inner.build_blzlir(maker, grant, tabled, name, machine, out)
     }
+
+    fn sota_record_for(&mut self, symbol: WireSymbol, base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
+        if let Ok(Some((ptr, rec, sota_bytes))) = load_sota_cas_for_machine(
+            self.lent,
+            symbol.0,
+            base_key.0.0,
+            self.isa,
+            self.machine.features,
+        ) && CodeView::read(sota_bytes).is_ok_and(|v| v.positions() == 0)
+        {
+            let rec_id = blaze_blake3::hash(sota_bytes);
+            self.loaded_sota_records.borrow_mut().insert(rec_id, sota_bytes);
+            self.loaded_sota_keys.borrow_mut().push((ptr, rec));
+            self.loaded_sota_symbols.borrow_mut().insert(symbol.0, ());
+            out.extend_from_slice(sota_bytes);
+            return true;
+        }
+        false
+    }
+
+    fn read_sota_record(&self, record: &blaze_launch::wire::RecordId, into: &mut bstd::mem::Bytes<'_>) -> bool {
+        let map = self.loaded_sota_records.borrow();
+        if let Some(&bytes) = map.get(&record.0) {
+            into.clear();
+            into.extend_from_slice(bytes);
+            return true;
+        }
+        false
+    }
 }
 
 /// Records symbols whose `BZBI01` slot already holds a SOTA-promoted `CodeRecord` (differing from
@@ -1173,9 +1587,17 @@ fn record_loaded_sota_symbols(
     loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
     alloc: Alloc<'_>,
 ) {
+    record_loaded_sota_symbols_rows(view, groups.iter().map(start_list::TodayGroup::code), loaded_sota, alloc);
+}
+
+fn record_loaded_sota_symbols_rows(
+    view: &crate::boot_image::ImageView<'_>,
+    rows: impl Iterator<Item = start_list::Row>,
+    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
+    alloc: Alloc<'_>,
+) {
     let mut o0_records: ByHash<[u8; 32], [u8; 32], Alloc<'_>> = ByHash::new_in(alloc);
-    for group in groups {
-        let row = group.code();
+    for row in rows {
         o0_records.insert(row.symbol.0, row.record.0);
     }
     for i in 0..view.slot_count() {
@@ -1188,10 +1610,10 @@ fn record_loaded_sota_symbols(
     }
 }
 
-/// Deterministic, input-complete CAS pointer key for a SOTA-tiered `CodeRecord` (Rule 21),
+/// Deterministic, input-complete CAS key for a SOTA-tiered `CodeRecord` (Rule 21),
 /// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
-/// settings, toolchain, producer), target OS/LSE, host native `features`, and `TierName::Optimized`.
-fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
+/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimized`.
+pub(crate) fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
     let os_byte: u8 = match isa.os {
         Os::MacOs => 1,
         Os::Linux => 2,
@@ -1212,11 +1634,26 @@ fn sota_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u
 
 /// Looks up a previously cached SOTA `CodeRecord` in CAS under `ReservedTag::Code` and verifies
 /// its `CodeView` header before returning `(ptr_key, rec_key, bytes)`.
-fn load_sota_cas<'m, D: Driver>(
+///
+/// Supports BOTH direct `ReservedTag::Code` records stored at `ptr` (used for `Namespace::PUBLIC`
+/// R2-published `std` + `bstd` SOTA records, since `Lent::point` is `LOCAL`-only) and legacy
+/// `Namespace::LOCAL` pointer entries (`LentError::PointerTag`).
+pub(crate) fn load_sota_cas<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     ptr: CasKey,
 ) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
     let tag = ReservedTag::Code.tag();
+    match lent.get(&ptr) {
+        Ok(Some(held)) => {
+            if held.tag == tag && CodeView::read(held.bytes).is_ok() {
+                return Ok(Some((ptr, ptr, held.bytes)));
+            }
+            return Ok(None);
+        }
+        Ok(None) => return Ok(None),
+        Err(LentError::PointerTag { .. }) => {}
+        Err(why) => return Err(why),
+    }
     let rec = match lent.pointed(tag, &ptr) {
         Ok(Some(rec)) => rec,
         Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
@@ -1231,13 +1668,55 @@ fn load_sota_cas<'m, D: Driver>(
     Ok(Some((ptr, rec, held.bytes)))
 }
 
-/// Persists verified SOTA `CodeRecord` bytes into CAS under `ReservedTag::Code` and points `ptr`
-/// at the content-addressed payload; returns `(ptr_key, rec_key)` for GC rooting.
-fn save_sota_cas<D: Driver>(
+/// Looks up a SOTA `CodeRecord` in CAS for `(symbol, base_code_key, isa)`: tries exact
+/// `host_features` first, then falls back to [`portable_sota_machine`]`(isa).features` so
+/// developer machines (e.g. Apple M4) hit portable R2-fetched `std` + `bstd` SOTA records.
+pub(crate) fn load_sota_cas_for_machine<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    host_features: u64,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
+    let host_ptr = sota_ptr_key(symbol, base_code_key, isa, host_features);
+    if let Some(hit) = load_sota_cas(lent, host_ptr)? {
+        return Ok(Some(hit));
+    }
+    let portable = portable_sota_machine(isa).features;
+    if portable != host_features {
+        let port_ptr = sota_ptr_key(symbol, base_code_key, isa, portable);
+        if let Some(hit) = load_sota_cas(lent, port_ptr)? {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
+}
+
+/// Persists verified SOTA `CodeRecord` bytes directly at `ptr` in `Namespace::PUBLIC` under
+/// `ReservedTag::Code` so `blaze store publish` bundles them for R2 fetch.
+pub(crate) fn save_sota_cas_public<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
     code_bytes: &[u8],
 ) -> Result<(CasKey, CasKey), LentError> {
+    let tag = ReservedTag::Code.tag();
+    if lent.tag_of(&ptr)?.is_none() {
+        lent.put(&ptr, Namespace::PUBLIC, tag, code_bytes)?;
+    }
+    Ok((ptr, ptr))
+}
+
+/// Persists verified SOTA `CodeRecord` bytes into CAS under `ReservedTag::Code`: writes directly
+/// into `Namespace::PUBLIC` when `TRUSTED_BUILDER` is set, and into `Namespace::LOCAL` otherwise.
+/// Returns `(ptr_key, rec_key)` for GC rooting.
+pub(crate) fn save_sota_cas<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    code_bytes: &[u8],
+) -> Result<(CasKey, CasKey), LentError> {
+    if crate::store::TRUSTED_BUILDER {
+        return save_sota_cas_public(lent, ptr, code_bytes);
+    }
     let rec = CasKey(ContentId::of(SOTA_CODE_REC_DOMAIN, code_bytes));
     let tag = ReservedTag::Code.tag();
     if !matches!(lent.pointed(tag, &ptr), Ok(Some(cur)) if cur == rec) {
@@ -1588,7 +2067,7 @@ fn run_program_tiered<'r, 'a, 'm, 't, F: Front>(
     spawner: &Spawner,
     launch: &run_loop::Launch<'_>,
     needs: &mut Needs<'a>,
-    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, F>, Chosen<'r, 'a>>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, bstd::io::LentDriver>, Chosen<'r, 'a>>,
     ahead: &[u8],
     lent: &'m crate::store::CommandLent,
     isa: Isa,
@@ -1690,7 +2169,7 @@ where
 fn drive_tiered<'r, 'a, 'm, 't, C: RunChild, S: ParentSignals, F: Front, StoreD: Driver>(
     mut child: C,
     needs: &mut Needs<'a>,
-    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, F>, Chosen<'r, 'a>>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     ahead: &[u8],
     bounds: &Bounds,
     signals: &mut S,
@@ -1847,7 +2326,9 @@ where
                                 match up {
                                     TierUpUp::Request(req) => {
                                         let sym = req.symbol.0;
-                                        if !loaded_sota_symbols.contains_key(&sym) && !requested_sota.contains_key(&sym) {
+                                        let already_sota = loaded_sota_symbols.contains_key(&sym)
+                                            || lazy.image_sources().0.is_sota_served_on_first_need(&sym);
+                                        if !already_sota && !requested_sota.contains_key(&sym) {
                                             requested_sota.insert(sym, ());
                                             if let Some(base_key) = needs
                                                 .first()
@@ -1855,9 +2336,13 @@ where
                                                 .find(|g| g.code.symbol.0 == sym)
                                                 .map(|g| g.code.key.0.0)
                                             {
-                                                let ptr = sota_ptr_key(sym, base_key, isa, machine.features);
-                                                if let Ok(Some((p, r, cached_bytes))) = load_sota_cas(lent, ptr)
-                                                    && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
+                                                if let Ok(Some((p, r, cached_bytes))) = load_sota_cas_for_machine(
+                                                    lent,
+                                                    sym,
+                                                    base_key,
+                                                    isa,
+                                                    machine.features,
+                                                ) && CodeView::read(cached_bytes).is_ok_and(|v| v.positions() == 0)
                                                 {
                                                     sota_cas_keys.push((p, r));
                                                     let record_id = blaze_blake3::hash(cached_bytes);
@@ -2152,7 +2637,8 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let sim = Sim::new(7, Faults::default());
-        let mut cfg = config(FileName::new("store").expect("dir"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 1 }, alloc);
         cfg.liveness = Liveness::Reached;
         let lent = open(sim, cfg, alloc).expect("open store");
 
@@ -2172,10 +2658,57 @@ mod tests {
         assert_eq!(loaded_rec, saved_rec);
         assert_eq!(loaded_bytes, code_bytes.as_slice());
 
+        // Direct `Namespace::PUBLIC` SOTA persistence (used by TRUSTED_BUILDER / R2 publish)
+        // must hit via `load_sota_cas` AND `load_sota_cas_for_machine` portable fallback!
+        let mac_isa = Isa { os: Os::MacOs, lse: true };
+        let portable_features = portable_sota_machine(mac_isa).features;
+        let pub_ptr = sota_ptr_key([0x66u8; 32], [0x77u8; 32], mac_isa, portable_features);
+        let (pp, pr) = save_sota_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
+        assert_eq!(pp, pub_ptr);
+        assert_eq!(pr, pub_ptr);
+        assert_eq!(lent.get(&pub_ptr).expect("get public").expect("present").namespace, Namespace::PUBLIC);
+        // Simulate an M4 host with extra feature bits hitting the portable PUBLIC record:
+        let m4_features = portable_features | blaze_tier::Machine::SME | blaze_tier::Machine::SME2;
+        let (hp, hr, hbytes) = load_sota_cas_for_machine(&lent, [0x66u8; 32], [0x77u8; 32], mac_isa, m4_features)
+            .expect("load portable")
+            .expect("portable hit");
+        assert_eq!(hp, pub_ptr);
+        assert_eq!(hr, pub_ptr);
+        assert_eq!(hbytes, code_bytes.as_slice());
+
         // Corrupt bytes stored under a separate pointer must be rejected by `CodeView::read`.
         let bad_ptr = sota_ptr_key([0x55u8; 32], [0x44u8; 32], Isa { os: Os::MacOs, lse: true }, 0x01);
         let _ = save_sota_cas(&lent, bad_ptr, b"not a valid code record").expect("save bad");
         assert!(load_sota_cas(&lent, bad_ptr).expect("load bad").is_none());
+    }
+
+    #[test]
+    fn apply_blaze_grants_overrides_inherited_var_and_capability_grants_coexist_with_unit_entry() {
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
+        let command = [("PATH", "/bin"), (crate::grant_spec::VAR, "1:all")];
+        let cap_grants = [("fs", "ro:."), ("net", "example.com:443")];
+        let mut granted = [0u8; MOST_BYTES];
+        let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        // Capability grants must NOT be rejected by `start_env` on `EntryForm::Unit`.
+        start_env(
+            command.iter().copied(),
+            "/h/records",
+            "unit:00",
+            EntryForm::Unit,
+            &cap_grants,
+            &mut granted,
+            &frame,
+            &mut vars,
+        )
+        .expect("unit entry with capability grants");
+        // Fail-closed remote checkout wire `"1:"` must replace any inherited `__BLAZE_GRANTS=1:all`.
+        apply_blaze_grants(&mut vars, Some("1:"));
+        let found: std::vec::Vec<&str> = vars
+            .iter()
+            .filter(|(k, _)| *k == crate::grant_spec::VAR)
+            .map(|(_, v)| *v)
+            .collect();
+        assert_eq!(found, ["1:"]);
     }
 
     fn test_leaf_blzlir(alloc: Alloc<'static>) -> AVec<'static, u8> {
@@ -2262,9 +2795,10 @@ mod tests {
         assert!(!view.code().is_empty());
 
         let sim = Sim::new(11, Faults::default());
+        let settings = StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() };
         let mut cfg = config(
             FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
+            &settings,
             Facts { boot: Some(1), nonce: 2 },
             alloc,
         );
@@ -2433,9 +2967,10 @@ mod tests {
         let root_dir = fs.root();
 
         let sim = Sim::new(13, Faults::default());
+        let settings = StoreSettings { trusted_writer: crate::store::TRUSTED_BUILDER, ..StoreSettings::default() };
         let mut cfg = config(
             FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
+            &settings,
             Facts { boot: Some(1), nonce: 3 },
             alloc,
         );
@@ -2452,6 +2987,8 @@ mod tests {
         let mut cold_store = MemoryStore::new_in(alloc);
         let cold_front = TierUpFront::new(
             StubFront { root_name, root_sym, blzlir: encoded.as_slice(), builds: &cold_builds },
+            &lent,
+            isa,
             machine,
             producer_bytes,
             alloc,
@@ -2492,6 +3029,8 @@ mod tests {
         let mut warm_store = MemoryStore::new_in(alloc);
         let warm_front = TierUpFront::new(
             StubFront { root_name, root_sym, blzlir: encoded.as_slice(), builds: &warm_builds },
+            &lent,
+            isa,
             machine,
             producer_bytes,
             alloc,

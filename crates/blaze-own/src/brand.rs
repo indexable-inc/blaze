@@ -6,7 +6,6 @@
 use core::{
     alloc::{Allocator, Layout},
     any::type_name,
-    marker::PhantomData,
     mem::{DropGuard, size_of},
     ptr::{self, NonNull},
 };
@@ -154,22 +153,6 @@ impl<T: DropWith<C>, U: DropWith<C>, C: Copy> DropWith<C> for (T, U) {
         // Run `second.drop_with(cx)` even if `first.drop_with(cx)` unwinds.
         let _guard = DropGuard::new(second, move |s| s.drop_with(cx));
         first.drop_with(cx);
-    }
-}
-
-impl<'a> Brand<'a> {
-    /// The brand of an arena borrowed for `'a`: the borrow's own lifetime, not a generative
-    /// one. Crate-private: [`Arena::of`] is its one caller.
-    ///
-    /// # Safety
-    ///
-    /// The brand is paired with a [`Bump<'a>`], so every block allocated through it stays live
-    /// for all of `'a`. Why a lifetime brand is then sound for every arena container of this
-    /// crate ([`crate::FrameVec`], [`crate::FrameString`], [`crate::FrameDeque`], and
-    /// blaze-hash's `FrameMap`) is [`Arena`]'s documentation, point by point.
-    #[inline(always)]
-    pub(crate) const unsafe fn of_arena_borrow() -> Brand<'a> {
-        Brand(PhantomData)
     }
 }
 

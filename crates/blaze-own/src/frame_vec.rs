@@ -1044,7 +1044,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     where
         T: Clone,
     {
-        let vec = Self::try_with_capacity_in(n, alloc)?;
+        let vec = Self::try_with_capacity_in(alloc, n)?;
         // `UnmanagedVec` has no `Drop` impl: free the partial buffer if `T::clone` unwinds.
         let mut guard = DropGuard::new(vec, |v| v.free(alloc));
         // SAFETY: `guard` is empty and has capacity >= `n`.
@@ -1053,7 +1053,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     }
 
     /// Creates an `UnmanagedVec` containing `n` clones of `value` in `alloc`; panics with
-    /// [`AllocFailure`] on overflow or OOM.
+    /// [`AllocFailure`], naming the allocator, on overflow or OOM.
     #[track_caller]
     pub fn from_elem_in<A: Allocator>(
         value: T,
@@ -1065,7 +1065,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     {
         match Self::try_from_elem_in(value, n, alloc) {
             Ok(vec) => vec,
-            Err(failure) => fail(failure),
+            Err(failure) => fail_in(failure, alloc.alloc()),
         }
     }
 
@@ -2941,21 +2941,22 @@ mod tests {
 
         // Mirror checks on FrameVec (zero deallocations).
         let inline = Inline::<4096>::new();
-        with_brand(|brand| {
-            let arena = BrandedBump::new(NoDeallocBump(&inline), brand);
-            let mut fv = FrameVec::<u32>::from_slice_in(&[2, 7, 1], &arena);
+        {
+            let erased = Erased::new(NoDeallocBump(&inline));
+            let arena = Arena::of_frame(&erased);
+            let mut fv = FrameVec::<u32>::from_slice_in(&arena, &[2, 7, 1]);
             let fv_clone = fv.clone_in(&arena);
             assert_eq!(fv, fv_clone);
             assert_eq!(fv.cmp(&fv_clone), Ordering::Equal);
 
-            fv.resize(5, 8, &arena);
+            fv.resize(&arena, 5, 8);
             assert_eq!(fv.as_slice(), &[2, 7, 1, 8, 8]);
             assert!(fv > fv_clone);
 
-            fv.resize(2, 0, &arena);
+            fv.resize(&arena, 2, 0);
             fv.extend_from_iter((0u32..6).filter(|n| n % 2 == 1), &arena);
             assert_eq!(fv.as_slice(), &[2, 7, 1, 3, 5]);
-        });
+        }
     }
 
     #[test]
@@ -2992,9 +2993,9 @@ mod tests {
             for id in 1u32..=4 {
                 let mut items = UnmanagedVec::<u64>::new();
                 for j in 0..u64::from(id) * 3 {
-                    items.push(j, &alloc);
+                    items.push(&alloc, j);
                 }
-                outer.push(NestedRecord { id, items, order: &order, pos: &pos }, &alloc);
+                outer.push(&alloc, NestedRecord { id, items, order: &order, pos: &pos });
             }
             // Outer vector + 4 inner vectors = 5 live blocks.
             assert_eq!(counting.live(), 5);
@@ -3031,12 +3032,12 @@ mod tests {
                         base.free(&branded);
                         return Err(err);
                     }
-                    if let Err(refused) = outer.try_push(base, &branded) {
+                    if let Err(refused) = outer.try_push(&branded, base) {
                         refused.value.free(&branded);
                         copy.free(&branded);
                         return Err(refused.why);
                     }
-                    if let Err(refused) = outer.try_push(copy, &branded) {
+                    if let Err(refused) = outer.try_push(&branded, copy) {
                         refused.value.free(&branded);
                         return Err(refused.why);
                     }

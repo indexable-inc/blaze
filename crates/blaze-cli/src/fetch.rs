@@ -1669,41 +1669,45 @@ mod net {
             let tag = Tag((u64::from(process::id()) << 32) | u64::from(unit));
             let (mut reserve, first) = Reserve::new(name, room, tag);
             let mut done = ask_disk(disk, first);
-            loop {
+            let mut pending_mapping = None;
+            let mut notify_write_err = false;
+            let outcome = loop {
                 let Some(answer) = done else {
-                    return Reserved::Unkept(StoreFailure::Io);
+                    break Reserved::Unkept(StoreFailure::Io);
                 };
                 match reserve.answer(answer) {
                     Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
                         Some(len) => match reserve.finish(mapping, len) {
                             Ok(effect) => done = ask_disk(disk, effect),
-                            Err(_) => return Reserved::Unkept(StoreFailure::Io),
+                            Err(_) => break Reserved::Unkept(StoreFailure::Io),
                         },
                         None => {
-                            if let Some(effect) = reserve.abandon(Some(mapping)) {
-                                _ = ask_disk(disk, effect);
-                            }
-                            return Reserved::Abandoned;
+                            pending_mapping = Some(mapping);
+                            break Reserved::Abandoned;
                         }
                     },
                     Ok(Next::Ask(effect)) => done = ask_disk(disk, effect),
-                    Ok(Next::Stored) => return Reserved::Kept,
-                    Ok(Next::Abandoned) => return Reserved::Abandoned,
+                    Ok(Next::Stored) => break Reserved::Kept,
+                    Ok(Next::Abandoned) => break Reserved::Abandoned,
                     Err(_) => {
-                        let mapped = reserve.step() != Reserving::Mapping;
-                        if let Some(effect) = reserve.abandon(None) {
-                            _ = ask_disk(disk, effect);
+                        if reserve.step() == Reserving::Mapping {
+                            notify_write_err = true;
+                            break Reserved::Abandoned;
                         }
-                        return match mapped {
-                            false => {
-                                _ = write(&body, Err(StoreFailure::Io));
-                                Reserved::Abandoned
-                            }
-                            true => Reserved::Unkept(StoreFailure::Io),
-                        };
+                        break Reserved::Unkept(StoreFailure::Io);
                     }
                 }
+            };
+            // Single cleanup exit (Stage-1-safe until Stage-2 enables `defer` in `blaze-cli`):
+            // `Reserve::abandon` returns `None` once `Stored`/`Abandoned`, otherwise drops any held
+            // mapping and unlinks the `.part-<tag>` scratch file on every abnormal exit.
+            if let Some(effect) = reserve.abandon(pending_mapping) {
+                _ = ask_disk(disk, effect);
             }
+            if notify_write_err {
+                _ = write(&body, Err(StoreFailure::Io));
+            }
+            outcome
         }
     }
 

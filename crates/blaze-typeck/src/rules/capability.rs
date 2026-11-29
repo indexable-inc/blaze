@@ -22,9 +22,9 @@ use blaze_ty::syscall_ty::{
     check_syscall_policy,
 };
 
-use crate::body::Expr;
+use crate::body::{Expr, Pat};
 use crate::diag::At;
-use crate::error::Stop;
+use crate::error::{CheckError, Stop};
 use crate::ids::{ExprId, ItemKey, Name};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -421,18 +421,22 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
                 reads,
                 def.types,
                 field.ty,
-                capability_param_mask,
+                WalkTarget::Capability { param_mask: capability_param_mask },
                 &mut visited,
                 &mut path_buf,
                 &mut hit,
                 alloc,
             )?;
             if let Some(hit) = hit {
+                let kind = match hit.kind {
+                    WalkHitKind::Adt(cap) => CapabilityFindingKind::ConcreteCapability(cap),
+                    WalkHitKind::GenericParam(ix) => CapabilityFindingKind::GenericCapabilityParam(ix),
+                };
                 let mut saved_path: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(path_buf.len(), alloc);
                 saved_path.extend_from_slice(path_buf.as_slice());
                 out.push(StrictCapabilityFinding {
                     adt,
-                    kind: hit.kind,
+                    kind,
                     field: field.name,
                     variant: variant_name,
                     path: saved_path,
@@ -445,9 +449,116 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
     Ok(out)
 }
 
+/// One violation of `blaze::coarse_key_in_item_query`: a `#[blaze::coarse_key]` ADT reached
+/// (directly or transitively, owned or borrowed) by a parameter type of a `#[blaze::item_query]`
+/// function.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CoarseKeyFinding<'a> {
+    /// The `#[blaze::item_query]` function whose parameter reaches a coarse key.
+    pub func: ItemKey,
+    /// Zero-based index of the offending parameter in `fn_sig.inputs`.
+    pub param_index: u32,
+    /// The offending `#[blaze::coarse_key]` ADT reached from the parameter type.
+    pub coarse_adt: ItemKey,
+    /// Immediate intermediate ADT if `coarse_adt` was reached transitively through another ADT
+    /// (such as `Option<Coarse>`, `Result<T, Coarse>`, `Vec<Coarse>`, or a wrapper struct).
+    pub via_adt: Option<ItemKey>,
+    /// Field-name path through intermediate structs/enums from the parameter down to `coarse_adt`.
+    pub path: Vec<Name, Alloc<'a>>,
+    /// `true` if `coarse_adt` was reached behind a reference (`&T`/`&mut T`) or raw pointer.
+    pub borrowed: bool,
+}
+
+/// Checks whether `func` (if marked `#[blaze::item_query]`) takes any parameter whose type
+/// directly or transitively reaches a `#[blaze::coarse_key]` ADT (through structs, enums,
+/// references, raw pointers, slices, arrays, tuples, `Option`, `Result`, or generic wrappers).
+///
+/// Queries `world` through [`Reads`] so all `Question::Attrs`, `Question::FnSig`, and
+/// `Question::Adt` dependencies are recorded cleanly. Any missing world fact or hole returns
+/// `Stop::Need` naming it.
+pub fn check_item_query_params<'a, W: World>(
+    world: &W,
+    func: ItemKey,
+    alloc: Alloc<'a>,
+) -> Result<Vec<CoarseKeyFinding<'a>, Alloc<'a>>, Stop> {
+    let mut reads = Reads::new_in(world, alloc);
+    let findings = check_item_query_params_in(&mut reads, func, alloc)?;
+    if let Some(q) = reads.first_hole() {
+        return Err(Stop::Need(q));
+    }
+    Ok(findings)
+}
+
+/// Shared sans-IO core for [`check_item_query_params`] and [`Machine::coarse_key_in_item_query`].
+pub(crate) fn check_item_query_params_in<'a, W: World>(
+    reads: &mut Reads<'_, 'a, W>,
+    func: ItemKey,
+    alloc: Alloc<'a>,
+) -> Result<Vec<CoarseKeyFinding<'a>, Alloc<'a>>, Stop> {
+    let mut out: Vec<CoarseKeyFinding<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    if !reads.attrs(func)?.is_item_query() {
+        return Ok(out);
+    }
+    let Some(sig) = reads.fn_sig(func)? else {
+        return Ok(out);
+    };
+    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut path_buf: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
+
+    for (idx, &param_ty) in sig.inputs.iter().enumerate() {
+        let Ok(param_index) = u32::try_from(idx) else {
+            continue;
+        };
+        visited.clear();
+        path_buf.clear();
+        let mut hit: Option<Hit> = None;
+        walk_pty(
+            reads,
+            sig.types,
+            param_ty,
+            WalkTarget::CoarseKey,
+            &mut visited,
+            &mut path_buf,
+            &mut hit,
+            alloc,
+        )?;
+        if let Some(hit) = hit
+            && let WalkHitKind::Adt(coarse_adt) = hit.kind
+        {
+            let mut saved_path: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(path_buf.len(), alloc);
+            saved_path.extend_from_slice(path_buf.as_slice());
+            out.push(CoarseKeyFinding {
+                func,
+                param_index,
+                coarse_adt,
+                via_adt: hit.via_adt,
+                path: saved_path,
+                borrowed: hit.borrowed,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Which [`TypeAttrs`] bit (or root generic parameter mask) [`walk_pty`] searches for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkTarget {
+    /// Any ADT carrying [`TypeAttrs::CAPABILITY`], plus any uninstantiated root generic parameter
+    /// whose index is set in `param_mask`.
+    Capability { param_mask: u64 },
+    /// Any ADT carrying [`TypeAttrs::COARSE_KEY`].
+    CoarseKey,
+}
+
+#[derive(Clone, Copy)]
+enum WalkHitKind {
+    Adt(ItemKey),
+    GenericParam(u32),
+}
+
 #[derive(Clone, Copy)]
 struct Hit {
-    kind: CapabilityFindingKind,
+    kind: WalkHitKind,
     via_adt: Option<ItemKey>,
     borrowed: bool,
 }
@@ -479,7 +590,7 @@ fn walk_pty<'a, 't, W: World>(
     reads: &mut Reads<'t, 'a, W>,
     root_types: PTys<'t>,
     root_ty: PTy,
-    capability_param_mask: u64,
+    target: WalkTarget,
     visited: &mut Vec<ItemKey, Alloc<'a>>,
     path_buf: &mut Vec<Name, Alloc<'a>>,
     hit: &mut Option<Hit>,
@@ -517,7 +628,7 @@ fn walk_pty<'a, 't, W: World>(
                 }
                 steps += 1;
                 // A node or list the table cannot read fails the walk by name: skipping it could
-                // miss a capability under it.
+                // miss a target ADT or capability parameter under it.
                 let node = types.node(ty)?;
                 match node {
                     PNode::Param(ix) => {
@@ -535,9 +646,11 @@ fn walk_pty<'a, 't, W: World>(
                                     via_adt,
                                 });
                             }
-                        } else if param_in_mask(capability_param_mask, ix) {
+                        } else if let WalkTarget::Capability { param_mask } = target
+                            && param_in_mask(param_mask, ix)
+                        {
                             *hit = Some(Hit {
-                                kind: CapabilityFindingKind::GenericCapabilityParam(ix),
+                                kind: WalkHitKind::GenericParam(ix),
                                 via_adt,
                                 borrowed,
                             });
@@ -578,9 +691,13 @@ fn walk_pty<'a, 't, W: World>(
                     }
                     PNode::Adt(inner_adt, args_list) => {
                         let inner_attrs = reads.attrs(inner_adt)?;
-                        if inner_attrs.is_capability() {
+                        let matched = match target {
+                            WalkTarget::Capability { .. } => inner_attrs.is_capability(),
+                            WalkTarget::CoarseKey => inner_attrs.is_coarse_key(),
+                        };
+                        if matched {
                             *hit = Some(Hit {
-                                kind: CapabilityFindingKind::ConcreteCapability(inner_adt),
+                                kind: WalkHitKind::Adt(inner_adt),
                                 via_adt,
                                 borrowed,
                             });
@@ -590,7 +707,8 @@ fn walk_pty<'a, 't, W: World>(
                         let next_via = via_adt.or(Some(inner_adt));
                         // 2. Queued first (runs after field walk): scan generic type arguments
                         //    directly for opaque/external wrappers whose bodies aren't populated
-                        //    in `world` or hold `PhantomData<Cap>` (`Option<Cap>`, `Box<Cap>`, `Vec<Cap>`).
+                        //    in `world` or hold `PhantomData<T>` (`Option<T>`, `Result<T, E>`,
+                        //    `Box<T>`, `Vec<T>`).
                         for &arg_ty in arg_slice.iter().rev() {
                             work.push(WalkStep::Visit {
                                 types,
@@ -602,7 +720,7 @@ fn walk_pty<'a, 't, W: World>(
                             });
                         }
                         // 1. Queued last (runs first): inspect inner ADT's fields with generic
-                        //    arguments substituted so `Wrap<Cap>` reports full nested field paths.
+                        //    arguments substituted so `Wrap<T>` reports full nested field paths.
                         let monomorphic = arg_slice.is_empty();
                         if (!monomorphic || !clean_mono.iter().any(|&k| k == inner_adt))
                             && !visited.iter().any(|&k| k == inner_adt)
@@ -632,7 +750,7 @@ fn walk_pty<'a, 't, W: World>(
                         }
                     }
                     // Function pointers (`fn(&Cap) -> T`, including `Brand<'id>`'s `fn(&'id ()) -> &'id ()`)
-                    // take capabilities as call parameters rather than storing them.
+                    // take values as call parameters rather than storing them.
                     PNode::FnPtr(..)
                     | PNode::FnDef(..)
                     | PNode::Bool
@@ -719,6 +837,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let at = self.range_of(At::Expr(ExprId(idx)));
                 self.typed_findings.push(TypedFinding::SuspendInSansIo { owner, at });
             }
+        }
+        Ok(())
+    }
+
+    /// Signature-level `coarse-key-in-item-query` check after the end sequence: when the body's
+    /// owner function carries `#[blaze::item_query]`, walks every parameter `PTy` transitively
+    /// via [`check_item_query_params_in`] and emits [`TypedFinding::CoarseKeyInItemQuery`] for
+    /// any parameter that reaches a `#[blaze::coarse_key]` ADT (directly or transitively, owned
+    /// or borrowed).
+    pub(crate) fn coarse_key_in_item_query(&mut self) -> Result<(), Stop> {
+        let owner = self.body.owner;
+        if !self.reads.attrs(owner)?.is_item_query() {
+            return Ok(());
+        }
+        let alloc = self.alloc;
+        let findings = check_item_query_params_in(&mut self.reads, owner, alloc)?;
+        for f in findings {
+            let param_pat = usize::try_from(f.param_index)
+                .ok()
+                .and_then(|ix| self.body.params.get(ix).copied());
+            let (param, at) = match param_pat {
+                Some(pat_id) => {
+                    let name = match self.body.pat(pat_id) {
+                        Ok(Pat::Bind { name, .. }) => name,
+                        _ => Name::of("_"),
+                    };
+                    (name, self.range_of(At::Pat(pat_id)))
+                }
+                None => (Name::of("_"), self.range_of(At::Expr(self.body.root))),
+            };
+            self.typed_findings.push(TypedFinding::CoarseKeyInItemQuery {
+                func: f.func,
+                param,
+                param_index: f.param_index,
+                coarse_adt: f.coarse_adt,
+                via_adt: f.via_adt,
+                borrowed: f.borrowed,
+                at,
+            });
         }
         Ok(())
     }
@@ -1652,5 +1809,131 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn check_item_query_params_rejects_direct_and_transitive_coarse_keys() {
+        let mut fx = Fx::new();
+        let u32_ = fx.u32();
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+
+        // `#[blaze::coarse_key] struct CoarseDigest { bits: u32 }`
+        let coarse_adt = fx.strukt("CoarseDigest", 0, &[("bits", u32_)]);
+        fx.set_attrs(coarse_adt, TypeAttrs(TypeAttrs::COARSE_KEY));
+        let coarse_ty = fx.adt(coarse_adt, &[]);
+
+        // Plain item-grained key `struct ItemId { bits: u32 }`
+        let fine_adt = fx.strukt("ItemId", 0, &[("bits", u32_)]);
+        let fine_ty = fx.adt(fine_adt, &[]);
+
+        // Wrapper struct `struct Wrapper { digest: CoarseDigest }`
+        let wrapper_adt = fx.strukt("Wrapper", 0, &[("digest", coarse_ty)]);
+        let wrapper_ty = fx.adt(wrapper_adt, &[]);
+
+        // Generic `Option<T>` and `Result<T, E>` (opaque ADTs in world)
+        let opt_key = ItemKey(0x9001);
+        let res_key = ItemKey(0x9002);
+        let opt_coarse = fx.adt(opt_key, &[coarse_ty]);
+        let res_coarse = fx.adt(res_key, &[u32_, coarse_ty]);
+
+        // Generic struct `struct Boxed<T> { inner: T }`
+        let boxed_adt = fx.strukt("Boxed", 1, &[("inner", p0)]);
+        let boxed_coarse = fx.adt(boxed_adt, &[coarse_ty]);
+
+        let ref_coarse = fx.r(crate::ids::Mutbl::Not, coarse_ty);
+        let slice_coarse = fx.ty(PNode::Slice(coarse_ty));
+        let ref_slice_coarse = fx.r(crate::ids::Mutbl::Not, slice_coarse);
+        let tuple_coarse = fx.tuple(&[u32_, coarse_ty]);
+
+        // Function pointer `fn(&CoarseDigest) -> u32`: does not pass a coarse key value.
+        let fn_sig_list = fx.list(&[ref_coarse, u32_]);
+        let fn_ptr_ty = fx.ty(PNode::FnPtr(
+            fn_sig_list,
+            crate::ids::FnPtrHeader {
+                safety: crate::ids::Safety::Safe,
+                abi: crate::ids::Abi::Rust,
+                c_variadic: false,
+            },
+        ));
+        let _ = p1;
+
+        // 1. Clean `#[blaze::item_query]` taking item-grained inputs + fn pointer.
+        let clean_q = fx.func("clean_item_query", 0, &[u32_, fine_ty, fn_ptr_ty], u32_, Default::default());
+        fx.set_attrs(clean_q, TypeAttrs(TypeAttrs::ITEM_QUERY | TypeAttrs::PURE));
+
+        // 2. Non-`#[blaze::item_query]` taking `CoarseDigest` directly (allowed).
+        let coarse_fn = fx.func("bundle_query", 0, &[coarse_ty], u32_, Default::default());
+
+        // 3. `#[blaze::item_query]` taking direct, borrowed, slice, tuple, Option, Result, wrapper, generic.
+        let bad_q = fx.func(
+            "bad_item_query",
+            0,
+            &[
+                fine_ty,          // 0: clean
+                coarse_ty,        // 1: direct
+                ref_coarse,       // 2: borrowed
+                ref_slice_coarse, // 3: borrowed slice
+                tuple_coarse,     // 4: tuple
+                opt_coarse,       // 5: Option<CoarseDigest>
+                res_coarse,       // 6: Result<u32, CoarseDigest>
+                wrapper_ty,       // 7: struct Wrapper { digest: CoarseDigest }
+                boxed_coarse,     // 8: generic Boxed<CoarseDigest>
+            ],
+            u32_,
+            Default::default(),
+        );
+        fx.set_attrs(bad_q, TypeAttrs(TypeAttrs::ITEM_QUERY));
+
+        fx.finish();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Clean item query passes with zero findings.
+        let clean_res = check_item_query_params(&fx, clean_q, alloc).expect("clean query");
+        assert!(clean_res.is_empty());
+
+        // Non-item-query function skips check completely.
+        let bundle_res = check_item_query_params(&fx, coarse_fn, alloc).expect("bundle query");
+        assert!(bundle_res.is_empty());
+
+        // Bad item query catches all 8 coarse parameters with exact metadata.
+        let bad_res = check_item_query_params(&fx, bad_q, alloc).expect("bad query");
+        assert_eq!(bad_res.len(), 8);
+
+        assert_eq!(bad_res[0].param_index, 1);
+        assert_eq!(bad_res[0].coarse_adt, coarse_adt);
+        assert_eq!(bad_res[0].via_adt, None);
+        assert!(!bad_res[0].borrowed);
+
+        assert_eq!(bad_res[1].param_index, 2);
+        assert_eq!(bad_res[1].coarse_adt, coarse_adt);
+        assert_eq!(bad_res[1].via_adt, None);
+        assert!(bad_res[1].borrowed);
+
+        assert_eq!(bad_res[2].param_index, 3);
+        assert_eq!(bad_res[2].coarse_adt, coarse_adt);
+        assert!(bad_res[2].borrowed);
+
+        assert_eq!(bad_res[3].param_index, 4);
+        assert_eq!(bad_res[3].coarse_adt, coarse_adt);
+        assert!(!bad_res[3].borrowed);
+
+        assert_eq!(bad_res[4].param_index, 5);
+        assert_eq!(bad_res[4].coarse_adt, coarse_adt);
+        assert_eq!(bad_res[4].via_adt, Some(opt_key));
+
+        assert_eq!(bad_res[5].param_index, 6);
+        assert_eq!(bad_res[5].coarse_adt, coarse_adt);
+        assert_eq!(bad_res[5].via_adt, Some(res_key));
+
+        assert_eq!(bad_res[6].param_index, 7);
+        assert_eq!(bad_res[6].coarse_adt, coarse_adt);
+        assert_eq!(bad_res[6].via_adt, Some(wrapper_adt));
+        assert_eq!(bad_res[6].path.as_slice(), &[Name::of("digest")]);
+
+        assert_eq!(bad_res[7].param_index, 8);
+        assert_eq!(bad_res[7].coarse_adt, coarse_adt);
+        assert_eq!(bad_res[7].via_adt, Some(boxed_adt));
+        assert_eq!(bad_res[7].path.as_slice(), &[Name::of("inner")]);
     }
 }

@@ -45,6 +45,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Expr;
 use crate::columns::AdjustKind;
+use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId};
 use crate::machine::{Lower, Machine};

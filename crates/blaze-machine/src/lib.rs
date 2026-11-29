@@ -27,6 +27,7 @@
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
+#![cfg_attr(blaze, feature(lang_items))]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -65,6 +66,7 @@ pub use task_frame::{DmaTicket, FrameBusy, TaskFrame, TaskFramePlant};
 ///
 /// Each concrete request type is `#[blaze::linear]` and fixes the exact type of its answer,
 /// eliminating the monolithic `Effect`/`Done` surface and preventing mismatched completion arms.
+#[cfg_attr(blaze, lang = "blaze_request")]
 pub trait Request: Sized {
     /// The typed answer returned to the [`Waiting`] state when this request completes.
     ///
@@ -627,4 +629,366 @@ where
     H: Handler<Child::Req>,
 {
     drive(handler, cx, child, opts)
+}
+
+// ---------------------------------------------------------------------------
+// Compiled `.do` workflow -> `Machine` / `Handler` caller bridge
+// ---------------------------------------------------------------------------
+
+/// Step status code returned by a compiled `.do` machine when suspending with a request (`Ask`;
+/// matches `blaze_build::DO_STATUS_ASK`).
+pub const DO_STATUS_ASK: u64 = 0;
+
+/// Step status code returned by a compiled `.do` machine when completing (`Done`; matches
+/// `blaze_build::DO_STATUS_DONE`).
+pub const DO_STATUS_DONE: u64 = 1;
+
+/// Decoded `(status, point)` pair from a compiled `.do` machine's `step` entry ABI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DoStatus {
+    /// Machine suspended at compiler suspend point `point` and wrote its next request to `out`.
+    Ask { point: u32 },
+    /// Machine completed and wrote its return value to `out`.
+    Done,
+}
+
+/// Decodes a raw `(status, point)` return pair from a compiled `.do` machine's `step` entry.
+/// Returns `None` on an unrecognized status code or a point ordinal past `u32::MAX`.
+#[inline]
+pub const fn decode_do_status(status: u64, point: u64) -> Option<DoStatus> {
+    match status {
+        DO_STATUS_ASK => {
+            if point <= u32::MAX as u64 {
+                Some(DoStatus::Ask { point: point as u32 })
+            } else {
+                None
+            }
+        }
+        DO_STATUS_DONE => Some(DoStatus::Done),
+        _ => None,
+    }
+}
+
+/// Outcome of one transition of a compiled `.do` workflow ([`DoWorkflow`]).
+///
+/// Unlike hand-written [`Machine`] state enums that declare one enum variant per suspend point,
+/// a compiled `.do` workflow updates its zero-`Pin` state frame in place and yields either the
+/// next [`Request`] (`Ask`, tagged with its suspend-point ordinal) or its terminal value (`Done`).
+#[derive(Debug)]
+pub enum DoStep<R, T> {
+    /// Suspended at compiler suspend point `point`, yielding `request` to the [`Handler`].
+    Ask { request: R, point: u32 },
+    /// Workflow completed with terminal value `T`.
+    Done(T),
+}
+
+impl<R, T> DoStep<R, T> {
+    #[inline]
+    pub const fn ask(request: R, point: u32) -> Self {
+        Self::Ask { request, point }
+    }
+
+    #[inline]
+    pub const fn done(value: T) -> Self {
+        Self::Done(value)
+    }
+}
+
+/// Compiled one-shot lexical `.do` state machine ABI (`docs/v2/plan/design/sans-io-machines.md`).
+///
+/// Every `.do` workflow lowered through `split_do_machine_body_bounded` compiles to a movable
+/// zero-`Pin` state frame (`Self: Sized`), a `step` transition (initial entry when `answer` is
+/// `None`; resume at the active suspend point when `answer` is `Some`), and a bounded `on_cancel`
+/// entry that executes active lexical `defer` blocks in LIFO order.
+///
+/// Wrap any `W: DoWorkflow<Ctx>` in [`CompiledMachine`] / [`CompiledResultMachine`] or call
+/// [`drive_do`] / [`drive_do_result`] to execute it directly over any [`Handler`] (`IoUring`,
+/// `Kqueue`, `DriverHandler`, `SimHandler`, `RecordHandler`, or [`Script`]) with zero manual
+/// state-enum boilerplate.
+pub trait DoWorkflow<Ctx = ()>: Sized {
+    /// Request type (or request union) yielded by `.do` suspension points in this workflow.
+    type Req: Request;
+    /// Workflow return type on normal completion.
+    type Out;
+
+    /// Advances the workflow from `UNRESUMED` (`answer.is_none()`) or resumes the active suspend
+    /// point with `answer` (`answer.is_some()`).
+    fn step(
+        &mut self,
+        answer: Option<<Self::Req as Request>::Answer<'_>>,
+        cx: &mut Ctx,
+    ) -> DoStep<Self::Req, Self::Out>;
+
+    /// Executes bounded cancellation cleanup (`on_cancel` / active lexical `defer` blocks) when
+    /// the handler delivers [`Stopped`].
+    fn on_cancel(
+        &mut self,
+        _stopped: Stopped,
+        _cx: &mut Ctx,
+    ) -> CancelAction<DoStep<Self::Req, Self::Out>> {
+        CancelAction::Abandon
+    }
+}
+
+/// Zero-boilerplate [`Machine`] adapter for any infallible compiled `.do` workflow (`W: DoWorkflow`).
+#[derive(Debug)]
+pub struct CompiledMachine<W> {
+    workflow: W,
+    last_point: Option<u32>,
+}
+
+impl<W> CompiledMachine<W> {
+    #[inline]
+    pub const fn new(workflow: W) -> Self {
+        Self { workflow, last_point: None }
+    }
+
+    /// The compiler suspend-point ordinal of the most recent [`DoStep::Ask`], if paused.
+    #[inline]
+    pub const fn last_point(&self) -> Option<u32> {
+        self.last_point
+    }
+
+    #[inline]
+    pub const fn workflow(&self) -> &W {
+        &self.workflow
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> W {
+        self.workflow
+    }
+
+    #[inline]
+    fn map_step<R, Out>(mut self, step: DoStep<R, Out>) -> Turn<Self, R, Out, core::convert::Infallible> {
+        match step {
+            DoStep::Ask { request, point } => {
+                self.last_point = Some(point);
+                Turn::Ask { request, next: self }
+            }
+            DoStep::Done(out) => {
+                self.last_point = None;
+                Turn::Done(out)
+            }
+        }
+    }
+}
+
+impl<W, Ctx> Machine<Ctx> for CompiledMachine<W>
+where
+    W: DoWorkflow<Ctx>,
+{
+    type Req = W::Req;
+    type Out = W::Out;
+    type Err = core::convert::Infallible;
+
+    #[inline]
+    fn start(mut self, cx: &mut Ctx) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        let step = self.workflow.step(None, cx);
+        self.map_step(step)
+    }
+
+    #[inline]
+    fn resume(
+        mut self,
+        answer: <Self::Req as Request>::Answer<'_>,
+        cx: &mut Ctx,
+    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        let step = self.workflow.step(Some(answer), cx);
+        self.map_step(step)
+    }
+
+    #[inline]
+    fn on_cancel(
+        mut self,
+        stopped: Stopped,
+        cx: &mut Ctx,
+    ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+        match self.workflow.on_cancel(stopped, cx) {
+            CancelAction::Abandon => CancelAction::Abandon,
+            CancelAction::Cleanup(step) => CancelAction::Cleanup(self.map_step(step)),
+        }
+    }
+}
+
+/// Zero-boilerplate [`Machine`] adapter for any fallible compiled `.do` workflow
+/// (`W: DoWorkflow<Ctx, Out = Result<T, E>>`), mapping `Ok(v)` -> [`Turn::Done`] and
+/// `Err(e)` -> [`Turn::Fail`].
+#[derive(Debug)]
+pub struct CompiledResultMachine<W> {
+    workflow: W,
+    last_point: Option<u32>,
+}
+
+impl<W> CompiledResultMachine<W> {
+    #[inline]
+    pub const fn new(workflow: W) -> Self {
+        Self { workflow, last_point: None }
+    }
+
+    /// The compiler suspend-point ordinal of the most recent [`DoStep::Ask`], if paused.
+    #[inline]
+    pub const fn last_point(&self) -> Option<u32> {
+        self.last_point
+    }
+
+    #[inline]
+    pub const fn workflow(&self) -> &W {
+        &self.workflow
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> W {
+        self.workflow
+    }
+
+    #[inline]
+    fn map_step<R, T, E>(mut self, step: DoStep<R, Result<T, E>>) -> Turn<Self, R, T, E> {
+        match step {
+            DoStep::Ask { request, point } => {
+                self.last_point = Some(point);
+                Turn::Ask { request, next: self }
+            }
+            DoStep::Done(Ok(out)) => {
+                self.last_point = None;
+                Turn::Done(out)
+            }
+            DoStep::Done(Err(err)) => {
+                self.last_point = None;
+                Turn::Fail(err)
+            }
+        }
+    }
+}
+
+impl<W, T, E, Ctx> Machine<Ctx> for CompiledResultMachine<W>
+where
+    W: DoWorkflow<Ctx, Out = Result<T, E>>,
+{
+    type Req = W::Req;
+    type Out = T;
+    type Err = E;
+
+    #[inline]
+    fn start(mut self, cx: &mut Ctx) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        let step = self.workflow.step(None, cx);
+        self.map_step(step)
+    }
+
+    #[inline]
+    fn resume(
+        mut self,
+        answer: <Self::Req as Request>::Answer<'_>,
+        cx: &mut Ctx,
+    ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        let step = self.workflow.step(Some(answer), cx);
+        self.map_step(step)
+    }
+
+    #[inline]
+    fn on_cancel(
+        mut self,
+        stopped: Stopped,
+        cx: &mut Ctx,
+    ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+        match self.workflow.on_cancel(stopped, cx) {
+            CancelAction::Abandon => CancelAction::Abandon,
+            CancelAction::Cleanup(step) => CancelAction::Cleanup(self.map_step(step)),
+        }
+    }
+}
+
+/// [`DoWorkflow`] built directly from a movable zero-`Pin` state frame `S` and its compiled
+/// `step` and `on_cancel` entry functions, requiring no manual state enum or trait impl.
+pub struct FnDoWorkflow<S, R, Out, Ctx, StepF, CancelF> {
+    state: S,
+    step_fn: StepF,
+    cancel_fn: CancelF,
+    _marker: core::marker::PhantomData<fn(&mut Ctx) -> (R, Out)>,
+}
+
+impl<S, R, Out, Ctx, StepF, CancelF> FnDoWorkflow<S, R, Out, Ctx, StepF, CancelF> {
+    #[inline]
+    pub const fn new(state: S, step_fn: StepF, cancel_fn: CancelF) -> Self {
+        Self {
+            state,
+            step_fn,
+            cancel_fn,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub const fn state(&self) -> &S {
+        &self.state
+    }
+
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut S {
+        &mut self.state
+    }
+
+    #[inline]
+    pub fn into_state(self) -> S {
+        self.state
+    }
+}
+
+impl<S, R, Out, Ctx, StepF, CancelF> DoWorkflow<Ctx> for FnDoWorkflow<S, R, Out, Ctx, StepF, CancelF>
+where
+    R: Request,
+    StepF: for<'s> FnMut(&mut S, Option<R::Answer<'s>>, &mut Ctx) -> DoStep<R, Out>,
+    CancelF: FnMut(&mut S, Stopped, &mut Ctx) -> CancelAction<DoStep<R, Out>>,
+{
+    type Req = R;
+    type Out = Out;
+
+    #[inline]
+    fn step(
+        &mut self,
+        answer: Option<<Self::Req as Request>::Answer<'_>>,
+        cx: &mut Ctx,
+    ) -> DoStep<Self::Req, Self::Out> {
+        (self.step_fn)(&mut self.state, answer, cx)
+    }
+
+    #[inline]
+    fn on_cancel(
+        &mut self,
+        stopped: Stopped,
+        cx: &mut Ctx,
+    ) -> CancelAction<DoStep<Self::Req, Self::Out>> {
+        (self.cancel_fn)(&mut self.state, stopped, cx)
+    }
+}
+
+/// Drives an infallible compiled `.do` workflow (`W: DoWorkflow<Ctx>`) to completion over any
+/// [`Handler`] (`IoUring`, `Kqueue`, `DriverHandler`, `SimHandler`, `RecordHandler`, or
+/// [`Script`]) with zero manual state-enum boilerplate.
+pub fn drive_do<W, Ctx, H>(
+    handler: &mut H,
+    cx: &mut Ctx,
+    workflow: W,
+    opts: DriveOpts,
+) -> Result<W::Out, DriveError<core::convert::Infallible, H::Error>>
+where
+    W: DoWorkflow<Ctx>,
+    H: Handler<W::Req>,
+{
+    drive(handler, cx, CompiledMachine::new(workflow), opts)
+}
+
+/// Drives a fallible compiled `.do` workflow (`W: DoWorkflow<Ctx, Out = Result<T, E>>`) to
+/// completion over any [`Handler`], surfacing `Ok(T)` or `Err(DriveError::Machine(E))`.
+pub fn drive_do_result<W, T, E, Ctx, H>(
+    handler: &mut H,
+    cx: &mut Ctx,
+    workflow: W,
+    opts: DriveOpts,
+) -> Result<T, DriveError<E, H::Error>>
+where
+    W: DoWorkflow<Ctx, Out = Result<T, E>>,
+    H: Handler<W::Req>,
+{
+    drive(handler, cx, CompiledResultMachine::new(workflow), opts)
 }

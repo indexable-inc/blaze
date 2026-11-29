@@ -552,8 +552,8 @@ impl Bound {
 pub enum GenericParam {
     /// `'a: 'b + 'c`; `bounds` rows of [`Bound`].
     Lifetime { name: NameIdx, bounds: List },
-    /// `T: Bound = Default`.
-    Type { name: NameIdx, bounds: List, default: Option<TypeId> },
+    /// `#[attr] T: Bound = Default`; `attrs` rows of [`Attr`].
+    Type { name: NameIdx, bounds: List, default: Option<TypeId>, attrs: List },
     /// `const N: usize = 3`.
     Const { name: NameIdx, ty: TypeId, default: Option<ConstIdx> },
 }
@@ -563,9 +563,15 @@ impl GenericParam {
         let n = Node::of(ROW_GENERIC_PARAM);
         match self {
             GenericParam::Lifetime { name, bounds } => Node { a: name.0, b: bounds.start, c: bounds.len, ..n },
-            GenericParam::Type { name, bounds, default } => {
-                Node { a: name.0, b: bounds.start, c: bounds.len, d: opt(default.map(|t| t.0)), ..n.with(1) }
-            }
+            GenericParam::Type { name, bounds, default, attrs } => Node {
+                a: name.0,
+                b: bounds.start,
+                c: bounds.len,
+                d: opt(default.map(|t| t.0)),
+                e: attrs.start,
+                f: attrs.len,
+                ..n.with(1)
+            },
             GenericParam::Const { name, ty, default } => {
                 Node { a: name.0, b: ty.0, d: opt(default.map(|c| c.0)), ..n.with(2) }
             }
@@ -578,7 +584,12 @@ impl GenericParam {
         }
         Ok(match n.flags {
             0 => GenericParam::Lifetime { name: NameIdx(n.a), bounds: list(n.b, n.c) },
-            1 => GenericParam::Type { name: NameIdx(n.a), bounds: list(n.b, n.c), default: unopt(n.d).map(TypeId) },
+            1 => GenericParam::Type {
+                name: NameIdx(n.a),
+                bounds: list(n.b, n.c),
+                default: unopt(n.d).map(TypeId),
+                attrs: list(n.e, n.f),
+            },
             2 => GenericParam::Const { name: NameIdx(n.a), ty: TypeId(n.b), default: unopt(n.d).map(ConstIdx) },
             _ => return Err(bad("generic params", n.tag)),
         })

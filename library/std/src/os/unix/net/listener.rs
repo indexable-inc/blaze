@@ -73,9 +73,11 @@ impl UnixListener {
     /// ```
     #[stable(feature = "unix_socket", since = "1.10.0")]
     pub fn bind<P: AsRef<Path>>(path: P) -> io::Result<UnixListener> {
+        let path = path.as_ref();
+        crate::sys::provider::caps::check_net_unix(path, crate::sys::provider::caps::NetOp::Bind)?;
         unsafe {
             let inner = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM)?;
-            let (addr, len) = sockaddr_un(path.as_ref())?;
+            let (addr, len) = sockaddr_un(path)?;
             #[cfg(any(
                 target_os = "windows",
                 target_os = "redox",
@@ -138,6 +140,10 @@ impl UnixListener {
     /// ```
     #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
     pub fn bind_addr(socket_addr: &SocketAddr) -> io::Result<UnixListener> {
+        crate::sys::provider::caps::check_net_unix(
+            socket_addr.as_pathname().unwrap_or(Path::new("")),
+            crate::sys::provider::caps::NetOp::Bind,
+        )?;
         unsafe {
             let inner = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM)?;
             #[cfg(target_os = "linux")]
