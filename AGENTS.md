@@ -24,8 +24,7 @@ execution at the hardware's floor.
   as a unitless bar (`[████████░░]`).
 - **Responses:** Lead with the answer; stay high-level and precise (skip unasked
   paths/branches/IDs), build a clear mental model, and pair prose with true-to-scale color-coded
-  HTML time bars (writing vs. building vs. verifying, now vs. future). Play `afplay
-  /System/Library/Sounds/Glass.aiff` right after responding.
+  HTML time bars (writing vs. building vs. verifying, now vs. future).
 - **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` before Rust/Cargo work; log
   missing primitives/strictness wins in `agents/feature-requests.md`; use subagents by default; stop
   and ask for permissions if sandbox-blocked. Docs/skills:
