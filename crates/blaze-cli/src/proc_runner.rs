@@ -387,7 +387,12 @@ mod with_sandbox {
                 buf
             };
             let list = CrateList::open(&EMPTY_LIST_BYTES).expect("valid empty BZCL header");
-            let mut procs = ProcMacros::new(&self.runtime, &self.records, blaze_proc_macro::host::Limits::STANDARD);
+            let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+                runtime: &self.runtime,
+                store: &self.records,
+                limits: blaze_proc_macro::host::Limits::STANDARD,
+                comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+            });
             let mut keys = std::vec::Vec::new_in(Global);
             let mut crate_names = blaze_own::Vec::new_in(self.heap.shared());
             for (at, key, name, module) in entries {

@@ -2571,7 +2571,7 @@ mod shared_command_probes_dst {
         let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
             blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
         let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-            blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+            blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
         let ready = CProbeSetting::Ready(CScriptProbes {
             answerer,
             #[cfg(target_os = "linux")]
@@ -2669,7 +2669,7 @@ mod shared_command_probes_dst {
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(state)), shared);
             let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -2920,7 +2920,7 @@ mod shared_command_probes_dst {
             let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                 blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&drifted_state)), shared);
             let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
             CProbeSetting::Ready(CScriptProbes {
                 answerer,
                 #[cfg(target_os = "linux")]
@@ -3044,7 +3044,7 @@ mod shared_command_probes_dst {
                 let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                     blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
                 let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                    blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                    blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
                 Some(CProbeSetting::Ready(CScriptProbes {
                     answerer,
                     #[cfg(target_os = "linux")]
@@ -3454,7 +3454,7 @@ mod shared_command_probes_dst {
                 let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
                     blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&state)), shared);
                 let records: blaze_own::Arc<dyn CProbeStore, SharedAlloc<'static>> =
-                    blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+                    blaze_own::Arc::new_in(MemCProbeStore::new_in(shared), shared);
                 Some(CProbeSetting::Ready(CScriptProbes {
                     answerer,
                     #[cfg(target_os = "linux")]

@@ -1516,7 +1516,7 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
     let crate_names: &'static [&'static str] = names_vec.into_bump_slice();
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).expect("names record"), bump));
+        kept.names.push(aligned(&names_record::encode(blaze_own::Arena::of(bump), c).expect("names record"), bump));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).expect("items record"), bump));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -1642,14 +1642,13 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
         decls: "__rustc_proc_macro_decls_blaze__".to_owned(),
         dir: dir.clone(),
         compiled: dir.join("compiled"),
-        native_dylib: None,
     };
     let rt = Runtime::new(blaze_own::testing::heap()).expect("Runtime");
     let loaded = rt.load(&record).expect("load wasm64 proc-macro");
     let env = PackageEnv::set_only([("CARGO_PKG_VERSION".to_owned(), "9.8.7-e2e".to_owned())].into()).expect("PackageEnv");
     let pkg = Arc::new(Package::new(Files::Folder(pkg_dir), env).expect("Package"));
     let input = lex("", Edition::E2024, a).expect("lex");
-    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs") };
+    let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("src/lib.rs"), call_path: blaze_expand::CallPath::Written };
     let ran = rt
         .expand(&loaded, &record.macros[0], &call, Edition::E2024, pkg, Limits::STANDARD, a)
         .expect("real std proc-macro expands live with host CARGO_PKG_VERSION");

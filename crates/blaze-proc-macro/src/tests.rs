@@ -989,7 +989,7 @@ fn a_wasm64_module_importing_blaze_seed_loads_and_refuses_mutations() {
             msg
         })?;
         let input = lex("struct A;", EDITION, alloc).expect("the input lexes");
-        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
         runtime
             .expand(&loaded, &module.macros[0], &call, EDITION, package(pkg_dir, &[]), Limits::STANDARD, alloc)
             .map(drop)

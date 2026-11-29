@@ -1711,7 +1711,7 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let bump = blaze_own::testing::bump();
         let mut exports = blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g).expect("exports");
-        let names_sec = blaze_scope::names_record::encode(c, g).expect("names");
+        let names_sec = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), c).expect("names");
         let items_sec = blaze_scope::items_record::encode(c, g).expect("items");
         let split = blaze_scope::expansion_records::write(c, g).expect("expansions");
 

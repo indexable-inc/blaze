@@ -4189,7 +4189,7 @@ mod tests {
             ),
             #[cfg(target_os = "linux")]
             hermetic: None,
-            records: OwnArc::new_in(super::MemCProbeStore::default(), shared),
+            records: OwnArc::new_in(super::MemCProbeStore::new_in(shared), shared),
             sdk_dir: OwnArc::from_str_in("", shared),
             sdk_id: OwnArc::from_str_in("", shared),
             sdk_digest: [0; 32],
@@ -4267,7 +4267,7 @@ mod tests {
             let hermetic_probes = super::CScriptProbes {
                 answerer: OwnArc::new_in(super::SharedHermetic(blaze_own::Share::share(&hermetic_arc)), shared),
                 hermetic: Some(blaze_own::Share::share(&hermetic_arc)),
-                records: OwnArc::new_in(super::MemCProbeStore::default(), shared),
+                records: OwnArc::new_in(super::MemCProbeStore::new_in(shared), shared),
                 sdk_dir: OwnArc::from_str_in("", shared),
                 sdk_id: OwnArc::from_str_in("", shared),
                 sdk_digest: [0; 32],
