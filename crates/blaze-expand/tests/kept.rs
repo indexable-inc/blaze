@@ -266,7 +266,7 @@ fn cfg_version_read_is_recorded_and_invalidated_on_toggle() {
     assert_eq!(exp_on.reads.askable(), Ok(()));
 
     // Round-trip through kept entry bytes and check `hold` against both enabled and disabled hosts.
-    let bytes = write_entry(&Asked::new_in(alloc), &exp_on, &same_maps(), alloc).expect("entry writes");
+    let bytes = write_entry(blaze_own::testing::arena(), &Asked::new_in(alloc), &exp_on, &same_maps()).expect("entry writes");
     let aligned = Aligned::copy_from(&bytes);
     let entry = KeptEntry::open(&aligned).expect("entry opens");
     let reopened = entry.expansion(alloc).expect("expansion reads back");
