@@ -660,14 +660,14 @@ impl Plan<'_> {
         let mut external_cfg_guard = ExternalCfgGuard(None);
         let mut linux_override: Option<(PathBuf, String)> = None;
         if let (Some(native), Some(resolved)) = (native, linux_sysroot.as_ref()) {
-            let cfg_dir = if ws.to_string_lossy().bytes().any(|b| b.is_ascii_whitespace()) {
-                let tmp = PathBuf::from(format!("/tmp/blaze-pm-cfg-{}-{}", std::process::id(), &key[..16]));
-                std::fs::create_dir_all(&tmp).map_err(io(&tmp))?;
-                external_cfg_guard.0 = Some(tmp.clone());
-                tmp
-            } else {
-                ws.clone()
-            };
+            // ALWAYS stage `clang.cfg` (and any `ld.lld` symlink) in a dedicated directory OUTSIDE
+            // writable `ws` (mounted `--ro-bind` in `bwrap`), never inside `ws` so untrusted
+            // dependency build scripts or proc macros inheriting `CCC_OVERRIDE_OPTIONS` cannot
+            // overwrite `clang.cfg` to inject compiler or linker flags.
+            let cfg_dir = linux_clang_cfg_ro_dir(&self.work, &key);
+            let _ = std::fs::remove_dir_all(&cfg_dir);
+            std::fs::create_dir_all(&cfg_dir).map_err(io(&cfg_dir))?;
+            external_cfg_guard.0 = Some(cfg_dir.clone());
             let shelf_ld = native.clang.join("bin/ld.lld");
             let ld_lld = if shelf_ld.exists() {
                 shelf_ld
@@ -751,9 +751,7 @@ impl Plan<'_> {
                             reads.push(PathBuf::from(extra.as_str()));
                         }
                     }
-                    if let Some((cfg_dir, _)) = linux_override.as_ref()
-                        && cfg_dir != &ws
-                    {
+                    if let Some((cfg_dir, _)) = linux_override.as_ref() {
                         reads.push(cfg_dir.clone());
                     }
                     let executables: Vec<PathBuf> = [
@@ -1125,8 +1123,21 @@ fn parse_elf64_deps(path: &Path) -> (Option<PathBuf>, Vec<String>, Vec<PathBuf>)
     (interp, needed, rpaths)
 }
 
+/// Returns a dedicated, whitespace-free staging directory for Linux `clang.cfg` (and optional
+/// `ld.lld` symlink) strictly outside the writable build-script workspace (`ws`), mounted
+/// `--ro-bind` in `bwrap` so confined scripts can read `clang.cfg` but never overwrite it.
+fn linux_clang_cfg_ro_dir(work: &Path, key: &str) -> PathBuf {
+    let short = key.get(..16).unwrap_or(key);
+    let cand = work.join("cfg-ro").join(format!("{}-{short}", std::process::id()));
+    if cand.to_string_lossy().bytes().any(|b| b.is_ascii_whitespace()) {
+        PathBuf::from(format!("/tmp/blaze-pm-cfg-{}-{short}", std::process::id()))
+    } else {
+        cand
+    }
+}
+
 /// Collects the bounded transitive ELF runtime shared-library read paths needed by `executables`
-/// inside a `--tmpfs /` Linux `bwrap` sandbox (without binding `/` or `$HOME`).
+/// inside a `--tmpfs /` Linux `bwrap` sandbox (without binding `/`, `$HOME`, or whole RPATH dirs).
 fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
     const MAX_FILES: usize = 256;
     const FHS_DIRS: &[&str] = &[
@@ -1139,20 +1150,39 @@ fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
         "/lib",
         "/usr/lib",
     ];
-    let mut queue: Vec<PathBuf> = executables.iter().map(|p| (*p).to_path_buf()).collect();
+    let mut queue: Vec<(PathBuf, Vec<PathBuf>)> = executables.iter().map(|p| ((*p).to_path_buf(), Vec::new())).collect();
     let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut grants: Vec<PathBuf> = Vec::new();
-    let mut push_grant = |p: &Path| {
-        if p.exists() {
-            grants.push(p.to_path_buf());
-            if let Ok(real) = std::fs::canonicalize(p)
-                && real != p
-            {
-                grants.push(real);
+    let mut push_file_grant = |p: &Path| {
+        if !p.is_file() {
+            return;
+        }
+        grants.push(p.to_path_buf());
+        // Walk symlink chain step-by-step (bounded) so every symlink hop and final `.so` file is
+        // individually `--ro-bind`-mounted without ever binding the containing directory.
+        let mut cur = p.to_path_buf();
+        for _ in 0..16 {
+            let Ok(target) = std::fs::read_link(&cur) else {
+                break;
+            };
+            let next = if target.is_absolute() {
+                target
+            } else {
+                cur.parent().map_or(target.clone(), |dir| dir.join(&target))
+            };
+            if next.is_file() {
+                grants.push(next.clone());
             }
+            cur = next;
+        }
+        if let Ok(real) = std::fs::canonicalize(p)
+            && real.is_file()
+            && real != p
+        {
+            grants.push(real);
         }
     };
-    while let Some(cur) = queue.pop() {
+    while let Some((cur, inherited_rpaths)) = queue.pop() {
         if visited.len() >= MAX_FILES {
             break;
         }
@@ -1162,30 +1192,33 @@ fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
         }
         let (interp, needed, rpaths) = parse_elf64_deps(&key);
         if let Some(loader) = interp {
-            push_grant(&loader);
-            queue.push(loader);
+            push_file_grant(&loader);
+            queue.push((loader, Vec::new()));
         }
-        for rp in &rpaths {
-            if rp.is_dir() {
-                push_grant(rp);
+        // Never bind whole `DT_RPATH` / `DT_RUNPATH` directories! Use them ONLY to resolve each
+        // binary's transitive `DT_NEEDED` shared libraries and bind those resolved `.so` files.
+        let mut search_dirs: Vec<PathBuf> = rpaths;
+        for rp in inherited_rpaths {
+            if !search_dirs.contains(&rp) {
+                search_dirs.push(rp);
             }
         }
         for soname in needed {
-            let found = rpaths
+            let found = search_dirs
                 .iter()
                 .map(|dir| dir.join(&soname))
                 .chain(FHS_DIRS.iter().map(|dir| Path::new(dir).join(&soname)))
-                .find(|cand| cand.exists());
+                .find(|cand| cand.is_file());
             if let Some(lib_path) = found {
-                push_grant(&lib_path);
-                queue.push(lib_path);
+                push_file_grant(&lib_path);
+                queue.push((lib_path, search_dirs.clone()));
             }
         }
     }
     for sys_file in ["/etc/ld.so.cache", "/etc/ssl/openssl.cnf"] {
         let p = Path::new(sys_file);
-        if p.exists() {
-            push_grant(p);
+        if p.is_file() {
+            push_file_grant(p);
         }
     }
     grants
@@ -1270,7 +1303,7 @@ fn native_sandboxed_linux(argv: Vec<OsString>, spec: &LinuxSandboxSpec<'_>, path
 mod host_tests {
     use std::path::Path;
 
-    use super::{HOST, LinuxSandboxSpec, Native, build_linux_bwrap_args, cargo_target_linker_env};
+    use super::{HOST, LinuxSandboxSpec, Native, build_linux_bwrap_args, cargo_target_linker_env, linux_clang_cfg_ro_dir};
 
     #[test]
     fn host_triple_and_linker_env_match_running_platform() {
@@ -1391,6 +1424,118 @@ mod host_tests {
         }
         assert!(args.windows(3).any(|w| w == ["--ro-bind", vendor.to_str().unwrap(), vendor.to_str().unwrap()]));
         assert!(args.windows(3).any(|w| w == ["--bind", target.to_str().unwrap(), target.to_str().unwrap()]));
+    }
+
+    /// Minimal valid ELF64 LE binary with `PT_LOAD` + `PT_DYNAMIC` declaring `DT_NEEDED` and `DT_RUNPATH`.
+    fn fake_elf64_with_runpath(soname: &str, runpath: &str) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let needed_off = strtab.len() as u64;
+        strtab.extend_from_slice(soname.as_bytes());
+        strtab.push(0);
+        let runpath_off = strtab.len() as u64;
+        strtab.extend_from_slice(runpath.as_bytes());
+        strtab.push(0);
+
+        const PH_OFF: u64 = 64;
+        const PH_ENTSIZE: u16 = 56;
+        const PH_NUM: u16 = 2;
+        const DYN_OFF: u64 = PH_OFF + (PH_ENTSIZE as u64) * (PH_NUM as u64); // 176
+        const DYN_SIZE: u64 = 4 * 16; // 64
+        const STRTAB_OFF: u64 = DYN_OFF + DYN_SIZE; // 240
+        let total = (STRTAB_OFF as usize) + strtab.len();
+
+        let mut buf = vec![0u8; total];
+        // ELF64 header
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[32..40].copy_from_slice(&PH_OFF.to_le_bytes());
+        buf[54..56].copy_from_slice(&PH_ENTSIZE.to_le_bytes());
+        buf[56..58].copy_from_slice(&PH_NUM.to_le_bytes());
+
+        // Phdr 0: PT_LOAD covering [0..total] at vaddr 0
+        let p0 = PH_OFF as usize;
+        buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        buf[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+        buf[p0 + 32..p0 + 40].copy_from_slice(&(total as u64).to_le_bytes()); // p_filesz
+
+        // Phdr 1: PT_DYNAMIC
+        let p1 = (PH_OFF as usize) + (PH_ENTSIZE as usize);
+        buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        buf[p1 + 8..p1 + 16].copy_from_slice(&DYN_OFF.to_le_bytes());
+        buf[p1 + 32..p1 + 40].copy_from_slice(&DYN_SIZE.to_le_bytes());
+
+        // Dynamic entries: DT_STRTAB(5), DT_NEEDED(1), DT_RUNPATH(29), DT_NULL(0)
+        let mut d = DYN_OFF as usize;
+        for (tag, val) in [(5u64, STRTAB_OFF), (1u64, needed_off), (29u64, runpath_off), (0u64, 0u64)] {
+            buf[d..d + 8].copy_from_slice(&tag.to_le_bytes());
+            buf[d + 8..d + 16].copy_from_slice(&val.to_le_bytes());
+            d += 16;
+        }
+        buf[STRTAB_OFF as usize..].copy_from_slice(&strtab);
+        buf
+    }
+
+    #[test]
+    fn linux_bwrap_binds_only_resolved_elf_libs_and_mounts_clang_cfg_read_only_outside_ws() {
+        let root = std::env::temp_dir().join(format!("blaze-pm-r10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib_dir = root.join("rpath-libs");
+        let work = root.join("work");
+        let ws = work.join("bs-ws/demo");
+        let target = work.join("bs-target");
+        for dir in [&lib_dir, &ws, &target] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        let needed_so = lib_dir.join("libneeded.so.1");
+        let sibling_so = lib_dir.join("libunrelated-secret.so");
+        std::fs::write(&needed_so, b"not-an-elf-needed").expect("needed so");
+        std::fs::write(&sibling_so, b"secret-sibling").expect("sibling so");
+        let bin = root.join("tool-bin");
+        let elf = fake_elf64_with_runpath("libneeded.so.1", lib_dir.to_str().expect("utf8"));
+        std::fs::write(&bin, elf).expect("write fake elf");
+
+        // 1. Staged `clang.cfg` dir MUST live strictly outside writable `ws` and contain no spaces.
+        let cfg_dir = linux_clang_cfg_ro_dir(&work, "0123456789abcdef0123456789abcdef");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg_dir");
+        std::fs::write(cfg_dir.join("clang.cfg"), b"-v\n").expect("clang.cfg");
+        assert!(!cfg_dir.starts_with(&ws), "clang.cfg dir must NEVER be inside writable ws: {cfg_dir:?}");
+        assert!(!cfg_dir.to_string_lossy().bytes().any(|b| b.is_ascii_whitespace()));
+
+        // Control: work path with whitespace falls back to a whitespace-free `/tmp/...` ro dir.
+        let cfg_ws_spaces = linux_clang_cfg_ro_dir(Path::new("/tmp/work with spaces"), "0123456789abcdef");
+        assert!(!cfg_ws_spaces.to_string_lossy().bytes().any(|b| b.is_ascii_whitespace()));
+
+        let args: Vec<String> = build_linux_bwrap_args(
+            Path::new("/usr/bin/bwrap"),
+            vec!["cargo".into(), "build".into()],
+            &LinuxSandboxSpec {
+                reads: &[cfg_dir.as_path()],
+                writes: &[ws.as_path(), target.as_path()],
+                executables: &[bin.as_path()],
+            },
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+        let needed_s = needed_so.to_str().expect("utf8");
+        let sibling_s = sibling_so.to_str().expect("utf8");
+        let lib_dir_s = lib_dir.to_str().expect("utf8");
+        let cfg_dir_s = cfg_dir.to_str().expect("utf8");
+
+        // 2. ELF runtime binding MUST bind ONLY `libneeded.so.1`, NEVER whole `rpath-libs/` or `libunrelated-secret.so`.
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", needed_s, needed_s]), "resolved DT_NEEDED lib must be bound: {args:?}");
+        assert!(!args.windows(3).any(|w| w == ["--ro-bind", lib_dir_s, lib_dir_s]), "whole DT_RUNPATH dir must NEVER be bound: {args:?}");
+        assert!(!args.iter().any(|a| a == sibling_s), "unrelated sibling in DT_RUNPATH dir must NEVER be bound: {args:?}");
+
+        // 3. `clang.cfg` staging dir MUST be mounted `--ro-bind` and NEVER `--bind` (writable).
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", cfg_dir_s, cfg_dir_s]), "cfg_dir must be --ro-bind: {args:?}");
+        assert!(!args.windows(3).any(|w| w == ["--bind", cfg_dir_s, cfg_dir_s]), "cfg_dir must NEVER be writable --bind: {args:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
