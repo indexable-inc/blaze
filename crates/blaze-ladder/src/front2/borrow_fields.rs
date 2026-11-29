@@ -3422,6 +3422,9 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             /// concrete origin base of its `Self` type in the outer ADT.
             ProjMapped(tc::ItemKey, tc::Name, AVec<'a, tc::PTy>, tc::PTy, AVec<'a, Option<u32>>, tc::PTy, Option<u32>),
             TypeOutlives(tc::PTy, Option<blaze_flow_lower::CopyOutlives>),
+            /// `T: 'r` where `T` is a nested impl type parameter discovered recursively by
+            /// `map_self_col_slots` at concrete origin range `base..base + npos` in the outer ADT.
+            TypeOutlivesNested(tc::PTy, u32, u32, u32),
             RegionOutlives(blaze_flow_lower::CopyOutlives),
             OutlivesUnproven,
             Unknown,
@@ -3592,6 +3595,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                             continue;
                         }
                         let mut copy_ob: Option<blaze_flow_lower::CopyOutlives> = None;
+                        let mut nested_ob: Option<(u32, u32, u32)> = None;
                         if let Some((req_opt, param_of, lt_map, adt_lts)) = &adt_req {
                             let mapped_reg = match region {
                                 Region::Static => Some(Region::Static),
@@ -3603,34 +3607,47 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                                 Region::Param(j) => j < *adt_lts,
                                 Region::Late { .. } => false,
                             };
-                            if let (Ok(tc::PNode::Param(p)), Some(ar)) = (stys.node(ty), mapped_reg)
-                                && let Some(j) = param_of.iter().position(|&q| q == Some(p))
-                                && let Ok(j32) = u32::try_from(j)
-                            {
-                                if in_adt_lts(ar)
-                                    && req_opt.is_some_and(|req| {
-                                        param_of.iter().enumerate().any(|(ix, &q)| {
-                                            q == Some(p)
-                                                && u32::try_from(ix).ok().is_some_and(|ix32| req.params.contains(&(ix32, ar)))
-                                        })
-                                    })
+                            if let (Ok(tc::PNode::Param(p)), Some(ar)) = (stys.node(ty), mapped_reg) {
+                                let r_idx = match ar {
+                                    Region::Static => Some(u32::MAX),
+                                    Region::Param(k) => Some(k),
+                                    Region::Late { .. } => None,
+                                };
+                                if let Some(j) = param_of.iter().position(|&q| q == Some(p))
+                                    && let Ok(j32) = u32::try_from(j)
                                 {
-                                    continue;
-                                }
-                                if can_emit_copy_ob {
-                                    let r_idx = match ar {
-                                        Region::Static => Some(u32::MAX),
-                                        Region::Param(k) => Some(k),
-                                        Region::Late { .. } => None,
-                                    };
-                                    if let Some(ri) = r_idx {
+                                    if in_adt_lts(ar)
+                                        && req_opt.is_some_and(|req| {
+                                            param_of.iter().enumerate().any(|(ix, &q)| {
+                                                q == Some(p)
+                                                    && u32::try_from(ix).ok().is_some_and(|ix32| req.params.contains(&(ix32, ar)))
+                                            })
+                                        })
+                                    {
+                                        continue;
+                                    }
+                                    if can_emit_copy_ob
+                                        && let Some(ri) = r_idx
+                                    {
                                         copy_ob = Some(blaze_flow_lower::CopyOutlives::Arg { arg: j32, region: ri });
                                     }
+                                } else if can_emit_copy_ob
+                                    && let Some(ri) = r_idx
+                                    && let Ok(pi) = usize::try_from(p)
+                                    && let Some((base, npos)) = param_slot_base.get(pi).copied().flatten()
+                                {
+                                    nested_ob = Some((base, npos, ri));
                                 }
                             }
                         }
                         match self.copy_from_table(stys, ty, Some(subst), 0, budget) {
-                            Some(inst_ty) => clauses.push(InstClause::TypeOutlives(inst_ty, copy_ob)),
+                            Some(inst_ty) => {
+                                if let Some((base, npos, ri)) = nested_ob {
+                                    clauses.push(InstClause::TypeOutlivesNested(inst_ty, base, npos, ri));
+                                } else {
+                                    clauses.push(InstClause::TypeOutlives(inst_ty, copy_ob));
+                                }
+                            }
                             None => clauses.push(if adt_req.is_some() { InstClause::OutlivesUnproven } else { InstClause::Unknown }),
                         }
                     }
@@ -3879,6 +3896,22 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                         if let Some(ob) = *copy_ob {
                             if extra_outlives.scan_for(&ob).is_none() {
                                 extra_outlives.push(ob);
+                            }
+                        } else if self.adt_facts.is_some() {
+                            any_outlives_unproven = true;
+                        } else {
+                            any_unknown = true;
+                        }
+                    }
+                }
+                InstClause::TypeOutlivesNested(inst_ty, base, npos, region) => {
+                    if !self.is_trivially_static(r, langs, *inst_ty, 0, budget) {
+                        let mut nested_obs: AVec<'a, blaze_flow_lower::CopyOutlives> = AVec::new_in(self.alloc);
+                        if self.collect_nested_outlives(r, langs, *inst_ty, *base, *npos, *region, &mut nested_obs, budget) {
+                            for &ob in nested_obs.iter() {
+                                if extra_outlives.scan_for(&ob).is_none() {
+                                    extra_outlives.push(ob);
+                                }
                             }
                         } else if self.adt_facts.is_some() {
                             any_outlives_unproven = true;
@@ -4248,6 +4281,102 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         } else {
             Truth::True
         }
+    }
+
+    /// Emits exact `CopyOutlives::Region` (for concrete lifetime slots `base..base + npos`) and
+    /// `CopyOutlives::Param` (for enclosing owner type parameters) obligations proving `ty: region`
+    /// for a nested impl type parameter discovered by `map_self_col_slots`. Returns `false` if
+    /// `ty` contains an unsupported node (e.g. `Alias`, `Opaque`, `FnPtr`, `Dynamic`) or slot
+    /// count mismatch so callers stay conservatively `OutlivesUnproven`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_nested_outlives<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        base: u32,
+        npos: u32,
+        region: u32,
+        out: &mut AVec<'a, blaze_flow_lower::CopyOutlives>,
+        budget: &mut u32,
+    ) -> bool {
+        let mut cur_slot = base;
+        let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+        stack.push(ty);
+        let mut steps = 0u32;
+        while let Some(cur) = stack.pop() {
+            steps += 1;
+            if steps > MOST_INST_NORM_DEPTH || *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let Ok(node) = self.tys.view().node(cur) else {
+                return false;
+            };
+            match node {
+                tc::PNode::Bool
+                | tc::PNode::Char
+                | tc::PNode::Int(_)
+                | tc::PNode::Uint(_)
+                | tc::PNode::Float(_)
+                | tc::PNode::Str
+                | tc::PNode::Never
+                | tc::PNode::ConstValue { .. }
+                | tc::PNode::ConstParam(_)
+                | tc::PNode::Foreign(_) => {}
+                tc::PNode::Param(owner_u) => {
+                    let ob = blaze_flow_lower::CopyOutlives::Param { param: owner_u, region };
+                    if out.scan_for(&ob).is_none() {
+                        out.push(ob);
+                    }
+                }
+                tc::PNode::Ref(_, inner) => {
+                    if cur_slot != region {
+                        let ob = blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region };
+                        if out.scan_for(&ob).is_none() {
+                            out.push(ob);
+                        }
+                    }
+                    let Some(next) = cur_slot.checked_add(1) else { return false };
+                    cur_slot = next;
+                    stack.push(inner);
+                }
+                tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
+                    stack.push(inner);
+                }
+                tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+                    let Some(elems) = self.copy_own_list(l) else { return false };
+                    for &el in elems.iter().rev() {
+                        stack.push(el);
+                    }
+                }
+                tc::PNode::Adt(adt, l) => {
+                    let info = self.adt_info(r, langs, adt);
+                    if !info.made {
+                        return false;
+                    }
+                    let Some(lts) = r.store.adts.get(&adt).map(|row| row.lifetimes) else {
+                        return false;
+                    };
+                    for _ in 0..lts {
+                        if cur_slot != region {
+                            let ob = blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region };
+                            if out.scan_for(&ob).is_none() {
+                                out.push(ob);
+                            }
+                        }
+                        let Some(next) = cur_slot.checked_add(1) else { return false };
+                        cur_slot = next;
+                    }
+                    let Some(args) = self.copy_own_list(l) else { return false };
+                    for &a in args.iter().rev() {
+                        stack.push(a);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        base.checked_add(npos) == Some(cur_slot)
     }
 
     /// Whether `ty` in `self.tys` is provably `'static` (contains no references, no lifetime-bearing

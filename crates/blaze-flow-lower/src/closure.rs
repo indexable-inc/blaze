@@ -2669,65 +2669,82 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         }
     }
 
-    /// Whether a deferred `Expr::Closure` or `Expr::AsyncBlock` expression `deferred_expr` may
-    /// execute (invoked, polled, or escaped to unknown code). Returns `false` only when the
-    /// deferred value is directly discarded/dropped or bound to a simple local whose every use in
-    /// the body is discarded or passed to a parametric sink like `drop`.
-    fn deferred_body_may_execute(&self, deferred_expr: ExprId) -> bool {
+    /// If `expr` (possibly parenthesized, with no adjustments on any step) is the direct
+    /// initializer of a simple `let alias = expr;` binding in an enclosing block, returns `alias`.
+    fn deferred_expr_bound_local(&self, expr: ExprId) -> Option<PatId> {
         use blaze_typeck::{Pat, Stmt};
-        if self.deferred_use_never_executes(deferred_expr) {
-            return false;
-        }
-        let (lo, hi) = self.adjust_rows(deferred_expr);
+        let (lo, hi) = self.adjust_rows(expr);
         if lo != hi {
-            return true;
+            return None;
         }
-        let mut top = deferred_expr;
+        let mut top = expr;
         let max_steps = self.body.exprs.len().saturating_add(1);
         for _ in 0..max_steps {
-            let Some(p) = self.direct_expr_parent(top) else { return true };
+            let p = self.direct_expr_parent(top)?;
             if matches!(self.body.exprs.get(p.ix()), Some(&Expr::Paren(_))) {
+                let (plo, phi) = self.adjust_rows(p);
+                if plo != phi {
+                    return None;
+                }
                 top = p;
             } else {
                 break;
             }
         }
-        if top != deferred_expr {
-            let (tlo, thi) = self.adjust_rows(top);
-            if tlo != thi {
-                return true;
-            }
-        }
-        let Some(parent) = self.direct_expr_parent(top) else {
-            return true;
-        };
-        let Some(&Expr::Block { stmts, tail, .. }) = self.body.exprs.get(parent.ix()) else {
-            return true;
+        let parent = self.direct_expr_parent(top)?;
+        let &Expr::Block { stmts, tail, .. } = self.body.exprs.get(parent.ix())? else {
+            return None;
         };
         if tail == Some(top) {
-            return true;
+            return None;
         }
-        let Some(ss) = self.body.stmt_lists.get(stmts.range()) else {
-            return true;
-        };
-        let mut bound_pat: Option<PatId> = None;
+        let ss = self.body.stmt_lists.get(stmts.range())?;
         for &s in ss {
             if let Some(&Stmt::Let { pat, init: Some(i), else_: None, .. }) = self.body.stmts.get(s.ix())
                 && i == top
             {
-                if matches!(self.body.pats.get(pat.ix()), Some(Pat::Bind { .. })) {
-                    bound_pat = Some(pat);
-                }
-                break;
+                return matches!(self.body.pats.get(pat.ix()), Some(Pat::Bind { .. })).then_some(pat);
             }
         }
-        let Some(alias_pat) = bound_pat else {
+        None
+    }
+
+    /// Whether a deferred `Expr::Closure` or `Expr::AsyncBlock` expression `deferred_expr` may
+    /// execute (invoked, polled, or escaped to unknown code). Returns `false` only when the
+    /// deferred value is directly discarded/dropped or bound through zero or more simple
+    /// `let alias = prev;` move aliases whose every terminal use in the body is discarded or
+    /// passed directly to a parametric sink like `drop`.
+    fn deferred_body_may_execute(&self, deferred_expr: ExprId) -> bool {
+        if self.deferred_use_never_executes(deferred_expr) {
+            return false;
+        }
+        let Some(first_pat) = self.deferred_expr_bound_local(deferred_expr) else {
             return true;
         };
-        for (ix, ex) in self.body.exprs.iter().enumerate() {
-            if matches!(*ex, Expr::Local(q) if q == alias_pat) {
-                let use_e = ExprId(to_u32(ix));
-                if !self.deferred_use_never_executes(use_e) {
+        let mut worklist: Vec<PatId, A> = Vec::new_in(self.alloc);
+        let mut visited: Vec<PatId, A> = Vec::new_in(self.alloc);
+        worklist.push(first_pat);
+        visited.push(first_pat);
+        let max_locals = self.body.pats.len().saturating_add(1);
+        let mut steps = 0usize;
+        while let Some(alias_pat) = worklist.pop() {
+            steps += 1;
+            if steps > max_locals {
+                return true;
+            }
+            for (ix, ex) in self.body.exprs.iter().enumerate() {
+                if matches!(*ex, Expr::Local(q) if q == alias_pat) {
+                    let use_e = ExprId(to_u32(ix));
+                    if self.deferred_use_never_executes(use_e) {
+                        continue;
+                    }
+                    if let Some(next_pat) = self.deferred_expr_bound_local(use_e) {
+                        if visited.scan_for(&next_pat).is_none() {
+                            visited.push(next_pat);
+                            worklist.push(next_pat);
+                        }
+                        continue;
+                    }
                     return true;
                 }
             }

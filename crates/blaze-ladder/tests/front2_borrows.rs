@@ -1638,6 +1638,67 @@ fn dyn_expect_deferred_closure_passed_to_caller_err(
     r.push(Box::new(move |link| link.downcast()));
 }
 
+// Round 11 regressions:
+// 1. Nested type parameters in `TypeOutlives` clauses (`impl<'a, T: 'a> Copy for VecOutlivesTok<'a, Vec<T>>`).
+struct VecOutlivesTok<'a, A>(PhantomData<&'a ()>, PhantomData<A>);
+impl<'a, T: 'a> Copy for VecOutlivesTok<'a, Vec<T>> {}
+impl<'a, T: 'a> Clone for VecOutlivesTok<'a, Vec<T>> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+fn copy_nested_vec_type_outlives_ok<'a>(p: VecOutlivesTok<'a, Vec<&'a u8>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_nested_vec_type_outlives_param_ok<'a, T: 'a>(p: VecOutlivesTok<'a, Vec<T>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_nested_vec_type_outlives_short_err<'short>(p: VecOutlivesTok<'static, Vec<&'short u8>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+fn copy_nested_vec_type_outlives_param_missing_err<'a, T>(p: VecOutlivesTok<'a, Vec<T>>) {
+    let a = p;
+    let b = p;
+    let _ = (a, b);
+}
+
+// 2. Discarded move aliases of deferred closures (`let alias = overwrite; drop(alias);`) vs invoked aliases (`alias()`).
+fn dyn_expect_deferred_closure_alias_dropped_ok(
+    static_r: Vec<Reader>,
+    non_static: Vec<Box<dyn Fn(&(dyn MyErr + '_)) -> bool + Send + Sync>>,
+) {
+    let mut r = static_r;
+    let overwrite = || {
+        r = non_static;
+    };
+    let alias = overwrite;
+    drop(alias);
+    r.push(Box::new(move |link| link.downcast()));
+}
+
+fn dyn_expect_deferred_closure_alias_called_err(
+    static_r: Vec<Reader>,
+    non_static: Vec<Box<dyn Fn(&(dyn MyErr + '_)) -> bool + Send + Sync>>,
+) {
+    let mut r = static_r;
+    let mut overwrite = || {
+        r = non_static;
+    };
+    let mut alias = overwrite;
+    alias();
+    r.push(Box::new(move |link| link.downcast()));
+}
+
 fn main() {}
 "#;
 
@@ -1697,6 +1758,7 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "dyn_expect_loop_break_ok",
         "dyn_expect_labeled_loop_break_ok",
         "dyn_expect_deferred_closure_dropped_ok",
+        "dyn_expect_deferred_closure_alias_dropped_ok",
         "fn_ptr_expect_deep_parens_ok",
         "copy_proj_shared_ok",
         "copy_proj_generic_tuple_shared_ok",
@@ -1705,6 +1767,8 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "copy_comment_default_impl_ok",
         "copy_constrained_vec_self_ok",
         "copy_constrained_vec_self_owner_ok",
+        "copy_nested_vec_type_outlives_ok",
+        "copy_nested_vec_type_outlives_param_ok",
         "copy_outlives_static_scalar_ok",
         "copy_outlives_static_ref_ok",
         "copy_outlives_free_fn_bound_ok",
@@ -1758,6 +1822,7 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "dyn_expect_mut_ref_alias_assign_err",
         "dyn_expect_deferred_closure_called_err",
         "dyn_expect_deferred_closure_passed_to_caller_err",
+        "dyn_expect_deferred_closure_alias_called_err",
     ] {
         let body = find(err_fn);
         let (types, v) = world.check_borrows(body, heap.alloc());
@@ -1817,6 +1882,8 @@ fn dyn_closure_expectation_and_conditional_copy_projection() {
         "copy_proj_subst_param_diff_err",
         "copy_proj_subst_static_short_err",
         "copy_constrained_vec_self_mismatch_err",
+        "copy_nested_vec_type_outlives_short_err",
+        "copy_nested_vec_type_outlives_param_missing_err",
         "copy_outlives_fn_ptr_free_short_err",
         "copy_outlives_fn_ptr_short_in_closure_err",
         "copy_outlives_fn_ptr_param_err",

@@ -604,6 +604,9 @@ pub enum CopyOutlives {
     /// ADT lifetime slot `slot` must equal the enclosing owner's region `owner_region` (`u32::MAX`
     /// for `'static`, else `Region::Param(owner_region)`).
     SlotEqOwner { slot: u32, owner_region: u32 },
+    /// Enclosing owner type parameter `param` must outlive ADT lifetime slot `region` (`u32::MAX`
+    /// for `'static`).
+    Param { param: u32, region: u32 },
 }
 
 /// Instantiated `Copy` answer for [`Facts::inst_is_copy`].
@@ -4217,6 +4220,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     };
                     let oo = self.universal(owner_r);
                     if !(self.origin_outlives_known(os, oo) && self.origin_outlives_known(oo, os)) {
+                        return Ok(false);
+                    }
+                }
+                CopyOutlives::Param { param, region } => {
+                    let Some(os) = region_orig(self, region) else {
+                        return Ok(false);
+                    };
+                    let pu = self.param_origin(param);
+                    if !self.origin_outlives_known(pu, os) {
                         return Ok(false);
                     }
                 }
@@ -8213,6 +8225,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                         }
                                         CopyOutlives::SlotEqOwner { owner_region, .. } => {
                                             if owner_region != u32::MAX {
+                                                return Ok(false);
+                                            }
+                                        }
+                                        CopyOutlives::Param { param, .. } => {
+                                            let pu = self.param_origin(param);
+                                            if !self.origin_outlives_known(pu, st) {
                                                 return Ok(false);
                                             }
                                         }
