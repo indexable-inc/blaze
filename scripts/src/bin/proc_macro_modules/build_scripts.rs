@@ -1023,21 +1023,32 @@ fn read_cstr(bytes: &[u8], off: usize) -> Option<&str> {
     core::str::from_utf8(tail.get(..end)?).ok()
 }
 
-/// Parses ELF64 little-endian `PT_INTERP`, `DT_NEEDED`, and `DT_RPATH`/`DT_RUNPATH` entries from
-/// `path` so the Linux `bwrap` sandbox mounts ONLY the exact runtime shared-library closure of
-/// `cargo`, `rustc`, `clang`, and `lld` (never `/` or `$HOME`).
-fn parse_elf64_deps(path: &Path) -> (Option<PathBuf>, Vec<String>, Vec<PathBuf>) {
+/// Parsed ELF64 dynamic-linking metadata: interpreter (`PT_INTERP`), direct `DT_NEEDED` sonames,
+/// legacy `DT_RPATH` directories (inherited by transitive deps when `DT_RUNPATH` is absent), and
+/// `DT_RUNPATH` directories (applied ONLY to direct `DT_NEEDED`, never inherited).
+struct Elf64Deps {
+    interp: Option<PathBuf>,
+    needed: Vec<String>,
+    rpaths: Vec<PathBuf>,
+    runpaths: Vec<PathBuf>,
+}
+
+/// Parses ELF64 little-endian `PT_INTERP`, `DT_NEEDED`, `DT_RPATH`, and `DT_RUNPATH` entries from
+/// `path` so the Linux `bwrap` sandbox mounts ONLY the exact resolved shared-library closure of
+/// `cargo`, `rustc`, `clang`, and `lld` (never `/`, `$HOME`, or whole RPATH directories).
+fn parse_elf64_deps(path: &Path) -> Elf64Deps {
+    let empty = || Elf64Deps { interp: None, needed: Vec::new(), rpaths: Vec::new(), runpaths: Vec::new() };
     let Ok(bytes) = std::fs::read(path) else {
-        return (None, Vec::new(), Vec::new());
+        return empty();
     };
     if bytes.get(0..4) != Some(b"\x7fELF") || bytes.get(4) != Some(&2) || bytes.get(5) != Some(&1) {
-        return (None, Vec::new(), Vec::new());
+        return empty();
     }
     let (Some(phoff), Some(phentsize), Some(phnum)) = (read_u64_le(&bytes, 32), read_u16_le(&bytes, 54), read_u16_le(&bytes, 56)) else {
-        return (None, Vec::new(), Vec::new());
+        return empty();
     };
     let (Ok(phoff), phentsize, phnum) = (usize::try_from(phoff), usize::from(phentsize), usize::from(phnum)) else {
-        return (None, Vec::new(), Vec::new());
+        return empty();
     };
     let mut interp: Option<PathBuf> = None;
     let mut dyn_off: Option<(usize, usize)> = None;
@@ -1072,6 +1083,7 @@ fn parse_elf64_deps(path: &Path) -> (Option<PathBuf>, Vec<String>, Vec<PathBuf>)
     }
     let mut needed_offs: Vec<u64> = Vec::new();
     let mut rpath_offs: Vec<u64> = Vec::new();
+    let mut runpath_offs: Vec<u64> = Vec::new();
     let mut strtab_va: Option<u64> = None;
     if let Some((off, sz)) = dyn_off {
         let mut pos = off;
@@ -1083,7 +1095,8 @@ fn parse_elf64_deps(path: &Path) -> (Option<PathBuf>, Vec<String>, Vec<PathBuf>)
                 0 => break,
                 1 => needed_offs.push(val),
                 5 => strtab_va = Some(val),
-                15 | 29 => rpath_offs.push(val),
+                15 => rpath_offs.push(val),
+                29 => runpath_offs.push(val),
                 _ => {}
             }
         }
@@ -1097,6 +1110,7 @@ fn parse_elf64_deps(path: &Path) -> (Option<PathBuf>, Vec<String>, Vec<PathBuf>)
     });
     let mut needed = Vec::new();
     let mut rpaths = Vec::new();
+    let mut runpaths = Vec::new();
     if let Some(str_off) = strtab_file_off {
         for noff in needed_offs {
             if let Ok(rel) = usize::try_from(noff)
@@ -1107,20 +1121,36 @@ fn parse_elf64_deps(path: &Path) -> (Option<PathBuf>, Vec<String>, Vec<PathBuf>)
             }
         }
         let origin = path.parent().and_then(Path::to_str).unwrap_or("");
-        for roff in rpath_offs {
-            if let Ok(rel) = usize::try_from(roff)
-                && let Some(raw) = read_cstr(&bytes, str_off.saturating_add(rel))
-            {
-                for entry in raw.split(':').filter(|e| !e.is_empty()) {
-                    let expanded = entry.replace("$ORIGIN", origin).replace("${ORIGIN}", origin);
-                    if expanded.starts_with('/') {
-                        rpaths.push(PathBuf::from(expanded));
+        let mut expand_into = |offs: &[u64], dst: &mut Vec<PathBuf>| {
+            for &roff in offs {
+                if let Ok(rel) = usize::try_from(roff)
+                    && let Some(raw) = read_cstr(&bytes, str_off.saturating_add(rel))
+                {
+                    for entry in raw.split(':').filter(|e| !e.is_empty()) {
+                        let expanded = entry.replace("$ORIGIN", origin).replace("${ORIGIN}", origin);
+                        if expanded.starts_with('/') {
+                            dst.push(PathBuf::from(expanded));
+                        }
                     }
                 }
             }
-        }
+        };
+        expand_into(&rpath_offs, &mut rpaths);
+        expand_into(&runpath_offs, &mut runpaths);
     }
-    (interp, needed, rpaths)
+    Elf64Deps { interp, needed, rpaths, runpaths }
+}
+
+/// Host-architecture FHS library search directories so multiarch Linux hosts never resolve a
+/// foreign architecture's shared library ahead of the host architecture's.
+fn elf_fhs_search_dirs(host: &str) -> &'static [&'static str] {
+    if host.starts_with("aarch64-") {
+        &["/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/lib64", "/usr/lib64", "/lib", "/usr/lib"]
+    } else if host.starts_with("x86_64-") {
+        &["/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64", "/lib", "/usr/lib"]
+    } else {
+        &["/lib64", "/usr/lib64", "/lib", "/usr/lib"]
+    }
 }
 
 /// Returns a dedicated, whitespace-free staging directory for Linux `clang.cfg` (and optional
@@ -1137,21 +1167,16 @@ fn linux_clang_cfg_ro_dir(work: &Path, key: &str) -> PathBuf {
 }
 
 /// Collects the bounded transitive ELF runtime shared-library read paths needed by `executables`
-/// inside a `--tmpfs /` Linux `bwrap` sandbox (without binding `/`, `$HOME`, or whole RPATH dirs).
+/// inside a `--tmpfs /` Linux `bwrap` sandbox (without binding `/`, `$HOME`, whole RPATH dirs,
+/// or unkeyed host `/etc/*` config files).
 fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
+    collect_elf_runtime_reads_with_dirs(executables, elf_fhs_search_dirs(HOST))
+}
+
+fn collect_elf_runtime_reads_with_dirs(executables: &[&Path], fhs_dirs: &[&str]) -> Vec<PathBuf> {
     const MAX_FILES: usize = 256;
-    const FHS_DIRS: &[&str] = &[
-        "/lib/aarch64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-        "/lib64",
-        "/usr/lib64",
-        "/lib",
-        "/usr/lib",
-    ];
     let mut queue: Vec<(PathBuf, Vec<PathBuf>)> = executables.iter().map(|p| ((*p).to_path_buf(), Vec::new())).collect();
-    let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut visited: std::collections::BTreeSet<(PathBuf, Vec<PathBuf>)> = std::collections::BTreeSet::new();
     let mut grants: Vec<PathBuf> = Vec::new();
     let mut push_file_grant = |p: &Path| {
         if !p.is_file() {
@@ -1187,38 +1212,64 @@ fn collect_elf_runtime_reads(executables: &[&Path]) -> Vec<PathBuf> {
             break;
         }
         let key = std::fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
-        if !visited.insert(key.clone()) {
+        if !visited.insert((key.clone(), inherited_rpaths.clone())) {
             continue;
         }
-        let (interp, needed, rpaths) = parse_elf64_deps(&key);
-        if let Some(loader) = interp {
+        let deps = parse_elf64_deps(&key);
+        if let Some(loader) = deps.interp {
             push_file_grant(&loader);
             queue.push((loader, Vec::new()));
         }
-        // Never bind whole `DT_RPATH` / `DT_RUNPATH` directories! Use them ONLY to resolve each
-        // binary's transitive `DT_NEEDED` shared libraries and bind those resolved `.so` files.
-        let mut search_dirs: Vec<PathBuf> = rpaths;
-        for rp in inherited_rpaths {
-            if !search_dirs.contains(&rp) {
-                search_dirs.push(rp);
+        // Per ELF `ld.so` semantics:
+        // - When `DT_RUNPATH` is present, `DT_RPATH` on this object is ignored, `DT_RUNPATH`
+        //   applies ONLY to this object's direct `DT_NEEDED`, and ONLY `inherited_rpaths` are
+        //   forwarded to transitive dependencies.
+        // - When `DT_RUNPATH` is absent, `DT_RPATH` applies to direct `DT_NEEDED` AND is
+        //   inherited by transitive dependencies.
+        let mut direct_dirs: Vec<PathBuf> = Vec::new();
+        let mut next_inherited: Vec<PathBuf> = Vec::new();
+        if !deps.runpaths.is_empty() {
+            for dir in deps.runpaths {
+                if !direct_dirs.contains(&dir) {
+                    direct_dirs.push(dir);
+                }
+            }
+            for rp in &inherited_rpaths {
+                if !direct_dirs.contains(rp) {
+                    direct_dirs.push(rp.clone());
+                }
+                if !next_inherited.contains(rp) {
+                    next_inherited.push(rp.clone());
+                }
+            }
+        } else {
+            for dir in deps.rpaths {
+                if !direct_dirs.contains(&dir) {
+                    direct_dirs.push(dir.clone());
+                }
+                if !next_inherited.contains(&dir) {
+                    next_inherited.push(dir);
+                }
+            }
+            for rp in &inherited_rpaths {
+                if !direct_dirs.contains(rp) {
+                    direct_dirs.push(rp.clone());
+                }
+                if !next_inherited.contains(rp) {
+                    next_inherited.push(rp.clone());
+                }
             }
         }
-        for soname in needed {
-            let found = search_dirs
+        for soname in deps.needed {
+            let found = direct_dirs
                 .iter()
                 .map(|dir| dir.join(&soname))
-                .chain(FHS_DIRS.iter().map(|dir| Path::new(dir).join(&soname)))
+                .chain(fhs_dirs.iter().map(|dir| Path::new(dir).join(&soname)))
                 .find(|cand| cand.is_file());
             if let Some(lib_path) = found {
                 push_file_grant(&lib_path);
-                queue.push((lib_path, search_dirs.clone()));
+                queue.push((lib_path, next_inherited.clone()));
             }
-        }
-    }
-    for sys_file in ["/etc/ld.so.cache", "/etc/ssl/openssl.cnf"] {
-        let p = Path::new(sys_file);
-        if p.is_file() {
-            push_file_grant(p);
         }
     }
     grants
@@ -1303,7 +1354,10 @@ fn native_sandboxed_linux(argv: Vec<OsString>, spec: &LinuxSandboxSpec<'_>, path
 mod host_tests {
     use std::path::Path;
 
-    use super::{HOST, LinuxSandboxSpec, Native, build_linux_bwrap_args, cargo_target_linker_env, linux_clang_cfg_ro_dir};
+    use super::{
+        HOST, LinuxSandboxSpec, Native, build_linux_bwrap_args, cargo_target_linker_env,
+        collect_elf_runtime_reads_with_dirs, elf_fhs_search_dirs, linux_clang_cfg_ro_dir,
+    };
 
     #[test]
     fn host_triple_and_linker_env_match_running_platform() {
@@ -1415,6 +1469,8 @@ mod host_tests {
         assert!(unshare_pid_idx < proc_idx, "--unshare-pid must precede --proc /proc: {args:?}");
         assert!(args.iter().any(|a| a == "--unshare-net"), "must disable network: {args:?}");
         assert!(!args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]), "must NEVER bind host root `/`: {args:?}");
+        assert!(!args.iter().any(|a| a == "/etc/ld.so.cache"), "must NEVER bind unkeyed /etc/ld.so.cache: {args:?}");
+        assert!(!args.iter().any(|a| a == "/etc/ssl/openssl.cnf"), "must NEVER bind unkeyed /etc/ssl/openssl.cnf: {args:?}");
         assert!(!args.iter().any(|a| a.contains("fake-home")), "must NEVER mount $HOME: {args:?}");
         assert!(!args.iter().any(|a| a.contains("other-checkout")), "must NEVER mount unrelated checkout: {args:?}");
         if let Ok(home) = std::env::var("HOME")
@@ -1426,15 +1482,19 @@ mod host_tests {
         assert!(args.windows(3).any(|w| w == ["--bind", target.to_str().unwrap(), target.to_str().unwrap()]));
     }
 
-    /// Minimal valid ELF64 LE binary with `PT_LOAD` + `PT_DYNAMIC` declaring `DT_NEEDED` and `DT_RUNPATH`.
-    fn fake_elf64_with_runpath(soname: &str, runpath: &str) -> Vec<u8> {
+    /// Minimal valid ELF64 LE binary with `PT_LOAD` + `PT_DYNAMIC` declaring `DT_NEEDED` and an
+    /// optional search-path tag (`15` = `DT_RPATH`, `29` = `DT_RUNPATH`).
+    fn fake_elf64_with_tag(soname: &str, path_tag: Option<(u64, &str)>) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let needed_off = strtab.len() as u64;
         strtab.extend_from_slice(soname.as_bytes());
         strtab.push(0);
-        let runpath_off = strtab.len() as u64;
-        strtab.extend_from_slice(runpath.as_bytes());
-        strtab.push(0);
+        let path_entry = path_tag.map(|(tag, dir)| {
+            let off = strtab.len() as u64;
+            strtab.extend_from_slice(dir.as_bytes());
+            strtab.push(0);
+            (tag, off)
+        });
 
         const PH_OFF: u64 = 64;
         const PH_ENTSIZE: u16 = 56;
@@ -1445,7 +1505,6 @@ mod host_tests {
         let total = (STRTAB_OFF as usize) + strtab.len();
 
         let mut buf = vec![0u8; total];
-        // ELF64 header
         buf[0..4].copy_from_slice(b"\x7fELF");
         buf[4] = 2; // ELFCLASS64
         buf[5] = 1; // ELFDATA2LSB
@@ -1454,28 +1513,82 @@ mod host_tests {
         buf[54..56].copy_from_slice(&PH_ENTSIZE.to_le_bytes());
         buf[56..58].copy_from_slice(&PH_NUM.to_le_bytes());
 
-        // Phdr 0: PT_LOAD covering [0..total] at vaddr 0
         let p0 = PH_OFF as usize;
         buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        buf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
-        buf[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
-        buf[p0 + 32..p0 + 40].copy_from_slice(&(total as u64).to_le_bytes()); // p_filesz
+        buf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
+        buf[p0 + 16..p0 + 24].copy_from_slice(&0u64.to_le_bytes());
+        buf[p0 + 32..p0 + 40].copy_from_slice(&(total as u64).to_le_bytes());
 
-        // Phdr 1: PT_DYNAMIC
         let p1 = (PH_OFF as usize) + (PH_ENTSIZE as usize);
         buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
         buf[p1 + 8..p1 + 16].copy_from_slice(&DYN_OFF.to_le_bytes());
         buf[p1 + 32..p1 + 40].copy_from_slice(&DYN_SIZE.to_le_bytes());
 
-        // Dynamic entries: DT_STRTAB(5), DT_NEEDED(1), DT_RUNPATH(29), DT_NULL(0)
         let mut d = DYN_OFF as usize;
-        for (tag, val) in [(5u64, STRTAB_OFF), (1u64, needed_off), (29u64, runpath_off), (0u64, 0u64)] {
+        let mut entries: Vec<(u64, u64)> = vec![(5, STRTAB_OFF), (1, needed_off)];
+        if let Some((tag, off)) = path_entry {
+            entries.push((tag, off));
+        }
+        entries.push((0, 0));
+        for (tag, val) in entries {
             buf[d..d + 8].copy_from_slice(&tag.to_le_bytes());
             buf[d + 8..d + 16].copy_from_slice(&val.to_le_bytes());
             d += 16;
         }
         buf[STRTAB_OFF as usize..].copy_from_slice(&strtab);
         buf
+    }
+
+    fn fake_elf64_with_runpath(soname: &str, runpath: &str) -> Vec<u8> {
+        fake_elf64_with_tag(soname, Some((29, runpath)))
+    }
+
+    #[test]
+    fn elf_runtime_search_respects_host_arch_and_does_not_inherit_runpath() {
+        // 1. Host-architecture FHS library search directories never search foreign arch dirs.
+        let x86_dirs = elf_fhs_search_dirs("x86_64-unknown-linux-gnu");
+        assert!(x86_dirs.contains(&"/lib/x86_64-linux-gnu") && x86_dirs.contains(&"/usr/lib/x86_64-linux-gnu"));
+        assert!(!x86_dirs.iter().any(|d| d.contains("aarch64")), "{x86_dirs:?}");
+
+        let arm_dirs = elf_fhs_search_dirs("aarch64-unknown-linux-gnu");
+        assert!(arm_dirs.contains(&"/lib/aarch64-linux-gnu") && arm_dirs.contains(&"/usr/lib/aarch64-linux-gnu"));
+        assert!(!arm_dirs.iter().any(|d| d.contains("x86_64")), "{arm_dirs:?}");
+
+        // 2. `DT_RUNPATH` applies ONLY to direct `DT_NEEDED`, NEVER inherited into indirect deps
+        //    (`exe -> liba.so.1 -> libb.so.1`), whereas legacy `DT_RPATH` IS inherited.
+        let root = std::env::temp_dir().join(format!("blaze-pm-runpath-r11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tool_lib = root.join("tool-lib");
+        let sys_lib = root.join("sys-lib");
+        std::fs::create_dir_all(&tool_lib).expect("mkdir tool_lib");
+        std::fs::create_dir_all(&sys_lib).expect("mkdir sys_lib");
+
+        // `liba.so.1` lives in `tool_lib` and depends on `libb.so.1` without its own RPATH/RUNPATH.
+        let liba = tool_lib.join("liba.so.1");
+        std::fs::write(&liba, fake_elf64_with_tag("libb.so.1", None)).expect("write liba");
+        let trap_libb = tool_lib.join("libb.so.1");
+        let sys_libb = sys_lib.join("libb.so.1");
+        std::fs::write(&trap_libb, b"trap-tool-libb").expect("write trap libb");
+        std::fs::write(&sys_libb, b"real-sys-libb").expect("write sys libb");
+
+        let exe_runpath = root.join("exe-runpath");
+        std::fs::write(&exe_runpath, fake_elf64_with_tag("liba.so.1", Some((29, tool_lib.to_str().expect("utf8")))))
+            .expect("write exe_runpath");
+        let sys_s = sys_lib.to_str().expect("utf8");
+        let runpath_grants = collect_elf_runtime_reads_with_dirs(&[exe_runpath.as_path()], &[sys_s]);
+        assert!(runpath_grants.contains(&liba), "direct DT_NEEDED resolved via DT_RUNPATH: {runpath_grants:?}");
+        assert!(runpath_grants.contains(&sys_libb), "indirect DT_NEEDED resolved via system dir: {runpath_grants:?}");
+        assert!(!runpath_grants.contains(&trap_libb), "DT_RUNPATH must NOT be inherited into liba -> libb: {runpath_grants:?}");
+
+        // Positive control: legacy `DT_RPATH` (tag 15, no `DT_RUNPATH`) IS inherited into `liba -> libb`.
+        let exe_rpath = root.join("exe-rpath");
+        std::fs::write(&exe_rpath, fake_elf64_with_tag("liba.so.1", Some((15, tool_lib.to_str().expect("utf8")))))
+            .expect("write exe_rpath");
+        let rpath_grants = collect_elf_runtime_reads_with_dirs(&[exe_rpath.as_path()], &[sys_s]);
+        assert!(rpath_grants.contains(&liba), "direct DT_NEEDED resolved via DT_RPATH: {rpath_grants:?}");
+        assert!(rpath_grants.contains(&trap_libb), "legacy DT_RPATH must be inherited into liba -> libb: {rpath_grants:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
