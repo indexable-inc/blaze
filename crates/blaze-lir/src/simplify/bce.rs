@@ -2640,18 +2640,40 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     // Precompute which blocks define any value used outside that block: threading an incoming edge
     // past merge block `m` removes `m`'s dominance over its successors, so `m` is threadable ONLY
     // when zero instructions in any other block reference a value defined in `m` (params, `Iconst`,
-    // `Icmp`, etc.).
+    // `Icmp`, or `Invoke`/`InvokeIndirect`/`AsmBr` values defined at `m`'s head), including uses
+    // passed as `Jump`/`Br`/`Switch` edge arguments (`Item::Edge`).
     let mut block_used_externally = filled(blocks, false, &alloc);
+    let def_block_of = |vi: usize| -> u32 {
+        let op = view.op(vi);
+        if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
+            let mut ops = view.operands(vi);
+            ops.word();
+            if op != Op::AsmBr {
+                ops.sig();
+            }
+            ops.block().0
+        } else {
+            at_u32(&inst_block, vi)
+        }
+    };
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
-            each(&view, inst, |item| {
-                if let Item::Value(v) = item {
-                    let vi = to_idx(v);
-                    if vi < len {
-                        let def_b = at_u32(&inst_block, vi);
-                        if def_b != b32 {
-                            set_at(&mut block_used_externally, to_idx(def_b), true);
+            let mut note_use = |v: u32| {
+                let vi = to_idx(v);
+                if vi < len {
+                    let def_b = def_block_of(vi);
+                    if def_b != b32 {
+                        set_at(&mut block_used_externally, to_idx(def_b), true);
+                    }
+                }
+            };
+            each(&view, inst, |item| match item {
+                Item::Value(v) => note_use(v),
+                Item::Edge(edge) => {
+                    if let Some((start, count)) = edge.args {
+                        for k in 0..count {
+                            note_use(at_u32(view.extra, start + k));
                         }
                     }
                 }
@@ -4564,6 +4586,71 @@ mod tests {
             panic!("expected Returned")
         };
         assert_eq!(orig.as_slice(), &[Val::Int(10)]);
+        assert_eq!(orig, opt);
+    }
+
+    #[test]
+    fn jump_threading_skips_merge_block_used_only_in_branch_edge_args() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        let then_b = b.create_block(BlockKind::Normal);
+        let else_b = b.create_block(BlockKind::Normal);
+        let done_a = b.create_block(BlockKind::Normal);
+        let done_b = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let flag = b.param(Ty::I1);
+        let x = b.param(Ty::I64);
+        let c1 = b.iconst(Ty::I64, 1);
+        let c2 = b.iconst(Ty::I64, 2);
+        // Unique predecessor passes constant tag 1 into `merge`; if threaded past `merge`,
+        // `merge` becomes unreachable while `then_b` remains reachable and passes `m_val`
+        // solely as a `Br` edge argument (`Item::Edge`).
+        b.jump((merge, &[c1, x]));
+
+        b.begin(merge);
+        let m_tag = b.param(Ty::I64);
+        let m_val = b.param(Ty::I64);
+        let is_one = b.icmp(IntCond::Eq, m_tag, c1);
+        b.br(Flags::NONE, is_one, (then_b, &[]), (else_b, &[]));
+
+        b.begin(then_b);
+        b.br(Flags::NONE, flag, (done_a, &[m_val]), (done_b, &[c2]));
+
+        b.begin(else_b);
+        b.ret(&[c2]);
+
+        b.begin(done_a);
+        let out = b.param(Ty::I64);
+        b.ret(&[out]);
+
+        b.begin(done_b);
+        let out_b = b.param(Ty::I64);
+        b.ret(&[out_b]);
+
+        let func = b.finish_checked().unwrap();
+        let bce = eliminate_redundant_checks(func.view(), alloc).unwrap();
+        verify(bce.func.view()).unwrap();
+        let Outcome::Returned(orig) =
+            eval::run_in(func.view(), &[Val::Int(1), Val::Int(42)], 1_000, alloc).unwrap()
+        else {
+            panic!("expected Returned")
+        };
+        let Outcome::Returned(opt) =
+            eval::run_in(bce.func.view(), &[Val::Int(1), Val::Int(42)], 1_000, alloc).unwrap()
+        else {
+            panic!("expected Returned")
+        };
+        assert_eq!(orig.as_slice(), &[Val::Int(42)]);
         assert_eq!(orig, opt);
     }
 }
