@@ -1518,6 +1518,12 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     };
     let (item, args) = decode_instance(name, &mut core.work.ground, fn_alloc).map_err(|e| RunError::CodeRecord { function: program.function(i).named(), error: CodeRecordError::Symbol(e) })?;
     let instance = Instance { item, args };
+    // Ensure closure/coroutine owners, opaque definers, `dyn` object tables, fn-item heads, and
+    // enclosing `#[track_caller]` site heads BEFORE `prepare_poly_instance_reuse`: layout-erasure
+    // in `poly_arg_info` queries `world.closure` / `layout_of` on `instance.args`, which requires
+    // every closure/opaque owner in `instance.args` to be filed in `store.closures` / `store.hidden`
+    // first (prevents `Gap::ForeignClosure` on pass-through generics like `IntoIterator::into_iter`).
+    ensure_instance_held_args(program, typing, core, fn_alloc, checks, tabled, instance)?;
     // Check canonical layout-erased code record cache BEFORE lowering/building/emitting an
     // identical-layout generic instantiation (e.g. `f<*const u8>` vs `f<*const u64>`, `Option<&A>`
     // vs `Option<&B>`). Preserves per-instance read lists and all Rule 4 soundness guards.
@@ -1527,7 +1533,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => Some(1),
         BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => Some(2),
     };
-    let poly_plan = prepare_poly_instance_reuse(program, core, i, tabled, instance, sink_variant, fn_alloc)?;
+    let poly_plan = prepare_poly_instance_reuse(program, typing, core, checks, i, tabled, instance, sink_variant, fn_alloc)?;
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
         PolyReusePlan::Hit { cache_key, extra_reads } => {
             if let (Some(cached_entry), BuildSink::Entry { entry, lir_capture }) =
@@ -1708,6 +1714,67 @@ fn pull_constants_until_done<P: FrontEnd, T: Typing<P>>(
 /// specialization, and constant needs for `instance` before Phase 1 LIR construction.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn ensure_instance_held_args<P: FrontEnd, T: Typing<P>>(
+    program: &mut P,
+    typing: &mut T,
+    core: &mut MakerCore,
+    fn_alloc: Alloc<'_>,
+    checks: &mut CheckCount,
+    tabled: ItemKey,
+    instance: Instance,
+) -> Result<(), RunError> {
+    // Each fn whose check another fact of this instance's ARGUMENTS is in: a closure's or an
+    // async block's owner (its capture facts are in its body: `LayoutFacts::closure`, which
+    // lay_states.rs `roots_of_instance` and `poly_arg_info` read before the build), and an
+    // `impl Trait`'s defining fn (its hidden type), as [`MakerState::owners_named`] follows them
+    // for a checked body's types. Read from the ground tree, not by the program's rows: a lazy
+    // front end has no row for an owner until it is checked (front2/program/lazy `fn_index`), so
+    // a filter by row skipped `rand::rngs::thread::rng` for `LocalKey::try_with` at its closure.
+    let Held { owners, items, objects, missing_opaques } = held_owners(&*program, core.work.ground.view(), instance.args, tabled, fn_alloc)?;
+    for &opaque in missing_opaques.iter() {
+        if program.opaque_head(opaque)?
+            && let Some(Ok(owner)) = program.opaque_definer(opaque)
+            && owner != tabled
+        {
+            core.ensure(program, typing, owner, checks, fn_alloc)?;
+        }
+    }
+    // Each `dyn` principal the arguments hold: its object table asked by name BEFORE the build
+    // (D194, D197): core's `<&mut F as FnMut>::call_mut` at `F = dyn FnMut(..)` reads the table
+    // of a trait no body of this instance names, which before came only from the check of the
+    // caller that coerced to the object (on another worker, or found in the store). `false` is
+    // a front end that makes none here: the build's `NoTrait` then names it.
+    for &principal in objects.iter() {
+        program.object_table(principal)?;
+    }
+    // The heads the body's `#[track_caller]` sites count from, asked BEFORE the build (D194):
+    // for a body-local fn, each enclosing item's (seam_rules.rs `body_anchor`), which before
+    // came only from a check of the enclosing body this maker happened to make. One the ask
+    // could not serve stays the build's typed `SiteGap::NoEnclosingRow`.
+    program.site_heads(tabled)?;
+    for &owner in owners.iter() {
+        core.ensure(program, typing, owner, checks, fn_alloc)?;
+    }
+    // Each fn item whose TYPE the arguments hold: its row from its head, its body not checked
+    // (this instance reads none of it; its own instance is the walk's, found or made). The
+    // Reference, "Function item types": "When referred to, a function item, or the
+    // constructor of a tuple-like struct or enum variant, yields a zero-sized value of its
+    // function item type. That type explicitly identifies the function", so calling the value
+    // calls that fn with its own ABI and signature, which the build asks (`Adts::abi`) as it
+    // builds the call `f(x)` at `F` = the item's type, before any reference is named. The body
+    // that named the item as a value may have been found by its record and not checked in
+    // this run, so no check made that head (t1530, 36 tests: "the build's `Adts` gave no ABI
+    // for it" at `Result::map` with `NonZero::<u64>::new`, `Option::map` with `Into::into`,
+    // fastrand's `try_with_rng(Rng::fork)`, a fn handed to `OnceLock::get_or_init`).
+    for &item in items.iter() {
+        program.head_row(item)?;
+    }
+    Ok(())
+}
+
+/// Ensures every front-end fact, generic `inline for` specialization, and ground constant needed
+/// by `instance` is materialized before the build loop runs.
+#[allow(clippy::too_many_arguments)]
 fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -1719,54 +1786,6 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
     instance: Instance,
     pull_owners: &mut usize,
 ) -> Result<(usize, Instance), RunError> {
-    {
-        // Each fn whose check another fact of this instance's ARGUMENTS is in: a closure's or an
-        // async block's owner (its capture facts are in its body: `LayoutFacts::closure`, which
-        // lay_states.rs `roots_of_instance` reads before the build), and an `impl Trait`'s
-        // defining fn (its hidden type), as [`MakerState::owners_named`] follows them for a
-        // checked body's types. Read from the ground tree, not by the program's rows: a lazy front
-        // end has no row for an owner until it is checked (front2/program/lazy `fn_index`), so a
-        // filter by row skipped `rand::rngs::thread::rng` for `LocalKey::try_with` at its closure.
-        let Held { owners, items, objects, missing_opaques } = held_owners(&*program, core.work.ground.view(), instance.args, tabled, fn_alloc)?;
-        for &opaque in missing_opaques.iter() {
-            if program.opaque_head(opaque)?
-                && let Some(Ok(owner)) = program.opaque_definer(opaque)
-                && owner != tabled
-            {
-                core.ensure(program, typing, owner, checks, fn_alloc)?;
-            }
-        }
-        // Each `dyn` principal the arguments hold: its object table asked by name BEFORE the build
-        // (D194, D197): core's `<&mut F as FnMut>::call_mut` at `F = dyn FnMut(..)` reads the table
-        // of a trait no body of this instance names, which before came only from the check of the
-        // caller that coerced to the object (on another worker, or found in the store). `false` is
-        // a front end that makes none here: the build's `NoTrait` then names it.
-        for &principal in objects.iter() {
-            program.object_table(principal)?;
-        }
-        // The heads the body's `#[track_caller]` sites count from, asked BEFORE the build (D194):
-        // for a body-local fn, each enclosing item's (seam_rules.rs `body_anchor`), which before
-        // came only from a check of the enclosing body this maker happened to make. One the ask
-        // could not serve stays the build's typed `SiteGap::NoEnclosingRow`.
-        program.site_heads(tabled)?;
-        for &owner in owners.iter() {
-            core.ensure(program, typing, owner, checks, fn_alloc)?;
-        }
-        // Each fn item whose TYPE the arguments hold: its row from its head, its body not checked
-        // (this instance reads none of it; its own instance is the walk's, found or made). The
-        // Reference, "Function item types": "When referred to, a function item, or the
-        // constructor of a tuple-like struct or enum variant, yields a zero-sized value of its
-        // function item type. That type explicitly identifies the function", so calling the value
-        // calls that fn with its own ABI and signature, which the build asks (`Adts::abi`) as it
-        // builds the call `f(x)` at `F` = the item's type, before any reference is named. The body
-        // that named the item as a value may have been found by its record and not checked in
-        // this run, so no check made that head (t1530, 36 tests: "the build's `Adts` gave no ABI
-        // for it" at `Result::map` with `NonZero::<u64>::new`, `Option::map` with `Into::into`,
-        // fastrand's `try_with_rng(Rng::fork)`, a fn handed to `OnceLock::get_or_init`).
-        for &item in items.iter() {
-            program.head_row(item)?;
-        }
-    }
     // A test report shim calls `Termination::report` (the trait method, which `name_ref` then
     // resolves to the selected impl): ensure its trait head and row exist before the build asks
     // for its signature and ABI.
@@ -5231,9 +5250,12 @@ enum PolyReusePlan<'f> {
 /// instance)` BEFORE lowering/building/emitting an identical-layout generic instantiation.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn prepare_poly_instance_reuse<'f, P: FrontEnd>(
+#[allow(clippy::too_many_arguments)]
+fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     program: &mut P,
+    typing: &mut T,
     core: &mut MakerCore,
+    checks: &mut CheckCount,
     i: usize,
     tabled: ItemKey,
     instance: Instance,
@@ -5404,6 +5426,21 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd>(
         }
 
         if let Some(err) = round_err {
+            if let Some((opaque, owner)) = unchecked_owner_of(&err)
+                && owner_needs_check(&*program, core, opaque, owner)
+            {
+                if let Some(o) = opaque
+                    && program.opaque_head(o)?
+                    && let Some(Ok(definer)) = program.opaque_definer(o)
+                {
+                    core.ensure(program, typing, definer, checks, fn_alloc)?;
+                    continue;
+                }
+                if opaque != Some(owner) {
+                    core.ensure(program, typing, owner, checks, fn_alloc)?;
+                    continue;
+                }
+            }
             if asks_again(&err) && ask_progress.allow(&err) && program.make_asked(i)? {
                 continue;
             }
