@@ -1,0 +1,967 @@
+//! Deterministic simulation tests (DST) and planted-bug oracle controls (Rule 43 `dst-not-review`,
+//! Rule 53 `invariants-are-stated`) for:
+//! 1. Bijective SHA-1 <-> BLAKE3 DAG round-trip (`merkle`, 2-pass `pack_write`, `ssh_sign`, linear `VfsTx`)
+//! 2. `MerkleVfs::diff_trees` vs naive full-tree flatten oracle (+ 3-way merge & ustar tar export)
+//! 3. `BGWL` v1 WAL + `BGOB` v2 / `BGIX` v2 compaction + `BGWS` v1 crash-recovery tearing unsynced bytes
+
+use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits};
+use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_own::{
+    AString, AVec, Alloc, String, Vec,
+    planted::{NoPlant, Planted},
+    testing::heap,
+};
+use blaze_sim::{Config, check};
+
+use crate::{
+    ErrorKind,
+    merge::MergeOpts,
+    merkle::{
+        B3Id, DualId, DualObjectStore, FILE_DOMAIN, SimDualStore, empty_tree_b3,
+        empty_tree_dual, encode_git_tree_from_b3, file_b3,
+    },
+    merkle_vfs::{MerkleDiffEntry, MerkleDiffKind, MerkleVfs, VfsTx},
+    objects::TreeIter,
+    pack_write::{
+        PackWriteOpts, export_pack_from_dual_store, unpack_pack_into_dual_store_planted,
+        unpack_pack_into_store, write_pack_from_store,
+    },
+    plant::GitEnginePlant,
+    slab::{SlabCompression, SlabPayload},
+    ssh_sign::{Ed25519SigningKey, SshKeyError, verify_git_commit_ssh},
+    storage::{
+        MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree,
+        git_tree_name_cmp,
+    },
+    wal::{
+        DualIndex, SlabV2Reader, WAL_HEADER_LEN, WalEntry, WalReader, WorkspaceSuperblock,
+        append_wal_record, compact_wal_to_slab_v2, write_wal_header,
+    },
+};
+
+fn test_alloc() -> Alloc<'static> {
+    heap().alloc()
+}
+
+fn test_sig(ts: i64) -> Signature<'static> {
+    Signature { name: "Blaze VFS", email: "vfs@ix.dev", timestamp: ts, tz: "+0000" }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bijective SHA-1 <-> BLAKE3 DAG Round-Trip DST + Planted Controls
+// ---------------------------------------------------------------------------
+
+/// The invariant: every Git DAG (blobs, nested trees with tricky Git sort pairs `a`/`a-b`/`a/x`,
+/// executables, symlinks, submodules, merge commits, signed/extra-header commits, annotated tags)
+/// survives PACK v2 -> 2-pass `DualObjectStore` ingest -> `MerkleVfs` edits + linear `VfsTx`
+/// signed commits -> zero-rehash PACK v2 export with exact SHA-1 bijection, canonical Git tree
+/// ordering, verbatim commit/tag headers, and Blaze `FILE_DOMAIN` leaf BLAKE3 equality.
+fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
+    let alloc = test_alloc();
+    check(Config::cases(48), |tape| {
+        let mut git_src = MemStore::new(alloc);
+        let mut all_src_oids: AVec<'_, Oid> = Vec::new_in(alloc);
+
+        // Build tricky blobs (empty, text, binary, symlink target).
+        let n_blobs = tape.int_in(3..=6, "blobs") as usize;
+        let mut blob_oids: AVec<'_, Oid> = Vec::new_in(alloc);
+        let mut blob_bodies: AVec<'_, AVec<'_, u8>> = Vec::new_in(alloc);
+        for i in 0..n_blobs {
+            let len = if i == 0 { 0 } else { tape.int_in(1..=120, "blob_len") as usize };
+            let mut body = Vec::with_capacity_in(len, alloc);
+            for j in 0..len {
+                body.push(((i * 37 + j * 13 + tape.below(16, "b") as usize) & 0xff) as u8);
+            }
+            let oid = git_src.write_object(ObjectKind::Blob, &body).expect("write blob");
+            blob_oids.push(oid);
+            blob_bodies.push(body);
+            all_src_oids.push(oid);
+        }
+
+        // Build nested subdirectory `a/` with tricky sibling names `a-b` and `a.txt` so
+        // `git_tree_name_cmp` puts `a-b` BEFORE dir `a` (since '-' = 0x2d < '/' = 0x2f)!
+        let mut sub_tree_buf = Vec::new_in(alloc);
+        encode_tree(
+            &[
+                TreeBuildEntry { mode: 0o100644, name: b"x.rs", oid: blob_oids[1] },
+                TreeBuildEntry { mode: 0o100755, name: b"run.sh", oid: blob_oids[2] },
+            ],
+            alloc,
+            &mut sub_tree_buf,
+        )
+        .expect("encode sub tree");
+        let sub_tree_oid = git_src.write_object(ObjectKind::Tree, &sub_tree_buf).expect("sub tree");
+        all_src_oids.push(sub_tree_oid);
+
+        let submod_oid = Oid([0x42u8; 20]);
+        let mut root_tree_buf = Vec::new_in(alloc);
+        encode_tree(
+            &[
+                TreeBuildEntry { mode: 0o100644, name: b"a-b", oid: blob_oids[0] },
+                TreeBuildEntry { mode: 0o040000, name: b"a", oid: sub_tree_oid },
+                TreeBuildEntry { mode: 0o120000, name: b"link", oid: blob_oids[1] },
+                TreeBuildEntry { mode: 0o160000, name: b"submod", oid: submod_oid },
+            ],
+            alloc,
+            &mut root_tree_buf,
+        )
+        .expect("encode root tree");
+        let root_tree_oid = git_src.write_object(ObjectKind::Tree, &root_tree_buf).expect("root tree");
+        all_src_oids.push(root_tree_oid);
+
+        // Commit 1 (initial) + Commit 2 (extra headers: encoding + gpgsig) + Commit 3 (merge).
+        let mut c1_buf = Vec::new_in(alloc);
+        encode_commit(root_tree_oid, &[], test_sig(1_700_000_001), test_sig(1_700_000_001), "init\n", &mut c1_buf);
+        let c1_oid = git_src.write_object(ObjectKind::Commit, &c1_buf).expect("c1");
+        all_src_oids.push(c1_oid);
+
+        // Commit 2 with extra headers (`encoding` + multiline `gpgsig`).
+        let mut c2_buf = Vec::new_in(alloc);
+        c2_buf.extend_from_slice(b"tree ");
+        c2_buf.extend_from_slice(&root_tree_oid.hex());
+        c2_buf.extend_from_slice(b"\nparent ");
+        c2_buf.extend_from_slice(&c1_oid.hex());
+        c2_buf.extend_from_slice(b"\nauthor Blaze <vfs@ix.dev> 1700000002 +0000\n");
+        c2_buf.extend_from_slice(b"committer Blaze <vfs@ix.dev> 1700000002 +0000\n");
+        c2_buf.extend_from_slice(b"encoding ISO-8859-1\n");
+        c2_buf.extend_from_slice(b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n");
+        c2_buf.extend_from_slice(b"\nsigned commit\n");
+        let c2_oid = git_src.write_object(ObjectKind::Commit, &c2_buf).expect("c2");
+        all_src_oids.push(c2_oid);
+
+        // Merge commit (2 parents: c2 and c1).
+        let mut c3_buf = Vec::new_in(alloc);
+        encode_commit(
+            root_tree_oid,
+            &[c2_oid, c1_oid],
+            test_sig(1_700_000_003),
+            test_sig(1_700_000_003),
+            "merge\n",
+            &mut c3_buf,
+        );
+        let c3_oid = git_src.write_object(ObjectKind::Commit, &c3_buf).expect("c3");
+        all_src_oids.push(c3_oid);
+
+        // Annotated tag pointing to c3.
+        let mut tag_buf = Vec::new_in(alloc);
+        tag_buf.extend_from_slice(b"object ");
+        tag_buf.extend_from_slice(&c3_oid.hex());
+        tag_buf.extend_from_slice(b"\ntype commit\ntag v1.0\ntagger Blaze <vfs@ix.dev> 1700000004 +0000\n\nrelease\n");
+        let tag_oid = git_src.write_object(ObjectKind::Tag, &tag_buf).expect("tag");
+        all_src_oids.push(tag_oid);
+
+        // Emit Git PACK v2 in reverse order (tag -> commits -> trees -> blobs) to stress 2-pass ingest!
+        all_src_oids.reverse();
+        let mut pack_in = Vec::new_in(alloc);
+        write_pack_from_store(&git_src, &all_src_oids, PackWriteOpts::FAST, alloc, &mut pack_in)
+            .expect("write src pack");
+
+        // 2-pass streaming ingest into DualObjectStore!
+        let mut dual_store = SimDualStore::new(alloc);
+        let stats = unpack_pack_into_dual_store_planted(
+            &pack_in,
+            &mut dual_store,
+            PackLimits::SHIPPED,
+            alloc,
+            plant,
+        )
+        .expect("dual unpack");
+        assert!(stats.blobs_unpacked >= 1);
+        assert!(stats.trees_unpacked >= 2);
+        assert_eq!(stats.commits_unpacked, 3);
+        assert_eq!(stats.tags_unpacked, 1);
+
+        // Verify leaf blob B3Id == Blaze FILE_DOMAIN bit-for-bit!
+        for (oid, body) in blob_oids.iter().zip(blob_bodies.iter()) {
+            let b3 = dual_store.sha1_to_b3(oid).expect("blob in dual store");
+            assert_eq!(b3, file_b3(body.as_slice()));
+            assert_eq!(b3.0, blaze_blake3::derive_key(FILE_DOMAIN, body.as_slice()));
+        }
+
+        // Verify c2 verbatim extra headers survived!
+        let c2_b3 = dual_store.sha1_to_b3(&c2_oid).expect("c2 present");
+        let mut c2_roundtrip = Vec::new_in(alloc);
+        let k = dual_store
+            .read_git_body_by_b3(&c2_b3, alloc, &mut c2_roundtrip)
+            .expect("read c2");
+        assert_eq!(k, Some(ObjectKind::Commit));
+        assert_eq!(c2_roundtrip.as_slice(), c2_buf.as_slice(), "commit extra headers must survive verbatim");
+
+        // Perform a CoW Merkle edit (via put_file_planted) + linear signed VfsTx commit!
+        let root_b3 = dual_store.sha1_to_b3(&root_tree_oid).expect("root tree b3");
+        let edited_root = MerkleVfs::put_file_planted(
+            &mut dual_store,
+            root_b3,
+            "a/new.rs",
+            0o100644,
+            b"pub fn hi() -> u32 { 42 }\n",
+            alloc,
+            plant,
+        )
+        .expect("put_file_planted");
+
+        // Verify edited_root's SHA-1 actually equals Oid::of(Tree, encoded_git_tree)!
+        let mut edited_git_tree = Vec::new_in(alloc);
+        {
+            let mut tree_buf = Vec::new_in(alloc);
+            let view = dual_store
+                .read_tree_b3(&edited_root.b3, &mut tree_buf)
+                .expect("read edited tree")
+                .expect("present");
+            encode_git_tree_from_b3(&view, &mut edited_git_tree).expect("encode git tree");
+            // Check canonical Git tree sort order invariant!
+            let mut iter = TreeIter::new(edited_root.sha1, &edited_git_tree);
+            let mut prev: Option<(AVec<'_, u8>, bool)> = None;
+            while let Some(e) = iter.next_entry().expect("tree iter") {
+                if let Some((ref pn, pd)) = prev {
+                    assert!(
+                        git_tree_name_cmp(pn.as_slice(), pd, e.name, e.is_dir())
+                            == core::cmp::Ordering::Less,
+                        "tree entries violated git_tree_name_cmp order"
+                    );
+                }
+                let mut n = Vec::with_capacity_in(e.name.len(), alloc);
+                n.extend_from_slice(e.name);
+                prev = Some((n, e.is_dir()));
+            }
+        }
+        assert_eq!(
+            edited_root.sha1,
+            Oid::of(ObjectKind::Tree, &edited_git_tree),
+            "edited tree SHA-1 must match canonical Git tree hash"
+        );
+
+        // Also test linear VfsTx + native Ed25519 SSHSIG commit signing!
+        let mut seed = [0u8; 32];
+        for (idx, b) in seed.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_mul(7).wrapping_add(tape.below(255, "k") as u8);
+        }
+        let signing_key = Ed25519SigningKey::from_seed(seed);
+        let c3_b3 = dual_store.sha1_to_b3(&c3_oid).expect("c3 b3");
+        let mut tx = VfsTx::begin(
+            DualId { b3: c3_b3, sha1: c3_oid },
+            edited_root,
+            "refs/heads/main",
+            alloc,
+        );
+        tx.put_file(&mut dual_store, "docs/readme.md", 0o100644, b"# virtual-first\n", alloc)
+            .expect("tx put");
+        let committed = tx
+            .commit(
+                &mut dual_store,
+                test_sig(1_700_000_010),
+                test_sig(1_700_000_010),
+                "signed tx commit\n",
+                Some(&signing_key),
+                alloc,
+            )
+            .expect("tx commit");
+        assert!(committed.signed);
+
+        // Verify the Ed25519 SSH signature using `blaze_ed25519::verify`!
+        let mut signed_commit_bytes = Vec::new_in(alloc);
+        assert_eq!(
+            dual_store
+                .read_git_body_by_b3(&committed.commit.b3, alloc, &mut signed_commit_bytes)
+                .expect("read signed commit"),
+            Some(ObjectKind::Commit)
+        );
+        let verified_pk = verify_git_commit_ssh(&signed_commit_bytes, alloc)
+            .expect("Ed25519 SSHSIG must verify via blaze-ed25519");
+        assert_eq!(&verified_pk, signing_key.public_key());
+
+        // Export ALL objects from DualObjectStore via zero-rehash PACK v2 and unpack into fresh MemStore!
+        let mut dual_ids = Vec::new_in(alloc);
+        dual_store.list_dual_ids(&mut dual_ids).expect("list dual");
+        let mut export_oids: AVec<'_, Oid> = Vec::with_capacity_in(dual_ids.len(), alloc);
+        for d in &dual_ids {
+            export_oids.push(d.sha1);
+        }
+        let mut pack_out = Vec::new_in(alloc);
+        export_pack_from_dual_store(&dual_store, &export_oids, PackWriteOpts::FAST, alloc, &mut pack_out)
+            .expect("export pack");
+
+        let mut git_dst = MemStore::new(alloc);
+        unpack_pack_into_store(&pack_out, &mut git_dst, PackLimits::SHIPPED, alloc)
+            .expect("unpack exported pack into Git MemStore");
+
+        // Oracle: every single exported object matches Oid::of AND original Git objects are bit-identical!
+        let mut body_check = Vec::new_in(alloc);
+        let mut orig_check = Vec::new_in(alloc);
+        for &oid in &all_src_oids {
+            let k1 = git_src.read_object(&oid, &mut orig_check).expect("src").expect("present");
+            let k2 = git_dst.read_object(&oid, &mut body_check).expect("dst").expect("present");
+            assert_eq!(k1, k2);
+            assert_eq!(orig_check.as_slice(), body_check.as_slice());
+            assert_eq!(Oid::of(k2, &body_check), oid);
+        }
+        assert!(git_dst.has_object(&committed.commit.sha1));
+    });
+}
+
+#[test]
+fn bijective_sha1_blake3_dag_roundtrip_dst() {
+    run_bijective_dag_roundtrip(NoPlant);
+}
+
+#[test]
+#[should_panic]
+fn the_oracle_catches_wrong_tree_sort_order() {
+    run_bijective_dag_roundtrip(GitEnginePlant::WrongTreeSortOrder);
+}
+
+#[test]
+#[should_panic]
+fn the_oracle_catches_drop_commit_extra_headers() {
+    run_bijective_dag_roundtrip(GitEnginePlant::DropCommitExtraHeaders);
+}
+
+#[test]
+#[should_panic]
+fn the_oracle_catches_skip_sha1_recompute_on_tree_edit() {
+    run_bijective_dag_roundtrip(GitEnginePlant::SkipSha1RecomputeOnTreeEdit);
+}
+
+#[test]
+fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
+    let alloc = test_alloc();
+    let key = Ed25519SigningKey::from_seed([0x5au8; 32]);
+    let pem = key.encode_openssh_private_key("blaze@test", 0x1122_3344, alloc);
+    let parsed = Ed25519SigningKey::parse_openssh_private_key(pem.as_str().as_bytes(), alloc)
+        .expect("round-trip unencrypted openssh key");
+    assert_eq!(parsed.public_key(), key.public_key());
+    assert_eq!(parsed.seed(), key.seed());
+
+    let pub_line = key.encode_openssh_public_key("blaze@test", alloc);
+    assert!(pub_line.as_str().starts_with("ssh-ed25519 AAAA"));
+
+    // Encrypted private key header (`aes256-ctr` + `bcrypt`) must be refused without blocking!
+    let mut enc_raw = Vec::new_in(alloc);
+    enc_raw.extend_from_slice(b"openssh-key-v1\0");
+    for s in [b"aes256-ctr".as_slice(), b"bcrypt".as_slice(), b"".as_slice()] {
+        enc_raw.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        enc_raw.extend_from_slice(s);
+    }
+    enc_raw.extend_from_slice(&1u32.to_be_bytes());
+    let mut pub_blob = Vec::new_in(alloc);
+    pub_blob.extend_from_slice(&(11u32).to_be_bytes());
+    pub_blob.extend_from_slice(b"ssh-ed25519");
+    pub_blob.extend_from_slice(&(32u32).to_be_bytes());
+    pub_blob.extend_from_slice(key.public_key());
+    enc_raw.extend_from_slice(&(pub_blob.len() as u32).to_be_bytes());
+    enc_raw.extend_from_slice(&pub_blob);
+    enc_raw.extend_from_slice(&0u32.to_be_bytes());
+
+    let b64 = blaze_base64::STANDARD.encode_in(&enc_raw, alloc);
+    let mut enc_pem = String::new_in(alloc);
+    enc_pem.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    enc_pem.push_str(b64.as_str());
+    enc_pem.push_str("\n-----END OPENSSH PRIVATE KEY-----\n");
+    assert_eq!(
+        Ed25519SigningKey::parse_openssh_private_key(enc_pem.as_str().as_bytes(), alloc),
+        Err(SshKeyError::EncryptedPassphraseRequired)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Merkle Diff Oracle DST + 3-Way Merge + Tar Export + Planted Control
+// ---------------------------------------------------------------------------
+
+/// The reference model: flattens a `B3Tree` completely into sorted `(path, mode, b3)` rows.
+fn naive_flatten_b3_tree<'a>(
+    store: &SimDualStore<'a>,
+    root: B3Id,
+    prefix: &str,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, (AString<'a>, u32, B3Id)>,
+) {
+    if root == empty_tree_b3() {
+        return;
+    }
+    let mut buf = Vec::new_in(alloc);
+    let Some(view) = store.read_tree_b3(&root, &mut buf).expect("read tree") else {
+        return;
+    };
+    for i in 0..view.len() {
+        let e = view.entry(i).expect("entry");
+        let name = core::str::from_utf8(e.name).expect("utf8");
+        let mut full = String::with_capacity_in(prefix.len() + 1 + name.len(), alloc);
+        if !prefix.is_empty() {
+            full.push_str(prefix);
+            full.push('/');
+        }
+        full.push_str(name);
+        if e.is_dir() {
+            naive_flatten_b3_tree(store, e.child_b3, full.as_str(), alloc, out);
+        } else {
+            out.push((full, e.mode, e.child_b3));
+        }
+    }
+}
+
+/// The refinement: `MerkleVfs::diff_trees(A, B)` equals the naive full-tree flatten diff over
+/// arbitrary random edits, mode flips, deletes, renames, and file<->dir swaps.
+fn run_merkle_diff_oracle<P: Planted<GitEnginePlant>>(plant: P) {
+    let alloc = test_alloc();
+    const PATHS: [&str; 9] = [
+        "a",
+        "a-b",
+        "a/x.rs",
+        "a/y.rs",
+        "dir/sub/f1.txt",
+        "dir/sub/f2.txt",
+        "dir/other.sh",
+        "root.toml",
+        "sym",
+    ];
+    check(Config::cases(80), |tape| {
+        let mut store = SimDualStore::new(alloc);
+        let mut root_a = empty_tree_dual();
+
+        // Populate tree A.
+        let n_init = tape.int_in(1..=6, "init_ops") as usize;
+        for _ in 0..n_init {
+            let p = PATHS[tape.below(PATHS.len() as u64, "init_path") as usize];
+            let mode = match tape.below(3, "init_mode") {
+                0 => 0o100644,
+                1 => 0o100755,
+                _ => 0o120000,
+            };
+            let content_id = tape.below(8, "init_content") as u8;
+            let body = [b'a' + content_id, b'\n'];
+            if let Ok(next) = MerkleVfs::put_file(&mut store, root_a.b3, p, mode, &body, alloc) {
+                root_a = next;
+            }
+        }
+
+        // Mutate tree A into tree B with random edits, mode changes, deletes, renames, file<->dir swaps!
+        let mut root_b = root_a;
+        let n_mut = tape.int_in(1..=8, "mut_ops") as usize;
+        for _ in 0..n_mut {
+            match tape.below(4, "op") {
+                0 => {
+                    // Put or modify content / mode (including pure mode-only flip on identical content!).
+                    let p = PATHS[tape.below(PATHS.len() as u64, "put_path") as usize];
+                    let mode = if tape.coin("exec") { 0o100755 } else { 0o100644 };
+                    let content_id = tape.below(8, "mut_content") as u8;
+                    let body = [b'a' + content_id, b'\n'];
+                    if let Ok(next) = MerkleVfs::put_file(&mut store, root_b.b3, p, mode, &body, alloc) {
+                        root_b = next;
+                    }
+                }
+                1 => {
+                    // Explicit mode-only flip on an existing file (guarantees planted bug control hits!).
+                    let p = PATHS[tape.below(PATHS.len() as u64, "flip_path") as usize];
+                    let mut existing = Vec::new_in(alloc);
+                    if let Ok(Some(ent)) = MerkleVfs::read_file(&store, root_b.b3, p, alloc, &mut existing) {
+                        let new_mode = if ent.mode == 0o100644 { 0o100755 } else { 0o100644 };
+                        if let Ok(next) = MerkleVfs::put_file(&mut store, root_b.b3, p, new_mode, &existing, alloc) {
+                            root_b = next;
+                        }
+                    }
+                }
+                2 => {
+                    // Delete path (triggers empty-dir pruning!).
+                    let p = PATHS[tape.below(PATHS.len() as u64, "rm_path") as usize];
+                    if let Ok(next) = MerkleVfs::remove_path(&mut store, root_b.b3, p, true, alloc) {
+                        root_b = next;
+                    }
+                }
+                _ => {
+                    // Rename path!
+                    let src = PATHS[tape.below(PATHS.len() as u64, "mv_src") as usize];
+                    let dst = PATHS[tape.below(PATHS.len() as u64, "mv_dst") as usize];
+                    if let Ok(next) = MerkleVfs::rename_path(&mut store, root_b.b3, src, dst, alloc) {
+                        root_b = next;
+                    }
+                }
+            }
+        }
+
+        // Run fast MerkleVfs::diff_trees_planted.
+        let mut fast_diff: AVec<'_, MerkleDiffEntry<'_>> = Vec::new_in(alloc);
+        MerkleVfs::diff_trees_planted(&store, root_a.b3, root_b.b3, alloc, &mut fast_diff, plant)
+            .expect("diff_trees");
+
+        // Compute naive full-tree flatten reference diff!
+        let mut flat_a = Vec::new_in(alloc);
+        let mut flat_b = Vec::new_in(alloc);
+        naive_flatten_b3_tree(&store, root_a.b3, "", alloc, &mut flat_a);
+        naive_flatten_b3_tree(&store, root_b.b3, "", alloc, &mut flat_b);
+        flat_a.sort_unstable_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+        flat_b.sort_unstable_by(|x, y| x.0.as_str().cmp(y.0.as_str()));
+
+        let mut expected: AVec<'_, (AString<'_>, MerkleDiffKind, u32, u32, Option<B3Id>, Option<B3Id>)> =
+            Vec::new_in(alloc);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < flat_a.len() || j < flat_b.len() {
+            let ord = match (i < flat_a.len(), j < flat_b.len()) {
+                (true, true) => flat_a[i].0.as_str().cmp(flat_b[j].0.as_str()),
+                (true, false) => core::cmp::Ordering::Less,
+                (false, true) => core::cmp::Ordering::Greater,
+                (false, false) => break,
+            };
+            match ord {
+                core::cmp::Ordering::Less => {
+                    expected.push((
+                        String::from_str_in(flat_a[i].0.as_str(), alloc),
+                        MerkleDiffKind::Removed,
+                        flat_a[i].1,
+                        0,
+                        Some(flat_a[i].2),
+                        None,
+                    ));
+                    i += 1;
+                }
+                core::cmp::Ordering::Greater => {
+                    expected.push((
+                        String::from_str_in(flat_b[j].0.as_str(), alloc),
+                        MerkleDiffKind::Added,
+                        0,
+                        flat_b[j].1,
+                        None,
+                        Some(flat_b[j].2),
+                    ));
+                    j += 1;
+                }
+                core::cmp::Ordering::Equal => {
+                    if flat_a[i].2 != flat_b[j].2 || flat_a[i].1 != flat_b[j].1 {
+                        let kind = if (flat_a[i].1 & 0o170000) != (flat_b[j].1 & 0o170000) {
+                            MerkleDiffKind::TypeChanged
+                        } else if flat_a[i].2 == flat_b[j].2 {
+                            MerkleDiffKind::ModeChanged
+                        } else {
+                            MerkleDiffKind::Modified
+                        };
+                        expected.push((
+                            String::from_str_in(flat_a[i].0.as_str(), alloc),
+                            kind,
+                            flat_a[i].1,
+                            flat_b[j].1,
+                            Some(flat_a[i].2),
+                            Some(flat_b[j].2),
+                        ));
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+
+        assert_eq!(fast_diff.len(), expected.len(), "diff entry count mismatch");
+        for (got, want) in fast_diff.iter().zip(expected.iter()) {
+            assert_eq!(got.path.as_str(), want.0.as_str());
+            assert_eq!(got.kind, want.1);
+            assert_eq!(got.old_mode, want.2);
+            assert_eq!(got.new_mode, want.3);
+            assert_eq!(got.old_b3, want.4);
+            assert_eq!(got.new_b3, want.5);
+        }
+    });
+}
+
+#[test]
+fn merkle_diff_matches_naive_flatten_oracle_dst() {
+    run_merkle_diff_oracle(NoPlant);
+}
+
+#[test]
+#[should_panic]
+fn the_oracle_catches_skip_diff_when_mode_changed() {
+    run_merkle_diff_oracle(GitEnginePlant::SkipDiffWhenModeChanged);
+}
+
+#[test]
+fn merkle_merge_and_ustar_tar_export_work() {
+    let alloc = test_alloc();
+    let mut store = SimDualStore::new(alloc);
+    let base = MerkleVfs::put_file(&mut store, empty_tree_b3(), "src/lib.rs", 0o100644, b"a\nb\nc\n", alloc)
+        .expect("base");
+    let base = MerkleVfs::put_file(&mut store, base.b3, "unchanged/big.txt", 0o100644, b"keep\n", alloc)
+        .expect("base2");
+    let ours = MerkleVfs::put_file(&mut store, base.b3, "src/lib.rs", 0o100644, b"A\nb\nc\n", alloc)
+        .expect("ours");
+    let theirs = MerkleVfs::put_file(&mut store, base.b3, "src/lib.rs", 0o100644, b"a\nb\nC\n", alloc)
+        .expect("theirs");
+
+    let merged = MerkleVfs::merge_trees(&mut store, base.b3, ours.b3, theirs.b3, MergeOpts::DEFAULT, alloc)
+        .expect("merge_trees");
+    assert!(merged.is_clean());
+    assert_eq!(merged.blobs_merged, 1);
+
+    let mut content = Vec::new_in(alloc);
+    let _ = MerkleVfs::read_file(&store, merged.tree.b3, "src/lib.rs", alloc, &mut content).expect("read");
+    assert_eq!(content.as_slice(), b"A\nb\nC\n");
+
+    // Export pure sans-IO POSIX ustar tar and verify header magic, checksum, and EOF blocks!
+    let mut tar_bytes = Vec::new_in(alloc);
+    let entries = MerkleVfs::export_tar(&store, merged.tree.b3, alloc, &mut tar_bytes).expect("export_tar");
+    assert!(entries >= 4); // 2 dirs + 2 files
+    assert_eq!(tar_bytes.len() % 512, 0);
+    assert_eq!(&tar_bytes[257..263], b"ustar\0");
+    assert!(tar_bytes[tar_bytes.len() - 1024..].iter().all(|&b| b == 0));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Crash-Recovery WAL + BGWS Superblock + Compaction DST + Planted Controls
+// ---------------------------------------------------------------------------
+
+/// Simulated crashable disk holding separate `durable` (synced) and `live` (unsynced) byte images
+/// for `wal.bgwl`, `slab-NNNN.bgob`, `index.bgix`, and `vfs.bgws` (`BGWS` v1).
+struct SimCrashDisk<'a> {
+    alloc: Alloc<'a>,
+    live_wal: AVec<'a, u8>,
+    durable_wal: AVec<'a, u8>,
+    live_bgws: AVec<'a, u8>,
+    durable_bgws: AVec<'a, u8>,
+    live_index: Option<AVec<'a, u8>>,
+    durable_index: Option<AVec<'a, u8>>,
+    durable_slabs: AVec<'a, (u16, AVec<'a, u8>)>,
+}
+
+impl<'a> SimCrashDisk<'a> {
+    fn new(alloc: Alloc<'a>) -> SimCrashDisk<'a> {
+        let mut wal = Vec::new_in(alloc);
+        write_wal_header(0, &mut wal);
+        let empty_ws = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64, alloc);
+        let mut bgws = Vec::new_in(alloc);
+        empty_ws.encode(&mut bgws).expect("encode init bgws");
+
+        let mut durable_wal = Vec::with_capacity_in(wal.len(), alloc);
+        durable_wal.extend_from_slice(&wal);
+        let mut durable_bgws = Vec::with_capacity_in(bgws.len(), alloc);
+        durable_bgws.extend_from_slice(&bgws);
+
+        SimCrashDisk {
+            alloc,
+            live_wal: wal,
+            durable_wal,
+            live_bgws: bgws,
+            durable_bgws,
+            live_index: None,
+            durable_index: None,
+            durable_slabs: Vec::new_in(alloc),
+        }
+    }
+
+    fn sync_wal(&mut self) {
+        self.durable_wal.clear();
+        self.durable_wal.extend_from_slice(&self.live_wal);
+    }
+
+    fn commit_bgws_atomic(&mut self, bytes: &[u8]) {
+        self.live_bgws.clear();
+        self.live_bgws.extend_from_slice(bytes);
+        self.durable_bgws.clear();
+        self.durable_bgws.extend_from_slice(bytes);
+    }
+
+    /// Simulates sudden power loss: tears unsynced WAL bytes to a random prefix `[durable..live]`
+    /// (and optionally corrupts the torn tail byte), reverting uncommitted metadata!
+    fn crash_and_tear(&mut self, keep_unsynced_bytes: usize, corrupt_tail: bool) {
+        let durable_len = self.durable_wal.len();
+        let extra = self.live_wal.len().saturating_sub(durable_len);
+        let torn_len = durable_len + keep_unsynced_bytes.min(extra);
+        self.live_wal.truncate(torn_len);
+        if corrupt_tail && torn_len > durable_len {
+            self.live_wal[torn_len - 1] ^= 0xA5;
+        }
+        self.live_bgws.clear();
+        self.live_bgws.extend_from_slice(&self.durable_bgws);
+        if let Some(ref di) = self.durable_index {
+            let mut copy = Vec::with_capacity_in(di.len(), self.alloc);
+            copy.extend_from_slice(di);
+            self.live_index = Some(copy);
+        } else {
+            self.live_index = None;
+        }
+    }
+}
+
+/// Read-only recovered view over a `SimCrashDisk`, implementing `DualObjectStore` for verification.
+struct RecoveredCrashStore<'d, 'a, P: Planted<GitEnginePlant>> {
+    disk: &'d SimCrashDisk<'a>,
+    alloc: Alloc<'a>,
+    wal_valid_len: u64,
+    wal_by_b3: Map<B3Id, WalEntry, BuildKeyHasher, Alloc<'a>>,
+    wal_by_sha1: Map<Oid, B3Id, BuildKeyHasher, Alloc<'a>>,
+    plant: P,
+}
+
+impl<'d, 'a, P: Planted<GitEnginePlant>> RecoveredCrashStore<'d, 'a, P> {
+    fn open(disk: &'d SimCrashDisk<'a>, alloc: Alloc<'a>, plant: P) -> Result<(WorkspaceSuperblock<'a>, RecoveredCrashStore<'d, 'a, P>), crate::GitError> {
+        let ws = WorkspaceSuperblock::decode(&disk.live_bgws, alloc)?;
+        let wal = WalReader::parse(&disk.live_wal, ws.wal_valid_len)?;
+        let mut entries = Vec::new_in(alloc);
+        wal.scan_records_planted(&mut entries, plant)?;
+        let mut wal_by_b3 = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(entries.len()) });
+        let mut wal_by_sha1 = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(entries.len()) });
+        for e in entries {
+            wal_by_b3.insert(e.id.b3, e);
+            wal_by_sha1.insert(e.id.sha1, e.id.b3);
+        }
+        let wal_valid_len = ws.wal_valid_len;
+        Ok((ws, RecoveredCrashStore { disk, alloc, wal_valid_len, wal_by_b3, wal_by_sha1, plant }))
+    }
+
+    fn dual_index(&self) -> Option<DualIndex<'d>> {
+        let bytes = self.disk.live_index.as_ref()?;
+        DualIndex::parse(bytes.as_slice(), 1_000_000).ok()
+    }
+}
+
+impl<'a, P: Planted<GitEnginePlant>> DualObjectStore<'a> for RecoveredCrashStore<'_, 'a, P> {
+    fn has_b3(&self, id: &B3Id) -> bool {
+        self.wal_by_b3.contains_key(id) || self.dual_index().is_some_and(|idx| idx.lookup_b3(id).is_some())
+    }
+
+    fn has_sha1(&self, oid: &Oid) -> bool {
+        self.wal_by_sha1.contains_key(oid) || self.dual_index().is_some_and(|idx| idx.lookup_sha1(oid).is_some())
+    }
+
+    fn b3_to_sha1(&self, id: &B3Id) -> Option<Oid> {
+        if let Some(e) = self.wal_by_b3.get(id) {
+            return Some(e.id.sha1);
+        }
+        self.dual_index().and_then(|idx| idx.lookup_b3(id)).map(|r| r.id.sha1)
+    }
+
+    fn sha1_to_b3(&self, oid: &Oid) -> Option<B3Id> {
+        if let Some(&b3) = self.wal_by_sha1.get(oid) {
+            return Some(b3);
+        }
+        self.dual_index().and_then(|idx| idx.lookup_sha1(oid)).map(|r| r.id.b3)
+    }
+
+    fn read_b3<'s>(&'s self, id: &B3Id, out: &mut AVec<'a, u8>) -> Result<Option<(ObjectKind, SlabPayload<'s>)>, crate::GitError> {
+        if let Some(e) = self.wal_by_b3.get(id) {
+            let wal = WalReader::parse(&self.disk.live_wal, self.wal_valid_len)?;
+            let rec = wal.read_at_planted(e.offset, 16 << 20, self.alloc, out, self.plant)?;
+            return Ok(Some((rec.kind, rec.payload)));
+        }
+        if let Some(row) = self.dual_index().and_then(|idx| idx.lookup_b3(id))
+            && let Some((_, slab_bytes)) = self.disk.durable_slabs.iter().find(|(sid, _)| *sid == row.slab_id)
+        {
+            let reader = SlabV2Reader::parse(slab_bytes.as_slice())?;
+            let rec = reader.read_at(row.offset, 16 << 20, self.alloc, out)?;
+            return Ok(Some((rec.kind, rec.payload)));
+        }
+        Ok(None)
+    }
+
+    fn blob_len_b3(&self, id: &B3Id) -> Option<u64> {
+        if let Some(e) = self.wal_by_b3.get(id) {
+            return Some(u64::from(e.raw_len));
+        }
+        self.dual_index().and_then(|idx| idx.lookup_b3(id)).map(|r| u64::from(r.raw_len))
+    }
+
+    fn write_raw_dual(&mut self, _id: DualId, _kind: ObjectKind, _canonical_body: &[u8]) -> Result<(), crate::GitError> {
+        Err(crate::GitError { file: crate::GitFile::Wal, at: 0, kind: ErrorKind::UnexpectedReply })
+    }
+
+    fn list_dual_ids(&self, _out: &mut AVec<'a, DualId>) -> Result<(), crate::GitError> {
+        Ok(())
+    }
+}
+
+/// Recursively verifies every reachable tree and blob in `root` is readable and matches its BLAKE3 digest!
+fn verify_reachable_tree<'a, P: Planted<GitEnginePlant>>(
+    store: &RecoveredCrashStore<'_, 'a, P>,
+    root: B3Id,
+    alloc: Alloc<'a>,
+) {
+    if root == empty_tree_b3() {
+        return;
+    }
+    let mut tree_buf = Vec::new_in(alloc);
+    let view = store
+        .read_tree_b3(&root, &mut tree_buf)
+        .expect("read reachable tree")
+        .expect("reachable tree must exist after crash");
+    assert_eq!(view.compute_b3().expect("compute b3"), root);
+    let mut blob_buf = Vec::new_in(alloc);
+    for i in 0..view.len() {
+        let e = view.entry(i).expect("entry");
+        if e.is_dir() {
+            verify_reachable_tree(store, e.child_b3, alloc);
+        } else {
+            let (kind, payload) = store
+                .read_b3(&e.child_b3, &mut blob_buf)
+                .expect("read reachable blob")
+                .expect("reachable blob must exist after crash");
+            assert_eq!(kind, ObjectKind::Blob);
+            let bytes = match payload {
+                SlabPayload::Borrowed(s) => s,
+                SlabPayload::InOut => blob_buf.as_slice(),
+            };
+            assert_eq!(file_b3(bytes), e.child_b3, "recovered blob BLAKE3 digest mismatch");
+        }
+    }
+}
+
+/// The invariant: crashing and tearing unsynced bytes at any boundary between `BGWL` v1 WAL
+/// appends, `BGWS` v1 atomic superblock flips, and `BGOB` v2 / `BGIX` v2 compactions ALWAYS
+/// recovers cleanly to either the exact pre-op or post-op state with zero corrupt/missing objects,
+/// and any single-bit corruption inside a committed WAL record is refused by CRC-32.
+fn run_wal_crash_recovery_dst<P: Planted<GitEnginePlant>>(plant: P) {
+    let alloc = test_alloc();
+    const FILES: [&str; 5] = ["src/a.rs", "src/b.rs", "Cargo.toml", "docs/x.md", "bin/run.sh"];
+
+    check(Config::cases(48), |tape| {
+        let mut disk = SimCrashDisk::new(alloc);
+        let mut mem = SimDualStore::new(alloc);
+        let mut committed_root = empty_tree_dual();
+        let mut committed_gen = 0u64;
+        let mut next_slab_id = 0u16;
+
+        let n_steps = tape.int_in(2..=8, "steps") as usize;
+        for step in 0..n_steps {
+            let path = FILES[tape.below(FILES.len() as u64, "path") as usize];
+            let len = tape.int_in(4..=200, "len") as usize;
+            let mut body = Vec::with_capacity_in(len, alloc);
+            for j in 0..len {
+                body.push(b'a' + (((step * 17 + j) % 26) as u8));
+            }
+            let mode = if path.ends_with(".sh") { 0o100755 } else { 0o100644 };
+
+            // Capture newly written objects from `put_file` by diffing `mem` before/after!
+            let mut before_ids = Vec::new_in(alloc);
+            mem.list_dual_ids(&mut before_ids).expect("before");
+            let mut before_set: Map<B3Id, (), BuildKeyHasher, Alloc<'_>> =
+                Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(before_ids.len()) });
+            for d in &before_ids {
+                before_set.insert(d.b3, ());
+            }
+
+            let new_root = MerkleVfs::put_file(&mut mem, committed_root.b3, path, mode, &body, alloc)
+                .expect("put_file");
+
+            // Append every newly created object to `live_wal` (unsynced yet!).
+            let mut after_ids = Vec::new_in(alloc);
+            mem.list_dual_ids(&mut after_ids).expect("after");
+            let mut obj_buf = Vec::new_in(alloc);
+            let comp = if tape.coin("zstd") {
+                SlabCompression::AutoZstd
+            } else {
+                SlabCompression::RawOnly
+            };
+            for d in &after_ids {
+                if before_set.contains_key(&d.b3) {
+                    continue;
+                }
+                let kind = mem.read_b3_into(&d.b3, &mut obj_buf).expect("read").expect("present");
+                append_wal_record(*d, kind, &obj_buf, comp, alloc, &mut disk.live_wal).expect("wal append");
+            }
+            let new_wal_len = disk.live_wal.len() as u64;
+
+            // Decide whether power cuts BEFORE wal sync!
+            let crash_before_sync = tape.coin("crash_before_sync");
+            if plant.has(GitEnginePlant::UpdateSuperblockBeforeWalSync) {
+                // Planted bug: persist BGWS BEFORE syncing WAL!
+                let mut ws = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
+                ws.generation += 1;
+                ws.wal_valid_len = new_wal_len;
+                ws.work_tree = new_root;
+                let mut enc = Vec::new_in(alloc);
+                ws.encode(&mut enc).expect("encode");
+                disk.commit_bgws_atomic(&enc);
+                if crash_before_sync {
+                    let tear = tape.below(32, "tear") as usize;
+                    disk.crash_and_tear(tear, true);
+                    let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant)
+                        .expect("recovery must not fail after crash");
+                    verify_reachable_tree(&rec_store, rec_ws.work_tree.b3, alloc);
+                    continue;
+                }
+                disk.sync_wal();
+                committed_root = new_root;
+                committed_gen += 1;
+            } else if crash_before_sync {
+                // Proper order: WAL not synced yet -> BGWS NOT updated yet! Power cuts mid-append!
+                let tear = tape.below(64, "tear") as usize;
+                disk.crash_and_tear(tear, true);
+                let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant)
+                    .expect("recovery after pre-sync crash must succeed");
+                assert_eq!(rec_ws.work_tree, committed_root);
+                assert_eq!(rec_ws.generation, committed_gen);
+                verify_reachable_tree(&rec_store, rec_ws.work_tree.b3, alloc);
+                // Truncate torn unsynced tail back to `wal_valid_len` before continuing (as driver does).
+                disk.live_wal.truncate(rec_ws.wal_valid_len as usize);
+                disk.sync_wal();
+                continue;
+            } else {
+                // Proper order: sync WAL first, THEN atomically flip BGWS!
+                disk.sync_wal();
+                let mut ws = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
+                ws.generation += 1;
+                ws.wal_valid_len = new_wal_len;
+                ws.work_tree = new_root;
+                let mut enc = Vec::new_in(alloc);
+                ws.encode(&mut enc).expect("encode");
+                disk.commit_bgws_atomic(&enc);
+                committed_root = new_root;
+                committed_gen += 1;
+            }
+
+            // Periodically compact WAL -> BGOB v2 + BGIX v2 + fresh WAL!
+            if tape.coin("compact") {
+                let ws_cur = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
+                let existing_idx = disk
+                    .durable_index
+                    .as_ref()
+                    .map(|b| DualIndex::parse(b.as_slice(), 1_000_000).expect("parse idx"));
+                let wal_reader = WalReader::parse(&disk.durable_wal, ws_cur.wal_valid_len).expect("wal");
+                let compacted = compact_wal_to_slab_v2(existing_idx, wal_reader, next_slab_id, alloc)
+                    .expect("compact");
+                disk.durable_slabs.push((next_slab_id, compacted.slab_bytes));
+                next_slab_id += 1;
+                let mut idx_copy = Vec::with_capacity_in(compacted.index_bytes.len(), alloc);
+                idx_copy.extend_from_slice(&compacted.index_bytes);
+                disk.live_index = Some(compacted.index_bytes);
+                disk.durable_index = Some(idx_copy);
+                disk.live_wal = compacted.fresh_wal_bytes;
+                disk.sync_wal();
+                let mut next_ws = ws_cur;
+                next_ws.wal_valid_len = WAL_HEADER_LEN as u64;
+                let mut enc = Vec::new_in(alloc);
+                next_ws.encode(&mut enc).expect("encode");
+                disk.commit_bgws_atomic(&enc);
+            }
+
+            // Verify recovery succeeds and entire reachable tree matches!
+            let (rec_ws, rec_store) = RecoveredCrashStore::open(&disk, alloc, plant).expect("open");
+            assert_eq!(rec_ws.work_tree, committed_root);
+            verify_reachable_tree(&rec_store, rec_ws.work_tree.b3, alloc);
+        }
+
+        // Finally, inject a 1-bit silent bitflip inside a committed WAL record (if WAL non-empty)
+        // and assert CRC-32 refuses it loudly!
+        let ws_end = WorkspaceSuperblock::decode(&disk.durable_bgws, alloc).expect("bgws");
+        if ws_end.wal_valid_len as usize > WAL_HEADER_LEN + 8 {
+            disk.live_wal[WAL_HEADER_LEN + 4] ^= 0x01;
+            let res = RecoveredCrashStore::open(&disk, alloc, plant);
+            assert!(
+                matches!(res, Err(e) if e.kind == ErrorKind::ChecksumMismatch),
+                "expected ChecksumMismatch on corrupted committed WAL record"
+            );
+        }
+    });
+}
+
+#[test]
+fn wal_and_superblock_crash_recovery_dst() {
+    run_wal_crash_recovery_dst(NoPlant);
+}
+
+#[test]
+#[should_panic]
+fn the_oracle_catches_skip_wal_crc_check() {
+    run_wal_crash_recovery_dst(GitEnginePlant::SkipWalCrcCheck);
+}
+
+#[test]
+#[should_panic]
+fn the_oracle_catches_update_superblock_before_wal_sync() {
+    run_wal_crash_recovery_dst(GitEnginePlant::UpdateSuperblockBeforeWalSync);
+}

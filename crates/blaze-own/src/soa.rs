@@ -1052,30 +1052,6 @@ unsafe impl<#[may_dangle] C: Columns, A: Allocator> Drop for Soa<C, A> {
     }
 }
 
-/// The old names, whose cost the name did not say; each forwards to the one that says it.
-impl<C: Columns, A: Allocator> Soa<C, A> {
-    #[deprecated(note = "renamed `remove_swap`, beside `remove_shift`")]
-    #[track_caller]
-    #[inline]
-    pub fn swap_remove(&mut self, row: usize) -> C {
-        self.remove_swap(row)
-    }
-
-    #[deprecated(note = "linear: use `insert_shift`, which says so")]
-    #[track_caller]
-    #[inline]
-    pub fn insert(&mut self, row: usize, new: C) {
-        self.insert_shift(row, new);
-    }
-
-    #[deprecated(note = "linear: use `remove_shift`, or `remove_swap` when order does not matter")]
-    #[track_caller]
-    #[inline]
-    pub fn remove(&mut self, row: usize) -> C {
-        self.remove_shift(row)
-    }
-}
-
 impl<C: CloneColumns, A: Allocator> Soa<C, A> {
     /// A copy in another allocator: every column in one block of exactly `len` rows in `alloc`,
     /// each row cloned in turn (a row's fields are cloned by `Clone`, so a field that owns memory
@@ -1350,24 +1326,6 @@ macro_rules! soa {
             #[track_caller]
             pub fn remove_shift(&mut self, row: usize) -> $Row {
                 $Row::__from_columns(self.raw.remove_shift(row))
-            }
-
-            #[deprecated(note = "renamed `remove_swap`, beside `remove_shift`")]
-            #[track_caller]
-            pub fn swap_remove(&mut self, row: usize) -> $Row {
-                self.remove_swap(row)
-            }
-
-            #[deprecated(note = "linear: use `insert_shift`, which says so")]
-            #[track_caller]
-            pub fn insert(&mut self, row: usize, new: $Row) {
-                self.insert_shift(row, new);
-            }
-
-            #[deprecated(note = "linear: use `remove_shift`, or `remove_swap` when order does not matter")]
-            #[track_caller]
-            pub fn remove(&mut self, row: usize) -> $Row {
-                self.remove_shift(row)
             }
 
             /// Keeps the rows `keep` says yes to; costs and panics as `Soa::retain`'s.

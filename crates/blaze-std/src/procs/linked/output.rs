@@ -282,15 +282,31 @@ const fn part(part: Part, why: PartFault) -> OutputFault {
     OutputFault::Part { part, why }
 }
 
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn has_byte(bytes: &[u8], needle: u8) -> bool {
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == needle {
+            return true;
+        }
+        i = i.wrapping_add(1);
+    }
+    false
+}
+
 /// `bytes` holds no NUL.
 #[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 fn no_nul(bytes: &[u8], at: Part) -> Result<(), OutputFault> {
-    match bytes.contains(&0) {
-        true => Err(part(at, PartFault::Nul)),
-        false => Ok(()),
+    if has_byte(bytes, 0) {
+        Err(part(at, PartFault::Nul))
+    } else {
+        Ok(())
     }
 }
 
@@ -311,20 +327,24 @@ impl<'a> OutputSpec<'a> {
         if let Some(arg0) = opts.arg0 {
             no_nul(arg0.as_bytes(), Part::Arg0).map_err(refuse)?;
         }
-        for (at, arg) in opts.args.iter().enumerate() {
+        let mut at = 0usize;
+        while let Some(arg) = opts.args.get(at) {
             no_nul(arg.as_bytes(), Part::Arg(at as u32)).map_err(refuse)?;
+            at = at.wrapping_add(1);
         }
-        for (at, (name, value)) in opts.env.iter().enumerate() {
-            let at = at as u32;
+        let mut at = 0usize;
+        while let Some((name, value)) = opts.env.get(at) {
+            let idx = at as u32;
             let name = name.as_bytes();
             if name.is_empty() {
-                return Err(refuse(part(Part::EnvName(at), PartFault::Empty)));
+                return Err(refuse(part(Part::EnvName(idx), PartFault::Empty)));
             }
-            no_nul(name, Part::EnvName(at)).map_err(refuse)?;
-            if name.contains(&b'=') {
-                return Err(refuse(part(Part::EnvName(at), PartFault::Equals)));
+            no_nul(name, Part::EnvName(idx)).map_err(refuse)?;
+            if has_byte(name, b'=') {
+                return Err(refuse(part(Part::EnvName(idx), PartFault::Equals)));
             }
-            no_nul(value.as_bytes(), Part::EnvValue(at)).map_err(refuse)?;
+            no_nul(value.as_bytes(), Part::EnvValue(idx)).map_err(refuse)?;
+            at = at.wrapping_add(1);
         }
         no_nul(opts.dir.as_host_path().as_bytes(), Part::Dir).map_err(refuse)?;
         Ok(OutputSpec {
@@ -449,7 +469,8 @@ impl<P: Planted<CollectPlant>> Collector<P> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn next(&self) -> Step {
-        let any_open = self.open[0] || self.open[1];
+        let [out_open, err_open] = self.open;
+        let any_open = out_open || err_open;
         if let Some(exit) = self.exit {
             if !any_open || self.plant.has(CollectPlant::DoneAtExit) {
                 return Step::Done(exit);
@@ -485,7 +506,8 @@ impl<P: Planted<CollectPlant>> Collector<P> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     fn after_read(&mut self, stream: OutStream) {
-        self.turn = match (stream, self.open[1]) {
+        let [_, err_open] = self.open;
+        self.turn = match (stream, err_open) {
             (OutStream::Stdout, true) => 1,
             _ => 2,
         };
@@ -500,17 +522,25 @@ impl<P: Planted<CollectPlant>> Collector<P> {
         let at = stream.at();
         match got {
             Got::Bytes(len) => {
-                let kept = self.kept[at].saturating_add(len);
+                let prev = self.kept.get(at).copied().unwrap_or(0);
+                let limit = self.most.get(at).copied().unwrap_or(0);
+                let kept = prev.saturating_add(len);
                 let most = match self.plant.has(CollectPlant::MostOffByOne) {
-                    true => self.most[at].saturating_add(1),
-                    false => self.most[at],
+                    true => limit.saturating_add(1),
+                    false => limit,
                 };
                 if kept > most {
-                    return Err(OutputFault::TooMuch { stream, most: self.most[at] });
+                    return Err(OutputFault::TooMuch { stream, most: limit });
                 }
-                self.kept[at] = kept;
+                if let Some(slot) = self.kept.get_mut(at) {
+                    *slot = kept;
+                }
             }
-            Got::Closed => self.open[at] = false,
+            Got::Closed => {
+                if let Some(slot) = self.open.get_mut(at) {
+                    *slot = false;
+                }
+            }
             Got::Nothing => {}
         }
         self.after_read(stream);
@@ -542,7 +572,11 @@ impl<P: Planted<CollectPlant>> Collector<P> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn kept(&self, stream: OutStream) -> usize {
-        self.kept[stream.at()]
+        let [out, err] = self.kept;
+        match stream {
+            OutStream::Stdout => out,
+            OutStream::Stderr => err,
+        }
     }
 }
 

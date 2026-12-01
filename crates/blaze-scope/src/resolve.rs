@@ -1384,6 +1384,12 @@ impl<'r, 'a> Built<'r, 'a> {
     /// [`Built::lookup`] with the glob walk in `scratch`, which a caller asking many names keeps
     /// (the cell core's dependency reads, cells/deps.rs): the same answer from the same reads.
     pub(crate) fn lookup_in(&self, module: ItemKey, ns: Namespace, name: &'a str, scratch: &mut blaze_surface::ThroughScratch<'_>) -> Option<Binding> {
+        self.lookup_tracked_in(module, ns, name, scratch).binding()
+    }
+
+    /// Like [`Built::lookup_in`], distinguishing a direct own-binding hit in `module`
+    /// ([`DepLookup::Direct`]) from a glob-walked or absent result ([`DepLookup::Walked`]).
+    pub(crate) fn lookup_tracked_in(&self, module: ItemKey, ns: Namespace, name: &'a str, scratch: &mut blaze_surface::ThroughScratch<'_>) -> DepLookup {
         struct Records<'q, 'r, 'a> {
             built: &'q Built<'r, 'a>,
             ns: Namespace,
@@ -1407,13 +1413,35 @@ impl<'r, 'a> Built<'r, 'a> {
                 Ok(Node::Edges { edges: scope.globs(), krate: other.key(), chain })
             }
         }
-        let other = self.of(module)?;
+        let Some(other) = self.of(module) else { return DepLookup::Walked(None) };
         if let Some(b) = other.scope(module).and_then(|s| s.get(ns, name)) {
-            return Some(b);
+            return DepLookup::Direct(b);
         }
         let mut sources = Records { built: self, ns, name };
-        let p = blaze_surface::through_in(&mut sources, Def::module(module), scratch).ok()??;
-        Some(Binding { def: p.def, vis: p.vis, origin: Origin::Glob, expansion: 0, state: p.state })
+        let found = blaze_surface::through_in(&mut sources, Def::module(module), scratch)
+            .ok()
+            .flatten()
+            .map(|p| Binding { def: p.def, vis: p.vis, origin: Origin::Glob, expansion: 0, state: p.state });
+        DepLookup::Walked(found)
+    }
+}
+
+/// Result of [`Built::lookup_tracked_in`]: distinguishes a direct own-binding hit in `module`
+/// (which depends ONLY on `module`'s `(ns, name)` binding cell, never its glob edges) from a
+/// glob-walked or absent result (which also depends on glob edges or enum variants).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DepLookup {
+    Direct(Binding),
+    Walked(Option<Binding>),
+}
+
+impl DepLookup {
+    #[inline]
+    pub(crate) fn binding(self) -> Option<Binding> {
+        match self {
+            DepLookup::Direct(b) => Some(b),
+            DepLookup::Walked(found) => found,
+        }
     }
 }
 
@@ -3408,10 +3436,14 @@ fn root_plan<'a>(
             return Err(&*why.into_bump_str());
         };
         let mut at = other.root();
+        let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
         for segment in p.path {
-            let found = built.lookup(at, Namespace::Types, segment, alloc);
-            built.ask(|| crate::asked::Question::lookup(at, Namespace::Types, segment, found, alloc));
-            match found {
+            let tracked = built.lookup_tracked_in(at, Namespace::Types, segment, &mut scratch);
+            match tracked {
+                DepLookup::Direct(b) => built.ask(|| crate::asked::Question::direct_name(at, Namespace::Types, segment, b)),
+                DepLookup::Walked(found) => built.ask(|| crate::asked::Question::lookup(at, Namespace::Types, segment, found, alloc)),
+            }
+            match tracked.binding() {
                 Some(b) if b.state == BindingState::Determined => at = b.def.key,
                 found => {
                     push_fmt(&mut why, format_args!("`{}", other.name()));
@@ -3556,7 +3588,7 @@ impl<'a> ShadowedMacros<'a> {
 
     fn insert_sorted(&mut self, name: &'a str) {
         if let Err(pos) = self.names.binary_search(&name) {
-            self.names.insert(pos, name);
+            self.names.insert_shift(pos, name);
         }
     }
 }

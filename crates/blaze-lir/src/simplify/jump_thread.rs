@@ -1696,7 +1696,9 @@ fn is_bottom_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
                 Some(prev) if prev == guard.end_v => {}
                 Some(_) => return false,
             }
-            all_ult &= guard.is_ult;
+            if !guard.is_ult {
+                all_ult = false;
+            }
             if arg == inst_u32 {
                 has_self_inst_edge = true;
             }
@@ -1744,7 +1746,9 @@ fn is_bottom_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
             let Some(entry_ult) = find_entry_ptr_end_guard(view, cfg, *edge, entry_base, end_v, end_off) else {
                 return false;
             };
-            all_ult &= entry_ult;
+            if !entry_ult {
+                all_ult = false;
+            }
         }
     }
 

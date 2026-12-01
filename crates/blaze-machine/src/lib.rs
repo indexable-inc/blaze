@@ -511,7 +511,7 @@ pub trait Handler<R: Request> {
     /// `&'s [u8]` answers live cleanly on the handler's stack/scratch frame without global alloc).
     fn perform<Out>(
         &mut self,
-        request: R,
+        #[blaze::consumes] request: R,
         deliver: impl FnOnce(Perform<R::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error>;
 }
@@ -554,9 +554,9 @@ pub struct DriveOpts {
 /// The one driver loop: start, perform, resume, repeat—with bounded step fuel and bounded
 /// graceful cancellation cleanup.
 pub fn drive<M, Ctx, H>(
-    handler: &mut H,
+    #[blaze::consumes] handler: &mut H,
     cx: &mut Ctx,
-    machine: M,
+    #[blaze::consumes] machine: M,
     opts: DriveOpts,
 ) -> Result<M::Out, DriveError<M::Err, H::Error>>
 where

@@ -85,23 +85,31 @@ unsafe extern "C" {
     /// again) with `mode` ([`RtldFlags::bits`]); null on failure, with [`dlerror`] saying why.
     ///
     /// replaces libc::dlopen
+    #[blaze::noalloc(trusted = "libSystem dlopen C call")]
+    #[blaze::nopanic(trusted = "libSystem dlopen C call")]
     pub fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
 
     /// `dlerror` (dlfcn.h): the calling thread's last loader error as text, valid until its
     /// next loader call; null where none is pending (and reading it clears it).
     ///
     /// replaces libc::dlerror
+    #[blaze::noalloc(trusted = "libSystem dlerror C call")]
+    #[blaze::nopanic(trusted = "libSystem dlerror C call")]
     pub fn dlerror() -> *mut c_char;
 
     /// `dlclose` (dlfcn.h): one count of `handle` given back.
     ///
     /// replaces libc::dlclose
+    #[blaze::noalloc(trusted = "libSystem dlclose C call")]
+    #[blaze::nopanic(trusted = "libSystem dlclose C call")]
     pub fn dlclose(handle: *mut c_void) -> c_int;
 
     /// `dladdr` (dlfcn.h): what image and symbol `address` is in, into `info`; 0 where it is in
     /// no image.
     ///
     /// replaces libc::dladdr
+    #[blaze::noalloc(trusted = "libSystem dladdr C call")]
+    #[blaze::nopanic(trusted = "libSystem dladdr C call")]
     pub fn dladdr(address: *const c_void, info: *mut Dl_info) -> c_int;
 }
 
@@ -164,17 +172,23 @@ unsafe extern "C" {
     /// replaces libc::_dyld_image_count
     /// replaces libc::dl_iterate_phdr (macOS: _dyld_image_count with _dyld_get_image_header and _dyld_get_image_vmaddr_slide; Linux has no kernel form: AT_PHDR/AT_PHNUM and /proc/self/maps)
     /// replaces libc::dl_phdr_info (macOS: the image's header and slide from the _dyld_* calls; Linux has no kernel form)
+    #[blaze::noalloc(trusted = "libSystem dyld query")]
+    #[blaze::nopanic(trusted = "libSystem dyld query")]
     pub safe fn _dyld_image_count() -> u32;
 
     /// `_dyld_get_image_name` (mach-o/dyld.h): image `index`'s path; null past the end.
     ///
     /// replaces libc::_dyld_get_image_name
+    #[blaze::noalloc(trusted = "libSystem dyld query")]
+    #[blaze::nopanic(trusted = "libSystem dyld query")]
     pub fn _dyld_get_image_name(index: u32) -> *const c_char;
 
     /// `_dyld_get_image_header` (mach-o/dyld.h): image `index`'s `struct mach_header` (a
     /// `mach_header_64` on a 64-bit system), where it is mapped; null past the end.
     ///
     /// replaces libc::_dyld_get_image_header
+    #[blaze::noalloc(trusted = "libSystem dyld query")]
+    #[blaze::nopanic(trusted = "libSystem dyld query")]
     pub fn _dyld_get_image_header(index: u32) -> *const c_void;
 
     /// `_dyld_get_image_vmaddr_slide` (mach-o/dyld.h): what ASLR added to image `index`'s
@@ -182,5 +196,7 @@ unsafe extern "C" {
     /// image 0's, typed.
     ///
     /// replaces libc::_dyld_get_image_vmaddr_slide
+    #[blaze::noalloc(trusted = "libSystem dyld query")]
+    #[blaze::nopanic(trusted = "libSystem dyld query")]
     pub fn _dyld_get_image_vmaddr_slide(index: u32) -> isize;
 }

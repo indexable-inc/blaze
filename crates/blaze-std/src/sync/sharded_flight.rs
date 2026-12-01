@@ -196,7 +196,7 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A, SHARDS> {
         let Some(pos) = guard.iter().position(|e| e.token == token) else {
             return false;
         };
-        guard.swap_remove(pos);
+        guard.remove_swap(pos);
         shard.active.store(guard.len(), Ordering::Release);
         if shard.waiters.load(Ordering::SeqCst) > 0 {
             shard.signal.notify_all();
@@ -322,7 +322,7 @@ impl<K: Eq + Hash, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A,
         let Some(pos) = guard.iter().position(|e| e.key == *key && e.token == token) else {
             return false;
         };
-        guard.swap_remove(pos);
+        guard.remove_swap(pos);
         shard.active.store(guard.len(), Ordering::Release);
         if shard.waiters.load(Ordering::SeqCst) > 0 {
             shard.signal.notify_all();

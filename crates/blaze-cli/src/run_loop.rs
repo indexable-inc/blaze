@@ -197,6 +197,135 @@ pub(crate) fn drive<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Alloc
     drive_with(child, needs, resolve, ahead, bounds, signals, inbox, out, Plant::None)
 }
 
+/// Outcome of one non-blocking [`OutFlush::flush`] attempt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FlushAct {
+    /// Proceed with the loop turn (`out` drained, partial write still within bound, or child hung up).
+    Continue,
+    /// `bounds.until` passed during backpressure; caller must kill `child` and return `LoopError::Deadline`.
+    Deadline(Duration),
+}
+
+/// Incremental non-blocking wire outbox cursor shared by [`drive_with`] and
+/// `own_process::drive_tiered` (Rule 30).
+pub(crate) struct OutFlush {
+    out_at: usize,
+    write_since: Option<Duration>,
+}
+
+impl OutFlush {
+    pub(crate) const fn new() -> OutFlush {
+        OutFlush { out_at: 0, write_since: None }
+    }
+
+    /// Validates that `ahead` holds only whole frames and stages it into `out`.
+    pub(crate) fn queue_ahead<A: Allocator>(
+        &mut self,
+        ahead: &[u8],
+        out: &mut std::vec::Vec<u8, A>,
+    ) -> Result<(), LoopError> {
+        out.clear();
+        self.out_at = 0;
+        self.write_since = None;
+        if !ahead.is_empty() {
+            let whole = whole_messages(ahead);
+            if whole != ahead.len() {
+                return Err(LoopError::Child(RunError {
+                    step: RunStep::Send,
+                    proc: None,
+                    fault: RunFault::Channel(ChannelError::NotWhole { at: whole, of: ahead.len() }),
+                }));
+            }
+            out.extend_from_slice(ahead);
+        }
+        Ok(())
+    }
+
+    /// Compacts already-sent prefix bytes out of `out` before appending new frames.
+    pub(crate) fn compact<A: Allocator>(&mut self, out: &mut std::vec::Vec<u8, A>) {
+        if self.out_at > 0 {
+            let rem = out.len().saturating_sub(self.out_at);
+            out.copy_within(self.out_at.., 0);
+            out.truncate(rem);
+            self.out_at = 0;
+        }
+    }
+
+    /// Returns `true` when unsent bytes remain in `out`.
+    pub(crate) fn has_pending(&self, out: &[u8]) -> bool {
+        self.out_at < out.len()
+    }
+
+    /// Next write-progress deadline if a partial write is currently in progress.
+    pub(crate) fn write_bound(&self, write_limit: Duration) -> Deadline {
+        self.write_since.map_or(Deadline::NEVER, |since| Deadline::after(since, write_limit))
+    }
+
+    /// Attempts one non-blocking `send_some` of pending bytes in `out` to `child`.
+    /// When `check_deadline` is `true`, enforces `bounds.until` and `bounds.write` on backpressure.
+    pub(crate) fn flush<C: RunChild, A: Allocator>(
+        &mut self,
+        child: &mut C,
+        out: &mut std::vec::Vec<u8, A>,
+        bounds: &Bounds,
+        open: &mut bool,
+        check_deadline: bool,
+    ) -> Result<FlushAct, LoopError> {
+        if !*open {
+            return Ok(FlushAct::Continue);
+        }
+        let Some(pending) = out.get(self.out_at..) else {
+            return Ok(FlushAct::Continue);
+        };
+        if pending.is_empty() {
+            return Ok(FlushAct::Continue);
+        }
+        match child.send_some(pending, Deadline::PASSED) {
+            Ok(Write::Bytes(n)) if n > 0 => {
+                self.out_at += n;
+                if self.out_at >= out.len() {
+                    out.clear();
+                    self.out_at = 0;
+                    self.write_since = None;
+                } else {
+                    self.write_since = Some(child.now());
+                }
+                Ok(FlushAct::Continue)
+            }
+            Ok(Write::Bytes(_) | Write::Deadline) => {
+                let cur = child.now();
+                if check_deadline {
+                    if bounds.until.passed(cur) {
+                        return Ok(FlushAct::Deadline(cur));
+                    }
+                    let since = *self.write_since.get_or_insert(cur);
+                    if cur.saturating_sub(since) >= bounds.write {
+                        return Err(LoopError::Child(RunError {
+                            step: RunStep::Send,
+                            proc: None,
+                            fault: RunFault::Channel(ChannelError::WriteDeadline {
+                                sent: self.out_at,
+                                of: out.len(),
+                            }),
+                        }));
+                    }
+                } else {
+                    self.write_since.get_or_insert(cur);
+                }
+                Ok(FlushAct::Continue)
+            }
+            Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
+                *open = false;
+                out.clear();
+                self.out_at = 0;
+                self.write_since = None;
+                Ok(FlushAct::Continue)
+            }
+            Err(error) => Err(LoopError::Child(error)),
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "`drive` and the test's plant")]
 fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     mut child: C,
@@ -213,22 +342,10 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     let mut served = 0u64;
     let mut torn = None;
     let mut relay = Relay::new(bounds.grace);
-    let mut out_at = 0usize;
-    let mut write_since: Option<Duration> = None;
+    let mut out_flush = OutFlush::new();
     // Today's start list, queued before any of the program's messages is read (run.md D124),
     // and flushed incrementally alongside reads so arbitrary payload sizes never deadlock.
-    out.clear();
-    if !ahead.is_empty() {
-        let whole = whole_messages(ahead);
-        if whole != ahead.len() {
-            return Err(LoopError::Child(RunError {
-                step: RunStep::Send,
-                proc: None,
-                fault: RunFault::Channel(ChannelError::NotWhole { at: whole, of: ahead.len() }),
-            }));
-        }
-        out.extend_from_slice(ahead);
-    }
+    out_flush.queue_ahead(ahead, out)?;
     loop {
         let now = child.now();
         if bounds.until.passed(now) {
@@ -252,51 +369,16 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
             Plant::GraceUncapped => Deadline::NEVER,
             Plant::None | Plant::DropPartial | Plant::KillAtOnce => relay.bound(),
         };
-        if open
-            && let Some(pending) = out.get(out_at..)
-            && !pending.is_empty()
-        {
-            match child.send_some(pending, Deadline::PASSED) {
-                Ok(Write::Bytes(n)) if n > 0 => {
-                    out_at += n;
-                    if out_at >= out.len() {
-                        out.clear();
-                        out_at = 0;
-                        write_since = None;
-                    } else {
-                        write_since = Some(child.now());
-                    }
-                }
-                Ok(Write::Bytes(_) | Write::Deadline) => {
-                    let cur = child.now();
-                    if bounds.until.passed(cur) {
-                        let killed = child.kill().map_err(LoopError::Child)?;
-                        return Err(LoopError::Deadline { at: cur, killed: killed.exit });
-                    }
-                    let since = *write_since.get_or_insert(cur);
-                    if cur.saturating_sub(since) >= bounds.write {
-                        return Err(LoopError::Child(RunError {
-                            step: RunStep::Send,
-                            proc: None,
-                            fault: RunFault::Channel(ChannelError::WriteDeadline { sent: out_at, of: out.len() }),
-                        }));
-                    }
-                }
-                Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
-                    open = false;
-                    out.clear();
-                    out_at = 0;
-                    write_since = None;
-                }
-                Err(error) => return Err(LoopError::Child(error)),
-            }
+        if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, true)? {
+            let killed = child.kill().map_err(LoopError::Child)?;
+            return Err(LoopError::Deadline { at, killed: killed.exit });
         }
-        let write_bound = write_since.map_or(Deadline::NEVER, |since| Deadline::after(since, bounds.write));
+        let write_bound = out_flush.write_bound(bounds.write);
         let tick = Deadline::after(now, bounds.tick).min(bounds.until).min(grace_end).min(write_bound);
         if open {
             let mut try_recv = true;
             let mut recv_deadline = tick;
-            if out_at < out.len() {
+            if out_flush.has_pending(out) {
                 let ready = child.wait_ready(true, true, tick).map_err(LoopError::Child)?;
                 if ready.writable && !ready.readable {
                     continue;
@@ -307,12 +389,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
             if try_recv {
                 match child.recv_message(inbox, LONGEST_FRAME, recv_deadline) {
                     Ok(Message::Whole { .. }) => {
-                        if out_at > 0 {
-                            let rem = out.len() - out_at;
-                            out.copy_within(out_at.., 0);
-                            out.truncate(rem);
-                            out_at = 0;
-                        }
+                        out_flush.compact(out);
                         // The program is blocked on its need while it is served: the live line may
                         // show, and is erased before the answer frees it.
                         resolve.watch().see(Step::Waits);
@@ -331,33 +408,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
                             }
                             Plant::DropPartial => inbox.clear(),
                         }
-                        if let Some(pending) = out.get(out_at..)
-                            && !pending.is_empty()
-                        {
-                            match child.send_some(pending, Deadline::PASSED) {
-                                Ok(Write::Bytes(n)) if n > 0 => {
-                                    out_at += n;
-                                    if out_at >= out.len() {
-                                        out.clear();
-                                        out_at = 0;
-                                        write_since = None;
-                                    } else {
-                                        write_since = Some(child.now());
-                                    }
-                                }
-                                Ok(Write::Bytes(_) | Write::Deadline) => {
-                                    write_since.get_or_insert_with(|| child.now());
-                                }
-                                // The child's end closed while it was answered: its end is next.
-                                Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
-                                    open = false;
-                                    out.clear();
-                                    out_at = 0;
-                                    write_since = None;
-                                }
-                                Err(error) => return Err(LoopError::Child(error)),
-                            }
-                        }
+                        let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                         continue;
                     }
                     Ok(Message::Deadline) => {}
@@ -370,7 +421,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
                     Err(error) => return Err(LoopError::Child(error)),
                 }
             }
-            if out_at < out.len() {
+            if out_flush.has_pending(out) {
                 continue;
             }
         }

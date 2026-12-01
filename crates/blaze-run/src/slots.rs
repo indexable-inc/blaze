@@ -418,7 +418,7 @@ impl<'a> Slots<'a> {
         let Some(at) = self.threads.iter().position(|known| *known == thread) else {
             return Err(Error::NoThread { thread });
         };
-        self.threads.swap_remove(at);
+        self.threads.remove_swap(at);
         for batch in &mut self.batches {
             batch.waiting.retain(|waits| *waits != thread);
         }
@@ -449,7 +449,7 @@ impl<'a> Slots<'a> {
                 continue;
             };
             if complete && !frames.contains(&batch.body) {
-                batch.waiting.swap_remove(at);
+                batch.waiting.remove_swap(at);
             }
         }
         Ok(())
@@ -464,7 +464,7 @@ impl<'a> Slots<'a> {
                 at += 1;
                 continue;
             }
-            let batch = self.batches.remove(at);
+            let batch = self.batches.remove_shift(at);
             self.freed_through = self.freed_through.max(batch.stamp);
             self.bodies[batch.body.0 as usize].life = Life::Freed;
             out.push(Write::Free { body: batch.body });

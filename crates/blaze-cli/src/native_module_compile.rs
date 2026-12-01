@@ -1275,6 +1275,7 @@ impl<'a, 'p> crate::parallel_walk::WorkerMakerFactory for NativeCompileFactory<'
             frame,
             lang_crates: self.lang_crates,
             body_sources: Some(body_sources),
+            impl_shelf: None,
         };
         let mut maker = Maker::of_start(
             nr,
@@ -4033,6 +4034,7 @@ fn emit_native_from_records<'a, 'p>(
         frame,
         lang_crates,
         body_sources: Some(body_sources),
+        impl_shelf: None,
     };
     let mut coord_maker = Maker::of_start(
         coord_nr,

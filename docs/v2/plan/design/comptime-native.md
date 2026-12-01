@@ -5,8 +5,9 @@ date: 2026-11-20
 ---
 # Compile-time code: grants and protocol
 
-Today blaze compiles proc-macro crates and pure-Rust build scripts itself to wasm64 (memory64)
-modules and runs them in-process under Wasmtime, sandboxed (`crates/blaze-proc-macro/src/wasm64_runtime.rs`).
+Today blaze compiles proc-macro crates and pure-Rust build scripts itself to native host modules
+(`crates/blaze-cli/src/native_module_compile.rs`) and runs them through
+`crates/blaze-proc-macro/src/native_bridge.rs` (superseding the earlier wasm64/Wasmtime runtime).
 Native tools and C-linking build scripts are the remaining gap and go to the hypervisor micro-VM
 sandbox. This doc holds what every route shares: what a run may reach, how it asks, and what keys
 its record.

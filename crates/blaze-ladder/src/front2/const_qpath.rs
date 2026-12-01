@@ -150,11 +150,10 @@ fn close_angle(text: &str, open: usize) -> Option<usize> {
 fn split_as(inner: &str) -> Option<(&str, &str)> {
     let b = inner.as_bytes();
     let (mut depth, mut i) = (0u32, 0usize);
-    while i < b.len() {
-        let c = b[i];
+    while let Some(&c) = b.get(i) {
         if word(c) {
             let s = i;
-            while i < b.len() && word(b[i]) {
+            while b.get(i).copied().is_some_and(word) {
                 i += 1;
             }
             if depth == 0 && inner.get(s..i) == Some("as") {
@@ -162,14 +161,14 @@ fn split_as(inner: &str) -> Option<(&str, &str)> {
                 let r = inner.get(i..)?.trim();
                 return if l.is_empty() || r.is_empty() { None } else { Some((l, r)) };
             }
-            continue;
+        } else {
+            if c == b'<' || c == b'(' || c == b'[' {
+                depth += 1;
+            } else if (c == b'>' || c == b')' || c == b']') && depth > 0 {
+                depth -= 1;
+            }
+            i += 1;
         }
-        match c {
-            b'<' | b'(' | b'[' => depth += 1,
-            b'>' | b')' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
     }
     None
 }

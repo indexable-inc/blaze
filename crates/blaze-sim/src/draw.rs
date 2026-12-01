@@ -583,8 +583,6 @@ impl Tape {
     }
 
     /// A `T` by its own rule.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn any<T: Any>(&self, label: &'static str) -> T {
         T::any(self, label)
@@ -604,6 +602,7 @@ fn unit_f32(tape: &Tape, label: &'static str) -> f32 {
 /// A type with a draw of its own: what `#[blaze::contract_test]` draws a function's arguments
 /// with. Calm is the type's simplest value (0, false, empty, `None`).
 pub trait Any: Sized {
+    #[blaze::nonblocking]
     fn any(tape: &Tape, label: &'static str) -> Self;
 }
 

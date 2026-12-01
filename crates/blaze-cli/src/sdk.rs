@@ -91,9 +91,9 @@ pub(crate) const XCODE_DEFAULT: &str = "/Applications/Xcode.app/Contents/Develop
 /// The developer folder taken when no link is there and Xcode is not.
 pub(crate) const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 /// The records' folder, beneath the home: one file per key ([`record_name`]).
-pub(crate) const ANSWERS: &str = ".blaze/v2/sdk-answers";
+pub(crate) const ANSWERS: &str = blaze_paths::home::SDK_ANSWERS;
 /// The records' folder relative to an already-opened `~/.blaze` directory (`Home::dir`).
-const ANSWERS_IN_HOME: &str = "v2/sdk-answers";
+const ANSWERS_IN_HOME: &str = blaze_paths::home::names::SDK_ANSWERS;
 /// The record's form.
 pub(crate) const MAGIC: &[u8; 4] = b"BSK2";
 const KEY_DOMAIN: &str = "blaze-cli sdk: xcrun, its arguments and its environment 2";

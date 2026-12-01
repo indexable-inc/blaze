@@ -170,11 +170,18 @@ impl Given {
         tape: Option<&str>,
     ) -> Result<Given, GivenError> {
         let seed = match seed {
-            Some(value) => Some(number::<u64>(SEED, value)?),
+            Some(value) => Some(number_u64(SEED, value)?),
             None => None,
         };
         let seeds = match seeds {
-            Some(value) => Some(number::<u32>(SEEDS, value)?),
+            Some(value) => {
+                let n = number_u64(SEEDS, value)?;
+                let n = u32::try_from(n).map_err(|_| GivenError::NotANumber {
+                    setting: SEEDS,
+                    value: value.to_owned(),
+                })?;
+                Some(n)
+            }
             None => None,
         };
         if seeds == Some(0) {
@@ -199,16 +206,24 @@ impl Given {
     }
 }
 
-/// A setting's value as a decimal number: digits only, no sign, no space. The value is checked
-/// to be decimal digits first, so the parse can only fail by being out of the type's range,
-/// which `GivenError::NotANumber` says (the `map_err` replaces the error and still returns it:
-/// `blaze::discarded_error` does not report it).
-fn number<N: core::str::FromStr>(setting: &'static str, value: &str) -> Result<N, GivenError> {
+/// A setting's value as a decimal `u64`: digits only, no sign, no space.
+fn number_u64(setting: &'static str, value: &str) -> Result<u64, GivenError> {
     let refused = || GivenError::NotANumber { setting, value: value.to_owned() };
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
         return Err(refused());
     }
-    value.parse::<N>().map_err(|_| refused())
+    let mut out = 0u64;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return Err(refused());
+        }
+        out = out
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+            .ok_or_else(refused)?;
+    }
+    Ok(out)
 }
 
 /// Names the setting and its value, and why it was refused.
@@ -681,7 +696,16 @@ impl Search {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub fn reached_point(&self, point: impl Point) -> bool {
+    pub fn reached_point<
+        #[blaze::pure]
+        #[blaze::nopanic]
+        #[blaze::noalloc]
+        #[blaze::nonblocking]
+        P: Point,
+    >(
+        &self,
+        point: P,
+    ) -> bool {
         self.reached.scan_for(&point.id().path()).is_some()
     }
 
@@ -848,9 +872,9 @@ impl Search {
         match ended {
             Ended::Passed => {
                 self.passed += 1;
-                for point in &record.reached {
-                    if self.reached.scan_for(point).is_none() {
-                        self.reached.push(*point);
+                for &point in &record.reached {
+                    if !has_str(self.reached.as_slice(), point) {
+                        self.reached.push(point);
                     }
                 }
                 self.tally.case(record);
@@ -967,10 +991,15 @@ impl Search {
         let mut missing = Vec::new();
         match reach {
             Reach::Asked => {
-                let typed = self.config.must_reach_points.iter().map(|point| point.path());
-                for point in self.config.must_reach.iter().copied().chain(typed) {
-                    if self.reached.scan_for(&point).is_none() && !missing.contains(&point) {
+                for &point in self.config.must_reach {
+                    if !has_str(self.reached.as_slice(), point) && !has_str(&missing, point) {
                         missing.push(point);
+                    }
+                }
+                for point in self.config.must_reach_points {
+                    let path = point.path();
+                    if !has_str(self.reached.as_slice(), path) && !has_str(&missing, path) {
+                        missing.push(path);
                     }
                 }
             }
@@ -983,6 +1012,15 @@ impl Search {
         self.verdict = Some(verdict);
         self.stage = Stage::Done;
     }
+}
+
+fn has_str(list: &[&'static str], target: &str) -> bool {
+    for &item in list {
+        if item == target {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a run's verdict asks for the points of `Config::must_reach`.

@@ -645,7 +645,7 @@ fn the_entry_makes_one_instance_and_a_second_run_makes_none() {
     assert_eq!(declares, [symbol_of(A), symbol_of(B)], "main's record declares a and b, in its entry's order");
     assert_eq!(calls.get(), 1, "the maker made more than main: the walk went ahead of what was asked");
     let first = lazy.tally();
-    assert_eq!(first, Tally { reached: 1, found: 0, made: 1, unkeyed: 0 });
+    assert_eq!(first, Tally { reached: 1, found: 0, made: 1, unkeyed: 0, ..Tally::default() });
     drop(lazy);
     assert!(folder.held.contains(&record.0), "main's record was published without its file");
     assert_eq!(store.puts, 1, "main's entry was not put, or another was");
@@ -660,7 +660,7 @@ fn the_entry_makes_one_instance_and_a_second_run_makes_none() {
         Resolved::Unknown => panic!("main is unknown on the second run"),
         Resolved::Waiting => panic!("main waited for its code under `Codes::Serial`"),
     };
-    assert_eq!(second, Tally { reached: 1, found: 1, made: 0, unkeyed: 0 });
+    assert_eq!(second, Tally { reached: 1, found: 1, made: 0, unkeyed: 0, ..Tally::default() });
     assert_eq!(calls.get(), 1, "the second run made an instance its store holds");
     println!("lazy parent: first run {first}; second run {second}");
 }
@@ -827,7 +827,7 @@ fn a_list_under_todays_certificate_starts_cold() {
     // a, a callee of placed main: made alone.
     needs.serve(&mut lazy, &need(Needed::Symbol(symbol_of(A))), &mut out).expect("served");
     assert_eq!(calls.get(), 2, "a was not made, or leaf was made before it was asked");
-    assert_eq!(lazy.tally(), Tally { reached: 3, found: 1, made: 2, unkeyed: 0 });
+    assert_eq!(lazy.tally(), Tally { reached: 3, found: 1, made: 2, unkeyed: 0, ..Tally::default() });
     println!("lazy parent: today's list placed cold; a row without its file resolved; a placed row's callee made alone");
 }
 
@@ -875,7 +875,7 @@ fn an_unreached_callee_is_walked_to_from_the_roots() {
         other => panic!("b, never stepped, is made at its call: {other:?}"),
     }
     assert_eq!(calls.get(), 4);
-    assert_eq!(lazy.tally(), Tally { reached: 4, found: 0, made: 4, unkeyed: 0 });
+    assert_eq!(lazy.tally(), Tally { reached: 4, found: 0, made: 4, unkeyed: 0, ..Tally::default() });
     println!("lazy parent: an unreached callee walked to from the roots; rows stepped ahead served once");
 }
 
@@ -909,7 +909,7 @@ fn a_records_statics_are_told_once_before_its_publish() {
     told.extend(data.iter().map(|d| d.symbol));
     assert_eq!(told.as_slice(), [static_of(S), static_of(T)], "the record's statics, its own first, the cycle once");
     assert_eq!(calls.get(), 3, "shout, S and T each made once");
-    assert_eq!(lazy.tally(), Tally { reached: 3, found: 0, made: 3, unkeyed: 0 });
+    assert_eq!(lazy.tally(), Tally { reached: 3, found: 0, made: 3, unkeyed: 0, ..Tally::default() });
     match lazy.resolve(&static_of(S)) {
         Ok(Resolved::Unknown) => {}
         other => panic!("a static's symbol was answered as a need: {other:?}"),
@@ -942,7 +942,7 @@ fn a_records_statics_are_told_once_before_its_publish() {
         Line::Code(_) | Line::Named(_) | Line::Values(_) => None,
     }));
     assert_eq!((codes.as_slice(), kept.as_slice()), (&[symbol_of(SHOUT)][..], &[static_of(S), static_of(T)][..]), "the record that brought data is not a start-list group with its data before it");
-    assert_eq!(again.tally(), Tally { reached: 3, found: 3, made: 0, unkeyed: 0 });
+    assert_eq!(again.tally(), Tally { reached: 3, found: 3, made: 0, unkeyed: 0, ..Tally::default() });
     assert_eq!(calls.get(), 4, "the second run made a static or an instance its store holds");
     println!("lazy parent: statics told once with the first record, Declare Data Publish; second run found {}", again.tally().found);
 }
@@ -2456,4 +2456,145 @@ fn code_relay_routes_distinct_suites_to_affinity_workers() {
         (Worker(2), SuiteId(2)),
     ];
     assert_eq!(workers.seen.borrow().as_slice(), &expected, "CodeRelay must route suites to their affinity workers");
+}
+
+#[test]
+fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculative_errors() {
+    let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+
+    let mut store = MemoryStore::new_in(alloc);
+    let mut folder = ToyFolder::default();
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
+    lazy.make_by(Codes::Pooled);
+
+    // 1. Begin MAIN on demand, verify duplicate demand returns AlreadyInFlight with 0 duplicate makes.
+    let main_sym = symbol_of(MAIN);
+    let PooledLookup::Begun(main_job) = lazy.begin_pooled_demand(&main_sym, shared).expect("begin MAIN") else {
+        panic!("expected Begun(MAIN)");
+    };
+    assert_eq!(main_job.symbol, main_sym.0);
+    assert_eq!(lazy.in_flight_len(), 1);
+    let PooledLookup::AlreadyInFlight { waiting_on } = lazy.begin_pooled_demand(&main_sym, shared).expect("dup MAIN") else {
+        panic!("expected AlreadyInFlight(MAIN)");
+    };
+    assert_eq!(waiting_on, main_sym.0);
+    assert_eq!(calls.get(), 0, "main thread maker must not run under Codes::Pooled");
+
+    // 2. Finish MAIN with PGO weights ranking B (1000) above A (50); verify callees returned in B, A order!
+    let worker_calls = Cell::new(0);
+    let mut worker_maker = ToyMaker { calls: &worker_calls, typed: true };
+    let mut main_entry = Vec::new_in(alloc);
+    main_job.order.make(&mut worker_maker, &main_job.proof, main_job.name.as_slice(), &mut main_entry).expect("make MAIN");
+    let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
+    pgo.insert(symbol_of(A).0, 50);
+    pgo.insert(symbol_of(B).0, 1000);
+    let mut callees = Vec::new_in(alloc);
+    assert!(
+        lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), shared, &mut callees)
+            .expect("finish MAIN")
+    );
+    assert_eq!(callees.len(), 2, "MAIN declares both B and A");
+    assert_eq!(callees[0].0.symbol, symbol_of(B).0, "higher-PGO callee B must be ranked first");
+    assert_eq!(callees[0].1, 1000);
+    assert_eq!(callees[1].0.symbol, symbol_of(A).0, "lower-PGO callee A must be ranked second");
+    assert_eq!(callees[1].1, 50);
+    // Both A and B are concurrently in_flight now!
+    assert_eq!(lazy.in_flight_len(), 2);
+
+    // 3. Publish MAIN while A and B are BOTH still in_flight (zero head-of-line blocking!).
+    let mut needs = Needs::new(alloc);
+    let mut out = wire_out(alloc);
+    assert!(needs.answer(Needed::Symbol(main_sym), &mut lazy, &mut out).expect("answer MAIN"));
+
+    // 4. Demand B (upgrades in-place from Speculative -> Demand) and finish B while A stays in_flight!
+    let b_sym = symbol_of(B);
+    let PooledLookup::AlreadyInFlight { waiting_on } = lazy.begin_pooled_demand(&b_sym, shared).expect("demand B") else {
+        panic!("expected AlreadyInFlight(B)");
+    };
+    assert_eq!(waiting_on, b_sym.0);
+    let b_job = callees.remove(0).0;
+    let a_job = callees.remove(0).0;
+    let mut b_entry = Vec::new_in(alloc);
+    b_job.order.make(&mut worker_maker, &b_job.proof, b_job.name.as_slice(), &mut b_entry).expect("make B");
+    let mut b_callees = Vec::new_in(alloc);
+    assert!(
+        lazy.finish_pooled_symbol(b_sym.0, b_entry.as_slice(), None, Some(&pgo), shared, &mut b_callees)
+            .expect("finish B")
+    );
+    assert!(matches!(lazy.begin_pooled_demand(&b_sym, shared).expect("B ready"), PooledLookup::Ready));
+    assert!(needs.answer(Needed::Symbol(b_sym), &mut lazy, &mut out).expect("answer B while A still in_flight"));
+
+    // 5. Fail speculative A: held until actually demanded (returns Ok(None)); demanding A surfaces CodeRefused!
+    let make_refusal = |msg: &str| {
+        let mut s = blaze_own::String::new_in(shared);
+        s.push_str(msg);
+        CodeRefusal { at: None, cause: None, walk: s, instance: None, site: None, whole: true }
+    };
+    assert!(
+        lazy.fail_pooled_demand(a_job.symbol, make_refusal("speculative failure"))
+            .expect("fail speculative A")
+            .is_none(),
+        "speculative refusal must be held, not surfaced immediately"
+    );
+    assert!(!lazy.has_in_flight(a_job.symbol));
+    match lazy.begin_pooled_demand(&symbol_of(A), shared) {
+        Err(ParentError::CodeRefused { symbol, .. }) => assert_eq!(symbol, a_job.symbol),
+        other => panic!("demanding A after held speculative refusal must surface CodeRefused, got {other:?}"),
+    }
+
+    // 6. Now begin A on Demand and fail it: must return Ok(Some(CodeRefused)) immediately!
+    let PooledLookup::Begun(a_demand_job) = lazy.begin_pooled_demand(&symbol_of(A), shared).expect("re-begin A") else {
+        panic!("expected Begun(A)");
+    };
+    let surfaced = lazy
+        .fail_pooled_demand(a_demand_job.symbol, make_refusal("demand failure"))
+        .expect("fail demand A");
+    assert!(
+        matches!(surfaced, Some(ParentError::CodeRefused { symbol, .. }) if symbol == a_demand_job.symbol),
+        "demand refusal must surface immediately"
+    );
+    assert_eq!(lazy.in_flight_len(), 0);
+}
+
+#[test]
+fn needs_o1_symbol_slot_key_try_answer_settled_and_fail_overran() {
+    let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut needs = Needs::new(alloc);
+    let mut out = wire_out(alloc);
+
+    let sym1 = Symbol([1; 32]);
+    let sym9 = Symbol([9; 32]);
+    assert_eq!(needs.decode_symbol(Needed::Symbol(sym1)).expect("decode"), sym1);
+    assert!(matches!(needs.decode_symbol(Needed::Slot(Slot(0))), Err(ParentError::UndeclaredSlot { slot: 0 })));
+    assert!(!needs.try_answer_settled(Needed::Symbol(sym1), &mut out).expect("unsettled"));
+    assert!(needs.symbol_slot_key(&sym1.0).is_none());
+
+    // Settle sym1 (Published) and sym9 (Unknown) via Fixed resolver.
+    assert!(needs.answer(Needed::Symbol(sym1), &mut Fixed, &mut out).expect("answer 1"));
+    assert!(needs.answer(Needed::Symbol(sym9), &mut Fixed, &mut out).expect("answer 9"));
+    assert_eq!(
+        needs.symbol_slot_key(&sym1.0),
+        Some((Slot(0), CodeKey(blaze_ids::ContentId(sym1.0)))),
+        "O(1) symbol_slot_key must return (Slot, CodeKey)"
+    );
+    assert!(needs.symbol_slot_key(&sym9.0).is_none(), "Unknown symbol has no slot_key");
+
+    // Non-blocking try_answer_settled handles both Published (by Slot) and Unknown without touching resolver.
+    out.clear();
+    assert!(needs.try_answer_settled(Needed::Slot(Slot(0)), &mut out).expect("settled 1"));
+    assert!(needs.try_answer_settled(Needed::Symbol(sym9), &mut out).expect("settled 9"));
+    needs.fail_overran(Needed::Slot(Slot(0)), blaze_run::Nanos(123_456), &mut out).expect("fail_overran");
+    assert_eq!(
+        frames(&out),
+        ["Publish 0 10", "Failed Unresolved", "Failed Overran { bound: 123456 }"],
+    );
 }

@@ -873,156 +873,106 @@ fn std_expr_arg_bucket(name: &str, arg_count: u16, has_semi: bool) -> u16 {
     }
 }
 
-/// Digests the block-module and std-macro shape of a `Fn`/`Const`/`Static` item's whole text
-/// into `feed` for `names_digest.rs`.
-///
-/// Returns `true` when the caller must hash the item whole (`whole = true`): the body contains
-/// an item keyword (`ITEM_WORDS`), an attribute `#` inside a block, a non-std / path-qualified
-/// / raw macro call, unbalanced brackets, or exceeds the fixed stack bounds (rule 18).
-///
-/// Returns `false` when the body's only block-writing constructs (if any) are bare, unqualified
-/// [`STD_EXPR_MACROS`] calls, after feeding the deterministic written-block parent tree and
-/// std-macro call shapes into `feed`. When the body writes no blocks at all (including the fast
-/// `!may_write_block(text)` path), feeds `[0]`.
-pub(crate) fn digest_body_blocks(text: &str, alloc: Alloc<'_>, feed: &mut impl FnMut(&[u8])) -> bool {
-    const MAX_BRACKETS: usize = 64;
-    const MAX_BLOCKS: usize = 128;
-    const MAX_CALLS: usize = 128;
-    const MAX_CFG_ATTRS: usize = 64;
-    const NO_BLOCK: u16 = u16::MAX;
+/// One bare [`STD_EXPR_MACROS`] call recorded while checking whether a [`NestedCall`]'s arguments
+/// contain only ordinary expression tokens and nested bare [`STD_EXPR_MACROS`] calls.
+#[derive(Clone, Copy)]
+struct StdCallRec {
+    macro_idx: u8,
+    delim: u8,
+    arg_count: u16,
+    in_arg: bool,
+    has_semi: bool,
+    arg_brace_depth: u16,
+}
 
-    if !may_write_block(text) {
-        feed(&[0]);
-        return false;
+const MAX_STD_ARG_BRACKETS: usize = 64;
+const MAX_STD_ARG_CALLS: usize = 64;
+
+/// Classifies a [`NestedCall`] as a pure bare [`STD_EXPR_MACROS`] call whose prefix attributes
+/// (if any) are inert (`!attrs_emit`) and whose argument tree contains no item keywords
+/// (`ITEM_WORDS`), no `#` attributes, and no non-std / path-qualified / raw / `$` macro calls.
+///
+/// Returns `Some((calls, count))` with the outer call at index `0` followed by any nested bare
+/// [`STD_EXPR_MACROS`] calls in text order, or `None` when the caller must hash the call's exact
+/// source slice verbatim.
+fn std_expr_call_shape(text: &str, call: NestedCall) -> Option<([StdCallRec; MAX_STD_ARG_CALLS], usize)> {
+    let path_start = usize::try_from(call.path.start).ok()?;
+    let path_end = usize::try_from(call.path.end).ok()?;
+    let range_start = usize::try_from(call.range.start).ok()?;
+    let range_end = usize::try_from(call.range.end).ok()?;
+    if range_start > path_start || path_end > range_end {
+        return None;
     }
+    let path = text.get(path_start..path_end)?;
+    let macro_idx = STD_EXPR_MACROS.binary_search(&path).ok().and_then(|idx| u8::try_from(idx).ok())?;
+    let prefix = text.get(range_start..path_start)?;
+    if !prefix.is_empty() && attrs_emit(prefix) {
+        return None;
+    }
+    let tail = text.get(path_end..range_end)?;
 
     #[derive(Clone, Copy)]
-    enum FrameKind {
-        Brace { block: u16 },
+    enum ArgFrame {
         Call { call_idx: u16, close: TokenKind },
-        Other { close: TokenKind },
+        Other { close: TokenKind, is_brace: bool },
     }
 
     #[derive(Clone, Copy)]
-    enum Prev {
+    enum ArgPrev {
         Other,
         Colon,
         DoubleColon,
+        Dollar,
         Ident { std_idx: Option<u8>, not_macro: bool },
         RawOrGroup,
         Bang { std_idx: Option<u8> },
     }
 
-    #[derive(Clone, Copy)]
-    struct CallRec {
-        block: u16,
-        macro_idx: u8,
-        delim: u8,
-        arg_count: u16,
-        in_arg: bool,
-        has_semi: bool,
-        arg_brace_depth: u16,
-    }
-
-    let mut stack = [FrameKind::Other { close: TokenKind::CloseParen }; MAX_BRACKETS];
+    let mut stack = [ArgFrame::Other { close: TokenKind::CloseParen, is_brace: false }; MAX_STD_ARG_BRACKETS];
     let mut sp = 0usize;
-    let mut brace_depth = 0usize;
-    let mut call_depth = 0usize;
-    let mut arg_brace_depth = 0u16;
-
-    let mut block_parent = [NO_BLOCK; MAX_BLOCKS];
-    let mut block_written = [false; MAX_BLOCKS];
-    let mut block_count = 0usize;
-
-    let mut calls = [CallRec { block: NO_BLOCK, macro_idx: 0, delim: 0, arg_count: 0, in_arg: false, has_semi: false, arg_brace_depth: 0 }; MAX_CALLS];
+    let mut calls = [StdCallRec { macro_idx: 0, delim: 0, arg_count: 0, in_arg: false, has_semi: false, arg_brace_depth: 0 }; MAX_STD_ARG_CALLS];
     let mut call_count = 0usize;
-
-    let mut cfg_attrs = [(Range { start: 0, end: 0 }, 0u16, 0u16); MAX_CFG_ATTRS];
-    let mut cfg_attr_count = 0usize;
-    let mut comma_count = 0u16;
-
-    let mut prev = Prev::Other;
-    let mut after_pound = false;
-    let mut attr_depth = 0u32;
-    let mut attr_start = 0usize;
-    let mut attr_is_inner = false;
+    let mut arg_brace_depth = 0u16;
+    let mut prev = ArgPrev::Other;
+    // 0: expecting `!`; 1: expecting opening delimiter; 2: inside arguments; 3: outer call closed.
+    let mut stage = 0u8;
     let mut at = 0usize;
 
-    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+    for token in tokenize(tail, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
-        let Ok(len) = usize::try_from(token.len) else {
-            return true;
-        };
-        let Some(end) = at.checked_add(len) else {
-            return true;
-        };
+        let len = usize::try_from(token.len).ok()?;
+        let end = at.checked_add(len)?;
         at = end;
         let kind = token.kind;
         if matches!(kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
             continue;
         }
-        if attr_depth > 0 {
-            match kind {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                    let Some(next) = attr_depth.checked_add(1) else {
-                        return true;
-                    };
-                    attr_depth = next;
-                }
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    attr_depth -= 1;
-                    if attr_depth == 0
-                        && !attr_is_inner
-                        && kind == TokenKind::CloseBracket
-                        && text.get(attr_start..at).is_some_and(|s| s.contains("cfg"))
-                    {
-                        let (Ok(s), Ok(e), Ok(blk)) = (u32::try_from(attr_start), u32::try_from(at), u16::try_from(block_count)) else {
-                            return true;
-                        };
-                        let Some(slot) = cfg_attrs.get_mut(cfg_attr_count) else {
-                            return true;
-                        };
-                        *slot = (Range { start: s, end: e }, blk, comma_count);
-                        cfg_attr_count += 1;
-                    }
-                }
-                _ => {}
+        if stage == 0 {
+            if kind != TokenKind::Bang {
+                return None;
             }
+            stage = 1;
             continue;
         }
-        if brace_depth == 0 {
-            let was_pound = core::mem::take(&mut after_pound);
-            match kind {
-                TokenKind::Pound => {
-                    after_pound = true;
-                    attr_start = start;
-                    attr_is_inner = false;
-                    prev = Prev::Other;
-                    continue;
-                }
-                TokenKind::Bang if was_pound => {
-                    after_pound = true;
-                    attr_is_inner = true;
-                    prev = Prev::Other;
-                    continue;
-                }
-                TokenKind::OpenBracket if was_pound => {
-                    attr_depth = 1;
-                    prev = Prev::Other;
-                    continue;
-                }
-                TokenKind::Comma => {
-                    let Some(next) = comma_count.checked_add(1) else {
-                        return true;
-                    };
-                    comma_count = next;
-                }
-                _ => {}
-            }
+        if stage == 1 {
+            let (delim, close) = match kind {
+                TokenKind::OpenParen => (b'(', TokenKind::CloseParen),
+                TokenKind::OpenBracket => (b'[', TokenKind::CloseBracket),
+                TokenKind::OpenBrace => (b'{', TokenKind::CloseBrace),
+                _ => return None,
+            };
+            calls[0] = StdCallRec { macro_idx, delim, arg_count: 0, in_arg: false, has_semi: false, arg_brace_depth: 0 };
+            call_count = 1;
+            stack[0] = ArgFrame::Call { call_idx: 0, close };
+            sp = 1;
+            stage = 2;
+            continue;
+        }
+        if stage == 3 {
+            return None;
         }
 
-        // Track direct top-level arguments of an open `STD_EXPR_MACROS` call.
-        if let Some(FrameKind::Call { call_idx, close }) = sp.checked_sub(1).and_then(|top| stack.get(top)).copied()
+        if let Some(ArgFrame::Call { call_idx, close }) = sp.checked_sub(1).and_then(|top| stack.get(top)).copied()
             && kind != close
             && let Some(rec) = calls.get_mut(usize::from(call_idx))
         {
@@ -1034,10 +984,7 @@ pub(crate) fn digest_body_blocks(text: &str, alloc: Alloc<'_>, feed: &mut impl F
                 }
                 _ => {
                     if !rec.in_arg {
-                        let Some(next) = rec.arg_count.checked_add(1) else {
-                            return true;
-                        };
-                        rec.arg_count = next;
+                        rec.arg_count = rec.arg_count.checked_add(1)?;
                         rec.in_arg = true;
                     }
                 }
@@ -1050,277 +997,313 @@ pub(crate) fn digest_body_blocks(text: &str, alloc: Alloc<'_>, feed: &mut impl F
             TokenKind::OpenBrace => Some((b'{', TokenKind::CloseBrace)),
             _ => None,
         };
-
         if let Some((delim, close)) = open_delim {
-            if let Prev::Bang { std_idx } = prev {
-                if brace_depth == 0 && call_depth == 0 {
-                    return true;
+            if let ArgPrev::Bang { std_idx } = prev {
+                let nested_idx = std_idx?;
+                if call_count >= MAX_STD_ARG_CALLS || sp >= MAX_STD_ARG_BRACKETS {
+                    return None;
                 }
-                if brace_depth > 0 {
-                    let Some(macro_idx) = std_idx else {
-                        return true;
-                    };
-                    if call_count >= MAX_CALLS || sp >= MAX_BRACKETS {
-                        return true;
-                    }
-                    let enclosing = stack
-                        .get(..sp)
-                        .and_then(|active| {
-                            active.iter().rev().find_map(|frame| match *frame {
-                                FrameKind::Brace { block } if block != NO_BLOCK => Some(block),
-                                _ => None,
-                            })
-                        })
-                        .unwrap_or(NO_BLOCK);
-                    if call_depth == 0 && enclosing != NO_BLOCK {
-                        let mut cur = enclosing;
-                        while cur != NO_BLOCK {
-                            let idx = usize::from(cur);
-                            let Some(slot) = block_written.get_mut(idx) else {
-                                return true;
-                            };
-                            if *slot {
-                                break;
-                            }
-                            *slot = true;
-                            cur = block_parent.get(idx).copied().unwrap_or(NO_BLOCK);
-                        }
-                    }
-                    let Ok(call_idx) = u16::try_from(call_count) else {
-                        return true;
-                    };
-                    if let Some(slot) = calls.get_mut(call_count) {
-                        *slot = CallRec {
-                            block: if call_depth == 0 { enclosing } else { NO_BLOCK },
-                            macro_idx,
-                            delim,
-                            arg_count: 0,
-                            in_arg: false,
-                            has_semi: false,
-                            arg_brace_depth,
-                        };
-                    } else {
-                        return true;
-                    }
-                    call_count += 1;
-                    if let Some(slot) = stack.get_mut(sp) {
-                        *slot = FrameKind::Call { call_idx, close };
-                    } else {
-                        return true;
-                    }
-                    sp += 1;
-                    call_depth += 1;
-                    prev = Prev::Other;
-                    continue;
-                }
+                let call_idx = u16::try_from(call_count).ok()?;
+                *calls.get_mut(call_count)? = StdCallRec {
+                    macro_idx: nested_idx,
+                    delim,
+                    arg_count: 0,
+                    in_arg: false,
+                    has_semi: false,
+                    arg_brace_depth,
+                };
+                call_count += 1;
+                *stack.get_mut(sp)? = ArgFrame::Call { call_idx, close };
+                sp += 1;
+                prev = ArgPrev::Other;
+                continue;
             }
-            if sp >= MAX_BRACKETS {
-                return true;
+            if sp >= MAX_STD_ARG_BRACKETS {
+                return None;
             }
-            let frame = if kind == TokenKind::OpenBrace {
-                brace_depth += 1;
-                if call_depth == 0 {
-                    if block_count >= MAX_BLOCKS {
-                        return true;
-                    }
-                    let parent = stack
-                        .get(..sp)
-                        .and_then(|active| {
-                            active.iter().rev().find_map(|frame| match *frame {
-                                FrameKind::Brace { block } if block != NO_BLOCK => Some(block),
-                                _ => None,
-                            })
-                        })
-                        .unwrap_or(NO_BLOCK);
-                    let Ok(block) = u16::try_from(block_count) else {
-                        return true;
-                    };
-                    if let Some(slot) = block_parent.get_mut(block_count) {
-                        *slot = parent;
-                    } else {
-                        return true;
-                    }
-                    block_count += 1;
-                    FrameKind::Brace { block }
-                } else {
-                    let Some(next) = arg_brace_depth.checked_add(1) else {
-                        return true;
-                    };
-                    arg_brace_depth = next;
-                    FrameKind::Brace { block: NO_BLOCK }
-                }
-            } else {
-                FrameKind::Other { close }
-            };
-            if let Some(slot) = stack.get_mut(sp) {
-                *slot = frame;
-            } else {
-                return true;
+            let is_brace = kind == TokenKind::OpenBrace;
+            if is_brace {
+                arg_brace_depth = arg_brace_depth.checked_add(1)?;
             }
+            *stack.get_mut(sp)? = ArgFrame::Other { close, is_brace };
             sp += 1;
-            prev = Prev::Other;
+            prev = ArgPrev::Other;
             continue;
         }
 
         if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
-            let Some(new_sp) = sp.checked_sub(1) else {
-                return true;
-            };
-            let Some(top) = stack.get(new_sp).copied() else {
-                return true;
-            };
+            let new_sp = sp.checked_sub(1)?;
+            let top = *stack.get(new_sp)?;
             sp = new_sp;
             match top {
-                FrameKind::Brace { block } => {
-                    if kind != TokenKind::CloseBrace {
-                        return true;
+                ArgFrame::Call { close, .. } => {
+                    if kind != close {
+                        return None;
                     }
-                    brace_depth = brace_depth.saturating_sub(1);
-                    if block == NO_BLOCK {
+                }
+                ArgFrame::Other { close, is_brace } => {
+                    if kind != close {
+                        return None;
+                    }
+                    if is_brace {
                         arg_brace_depth = arg_brace_depth.saturating_sub(1);
                     }
-                    prev = Prev::Other;
                 }
-                FrameKind::Call { close, .. } => {
-                    if kind != close {
-                        return true;
-                    }
-                    call_depth = call_depth.saturating_sub(1);
-                    prev = if kind == TokenKind::CloseParen { Prev::RawOrGroup } else { Prev::Other };
-                }
-                FrameKind::Other { close } => {
-                    if kind != close {
-                        return true;
-                    }
-                    prev = if kind == TokenKind::CloseParen { Prev::RawOrGroup } else { Prev::Other };
-                }
+            }
+            prev = if kind == TokenKind::CloseParen { ArgPrev::RawOrGroup } else { ArgPrev::Other };
+            if sp == 0 {
+                stage = 3;
             }
             continue;
         }
 
-        if brace_depth > 0 {
-            if kind == TokenKind::Pound {
-                // Any attribute inside a block (`#[cfg(..)]`, `#[derive(..)]`, etc.) can alter
-                // what `blocks.rs` writes or expands: hash the item whole.
-                return true;
+        if kind == TokenKind::Pound {
+            return None;
+        }
+
+        if kind == TokenKind::Ident {
+            let word = tail.get(start..at)?;
+            if ITEM_WORDS.contains(&word) {
+                return None;
             }
-            if kind == TokenKind::Ident {
-                let Some(word) = text.get(start..at) else {
-                    return true;
-                };
-                if ITEM_WORDS.contains(&word) {
-                    return true;
-                }
-                let qualified = matches!(prev, Prev::DoubleColon);
-                let std_idx = if qualified {
-                    None
-                } else {
-                    STD_EXPR_MACROS.binary_search(&word).ok().and_then(|idx| u8::try_from(idx).ok())
-                };
-                prev = Prev::Ident { std_idx, not_macro: not_a_macro(word) };
-                continue;
-            }
+            let qualified = matches!(prev, ArgPrev::DoubleColon | ArgPrev::Dollar);
+            let std_idx = if qualified {
+                None
+            } else {
+                STD_EXPR_MACROS.binary_search(&word).ok().and_then(|idx| u8::try_from(idx).ok())
+            };
+            prev = ArgPrev::Ident { std_idx, not_macro: not_a_macro(word) };
+            continue;
         }
 
         prev = match kind {
             TokenKind::Colon => match prev {
-                Prev::Colon => Prev::DoubleColon,
-                _ => Prev::Colon,
+                ArgPrev::Colon => ArgPrev::DoubleColon,
+                _ => ArgPrev::Colon,
             },
             TokenKind::Bang => match prev {
-                Prev::Ident { std_idx, not_macro: false } => Prev::Bang { std_idx },
-                Prev::RawOrGroup => Prev::Bang { std_idx: None },
-                _ => Prev::Other,
+                ArgPrev::Ident { std_idx, not_macro: false } => ArgPrev::Bang { std_idx },
+                ArgPrev::RawOrGroup | ArgPrev::Dollar => ArgPrev::Bang { std_idx: None },
+                _ => ArgPrev::Other,
             },
-            TokenKind::RawIdent | TokenKind::Dollar => Prev::RawOrGroup,
-            TokenKind::Ident => Prev::Ident {
-                std_idx: None,
-                not_macro: text.get(start..at).is_some_and(not_a_macro),
-            },
-            _ => Prev::Other,
+            TokenKind::Dollar => ArgPrev::Dollar,
+            TokenKind::RawIdent => ArgPrev::RawOrGroup,
+            _ => ArgPrev::Other,
         };
     }
 
-    if sp != 0 {
+    if stage != 3 || sp != 0 {
+        return None;
+    }
+    Some((calls, call_count))
+}
+
+/// Feeds every gating `#[cfg]` / `#[cfg_attr]` piece emitted by [`for_each_cfg_attr`] for `range`
+/// into `feed`, returning whether anything was emitted.
+fn feed_cfg_attrs(text: &str, range: Range, alloc: Alloc<'_>, feed: &mut impl FnMut(&[u8])) -> bool {
+    let mut emitted = false;
+    for_each_cfg_attr(text, range, alloc, |piece| {
+        emitted = true;
+        match piece {
+            CfgEmit::Lit(s) => {
+                feed(&[1]);
+                feed(s.as_bytes());
+            }
+            CfgEmit::Src(r) => {
+                if let (Ok(s), Ok(e)) = (usize::try_from(r.start), usize::try_from(r.end))
+                    && let Some(part) = text.get(s..e)
+                {
+                    feed(&[2]);
+                    feed(part.as_bytes());
+                }
+            }
+        }
+    });
+    emitted
+}
+
+/// Feeds a terminated `#[cfg]` / `#[cfg_attr]` slot into `feed`.
+fn feed_cfg_slot(text: &str, range: Range, alloc: Alloc<'_>, feed: &mut impl FnMut(&[u8])) {
+    let _ = feed_cfg_attrs(text, range, alloc, feed);
+    feed(&[0]);
+}
+
+/// Digests the body-elided surface of a `Fn`/`Const`/`Static` item's whole text into `feed` for
+/// `names_digest.rs` (Rule 21, Rule 30).
+///
+/// Driven directly from [`scan`] so the surface digest matches what `blaze-scope::blocks` /
+/// `expanded_blocks::render` observes by construction:
+/// - Returns `true` (`whole = true`, feeding no partial bytes) only when [`scan`] reports
+///   [`NestedEnd::Unbalanced`] so syntax errors always invalidate `CrateScope`.
+/// - Otherwise feeds no raw file/item byte offsets (Rule 71) and elides all ordinary
+///   expression/statement tokens, non-written blocks, and inert attributes in the body, while
+///   hashing:
+///   1. The written-block open/close tree and each written block's gating `#[cfg]` / `#[cfg_attr]`
+///      attributes (`Block::attrs`, `Block::elem_attrs`),
+///   2. Every `NestedItem` in text order (both written-block items and unwritten-block local
+///      `fn`/`const`/`static`/`use`/`macro_rules!`/`macro`/`extern` items with any enclosing
+///      ancestor `#[cfg]` gates),
+///   3. Every `NestedCall` in text order with its gating `#[cfg]` attributes: pure bare
+///      [`STD_EXPR_MACROS`] calls hash their arm-bucket shape ([`std_expr_call_shape`]), while
+///      every other macro call (non-std, path-qualified, raw, attributed, `include*!`, or calls
+///      containing item keywords / `#` / nested non-std macros) hashes its exact source slice,
+///   4. Every unbraced [`Nested::head_calls`] invocation with its gating `#[cfg]` attributes and
+///      exact source slice.
+pub(crate) fn digest_body_blocks(text: &str, alloc: Alloc<'_>, feed: &mut impl FnMut(&[u8])) -> bool {
+    let nested = scan(text, alloc);
+    if nested.end != NestedEnd::Whole {
         return true;
     }
 
-    // Map each written hand block to its dense ordinal among written blocks (matching
-    // `blaze_scope::blocks::block_modules`).
-    let mut written_ord = [NO_BLOCK; MAX_BLOCKS];
-    let mut written_count = 0u16;
-    for b in 0..block_count {
-        if block_written.get(b).copied().unwrap_or(false) {
-            if let Some(slot) = written_ord.get_mut(b) {
-                *slot = written_count;
+    let blocks_len = nested.blocks.len();
+    let mut written: AVec<'_, bool> = AVec::new_in(alloc);
+    written.resize(blocks_len, false);
+    let mut mark_block = |start: u32| {
+        let mut at = Some(start);
+        for _ in 0..blocks_len {
+            let Some(b) = at else { break };
+            let Some(slot) = written.get_mut(b as usize) else { break };
+            if core::mem::replace(slot, true) {
+                break;
             }
-            written_count = written_count.saturating_add(1);
+            at = nested.blocks.get(b as usize).and_then(|blk| blk.parent);
+        }
+    };
+    for item in nested.items.iter() {
+        if item.writes() {
+            mark_block(item.block);
         }
     }
+    for call in nested.calls.iter() {
+        mark_block(call.block);
+    }
 
-    if written_count == 0 && call_count == 0 {
+    let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
+    let any_written = written.iter().any(|&w| w);
+    if !any_written && nested.items.is_empty() && nested.calls.is_empty() && nested.head_calls.is_empty() {
         feed(&[0]);
         return false;
     }
 
-    // Tag `1`: body has only bare `STD_EXPR_MACROS` calls; hash the written-block tree and call shapes.
-    feed(&[1]);
-    feed(&written_count.to_le_bytes());
-    for b in 0..block_count {
-        if block_written.get(b).copied().unwrap_or(false) {
-            let parent = block_parent.get(b).copied().unwrap_or(NO_BLOCK);
-            let parent_ord = if parent == NO_BLOCK {
-                NO_BLOCK
-            } else {
-                written_ord.get(usize::from(parent)).copied().unwrap_or(NO_BLOCK)
-            };
-            feed(&parent_ord.to_le_bytes());
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum DigestEvent {
+        Close,
+        Open(u32),
+        Item(u32),
+        Call(u32),
+    }
+
+    let mut events: AVec<'_, (u32, DigestEvent)> = AVec::new_in(alloc);
+    for (b, block) in nested.blocks.iter().enumerate() {
+        if let Ok(b_u32) = u32::try_from(b)
+            && is_written(b_u32)
+        {
+            events.push((block.open, DigestEvent::Open(b_u32)));
+            events.push((block.close, DigestEvent::Close));
         }
     }
-    let call_count_u16 = u16::try_from(call_count).unwrap_or(u16::MAX);
-    feed(&call_count_u16.to_le_bytes());
-    for rec in calls.get(..call_count).unwrap_or(&[]).iter() {
-        let block_ord = if rec.block == NO_BLOCK {
-            NO_BLOCK
-        } else {
-            written_ord.get(usize::from(rec.block)).copied().unwrap_or(NO_BLOCK)
-        };
-        let name = STD_EXPR_MACROS.get(usize::from(rec.macro_idx)).copied().unwrap_or("");
-        let bucket = std_expr_arg_bucket(name, rec.arg_count, rec.has_semi);
-        feed(&block_ord.to_le_bytes());
-        feed(&[rec.macro_idx, rec.delim]);
-        feed(&bucket.to_le_bytes());
-        feed(&rec.arg_brace_depth.to_le_bytes());
+    for (i, item) in nested.items.iter().enumerate() {
+        if let Ok(i_u32) = u32::try_from(i)
+            && is_written(item.block)
+        {
+            events.push((item.range.start, DigestEvent::Item(i_u32)));
+        }
     }
-    if cfg_attr_count > 0 {
-        for &(range, blk, comma) in cfg_attrs.get(..cfg_attr_count).unwrap_or(&[]) {
-            let mut emitted = false;
-            for_each_cfg_attr(text, range, alloc, |piece| {
-                if !emitted {
-                    feed(&[2]);
-                    feed(&blk.to_le_bytes());
-                    feed(&comma.to_le_bytes());
-                    emitted = true;
+    for (i, call) in nested.calls.iter().enumerate() {
+        if let Ok(i_u32) = u32::try_from(i)
+            && is_written(call.block)
+        {
+            events.push((call.range.start, DigestEvent::Call(i_u32)));
+        }
+    }
+    events.sort_unstable();
+
+    let slice_of = |r: Range| -> &str {
+        usize::try_from(r.start)
+            .ok()
+            .zip(usize::try_from(r.end).ok())
+            .and_then(|(s, e)| text.get(s..e))
+            .unwrap_or("")
+    };
+
+    // Tag `2`: body-elided structural surface digest (written blocks, items, calls, head calls,
+    // and unwritten-block items, without raw byte offsets).
+    feed(&[2]);
+    feed(&u32::try_from(events.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for &(_, event) in events.iter() {
+        match event {
+            DigestEvent::Open(b) => {
+                feed(&[1]);
+                if let Some(block) = nested.blocks.get(b as usize) {
+                    feed_cfg_slot(text, block.attrs, alloc, feed);
+                    feed_cfg_slot(text, block.elem_attrs, alloc, feed);
                 }
-                match piece {
-                    CfgEmit::Lit(s) => {
-                        feed(&[3]);
-                        feed(s.as_bytes());
-                    }
-                    CfgEmit::Src(r) => {
-                        if let (Ok(s), Ok(e)) = (usize::try_from(r.start), usize::try_from(r.end))
-                            && let Some(part) = text.get(s..e)
-                        {
-                            feed(&[4]);
-                            feed(part.as_bytes());
+            }
+            DigestEvent::Close => {
+                feed(&[2]);
+            }
+            DigestEvent::Item(i) => {
+                if let Some(item) = nested.items.get(i as usize) {
+                    feed(&[3, item.kind as u8, u8::from(item.body_writes), u8::from(item.surface)]);
+                    feed(slice_of(item.range).as_bytes());
+                }
+            }
+            DigestEvent::Call(i) => {
+                if let Some(&call) = nested.calls.get(i as usize) {
+                    if let Some((recs, count)) = std_expr_call_shape(text, call) {
+                        feed(&[4]);
+                        feed_cfg_slot(text, call.attrs, alloc, feed);
+                        feed_cfg_slot(text, call.elem_attrs, alloc, feed);
+                        feed_cfg_slot(text, Range { start: call.range.start, end: call.path.start }, alloc, feed);
+                        feed(&[u8::try_from(count).unwrap_or(u8::MAX)]);
+                        for rec in recs.get(..count).unwrap_or(&[]).iter() {
+                            let name = STD_EXPR_MACROS.get(usize::from(rec.macro_idx)).copied().unwrap_or("");
+                            let bucket = std_expr_arg_bucket(name, rec.arg_count, rec.has_semi);
+                            feed(&[rec.macro_idx, rec.delim]);
+                            feed(&bucket.to_le_bytes());
+                            feed(&rec.arg_brace_depth.to_le_bytes());
                         }
+                    } else {
+                        feed(&[5]);
+                        feed_cfg_slot(text, call.attrs, alloc, feed);
+                        feed_cfg_slot(text, call.elem_attrs, alloc, feed);
+                        feed(slice_of(call.range).as_bytes());
                     }
                 }
-            });
-            if emitted {
-                feed(&[0]);
             }
         }
+    }
+
+    // Tag `6`: direct unbraced macro calls in heads / const / static expressions (always verbatim).
+    feed(&[6]);
+    feed(&u32::try_from(nested.head_calls.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for &call in nested.head_calls.iter() {
+        feed_cfg_slot(text, call.attrs, alloc, feed);
+        feed_cfg_slot(text, call.elem_attrs, alloc, feed);
+        feed(slice_of(call.range).as_bytes());
+    }
+
+    // Tag `7`: local items in unwritten blocks (`fn`, `const`, `static`, `use`, `macro_rules!`,
+    // `macro`, `extern`) plus any enclosing ancestor `#[cfg]` gates.
+    let unwritten_count = nested.items.iter().filter(|i| !is_written(i.block)).count();
+    feed(&[7]);
+    feed(&u32::try_from(unwritten_count).unwrap_or(u32::MAX).to_le_bytes());
+    for item in nested.items.iter().filter(|i| !is_written(i.block)) {
+        feed(&[item.kind as u8, u8::from(item.body_writes), u8::from(item.surface)]);
+        let mut cur = Some(item.block);
+        for _ in 0..blocks_len {
+            let Some(b) = cur else { break };
+            let Some(blk) = nested.blocks.get(b as usize) else { break };
+            if feed_cfg_attrs(text, blk.attrs, alloc, feed) {
+                feed(&[3]);
+            }
+            if feed_cfg_attrs(text, blk.elem_attrs, alloc, feed) {
+                feed(&[4]);
+            }
+            cur = blk.parent;
+        }
+        feed(&[0]);
+        feed(slice_of(item.range).as_bytes());
     }
     false
 }
@@ -4590,23 +4573,73 @@ mod tests {
         assert!(!w5);
         assert_ne!(s1, s5, "moving a call into a nested block must move shape");
 
-        // Every unsafe/unknown construct MUST force whole=true.
-        for must_be_whole in [
-            "fn f() { std::assert_eq!(1, 1); }",
-            "fn f() { ::assert_eq!(1, 1); }",
-            "fn f() { r#assert_eq!(1, 1); }",
-            "fn f() { my_macro!(1); }",
-            "fn f() { assert_eq!(my_macro!(1), 1); }",
-            "fn f() { assert_eq!({ struct S; 1 }, 1); }",
-            "fn f() { fn helper() {} assert_eq!(1, 1); }",
-            "fn f() { use foo::Bar; assert_eq!(1, 1); }",
-            "fn f() { #[cfg(test)] assert_eq!(1, 1); }",
-            "fn f() { impl Tr for X {} }",
-            "fn f() { assert_eq!(1, 1 ",
+        // Every non-std / qualified / raw / item-bearing macro call and inner item MUST move the
+        // body-elided surface digest when edited, while editing ordinary statements outside them
+        // keeps the digest equal (and unbalanced delimiters still force `whole = true`).
+        for (same_a, same_b, moved) in [
+            (
+                "fn f() { let k = 1; std::assert_eq!(1, 1); }",
+                "fn f() { let k = 2; std::assert_eq!(1, 1); }",
+                "fn f() { let k = 1; std::assert_eq!(1, 2); }",
+            ),
+            (
+                "fn f() { let k = 1; ::assert_eq!(1, 1); }",
+                "fn f() { let k = 2; ::assert_eq!(1, 1); }",
+                "fn f() { let k = 1; ::assert_eq!(1, 2); }",
+            ),
+            (
+                "fn f() { let k = 1; r#assert_eq!(1, 1); }",
+                "fn f() { let k = 2; r#assert_eq!(1, 1); }",
+                "fn f() { let k = 1; r#assert_eq!(1, 2); }",
+            ),
+            (
+                "fn f() { let k = 1; my_macro!(1); }",
+                "fn f() { let k = 2; my_macro!(1); }",
+                "fn f() { let k = 1; my_macro!(2); }",
+            ),
+            (
+                "fn f() { let k = 1; assert_eq!(my_macro!(1), 1); }",
+                "fn f() { let k = 2; assert_eq!(my_macro!(1), 1); }",
+                "fn f() { let k = 1; assert_eq!(my_macro!(2), 1); }",
+            ),
+            (
+                "fn f() { let k = 1; assert_eq!({ struct S; 1 }, 1); }",
+                "fn f() { let k = 2; assert_eq!({ struct S; 1 }, 1); }",
+                "fn f() { let k = 1; assert_eq!({ struct S; 2 }, 1); }",
+            ),
+            (
+                "fn f() { let k = 1; fn helper() {} assert_eq!(1, 1); }",
+                "fn f() { let k = 2; fn helper() {} assert_eq!(9, 9); }",
+                "fn f() { let k = 1; fn helper2() {} assert_eq!(1, 1); }",
+            ),
+            (
+                "fn f() { let k = 1; use foo::Bar; assert_eq!(1, 1); }",
+                "fn f() { let k = 2; use foo::Bar; assert_eq!(9, 9); }",
+                "fn f() { let k = 1; use foo::Baz; assert_eq!(1, 1); }",
+            ),
+            (
+                "fn f() { let k = 1; #[cfg(test)] assert_eq!(1, 1); }",
+                "fn f() { let k = 2; #[cfg(test)] assert_eq!(9, 9); }",
+                "fn f() { let k = 1; #[cfg(unix)] assert_eq!(1, 1); }",
+            ),
+            (
+                "fn f() { let k = 1; impl Tr for X {} }",
+                "fn f() { let k = 2; impl Tr for X {} }",
+                "fn f() { let k = 1; impl Tr for Y {} }",
+            ),
         ] {
-            let (whole, _) = shape(must_be_whole);
-            assert!(whole, "must force whole=true: {must_be_whole}");
+            let (wa, da) = shape(same_a);
+            let (wb, db) = shape(same_b);
+            let (wm, dm) = shape(moved);
+            assert!(!wa && !wb && !wm, "balanced body must elide ordinary statements: {same_a}");
+            assert_eq!(da, db, "ordinary statement edit outside item/macro must keep digest equal: {same_a}");
+            assert_ne!(da, dm, "editing name-affecting construct must move digest: {moved}");
         }
+
+        // Unbalanced delimiters MUST still force `whole = true` without emitting partial bytes.
+        let (unbal_whole, unbal_buf) = shape("fn f() { assert_eq!(1, 1 ");
+        assert!(unbal_whole, "unbalanced delimiters must force whole=true");
+        assert!(unbal_buf.is_empty(), "returning true must not emit partial digest bytes");
     }
 
     /// `reqwest`'s `ClientBuilder::build` shape: `#[cfg(feature = "__native-tls")]` on a
@@ -4765,9 +4798,16 @@ fn h() {
         assert_eq!(&text[n.head_calls[0].range.start as usize..n.head_calls[0].range.end as usize], "make_len!()");
         assert!(n.writes());
 
-        // `digest_body_blocks` returns `whole = true` for direct head macro calls so edits invalidate surface.
-        let mut buf = blaze_own::AVec::new_in(heap.alloc());
-        assert!(super::digest_body_blocks(text, heap.alloc(), &mut |b| buf.extend_from_slice(b)));
+        // `digest_body_blocks` hashes direct head macro calls verbatim so editing them moves the digest.
+        let mut buf_a = blaze_own::AVec::new_in(heap.alloc());
+        let mut buf_b = blaze_own::AVec::new_in(heap.alloc());
+        assert!(!super::digest_body_blocks(text, heap.alloc(), &mut |b| buf_a.extend_from_slice(b)));
+        assert!(!super::digest_body_blocks(
+            "#[doc = concat!(\"a\", \"b\")] type A = [u8; make_len!(1)];",
+            heap.alloc(),
+            &mut |b| buf_b.extend_from_slice(b),
+        ));
+        assert_ne!(buf_a.as_slice(), buf_b.as_slice(), "editing direct head macro call must move digest");
     }
 
     #[test]
@@ -4870,20 +4910,27 @@ fn h() {
     }
 
     #[test]
-    fn digest_body_blocks_hashes_whole_when_comma_count_overflows_u16() {
+    fn digest_body_blocks_handles_past_u16_max_params_without_overflow() {
         let heap = blaze_own::testing::heap();
-        let mut text = blaze_own::AString::new_in(heap.alloc());
-        text.push_str("fn many(");
-        for _ in 0..=usize::from(u16::MAX) {
-            text.push_str("_: u8,");
-        }
-        text.push_str("#[cfg(any())] _: [u8; core::mem::size_of::<u8>()], _: [u8; core::mem::size_of::<u8>()]) { println!(); }");
-        let mut fed = 0usize;
-        let hash_whole = super::digest_body_blocks(text.as_str(), heap.alloc(), &mut |bytes| {
-            fed += bytes.len();
-        });
-        assert!(hash_whole, "comma_count exceeding u16::MAX must fall back to hashing the item whole instead of saturating");
-        assert_eq!(fed, 0, "returning true must not emit partial digest bytes");
+        let make = |cfg: &str| {
+            let mut text = blaze_own::AString::new_in(heap.alloc());
+            text.push_str("fn many(");
+            for _ in 0..=usize::from(u16::MAX) {
+                text.push_str("_: u8,");
+            }
+            text.push_str("#[cfg(");
+            text.push_str(cfg);
+            text.push_str(")] _: [u8; { matches!(0, 0) as usize }], _: [u8; 1]) { println!(); }");
+            let mut buf = blaze_own::AVec::new_in(heap.alloc());
+            let whole = super::digest_body_blocks(text.as_str(), heap.alloc(), &mut |bytes| {
+                buf.extend_from_slice(bytes);
+            });
+            (whole, buf)
+        };
+        let (w_any, d_any) = make("any()");
+        let (w_all, d_all) = make("all()");
+        assert!(!w_any && !w_all, "scan-backed digest handles > u16::MAX params without bailing");
+        assert_ne!(d_any.as_slice(), d_all.as_slice(), "changing #[cfg] past u16::MAX params must move digest");
     }
 
     #[test]

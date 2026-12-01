@@ -664,6 +664,60 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     fn trait_fn(&self, item: ItemKey) -> Option<ItemKey> {
         self.store.fns.get(&item).and_then(|f| f.container).filter(|c| self.store.trait_defs.contains_key(c))
     }
+
+    /// Source text of an `Origin::Member` (an impl's or trait's fn or const) whose head is not
+    /// yet filed in `store.fns`: read from `names` via `each_member_matching` so `code_id(item)`
+    /// returns the same `ContentId` before and after `lower_member(item)` makes its head.
+    /// Without this, a compiled caller bakes `item_code_id(item, None)` into its `Op::Const`
+    /// `RecordKey`, then `check_one` populates `store.fns`, `value_of` records the evaluated
+    /// constant under `item_code_id(item, Some(text))`, and `Settle` loops until `MOST_STEPS`.
+    fn member_text_from_names(&self, item: ItemKey) -> Option<&'n str> {
+        let super::keys::Origin::Member { container, kind, name } = self.keys.origin(item)? else {
+            return None;
+        };
+        let item_kind = match kind {
+            super::keys::MemberKind::Fn => blaze_surface::ItemKind::Function,
+            super::keys::MemberKind::Const => blaze_surface::ItemKind::Const,
+            _ => return None,
+        };
+        let owner = self.keys.library_in(self.names, *container)?;
+        let wanted_name = name.as_ref();
+        let mut first: Option<&'n str> = None;
+        let mut active: Option<&'n str> = None;
+        let mut count = 0u32;
+        self.names.each_member_matching(
+            owner,
+            &mut |k, mname| {
+                if k == item_kind && mname == Some(wanted_name) {
+                    super::source::MemberWant::WithText
+                } else {
+                    super::source::MemberWant::Skip
+                }
+            },
+            &mut |m| {
+                self.names.read_member_body(m.key, m.written_by);
+                count += 1;
+                if count == 1 {
+                    first = Some(m.text);
+                } else {
+                    if count == 2
+                        && let Some(prev) = first
+                        && super::heads::lower_alloc(self.names, owner, prev, self.store.tys.alloc())
+                            .is_ok_and(|low| !low.view().cfg_out())
+                    {
+                        active = Some(prev);
+                    }
+                    if active.is_none()
+                        && super::heads::lower_alloc(self.names, owner, m.text, self.store.tys.alloc())
+                            .is_ok_and(|low| !low.view().cfg_out())
+                    {
+                        active = Some(m.text);
+                    }
+                }
+            },
+        );
+        if count == 1 { first } else { active }
+    }
 }
 
 impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
@@ -878,7 +932,10 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
             // from its own text, so the text must be in the id: rule 21).
             (Some(local), _) => Some(local.text),
             (None, Some(lib)) => self.names.text_of(lib).map(|t| t.text),
-            (None, None) => self.store.fns.get(&item).map(|f| super::tables::head::member_definition(self.names, self.keys, item, f)),
+            (None, None) => match self.store.fns.get(&item) {
+                Some(f) => Some(super::tables::head::member_definition(self.names, self.keys, item, f)),
+                None => self.member_text_from_names(item),
+            },
         };
         item_code_id(item, text)
     }

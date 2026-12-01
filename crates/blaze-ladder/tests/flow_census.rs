@@ -12,7 +12,7 @@
 //! `core`). With blaze-cli's `BORROWS_ARE_ERRORS` true, R + F > 0 fails this test.
 //!
 //! `FLOW_CENSUS_OUT` names the output file; `FLOW_CENSUS_CAP` caps the bodies (key order).
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. About a minute in a debug
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. About a minute in a debug
 //! build (the census before it: 52 s for 2,898 bodies).
 
 #![feature(allocator_api)]
@@ -46,7 +46,7 @@ fn flow_census() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc_ = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

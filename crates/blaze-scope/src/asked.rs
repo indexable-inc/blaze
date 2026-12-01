@@ -99,6 +99,13 @@ impl<'a> Question<'a> {
         Question { kind: Kind::Macro, module: key, ns: 0, name: "", answer: macro_digest(src) }
     }
 
+    /// Direct own-binding hit in `module`'s binding table (no glob edge walked): recorded as
+    /// [`Kind::Name`] so both `BZRL` replay and per-symbol dependency summaries depend ONLY on
+    /// `(module, ns, name)` and never widen to a module-wide/glob read.
+    pub(crate) fn direct_name(module: ItemKey, ns: Namespace, name: &'a str, binding: Binding) -> Question<'a> {
+        Question { kind: Kind::Name, module, ns: ns.byte(), name, answer: name_digest(&NameAnswer::from(Some(binding))) }
+    }
+
     /// `_alloc` as in [`Question::of_read`].
     pub(crate) fn lookup(module: ItemKey, ns: Namespace, name: &'a str, found: Option<Binding>, _alloc: Alloc<'_>) -> Question<'a> {
         Question { kind: Kind::Lookup, module, ns: ns.byte(), name, answer: lookup_digest(found) }
@@ -559,5 +566,229 @@ impl<'a> Records<&'a str> for Check<'_, '_, 'a> {
 
     fn parent(&self, _: ItemKey) -> Option<Option<ItemKey>> {
         None
+    }
+}
+
+/// Summary of a solve's questions against one dependency module (or crate-wide surface when
+/// `module` is `None`, covering [`Kind::Macro`] / [`Kind::Crate`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct DepModuleRead {
+    /// First 8 bytes of the dependency crate's [`CrateItemKey`].
+    pub crate_prefix: [u8; 8],
+    /// Specific dependency module (or enum) queried (`Some(module)`), or `None` for crate-wide
+    /// questions (`Kind::Macro` / `Kind::Crate`) that must subscribe to crate-level `EXPORTS`.
+    pub module: Option<ItemKey>,
+    /// `true` if a structural question (`Globs`, `TextualEntry`, `TextualOut`, `Lookup`, `Macro`,
+    /// `Crate`) was asked, requiring unconditional wake (`bloom == u128::MAX`).
+    pub structural: bool,
+    /// 128-bit Bloom mask over `(ns, ident)` queried on this module (`u128::MAX` when `structural`).
+    pub bloom: u128,
+}
+
+/// Summarizes a solve's recorded [`Question`]s into per-`(crate_prefix, module)` [`DepModuleRead`]
+/// entries, sorted deterministically by `(crate_prefix, module)`.
+pub(crate) fn summarize_dep_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, DepModuleRead> {
+    if questions.is_empty() {
+        return AVec::new_in(alloc);
+    }
+    let mut raw: AVec<'b, DepModuleRead> = AVec::with_capacity_in(questions.len(), alloc);
+    for q in questions.iter() {
+        let crate_prefix = q.module.crate_prefix();
+        let entry = match q.kind {
+            Kind::Name | Kind::Shadow => match Namespace::from_byte(q.ns) {
+                Some(ns) => DepModuleRead {
+                    crate_prefix,
+                    module: Some(q.module),
+                    structural: false,
+                    bloom: crate::names_cells::name_bloom_bits(ns, q.name),
+                },
+                None => DepModuleRead {
+                    crate_prefix,
+                    module: Some(q.module),
+                    structural: true,
+                    bloom: u128::MAX,
+                },
+            },
+            Kind::Globs | Kind::TextualEntry | Kind::TextualOut | Kind::Lookup => DepModuleRead {
+                crate_prefix,
+                module: Some(q.module),
+                structural: true,
+                bloom: u128::MAX,
+            },
+            Kind::Macro | Kind::Crate => DepModuleRead {
+                crate_prefix,
+                module: None,
+                structural: true,
+                bloom: u128::MAX,
+            },
+        };
+        raw.push(entry);
+    }
+    raw.sort_unstable_by(|a, b| (a.crate_prefix, a.module).cmp(&(b.crate_prefix, b.module)));
+    let mut out: AVec<'b, DepModuleRead> = AVec::with_capacity_in(raw.len(), alloc);
+    for item in raw.into_iter() {
+        if let Some(last) = out.last_mut()
+            && last.crate_prefix == item.crate_prefix
+            && last.module == item.module
+        {
+            last.structural |= item.structural;
+            last.bloom = if last.structural { u128::MAX } else { last.bloom | item.bloom };
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Exact per-symbol / per-module / per-macro / crate-facts dependency read summary derived from a
+/// solve's [`Question`] list.
+///
+/// Unlike [`DepModuleRead`], this separates crate-header/reach facts ([`DepExportRead::CrateFacts`])
+/// and exact per-symbol binding lookups ([`DepExportRead::Symbol`]) from structural module/glob
+/// reads ([`DepExportRead::Module`]) so callers can subscribe directly to per-symbol
+/// [`crate::names_cells::NameCell::Binding`] cells without widening explicit imports to
+/// crate-level `EXPORTS` or lossy Bloom filters.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum DepExportRead {
+    /// Explicit per-symbol lookup (`Kind::Name` / `Kind::Shadow`) in `module`: maps directly to
+    /// `NameCell::Binding { module, name }`.
+    Symbol { crate_prefix: [u8; 8], module: ItemKey, name: crate::cell_key::CellKey },
+    /// Structural module/glob/textual read (`Kind::Globs`, `Kind::Lookup`, `Kind::TextualEntry`,
+    /// `Kind::TextualOut`) on `module`.
+    Module { crate_prefix: [u8; 8], module: ItemKey },
+    /// Macro definition source read (`Kind::Macro`) for `def`.
+    Macro { crate_prefix: [u8; 8], def: ItemKey },
+    /// Handed crate header/reach facts (`Kind::Crate`) for `crate_prefix`.
+    CrateFacts { crate_prefix: [u8; 8] },
+}
+
+/// Summarizes a solve's recorded [`Question`]s into sorted, deduplicated [`DepExportRead`] entries
+/// (Rule 25 deterministic order).
+pub(crate) fn summarize_export_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, DepExportRead> {
+    if questions.is_empty() {
+        return AVec::new_in(alloc);
+    }
+    let mut out: AVec<'b, DepExportRead> = AVec::with_capacity_in(questions.len(), alloc);
+    for q in questions.iter() {
+        let crate_prefix = q.module.crate_prefix();
+        let entry = match q.kind {
+            Kind::Name | Kind::Shadow => match Namespace::from_byte(q.ns) {
+                Some(ns) => DepExportRead::Symbol {
+                    crate_prefix,
+                    module: q.module,
+                    name: crate::cell_key::cell_key(ns, q.name),
+                },
+                None => DepExportRead::Module { crate_prefix, module: q.module },
+            },
+            Kind::Globs | Kind::TextualEntry | Kind::TextualOut | Kind::Lookup => {
+                DepExportRead::Module { crate_prefix, module: q.module }
+            }
+            Kind::Macro => DepExportRead::Macro { crate_prefix, def: q.module },
+            Kind::Crate => DepExportRead::CrateFacts { crate_prefix },
+        };
+        out.push(entry);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod dep_read_tests {
+    use super::*;
+
+    fn key(prefix: u8, id: u8) -> ItemKey {
+        let mut bytes = [0u8; 32];
+        bytes[0] = prefix;
+        bytes[16] = id;
+        ItemKey(ContentId(bytes))
+    }
+
+    #[test]
+    fn summarize_dep_reads_groups_blooms_and_structural_questions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let m1 = key(1, 10);
+        let m2 = key(1, 20);
+        let mac = key(2, 30);
+        let qs = [
+            Question { kind: Kind::Name, module: m1, ns: Namespace::Types.byte(), name: "Foo", answer: ContentId([0; 32]) },
+            Question { kind: Kind::Shadow, module: m1, ns: Namespace::Values.byte(), name: "bar", answer: ContentId([0; 32]) },
+            Question { kind: Kind::Name, module: m2, ns: Namespace::Types.byte(), name: "Baz", answer: ContentId([0; 32]) },
+            Question { kind: Kind::Globs, module: m2, ns: 0, name: "", answer: ContentId([0; 32]) },
+            Question { kind: Kind::Macro, module: mac, ns: 0, name: "", answer: ContentId([0; 32]) },
+        ];
+        let summary = summarize_dep_reads(&qs, alloc);
+        assert_eq!(summary.len(), 3);
+        assert_eq!(summary[0].module, Some(m1));
+        assert!(!summary[0].structural);
+        assert_eq!(
+            summary[0].bloom,
+            crate::names_cells::name_bloom_bits(Namespace::Types, "Foo")
+                | crate::names_cells::name_bloom_bits(Namespace::Values, "bar")
+        );
+        assert_eq!(summary[1].module, Some(m2));
+        assert!(summary[1].structural);
+        assert_eq!(summary[1].bloom, u128::MAX);
+        assert_eq!(summary[2].crate_prefix, mac.crate_prefix());
+        assert_eq!(summary[2].module, None);
+        assert!(summary[2].structural);
+        assert_eq!(summary[2].bloom, u128::MAX);
+
+        let exports = summarize_export_reads(&qs, alloc);
+        assert!(exports.contains(&DepExportRead::Symbol {
+            crate_prefix: m1.crate_prefix(),
+            module: m1,
+            name: crate::cell_key::cell_key(Namespace::Types, "Foo"),
+        }));
+        assert!(exports.contains(&DepExportRead::Symbol {
+            crate_prefix: m1.crate_prefix(),
+            module: m1,
+            name: crate::cell_key::cell_key(Namespace::Values, "bar"),
+        }));
+        assert!(exports.contains(&DepExportRead::Module {
+            crate_prefix: m2.crate_prefix(),
+            module: m2,
+        }));
+        assert!(exports.contains(&DepExportRead::Macro {
+            crate_prefix: mac.crate_prefix(),
+            def: mac,
+        }));
+        assert!(
+            !exports.contains(&DepExportRead::Module { crate_prefix: m1.crate_prefix(), module: m1 }),
+            "explicit per-symbol reads on m1 must not emit a coarse Module read"
+        );
+    }
+
+    #[test]
+    fn direct_name_question_stays_per_symbol_and_matches_name_digest() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let m1 = key(3, 1);
+        let target = key(3, 2);
+        let binding = Binding {
+            def: Def::module(target),
+            vis: Visibility::Public,
+            origin: blaze_surface::Origin::Declared,
+            expansion: 0,
+            state: BindingState::Determined,
+        };
+        let q = Question::direct_name(m1, Namespace::Types, "mem", binding);
+        assert_eq!(q.kind, Kind::Name);
+        assert_eq!(q.answer, name_digest(&NameAnswer::from(Some(binding))));
+
+        let mod_reads = summarize_dep_reads(&[q], alloc);
+        assert_eq!(mod_reads.len(), 1);
+        assert_eq!(mod_reads[0].module, Some(m1));
+        assert!(!mod_reads[0].structural, "direct binding hit must not be marked structural");
+        assert_eq!(mod_reads[0].bloom, crate::names_cells::name_bloom_bits(Namespace::Types, "mem"));
+
+        let exp_reads = summarize_export_reads(&[q], alloc);
+        assert_eq!(
+            exp_reads.as_slice(),
+            &[DepExportRead::Symbol {
+                crate_prefix: m1.crate_prefix(),
+                module: m1,
+                name: crate::cell_key::cell_key(Namespace::Types, "mem"),
+            }]
+        );
     }
 }

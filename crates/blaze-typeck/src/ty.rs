@@ -400,6 +400,20 @@ pub trait TypeCtx {
         let _ = t;
         0
     }
+
+    /// Appends the inherent associated items for `(shape, name)` into `out`, using the
+    /// stretch-reused [`crate::FactCache`] when available so repeated method/path probes across
+    /// bodies skip redundant world scans while still replaying exact read observations (Rule 21).
+    fn inherent_into<W: World>(
+        &mut self,
+        shape: crate::world::Shape,
+        name: Name,
+        reads: &mut Reads<'_, '_, W>,
+        out: &mut blaze_own::Vec<crate::world::AssocItem, blaze_own::Alloc<'_>>,
+    ) -> Result<(), Stop> {
+        out.extend_from_slice(reads.inherent(shape, name)?);
+        Ok(())
+    }
 }
 
 /// A closure's kind (`rustc_type_ir::ClosureKind`), weakest trait first.

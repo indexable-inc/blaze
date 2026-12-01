@@ -81,7 +81,7 @@ impl Flags {
 
     /// Flags with only `bits` and an outer binder of 0.
     pub(crate) const fn of(bits: u16) -> Flags {
-        Flags(bits & Flags::BOOLS)
+        Flags(Cast::<u32, u16>::truncate(Cast::<u16, u32>::widen(bits) & Cast::<u16, u32>::widen(Flags::BOOLS)))
     }
 
     /// Flags of a bound variable `debruijn` binders up.
@@ -92,15 +92,17 @@ impl Flags {
 
     fn with_outer(self, outer: u32) -> Flags {
         // `outer` is at most 15: it fits the top four bits.
-        let top = Cast::<u32, u16>::truncate(outer.min(Flags::OUTER_ANY)) << Flags::OUTER_SHIFT;
-        Flags((self.0 & Flags::BOOLS) | top)
+        let top = outer.min(Flags::OUTER_ANY) << Flags::OUTER_SHIFT;
+        let low = Cast::<u16, u32>::widen(self.0) & Cast::<u16, u32>::widen(Flags::BOOLS);
+        Flags(Cast::<u32, u16>::truncate(low | top))
     }
 
     /// `self` with a child's flags added; `binder`: the child is under one more binder than
     /// `self`'s node, so its outer binder counts one less here.
     #[inline]
     pub(crate) fn with_child(self, child: Flags, binder: bool) -> Flags {
-        let bools = (self.0 | child.0) & Flags::BOOLS;
+        let bools = (Cast::<u16, u32>::widen(self.0) | Cast::<u16, u32>::widen(child.0))
+            & Cast::<u16, u32>::widen(Flags::BOOLS);
         let c = child.outer_binder();
         let c = if c == Flags::OUTER_ANY {
             Flags::OUTER_ANY
@@ -109,7 +111,8 @@ impl Flags {
         } else {
             c
         };
-        Flags(bools).with_outer(self.outer_binder().max(c))
+        let top = self.outer_binder().max(c).min(Flags::OUTER_ANY) << Flags::OUTER_SHIFT;
+        Flags(Cast::<u32, u16>::truncate(bools | top))
     }
 }
 

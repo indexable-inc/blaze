@@ -256,7 +256,7 @@ impl BloomBuilder {
     /// bouncing across 128 cores), hashes and buckets keys in parallel via `par.map_range`, and
     /// sets bits per partition via `par.for_each_mut_chunks`, producing 100% byte-identical Bloom
     /// bytes and CRC-32C to serial [`BloomBuilder`] (Rule 25).
-    #[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
+    #[cfg(test)]
     pub(crate) fn build_par<P: Par, A: core::alloc::Allocator + Copy>(
         keys: &[[u8; 32]],
         digest: &ContentId,
@@ -275,7 +275,6 @@ impl BloomBuilder {
 
     /// Parallel zero-contention Bloom builder with caller-chosen `bits_per_key` and random-access
     /// `key_at` lookup (avoids copying keys out of `&[Entry]` during segment commits).
-    #[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
     pub(crate) fn build_par_from<P: Par, A: core::alloc::Allocator + Copy>(
         count: usize,
         key_at: impl Fn(usize) -> [u8; 32] + Sync,

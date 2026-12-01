@@ -3,7 +3,7 @@
 //! plain-Rust body that shows it, with a CONTROL per class: the nearest body Rust refuses, which
 //! must still be found.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (edition 2024: Rust's std).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (edition 2024: Rust's std).
 
 #![feature(allocator_api)]
 
@@ -533,7 +533,7 @@ fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
 
 fn open_toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

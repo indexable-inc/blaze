@@ -1,6 +1,6 @@
 //! The command's own time (rule 17): every phase of one command in order, in nanoseconds on the
 //! clock `main` is handed (rule 75), and inside the request each kind of effect summed. Written
-//! as two lines of `.blaze/v2/profile.txt`, so why a command took what it took is read, not
+//! as two lines of `.blaze/profile.txt`, so why a command took what it took is read, not
 //! guessed. What happens after `main` returns (the runtime's teardown, the process exit) is
 //! outside any clock this binary holds: the wall time less `in main` is start and exit.
 
@@ -14,6 +14,28 @@ pub(crate) mod byte_rows;
 /// SDK resolution and start phases (`body_ids`, `test_prepare`, `test_open_suites`, `test_run`,
 /// `program_run`); 64 leaves ample headroom so no phase is ever merged into the last row.
 const MOST: usize = 64;
+
+/// Structured `blaze build` (`--aot` or `--jit`) phase timings and counts persisted into
+/// `.blaze/start.txt` by [`Phases`].
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct ExportProfile {
+    pub is_jit: bool,
+    pub front_ns: u64,
+    pub verify_ns: u64,
+    pub walk_ns: u64,
+    pub lto_ns: u64,
+    pub assemble_ns: u64,
+    pub link_ns: u64,
+    pub io_ns: u64,
+    pub launcher_ns: u64,
+    pub compiled: usize,
+    pub cached: usize,
+    pub edge_hits: usize,
+    pub unkeyed: usize,
+    pub stubs: usize,
+    pub lto_times: blaze_ladder::run::make_one::export_lto::ExportLtoTimes,
+    pub link_times: blaze_export::ExportLinkTimes,
+}
 
 pub struct Phases {
     clock: Clock,
@@ -55,6 +77,11 @@ pub struct Phases {
     /// `blaze run`'s parent's reads for its names records (run_names.rs `NamesRead`): the crates'
     /// records read in place, the bytes copied (0), the trees opened at their first read.
     pub(crate) run_names: Option<crate::run_names::NamesRead>,
+    /// `blaze build` (`--aot` or `--jit`) phase timings and counts, written to `.blaze/start.txt`.
+    pub(crate) export: Option<ExportProfile>,
+    /// Bounded top-10 slowest and largest compiled functions from `blaze build` or `blaze run`,
+    /// written to `.blaze/start.txt` and `--stats`.
+    pub(crate) top_compile: Option<crate::compile_stats::CompileTopStats>,
     /// The cleanup line's part known before the commit after the answer (store/roots.rs
     /// `CleanupLine::before_commit`), for a profile written before that commit (main.rs).
     pub(crate) cleanup: Option<crate::store::roots::BeforeCommit>,
@@ -174,6 +201,8 @@ impl Phases {
             records: byte_rows::Records::new(),
             code_records: None,
             run_names: None,
+            export: None,
+            top_compile: None,
             cleanup: None,
             published: None,
             base: None,
@@ -204,6 +233,8 @@ impl Phases {
         self.records = byte_rows::Records::new();
         self.code_records = None;
         self.run_names = None;
+        self.export = None;
+        self.top_compile = None;
         self.cleanup = None;
         self.published = None;
         self.base = None;
@@ -386,9 +417,38 @@ impl Phases {
 
 
 
-    pub(crate) fn write_lowering_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), bstd::out::OutError> {
+    /// Prints `blaze run` / `blaze jit-exec` runtime JIT statistics and bounded top-10 compiled
+    /// function tables to `err` when `--stats` is active.
+    pub(crate) fn write_run_stats(&self, cx: &bstd::Cx, err: &bstd::out::Out) -> Result<(), crate::CliError> {
         if let Some(tally) = self.code_records {
+            err.line(
+                cx,
+                format_args!(
+                    "run jit: need_rpcs={} placed={} found={} made={} unkeyed={} make={}ms verify={}ms serve={}ms sota_hits={} sota_promoted={} boot_image_hit={}",
+                    tally.codes.need_rpcs,
+                    tally.start.placed,
+                    tally.codes.found,
+                    tally.codes.made,
+                    tally.codes.unkeyed,
+                    tally.codes.make_ns / 1_000_000,
+                    tally.codes.verify_ns / 1_000_000,
+                    tally.codes.need_serve_ns / 1_000_000,
+                    tally.sota_hits,
+                    tally.sota_promoted,
+                    tally.boot_image_hit,
+                ),
+            )?;
             err.line(cx, format_args!("blaze: {}", tally.lowerings))?;
+        }
+        if let Some(top) = self.top_compile.as_ref()
+            && !top.is_empty()
+        {
+            let erased = blaze_own::Erased::new(cx.frame());
+            let mut tables = blaze_own::String::new_in(erased.handle());
+            crate::compile_stats::format_top_fn_tables(&mut tables, top);
+            for line in tables.as_str().lines() {
+                err.line(cx, format_args!("{line}"))?;
+            }
         }
         Ok(())
     }
@@ -466,6 +526,20 @@ impl fmt::Display for Phases {
         if let Some(tally) = self.code_records {
             writeln!(f, "run          {}", tally.codes)?;
             writeln!(f, "run          {}", tally.start)?;
+            writeln!(
+                f,
+                "run jit      need_rpcs={} placed={} found={} made={} make_ms={} verify_ms={} serve_ms={} sota_hits={} sota_promoted={} boot_image_hit={}",
+                tally.codes.need_rpcs,
+                tally.start.placed,
+                tally.codes.found,
+                tally.codes.made,
+                tally.codes.make_ns / 1_000_000,
+                tally.codes.verify_ns / 1_000_000,
+                tally.codes.need_serve_ns / 1_000_000,
+                tally.sota_hits,
+                tally.sota_promoted,
+                tally.boot_image_hit,
+            )?;
             writeln!(f, "run          {}", tally.lowerings)?;
             if let Some(walk) = tally.walk {
                 writeln!(f, "run walk     {walk}")?;
@@ -476,6 +550,69 @@ impl fmt::Display for Phases {
         }
         if let Some(read) = self.run_names {
             writeln!(f, "run          {read}")?;
+        }
+        if let Some(exp) = self.export {
+            if exp.is_jit {
+                writeln!(
+                    f,
+                    "build phases mode=jit front={}ms launcher={}ms io={}ms",
+                    exp.front_ns / 1_000_000,
+                    exp.launcher_ns / 1_000_000,
+                    exp.io_ns / 1_000_000,
+                )?;
+            } else {
+                writeln!(
+                    f,
+                    "build phases mode=aot front={}ms walk={}ms (verify={}ms) lto={}ms assemble={}ms link={}ms io={}ms (compiled={} cached={} edge_hits={} unkeyed={} stubs={})",
+                    exp.front_ns / 1_000_000,
+                    exp.walk_ns / 1_000_000,
+                    exp.verify_ns / 1_000_000,
+                    exp.lto_ns / 1_000_000,
+                    exp.assemble_ns / 1_000_000,
+                    exp.link_ns / 1_000_000,
+                    exp.io_ns / 1_000_000,
+                    exp.compiled,
+                    exp.cached,
+                    exp.edge_hits,
+                    exp.unkeyed,
+                    exp.stubs,
+                )?;
+                let lt = exp.lto_times;
+                let lir_total = lt.lir_hits.saturating_add(lt.lir_misses);
+                let emit_total = lt.emit_hits.saturating_add(lt.emit_misses);
+                writeln!(
+                    f,
+                    "lto phases   bfs={}ms pgo={}ms inline={}ms prep={}ms emit={}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total})",
+                    lt.bfs_ns / 1_000_000,
+                    lt.pgo_ns / 1_000_000,
+                    lt.inline_ns / 1_000_000,
+                    lt.prep_ns / 1_000_000,
+                    lt.emit_ns / 1_000_000,
+                    lt.lir_hits,
+                    lt.emit_hits,
+                )?;
+                let lk = exp.link_times;
+                writeln!(
+                    f,
+                    "link phases  assemble={}ms eh_room={}ms order={}ms fold={}ms reloc={}ms fixups={}ms eh={}ms write={}ms uuid={}ms sign={}ms io={}ms",
+                    exp.assemble_ns / 1_000_000,
+                    lk.eh_room_ns / 1_000_000,
+                    lk.order_ns / 1_000_000,
+                    lk.fold_ns / 1_000_000,
+                    lk.reloc_ns / 1_000_000,
+                    lk.fixups_ns / 1_000_000,
+                    lk.eh_sections_ns / 1_000_000,
+                    lk.write_ns / 1_000_000,
+                    lk.uuid_ns / 1_000_000,
+                    lk.sign_ns / 1_000_000,
+                    exp.io_ns / 1_000_000,
+                )?;
+            }
+        }
+        if let Some(top) = self.top_compile.as_ref()
+            && !top.is_empty()
+        {
+            crate::compile_stats::format_top_fn_tables(f, top);
         }
         if let Some(cleanup) = self.cleanup {
             writeln!(f, "{cleanup}")?;
@@ -626,16 +763,78 @@ mod tests {
     fn run_stats_and_profile_print_lowering_counts() {
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let mut phases = Phases::new(io.need_clock().expect("the simulated clock"));
-        let start = StartTally { placed: 0, answered: 0, data: 0, positioned: 0, resolved: 0, built: Built::Head, held: ListHeld::None };
+        let start = StartTally { placed: 5, answered: 7, data: 0, positioned: 0, resolved: 2, built: Built::Head, held: ListHeld::None };
         let lowerings = LoweringCounts { bodies_lowered: 7, lower_again: 2, forks: 1, typing: None };
-        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None, telemetry: None });
+        let mut codes = Tally::default();
+        codes.found = 5;
+        codes.made = 2;
+        codes.need_rpcs = 4;
+        codes.make_ns = 12_000_000;
+        codes.verify_ns = 3_000_000;
+        codes.need_serve_ns = 15_000_000;
+        phases.code_records = Some(RunTally {
+            codes,
+            start,
+            lowerings,
+            walk: None,
+            telemetry: None,
+            boot_image_hit: true,
+            sota_hits: 3,
+            sota_promoted: 1,
+        });
+        phases.export = Some(super::ExportProfile {
+            is_jit: false,
+            front_ns: 10_000_000,
+            verify_ns: 20_000_000,
+            walk_ns: 50_000_000,
+            lto_ns: 30_000_000,
+            assemble_ns: 5_000_000,
+            link_ns: 15_000_000,
+            io_ns: 2_000_000,
+            launcher_ns: 0,
+            compiled: 12,
+            cached: 100,
+            edge_hits: 80,
+            unkeyed: 1,
+            stubs: 0,
+            ..super::ExportProfile::default()
+        });
+        let mut top = crate::compile_stats::CompileTopStats::new_in(blaze_own::testing::heap().shared());
+        top.record_key(&crate::compile_stats::FnCompileKey {
+            name: "demo::hot_fn",
+            lower_ns: 4_000_000,
+            lower_breakdown: crate::compile_stats::zero_lower_breakdown(),
+            build_ns: 6_000_000,
+            emit_ns: 2_000_000,
+            insts: 400,
+            blocks: 12,
+            frame_estimate: 4096,
+            entry_bytes: 1024,
+        });
+        phases.top_compile = Some(top);
+
         let profile = std::format!("{phases}");
         assert!(profile.lines().any(|line| line == "run          bodies lowered 7, lower_again calls 2, forks 1"), "{profile}");
+        assert!(
+            profile.contains("run jit      need_rpcs=4 placed=5 found=5 made=2 make_ms=12 verify_ms=3 serve_ms=15 sota_hits=3 sota_promoted=1 boot_image_hit=true"),
+            "{profile}"
+        );
+        assert!(profile.contains("build phases mode=aot front=10ms walk=50ms (verify=20ms) lto=30ms assemble=5ms link=15ms io=2ms"), "{profile}");
+        assert!(profile.contains("lto phases   bfs=0ms"), "{profile}");
+        assert!(profile.contains("link phases  assemble=5ms"), "{profile}");
+        assert!(profile.contains("demo::hot_fn"), "{profile}");
+
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("the simulated context");
         let err = io.need_err().expect("stderr");
-        phases.write_lowering_stats(&cx, &err).unwrap();
+        phases.write_run_stats(&cx, &err).unwrap();
         err.flush(&cx).unwrap();
-        io.script(|host| assert_eq!(host.err.as_slice(), b"blaze: bodies lowered 7, lower_again calls 2, forks 1\n")).expect("the simulated host");
+        let stderr = io.script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned()).expect("the simulated host");
+        assert!(
+            stderr.contains("run jit: need_rpcs=4 placed=5 found=5 made=2 unkeyed=0 make=12ms verify=3ms serve=15ms sota_hits=3 sota_promoted=1 boot_image_hit=true\n"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("blaze: bodies lowered 7, lower_again calls 2, forks 1\n"), "{stderr}");
+        assert!(stderr.contains("demo::hot_fn"), "{stderr}");
     }
 
     /// A bstd wait in a phase is in that phase's use when it is marked through the command's

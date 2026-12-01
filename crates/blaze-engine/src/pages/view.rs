@@ -544,6 +544,32 @@ impl<'b> StoredRow<'b> {
         StoredDefines { chunks: self.defines.chunks_exact(stride), dicts: self.dicts }
     }
 
+    /// O(log D) binary search for `wanted` in this row's `Cell`-sorted `defines` table.
+    pub fn define_of(&self, wanted: Cell) -> Option<ContentId> {
+        if let Some(dicts) = self.dicts {
+            let count = self.defines.len() / DEFINE_V7;
+            let (found, _) = crate::search(count, |at| {
+                let off = at.saturating_mul(DEFINE_V7);
+                let b = self.defines.get(off..).unwrap_or(&[]);
+                dicts.cell(word(b)).cmp(&wanted)
+            });
+            found.map(|at| {
+                let off = at.saturating_mul(DEFINE_V7).saturating_add(IDX);
+                dicts.id(word(self.defines.get(off..).unwrap_or(&[])))
+            })
+        } else {
+            let count = self.defines.len() / DEFINE;
+            let (found, _) = crate::search(count, |at| {
+                let off = at.saturating_mul(DEFINE);
+                cell(self.defines.get(off..).unwrap_or(&[])).cmp(&wanted)
+            });
+            found.map(|at| {
+                let off = at.saturating_mul(DEFINE).saturating_add(CELL);
+                id(self.defines.get(off..).unwrap_or(&[]))
+            })
+        }
+    }
+
     pub fn reads(&self) -> StoredReads<'b> {
         let stride = match (self.dicts.is_some(), self.gen_reads) {
             (true, true) => READ_V7_GEN,

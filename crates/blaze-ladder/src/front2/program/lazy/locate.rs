@@ -80,6 +80,13 @@ pub(super) struct LocalIndex<'n> {
 trait MemberCatalog<'n>: Copy {
     fn catalog_each_lang(self, krate: usize, each: &mut dyn FnMut(&'n str, LibKey));
     fn catalog_each_item(self, krate: usize, each: &mut dyn FnMut(LibKey, LibKey)) -> bool;
+    fn catalog_each_item_kind(self, krate: usize, each: &mut dyn FnMut(LibKey, ItemKind, bool)) -> bool {
+        self.catalog_each_item(krate, &mut |lib, _module| {
+            if let Some(kind) = self.catalog_kind_of_item(lib) {
+                each(lib, kind, self.catalog_is_ctor(lib));
+            }
+        })
+    }
     fn catalog_kind_of_item(self, key: LibKey) -> Option<ItemKind>;
     fn catalog_is_ctor(self, key: LibKey) -> bool;
     fn catalog_each_member_matching(
@@ -96,6 +103,9 @@ impl<'n, S: NamesSource<'n>> MemberCatalog<'n> for S {
     }
     fn catalog_each_item(self, krate: usize, each: &mut dyn FnMut(LibKey, LibKey)) -> bool {
         self.each_item(krate, each)
+    }
+    fn catalog_each_item_kind(self, krate: usize, each: &mut dyn FnMut(LibKey, ItemKind, bool)) -> bool {
+        self.each_item_kind(krate, each)
     }
     fn catalog_kind_of_item(self, key: LibKey) -> Option<ItemKind> {
         self.kind_of_item(key)
@@ -187,9 +197,9 @@ fn build_crate_member_index<'n, C: MemberCatalog<'n>>(
     alloc: Alloc<'n>,
 ) -> Option<MemberIndex<'n>> {
     let mut containers: AVec<'n, (LibKey, ItemKind)> = AVec::new_in(alloc);
-    let listed = catalog.catalog_each_item(krate, &mut |lib, _module| match catalog.catalog_kind_of_item(lib) {
-        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => containers.push((lib, kind)),
-        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => containers.push((lib, ItemKind::Struct)),
+    let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, is_ctor| match kind {
+        ItemKind::Trait | ItemKind::Impl => containers.push((lib, kind)),
+        ItemKind::Struct if is_ctor => containers.push((lib, ItemKind::Struct)),
         _ => {}
     });
     if !listed {
@@ -249,9 +259,9 @@ fn build_shared_crate_member_index<'n, C: MemberCatalog<'n>>(
     shared: blaze_own::SharedAlloc<'static>,
 ) -> Option<super::shared::SharedMemberIndex> {
     let mut containers: AVec<'n, (LibKey, ItemKind)> = AVec::new_in(scratch);
-    let listed = catalog.catalog_each_item(krate, &mut |lib, _module| match catalog.catalog_kind_of_item(lib) {
-        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => containers.push((lib, kind)),
-        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => containers.push((lib, ItemKind::Struct)),
+    let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, is_ctor| match kind {
+        ItemKind::Trait | ItemKind::Impl => containers.push((lib, kind)),
+        ItemKind::Struct if is_ctor => containers.push((lib, ItemKind::Struct)),
         _ => {}
     });
     if !listed {
@@ -464,7 +474,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     }
 
     /// Returns the shared crate-wide [`super::shared::SharedMemberIndex`] for `krate` when a
-    /// [`super::shared::SharedLazyFront`] is attached, building and publishing it once on miss.
+    /// [`super::shared::SharedLazyFront`] is attached, building and publishing it once on miss
+    /// under singleflight protection so parallel workers never thundering-herd `core`.
     pub(super) fn shared_crate_member_index(
         &mut self,
         krate: usize,
@@ -475,13 +486,15 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let Some(crate_key) = self.front.names.crate_key(krate) else {
             return Ok(None);
         };
-        if let Some(ix) = shared.get_crate_members(crate_key) {
-            return Ok(Some(ix));
-        }
-        let Some(built) = build_shared_crate_member_index(self.front.names, krate, self.alloc, shared.alloc()) else {
-            return Err(LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) });
-        };
-        Ok(Some(shared.put_crate_members(crate_key, built)))
+        let names = self.front.names;
+        let scratch = self.alloc;
+        let shared_alloc = shared.alloc();
+        let ix = shared
+            .get_or_build_crate_members(crate_key, || {
+                build_shared_crate_member_index(names, krate, scratch, shared_alloc).ok_or(())
+            })
+            .map_err(|()| LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) })?;
+        Ok(Some(ix))
     }
 
     /// Probes already-loaded `store.maps.traits` / `store.impls` matching `key`'s crate prefix.

@@ -29,7 +29,7 @@
 //!   must be a FINDING: reading the expectation through the `if` must lay the input per call
 //!   and the output `'static`, never make the input the owner's.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. NOT RUN by the writer (a
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. NOT RUN by the writer (a
 //! write-only lane, 2026-11-28).
 
 #![feature(allocator_api)]
@@ -103,7 +103,7 @@ fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
 fn a_closure_expected_as_a_fn_pointer_through_blocks_and_branches_takes_its_signature() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/sites/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

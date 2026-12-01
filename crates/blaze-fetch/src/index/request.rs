@@ -22,7 +22,7 @@ pub const INDEX_HEADERS: [(&str, &str); 2] = [("cargo-protocol", "version=1"), (
 /// to this.
 pub const MOST_NAME: usize = 256;
 
-/// The folder, under blaze's home (`<home>/.blaze/v2/`), the index records are kept in:
+/// The folder, under blaze's home (`<home>/.blaze/`), the index records are kept in:
 /// beside the sources store (`sources`), one folder a registry.
 pub const INDEX_FOLDER: &str = "index";
 
@@ -154,7 +154,7 @@ impl RegistryKey {
     }
 }
 
-/// Where the record of an index file is kept, under blaze's home (`<home>/.blaze/v2/`):
+/// Where the record of an index file is kept, under blaze's home (`<home>/.blaze/`):
 /// `index/<registry, 32 hex>/<index path>`, appended to `out`. One record a (registry, file):
 /// replaced whole (the directory grant's `publish`) each time the registry's file changes.
 pub fn cache_path_in(registry: &RegistryKey, index_path: &str, out: &mut String<Alloc<'_>>) {

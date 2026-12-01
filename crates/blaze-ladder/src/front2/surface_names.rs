@@ -170,13 +170,13 @@ pub fn main() {}
     /// `$crate` callee writes an impl), and its twin `fine!()` (renamed `plain!`) is not.
     /// THE PLANTED BUG `Plant::SkipEffect` (the call judged by its written name, never by its
     /// definition) misses `g`: the assertion that `g` is a surface body fails under it, so the
-    /// test proves the lookup. Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+    /// test proves the lookup. Needs the installed toolchain under `$HOME/.blaze/toolchain`.
     /// Prints `surface: g: Emits`, `surface: h: no` and `surface: reads N`.
     #[test]
     fn a_renamed_macro_makes_a_surface_body_on_real_names() {
         let alloc = blaze_own::testing::heap().alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
         let user_files = [("/user/src/main.rs".to_string(), USER.to_string())];

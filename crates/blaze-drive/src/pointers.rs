@@ -1,5 +1,5 @@
 //! The checkout's last-answer pointers (read-addressed.md, "End state: what an edit costs",
-//! piece 1): one per (tool, request shape), each a file `.blaze/v2/at/<name>` whose name is 16
+//! piece 1): one per (tool, request shape), each a file `.blaze/at/<name>` whose name is 16
 //! hex digits of H(tool, shape), at most [`KEPT`] of them.
 //!
 //! Why one per (tool, shape): a command walks forward only from its own tool's and shape's last
@@ -26,7 +26,7 @@ use crate::key::Tool;
 pub const KEPT: usize = 8;
 
 /// The pointers' folder, checkout-relative.
-pub const FOLDER: &str = ".blaze/v2/at";
+pub const FOLDER: &str = blaze_paths::checkout::AT;
 
 const DOMAIN: &str = "blaze-drive pointer name 1";
 
@@ -34,7 +34,7 @@ const DOMAIN: &str = "blaze-drive pointer name 1";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Plant {
     None,
-    /// Every tool and shape is given one name: the pointer the old `.blaze/v2/last` was.
+    /// Every tool and shape is given one name: the pointer the old `.blaze/last` was.
     OneName,
     /// The newest pointers go and the oldest stay.
     EvictNewest,

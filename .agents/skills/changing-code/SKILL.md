@@ -13,10 +13,14 @@ Merged into rule 72, `edit-rust-by-syntax` (`changing-code` skill).
 
 ## whole-ports (rule 24)
 
-When replacing or retiring an API, delete the old method/type completely instead of keeping
-`#[deprecated]` shims, and update every caller in the same batch so the shared tree compiles at
-every save point. Do it through an astlog rules file or a scoped `ast-grep` rewrite, then build,
-then hand the batch over. A half-ported tree blocks every lane's run.
+We can be breaking everywhere: never keep legacy modules, compatibility shims, `#[deprecated]`
+wrappers, or opt-in slow siblings. Because LLMs execute large-scale refactors rapidly across
+hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel subagents), always perform
+the whole-tree breaking refactor in one atomic batch so strictly one best path exists everywhere and
+the tree compiles at every save point. When replacing or retiring an API, container, or slow path
+(e.g. branded zero-cost `FrameVec`/`UnmanagedVec`, parallel encoder, memo, pooled worker, stored
+selection), delete the old API/module completely and port EVERY sibling command (`check`, `build`,
+`run`, `test`) and caller in the same batch.
 
 ## best-long-term-design (rule 28)
 
@@ -38,50 +42,54 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 
 ## one-concept-one-home (rule 30)
 
-Each concept has one type, one rule and one place it is computed: two types for one thing (a
-`BuiltFor` in two crates), two copies of a rule (what a key covers), two paths for one job (two
-schedulers, two evaluators) are a bug. Prefer creating small, zero-dependency (`#![no_std]`,
-`core`-only) leaf crates to unify shared primitives over duplicating types across crates to keep a
-dependency closure small: a leaf crate sits at the bottom of the graph so bare crates and higher
-crates share one nominal type with zero extra dependencies or cycles. Before writing a helper (hex,
-hashing, an encoder, a matcher, a codec, a table), find its home in `tools/homes.txt`; a new home
-adds its row. Code that replaces other code adds its `tools/switches.txt` row in the same change;
-the change deleting the old path removes it. On duplicated logic, spawn a subagent to extract one
-shared crate, sweep callers, ban the copies with a `replacement` (`edit-rust-by-syntax`) and land
-it; never merely file an issue. Gate checks: `homes-check`, `switches-check`, `orphans-check` (a
-library crate nothing depends on is listed with a reason in `tools/ratchets/orphans.txt`) and `dups
-check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`, never `clap`; `blaze-cli-spec`
-(`BLAZE_APP`) is the one source for `blaze` and `blaze-shell` completions.
+Each concept has one type, one constant/path, one rule and one place it is computed: two types for
+one thing (a `BuiltFor` in two crates), repeated raw path/layout/wire strings (e.g. `".blaze/..."`
+scattered across crates and tests), two copies of a rule (what a key covers), or two paths for one
+job are a bug. Prefer creating small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to
+unify shared primitives, paths, and wire constants over duplicating them across crates or tests: a
+leaf crate sits at the bottom of the graph so bare crates, tests, and scripts share one nominal
+source of truth with zero extra dependencies or cycles, making layout/protocol changes a 1-file edit
+instead of an 800-line grep. Before writing a helper, constant, or path (hex, hashing, paths/layout,
+encoder, matcher, codec, table), find its home in `tools/homes.txt`; a new home adds its row. Code
+that replaces other code adds its `tools/switches.txt` row in the same change; the change deleting
+the old path removes it. On duplicated logic or scattered literals, spawn a subagent to extract one
+shared leaf crate, sweep callers, ban the copies with a gate check or `replacement`
+(`edit-rust-by-syntax`) and land it; never merely file an issue. Gate checks: `homes-check`,
+`switches-check`, `orphans-check` (a library crate nothing depends on is listed with a reason in
+`tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`,
+never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and `blaze-shell`
+completions.
 
 ## guard-the-cause (rule 54)
 
-Bad code is a symptom. Whenever you find a problem (jank, a subpar design, a bug that sat unseen, a
-wait nobody named, a second way to do one thing, an agent mistake) or feel unease (a workaround that
-had to be written, a result explained by inspection where a check should explain it, a step that
-only works when done carefully, a number that surprised you, code tied to other code by convention),
-generalize it before patching: find at least 3 similar cases across the codebase or system, extract
-the shared root cause, name that problem class, and fix the entire category from first principles
-(then proactively sweep all remaining instances and merge the fix in — never stop at patching the
-one instance or at a write-up). Ask why it was written that way and why nothing caught it: a missing
-type/invariant, a missing lint, a harness that was broken or bypassed, a rule that did not say, a
-skill that told nobody how, an interface that made the wrong thing the easy thing, a measurement
-nobody ran. Remove that cause in the same change or the next: a blaze lint with a fix that finds
-every other instance (`type-then-lint-then-rule`), a change to the language that removes the mistake
-(`own-the-language`), a check that joins the gate, a rule or skill instruction that says what to do
-instead, or a change to the interface so the mistake cannot be expressed. The fix is not done until
-the guard exists and has been run over the whole tree. Do it proactively: you do not wait to be
-asked, and you say in your report what the cause was and what now guards it. A guard that only
-describes the one instance you found is not one; state the general rule it enforces. Do it for small
-things as much as large: a command that needed a flag you forgot, a test that passed while running
-nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
-whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
-easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
-the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
-zero checks reports success` is a property). Then name the class (every instance that property
-allows, not the one you met), and choose the strongest prevention you can build, in the order
-`type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or the
-next, run it over the whole tree, and land it; do not stop at the write-up. The size of the right
-fix is not a reason to prefer the wrong one: if it is large, say so
+Bad code or manual boilerplate is a symptom. Whenever anything fails to work as expected, demands a
+large refactor, generates extra/repetitive code, feels like boring manual character output, or isn't
+clean and beautiful — STOP and run 5-Whys before grinding through it. Find at least 3 similar cases
+across the codebase or system, extract the shared root cause, name the problem class, and fix the
+entire category from first principles (then proactively sweep all remaining instances and merge the
+fix in — never stop at patching the one instance or at a write-up). Ask why it was written that way
+and why nothing caught it: a missing language primitive, a missing `bstd`/stdlib abstraction, a
+missing type/invariant, a missing lint, a harness that was broken or bypassed, a rule that did not
+say, a skill that told nobody how, an interface that made the wrong thing the easy thing, or a
+measurement nobody ran. Prefer building proper language primitives, stdlib abstractions, and sharp
+agent/analysis/perf tools (with zero backward-compat baggage) so future agents spend effort on novel
+problems, never repetitive boilerplate. Remove the cause in the same change or the next: a
+language/stdlib primitive (`own-the-language`), a blaze lint with a fix that finds every other
+instance (`type-then-lint-then-rule`), a check that joins the gate, a rule or skill instruction that
+says what to do instead, or a change to the interface so the mistake cannot be expressed. The fix is
+not done until the guard exists and has been run over the whole tree. Do it proactively: you do not
+wait to be asked, and you say in your report what the cause was and what now guards it. A guard that
+only describes the one instance you found is not one; state the general rule it enforces. Do it for
+small things as much as large: a command that needed a flag you forgot, a test that passed while
+running nothing, a number that had to be retracted, a file that two lanes both edited. The method is
+five whys, written down: why did it happen; why was that possible; why did nothing catch it; why was
+the easy path the wrong one; why does the system have that shape. Stop when the answer is a property
+of the design rather than an event (`the test filter matched nothing` is an event; `a run that
+executes zero checks reports success` is a property). Then name the class (every instance that
+property allows, not the one you met), and choose the strongest prevention you can build, in the
+order `type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or
+the next, run it over the whole tree, and land it; do not stop at the write-up. The size of the
+right fix is not a reason to prefer the wrong one: if it is large, say so
 (`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
 `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
 `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
@@ -140,8 +148,8 @@ exist at all; one that should not is deleted with what made it needed, not fixed
 stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
 a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
 fix whose explanation was a guess. The speed of the next fix is never a reason to keep the design.
-(4) Prove the result where it counts, judged by end-to-end measurements on a quiet machine before and
-after: the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
+(4) Prove the result where it counts, judged by end-to-end measurements on a quiet machine before
+and after: the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
 paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants are tested and simulated
 (`testing` skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best
 competitor on the same machine is won on every row (`incremental-first` says which rows come first).
@@ -183,28 +191,29 @@ Merged into rule 62, `sota-first` (`changing-code` skill).
 ## edit-rust-by-syntax (rule 72)
 
 Every change to a `.rs` file goes through the agent's edit tools (Edit, or Write after a Read) or a
-tool that parses Rust: an astlog rules file for a change of many sites (below), and `ast-grep`
-(`ast-grep run --lang rust --pattern '<pattern>' --rewrite '<rewrite>' <paths>`) for a syntax-only
-shape across many files, scoped to the paths named, with the diff read afterward. Never `cat <<EOF >
-x.rs`, `sed -i`, `perl -pi`, `awk`, `rg --replace` written back, or a Python, TypeScript or shell
-script that writes Rust as strings: they write what the quoting made of the text, miss what the
-pattern did not foresee, and leave nothing a reviewer can check against intent. A checked-in
-generator of Rust (a build script, a script that writes a table) is code itself, reviewed as code,
-and exempt. A lane brief says this in one line. Reach for astlog first for any change of many sites,
-and for the question before it. astlog (tools/astlog) is a Datalog over syntax trees: a rules file
-under tools/astlog/rules/ matches Rust code patterns with captures and joins them by tree position,
-by value or recursively; its joins with what the front end knows (types, resolution) come back on
-the new item layer. Before a refactor, a query lists every site the change must touch, the hard ones
+syntax-aware Rust tool: `blaze codemod` (token-pattern `$x`/`$...args`, path renames, and
+string-literal/prefix rewrites with dry-run diff + `--apply`), an astlog rules file, or `ast-grep`
+(`ast-grep run --lang rust --pattern '<pattern>' --rewrite '<rewrite>' <paths>`), scoped to the
+paths named with the diff read afterward. Never `cat <<EOF > x.rs`, `sed -i`, `perl -pi`, `awk`, `rg
+--replace` written back, or a Python, TypeScript or shell script that writes Rust as strings: they
+write what the quoting made of the text, miss what the pattern did not foresee, and leave nothing a
+reviewer can check against intent. A checked-in generator of Rust (a build script, a script that
+writes a table) is code itself, reviewed as code, and exempt. A lane brief says this in one line.
+Reach for `blaze query` + `blaze codemod` or astlog first for any change of many sites, and for the
+question before it. astlog (tools/astlog) is a Datalog over syntax trees: a rules file under
+tools/astlog/rules/ matches Rust code patterns with captures and joins them by tree position, by
+value or recursively; its joins with what the front end knows (types, resolution) come back on the
+new item layer. Before a refactor, a query lists every site the change must touch, the hard ones
 included, so they are known up front and not found by breaking the build; then the same file's
 `(rewrite ..)` actions make the edit (the diff read), and the file is checked in so the change can
 be run again and reviewed against intent. Do not write a one-off script that loops over compile
-errors, and do not hand a mechanical change of many sites to lanes to make by hand: write the rule.
-Where blaze cannot yet check a crate, say so, fix that, and use the compiler's error list for that
-crate meanwhile. A change that moves a type, path, API or idiom across the code and must keep
-holding afterward is a ban with a `replacement` in `.clippy.toml` (mirrored in the hot crates'
-`clippy.toml`), enforced by name resolution (imports, renames, globs, re-exports), never by text, so
-the rule keeps holding after the port; blaze's own lints, with fixes, are rebuilt on the new item
-layer (docs/v2/plan/design/bottom.md).
+errors, and do not hand a mechanical change of many sites to lanes to make by hand: write a `blaze
+codemod` or astlog rule. Where blaze cannot yet check a crate, say so, fix that, and use the
+compiler's error list for that crate meanwhile. A change that moves a type, path, API or idiom
+across the code and must keep holding afterward is a ban with a `replacement` in `.clippy.toml`
+(mirrored in the hot crates' `clippy.toml`), enforced by name resolution (imports, renames, globs,
+re-exports), never by text, so the rule keeps holding after the port; blaze's own lints, with fixes,
+are rebuilt on the new item layer (docs/v2/plan/design/bottom.md).
 
 ## type-then-lint-then-rule (rule 73)
 

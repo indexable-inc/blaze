@@ -2,11 +2,19 @@
 status: plan
 summary: "The blaze-cli split: its module dependency picture (one 88-module knot, 15 leaves), the target crates each group joins or becomes, the seams (a typed error per crate, a request value and a per-driver context for the 12-argument signature), the waves with disjoint files, what stays in blaze-cli, and the risks."
 date: 2026-11-27
+phase: partial
+built: [crates/blaze-cli, crates/blaze-rungs, crates/blaze-run, crates/blaze-screen, crates/blaze-export, crates/blaze-engine/src/kinds.rs]
 unbuilt: [crates/blaze-peer, crates/blaze-home, crates/blaze-sweep, crates/blaze-wasm64-make, crates/blaze-kinds, crates/blaze-run-parent, crates/blaze-test-drive, crates/blaze-export-drive, crates/blaze-request, crates/blaze-native-c, crates/blaze-rungs/rungs]
+switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds.rs]
 ---
 # The blaze-cli split: targets, seams, waves
 
 Marks: **[V]** I read or counted it in the tree (branch dedup-1127, 2026-11-27); **[I]** inferred. Line counts are production lines from my own test-stripping heuristic (134.7k production, 29.9k inline tests, 40.5k test modules, 205k total; the audit says 127k).
+
+## Today
+
+- **Built:** existing destination crates `crates/blaze-rungs`, `crates/blaze-run`, `crates/blaze-screen`, `crates/blaze-export`, and `crates/blaze-engine/src/kinds.rs` exist alongside `crates/blaze-cli`.
+- **Not built:** the ten new target crates (`crates/blaze-peer`, `crates/blaze-home`, `crates/blaze-sweep`, `crates/blaze-wasm64-make`, `crates/blaze-kinds`, `crates/blaze-run-parent`, `crates/blaze-test-drive`, `crates/blaze-export-drive`, `crates/blaze-request`, `crates/blaze-native-c`) and moving the ladder fixtures into `crates/blaze-rungs/rungs`; the D157 switch off `crates/blaze-cli/src/engine_check.rs` remains open in `tools/switches.txt`.
 
 ## 0. Four findings that shape everything
 

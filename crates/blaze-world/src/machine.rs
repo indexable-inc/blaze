@@ -92,6 +92,7 @@ enum State<'io, 'a> {
     ClosingOnSuccess { filled: FilledBuf<'a> },
     ClosingOnError { buf: DmaBuf<'a>, error: FsError },
     ClosingOnCancel { reason: CancelReason },
+    ClosingOnUnexpected { extra: Option<File<'io, ReadOnly>>, message: &'static str },
 }
 
 /// Explicit `#![blaze::sans_io]` machine fetching one stored file via
@@ -133,7 +134,20 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
                     message: "StoredFileFetchMachine::start called on non-Init state",
                 })
             }
-            State::Reading { .. } | State::ClosingOnCancel { .. } => {
+            State::Reading { file } => Turn::Ask {
+                request: StoredFileFetchReq::Close(file.close()),
+                next: Self {
+                    state: State::ClosingOnUnexpected {
+                        extra: None,
+                        message: "StoredFileFetchMachine::start called on non-Init state",
+                    },
+                },
+            },
+            State::ClosingOnUnexpected { extra: Some(file), message } => Turn::Ask {
+                request: StoredFileFetchReq::Close(file.close()),
+                next: Self { state: State::ClosingOnUnexpected { extra: None, message } },
+            },
+            State::ClosingOnCancel { .. } | State::ClosingOnUnexpected { extra: None, .. } => {
                 Turn::Fail(StoredFileFetchError::UnexpectedState {
                     message: "StoredFileFetchMachine::start called on non-Init state",
                 })
@@ -181,26 +195,61 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
             (State::ClosingOnCancel { reason }, StoredFileFetchAns::Closed(_)) => {
                 Turn::Fail(StoredFileFetchError::Cancelled { reason })
             }
-            (
-                State::Init { buf, .. }
-                | State::Opening { buf }
-                | State::ClosingOnError { buf, .. },
-                _,
-            ) => {
-                buf.release();
-                Turn::Fail(StoredFileFetchError::UnexpectedState {
-                    message: "StoredFileFetchAns did not match active machine state",
-                })
+            (State::ClosingOnUnexpected { extra: Some(file), message }, StoredFileFetchAns::Closed(_)) => {
+                Turn::Ask {
+                    request: StoredFileFetchReq::Close(file.close()),
+                    next: Self { state: State::ClosingOnUnexpected { extra: None, message } },
+                }
             }
-            (State::ClosingOnSuccess { filled }, _) => {
-                filled.buf.release();
-                Turn::Fail(StoredFileFetchError::UnexpectedState {
-                    message: "StoredFileFetchAns did not match active machine state",
-                })
+            (State::ClosingOnUnexpected { extra: None, message }, StoredFileFetchAns::Closed(_)) => {
+                Turn::Fail(StoredFileFetchError::UnexpectedState { message })
             }
-            _ => Turn::Fail(StoredFileFetchError::UnexpectedState {
-                message: "StoredFileFetchAns did not match active machine state",
-            }),
+            (state, answer) => {
+                const MSG: &str = "StoredFileFetchAns did not match active machine state";
+                let first = match state {
+                    State::Init { buf, .. }
+                    | State::Opening { buf }
+                    | State::ClosingOnError { buf, .. } => {
+                        buf.release();
+                        None
+                    }
+                    State::ClosingOnSuccess { filled } => {
+                        filled.buf.release();
+                        None
+                    }
+                    State::Reading { file }
+                    | State::ClosingOnUnexpected { extra: Some(file), .. } => Some(file),
+                    State::ClosingOnCancel { .. }
+                    | State::ClosingOnUnexpected { extra: None, .. } => None,
+                };
+                let second = match answer {
+                    StoredFileFetchAns::Opened(Ok(file)) => Some(file),
+                    StoredFileFetchAns::Read(Ok(filled)) => {
+                        filled.buf.release();
+                        None
+                    }
+                    StoredFileFetchAns::Read(Err(be)) => {
+                        be.buf.release();
+                        None
+                    }
+                    StoredFileFetchAns::Opened(Err(_)) | StoredFileFetchAns::Closed(_) => None,
+                };
+                match (first, second) {
+                    (Some(file), extra) => Turn::Ask {
+                        request: StoredFileFetchReq::Close(file.close()),
+                        next: Self { state: State::ClosingOnUnexpected { extra, message: MSG } },
+                    },
+                    (None, Some(file)) => Turn::Ask {
+                        request: StoredFileFetchReq::Close(file.close()),
+                        next: Self {
+                            state: State::ClosingOnUnexpected { extra: None, message: MSG },
+                        },
+                    },
+                    (None, None) => {
+                        Turn::Fail(StoredFileFetchError::UnexpectedState { message: MSG })
+                    }
+                }
+            }
         }
     }
 
@@ -224,7 +273,15 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
                 request: StoredFileFetchReq::Close(file.close()),
                 next: Self { state: State::ClosingOnCancel { reason: stopped.reason } },
             }),
-            State::ClosingOnCancel { .. } => CancelAction::Abandon,
+            State::ClosingOnUnexpected { extra: Some(file), .. } => CancelAction::Cleanup(
+                Turn::Ask {
+                    request: StoredFileFetchReq::Close(file.close()),
+                    next: Self { state: State::ClosingOnCancel { reason: stopped.reason } },
+                },
+            ),
+            State::ClosingOnCancel { .. } | State::ClosingOnUnexpected { extra: None, .. } => {
+                CancelAction::Abandon
+            }
         }
     }
 }
@@ -239,27 +296,25 @@ impl<'io, 'a, 'b, B: DirectFsBackend> Handler<StoredFileFetchReq<'io, 'a>>
         request: StoredFileFetchReq<'io, 'a>,
         deliver: impl FnOnce(Perform<StoredFileFetchAns<'io, 'a>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let perf = match request {
-            StoredFileFetchReq::OpenRead(req) => {
-                match Handler::perform(self, req, core::convert::identity)? {
-                    Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Opened(res)),
-                    Perform::Stopped(stopped) => Perform::Stopped(stopped),
-                }
-            }
-            StoredFileFetchReq::ReadInto(req) => {
-                match Handler::perform(self, req, core::convert::identity)? {
-                    Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Read(res)),
-                    Perform::Stopped(stopped) => Perform::Stopped(stopped),
-                }
-            }
-            StoredFileFetchReq::Close(req) => {
-                match Handler::perform(self, req, core::convert::identity)? {
-                    Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Closed(res)),
-                    Perform::Stopped(stopped) => Perform::Stopped(stopped),
-                }
-            }
+        #[inline]
+        fn pass<#[blaze::linear] T>(v: T) -> T {
+            v
+        }
+        let ans = match request {
+            StoredFileFetchReq::OpenRead(req) => match Handler::perform(self, req, pass)? {
+                Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Opened(res)),
+                Perform::Stopped(stopped) => Perform::Stopped(stopped),
+            },
+            StoredFileFetchReq::ReadInto(req) => match Handler::perform(self, req, pass)? {
+                Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Read(res)),
+                Perform::Stopped(stopped) => Perform::Stopped(stopped),
+            },
+            StoredFileFetchReq::Close(req) => match Handler::perform(self, req, pass)? {
+                Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Closed(res)),
+                Perform::Stopped(stopped) => Perform::Stopped(stopped),
+            },
         };
-        Ok(deliver(perf))
+        Ok(deliver(ans))
     }
 }
 

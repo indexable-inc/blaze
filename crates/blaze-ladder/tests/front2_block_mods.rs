@@ -1,5 +1,5 @@
 //! A `mod` and an `extern crate` declared in a block, through the real front end with the
-//! installed toolchain (`$HOME/.blaze/v2/toolchain`, as tests/front2_locals.rs): each fixture
+//! installed toolchain (`$HOME/.blaze/toolchain`, as tests/front2_locals.rs): each fixture
 //! is a fn whose BODY is checked by front2 and must check clean, or be refused with the
 //! finding named.
 //!
@@ -67,7 +67,7 @@ const REFUSED: &[(&str, &str)] = &[("block_mod_out_of_block", "UnresolvedPath")]
 #[test]
 fn mods_and_extern_crates_in_blocks_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

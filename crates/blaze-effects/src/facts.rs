@@ -185,4 +185,267 @@ pub trait EffectFacts {
     /// to it: the `#[blaze::pure]` or `#[blaze::expect(..)]` on the type parameter it is of
     /// (effect-check.md, "The bound a library writes"); `None` when it demands none.
     fn bound(&self, callee: Callee, arg: u32) -> Result<Answer<Option<EffectSet>, Self::Need>, Self::Error>;
+
+    /// Signedness and bit width `(is_signed, bits)` of a primitive integer type `ty`, if known.
+    /// Used by the scanner to fold provably-non-panicking constant shift/division/arithmetic
+    /// asserts (e.g. `x / 8`, `x >> 3`, `Self::BITS - 1`).
+    fn int_width(&self, _ty: PTy) -> Option<(bool, u32)> {
+        None
+    }
+
+    /// Scalar bit pattern of a `const` item (`ConstKind::Item`) if statically known, for folding
+    /// provably-non-panicking constant asserts and dead constant branches (e.g. `Self::BITS - 1`,
+    /// `i32::MIN as i128 <= u16::MIN as i128`, `EMULATE_ATOMIC_BOOL`).
+    fn const_item_scalar(&self, _key: ItemKey) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
+        Ok(Answer::Have(None))
+    }
+
+    /// Scalar bit pattern of a specialized const generic parameter (`ConstKind::Param`) if
+    /// statically known (e.g. `N = 8` in `slice::as_chunks::<8>()`).
+    fn const_param_scalar(&self, _index: u32) -> Option<u128> {
+        None
+    }
+
+    /// Byte size of `ty` (`Value::SizeOf`) if statically known (e.g. `size_of::<i32>() == 4`).
+    fn type_size(&self, _ty: PTy) -> Option<u64> {
+        None
+    }
+}
+
+/// Effect row of a compiler intrinsic (`#[rustc_intrinsic]`) by its declared name in `core::intrinsics`.
+///
+/// Returns `None` for intrinsics whose effects depend on type/callable arguments (`transmute`,
+/// `catch_unwind`, `const_eval_select`) or that are unknown to this table (which drivers treat as
+/// [`Unseen::Foreign`], never silently pure; rule 3).
+pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
+    match name {
+        // Integer, bit, and comparison arithmetic (pure value operations).
+        "add_with_overflow"
+        | "sub_with_overflow"
+        | "mul_with_overflow"
+        | "wrapping_add"
+        | "wrapping_sub"
+        | "wrapping_mul"
+        | "saturating_add"
+        | "saturating_sub"
+        | "unchecked_add"
+        | "unchecked_sub"
+        | "unchecked_mul"
+        | "unchecked_div"
+        | "unchecked_rem"
+        | "unchecked_shl"
+        | "unchecked_shr"
+        | "exact_div"
+        | "ctpop"
+        | "ctlz"
+        | "ctlz_nonzero"
+        | "cttz"
+        | "cttz_nonzero"
+        | "bswap"
+        | "bitreverse"
+        | "rotate_left"
+        | "rotate_right"
+        | "three_way_compare"
+        | "disjoint_bitor"
+        | "carrying_mul_add"
+        | "unchecked_funnel_shl"
+        | "unchecked_funnel_shr"
+        | "carryless_mul"
+        | "integer_min"
+        | "integer_max"
+        | "blaze_int_cast"
+        // Floating-point arithmetic and math intrinsics.
+        | "sqrt"
+        | "powi"
+        | "sin"
+        | "cos"
+        | "powf"
+        | "exp"
+        | "exp2"
+        | "log"
+        | "log10"
+        | "log2"
+        | "fma"
+        | "fmuladd"
+        | "floor"
+        | "ceil"
+        | "trunc"
+        | "round_ties_even"
+        | "round"
+        | "fabs"
+        | "copysign"
+        | "minnum"
+        | "maxnum"
+        | "minimumf16"
+        | "minimumf32"
+        | "minimumf64"
+        | "minimumf128"
+        | "maximumf16"
+        | "maximumf32"
+        | "maximumf64"
+        | "maximumf128"
+        | "minimum_number_nsz_f16"
+        | "minimum_number_nsz_f32"
+        | "minimum_number_nsz_f64"
+        | "minimum_number_nsz_f128"
+        | "maximum_number_nsz_f16"
+        | "maximum_number_nsz_f32"
+        | "maximum_number_nsz_f64"
+        | "maximum_number_nsz_f128"
+        | "fadd_fast"
+        | "fsub_fast"
+        | "fmul_fast"
+        | "fdiv_fast"
+        | "frem_fast"
+        | "fadd_algebraic"
+        | "fsub_algebraic"
+        | "fmul_algebraic"
+        | "fdiv_algebraic"
+        | "frem_algebraic"
+        | "float_to_int_unchecked"
+        | "sqrtf32"
+        | "sqrtf64"
+        | "fabsf32"
+        | "fabsf64"
+        | "copysignf32"
+        | "copysignf64"
+        | "floorf32"
+        | "floorf64"
+        | "ceilf32"
+        | "ceilf64"
+        | "truncf32"
+        | "truncf64"
+        | "roundf32"
+        | "roundf64"
+        | "round_ties_even_f32"
+        | "round_ties_even_f64"
+        | "fmaf32"
+        | "fmaf64"
+        | "minnumf32"
+        | "minnumf64"
+        | "maxnumf32"
+        | "maxnumf64"
+        | "sinf32"
+        | "sinf64"
+        | "cosf32"
+        | "cosf64"
+        | "powf32"
+        | "powf64"
+        | "powif32"
+        | "powif64"
+        | "expf32"
+        | "expf64"
+        | "exp2f32"
+        | "exp2f64"
+        | "logf32"
+        | "logf64"
+        | "log10f32"
+        | "log10f64"
+        | "log2f32"
+        | "log2f64"
+        // Type, layout, comptime, and reflection queries.
+        | "size_of"
+        | "align_of"
+        | "size_of_val"
+        | "align_of_val"
+        | "needs_drop"
+        | "variant_count"
+        | "offset_of"
+        | "field_offset"
+        | "vtable_size"
+        | "vtable_align"
+        | "discriminant_value"
+        | "type_name"
+        | "type_id"
+        | "type_id_type_of"
+        | "type_id_variants"
+        | "type_id_fields"
+        | "type_id_field_representing_type"
+        | "field_representing_type_actual_type_id"
+        | "field_representing_type_name"
+        | "field_representing_type_offset"
+        | "type_id_variant_name"
+        | "type_id_variant_non_exhaustive"
+        | "type_id_non_exhaustive"
+        | "type_id_generics"
+        | "type_id_eq"
+        | "type_id_function_ptr"
+        | "type_id_is_signed"
+        | "type_id_array_len"
+        | "type_id_element_ty"
+        | "type_id_size_of"
+        | "type_id_points_to"
+        | "type_id_points_mutably"
+        | "type_id_vtable"
+        | "blaze_type_name_of"
+        | "blaze_code_id"
+        | "blaze_field_count"
+        | "blaze_field_name"
+        | "blaze_is_enum"
+        | "blaze_is_unit_enum"
+        | "blaze_record_schema_id"
+        | "blaze_records_disjoint"
+        | "blaze_type_schema_hash"
+        | "blaze_variant_count"
+        | "blaze_variant_name"
+        | "overflow_checks"
+        | "ub_checks"
+        | "caller_location"
+        | "is_val_statically_known"
+        // Optimizer hints and no-op markers.
+        | "black_box"
+        | "likely"
+        | "unlikely"
+        | "assume"
+        | "cold_path"
+        | "unreachable"
+        | "select_unpredictable"
+        | "forget"
+        | "rustc_peek"
+        | "prefetch_read_data"
+        | "prefetch_write_data"
+        | "prefetch_read_instruction"
+        | "prefetch_write_instruction"
+        | "__rust_no_alloc_shim_is_unstable_v2"
+        // Pointer arithmetic, metadata, and raw memory ops (writing through an existing `*mut`
+        // does not introduce `SharedToMut`; `UnsafeCell::get` is caught where `*mut` is created).
+        | "offset"
+        | "arith_offset"
+        | "ptr_offset_from"
+        | "ptr_offset_from_unsigned"
+        | "ptr_metadata"
+        | "aggregate_raw_ptr"
+        | "ptr_guaranteed_cmp"
+        | "ptr_mask"
+        | "slice_get_unchecked"
+        | "raw_eq"
+        | "compare_bytes"
+        | "read_via_copy"
+        | "write_via_move"
+        | "write_box_via_move"
+        | "copy"
+        | "copy_nonoverlapping"
+        | "write_bytes"
+        | "typed_swap_nonoverlapping"
+        | "nontemporal_store"
+        | "init_zeroed"
+        // Static validity guards: compile-time/UB guards that statically do nothing for valid types.
+        | "assert_inhabited"
+        | "assert_zero_valid"
+        | "assert_mem_uninitialized_valid" => Some(EffectSet::PURE),
+        // SIMD lane operations.
+        n if n.starts_with("simd_") => Some(EffectSet::PURE),
+        // Unconditional abort.
+        "abort_immediate" => Some(EffectSet::PANIC),
+        // Volatile and atomic memory operations touch shared/observable state.
+        "volatile_load"
+        | "volatile_store"
+        | "unaligned_volatile_load"
+        | "unaligned_volatile_store"
+        | "volatile_copy_memory"
+        | "volatile_copy_nonoverlapping_memory"
+        | "volatile_set_memory" => Some(EffectSet::STATE),
+        n if n.starts_with("atomic_") => Some(EffectSet::STATE),
+        _ => None,
+    }
 }

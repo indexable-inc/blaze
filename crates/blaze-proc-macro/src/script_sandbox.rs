@@ -374,7 +374,7 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
     }
     // blaze's own folder and cargo's tagged build folder are no part of the checkout a script
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
-    // this a run read `.blaze/v2/profile.txt`, which every command rewrites (turso c1851p).
+    // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
     if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next())
         && !served_at_root(root, first.as_encoded_bytes())
     {
@@ -1729,7 +1729,7 @@ impl<'s> GitView<'s> {
                 }
             }
             let alloc = *self.real_folders.allocator();
-            self.real_folders.insert(at, blaze_own::String::from_str_in(folder, alloc));
+            self.real_folders.insert_shift(at, blaze_own::String::from_str_in(folder, alloc));
         }
         Reach::At(root.join(rel))
     }

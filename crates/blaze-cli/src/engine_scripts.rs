@@ -439,10 +439,13 @@ impl<'s> ScriptQueue<'s> {
             drop(run.output.lock().take());
             self.slots.release();
         }
-        for handle in self.joined_later.drain(..) {
+        while let Some(handle) = self.joined_later.pop() {
             if let Err(error) = handle.join(cx) { failure.get_or_insert(error); }
         }
-        failure.map_or(Ok(()), |error| Err(CliError::Pool(error)))
+        match failure {
+            Some(error) => Err(CliError::Pool(error)),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn first(&self) -> Option<EngineTask> {
@@ -1435,7 +1438,7 @@ impl<'f> ScriptsStage<'f> {
             planned[at] = task;
             for i in 0..self.runs[at].readers.len() {
                 let reader = self.runs[at].readers[i];
-                let depth = task.phase.wave.checked_add(1).ok_or(CliError::Text { what: "build script links depth exceeds the engine wave limit (engine_scripts.rs)" })?;
+                let depth = task.phase.wave.checked_add(1).ok_or_else(|| CliError::Text { what: "build script links depth exceeds the engine wave limit (engine_scripts.rs)" })?;
                 let wave = &mut self.runs[reader].task.planned.phase.wave;
                 *wave = (*wave).max(depth);
             }
@@ -1709,7 +1712,7 @@ impl<'f> ScriptsStage<'f> {
         #[cfg(test)]
         let name = match runner_clock() {
             Some(clock) => {
-                let ((end, name), ()) = queue.calendar.pop_first().ok_or(CliError::Text { what: "no simulated script is running (engine_scripts.rs)" })?;
+                let ((end, name), ()) = queue.calendar.pop_first().ok_or_else(|| CliError::Text { what: "no simulated script is running (engine_scripts.rs)" })?;
                 self.tick = end;
                 let timed = name.kind == Kind::Script
                     || (name.kind == Kind::MacroModule && clock.simulate_macro_modules());
@@ -1908,7 +1911,7 @@ impl<'f> ScriptsStage<'f> {
     {
         let drive = self.drive(&task, handles.env.heap.alloc())?;
         let name = drive.name;
-        let world = names.names.as_ref().ok_or(CliError::Text { what: "the names world, made by the planner, is gone (engine_scripts.rs `prepare_lookup`)" })?;
+        let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "the names world, made by the planner, is gone (engine_scripts.rs `prepare_lookup`)" })?;
         let graph_key = self.output(Name::unit_graph()).flatten().map(|(key, _)| key);
         if world.script_module(name.subject).is_some() {
             #[cfg(test)]
@@ -2012,7 +2015,7 @@ impl<'f> ScriptsStage<'f> {
             let scratch = Frame::with_reserve(crate::scripts::SCRIPT_FRAME, bstd::mem::Tag::Other)
                 .map_err(|_| CliError::Text { what: "a proc-macro lookup scratch frame could not be reserved" })?;
             let read = work::payload(cx, store, &graph, &scratch)?;
-            let modules = std::path::Path::new(home).join(".blaze/v2");
+            let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
             let erased = blaze_own::Erased::new(&scratch);
             match crate::macros::list(
                 cx,
@@ -2040,7 +2043,7 @@ impl<'f> ScriptsStage<'f> {
     pub(crate) fn mark(&mut self, name: Name, made: Option<(Key, ContentId)>) {
         match self.made.binary_search_by_key(&name, |(name, _)| *name) {
             Ok(at) => self.made[at].1 = made,
-            Err(at) => self.made.insert(at, (name, made)),
+            Err(at) => self.made.insert_shift(at, (name, made)),
         }
     }
 }
@@ -2404,7 +2407,15 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             if let Some(dag) = names.dag() {
                 self.names_readiness.pre_cascade(dag);
                 if !self.names_readiness.needs_engine_scan() {
-                    break;
+                    if self.names.is_empty() && self.scripts.is_empty() {
+                        // A scoped check can forward-wake a stored reader outside `dag`'s
+                        // `allowed` closure (an unscoped crate skipped in `build_names_dag`);
+                        // resync once while idle so `engine.enter` retires or admits it.
+                        // If nothing is ready, `phase.is_none()` breaks immediately below.
+                        self.names_readiness.initialized = false;
+                    } else {
+                        break;
+                    }
                 }
             }
             self.name_reads.clear();
@@ -2543,7 +2554,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
             self.names.dispatch();
         }
-        let chosen = self.first_ready(names).ok_or(CliError::Text {
+        let chosen = self.first_ready(names).ok_or_else(|| CliError::Text {
             what: "the pipeline observed a completion yet no task is ready to file (engine_scripts.rs)",
         })?;
         let phase = chosen.planned.phase;
@@ -2584,7 +2595,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         let scripts_joined = self.scripts.drain(cx);
         // A join's stop first, then a wait's, each stage Names first (as `joined.and(stopped)`
         // ranked them); the later ones ignored by name, never dropped unread.
-        crate::engine_names::first_stop([names_joined, scripts_joined, names_waited, scripts_waited])
+        crate::engine_names::first_stop4(names_joined, scripts_joined, names_waited, scripts_waited)
     }
 }
 

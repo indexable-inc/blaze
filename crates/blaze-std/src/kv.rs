@@ -62,17 +62,19 @@ pub struct KeyError {
 impl KeyError {
     /// `raw` refused for `why`, its start kept inline: no allocation.
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     fn of(raw: &str, why: KeyWhy) -> KeyError {
         let mut cut = raw.len().min(KEY_MOST);
-        while !raw.is_char_boundary(cut) {
-            cut -= 1;
+        while raw.as_bytes().get(cut).is_some_and(|&b| (b as i8) < -0x40) {
+            cut = cut.saturating_sub(1);
         }
         let mut key = FixedString::new();
         // It fits: `cut` is at most `KEY_MOST`, the string's room.
-        let _fits = key.try_push_str(&raw[..cut]);
+        if let Some(prefix) = raw.get(..cut) {
+            let _fits = key.try_push_str(prefix);
+        }
         KeyError { key, len: raw.len(), why }
     }
 }

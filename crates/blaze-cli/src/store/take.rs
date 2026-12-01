@@ -59,10 +59,11 @@ use blaze_engine::pages as engine_pages;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Kind as _, TestIndex, TestPostings, TestRun};
 use blaze_keyed::store::{Put, StoreError};
-use blaze_own::SharedAlloc;
+use blaze_own::{Share, SharedAlloc};
 use blaze_remote::PublicKey;
+use blaze_remote::pack::{PackAction, PackFetchError, PackFetchLimits, PackFetchMachine, PackFetchPlan, PackFetchStats, PackPoll, VerifiedPackIndex};
 use blaze_remote::published::set::{SetCheck, SetName, SetNameError};
-use blaze_remote::read::form::{HEAD_DOMAIN, HEAD_LEN, HEAD_SIGNED, PREFIX_MOST, decode_prefix};
+use blaze_remote::read::form::{HEAD_DOMAIN, HEAD_LEN, HEAD_SIGNED, PACK_INDEX_MOST, PREFIX_MOST, decode_prefix};
 use blaze_remote::read::{BatchOutcome, BatchRead, Head, HeadCheck, Namespace, Object, Origin, OriginError, Refused, SignatureWhy, Unfetched};
 use blaze_remote::trust::Ledger;
 #[cfg(test)]
@@ -81,7 +82,48 @@ use bstd::par::{self, Grain};
 use super::plain_place::{PlaceError, PlainPlace, StoreAlloc};
 use super::published::{self, PublishedError};
 use super::roots::{self, RootError, RootName};
-use super::{FolderOrigin, HttpOrigin, NamedOrigin, Opened, OriginAt};
+use super::singleflight::{SingleflightConfig, SingleflightError, SingleflightOutcome, run_singleflight_dir};
+
+/// Why store/take.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A store error while reading a BER7 directory sub-record during workspace-base verification;
+    /// `verify_workspace_base` fails with `TakeError::WorkspaceBaseInvalid`.
+    SubRecordDecodeError,
+    /// A later `put_record` error inside a pack-fetch callback after the first one was already recorded.
+    AfterFirstPutError,
+    /// Probing the on-disk head generation before a singleflight reload failed; singleflight keeps the prior generation.
+    HeadGenProbe,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SubRecordDecodeError => "sub-record-decode-error: reading a BER7 directory sub-record during workspace-base verification failed; WorkspaceBaseInvalid is returned for the root",
+            Ignore::AfterFirstPutError => "after-first-put-error: put_err already holds the first store refusal from this pack-fetch callback, which is returned; this later one was met on the way out",
+            Ignore::HeadGenProbe => "head-gen-probe: probing head_generation_on_disk before singleflight reload failed; keeping last_seen_gen and letting singleflight proceed",
+        }
+    }
+}
+
+fn head_gen_or<D: Driver>(lent: &Lent<D, StoreAlloc>, fallback: u64) -> u64 {
+    match lent.head_generation_on_disk() {
+        Ok(disk_gen) => disk_gen,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::HeadGenProbe);
+            fallback
+        }
+    }
+}
+
+fn keep_first_put_err(slot: &mut Option<TakeError>, err: TakeError) {
+    if slot.is_none() {
+        *slot = Some(err);
+    } else {
+        bstd::error::ignored(err, Ignore::AfterFirstPutError);
+    }
+}
+use super::{FolderOrigin, Home, HttpOrigin, NamedOrigin, Opened, OriginAt};
 use crate::CliError;
 
 /// How long after its head was asked a home's set is current: within it no command asks the
@@ -483,6 +525,16 @@ pub enum TakeError {
     Place(PlaceError),
     Published(PublishedError),
     Root(RootError),
+    /// Cross-worktree singleflight timed out waiting for a peer holding `fetch.<scope>.lock` (Rule 18).
+    SingleflightTimedOut { scope: ContentId, waited_ns: u64, polls: u32 },
+    /// Cross-worktree singleflight lock acquisition failed.
+    SingleflightLock(StoreError),
+    /// Cross-worktree singleflight lock or store path could not be formed.
+    SingleflightLockPath,
+    /// Cross-worktree singleflight backoff sleep was interrupted.
+    SingleflightSleep(bstd::clock::SleepError),
+    /// Segment-packed `BZPK` v1 fetch error.
+    Pack(PackFetchError),
     /// The planted stop ([`TakePlant::stop_after`]).
     #[cfg(test)]
     Stopped,
@@ -509,6 +561,16 @@ impl fmt::Display for TakeError {
             TakeError::Place(error) => write!(f, "{error}")?,
             TakeError::Published(error) => write!(f, "{error}")?,
             TakeError::Root(error) => write!(f, "{error}")?,
+            TakeError::SingleflightTimedOut { scope, waited_ns, polls } => write!(
+                f,
+                "singleflight timed out waiting for peer fetch of {} after {:.3} ms ({polls} polls)",
+                blaze_hex::Hex(&scope.0[..8]),
+                *waited_ns as f64 / 1e6,
+            )?,
+            TakeError::SingleflightLock(error) => write!(f, "singleflight lock error: {error}")?,
+            TakeError::SingleflightLockPath => f.write_str("singleflight lock path could not be formed")?,
+            TakeError::SingleflightSleep(error) => write!(f, "singleflight backoff wait interrupted: {error}")?,
+            TakeError::Pack(error) => write!(f, "BZPK pack fetch: {error}")?,
             #[cfg(test)]
             TakeError::Stopped => f.write_str("stopped by the test")?,
         }
@@ -560,7 +622,18 @@ pub(crate) fn before_first_phase(
         }),
         _ => None,
     };
-    let taken = take_with_lan_peer(cx, &named, id, &opened.lent, toolchain, &clock, lan_peer, TakePlant::NONE)?;
+    let taken = take_with_lan_peer_locked(
+        cx,
+        &named,
+        id,
+        &opened.lent,
+        toolchain,
+        &clock,
+        lan_peer,
+        Some(&opened.home),
+        SingleflightConfig::USUAL,
+        TakePlant::NONE,
+    )?;
     if taken.how == How::Took {
         err.line(cx, format_args!("blaze: {taken}"))?;
     }
@@ -686,7 +759,8 @@ fn verify_workspace_base_root<D: Driver>(
         |sub_key| match lent.get(&CasKey(sub_key.0)) {
             Ok(Some(rec)) => Some(engine_pages::Sealed::hashed(sub_key, rec.bytes)),
             Ok(None) => None,
-            Err(_) => {
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::SubRecordDecodeError);
                 sub_err = true;
                 None
             }
@@ -722,13 +796,29 @@ pub(crate) fn take_with_lan_peer<D: Driver>(
     lan_peer: Option<LanSegzPeer<'_>>,
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
+    take_with_lan_peer_locked(cx, named, set, lent, toolchain, clock, lan_peer, None, SingleflightConfig::USUAL, plant)
+}
+
+#[expect(clippy::too_many_arguments, reason = "take entry with explicit LAN peer + cross-worktree singleflight (rules 18, 75)")]
+pub(crate) fn take_with_lan_peer_locked<D: Driver>(
+    cx: &Cx,
+    named: &NamedOrigin,
+    set: ContentId,
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    clock: &Clock,
+    lan_peer: Option<LanSegzPeer<'_>>,
+    lock_home: Option<&Home>,
+    sf_config: SingleflightConfig,
+    plant: TakePlant,
+) -> Result<Taken, TakeError> {
     let keys = named.check.named_keys();
     let target = TakeTarget::Toolchain(toolchain);
     // The origin's own ledger: the take's head checks and the store's later ones are one client's.
     let ledger = &named.check.ledger;
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, lock_home, sf_config, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, lock_home, sf_config, plant),
     }
 }
 
@@ -737,7 +827,39 @@ pub(crate) fn take_with_lan_peer<D: Driver>(
 /// are counted in a ledger of its own, in `lent`'s allocator.
 pub(crate) fn take_from<D: Driver, O: Origin + ?Sized>(origin: &mut O, keys: &[PublicKey], set: ContentId, lent: &Lent<D, StoreAlloc>, toolchain: ToolchainId, clock: &Clock, plant: TakePlant) -> Result<Taken, TakeError> {
     let ledger = Ledger::new(*lent.alloc());
-    take_from_inner(None, origin, keys, &ledger, set, lent, TakeTarget::Toolchain(toolchain), clock, None, plant)
+    take_from_inner(None, origin, keys, &ledger, set, lent, TakeTarget::Toolchain(toolchain), clock, None, None, SingleflightConfig::USUAL, plant)
+}
+
+/// [`take_from`] coordinated across worktrees via [`run_singleflight_dir`] on `lock_home`
+/// (`fetch.<set_hex16>.lock`, bounded wait via `clock`, double-checked `ReloadLocal -> CheckLocal`).
+#[expect(clippy::too_many_arguments, reason = "singleflight-coordinated Origin take entry for cross-worktree coordination and tests")]
+pub(crate) fn take_from_with_singleflight<D: Driver, O: Origin + ?Sized>(
+    cx: &Cx,
+    origin: &mut O,
+    keys: &[PublicKey],
+    set: ContentId,
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    clock: &Clock,
+    lock_home: &Home,
+    sf_config: SingleflightConfig,
+    plant: TakePlant,
+) -> Result<Taken, TakeError> {
+    let ledger = Ledger::new(*lent.alloc());
+    take_from_inner(
+        Some(cx),
+        origin,
+        keys,
+        &ledger,
+        set,
+        lent,
+        TakeTarget::Toolchain(toolchain),
+        clock,
+        None,
+        Some(lock_home),
+        sf_config,
+        plant,
+    )
 }
 
 /// Fetches and verifies a signed `WorkspaceBase` published set (`ws.<workspace_id>.<triple>.<tools>`)
@@ -763,8 +885,8 @@ pub fn take_workspace_base<D: Driver>(
     let ledger = &named.check.ledger;
     let target = TakeTarget::WorkspaceBase { expected_root, shared };
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
     }
 }
 
@@ -785,7 +907,7 @@ pub fn take_workspace_base_from<D: Driver, O: Origin + ?Sized>(
 ) -> Result<Taken, TakeError> {
     let ledger = Ledger::new(*lent.alloc());
     let target = TakeTarget::WorkspaceBase { expected_root, shared };
-    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, plant)
+    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant)
 }
 
 /// Fetches and verifies a signed `SuiteReceipt` published set
@@ -819,8 +941,8 @@ pub fn take_test_receipt<D: Driver>(
         expected_suite_cert,
     };
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant),
     }
 }
 
@@ -847,10 +969,51 @@ pub fn take_test_receipt_from<D: Driver, O: Origin + ?Sized>(
         head_ptr: crate::test_cache::suite_head_ptr_key(checkout, suite_id),
         expected_suite_cert,
     };
-    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, plant)
+    take_from_inner(cx, origin, keys, &ledger, set, lent, target, clock, lan_peer, None, SingleflightConfig::USUAL, plant)
 }
 
-#[expect(clippy::too_many_arguments, reason = "the take's internal entry with optional parallel decode and LAN peer context")]
+/// Returns `Ok(Some(Taken))` when `lent` already holds `set` rooted and within `FRESH_NS`.
+fn check_local_fresh<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    set: ContentId,
+    target: TakeTarget<'_>,
+    wall: u64,
+) -> Result<Option<Taken>, TakeError> {
+    let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
+    let rooted = match target {
+        TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
+        TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
+        TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
+    };
+    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+        return Ok(Some(Taken {
+            set,
+            generation: seen.generation,
+            how: How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns },
+            records: 0,
+            bytes: 0,
+            already: 0,
+            take_ns: 0,
+            verify_ns: 0,
+            head_reads: 0,
+            reads: 0,
+            peer: PeerUse::NotTried,
+        }));
+    }
+    Ok(None)
+}
+
+fn map_sf_err(err: SingleflightError<TakeError>) -> TakeError {
+    match err {
+        SingleflightError::TimedOut { scope, waited_ns, polls } => TakeError::SingleflightTimedOut { scope, waited_ns, polls },
+        SingleflightError::Lock(e) => TakeError::SingleflightLock(e),
+        SingleflightError::LockPath => TakeError::SingleflightLockPath,
+        SingleflightError::Sleep(e) => TakeError::SingleflightSleep(e),
+        SingleflightError::Inner(e) => e,
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "the take's internal entry with optional parallel decode, LAN peer, and cross-worktree singleflight")]
 fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     cx: Option<&Cx>,
     origin: &mut O,
@@ -861,28 +1024,544 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     target: TakeTarget<'_>,
     clock: &Clock,
     lan_peer: Option<LanSegzPeer<'_>>,
+    lock_home: Option<&Home>,
+    sf_config: SingleflightConfig,
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
-    let began = now_ns(clock);
-    let wall = clock.wall().as_ns();
-    let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
-    let rooted = match target {
-        TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
-        TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
-        TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
+    let mut run_take_once = |origin: &mut O| -> Result<Taken, TakeError> {
+        let began = now_ns(clock);
+        let wall = clock.wall().as_ns();
+        let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
+        let rooted = match target {
+            TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
+            TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
+            TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
+        };
+        let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0, peer: PeerUse::NotTried };
+        if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+            taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
+            return Ok(taken);
+        }
+        let mut counted = Counted { origin, heads: 0, reads: 0 };
+        let result = take_counted(cx, &mut counted, keys, ledger, set, lent, target, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
+        taken.head_reads = counted.heads;
+        taken.reads = counted.reads;
+        taken.take_ns = now_ns(clock).saturating_sub(began);
+        result.map(|()| taken)
     };
-    let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0, peer: PeerUse::NotTried };
-    // The window: a wall clock stepped back past the last ask asks again.
-    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
-        taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
-        return Ok(taken);
+
+    let (Some(cx), Some(home)) = (cx, lock_home) else {
+        return run_take_once(origin);
+    };
+
+    let alloc = *lent.alloc();
+    let mut last_seen_gen = head_gen_or(lent, 0);
+    let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
+    let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
+
+    let (taken, _outcome) = run_singleflight_dir(
+        cx,
+        home.dir(),
+        clock,
+        set,
+        sf_config,
+        || {
+            let wall = clock.wall().as_ns();
+            if let Some(fresh_lent) = reloaded.borrow().as_ref() {
+                check_local_fresh(fresh_lent, set, target, wall)
+            } else {
+                check_local_fresh(lent, set, target, wall)
+            }
+        },
+        || {
+            let disk_gen = head_gen_or(lent, last_seen_gen);
+            if disk_gen > last_seen_gen {
+                last_seen_gen = disk_gen;
+                let driver = home.dir().lend(&store_path);
+                let dir = driver.dir().share();
+                let cfg = super::plain_place::config(
+                    dir,
+                    &blaze_cas::plain::Settings::default(),
+                    super::plain_place::Facts { boot: None, nonce: 0 },
+                    alloc,
+                );
+                *reloaded.borrow_mut() = Some(super::plain_place::open(driver, cfg, alloc).map_err(TakeError::Place)?);
+            }
+            Ok(())
+        },
+        || run_take_once(origin),
+    )
+    .map_err(map_sf_err)?;
+    Ok(taken)
+}
+
+/// Summary returned by [`take_packs_from`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PackTaken {
+    pub plan: PackFetchPlan,
+    pub stats: PackFetchStats,
+    pub records: u32,
+    pub bytes: u64,
+    pub already: u32,
+    pub take_ns: u64,
+    pub singleflight: Option<SingleflightOutcome>,
+}
+
+/// Fetches one or more `BZPK` v1 pack closures (`Object::PackIndex(pack_digest)`) via
+/// [`PackFetchMachine`] + optional LAN P2P `HAVE_SEGZ` acceleration + batched `Origin::read_batch`,
+/// verifying every pack index ONCE (`VerifiedPackIndex::verify`) and every segment/range ONCE
+/// (`decode_wire_segment_verified` / per-record digest check, Rule 74) before committing records
+/// into `lent`.
+///
+/// - Overlapping segments/records across `pack_digests` are deduplicated once by `PackFetchMachine`.
+/// - When `needed_keys` is `Some(keys)`, already-local keys are skipped before planning so sparse
+///   fetches automatically select coalesced `BLPS` range reads and dense fetches select whole `BZS1`
+///   wire segments (LAN P2P first when `lan_peer` is `Some`).
+/// - When `lock_home` is `Some`, coordinates across worktrees via [`run_singleflight_dir`].
+#[expect(clippy::too_many_arguments, reason = "segment-packed BZPK v1 fetch driver with explicit origin, limits, LAN peer, and optional singleflight")]
+pub(crate) fn take_packs_from<D: Driver, O: Origin + ?Sized>(
+    cx: Option<&Cx>,
+    origin: &mut O,
+    pack_digests: &[ContentId],
+    needed_keys: Option<&[ContentId]>,
+    limits: PackFetchLimits,
+    lent: &Lent<D, StoreAlloc>,
+    clock: &Clock,
+    lan_peer: Option<LanSegzPeer<'_>>,
+    lock_home: Option<&Home>,
+    sf_config: SingleflightConfig,
+) -> Result<PackTaken, TakeError> {
+    if pack_digests.is_empty() {
+        return Ok(PackTaken {
+            plan: PackFetchPlan {
+                unique_segments: 0,
+                unique_records: 0,
+                wire_segments: 0,
+                range_segments: 0,
+                coalesced_ranges: 0,
+                planned_wire_bytes: 0,
+            },
+            stats: PackFetchStats::default(),
+            records: 0,
+            bytes: 0,
+            already: 0,
+            take_ns: 0,
+            singleflight: None,
+        });
     }
-    let mut origin = Counted { origin, heads: 0, reads: 0 };
-    let result = take_counted(cx, &mut origin, keys, ledger, set, lent, target, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
-    taken.head_reads = origin.heads;
-    taken.reads = origin.reads;
-    taken.take_ns = now_ns(clock).saturating_sub(began);
-    result.map(|()| taken)
+
+    let mut run_once = |origin: &mut O| -> Result<PackTaken, TakeError> {
+        let began = now_ns(clock);
+        let alloc = *lent.alloc();
+        let mut place = PlainPlace::new(lent, false);
+        let mut counted = Counted { origin, heads: 0, reads: 0 };
+
+        // Filter out already-local keys before planning so sparse vs dense selection sees exact need.
+        let mut missing_keys: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::new_in(alloc);
+        let effective_need: Option<&[ContentId]> = if let Some(keys) = needed_keys {
+            missing_keys.reserve(keys.len());
+            for &k in keys {
+                if !place.contains(Key(k)).map_err(TakeError::Place)? {
+                    missing_keys.push(k);
+                }
+            }
+            if missing_keys.is_empty() {
+                return Ok(PackTaken {
+                    plan: PackFetchPlan {
+                        unique_segments: 0,
+                        unique_records: 0,
+                        wire_segments: 0,
+                        range_segments: 0,
+                        coalesced_ranges: 0,
+                        planned_wire_bytes: 0,
+                    },
+                    stats: PackFetchStats::default(),
+                    records: 0,
+                    bytes: 0,
+                    already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                    take_ns: now_ns(clock).saturating_sub(began),
+                    singleflight: None,
+                });
+            }
+            Some(missing_keys.as_slice())
+        } else {
+            None
+        };
+
+        // 1. Fetch & verify every `BZPK` v1 pack index ONCE (Rule 74), registering into `PackFetchMachine`.
+        let mut machine = PackFetchMachine::new(limits, alloc);
+        let mut pack_buf: std::vec::Vec<u8, StoreAlloc> = std::vec::Vec::new_in(alloc);
+        for &pack_digest in pack_digests {
+            pack_buf.clear();
+            read_to_end(&mut counted, Object::PackIndex(pack_digest), PACK_INDEX_MOST, &mut pack_buf, clock)?;
+            let verified = VerifiedPackIndex::verify(pack_buf.as_slice(), pack_digest, Namespace::PUBLIC)
+                .map_err(|why| TakeError::Read(Unfetched::Refused(why)))?;
+            machine.add_pack(verified, effective_need).map_err(TakeError::Pack)?;
+        }
+
+        // 2. Plan deduped segments, density strategy, and wire budget BEFORE any payload IO.
+        let plan = machine.plan(lan_peer.is_some()).map_err(TakeError::Pack)?;
+
+        // 3. Drive `PackFetchMachine::poll` loop to completion.
+        let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+        let mut actions: blaze_own::Vec<PackAction, StoreAlloc> = blaze_own::Vec::new_in(alloc);
+        let mut pinned_peer: Option<SocketAddr> = None;
+        let mut records_written: u32 = 0;
+        let mut bytes_written: u64 = 0;
+        let mut already: u32 = 0;
+
+        loop {
+            actions.clear();
+            match machine.poll(now_ns(clock), &mut actions).map_err(TakeError::Pack)? {
+                PackPoll::Done => break,
+                PackPoll::Waiting { .. } => {}
+            }
+
+            // 3a. Handle LAN P2P probes first.
+            let mut origin_wire_actions: blaze_own::Vec<(u32, Object, usize, u64), StoreAlloc> = blaze_own::Vec::new_in(alloc);
+            let mut origin_range_actions: blaze_own::Vec<(u32, Object, u64, usize, u64), StoreAlloc> = blaze_own::Vec::new_in(alloc);
+            let mut peer_wire_actions: blaze_own::Vec<(u32, ContentId, u64), StoreAlloc> = blaze_own::Vec::new_in(alloc);
+
+            for &action in actions.as_slice() {
+                match action {
+                    PackAction::ProbePeers { wave_id, seg_start, seg_count } => {
+                        let mask = if let (Some(cx), Some(lan)) = (cx, lan_peer) {
+                            let digests = machine.probe_segments(seg_start, seg_count);
+                            let (nonce, port_seed) = lan_probe_seeds(&pack_digests[0], u64::from(wave_id), 0, now_ns(clock));
+                            let probed = crate::peer::probe_lan_segz(cx, lan.net, clock, nonce, port_seed, lan.targets, digests, lan.wait);
+                            match probed {
+                                Ok(Some(peer)) => {
+                                    pinned_peer = Some(peer.addr);
+                                    Some(peer.mask)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        machine.peer_probed(wave_id, mask).map_err(TakeError::Pack)?;
+                    }
+                    PackAction::FetchPeerWire { id, segment, raw_len, .. } => {
+                        peer_wire_actions.push((id, segment, raw_len));
+                    }
+                    PackAction::FetchOriginWire { id, object, wire_len, deadline_ns, .. } => {
+                        let len = usize::try_from(wire_len).map_err(|_| TakeError::TooLarge { what: "pack wire segment", len: wire_len, most: SEGMENT_TAKEN_MOST })?;
+                        origin_wire_actions.push((id, object, len, deadline_ns));
+                    }
+                    PackAction::FetchOriginRange { id, object, at, len, deadline_ns, .. } => {
+                        let len_usize = usize::try_from(len).map_err(|_| TakeError::TooLarge { what: "pack range", len: u64::from(len), most: SEGMENT_TAKEN_MOST })?;
+                        origin_range_actions.push((id, object, at, len_usize, deadline_ns));
+                    }
+                }
+            }
+
+            // 3b. Execute LAN peer wire fetches (fail over cleanly to origin on any error).
+            if !peer_wire_actions.is_empty() {
+                let mut peer_buf: blaze_own::Vec<u8, blaze_mem::Kept> = blaze_own::Vec::new_in(kept_alloc);
+                let mut conn: Option<(&Cx, crate::peer::SegzPeerConn)> = None;
+                let mut remaining = peer_wire_actions.len();
+                let mut wire_err: Option<TakeError> = None;
+                for &(id, segment, raw_len) in peer_wire_actions.as_slice() {
+                    remaining = remaining.saturating_sub(1);
+                    let prev = conn;
+                    let (next_conn, fetched_res): (Option<(&Cx, crate::peer::SegzPeerConn)>, Result<&[u8], OriginError>) =
+                        if let (Some(cx), Some(lan), Some(addr)) = (cx, lan_peer, pinned_peer) {
+                            let open = match prev {
+                                Some((prev_cx, open)) => {
+                                    if open.is_open() {
+                                        Ok(open)
+                                    } else {
+                                        open.finish(prev_cx, clock);
+                                        crate::peer::SegzPeerConn::connect(cx, lan.net, clock, addr)
+                                    }
+                                }
+                                None => crate::peer::SegzPeerConn::connect(cx, lan.net, clock, addr),
+                            };
+                            match open {
+                                Ok(open) => {
+                                    peer_buf.clear();
+                                    let (open, res) = open.fetch_verified(cx, clock, segment, raw_len, remaining > 0, &mut peer_buf, kept_alloc);
+                                    let ok = res.is_ok();
+                                    (Some((cx, open)), if ok { Ok(peer_buf.as_slice()) } else { Err(OriginError::Unreadable) })
+                                }
+                                Err(_) => (None, Err(OriginError::Unreadable)),
+                            }
+                        } else {
+                            (prev, Err(OriginError::Unreadable))
+                        };
+                    conn = next_conn;
+                    let mut put_err: Option<TakeError> = None;
+                    if let Err(pack_err) = machine.wire_received(id, fetched_res, now_ns(clock), |key, tag, payload| {
+                        if put_err.is_some() {
+                            return;
+                        }
+                        match place.put_record(Key(key), false, tag, payload) {
+                            Ok(Put::Same) => already = already.saturating_add(1),
+                            Ok(Put::Written) => {
+                                records_written = records_written.saturating_add(1);
+                                bytes_written = bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+                            }
+                            Ok(Put::Other) => keep_first_put_err(&mut put_err, TakeError::TwoValues { key }),
+                            Err(e) => keep_first_put_err(&mut put_err, TakeError::Place(e)),
+                        }
+                    }) {
+                        if let Some(later) = put_err {
+                            bstd::error::ignored(later, Ignore::AfterFirstPutError);
+                        }
+                        wire_err = Some(TakeError::Pack(pack_err));
+                        break;
+                    }
+                    if let Some(err) = put_err {
+                        wire_err = Some(err);
+                        break;
+                    }
+                }
+                if let Some((open_cx, open)) = conn {
+                    open.finish(open_cx, clock);
+                }
+                if let Some(err) = wire_err {
+                    return Err(err);
+                }
+            }
+
+            // 3c. Execute batched origin wire + coalesced range reads via ONE `Origin::read_batch`.
+            let total_origin = origin_wire_actions.len() + origin_range_actions.len();
+            if total_origin > 0 {
+                let mut bufs: blaze_own::Vec<blaze_own::Vec<u8, blaze_mem::Kept>, StoreAlloc> = blaze_own::Vec::with_capacity_in(total_origin, alloc);
+                for &(_, _, len, _) in origin_wire_actions.as_slice() {
+                    let mut b = blaze_own::Vec::with_capacity_in(len, kept_alloc);
+                    b.resize(len, 0);
+                    bufs.push(b);
+                }
+                for &(_, _, _, len, _) in origin_range_actions.as_slice() {
+                    let mut b = blaze_own::Vec::with_capacity_in(len, kept_alloc);
+                    b.resize(len, 0);
+                    bufs.push(b);
+                }
+                let mut reads: blaze_own::Vec<BatchRead<'_>, StoreAlloc> = blaze_own::Vec::with_capacity_in(total_origin, alloc);
+                let (wire_bufs, range_bufs) = bufs.as_mut_slice().split_at_mut(origin_wire_actions.len());
+                for (&(id, object, _, deadline_ns), buf) in origin_wire_actions.as_slice().iter().zip(wire_bufs.iter_mut()) {
+                    reads.push(BatchRead { id, object, at: 0, into: buf.as_mut_slice(), deadline_ns });
+                }
+                for (&(id, object, at, _, deadline_ns), buf) in origin_range_actions.as_slice().iter().zip(range_bufs.iter_mut()) {
+                    reads.push(BatchRead { id, object, at, into: buf.as_mut_slice(), deadline_ns });
+                }
+                let mut outcomes: blaze_own::Vec<BatchOutcome, StoreAlloc> = blaze_own::Vec::with_capacity_in(total_origin, alloc);
+                outcomes.resize(total_origin, BatchOutcome { result: Err(OriginError::Unreadable), at_ns: 0 });
+                let mut now_fn = || now_ns(clock);
+                counted.read_batch(reads.as_mut_slice(), &mut now_fn, outcomes.as_mut_slice());
+                drop(reads);
+
+                // Finish any partial read cleanly and deliver verified wire/range payloads into `machine`.
+                for (i, &(id, object, want_len, _)) in origin_wire_actions.as_slice().iter().enumerate() {
+                    let outcome = outcomes[i];
+                    let res: Result<&[u8], OriginError> = match outcome.result {
+                        Ok(mut got) => {
+                            got = got.min(want_len);
+                            let mut err = None;
+                            while got < want_len {
+                                let at = u64::try_from(got).unwrap_or(u64::MAX);
+                                let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
+                                let dst = &mut bufs[i].as_mut_slice()[got..want_len];
+                                match counted.read(&object, at, dst, deadline) {
+                                    Ok(0) => {
+                                        err = Some(OriginError::Unreadable);
+                                        break;
+                                    }
+                                    Ok(n) => got += n.min(dst.len()),
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(&bufs[i].as_slice()[..got]),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let mut put_err: Option<TakeError> = None;
+                    if let Err(pack_err) = machine.wire_received(id, res, now_ns(clock), |key, tag, payload| {
+                        if put_err.is_some() {
+                            return;
+                        }
+                        match place.put_record(Key(key), false, tag, payload) {
+                            Ok(Put::Same) => already = already.saturating_add(1),
+                            Ok(Put::Written) => {
+                                records_written = records_written.saturating_add(1);
+                                bytes_written = bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+                            }
+                            Ok(Put::Other) => keep_first_put_err(&mut put_err, TakeError::TwoValues { key }),
+                            Err(e) => keep_first_put_err(&mut put_err, TakeError::Place(e)),
+                        }
+                    }) {
+                        if let Some(later) = put_err {
+                            bstd::error::ignored(later, Ignore::AfterFirstPutError);
+                        }
+                        return Err(TakeError::Pack(pack_err));
+                    }
+                    if let Some(err) = put_err {
+                        return Err(err);
+                    }
+                }
+                let wire_n = origin_wire_actions.len();
+                for (j, &(id, object, base_at, want_len, _)) in origin_range_actions.as_slice().iter().enumerate() {
+                    let outcome = outcomes[wire_n + j];
+                    let res: Result<&[u8], OriginError> = match outcome.result {
+                        Ok(mut got) => {
+                            got = got.min(want_len);
+                            let mut err = None;
+                            while got < want_len {
+                                let at = base_at.saturating_add(u64::try_from(got).unwrap_or(u64::MAX));
+                                let deadline = now_ns(clock).saturating_add(READ_WAIT_NS);
+                                let dst = &mut bufs[wire_n + j].as_mut_slice()[got..want_len];
+                                match counted.read(&object, at, dst, deadline) {
+                                    Ok(0) => {
+                                        err = Some(OriginError::Unreadable);
+                                        break;
+                                    }
+                                    Ok(n) => got += n.min(dst.len()),
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(&bufs[wire_n + j].as_slice()[..got]),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let mut put_err: Option<TakeError> = None;
+                    if let Err(pack_err) = machine.range_received(id, res, now_ns(clock), |key, tag, payload| {
+                        if put_err.is_some() {
+                            return;
+                        }
+                        match place.put_record(Key(key), false, tag, payload) {
+                            Ok(Put::Same) => already = already.saturating_add(1),
+                            Ok(Put::Written) => {
+                                records_written = records_written.saturating_add(1);
+                                bytes_written = bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+                            }
+                            Ok(Put::Other) => keep_first_put_err(&mut put_err, TakeError::TwoValues { key }),
+                            Err(e) => keep_first_put_err(&mut put_err, TakeError::Place(e)),
+                        }
+                    }) {
+                        if let Some(later) = put_err {
+                            bstd::error::ignored(later, Ignore::AfterFirstPutError);
+                        }
+                        return Err(TakeError::Pack(pack_err));
+                    }
+                    if let Some(err) = put_err {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if records_written > 0 {
+            place.commit().map_err(TakeError::Place)?;
+        }
+
+        Ok(PackTaken {
+            plan,
+            stats: machine.stats,
+            records: records_written,
+            bytes: bytes_written,
+            already,
+            take_ns: now_ns(clock).saturating_sub(began),
+            singleflight: None,
+        })
+    };
+
+    let (Some(cx), Some(home)) = (cx, lock_home) else {
+        return run_once(origin);
+    };
+
+    let mut scope_h = blaze_ids::Hasher::new("blaze-cli pack singleflight scope 1");
+    for d in pack_digests {
+        scope_h.id(d);
+    }
+    let scope = scope_h.finish();
+    let alloc = *lent.alloc();
+    let mut last_seen_gen = head_gen_or(lent, 0);
+    let reloaded: core::cell::RefCell<Option<super::CommandLent>> = core::cell::RefCell::new(None);
+    let store_path = bstd::path::Path::new(super::plain_place::STORE_DIR).map_err(|_| TakeError::SingleflightLockPath)?;
+
+    let (mut taken, outcome) = run_singleflight_dir(
+        cx,
+        home.dir(),
+        clock,
+        scope,
+        sf_config,
+        || {
+            let Some(keys) = needed_keys else { return Ok(None) };
+            let reloaded_ref = reloaded.borrow();
+            let all_present = if let Some(fresh_lent) = reloaded_ref.as_ref() {
+                let mut ok = true;
+                for &k in keys {
+                    if fresh_lent.get(&CasKey(k)).map_err(|e| TakeError::RootStore { what: "pack local check", why: e })?.is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                let mut ok = true;
+                for &k in keys {
+                    if lent.get(&CasKey(k)).map_err(|e| TakeError::RootStore { what: "pack local check", why: e })?.is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            };
+            if all_present {
+                Ok(Some(PackTaken {
+                    plan: PackFetchPlan {
+                        unique_segments: 0,
+                        unique_records: 0,
+                        wire_segments: 0,
+                        range_segments: 0,
+                        coalesced_ranges: 0,
+                        planned_wire_bytes: 0,
+                    },
+                    stats: PackFetchStats::default(),
+                    records: 0,
+                    bytes: 0,
+                    already: u32::try_from(keys.len()).unwrap_or(u32::MAX),
+                    take_ns: 0,
+                    singleflight: None,
+                }))
+            } else {
+                Ok(None)
+            }
+        },
+        || {
+            let disk_gen = head_gen_or(lent, last_seen_gen);
+            if disk_gen > last_seen_gen {
+                last_seen_gen = disk_gen;
+                let driver = home.dir().lend(&store_path);
+                let dir = driver.dir().share();
+                let cfg = super::plain_place::config(
+                    dir,
+                    &blaze_cas::plain::Settings::default(),
+                    super::plain_place::Facts { boot: None, nonce: 0 },
+                    alloc,
+                );
+                *reloaded.borrow_mut() = Some(super::plain_place::open(driver, cfg, alloc).map_err(TakeError::Place)?);
+            }
+            Ok(())
+        },
+        || run_once(origin),
+    )
+    .map_err(map_sf_err)?;
+    taken.singleflight = Some(outcome);
+    Ok(taken)
 }
 
 #[expect(clippy::too_many_arguments, reason = "the take's edge, its counted origin, optional LAN peer, and its tally")]
@@ -1490,7 +2169,7 @@ fn fetch_lan_chunk<'w>(
         }
         // `conn` is moved here and set again on every path that goes on (a `take` and a later
         // `conn = Some(..)` overwrote a live value as far as the drop is concerned).
-        let mut open = match conn {
+        let open = match conn {
             Some(open) if open.is_open() => open,
             was => {
                 // `was` is a connection closed by the peer after the segment it served: taken
@@ -1511,7 +2190,7 @@ fn fetch_lan_chunk<'w>(
         };
         let keep_alive = remaining > 1;
         remaining -= 1;
-        let fetched = open.fetch_verified(cx, clock, row.segment, row.len, keep_alive, buf, kept_alloc);
+        let (open, fetched) = open.fetch_verified(cx, clock, row.segment, row.len, keep_alive, buf, kept_alloc);
         conn = Some(open);
         match fetched {
             Ok(verified) => {

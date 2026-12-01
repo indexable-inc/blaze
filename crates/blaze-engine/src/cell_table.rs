@@ -162,7 +162,7 @@ impl<'a, V> CellTable<'a, V> {
             self.slots[at].row = row;
         }
         self.order.clear();
-        Some(self.rows.swap_remove(row).1)
+        Some(self.rows.remove_swap(row).1)
     }
 
     fn sorted_index(&self) -> SVec<'a, usize> {

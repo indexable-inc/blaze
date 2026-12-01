@@ -257,138 +257,147 @@ pub(crate) fn check_stage1_unsafe_policy(
     packs: crate::job_texts::Packs<'_>,
     crate_name: &str,
     payload: &[u8],
-    checkout_files: &[String],
+    _checkout_files: &[String],
     alloc: Alloc<'_>,
 ) -> Option<Stage1UnsafeViolation> {
     let make = |construct: &'static str, detail: String| Stage1UnsafeViolation { construct, detail };
 
-    if let Ok(secs) = sections::sections(payload) {
-        // 1. Check Section 6 (`links`) for FFI decls, foreign symbols, exports, and init sections.
-        if !secs.links.is_empty()
-            && let Ok(blaze_ladder::native_links::Table::Links(links)) =
-                blaze_ladder::native_links::open_table(secs.links, alloc)
-        {
-            if let Some(decl) = links.decls.first() {
-                return Some(make(
-                    "extern block",
-                    std::format!(
-                        "crate `{crate_name}` links native library `{}` (`#[link]` / `extern` block), which is disallowed without `--allow-unsafe`",
-                        decl.name
-                    ),
-                ));
-            }
-            if let Some(foreign) = links.foreign.first() {
-                return Some(make(
-                    "extern block",
-                    std::format!(
-                        "crate `{crate_name}` declares foreign symbol `{foreign}` in an `extern` block, which is disallowed without `--allow-unsafe`"
-                    ),
-                ));
-            }
-            if let Some(export) = links.exports.first() {
-                return Some(make(
-                    "#[no_mangle] / #[export_name]",
-                    std::format!(
-                        "crate `{crate_name}` exports unmangled symbol `{}` (`#[no_mangle]` / `#[export_name]`), which is disallowed without `--allow-unsafe`",
-                        export.name
-                    ),
-                ));
-            }
-            if let Some(init) = links.inits.first() {
-                return Some(make(
-                    "#[link_section]",
-                    std::format!(
-                        "crate `{crate_name}` places an item in linker section `{}` (`#[link_section]`), which is disallowed without `--allow-unsafe`",
-                        init.section
-                    ),
-                ));
-            }
+    let secs = match sections::sections(payload) {
+        Ok(secs) => secs,
+        Err(err) => {
+            return Some(make(
+                "missing items section",
+                std::format!(
+                    "crate `{crate_name}` has an unreadable crate-scope payload ({err:?}); cannot verify stage1 unsafe policy without `items` section"
+                ),
+            ));
         }
+    };
 
-        // 2. Check Section 3 (`items`) for `ExternBlock`, foreign items, and export attributes.
-        if !secs.items.is_empty()
-            && let Ok(items) = blaze_scope::items_record::ItemsRecord::open(secs.items, alloc)
-        {
-            for i in 0..items.items() {
-                let Ok(Some(row)) = items.item_at(i) else { continue };
-                if row.kind == blaze_surface::ItemKind::ExternBlock || row.foreign.is_some() {
-                    let sym = row.name.unwrap_or("<extern>");
-                    return Some(make(
-                        "extern block",
-                        std::format!(
-                            "crate `{crate_name}` contains an `extern` block / foreign item `{sym}`, which is disallowed without `--allow-unsafe`"
-                        ),
-                    ));
-                }
-                if row.export_no_mangle {
-                    let sym = row.name.unwrap_or("<item>");
-                    return Some(make(
-                        "#[no_mangle]",
-                        std::format!(
-                            "crate `{crate_name}` uses `#[no_mangle]` on `{sym}`, which is disallowed without `--allow-unsafe`"
-                        ),
-                    ));
-                }
-                if row.export_name {
-                    let sym = row.name.unwrap_or("<item>");
-                    return Some(make(
-                        "#[export_name]",
-                        std::format!(
-                            "crate `{crate_name}` uses `#[export_name]` on `{sym}`, which is disallowed without `--allow-unsafe`"
-                        ),
-                    ));
-                }
-            }
-
-            // 3. Token-scan every source file belonging to the crate (both `/0/` checkout files
-            //    and `/<pack>/` fetched crate files) for `#[link_section]`, `static mut`,
-            //    `#[no_mangle]`, `#[export_name]`, and `extern` blocks.
-            let mut file_buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy scan");
-            for i in 0..items.files() {
-                let Ok(Some(file)) = items.file_surface(i as u32) else { continue };
-                let path_str = file.path.as_str();
-                let Some(rest) = path_str.strip_prefix('/') else { continue };
-                let Some((tree_str, inner)) = rest.split_once('/') else { continue };
-                let Ok(tree_id) = tree_str.parse::<usize>() else { continue };
-                let text: Option<&str> = if tree_id == 0 {
-                    file_buf.clear();
-                    Path::new(inner)
-                        .ok()
-                        .and_then(|p| root.read_all(cx, &p, &mut file_buf).ok())
-                        .and_then(|_| core::str::from_utf8(file_buf.as_slice()).ok())
-                } else {
-                    packs
-                        .tree(cx, cx.frame(), tree_id)
-                        .and_then(|pack| pack.read_str_slice(inner, cx.frame()).ok().flatten())
-                };
-                if let Some(text) = text
-                    && let Some((construct, desc)) = scan_stage1_unsafe_tokens(text)
-                {
-                    return Some(make(
-                        construct,
-                        std::format!(
-                            "crate `{crate_name}` ({}) uses {desc}, which is disallowed without `--allow-unsafe`",
-                            file.shown
-                        ),
-                    ));
-                }
-            }
+    // 1. Check Section 6 (`links`) for FFI decls, foreign symbols, exports, and init sections.
+    if !secs.links.is_empty()
+        && let Ok(blaze_ladder::native_links::Table::Links(links)) =
+            blaze_ladder::native_links::open_table(secs.links, alloc)
+    {
+        if let Some(decl) = links.decls.first() {
+            return Some(make(
+                "extern block",
+                std::format!(
+                    "crate `{crate_name}` links native library `{}` (`#[link]` / `extern` block), which is disallowed without `--allow-unsafe`",
+                    decl.name
+                ),
+            ));
+        }
+        if let Some(foreign) = links.foreign.first() {
+            return Some(make(
+                "extern block",
+                std::format!(
+                    "crate `{crate_name}` declares foreign symbol `{foreign}` in an `extern` block, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+        if let Some(export) = links.exports.first() {
+            return Some(make(
+                "#[no_mangle] / #[export_name]",
+                std::format!(
+                    "crate `{crate_name}` exports unmangled symbol `{}` (`#[no_mangle]` / `#[export_name]`), which is disallowed without `--allow-unsafe`",
+                    export.name
+                ),
+            ));
+        }
+        if let Some(init) = links.inits.first() {
+            return Some(make(
+                "#[link_section]",
+                std::format!(
+                    "crate `{crate_name}` places an item in linker section `{}` (`#[link_section]`), which is disallowed without `--allow-unsafe`",
+                    init.section
+                ),
+            ));
         }
     }
 
-    // 4. Fallback scan of explicitly read checkout files if `items` section was empty.
-    let mut buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy checkout scan");
-    for path in checkout_files {
-        buf.clear();
-        let Ok(rel) = Path::new(path.as_str()) else { continue };
-        if root.read_all(cx, &rel, &mut buf).is_ok()
-            && let Ok(text) = core::str::from_utf8(buf.as_slice())
+    // 2. Section 3 (`items`) is mandatory for stage1 unsafe policy verification (Rule 3: no
+    //    fallback disk re-scan).
+    if secs.items.is_empty() {
+        return Some(make(
+            "missing items section",
+            std::format!(
+                "crate `{crate_name}` has an empty `items` section; cannot verify stage1 unsafe policy without `items` section"
+            ),
+        ));
+    }
+    let items = match blaze_scope::items_record::ItemsRecord::open(secs.items, alloc) {
+        Ok(items) => items,
+        Err(err) => {
+            return Some(make(
+                "invalid items section",
+                std::format!(
+                    "crate `{crate_name}` has an unreadable `items` section ({err:?}); cannot verify stage1 unsafe policy"
+                ),
+            ));
+        }
+    };
+
+    for i in 0..items.items() {
+        let Ok(Some(row)) = items.item_at(i) else { continue };
+        if row.kind == blaze_surface::ItemKind::ExternBlock || row.foreign.is_some() {
+            let sym = row.name.unwrap_or("<extern>");
+            return Some(make(
+                "extern block",
+                std::format!(
+                    "crate `{crate_name}` contains an `extern` block / foreign item `{sym}`, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+        if row.export_no_mangle {
+            let sym = row.name.unwrap_or("<item>");
+            return Some(make(
+                "#[no_mangle]",
+                std::format!(
+                    "crate `{crate_name}` uses `#[no_mangle]` on `{sym}`, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+        if row.export_name {
+            let sym = row.name.unwrap_or("<item>");
+            return Some(make(
+                "#[export_name]",
+                std::format!(
+                    "crate `{crate_name}` uses `#[export_name]` on `{sym}`, which is disallowed without `--allow-unsafe`"
+                ),
+            ));
+        }
+    }
+
+    // 3. Token-scan every source file belonging to the crate (both `/0/` checkout files
+    //    and `/<pack>/` fetched crate files) for `#[link_section]`, `static mut`,
+    //    `#[no_mangle]`, `#[export_name]`, and `extern` blocks.
+    let mut file_buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy scan");
+    for i in 0..items.files() {
+        let Ok(Some(file)) = items.file_surface(i as u32) else { continue };
+        let path_str = file.path.as_str();
+        let Some(rest) = path_str.strip_prefix('/') else { continue };
+        let Some((tree_str, inner)) = rest.split_once('/') else { continue };
+        let Ok(tree_id) = tree_str.parse::<usize>() else { continue };
+        let text: Option<&str> = if tree_id == 0 {
+            file_buf.clear();
+            Path::new(inner)
+                .ok()
+                .and_then(|p| root.read_all(cx, &p, &mut file_buf).ok())
+                .and_then(|_| core::str::from_utf8(file_buf.as_slice()).ok())
+        } else {
+            packs
+                .tree(cx, cx.frame(), tree_id)
+                .and_then(|pack| pack.read_str_slice(inner, cx.frame()).ok().flatten())
+        };
+        if let Some(text) = text
             && let Some((construct, desc)) = scan_stage1_unsafe_tokens(text)
         {
             return Some(make(
                 construct,
                 std::format!(
-                    "crate `{crate_name}` (`{path}`) uses {desc}, which is disallowed without `--allow-unsafe`"
+                    "crate `{crate_name}` ({}) uses {desc}, which is disallowed without `--allow-unsafe`",
+                    file.shown
                 ),
             ));
         }
@@ -1622,8 +1631,8 @@ pub(crate) fn place_pieces(message: &[u8]) -> Result<(Option<(&str, u64, blaze_s
         return Ok((None, words));
     }
     let path = core::str::from_utf8(path).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
-    let chain = blaze_hex::decode_u64(chain).ok().ok_or(CliError::Text { what: "an unresolved path's item digest is not hex" })?;
-    let edition = edition.first().and_then(|b| b.checked_sub(b'0')).and_then(blaze_surface::Edition::from_byte).ok_or(CliError::Text { what: "an unresolved path's finding holds no edition" })?;
+    let chain = blaze_hex::decode_u64(chain).ok().ok_or_else(|| CliError::Text { what: "an unresolved path's item digest is not hex" })?;
+    let edition = edition.first().and_then(|b| b.checked_sub(b'0')).and_then(blaze_surface::Edition::from_byte).ok_or_else(|| CliError::Text { what: "an unresolved path's finding holds no edition" })?;
     Ok((Some((path, chain, edition)), words))
 }
 

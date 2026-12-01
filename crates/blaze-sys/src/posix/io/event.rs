@@ -82,6 +82,8 @@ pub(in crate::posix::io) mod sys_event {
 
     unsafe extern "C" {
         /// poll.h: `int poll(struct pollfd fds[], nfds_t nfds, int timeout)`.
+        #[blaze::noalloc(trusted = "POSIX poll C syscall")]
+        #[blaze::nopanic(trusted = "POSIX poll C syscall")]
         pub(in crate::posix::io) fn poll(fds: *mut super::PollFd, nfds: nfds_t, timeout: c_int) -> c_int;
     }
 }

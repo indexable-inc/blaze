@@ -129,6 +129,10 @@ impl<F: ?Sized> MemoPoint for F {}
 /// two, not the content of the code, so it says nothing across builds; and a point that calls
 /// itself is not refused. Enough for `Eval::memo`, which keeps nothing past the process.
 #[cfg(not(blaze))]
+#[blaze::pure(trusted = "hashes static TypeInfo metadata under a fixed domain key")]
+#[blaze::nopanic(trusted = "Feed::write_str is infallible and POINT_DOMAIN fits DOMAIN_SLOTS")]
+#[blaze::noalloc(trusted = "hashes into a fixed-size stack BLAKE3 state")]
+#[blaze::nonblocking(trusted = "reads the static domain key cache without blocking")]
 fn code_id_of<F: ?Sized>() -> ContentId {
     struct Feed(ContentHasher);
     impl fmt::Write for Feed {
@@ -222,10 +226,6 @@ impl PartialEq for Point {
 impl Eq for Point {}
 
 impl core::hash::Hash for Point {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.code.hash(state);
     }
@@ -313,9 +313,6 @@ pub trait EvalKey {
     fn write_key(&self, into: &mut KeyWriter);
 
     /// `items` one after another, without their count. `u8` writes them as one run of bytes.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn write_keys(items: &[Self], into: &mut KeyWriter)
     where
         Self: Sized,
@@ -399,9 +396,6 @@ impl<T: EvalKey> EvalKey for [T] {
 
 /// An array: its elements; its length is its type's.
 impl<T: EvalKey, const N: usize> EvalKey for [T; N] {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn write_key(&self, into: &mut KeyWriter) {
         T::write_keys(self, into);
     }
@@ -409,10 +403,6 @@ impl<T: EvalKey, const N: usize> EvalKey for [T; N] {
 
 /// A reference is what it refers to: never its address.
 impl<T: EvalKey + ?Sized> EvalKey for &T {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn write_key(&self, into: &mut KeyWriter) {
         (**self).write_key(into);
     }
@@ -1077,8 +1067,8 @@ pub struct Graph<'m> {
 
 impl<'m> Graph<'m> {
     /// An empty graph in `arena`.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "capacity is None (0), so Map::new creates an empty table without calling Frame::allocate")]
+    #[blaze::nonblocking(trusted = "capacity is None (0), so Map::new never grows or locks Region")]
     pub fn new_in(arena: &'m Arena) -> Graph<'m> {
         Graph {
             arena,
@@ -1092,8 +1082,6 @@ impl<'m> Graph<'m> {
     /// order it first made them: `None` when no such call was recorded. An error when the
     /// arena ran out while recording: the graph is then not whole, and says so rather than
     /// answer with what it has.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn inputs_of<T>(
         &self,
         point: Point,
@@ -1106,8 +1094,6 @@ impl<'m> Graph<'m> {
     }
 
     /// The calls the program made itself, read by `read`, in the order it first made them.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn roots<T>(&self, read: impl FnOnce(&[Called]) -> T) -> Result<T, Stopped> {
         self.whole()?;
         let roots = self.roots.borrow();

@@ -203,7 +203,7 @@ fn walk_lazy_twice(text: &str) {
         main_key = Some(checker_of(key));
     }));
     let main = main_key.expect("main fn");
-    let nr1 = NamesRecords { records: rec1, frame: &frame1, lang_crates: &lang_crates, body_sources: None };
+    let nr1 = NamesRecords { records: rec1, frame: &frame1, lang_crates: &lang_crates, body_sources: None, impl_shelf: None };
     let mut maker1 = Maker::new(nr1, Some(main), &builder, alloc);
     let (_, counts1) = walk_records(main, &StrictBodyIds, &mut store, &builder, &producer, &mut maker1, alloc)
         .unwrap_or_else(|e| panic!("first lazy walk refused: {e}"));
@@ -214,7 +214,7 @@ fn walk_lazy_twice(text: &str) {
     let log2 = frame2.alloc(Log::new(&crate_names, alloc));
     let load2 = frame2.alloc(SingleCrate { names: names_bytes, items: items_bytes, text });
     let rec2 = frame2.alloc(Records::new(&keys_slice, load2, log2, &frame2, alloc));
-    let nr2 = NamesRecords { records: rec2, frame: &frame2, lang_crates: &lang_crates, body_sources: None };
+    let nr2 = NamesRecords { records: rec2, frame: &frame2, lang_crates: &lang_crates, body_sources: None, impl_shelf: None };
     let mut maker2 = Maker::new(nr2, Some(main), &builder, alloc);
     let (_, counts2) = walk_records(main, &StrictBodyIds, &mut store, &builder, &producer, &mut maker2, alloc)
         .unwrap_or_else(|e| panic!("second lazy walk refused: {e}"));

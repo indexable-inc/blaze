@@ -352,8 +352,8 @@ pub(crate) enum WorkersPlant {
 /// that worker's. A task's stretch read as two snapshots on one worker sees its waits whole;
 /// a task that moved is summed over the workers it ran on, as a stage's [`blaze_meter::Spread`]
 /// does, and no nanosecond is charged twice or to nobody.
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::noalloc(trusted = "Planted::has and blaze_meter::Tally::waited update a fixed inline array without allocating")]
+#[blaze::nonblocking(trusted = "Planted::has and blaze_meter::Tally::waited update a fixed inline array without blocking")]
 pub(crate) fn charge_wait(w: &mut Worker<'_>, on: &'static str, id: Option<u64>, ns: u64, plant: impl Planted<WorkersPlant>) {
     if plant.has(WorkersPlant::WaitUncharged) {
         return;

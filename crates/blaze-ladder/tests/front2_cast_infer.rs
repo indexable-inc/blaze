@@ -697,7 +697,7 @@ fn fixture(frame: &'static Frame, a: Alloc<'static>, text: &str) -> Fixture {
 fn reader(frame: &'static Frame, a: Alloc<'static>, f: &Fixture) -> NamesRecords<'static> {
     let log: &'static Log<'static> = frame.alloc(Log::new(f.crate_names, a));
     let records: &'static Records<'static> = frame.alloc(Records::new(f.keys, f.kept, log, frame, a));
-    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None }
+    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
 }
 
 const READS: [Read; 1] = [Read { fact: [3; 32], digest: [4; 32] }];

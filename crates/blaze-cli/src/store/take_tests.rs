@@ -551,3 +551,267 @@ fn the_oracle_catches_a_take_that_maps_after_prefix() {
         |tape, map_after| interrupted(tape, false, map_after),
     );
 }
+
+#[test]
+fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
+    use blaze_cas::plain::ExclusiveLock;
+    use blaze_core::FileName;
+    use super::super::plain_place::STORE_ROOT;
+    use super::super::singleflight::{SingleflightConfig, lock_file_name};
+    use super::take_from_with_singleflight;
+
+    let world = world(81);
+    let cx = world.cx();
+    let clock = world.io.need_clock().expect("clock");
+    let set = set_id();
+    let pub_key = Signer::from_seed(&SEED).public();
+    let dir = world.dir(&cx);
+
+    // Open two worktrees against the SAME shared developer home `/b` BEFORE any take commits.
+    let (home_b, lent_wt1) = developer_home(&world.io, &cx, "/b", 101);
+    let (_home_b2, lent_wt2) = developer_home(&world.io, &cx, "/b", 102);
+
+    // 1. Hold `fetch.<set_hex16>.lock` externally to simulate an active peer; waiter must time out
+    //    cleanly under bounded wait (Rule 18) with 0 origin reads!
+    let store_root = bstd::path::Path::new(STORE_ROOT).expect("store root path");
+    let lock_driver = home_b.dir().lend(&store_root);
+    let leaf_bytes = lock_file_name(&set);
+    let leaf = core::str::from_utf8(&leaf_bytes).expect("ascii lock leaf");
+    let frame = cx.frame();
+    let lock_path = bstd::mem::format_in!(frame, "{}/{leaf}", lock_driver.dir().as_str());
+    let lock_file = FileName::new(lock_path.as_str()).expect("valid lock file name");
+    let held_peer_lock = ExclusiveLock::try_acquire(lock_driver, lock_file)
+        .expect("acquire peer lock")
+        .expect("peer lock uncontended");
+
+    let fast_cfg = SingleflightConfig {
+        initial_poll_ns: 1_000_000,
+        max_poll_ns: 2_000_000,
+        max_wait_ns: 5_000_000,
+        max_polls: 4,
+    };
+    let timed = take_from_with_singleflight(
+        &cx,
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pub_key],
+        set,
+        &lent_wt2,
+        TOOLCHAIN,
+        &clock,
+        &home_b,
+        fast_cfg,
+        TakePlant::NONE,
+    );
+    assert!(
+        matches!(timed, Err(TakeError::SingleflightTimedOut { scope, .. }) if scope == set),
+        "contended peer lock must return typed SingleflightTimedOut, got {timed:?}"
+    );
+
+    // 2. Peer lock releases; worktree 1 takes the set whole and commits.
+    drop(held_peer_lock);
+    let t1 = take_from_with_singleflight(
+        &cx,
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pub_key],
+        set,
+        &lent_wt1,
+        TOOLCHAIN,
+        &clock,
+        &home_b,
+        fast_cfg,
+        TakePlant::NONE,
+    )
+    .expect("worktree 1 take");
+    assert_eq!(t1.how, How::Took);
+    assert_eq!(t1.records, N);
+
+    // 3. Worktree 2 (whose `lent_wt2` still had stale pre-commit gen 0 in memory!) runs singleflight:
+    //    acquires lock, runs `ReloadLocal -> CheckLocal`, sees worktree 1's commit -> How::Fresh, 0 origin reads!
+    let t2 = take_from_with_singleflight(
+        &cx,
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pub_key],
+        set,
+        &lent_wt2,
+        TOOLCHAIN,
+        &clock,
+        &home_b,
+        fast_cfg,
+        TakePlant::NONE,
+    )
+    .expect("worktree 2 take");
+    assert!(matches!(t2.how, How::Fresh { .. }), "stale worktree 2 must reload peer commit as Fresh, got {:?}", t2.how);
+    assert_eq!(t2.reads, 0, "worktree 2 must make 0 origin reads after ReloadLocal hit");
+    assert_eq!(t2.head_reads, 0);
+}
+
+#[test]
+fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
+    use blaze_remote::pack::PackFetchLimits;
+    use super::super::singleflight::SingleflightConfig;
+    use super::take_packs_from;
+
+    let io = Io::simulated(SimWorld::new(82, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let clock = io.need_clock().expect("clock");
+    let fs = io.need_fs().expect("fs");
+    let heap = blaze_own::testing::heap();
+
+    // 1. Seed publisher home A and emit two overlapping BZPK v1 pack indexes over the same segments.
+    let records = planted(0..N, 4);
+    let (_a, lent_a) = plant(&io, &cx, "/a", &records, false);
+    let root = fs.root().make_dir_synced(&cx, &path("o")).expect("origin root");
+    let mut walked = std::vec::Vec::new_in(*lent_a.alloc());
+    published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked).expect("walk_toolchain");
+    let hex = TOOLCHAIN.hex();
+    let set = set_name(&hex);
+    let dir = folder::set_dir(&cx, &root, &set).expect("set dir");
+
+    let closure1 = ContentId::of("pack test closure", b"c1");
+    let (plan, pack1) = folder::plan_with_pack(
+        &cx, &dir, &set, &walked, &Signer::from_seed(&SEED), SMALL_SEGMENTS, closure1, heap.alloc(),
+    )
+    .expect("plan_with_pack");
+    // Emit a second overlapping pack index over the exact same sealed segments under a distinct closure id.
+    let closure2 = ContentId::of("pack test closure", b"c2");
+    let pack2_obj = folder::seal_pack_index(closure2, &plan, heap.alloc()).expect("seal pack 2");
+    let pack2 = match pack2_obj.object {
+        blaze_remote::read::Object::PackIndex(id) => id,
+        _ => panic!("expected PackIndex"),
+    };
+    folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX).expect("write plan with pack1");
+    let pack2_name = pack2_obj.object.name();
+    dir.publish_synced(&cx, &path(pack2_name.as_str()), Content::bytes(&pack2_obj.bytes)).expect("write pack2");
+
+    let unique_segs = plan
+        .objects
+        .iter()
+        .filter(|o| matches!(o.object, blaze_remote::read::Object::Segment(_)))
+        .count() as u32;
+    assert!(unique_segs >= 2, "expected multiple segments for pack test, got {unique_segs}");
+
+    // 2. Dense fetch of BOTH overlapping packs into fresh developer home `/dev1`:
+    //    overlapping segments deduplicated once; whole BZS1 wire segments selected!
+    let (home1, lent1) = developer_home(&io, &cx, "/dev1", 201);
+    let dense = take_packs_from(
+        Some(&cx),
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pack1, pack2],
+        None,
+        PackFetchLimits::DEFAULT,
+        &lent1,
+        &clock,
+        None,
+        Some(&home1),
+        SingleflightConfig::USUAL,
+    )
+    .expect("dense pack fetch");
+    assert_eq!(dense.plan.unique_segments, unique_segs, "overlapping packs must dedup to exact unique segment count");
+    assert_eq!(dense.stats.origin_wire_fetches, unique_segs, "dense fetch selects whole BZS1 wire segments");
+    assert_eq!(dense.stats.origin_range_fetches, 0, "dense fetch uses 0 sparse ranges");
+    assert_eq!(dense.records, N, "all N public records taken and committed");
+    for (key, expected) in &records.public {
+        let got = lent1.get(&CasKey(*key)).expect("get").expect("record present");
+        assert_eq!(got.bytes, expected.as_slice());
+    }
+
+    // 3. Sparse fetch of 1 single key into fresh developer home `/dev2` with high whole-segment density threshold:
+    //    selects coalesced BLPS range read instead of whole BZS1 wire segment!
+    let (_home2, lent2) = developer_home(&io, &cx, "/dev2", 202);
+    let one_key = records.public[0].0;
+    let mut sparse_limits = PackFetchLimits::DEFAULT;
+    sparse_limits.whole_density_num = 10;
+    sparse_limits.whole_density_den = 1;
+    let sparse = take_packs_from(
+        Some(&cx),
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pack1],
+        Some(&[one_key]),
+        sparse_limits,
+        &lent2,
+        &clock,
+        None,
+        None,
+        SingleflightConfig::USUAL,
+    )
+    .expect("sparse pack fetch");
+    assert_eq!(sparse.records, 1, "only the 1 requested record stored");
+    assert_eq!(sparse.stats.origin_range_fetches, 1, "sparse single-key fetch selects coalesced BLPS range");
+    assert_eq!(sparse.stats.origin_wire_fetches, 0, "sparse fetch avoids whole wire download");
+    let got = lent2.get(&CasKey(one_key)).expect("get").expect("present");
+    assert_eq!(got.bytes, records.public[0].1.as_slice());
+}
+
+#[test]
+fn take_packs_from_refuses_tampered_pack_and_tampered_wire_segment() {
+    use blaze_remote::pack::PackFetchLimits;
+    use super::super::singleflight::SingleflightConfig;
+    use super::take_packs_from;
+
+    let io = Io::simulated(SimWorld::new(83, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+    let clock = io.need_clock().expect("clock");
+    let fs = io.need_fs().expect("fs");
+    let heap = blaze_own::testing::heap();
+
+    let records = planted(0..N, 4);
+    let (_a, lent_a) = plant(&io, &cx, "/a", &records, false);
+    let root = fs.root().make_dir_synced(&cx, &path("o")).expect("origin root");
+    let mut walked = std::vec::Vec::new_in(*lent_a.alloc());
+    published::walk_toolchain(&lent_a, TOOLCHAIN, &mut walked).expect("walk_toolchain");
+    let hex = TOOLCHAIN.hex();
+    let set = set_name(&hex);
+    let dir = folder::set_dir(&cx, &root, &set).expect("set dir");
+
+    let (plan, pack_id) = folder::plan_with_pack(
+        &cx, &dir, &set, &walked, &Signer::from_seed(&SEED), SMALL_SEGMENTS, ContentId::of("tamper", b"c"), heap.alloc(),
+    )
+    .expect("plan_with_pack");
+    folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX).expect("write");
+
+    let pack_sealed = plan.objects.iter().find(|o| o.object == blaze_remote::read::Object::PackIndex(pack_id)).expect("pack obj");
+    let pack_name = pack_sealed.object.name();
+
+    // 1. Corrupt 1 byte of the pack index file -> refused before any segment fetch!
+    let mut bad_pack = pack_sealed.bytes.to_vec();
+    let last = bad_pack.len() - 1;
+    bad_pack[last] ^= 0x80;
+    dir.publish_synced(&cx, &path(pack_name.as_str()), Content::bytes(&bad_pack)).expect("corrupt pack");
+    let (_h1, lent1) = developer_home(&io, &cx, "/dev1", 301);
+    let res1 = take_packs_from(
+        Some(&cx),
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pack_id],
+        None,
+        PackFetchLimits::DEFAULT,
+        &lent1,
+        &clock,
+        None,
+        None,
+        SingleflightConfig::USUAL,
+    );
+    assert!(matches!(res1, Err(TakeError::Pack(_))), "tampered pack index must be refused, got {res1:?}");
+
+    // 2. Restore pack index, corrupt 1 byte of a wire segment `segz-<hex64>` -> refused!
+    dir.publish_synced(&cx, &path(pack_name.as_str()), Content::bytes(&pack_sealed.bytes)).expect("restore pack");
+    let wire_sealed = plan.objects.iter().find(|o| matches!(o.object, blaze_remote::read::Object::SegmentWire(_))).expect("wire obj");
+    let mut bad_wire = wire_sealed.bytes.to_vec();
+    let wlast = bad_wire.len() - 1;
+    bad_wire[wlast] ^= 0x40;
+    let wire_name = wire_sealed.object.name();
+    dir.publish_synced(&cx, &path(wire_name.as_str()), Content::bytes(&bad_wire)).expect("corrupt wire");
+    let (_h2, lent2) = developer_home(&io, &cx, "/dev2", 302);
+    let res2 = take_packs_from(
+        Some(&cx),
+        &mut FolderOrigin { cx: &cx, folder: &dir },
+        &[pack_id],
+        None,
+        PackFetchLimits::DEFAULT,
+        &lent2,
+        &clock,
+        None,
+        None,
+        SingleflightConfig::USUAL,
+    );
+    assert!(matches!(res2, Err(TakeError::Pack(_))), "tampered wire segment must be refused, got {res2:?}");
+}

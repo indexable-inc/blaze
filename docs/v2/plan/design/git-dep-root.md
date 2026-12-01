@@ -9,8 +9,8 @@ date: 2026-11-27
 
 Cargo checks out a git dependency's whole repository, submodules recursively
 (`GitCheckout::update_submodules`), and runs the build script with `CARGO_MANIFEST_DIR` the
-package's folder inside it. `flecs-c` (indexable-inc/flecs-opinionated@959ccd4,
-`crates/flecs-c/build.rs:23`) reads `$CARGO_MANIFEST_DIR/../../vendor/flecs/distr/flecs.c`,
+package's folder inside it. `flecs-c`
+(`indexable-inc/flecs-opinionated@959ccd4:crates/flecs-c/build.rs:23`) reads `$CARGO_MANIFEST_DIR/../../vendor/flecs/distr/flecs.c`,
 where `vendor/flecs` is a submodule. Under D96 (2) every dependency saw `/package` holding
 only its package, so the read climbed above `/` and the script stopped (check-8: "named
 /package/../../vendor/flecs/distr/flecs.c, which climbs above the root"), leaving the site

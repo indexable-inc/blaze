@@ -197,11 +197,11 @@ pub(crate) fn path(text: &'static str) -> Path<'static, N> {
     }
     let kind = match segments.first().copied() {
         Some("crate") => {
-            segments.remove(0);
+            segments.remove_shift(0);
             PathKind::Crate
         }
         Some("self") => {
-            segments.remove(0);
+            segments.remove_shift(0);
             PathKind::SelfMod
         }
         Some("super") => {

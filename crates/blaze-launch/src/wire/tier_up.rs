@@ -68,6 +68,9 @@ pub enum TierUpDown<'a> {
     Enable { threshold: u32, max_inflight: u32 },
     /// Delivers SOTA machine code for live atomic promotion of `slot`.
     Ready(TierUpReady<'a>),
+    /// Declines SOTA promotion for `slot` so the child frees its `MAX_INFLIGHT_TIERUP` slot
+    /// instead of leaking capacity when optimization fails or is ineligible.
+    Skip { slot: Slot, symbol: Symbol },
 }
 
 /// Returns `true` iff `item` (the payload of one frame returned by [`super::split`]) carries the
@@ -250,6 +253,14 @@ impl<'a> TierUpDown<'a> {
                 to.text("code_record");
                 to.bytes(code_record);
             }
+            TierUpDown::Skip { slot, symbol } => {
+                // Canonical key order: "slot" (4) < "symbol" (6).
+                to.variant("TierUpSkip", 2);
+                to.text("slot");
+                to.uint(u64::from(slot.0));
+                to.text("symbol");
+                to.bytes(&symbol.0);
+            }
         })
     }
 
@@ -292,6 +303,14 @@ impl<'a> TierUpDown<'a> {
                     return Err(WireError::Range { at: code_at, what: "an empty SOTA code record" });
                 }
                 TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values })
+            }
+            "TierUpSkip" => {
+                from.map(2, "TierUpSkip, a map of 2")?;
+                from.key("slot")?;
+                let slot = Slot(from.uint32("a slot past the 32 bits a table has")?);
+                from.key("symbol")?;
+                let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
+                TierUpDown::Skip { slot, symbol }
             }
             _ => return Err(WireError::Variant { at: named }),
         };
@@ -348,6 +367,20 @@ mod tests {
         assert_eq!(cbor::check(item).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpDown::decode(item), Ok((10, ready)));
         assert!(TierUpUp::decode(item).is_err());
+        for cut in 0..item.len() {
+            assert!(TierUpDown::decode(&item[..cut]).is_err());
+        }
+
+        let skip = TierUpDown::Skip { slot: Slot(23), symbol: Symbol([0x5a; 32]) };
+        buf.clear();
+        skip.encode(11, &mut buf).expect("encode TierUpSkip");
+        let (item, took) = split(&buf).expect("split").expect("whole");
+        assert_eq!(took, buf.len());
+        assert!(is_tier_up_frame(item));
+        assert_eq!(cbor::check(item).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(TierUpDown::decode(item), Ok((11, skip)));
+        assert!(TierUpUp::decode(item).is_err());
+        assert!(Up::decode(item).is_err());
         for cut in 0..item.len() {
             assert!(TierUpDown::decode(&item[..cut]).is_err());
         }

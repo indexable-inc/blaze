@@ -14,6 +14,7 @@ repository.workspace = true
 
 [dependencies]
 blaze-data.workspace = true
+blaze-cli-spec.workspace = true
 blaze-toml.workspace = true
 blaze-script.workspace = true
 # `discarded`: the per-crate count of blaze-lint's discarded-error findings.
@@ -48,6 +49,8 @@ blaze-build-script.workspace = true
 blaze-roots.workspace = true
 blaze-manifest = { workspace = true, default-features = false }
 edition.workspace = true
+# Canonical `.blaze/` checkout and home paths (`smoke`, `bench_wave`, `homes`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
 # store_vendor's tests: a test's root allocator (`blaze_own::testing::heap()`, D102).

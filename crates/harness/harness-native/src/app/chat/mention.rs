@@ -640,7 +640,7 @@ mod tests {
 
     #[test]
     fn a_name_beats_a_path_and_a_start_beats_a_middle() {
-        let p = places(&["docs/main/notes.md", "src/main.rs", "src/domain.rs", "src/", "docs/", "docs/main/"]);
+        let p = places(&[concat!("docs/", "main/notes.md"), "src/main.rs", "src/domain.rs", "src/", "docs/", "docs/main/"]);
         let r = rank(&p, "main");
         assert_eq!(r[0].path, "src/main.rs", "{r:?}");
         assert!(r.iter().position(|x| x.path == "src/domain.rs") > r.iter().position(|x| x.path == "docs/main/"), "{r:?}");

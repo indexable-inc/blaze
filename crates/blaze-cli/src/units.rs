@@ -220,7 +220,7 @@ pub fn lay<'f, 'l>(
                     // other file is the walk's.
                     StdLook::Root { root: lib_root, below } => {
                         let mut text = Bytes::new_in(frame, "the library root of a crate that meets the std gate by its root marks");
-                        match sweep::read_manifest(&cx, root, stamps, lib_root, rows, &mut text)? {
+                        match sweep::read_root_marks(&cx, root, stamps, lib_root, rows, &mut text)? {
                             false => StdGate::RootUnread(RootUnread::Absent),
                             true => match core::str::from_utf8(text.as_slice()) {
                                 Ok(text) => root_marks_gate(text, below),
@@ -975,6 +975,25 @@ fn root_marks_gate(root: &str, below: bool) -> StdGate {
         true => StdGate::Met(if below { StdMet::BelowBstd } else { StdMet::CoreOnly }),
         false => StdGate::NotMet,
     }
+}
+
+const ROOT_MARKS_GATE_DOMAIN: &str = "blaze-cli root marks gate 1";
+
+/// Content digest of the sole fact [`lay`] reads from a Rust-edition library root (`src/lib.rs`):
+/// whether the file is UTF-8 and meets [`root_marks_gate`] (independent of `below`, which is a
+/// manifest-graph fact). Used by `sweep.rs` so normal function-body edits inside `src/lib.rs`
+/// leave this digest unchanged (preserving `Stood` / `Ready`), while any change that flips
+/// `#![no_std]`, `#![deny(blaze::std_use)]`, or a shipped `blaze::std_use` hatch changes the
+/// digest and triggers a sound Rule-21 re-lay.
+pub(crate) fn root_marks_gate_id(bytes: &[u8]) -> ContentId {
+    let tag: u8 = match core::str::from_utf8(bytes) {
+        Err(_) => 0,
+        Ok(text) => match root_marks_gate(text, false) {
+            StdGate::Met(_) => 2,
+            StdGate::NotMet | StdGate::RootUnread(_) => 1,
+        },
+    };
+    ContentId::of(ROOT_MARKS_GATE_DOMAIN, &[tag])
 }
 
 /// Whether the root holds an `allow` or `expect` of `blaze::std_use` that is not test-only: a
@@ -1952,6 +1971,15 @@ version = \"0.1.0\"
         assert_eq!(root_marks_gate(not_test, false), StdGate::NotMet, "`all(not(test), ..)` is shipped");
         let apart = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nmod tests;\n\n#[allow(blaze::std_use, reason = \"the bridge\")]\nextern crate std;\n";
         assert_eq!(root_marks_gate(apart, false), StdGate::NotMet, "a `cfg(test)` on another item does not reach the hatch");
+
+        // `root_marks_gate_id` is invariant to ordinary body edits while flipping on gate changes (Rule 21).
+        let body_v1 = "#![no_std]\n#![deny(blaze::std_use)]\npub fn f() -> u32 { 1 }\n";
+        let body_v2 = "#![no_std]\n#![deny(blaze::std_use)]\npub fn f() -> u32 { 2 + 2 }\n";
+        let no_nostd = "#![deny(blaze::std_use)]\npub fn f() -> u32 { 1 }\n";
+        assert_eq!(root_marks_gate_id(body_v1.as_bytes()), root_marks_gate_id(body_v2.as_bytes()));
+        assert_ne!(root_marks_gate_id(body_v1.as_bytes()), root_marks_gate_id(no_nostd.as_bytes()));
+        assert_ne!(root_marks_gate_id(body_v1.as_bytes()), root_marks_gate_id(&[0xff, 0xfe]));
+        assert_ne!(root_marks_gate_id(no_nostd.as_bytes()), root_marks_gate_id(&[0xff, 0xfe]));
     }
 
     #[test]

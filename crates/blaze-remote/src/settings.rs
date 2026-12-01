@@ -91,17 +91,20 @@ impl<'a> FileForm<'a> {
 
 impl<'a> FromValue<Alloc<'a>> for FileForm<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<FileForm<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["enabled", "bucket", "namespaces", "root", "sample_per_1024"])?;
-        let namespaces = match c.field_opt("namespaces")? {
-            Some(list) => list.get::<Vec<NamespaceForm<'a>, Alloc<'a>>>()?,
-            None => Vec::new_in(*c.alloc()),
-        };
-        Ok(FileForm {
-            enabled: c.opt("enabled")?.unwrap_or(true),
-            bucket: c.opt("bucket")?,
-            namespaces,
-            root: opt_text(c, "root")?,
-            sample_per_1024: c.opt("sample_per_1024")?,
+        c.fields(|f| {
+            let enabled = f.take_opt("enabled")?.unwrap_or(true);
+            let bucket = f.take_opt("bucket")?;
+            let namespaces = match f.cursor_opt("namespaces")? {
+                Some(list) => list.get::<Vec<NamespaceForm<'a>, Alloc<'a>>>()?,
+                None => Vec::new_in(*c.alloc()),
+            };
+            Ok(FileForm {
+                enabled,
+                bucket,
+                namespaces,
+                root: f.take_opt("root")?,
+                sample_per_1024: f.take_opt("sample_per_1024")?,
+            })
         })
     }
 }
@@ -120,13 +123,14 @@ impl BucketForm<'_> {
 
 impl<'a> FromValue<Alloc<'a>> for BucketForm<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<BucketForm<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["endpoint", "name", "public_url", "cas", "transport"])?;
-        Ok(BucketForm {
-            endpoint: opt_text(c, "endpoint")?,
-            name: opt_text(c, "name")?,
-            public_url: opt_text(c, "public_url")?,
-            cas: c.opt("cas")?,
-            transport: opt_text(c, "transport")?,
+        c.fields(|f| {
+            Ok(BucketForm {
+                endpoint: f.take_opt("endpoint")?,
+                name: f.take_opt("name")?,
+                public_url: f.take_opt("public_url")?,
+                cas: f.take_opt("cas")?,
+                transport: f.take_opt("transport")?,
+            })
         })
     }
 }
@@ -138,8 +142,7 @@ struct NamespaceForm<'a> {
 
 impl<'a> FromValue<Alloc<'a>> for NamespaceForm<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NamespaceForm<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["name", "anchors"])?;
-        Ok(NamespaceForm { name: c.req("name")?, anchors: c.req("anchors")? })
+        c.fields(|f| Ok(NamespaceForm { name: f.take("name")?, anchors: f.take("anchors")? }))
     }
 }
 
@@ -156,21 +159,14 @@ impl CredentialsForm<'_> {
 
 impl<'a> FromValue<Alloc<'a>> for CredentialsForm<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<CredentialsForm<'a>, ShapeError<Alloc<'a>>> {
-        c.deny_unknown(&["access_key_id", "secret_access_key", "signing_seed", "key_list"])?;
-        Ok(CredentialsForm {
-            access_key_id: opt_text(c, "access_key_id")?,
-            secret_access_key: opt_text(c, "secret_access_key")?,
-            signing_seed: opt_text(c, "signing_seed")?,
-            key_list: opt_text(c, "key_list")?,
+        c.fields(|f| {
+            Ok(CredentialsForm {
+                access_key_id: f.take_opt("access_key_id")?,
+                secret_access_key: f.take_opt("secret_access_key")?,
+                signing_seed: f.take_opt("signing_seed")?,
+                key_list: f.take_opt("key_list")?,
+            })
         })
-    }
-}
-
-/// The field `key` as text, if it is there and not null, in the cursor's allocator.
-pub(crate) fn opt_text<'a>(c: &Cursor<'_, '_, Alloc<'a>>, key: &str) -> Result<Option<String<Alloc<'a>>>, ShapeError<Alloc<'a>>> {
-    match c.field_opt(key)? {
-        Some(field) if !field.is_null() => Ok(Some(String::from_str_in(field.text()?, *c.alloc()))),
-        _ => Ok(None),
     }
 }
 

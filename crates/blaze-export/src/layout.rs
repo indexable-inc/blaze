@@ -1133,7 +1133,7 @@ impl<'a> ConstAndData<'a> {
         if let Some((symbol, at)) = tls_desc {
             let target = Target { space: Space::Static, symbol };
             let pos = placed_data.partition_point(|p| p.target < target);
-            placed_data.insert(pos, PlacedData { target, at });
+            placed_data.insert_shift(pos, PlacedData { target, at });
         }
         drop(relro_at);
         drop(data_home);

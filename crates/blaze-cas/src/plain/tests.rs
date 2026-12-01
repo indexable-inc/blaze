@@ -47,6 +47,7 @@ use blaze_mem::Frame;
 use blaze_sim::{Config as SimConfig, Tape};
 
 use super::{
+    Serial,
     core::{CLEANUP_SLICES_MOST, CURSOR_BYTES, Committed, INDEX_CHUNK, MERGE_BUFFER, MERGE_CHUNKS_IN_FLIGHT, Plain, PlainConfig, Plant, Sliced, TAGS, TIER_FLOOR_BYTES, TIER_SEGMENTS_MOST, TierPlant, TierRow, Tiers},
     driven::{Cut, Driven, LocalDir},
     format::{self, Entry, FORMAT, SEGMENT_FORMAT, Slot, check_segment, seal_segment},
@@ -4423,7 +4424,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
         let wall = sim.wall_ns();
         for c in done.drain(..) {
             meter.done(c.tag.0);
-            actors[0].store.complete_with(c, wall, &[&batch], &lent_recs, &mut actors[0].effects);
+            actors[0].store.complete_with_par(c, wall, &[&batch], &lent_recs, &Serial, &mut actors[0].effects);
         }
     }
     meter.on = false;

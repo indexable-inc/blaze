@@ -80,7 +80,7 @@ impl CoroutineTable {
             let facts = blaze_build::coroutine_facts(&view, done, ordinal, generics, &mut self.tys, alloc);
             let key = (function.key, ordinal);
             let at = self.rows.partition_point(|r| (r.0, r.1) < key);
-            self.rows.insert(at, (function.key, ordinal, facts));
+            self.rows.insert_shift(at, (function.key, ordinal, facts));
             added += 1;
         }
         added

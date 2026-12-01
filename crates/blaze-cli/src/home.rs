@@ -141,11 +141,11 @@ mod tests {
 
     #[test]
     fn another_form_is_older_and_this_form_or_a_torn_one_is_read() {
-        let older = current(".blaze/v2/leaves", b"BCL1rest", b"BCL2");
-        assert_eq!(older, Err(Older { file: ".blaze/v2/leaves", found: *b"BCL1", writes: b"BCL2" }));
+        let older = current(blaze_paths::checkout::LEAVES, b"BCL1rest", b"BCL2");
+        assert_eq!(older, Err(Older { file: blaze_paths::checkout::LEAVES, found: *b"BCL1", writes: b"BCL2" }));
         assert_eq!(
             std::format!("{}", older.unwrap_err()),
-            "`.blaze/v2/leaves` is form BCL1, not this build's BCL2: rebuilding it"
+            std::format!("`{}` is form BCL1, not this build's BCL2: rebuilding it", blaze_paths::checkout::LEAVES)
         );
         assert_eq!(current("f", b"BCL2rest", b"BCL2"), Ok(&b"BCL2rest"[..]));
         assert_eq!(current("f", b"BC", b"BCL2"), Ok(&b"BC"[..]), "too short to name a form: the reader refuses it");

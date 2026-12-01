@@ -1092,7 +1092,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
 
     #[inline(never)]
     fn exec_close(&mut self, req: Close<'io>) -> Result<Result<(), FsError>, DirectFsHandlerError> {
-        let Close { file } = req;
+        let file = req.into_file();
         Ok(self.files.remove(file, self.task).map(|_| ()).map_err(FsError::StaleHandle))
     }
 
@@ -1193,7 +1193,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         &mut self,
         req: SyncDir<'io>,
     ) -> Result<Result<(), FsError>, DirectFsHandlerError> {
-        let SyncDir { dir } = req;
+        let dir = req.into_dir();
         let dir_name = match self.dirs.get(dir.id()) {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
@@ -1227,9 +1227,23 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         DirectFsHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_write_from(first)? {
+        let write_ans = match self.exec_write_from(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let Flush { file } = second;
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match write_ans {
             Ok(buf) => {
-                let flushed = self.exec_flush(second)?;
+                let flushed = match self.exec_flush(second) {
+                    Ok(ans) => ans,
+                    Err(e) => {
+                        buf.release();
+                        return Err(e);
+                    }
+                };
                 Ok(ChainOutcome::Both(Ok(buf), flushed))
             }
             Err(buf_err) => {
@@ -1253,13 +1267,26 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         DirectFsHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_flush(first)? {
+        let flush_ans = match self.exec_flush(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let _ = second.into_dir();
+                return Err(e);
+            }
+        };
+        match flush_ans {
             Ok((flushed, proof)) => {
-                let synced = self.exec_sync_dir(second)?;
+                let synced = match self.exec_sync_dir(second) {
+                    Ok(ans) => ans,
+                    Err(e) => {
+                        let _ = self.files.remove(flushed.into_id(), self.task);
+                        return Err(e);
+                    }
+                };
                 Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
             }
             Err(err) => {
-                let SyncDir { dir: _ } = second;
+                let _ = second.into_dir();
                 Ok(ChainOutcome::FirstOnly(Err(err)))
             }
         }
@@ -1271,13 +1298,20 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         req: Chain<RenameFlushed<'io>, SyncDir<'io>>,
     ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, DirectFsHandlerError> {
         let (first, second) = req.split();
-        match self.exec_rename_flushed(first)? {
+        let rename_ans = match self.exec_rename_flushed(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let _ = second.into_dir();
+                return Err(e);
+            }
+        };
+        match rename_ans {
             Ok(()) => {
                 let synced = self.exec_sync_dir(second)?;
                 Ok(ChainOutcome::Both(Ok(()), synced))
             }
             Err(err) => {
-                let SyncDir { dir: _ } = second;
+                let _ = second.into_dir();
                 Ok(ChainOutcome::FirstOnly(Err(err)))
             }
         }

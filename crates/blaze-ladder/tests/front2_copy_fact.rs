@@ -10,7 +10,7 @@
 //! read; a refused candidate makes the answer unknown (the refusal names it,
 //! `ImplsUnknown::RefusedCandidate`).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -92,7 +92,7 @@ fn made_origins(call: ItemKey, origins: &Result<&[u8], OriginsError>) -> &'stati
 /// refused candidate impl's texts).
 fn borrows_over_records(text: &str, edition_name: &str) -> Vec<(String, String)> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let placed = [("/project/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(edition_name).expect("a known edition");

@@ -583,11 +583,11 @@ impl<'a> CodePool<'a> {
         if let Some(target) = affinity {
             // 1. Prefer the most-recently-warm idle worker already resident for `target`.
             if let Some(pos) = self.idle.iter().position(|&w| self.worker_has_affinity(w, target)) {
-                return self.idle.remove(pos);
+                return self.idle.remove_shift(pos);
             }
             // 2. Otherwise prefer a cold idle worker so warm workers stay dedicated to their suites.
             if let Some(pos) = self.idle.iter().position(|&w| self.worker_is_cold(w)) {
-                return self.idle.remove(pos);
+                return self.idle.remove_shift(pos);
             }
             // 3. All idle workers are warm for other suites: reuse the least-recently-used worker.
             return self.idle.pop_back();
@@ -689,7 +689,7 @@ impl<'a> CodePool<'a> {
         self.frontier.retain(|&id| {
             let row = &mut self.rows[id];
             let Some(i) = row.sponsors.iter().position(|&c| c == child) else { return true };
-            row.sponsors.swap_remove(i);
+            row.sponsors.remove_swap(i);
             if !row.sponsors.is_empty() || matches!(row.state, State::Building(_)) {
                 return true;
             }

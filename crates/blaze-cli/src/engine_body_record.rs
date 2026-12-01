@@ -36,15 +36,31 @@ enum Ignore {
     /// A store error of persisting a dep/toolchain typed record after the first: the first is
     /// kept ([`StoreTyped::persist_error`]) and fails the command (engine_export.rs `keep_roots`).
     AfterTheFirst,
+    /// A [`TypedReadError`] formatted into [`ShownTypedReadError`] for `TypedGap::Read`'s boxed
+    /// `dyn core::error::Error`: its full message is preserved and returned in `TypedGap::Read`.
+    BoxedAsWords,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::AfterTheFirst => "after-the-first: the first persist error of the pass is kept and returned (engine_export.rs `keep_roots`), so the command fails by it",
+            Ignore::BoxedAsWords => "boxed-as-words: TypedReadError is formatted into ShownTypedReadError and returned inside TypedGap::Read; no error is lost",
         }
     }
 }
+
+/// Formatted [`TypedReadError`] carried inside `TypedGap::Read`'s `Box<dyn core::error::Error>`.
+#[derive(Debug)]
+struct ShownTypedReadError(blaze_own::String<blaze_own::Alloc<'static>>);
+
+impl fmt::Display for ShownTypedReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
+impl core::error::Error for ShownTypedReadError {}
 
 /// The form of a kept body's key: raised with `blaze_body::KEPT_VERSION` or the body's
 /// `blaze_body::VERSION`, so a record of another form is never found under a new key.
@@ -441,6 +457,29 @@ const _: fn() = || {
     assert_send::<WorkerTypedBatch>();
 };
 
+/// Covariant object-safe view over [`crate::run_ids::IdsLookup`], erasing `IdsLookup`'s
+/// invariance in its shard-table lifetime so `SyncTypedFrom<'h>` can build `SnapshotTyped<'w>`
+/// whenever `'h: 'w`.
+trait IdsLookupView: Send + Sync {
+    fn grain(&self, key: blaze_typeck::ItemKey) -> Option<crate::run_ids::Grain>;
+    fn dep_typed_key(&self, key: blaze_typeck::ItemKey) -> Option<(Key, blaze_ladder::code_records::CodeClass)>;
+    fn check_of(&self, key: blaze_typeck::ItemKey) -> Option<Name>;
+}
+
+impl IdsLookupView for crate::run_ids::IdsLookup<'_> {
+    fn grain(&self, key: blaze_typeck::ItemKey) -> Option<crate::run_ids::Grain> {
+        crate::run_ids::IdsLookup::grain(self, key)
+    }
+
+    fn dep_typed_key(&self, key: blaze_typeck::ItemKey) -> Option<(Key, blaze_ladder::code_records::CodeClass)> {
+        crate::run_ids::IdsLookup::dep_typed_key(self, key)
+    }
+
+    fn check_of(&self, key: blaze_typeck::ItemKey) -> Option<Name> {
+        crate::run_ids::IdsLookup::check_of(self, key)
+    }
+}
+
 impl<'h> SyncTypedFrom<'h> {
     /// Constructs a lock-free [`SnapshotTyped`] reader on a code worker over its `cx`, the
     /// suite's post-check [`StoreSnapshot`](crate::store::StoreSnapshot), and its table allocator.
@@ -453,7 +492,9 @@ impl<'h> SyncTypedFrom<'h> {
     where
         'h: 'w,
     {
-        SnapshotTyped { cx, snapshot, records: self.records, ids: self.ids, alloc, pending: None }
+        let ids: blaze_own::Box<dyn IdsLookupView + 'w, blaze_own::Alloc<'static>> =
+            blaze_own::Box::new_in(self.ids, alloc);
+        SnapshotTyped { cx, snapshot, records: self.records, ids, alloc, pending: None }
     }
 
     /// Constructs a lock-free [`SnapshotTyped`] reader on a parallel export worker that also
@@ -469,11 +510,13 @@ impl<'h> SyncTypedFrom<'h> {
     where
         'h: 'w,
     {
+        let ids: blaze_own::Box<dyn IdsLookupView + 'w, blaze_own::Alloc<'static>> =
+            blaze_own::Box::new_in(self.ids, alloc);
         SnapshotTyped {
             cx,
             snapshot,
             records: self.records,
-            ids: self.ids,
+            ids,
             alloc,
             pending: Some((shared, core::cell::RefCell::new(WorkerTypedBatch::new_in(shared)))),
         }
@@ -490,7 +533,7 @@ pub(crate) struct SnapshotTyped<'h> {
     cx: &'h Cx,
     snapshot: &'h crate::store::StoreSnapshot,
     records: &'h dyn crate::engine_run_answer::Records,
-    ids: crate::run_ids::IdsLookup<'h>,
+    ids: blaze_own::Box<dyn IdsLookupView + 'h, blaze_own::Alloc<'static>>,
     alloc: blaze_own::Alloc<'static>,
     pending: Option<(blaze_own::SharedAlloc<'static>, core::cell::RefCell<WorkerTypedBatch>)>,
 }
@@ -554,13 +597,11 @@ impl StoreTyped<'_> {
     }
 
     /// Keeps `why` as the persist error when none is kept; a later one is ignored by name (the
-    /// first fails the command). By `replace`, never `self.persist_error = Some(why)`: a write
-    /// behind `&mut self` drops what the slot held (linear.md rule 2).
+    /// first fails the command).
     fn keep_persist_error(&mut self, why: blaze_cas::plain::LentError) {
-        if let Some(first) = self.persist_error.replace(why) {
-            if let Some(later) = self.persist_error.replace(first) {
-                bstd::error::ignored(later, Ignore::AfterTheFirst);
-            }
+        match self.persist_error {
+            None => self.persist_error = Some(why),
+            Some(_) => bstd::error::ignored(why, Ignore::AfterTheFirst),
         }
     }
 }
@@ -568,7 +609,7 @@ impl StoreTyped<'_> {
 /// Single shared decode path for [`StoreTyped`] and [`SnapshotTyped`] (rule 30).
 fn decode_body_source<'s>(
     cx: &Cx,
-    ids: crate::run_ids::IdsLookup<'_>,
+    ids: &dyn IdsLookupView,
     records: &dyn crate::engine_run_answer::Records,
     alloc: blaze_own::Alloc<'static>,
     key: blaze_typeck::ItemKey,
@@ -589,7 +630,11 @@ fn decode_body_source<'s>(
             Grain::Workspace => RunChecked::Local,
         }));
     }
-    let read = |why: TypedReadError| TypedGap::Read { key, why: Box::new(why) };
+    let read = |why: TypedReadError| {
+        let shown = blaze_own::format_in!(alloc, "{why}");
+        bstd::error::ignored(why, Ignore::BoxedAsWords);
+        TypedGap::Read { key, why: Box::new(ShownTypedReadError(shown)) }
+    };
     match grain {
         Grain::Toolchain | Grain::Dependency => {
             let run_kind = match grain {
@@ -651,7 +696,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         let kept_toolchain = &mut self.kept_toolchain;
         decode_body_source(
             self.from.cx,
-            self.ids.lookup(),
+            &self.ids.lookup(),
             self.from.records,
             self.from.alloc,
             key,
@@ -729,7 +774,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
         let pending = self.pending.as_ref();
         decode_body_source(
             self.cx,
-            self.ids,
+            &*self.ids,
             self.records,
             self.alloc,
             key,

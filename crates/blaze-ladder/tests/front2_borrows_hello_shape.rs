@@ -10,7 +10,7 @@
 //!   copied types": E0382). It is NOT yet a listed body, so not yet checked: the next piece.
 //!
 //! Expected lines: `borrows main: [] refused None`, `user listed: false`. Needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain`.
+//! toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -78,7 +78,7 @@ fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
 fn a_macro_nested_user_fn_is_borrow_checked() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hs/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

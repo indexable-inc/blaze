@@ -123,6 +123,14 @@ pub struct Accept<'io> {
     pub(crate) listener: ListenerId<'io>,
 }
 
+impl<'io> Accept<'io> {
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_listener(self) -> ListenerId<'io> {
+        self.listener
+    }
+}
+
 impl<'io> Request for Accept<'io> {
     type Answer<'s> = Result<ConnHandle<'io>, NetError>;
 }
@@ -173,6 +181,14 @@ pub struct CloseConn<'io> {
     pub(crate) conn: ConnId<'io>,
 }
 
+impl<'io> CloseConn<'io> {
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_conn(self) -> ConnId<'io> {
+        self.conn
+    }
+}
+
 impl<'io> Request for CloseConn<'io> {
     type Answer<'s> = Result<(), NetError>;
 }
@@ -181,6 +197,14 @@ impl<'io> Request for CloseConn<'io> {
 #[derive(Debug)]
 pub struct Unlisten<'io> {
     pub(crate) listener: ListenerId<'io>,
+}
+
+impl<'io> Unlisten<'io> {
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_listener(self) -> ListenerId<'io> {
+        self.listener
+    }
 }
 
 impl<'io> Request for Unlisten<'io> {

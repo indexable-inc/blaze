@@ -1,8 +1,11 @@
-//! dups: finds duplicated Rust code across the workspace (exact clones, local-α clones,
-//! diverged near-duplicates, sub-function duplicated blocks, and optional embedding-based
-//! semantic duplicates), with persistent "not a duplicate" dismissals so you can hill-climb
-//! duplicate count down to zero (AGENTS.md one-concept-one-home, rule 30).
+//! dups: multi-tier Rust duplication & hill-climbing engine across the workspace (exact clones,
+//! local-α clones, diverged near-duplicates, sub-function duplicated blocks, duplicate `const`/
+//! `static` values & cross-crate name drift, repeated string literals & maximal shared structural
+//! substrings, duplicated `struct`/`enum` type definitions, and optional embedding-based semantic
+//! duplicates), with persistent "not a duplicate" dismissals so you can hill-climb duplicate count
+//! down to zero (AGENTS.md one-concept-one-home, rule 30).
 //!
+//!     blaze run -q -p scripts --bin dups -- '{"command": "summary"}'
 //!     blaze run -q -p scripts --bin dups -- '{"command": "scan"}'
 //!     blaze run -q -p scripts --bin dups -- '{"command": "next"}'
 //!     blaze run -q -p scripts --bin dups -- '{"command": "show", "id": "<id>"}'
@@ -14,8 +17,9 @@
 //!     blaze run -q -p scripts --bin dups -- '{"command": "findings"}'
 //!     blaze run -q -p scripts --bin dups -- selftest
 
-const DOC: &str = r#"dups: find duplicate Rust code and hill-climb it down with persistent dismissals (AGENTS.md one-concept-one-home, rule 30).
+const DOC: &str = r#"dups: multi-tier Rust duplication & hill-climbing engine with persistent dismissals (AGENTS.md one-concept-one-home, rule 30).
 
+    blaze run -q -p scripts --bin dups -- '{"command": "summary"}'
     blaze run -q -p scripts --bin dups -- '{"command": "scan"}'
     blaze run -q -p scripts --bin dups -- '{"command": "next"}'
     blaze run -q -p scripts --bin dups -- '{"command": "show", "id": "<id>"}'
@@ -27,12 +31,13 @@ const DOC: &str = r#"dups: find duplicate Rust code and hill-climb it down with 
     blaze run -q -p scripts --bin dups -- '{"command": "findings"}'
     blaze run -q -p scripts --bin dups -- selftest
 
-    command          scan       find duplicates, exclude dismissed pairs, rank by removable lines
-                     next       show the #1 highest-impact unreviewed duplicate with source, diff,
-                                and the exact dismiss command for hill-climbing
-                     show       inspect one group or pair by `id` with source and diff
-                     dismiss    mark a pair or every pair of a group as not a duplicate in
-                                tools/ratchets/dups-not.json (requires non-empty `reason`)
+    command          scan       find duplicates, exclude dismissed items/groups, rank by impact
+                     summary    burndown dashboard by tier & top crates (alias: "hillclimb")
+                     next       show the #1 highest-impact unreviewed duplicate with source/diff/highlights,
+                                refactor hint, and the exact dismiss command for hill-climbing
+                     show       inspect one group or pair by `id` with source, diff, or string highlights
+                     dismiss    mark a group or pair as not a duplicate in tools/ratchets/dups-not.json
+                                (requires non-empty `reason`)
                      undismiss  remove a dismissal by `id` from tools/ratchets/dups-not.json
                      prune      remove stale dismissals that no longer match in the current tree
                      write      write the per-crate ratchet list tools/ratchets/dups.txt
@@ -46,21 +51,29 @@ const DOC: &str = r#"dups: find duplicate Rust code and hill-climb it down with 
     include_examples include files under `examples/` directories (true)
     skip_generated   skip files under `generated/` directories, `generated.rs`, `*_generated.rs` or `*.gen.rs` (true)
     cross_crate_only only keep duplicates spanning 2+ crates (false)
-    kinds            detection tiers (["exact", "alpha", "near", "block"])
-    item_kinds       syntax items to compare (["fn", "macro"])
-    min_lines        minimum item lines (8)
-    min_tokens       minimum normalized tokens per item (45)
+    kinds            detection tiers (["exact", "alpha", "near", "block", "const", "string", "type"]; also accepts "all", "semantic")
+    tier             optional shorthand to restrict to one tier ("string", "const", "type", "all", ...), or null
+    item_kinds       syntax items to compare for exact/alpha/near (["fn", "macro"])
+    min_lines        minimum item lines for fn/macro tiers (8)
+    min_tokens       minimum normalized tokens per fn/macro item (45)
     threshold        minimum LCS token similarity for `near` (0.78)
     ident_threshold  minimum domain-identifier Jaccard for `near` (0.40)
     block_tokens     minimum matching tokens for `block` clones (60)
     block_min_lines  minimum matching lines for `block` clones (12)
+    include_test_strings include string literals inside `#[cfg(test)]` / `tests/` for `string` tier (false)
+    min_string_len   minimum decoded length for exact string duplicates (10)
+    min_string_files minimum distinct files for exact string duplicates (3; or >= 2 distinct crates)
+    min_substring_len minimum length for maximal shared structural substrings (8)
+    min_substring_files minimum distinct files for shared substrings (3; or >= 2 distinct crates with >= 4 occurrences)
+    type_min_fields  minimum fields/variants for `type` tier struct/enum detection (3)
+    type_threshold   minimum field/variant Jaccard overlap for `type` tier (0.80)
     top              max groups shown in `scan` table (30; 0 for all)
-    format           output format for `scan`: "table" or "json" ("table")
+    format           output format for `scan`/`summary`: "table" or "json" ("table")
     html_out         optional path to write a side-by-side HTML report, or null
     id               group or pair id for `show`, `dismiss`, or `undismiss`
     ids              multiple group or pair ids for batch `dismiss` or `undismiss` ([])
     reason           required explanation for `dismiss`
-    include_dismissed include dismissed pairs in `scan` (false)
+    include_dismissed include dismissed groups/pairs in `scan` (false)
     dismissals       path to dismissals file ("tools/ratchets/dups-not.json")
     embed_url        optional OpenAI-compatible `/v1/embeddings` URL for `semantic` tier, or null
     embed_model      model name sent to `embed_url`, or null
@@ -73,6 +86,9 @@ Tiers (no blanket identifier blanking — types, methods, fields, and paths stay
   alpha     identical structure after consistent local-variable α-renaming ($0, $1, ...); keeps types/fields/methods
   near      diverged copy-paste found by IDF-weighted 5-gram index + exact token LCS + domain-ident overlap
   block     duplicated 60+ token / 12+ line blocks inside otherwise different functions (Winnowing + maximal extend)
+  const     duplicated non-trivial `const`/`static` values & same-name constant drift across crates
+  string    repeated string/byte-string literals & maximal shared structural substrings (suffix array + Kasai LCP)
+  type      exact or high-overlap (>= 80% fields/variants) duplicated `struct`/`enum` type definitions
   semantic  optional embedding cosine similarity over raw code via `embed_url`
 "#;
 
@@ -117,7 +133,7 @@ impl Hasher for FxHasher {
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type FxSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
-use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_script::{
     Put, TempDir, Value, fail, fan_out,
     finding::{self, Finding},
@@ -136,13 +152,57 @@ const REPORT_SCHEMA: &str = "blaze-dups/1";
 const TEST_DIRS: [&str; 4] = ["tests", "benches", "test_data", "fixtures"];
 const TEST_FILES: [&str; 2] = ["tests.rs", "test.rs"];
 const ROOT_FILES: [&str; 4] = ["lib.rs", "main.rs", "mod.rs", "build.rs"];
+const ALL_DEFAULT_TIERS: [&str; 7] = ["exact", "alpha", "near", "block", "const", "string", "type"];
+const ALLOWED_TIERS: [&str; 9] = ["all", "exact", "alpha", "near", "block", "const", "string", "type", "semantic"];
 const RATCHET_HEADER: &str = "# Unreviewed duplicate code items outside test code, by crate (its directory under\n\
                               # crates/), excluding dismissed non-duplicates in tools/ratchets/dups-not.json\n\
                               # (AGENTS.md one-concept-one-home, rule 30).\n\
                               # Written by scripts/src/bin/dups.rs (`{\"command\": \"write\"}`).\n\
                               # crate\titems\n";
 const RULE_MSG: &str = "AGENTS.md one-concept-one-home (rule 30): each concept has one home; merge duplicates or dismiss false positives with a reason";
-const INSTEAD_MSG: &str = "extract one shared helper/type and delete the copy, or run `dups` with `{\"command\": \"dismiss\", \"id\": \"...\", \"reason\": \"...\"}` if distinct";
+const INSTEAD_MSG: &str = "extract one shared helper/type/const and delete the copy, or run `dups` with `{\"command\": \"dismiss\", \"id\": \"...\", \"reason\": \"...\"}` if distinct";
+
+/// Generic `const`/`static` names excluded from cross-crate name-drift warnings unless values match.
+const GENERIC_CONST_NAMES: [&str; 38] = [
+    "DEFAULT",
+    "EMPTY",
+    "VERSION",
+    "MAGIC",
+    "LIMIT",
+    "MAX_LEN",
+    "MIN_LEN",
+    "HEADER",
+    "FOOTER",
+    "PREFIX",
+    "SUFFIX",
+    "FORMAT",
+    "SCHEMA",
+    "TIMEOUT",
+    "BUFFER",
+    "BUFSIZE",
+    "CAPACITY",
+    "ENABLED",
+    "DISABLED",
+    "UNKNOWN",
+    "INVALID",
+    "CURRENT",
+    "LATEST",
+    "SCRIPT",
+    "TARGET",
+    "OUTPUT",
+    "CONFIG",
+    "OPTIONS",
+    "SETTINGS",
+    "FIELDS",
+    "RATCHET_LIST",
+    "RATCHET_HEADER",
+    "RULE_MSG",
+    "INSTEAD_MSG",
+    "TEST_DIRS",
+    "TEST_FILES",
+    "ROOT_FILES",
+    "DOC",
+];
 
 /// Rust keywords (never treated as local variables or domain identifiers).
 const KEYWORDS: [&str; 53] = [
@@ -189,6 +249,13 @@ struct Args {
     ident_threshold: f64,
     block_tokens: usize,
     block_min_lines: usize,
+    include_test_strings: bool,
+    min_string_len: usize,
+    min_string_files: usize,
+    min_substring_len: usize,
+    min_substring_files: usize,
+    type_min_fields: usize,
+    type_threshold: f64,
     top: usize,
     format: String,
     html_out: Option<String>,
@@ -204,6 +271,22 @@ struct Args {
     embed_cache: String,
 }
 
+fn expand_tiers(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in raw {
+        if k == "all" {
+            for &t in &ALL_DEFAULT_TIERS {
+                if !out.iter().any(|s| s == t) {
+                    out.push(t.to_owned());
+                }
+            }
+        } else if !out.iter().any(|s| s == k) {
+            out.push(k.clone());
+        }
+    }
+    out
+}
+
 impl Input for Args {
     const FIELDS: &'static [&'static str] = &[
         "command",
@@ -216,6 +299,7 @@ impl Input for Args {
         "skip_generated",
         "cross_crate_only",
         "kinds",
+        "tier",
         "item_kinds",
         "min_lines",
         "min_tokens",
@@ -223,6 +307,13 @@ impl Input for Args {
         "ident_threshold",
         "block_tokens",
         "block_min_lines",
+        "include_test_strings",
+        "min_string_len",
+        "min_string_files",
+        "min_substring_len",
+        "min_substring_files",
+        "type_min_fields",
+        "type_threshold",
         "top",
         "format",
         "html_out",
@@ -247,14 +338,16 @@ impl Input for Args {
             let given = f.strs("dirs")?;
             if given.is_empty() { vec!["crates".to_owned()] } else { given }
         };
-        let kinds = f.ones_of(
-            "kinds",
-            &["exact", "alpha", "near", "block", "semantic"],
-            &["exact", "alpha", "near", "block"],
-        )?;
+        let raw_kinds = f.ones_of("kinds", &ALLOWED_TIERS, &ALL_DEFAULT_TIERS)?;
+        let tier = f.one_of_or_null("tier", &ALLOWED_TIERS)?;
+        let kinds = match tier {
+            Some(ref t) => expand_tiers(core::slice::from_ref(t)),
+            None => expand_tiers(&raw_kinds),
+        };
         let item_kinds = f.ones_of("item_kinds", &["fn", "macro", "struct", "enum"], &["fn", "macro"])?;
         let threshold = f.float("threshold", Some(0.78))?;
         let ident_threshold = f.float("ident_threshold", Some(0.40))?;
+        let type_threshold = f.float("type_threshold", Some(0.80))?;
         let embed_threshold = f.float("embed_threshold", Some(0.96))?;
         if !(0.1..=1.0).contains(&threshold) {
             return Err(InputError(format!("{} must be in [0.1, 1.0], not {threshold}", f.at("threshold"))));
@@ -263,6 +356,12 @@ impl Input for Args {
             return Err(InputError(format!(
                 "{} must be in [0.0, 1.0], not {ident_threshold}",
                 f.at("ident_threshold")
+            )));
+        }
+        if !(0.1..=1.0).contains(&type_threshold) {
+            return Err(InputError(format!(
+                "{} must be in [0.1, 1.0], not {type_threshold}",
+                f.at("type_threshold")
             )));
         }
         if !(0.1..=1.0).contains(&embed_threshold) {
@@ -274,7 +373,19 @@ impl Input for Args {
         Ok(Args {
             command: f.one_of(
                 "command",
-                &["scan", "next", "show", "dismiss", "undismiss", "prune", "write", "check", "findings"],
+                &[
+                    "scan",
+                    "summary",
+                    "hillclimb",
+                    "next",
+                    "show",
+                    "dismiss",
+                    "undismiss",
+                    "prune",
+                    "write",
+                    "check",
+                    "findings",
+                ],
                 Some("scan"),
             )?,
             root: f.str("root", Some("."))?,
@@ -293,6 +404,13 @@ impl Input for Args {
             ident_threshold,
             block_tokens: non_neg("block_tokens", 60)?,
             block_min_lines: non_neg("block_min_lines", 12)?,
+            include_test_strings: f.bool("include_test_strings", Some(false))?,
+            min_string_len: non_neg("min_string_len", 10)?,
+            min_string_files: non_neg("min_string_files", 3)?,
+            min_substring_len: non_neg("min_substring_len", 8)?,
+            min_substring_files: non_neg("min_substring_files", 3)?,
+            type_min_fields: non_neg("type_min_fields", 3)?,
+            type_threshold,
             top: non_neg("top", 30)?,
             format: f.one_of("format", &["table", "json"], Some("table"))?,
             html_out: f.str_or_null("html_out")?,
@@ -317,6 +435,9 @@ enum ItemKind {
     Macro,
     Struct,
     Enum,
+    Const,
+    Static,
+    StringLit,
 }
 
 impl ItemKind {
@@ -326,6 +447,9 @@ impl ItemKind {
             ItemKind::Macro => "macro",
             ItemKind::Struct => "struct",
             ItemKind::Enum => "enum",
+            ItemKind::Const => "const",
+            ItemKind::Static => "static",
+            ItemKind::StringLit => "string",
         }
     }
 }
@@ -337,6 +461,9 @@ enum DupTier {
     Alpha,
     Near,
     Block,
+    Const,
+    String,
+    Type,
     Semantic,
 }
 
@@ -347,13 +474,20 @@ impl DupTier {
             DupTier::Alpha => "alpha",
             DupTier::Near => "near",
             DupTier::Block => "block",
+            DupTier::Const => "const",
+            DupTier::String => "string",
+            DupTier::Type => "type",
             DupTier::Semantic => "semantic",
         }
     }
 
+    fn is_group_dismissed(self) -> bool {
+        matches!(self, DupTier::Const | DupTier::String | DupTier::Type)
+    }
+
     const fn finding_kind(self) -> finding::Kind {
         const RULE: &str = "30 one-concept-one-home";
-        const INSTEAD: &str = "merge into one shared helper/type or dismiss with reason in tools/ratchets/dups-not.json";
+        const INSTEAD: &str = "merge into one shared helper/type/const or dismiss with reason in tools/ratchets/dups-not.json";
         match self {
             DupTier::Exact => finding::Kind {
                 name: "exact",
@@ -383,6 +517,27 @@ impl DupTier {
                 instead: INSTEAD,
                 mechanical: false,
             },
+            DupTier::Const => finding::Kind {
+                name: "const",
+                label: "duplicated const/static definitions or cross-crate name drift",
+                rule: RULE,
+                instead: "extract one shared `pub const` in a leaf crate or rename diverged constants",
+                mechanical: false,
+            },
+            DupTier::String => finding::Kind {
+                name: "string",
+                label: "repeated string literals or maximal shared structural substrings",
+                rule: RULE,
+                instead: "extract a shared `const` root (e.g. in blaze-paths or a leaf crate) and register its home",
+                mechanical: false,
+            },
+            DupTier::Type => finding::Kind {
+                name: "type",
+                label: "duplicated struct/enum type definitions",
+                rule: RULE,
+                instead: "unify into one canonical type in a shared leaf crate and delete the duplicate",
+                mechanical: false,
+            },
             DupTier::Semantic => finding::Kind {
                 name: "semantic",
                 label: "semantically similar items",
@@ -399,6 +554,19 @@ struct SourceFile {
     krate: String,
     rel_path: String,
     text: String,
+    /// True when the entire file is test code (only loaded when `include_test_strings` is true).
+    whole_test: bool,
+}
+
+/// String/byte-string/C-string literal flavor captured during lexing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrLitKind {
+    Str,
+    ByteStr,
+    CStr,
+    RawStr(u8),
+    RawByteStr(u8),
+    RawCStr(u8),
 }
 
 /// Raw non-trivia token from `blaze_lex`.
@@ -408,6 +576,8 @@ struct SrcTok {
     start: usize,
     end: usize,
     line: usize,
+    col: usize,
+    str_lit: Option<(StrLitKind, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +586,60 @@ enum SrcTokKind {
     Literal,
     Lifetime,
     Punct,
+}
+
+/// An extracted `const`/`static` item for the `const` tier.
+struct RawConst {
+    krate: String,
+    path: String,
+    is_static: bool,
+    leaf_name: String,
+    qualified_name: String,
+    canonical_id: String,
+    start_line: usize,
+    end_line: usize,
+    start_byte: usize,
+    end_byte: usize,
+    rhs_tokens: Vec<String>,
+    rhs_hash: [u8; 32],
+    rhs_preview: String,
+}
+
+/// An extracted `struct`/`enum` type definition for the `type` tier.
+struct RawType {
+    krate: String,
+    path: String,
+    kind: ItemKind,
+    name: String,
+    canonical_id: String,
+    start_line: usize,
+    end_line: usize,
+    start_byte: usize,
+    end_byte: usize,
+    /// Normalized sorted unique field/variant shape entries (`field:Type`, `Variant(Payload)`, ...).
+    entries: Vec<String>,
+    shape_hash: [u8; 32],
+}
+
+/// One extracted string/byte-string/C-string literal occurrence for the `string` tier.
+struct StringOcc {
+    krate: String,
+    path: String,
+    line: usize,
+    col: usize,
+    start_byte: usize,
+    end_byte: usize,
+    enclosing_item: String,
+    is_const_or_static: bool,
+    text: String,
+}
+
+/// All extracted artifacts from a single source file (one lex pass per file).
+struct ExtractedFile {
+    items: Vec<RawItem>,
+    consts: Vec<RawConst>,
+    types: Vec<RawType>,
+    strings: Vec<StringOcc>,
 }
 
 /// An extracted item before global token interning.
@@ -494,6 +718,69 @@ struct BlockSpan {
     tokens: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringDupKind {
+    ExactLiteral,
+    SharedSubstring,
+}
+
+impl StringDupKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            StringDupKind::ExactLiteral => "exact_literal",
+            StringDupKind::SharedSubstring => "shared_substring",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StringGroupInfo {
+    kind: StringDupKind,
+    text: String,
+    distinct_files: usize,
+    distinct_literals: usize,
+    impact: usize,
+    /// Per-member metadata parallel to `DupGroup::members`: `(col, enclosing_item, is_const_or_static, full_literal)`.
+    occ_meta: Vec<(usize, String, bool, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstDupKind {
+    DuplicateValue,
+    NameDrift,
+}
+
+impl ConstDupKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            ConstDupKind::DuplicateValue => "duplicate_value",
+            ConstDupKind::NameDrift => "name_drift",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ConstGroupInfo {
+    kind: ConstDupKind,
+    label: String,
+    /// Per-member RHS preview parallel to `DupGroup::members`.
+    rhs_previews: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TypeGroupInfo {
+    kind: ItemKind,
+    shared_entries: Vec<String>,
+    total_union: usize,
+}
+
+#[derive(Debug, Clone)]
+enum GroupMeta {
+    String(StringGroupInfo),
+    Const(ConstGroupInfo),
+    Type(TypeGroupInfo),
+}
+
 /// One clustered duplicate group.
 #[derive(Debug, Clone)]
 struct DupGroup {
@@ -508,9 +795,27 @@ struct DupGroup {
     removable_lines: usize,
     /// For `Block` groups (always 2 members with specific line ranges).
     block: Option<BlockSpan>,
+    /// Tier-specific structured metadata for `string`, `const`, and `type` groups.
+    meta: Option<GroupMeta>,
 }
 
-/// One dismissed pair recorded in `tools/ratchets/dups-not.json`.
+impl DupGroup {
+    fn sort_weight(&self) -> u64 {
+        match &self.meta {
+            Some(GroupMeta::String(info)) => (info.impact as f64 * self.score * 250.0) as u64,
+            Some(GroupMeta::Const(info)) => match info.kind {
+                ConstDupKind::NameDrift => (self.crates.len() as u64 * 12_000).max(12_000),
+                ConstDupKind::DuplicateValue => {
+                    let base = self.members.len().saturating_sub(1) * 4 + self.crates.len() * 6;
+                    (base.max(self.removable_lines) as f64 * self.score * 1000.0) as u64
+                }
+            },
+            _ => (self.removable_lines as f64 * self.score * 1000.0) as u64,
+        }
+    }
+}
+
+/// One dismissed pair or group recorded in `tools/ratchets/dups-not.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Dismissal {
     id: String,
@@ -594,7 +899,7 @@ fn line_at(line_starts: &[usize], byte: usize) -> usize {
     }
 }
 
-/// Tokenize source into non-trivia `SrcTok`s using `blaze-lex`.
+/// Tokenize source into non-trivia `SrcTok`s using `blaze-lex` (capturing string literal kinds and columns).
 fn lex_source(text: &str) -> Vec<SrcTok> {
     let line_starts = compute_line_starts(text);
     let mut out = Vec::with_capacity(text.len() / 6);
@@ -604,21 +909,144 @@ fn lex_source(text: &str) -> Vec<SrcTok> {
         let start = offset;
         let end = offset + len;
         offset = end;
-        let kind = match tok.kind {
+        let (kind, str_lit) = match tok.kind {
             TokenKind::Whitespace
             | TokenKind::LineComment { .. }
             | TokenKind::BlockComment { .. }
             | TokenKind::Frontmatter { .. }
             | TokenKind::Eof => continue,
-            TokenKind::Ident | TokenKind::RawIdent | TokenKind::ForcedKeywordIdent => SrcTokKind::Ident,
-            TokenKind::Literal { .. } => SrcTokKind::Literal,
-            TokenKind::Lifetime { .. } | TokenKind::RawLifetime => SrcTokKind::Lifetime,
-            _ => SrcTokKind::Punct,
+            TokenKind::Ident | TokenKind::RawIdent | TokenKind::ForcedKeywordIdent => (SrcTokKind::Ident, None),
+            TokenKind::Literal { kind: lk, suffix_start } => {
+                let sl = match lk {
+                    LiteralKind::Str { terminated: true } => Some((StrLitKind::Str, suffix_start)),
+                    LiteralKind::ByteStr { terminated: true } => Some((StrLitKind::ByteStr, suffix_start)),
+                    LiteralKind::CStr { terminated: true } => Some((StrLitKind::CStr, suffix_start)),
+                    LiteralKind::RawStr { n_hashes: Some(n) } => Some((StrLitKind::RawStr(n), suffix_start)),
+                    LiteralKind::RawByteStr { n_hashes: Some(n) } => Some((StrLitKind::RawByteStr(n), suffix_start)),
+                    LiteralKind::RawCStr { n_hashes: Some(n) } => Some((StrLitKind::RawCStr(n), suffix_start)),
+                    _ => None,
+                };
+                (SrcTokKind::Literal, sl)
+            }
+            TokenKind::Lifetime { .. } | TokenKind::RawLifetime => (SrcTokKind::Lifetime, None),
+            _ => (SrcTokKind::Punct, None),
         };
         let line = line_at(&line_starts, start);
-        out.push(SrcTok { kind, start, end, line });
+        let line_start = line_starts.get(line.saturating_sub(1)).copied().unwrap_or(0);
+        let col = start.saturating_sub(line_start) + 1;
+        out.push(SrcTok { kind, start, end, line, col, str_lit });
     }
     out
+}
+
+/// Decode a Rust string, raw string, byte string, or C string literal into its content text.
+fn decode_string_literal(raw: &str, kind: StrLitKind, suffix_start: u32) -> Option<String> {
+    let end = (suffix_start as usize).min(raw.len());
+    if !raw.is_char_boundary(end) {
+        return None;
+    }
+    let lit = &raw[..end];
+    match kind {
+        StrLitKind::RawStr(n) | StrLitKind::RawByteStr(n) | StrLitKind::RawCStr(n) => {
+            let lead = if matches!(kind, StrLitKind::RawStr(_)) { 1 } else { 2 };
+            let prefix = lead + n as usize + 1;
+            let suffix = 1 + n as usize;
+            if prefix + suffix > lit.len() {
+                return None;
+            }
+            Some(lit[prefix..lit.len() - suffix].to_owned())
+        }
+        StrLitKind::Str | StrLitKind::ByteStr | StrLitKind::CStr => {
+            let prefix = if matches!(kind, StrLitKind::Str) { 1 } else { 2 };
+            if prefix + 1 > lit.len() {
+                return None;
+            }
+            let inner = &lit[prefix..lit.len() - 1];
+            if !inner.contains('\\') {
+                return Some(inner.to_owned());
+            }
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch != '\\' {
+                    out.push(ch);
+                    continue;
+                }
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('0') => out.push('\0'),
+                    Some('\n') => {
+                        while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
+                            chars.next();
+                        }
+                    }
+                    Some('\r') => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        while chars.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
+                            chars.next();
+                        }
+                    }
+                    Some('x') => {
+                        let a = chars.next();
+                        let b = chars.next();
+                        if let (Some(h1), Some(h2)) = (a, b) {
+                            let hex = [h1 as u8, h2 as u8];
+                            if let Ok(s) = core::str::from_utf8(&hex) {
+                                if let Ok(v) = u8::from_str_radix(s, 16) {
+                                    out.push(v as char);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Some('u') if chars.peek() == Some(&'{') => {
+                        chars.next();
+                        let mut hex = String::new();
+                        while let Some(&c) = chars.peek() {
+                            chars.next();
+                            if c == '}' {
+                                break;
+                            }
+                            if c != '_' && hex.len() < 8 {
+                                hex.push(c);
+                            }
+                        }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
+                            }
+                        }
+                    }
+                    Some(other) => out.push(other),
+                    None => break,
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+/// If `tokens[pound_idx]` starts any outer (`#[...]`) or inner (`#![...]`) attribute, return the token index after `]`.
+fn skip_any_attr(text: &str, tokens: &[SrcTok], pound_idx: usize) -> Option<usize> {
+    if tok_str(text, tokens[pound_idx]) != "#" {
+        return None;
+    }
+    let mut next = pound_idx + 1;
+    if next < tokens.len() && tok_str(text, tokens[next]) == "!" {
+        next += 1;
+    }
+    if next >= tokens.len() || tok_str(text, tokens[next]) != "[" {
+        return None;
+    }
+    let close = match_delim(text, tokens, next)?;
+    Some(close + 1)
 }
 
 fn tok_str<'a>(text: &'a str, tok: SrcTok) -> &'a str {
@@ -897,16 +1325,418 @@ fn normalize_tokens(
     (raw, alpha, lines, domain.into_iter().collect())
 }
 
-/// Extract all non-test items (`fn`, `macro`, `struct`, `enum`) from one source file.
-fn extract_items(
+/// Returns true when a string literal is purely format placeholders (`"{}"`, `"{:?}: {}"`),
+/// punctuation, or whitespace with fewer than 3 alphanumeric characters remaining.
+fn is_pure_format_or_trivial(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut alnum = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            // Skip balanced `{...}` format specifier.
+            i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric() {
+            alnum += 1;
+            if alnum >= 3 {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Normalize a `const`/`static` RHS expression into `(tokens, compact_preview)`.
+fn normalize_const_rhs(text: &str, tokens: &[SrcTok], range: core::ops::Range<usize>) -> (Vec<String>, String) {
+    let mut out = Vec::with_capacity(range.len());
+    let mut preview = String::new();
+    let mut prev_word = false;
+    let mut i = range.start;
+    while i < range.end {
+        if let Some(after) = skip_any_attr(text, tokens, i) {
+            if after <= range.end {
+                i = after;
+                continue;
+            }
+        }
+        let tok = tokens[i];
+        let s = tok_str(text, tok);
+        if s == "," && i + 1 < range.end && matches!(tok_str(text, tokens[i + 1]), ")" | "]" | "}") {
+            i += 1;
+            continue;
+        }
+        out.push(s.to_owned());
+        if preview.len() < 84 {
+            let cur_word = matches!(tok.kind, SrcTokKind::Ident | SrcTokKind::Literal | SrcTokKind::Lifetime);
+            if prev_word && cur_word {
+                preview.push(' ');
+            }
+            preview.push_str(s);
+            prev_word = cur_word;
+        }
+        i += 1;
+    }
+    if preview.len() > 80 {
+        let mut cut = 77;
+        while !preview.is_char_boundary(cut) && cut > 0 {
+            cut -= 1;
+        }
+        preview.truncate(cut);
+        preview.push_str("...");
+    }
+    (out, preview)
+}
+
+/// Compact a token slice (stripping attributes and trailing commas) for normalized type field/variant shapes.
+fn compact_shape_tokens(text: &str, tokens: &[SrcTok], mut i: usize, end: usize) -> String {
+    let mut out = String::new();
+    let mut prev_word = false;
+    while i < end {
+        if let Some(after) = skip_any_attr(text, tokens, i) {
+            if after <= end {
+                i = after;
+                continue;
+            }
+        }
+        let tok = tokens[i];
+        let s = tok_str(text, tok);
+        if s == "," && i + 1 < end && matches!(tok_str(text, tokens[i + 1]), ")" | "]" | "}" | ">") {
+            i += 1;
+            continue;
+        }
+        let cur_word = matches!(tok.kind, SrcTokKind::Ident | SrcTokKind::Literal | SrcTokKind::Lifetime);
+        if prev_word && cur_word {
+            out.push(' ');
+        }
+        out.push_str(s);
+        prev_word = cur_word;
+        i += 1;
+    }
+    out
+}
+
+/// Extract normalized sorted field/variant entries from a `struct` (`{...}` or `(...)`) or `enum` (`{...}`).
+fn extract_type_entries(
+    text: &str,
+    tokens: &[SrcTok],
+    open: usize,
+    close: usize,
+    is_tuple: bool,
+    is_enum: bool,
+) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut i = open + 1;
+    let mut tuple_idx = 0usize;
+    while i < close {
+        // Find end of this comma-separated entry at depth 0.
+        let entry_start = i;
+        let mut paren = 0usize;
+        let mut brack = 0usize;
+        let mut brace = 0usize;
+        let mut angle = 0usize;
+        while i < close {
+            if paren == 0 && brack == 0 && brace == 0 && angle == 0 {
+                if let Some(after) = skip_any_attr(text, tokens, i) {
+                    if after <= close {
+                        i = after;
+                        continue;
+                    }
+                }
+            }
+            let s = tok_str(text, tokens[i]);
+            match s {
+                "(" => paren += 1,
+                ")" => paren = paren.saturating_sub(1),
+                "[" => brack += 1,
+                "]" => brack = brack.saturating_sub(1),
+                "{" => brace += 1,
+                "}" => brace = brace.saturating_sub(1),
+                "<" => angle += 1,
+                ">" => {
+                    let is_arrow = i > entry_start && tok_str(text, tokens[i - 1]) == "-";
+                    if !is_arrow {
+                        angle = angle.saturating_sub(1);
+                    }
+                }
+                "," if paren == 0 && brack == 0 && brace == 0 && angle == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let entry_end = i;
+        if i < close && tok_str(text, tokens[i]) == "," {
+            i += 1;
+        }
+        // Trim leading attributes and visibility (`pub`, `pub(...)`).
+        let mut k = entry_start;
+        while k < entry_end {
+            if let Some(after) = skip_any_attr(text, tokens, k) {
+                if after <= entry_end {
+                    k = after;
+                    continue;
+                }
+            }
+            if !is_enum && tok_str(text, tokens[k]) == "pub" {
+                k += 1;
+                if k < entry_end && tok_str(text, tokens[k]) == "(" {
+                    if let Some(vc) = match_delim(text, tokens, k) {
+                        if vc < entry_end {
+                            k = vc + 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        if k >= entry_end {
+            continue;
+        }
+        let shape = compact_shape_tokens(text, tokens, k, entry_end);
+        if !shape.is_empty() {
+            if is_tuple {
+                entries.push(format!("_{tuple_idx}:{shape}"));
+                tuple_idx += 1;
+            } else {
+                entries.push(shape);
+            }
+        }
+    }
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+/// Extract all string/byte-string/C-string literals from a tokenized file, skipping attributes,
+/// `extern` ABIs, and pure format placeholders, while tracking enclosing item & const/static status.
+fn extract_strings(
+    file: &SourceFile,
+    tokens: &[SrcTok],
+    test_lines: &[bool],
+    include_test_strings: bool,
+) -> Vec<StringOcc> {
+    let mut out = Vec::new();
+    let mut scopes: Vec<(usize, String)> = Vec::new();
+    // Active `const`/`static` RHS span: `(semi_tok_idx, label)`.
+    let mut const_span: Option<(usize, String)> = None;
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        while scopes.last().is_some_and(|&(end_idx, _)| i > end_idx) {
+            scopes.pop();
+        }
+        if const_span.as_ref().is_some_and(|(end_idx, _)| i > *end_idx) {
+            const_span = None;
+        }
+
+        // Skip ALL outer/inner attributes (`#[doc = ...]`, `#[expect(..., reason = ...)]`, `#[cfg(...)]`, etc.).
+        if let Some(after) = skip_any_attr(&file.text, tokens, i) {
+            i = after;
+            continue;
+        }
+
+        let tok = tokens[i];
+        let s = tok_str(&file.text, tok);
+
+        // Track enclosing `mod`, `impl`, `fn`, `macro_rules!`, `const`/`static` for readable diagnostics.
+        if s == "mod" && i + 2 < tokens.len() && tokens[i + 1].kind == SrcTokKind::Ident && tok_str(&file.text, tokens[i + 2]) == "{" {
+            if let Some(close) = match_delim(&file.text, tokens, i + 2) {
+                scopes.push((close, format!("mod {}", tok_str(&file.text, tokens[i + 1]))));
+                i += 3;
+                continue;
+            }
+        } else if s == "impl" {
+            let mut k = i + 1;
+            let mut angle = 0usize;
+            while k < tokens.len() {
+                let ks = tok_str(&file.text, tokens[k]);
+                if ks == "<" {
+                    angle += 1;
+                } else if ks == ">" {
+                    angle = angle.saturating_sub(1);
+                } else if ks == "{" && angle == 0 {
+                    if let Some(close) = match_delim(&file.text, tokens, k) {
+                        scopes.push((close, compact_header(&file.text, tokens, i, k)));
+                        i = k + 1;
+                    }
+                    break;
+                } else if ks == ";" && angle == 0 {
+                    break;
+                }
+                k += 1;
+            }
+            if k < tokens.len() && i == k + 1 {
+                continue;
+            }
+        } else if s == "fn" && i + 2 < tokens.len() && tokens[i + 1].kind == SrcTokKind::Ident {
+            let fn_name = tok_str(&file.text, tokens[i + 1]);
+            let mut k = i + 2;
+            if k < tokens.len() && tok_str(&file.text, tokens[k]) == "<" {
+                let mut angle = 0usize;
+                while k < tokens.len() {
+                    let ks = tok_str(&file.text, tokens[k]);
+                    if ks == "<" {
+                        angle += 1;
+                    } else if ks == ">" {
+                        angle = angle.saturating_sub(1);
+                        if angle == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            if k < tokens.len() && tok_str(&file.text, tokens[k]) == "(" {
+                if let Some(pc) = match_delim(&file.text, tokens, k) {
+                    let mut b = pc + 1;
+                    while b < tokens.len() {
+                        let bs = tok_str(&file.text, tokens[b]);
+                        if bs == "{" {
+                            if let Some(close) = match_delim(&file.text, tokens, b) {
+                                scopes.push((close, format!("fn {fn_name}")));
+                                i = b + 1;
+                            }
+                            break;
+                        }
+                        if bs == ";" {
+                            break;
+                        }
+                        b += 1;
+                    }
+                    if b < tokens.len() && i == b + 1 {
+                        continue;
+                    }
+                }
+            }
+        } else if (s == "const" || s == "static") && const_span.is_none() {
+            let mut name_idx = i + 1;
+            if s == "static" && name_idx < tokens.len() && tok_str(&file.text, tokens[name_idx]) == "mut" {
+                name_idx += 1;
+            }
+            if name_idx + 1 < tokens.len()
+                && tokens[name_idx].kind == SrcTokKind::Ident
+                && tok_str(&file.text, tokens[name_idx + 1]) == ":"
+                && tok_str_opt(&file.text, tokens, name_idx + 2) != Some(":")
+            {
+                let cname = tok_str(&file.text, tokens[name_idx]);
+                let mut k = name_idx + 2;
+                let mut depth = 0usize;
+                let mut found_eq = false;
+                while k < tokens.len() {
+                    let ks = tok_str(&file.text, tokens[k]);
+                    match ks {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                        "=" if depth == 0 => found_eq = true,
+                        ";" if depth == 0 => {
+                            if found_eq {
+                                const_span = Some((k, format!("{s} {cname}")));
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        // Capture string / byte-string / C-string literals.
+        if let Some((skind, suffix_start)) = tok.str_lit {
+            // Skip `extern "C"` ABI strings.
+            let is_extern_abi = i > 0 && tok_str(&file.text, tokens[i - 1]) == "extern";
+            if !is_extern_abi {
+                let is_test = file.whole_test || test_lines.get(tok.line.saturating_sub(1)).copied().unwrap_or(false);
+                if include_test_strings || !is_test {
+                    if let Some(decoded) = decode_string_literal(s, skind, suffix_start) {
+                        if !decoded.is_empty() && !is_pure_format_or_trivial(&decoded) {
+                            let (is_const_or_static, enclosing_item) = match &const_span {
+                                Some((_, label)) => (true, qualify_name(&scopes, label)),
+                                None => {
+                                    let enc = if scopes.is_empty() {
+                                        "<top-level>".to_owned()
+                                    } else {
+                                        scopes.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("::")
+                                    };
+                                    (false, enc)
+                                }
+                            };
+                            out.push(StringOcc {
+                                krate: file.krate.clone(),
+                                path: file.rel_path.clone(),
+                                line: tok.line,
+                                col: tok.col,
+                                start_byte: tok.start,
+                                end_byte: tok.end,
+                                enclosing_item,
+                                is_const_or_static,
+                                text: decoded,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+/// Extract all non-test items (`fn`, `macro`, `struct`, `enum`), `const`/`static` items, `struct`/`enum`
+/// type shapes, and string literals from one source file in a single lex pass.
+fn extract_file(
     file: &SourceFile,
     test_lines: &[bool],
     wanted_kinds: &HashSet<ItemKind>,
     min_lines: usize,
     min_tokens: usize,
-) -> Vec<RawItem> {
+    want_consts: bool,
+    want_types: bool,
+    type_min_fields: usize,
+    want_strings: bool,
+    include_test_strings: bool,
+) -> ExtractedFile {
     let tokens = lex_source(&file.text);
+    let strings = if want_strings && (!file.whole_test || include_test_strings) {
+        extract_strings(file, &tokens, test_lines, include_test_strings)
+    } else {
+        Vec::new()
+    };
+
+    if file.whole_test {
+        return ExtractedFile {
+            items: Vec::new(),
+            consts: Vec::new(),
+            types: Vec::new(),
+            strings,
+        };
+    }
+
     let mut items = Vec::new();
+    let mut consts = Vec::new();
+    let mut types = Vec::new();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     // Scope stack: `(closing_brace_tok_idx, scope_label)`.
     let mut scopes: Vec<(usize, String)> = Vec::new();
@@ -915,6 +1745,11 @@ fn extract_items(
     while i < tokens.len() {
         while scopes.last().is_some_and(|&(end_idx, _)| i > end_idx) {
             scopes.pop();
+        }
+        // Skip outer/inner attributes so strings/tokens inside attributes never confuse item dispatch.
+        if let Some(after) = skip_any_attr(&file.text, &tokens, i) {
+            i = after;
+            continue;
         }
         let s = tok_str(&file.text, tokens[i]);
 
@@ -1032,8 +1867,6 @@ fn extract_items(
                                     }
                                 }
                             }
-                            // Continue scanning inside the body? Skip nested fn bodies only if test;
-                            // actually skipping past `body_close` avoids nested helper fns overlapping their parent!
                             i = body_close + 1;
                             continue;
                         }
@@ -1090,34 +1923,160 @@ fn extract_items(
             }
         }
 
-        // Optional `struct <Name> { ... }` / `enum <Name> { ... }`
+        // Extract `const NAME: Type = EXPR;` and `static [mut] NAME: Type = EXPR;`
+        if (s == "const" || s == "static") && want_consts {
+            let prev_ok = i == 0 || !matches!(tok_str(&file.text, tokens[i - 1]), "<" | "," | ":");
+            let is_static = s == "static";
+            let mut name_idx = i + 1;
+            if is_static && name_idx < tokens.len() && tok_str(&file.text, tokens[name_idx]) == "mut" {
+                name_idx += 1;
+            }
+            if prev_ok
+                && name_idx + 2 < tokens.len()
+                && tokens[name_idx].kind == SrcTokKind::Ident
+                && tok_str(&file.text, tokens[name_idx]) != "_"
+                && tok_str(&file.text, tokens[name_idx + 1]) == ":"
+                && tok_str_opt(&file.text, &tokens, name_idx + 2) != Some(":")
+            {
+                let mut k = name_idx + 2;
+                let mut depth = 0usize;
+                let mut eq_idx = None;
+                let mut semi_idx = None;
+                while k < tokens.len() {
+                    let ks = tok_str(&file.text, tokens[k]);
+                    match ks {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        "=" if depth == 0 && eq_idx.is_none() => eq_idx = Some(k),
+                        ";" if depth == 0 => {
+                            semi_idx = Some(k);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let (Some(eq), Some(semi)) = (eq_idx, semi_idx) {
+                    let start_line = tokens[i].line;
+                    let end_line = tokens[semi].line;
+                    let is_test = test_lines.get(start_line.saturating_sub(1)).copied().unwrap_or(false);
+                    if !is_test && eq + 1 < semi {
+                        let (rhs_tokens, rhs_preview) = normalize_const_rhs(&file.text, &tokens, eq + 1..semi);
+                        if !rhs_tokens.is_empty() {
+                            let leaf_name = tok_str(&file.text, tokens[name_idx]).to_owned();
+                            let qualified_name = qualify_name(&scopes, &leaf_name);
+                            let kind = if is_static { ItemKind::Static } else { ItemKind::Const };
+                            let canonical_id = make_canonical_id(&file.rel_path, kind, &qualified_name, &mut name_counts);
+                            let rhs_hash = hash_token_strings(&rhs_tokens);
+                            consts.push(RawConst {
+                                krate: file.krate.clone(),
+                                path: file.rel_path.clone(),
+                                is_static,
+                                leaf_name,
+                                qualified_name,
+                                canonical_id,
+                                start_line,
+                                end_line,
+                                start_byte: tokens[i].start,
+                                end_byte: tokens[semi].end,
+                                rhs_tokens,
+                                rhs_hash,
+                                rhs_preview,
+                            });
+                        }
+                    }
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Extract `struct <Name> ...` / `enum <Name> ...` (for `type` tier and optional `item_kinds`)
         if (s == "struct" || s == "enum") && i + 2 < tokens.len() && tokens[i + 1].kind == SrcTokKind::Ident {
             let kind = if s == "struct" { ItemKind::Struct } else { ItemKind::Enum };
-            if wanted_kinds.contains(&kind) {
+            let want_legacy = !want_types && wanted_kinds.contains(&kind);
+            if want_types || want_legacy {
                 let mut b = i + 2;
-                let mut found_brace = None;
+                let mut angle = 0usize;
+                let mut saw_where = false;
+                let mut found_body: Option<(usize, bool)> = None; // (open_idx, is_tuple)
                 while b < tokens.len() {
                     let bs = tok_str(&file.text, tokens[b]);
-                    if bs == "{" {
-                        found_brace = Some(b);
-                        break;
-                    }
-                    if bs == ";" {
-                        break;
+                    if bs == "<" {
+                        angle += 1;
+                    } else if bs == ">" {
+                        let is_arrow = b > i + 2 && tok_str(&file.text, tokens[b - 1]) == "-";
+                        if !is_arrow {
+                            angle = angle.saturating_sub(1);
+                        }
+                    } else if angle == 0 {
+                        if bs == "where" {
+                            saw_where = true;
+                        } else if bs == "{" {
+                            found_body = Some((b, false));
+                            break;
+                        } else if bs == "(" && kind == ItemKind::Struct && !saw_where {
+                            found_body = Some((b, true));
+                            break;
+                        } else if bs == ";" {
+                            break;
+                        }
                     }
                     b += 1;
                 }
-                if let Some(open) = found_brace {
+                if let Some((open, is_tuple)) = found_body {
                     if let Some(close) = match_delim(&file.text, &tokens, open) {
+                        let mut end_tok = close;
+                        if is_tuple {
+                            let mut k = close + 1;
+                            while k < tokens.len() && tok_str(&file.text, tokens[k]) != ";" {
+                                k += 1;
+                            }
+                            if k < tokens.len() {
+                                end_tok = k;
+                            }
+                        }
                         let start_line = tokens[i].line;
-                        let end_line = tokens[close].line;
+                        let end_line = tokens[end_tok].line;
                         let is_test = test_lines.get(start_line.saturating_sub(1)).copied().unwrap_or(false);
-                        if !is_test && end_line.saturating_sub(start_line) + 1 >= min_lines {
+                        let tname = tok_str(&file.text, tokens[i + 1]);
+                        if !is_test && want_types {
+                            let entries = extract_type_entries(
+                                &file.text,
+                                &tokens,
+                                open,
+                                close,
+                                is_tuple,
+                                kind == ItemKind::Enum,
+                            );
+                            if entries.len() >= type_min_fields {
+                                let qualified = qualify_name(&scopes, tname);
+                                let canonical_id = make_canonical_id(&file.rel_path, kind, &qualified, &mut name_counts);
+                                let shape_hash = hash_token_strings(&entries);
+                                types.push(RawType {
+                                    krate: file.krate.clone(),
+                                    path: file.rel_path.clone(),
+                                    kind,
+                                    name: qualified,
+                                    canonical_id,
+                                    start_line,
+                                    end_line,
+                                    start_byte: tokens[i].start,
+                                    end_byte: tokens[end_tok].end,
+                                    entries,
+                                    shape_hash,
+                                });
+                            }
+                        } else if !is_test && want_legacy && !is_tuple && end_line.saturating_sub(start_line) + 1 >= min_lines {
                             let empty = HashSet::new();
                             let (raw_tokens, alpha_tokens, alpha_lines, domain_idents) =
                                 normalize_tokens(&file.text, &tokens, i..close + 1, Some(i + 1), &empty, open);
                             if alpha_tokens.len() >= min_tokens {
-                                let tname = tok_str(&file.text, tokens[i + 1]);
                                 let qualified = qualify_name(&scopes, tname);
                                 let canonical_id = make_canonical_id(&file.rel_path, kind, &qualified, &mut name_counts);
                                 let raw_hash = hash_token_strings(&raw_tokens);
@@ -1141,7 +2100,7 @@ fn extract_items(
                                 });
                             }
                         }
-                        i = close + 1;
+                        i = end_tok + 1;
                         continue;
                     }
                 }
@@ -1151,7 +2110,7 @@ fn extract_items(
         i += 1;
     }
 
-    items
+    ExtractedFile { items, consts, types, strings }
 }
 
 fn qualify_name(scopes: &[(usize, String)], leaf: &str) -> String {
@@ -1175,8 +2134,16 @@ fn make_canonical_id(path: &str, kind: ItemKind, name: &str, counts: &mut HashMa
     if *entry == 1 { base } else { format!("{base}#{}", *entry) }
 }
 
-/// Walk `dirs` under `root`, skipping test files & test modules (using `blaze_script::ratchet::Tests`).
-fn collect_sources(root: &Path, dirs: &[String], skip: &HashSet<String>, include_examples: bool, skip_generated: bool, tests: &Tests) -> Vec<(SourceFile, Vec<bool>)> {
+/// Walk `dirs` under `root`, skipping test files & test modules unless `keep_test_files` is set.
+fn collect_sources(
+    root: &Path,
+    dirs: &[String],
+    skip: &HashSet<String>,
+    include_examples: bool,
+    skip_generated: bool,
+    keep_test_files: bool,
+    tests: &Tests,
+) -> Vec<(SourceFile, Vec<bool>)> {
     let workspace_members = fs::read_to_string(root.join("Cargo.toml"))
         .ok()
         .map(|text| ratchet::Members::of(&text));
@@ -1186,7 +2153,7 @@ fn collect_sources(root: &Path, dirs: &[String], skip: &HashSet<String>, include
         if !top.is_dir() {
             fail(SCRIPT, &format!("directory {} does not exist", top.display()));
         }
-        walk_rs_files(&top, &mut vec![dir.clone()], include_examples, skip_generated, &mut all_paths);
+        walk_rs_files(&top, &mut vec![dir.clone()], include_examples, skip_generated, keep_test_files, &mut all_paths);
     }
     all_paths.sort();
 
@@ -1265,16 +2232,24 @@ fn collect_sources(root: &Path, dirs: &[String], skip: &HashSet<String>, include
         .into_iter()
         .filter_map(|(parts, krate, text, tlines)| {
             let rel = parts.join("/");
-            if test_files.contains(&rel) {
+            let whole_test = test_files.contains(&rel);
+            if whole_test && !keep_test_files {
                 None
             } else {
-                Some((SourceFile { krate, rel_path: rel, text }, tlines))
+                Some((SourceFile { krate, rel_path: rel, text, whole_test }, tlines))
             }
         })
         .collect()
 }
 
-fn walk_rs_files(dir: &Path, prefix: &mut Vec<String>, include_examples: bool, skip_generated: bool, out: &mut Vec<Vec<String>>) {
+fn walk_rs_files(
+    dir: &Path,
+    prefix: &mut Vec<String>,
+    include_examples: bool,
+    skip_generated: bool,
+    keep_test_files: bool,
+    out: &mut Vec<Vec<String>>,
+) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let mut names: Vec<String> = entries
         .filter_map(Result::ok)
@@ -1291,14 +2266,14 @@ fn walk_rs_files(dir: &Path, prefix: &mut Vec<String>, include_examples: bool, s
             continue;
         }
         if meta.is_dir() {
-            if TEST_DIRS.contains(&name.as_str())
+            if (!keep_test_files && TEST_DIRS.contains(&name.as_str()))
                 || (!include_examples && name == "examples")
                 || (skip_generated && name == "generated")
             {
                 continue;
             }
             prefix.push(name);
-            walk_rs_files(&path, prefix, include_examples, skip_generated, out);
+            walk_rs_files(&path, prefix, include_examples, skip_generated, keep_test_files, out);
             prefix.pop();
         } else if name.ends_with(".rs") {
             if skip_generated && (name == "generated.rs" || name.ends_with("_generated.rs") || name.ends_with(".gen.rs")) {
@@ -2245,10 +3220,1076 @@ impl UnionFind {
     }
 }
 
-/// Cluster active pairs into ranked `DupGroup`s.
+/// Helper: create a lightweight `Item` record for `string`/`const`/`type` group members so
+/// `scan`, `next`, `show`, `findings`, `html_out`, and `per_crate_counts` handle all tiers uniformly.
+fn make_aux_item(
+    krate: String,
+    path: String,
+    kind: ItemKind,
+    name: String,
+    canonical_id: String,
+    start_line: usize,
+    end_line: usize,
+    start_byte: usize,
+    end_byte: usize,
+) -> Item {
+    Item {
+        krate,
+        path,
+        kind,
+        name,
+        canonical_id,
+        start_line,
+        end_line,
+        start_byte,
+        end_byte,
+        raw_ids: Vec::new(),
+        alpha_ids: Vec::new(),
+        block_ids: Vec::new(),
+        alpha_lines: Vec::new(),
+        domain_ids: Vec::new(),
+        raw_hash: [0; 32],
+        alpha_hash: [0; 32],
+        shingles: Vec::new(),
+        diversity: 1.0,
+    }
+}
+
+/// True when a string contains a structural token (path/URL/module/env/flag/identifier/magic tag)
+/// rather than plain lowercase English prose.
+fn has_structural_signal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if s.contains("://") || s.contains("::") {
+        return true;
+    }
+    let mut upper_count = 0usize;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'/' | b'\\' | b'_' | b'@' | b'=' | b'?') {
+            return true;
+        }
+        if b == b'.' {
+            let prev_alnum = idx > 0 && bytes[idx - 1].is_ascii_alphanumeric();
+            let next_alnum = idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_alphanumeric();
+            if prev_alnum || next_alnum {
+                return true;
+            }
+        }
+        if b == b'-' && idx > 0 && idx + 1 < bytes.len() && bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx + 1].is_ascii_alphanumeric() {
+            return true;
+        }
+        if b.is_ascii_uppercase() {
+            upper_count += 1;
+            if idx > 0 && bytes[idx - 1].is_ascii_lowercase() {
+                // CamelCase / PascalCase structural identifier
+                return true;
+            }
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        }
+    }
+    // Leading structural sigil (e.g. `.blaze`, `$HOME`, `#tag`)
+    if matches!(bytes[0], b'.' | b'$' | b'%' | b'#') && bytes.len() > 1 && bytes[1].is_ascii_alphanumeric() {
+        return true;
+    }
+    // Uppercase magic tag / acronym / constant-like token without spaces (e.g. "BZR1", "BLAZE")
+    if upper_count >= 2 && (!has_lower || has_digit) && !s.contains(' ') {
+        return true;
+    }
+    false
+}
+
+/// True when a string/substring is pure whitespace, punctuation, repeated chars, or generic lowercase prose.
+fn is_noisy_string(s: &str, any_const: bool) -> bool {
+    let bytes = s.as_bytes();
+    let alnum = bytes.iter().filter(|b| b.is_ascii_alphanumeric()).count();
+    if alnum < 3 || is_pure_format_or_trivial(s) {
+        return true;
+    }
+    if bytes.iter().all(|&b| b == bytes[0]) {
+        return true;
+    }
+    if any_const {
+        return false;
+    }
+    !has_structural_signal(s)
+}
+
+#[inline]
+fn is_struct_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b':' | b'.' | b'-' | b'_' | b'=' | b'?' | b'&' | b'#' | b'@' | b'\\' | b' ' | b'\t' | b',' | b';'
+            | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'|'
+    )
+}
+
+/// Snap a raw substring slice `[raw_start..raw_end)` of `lit` to UTF-8 and natural structural
+/// boundaries so we emit crisp roots like `".blaze/v2/"` or `"BLAZE_STORE_"` instead of jagged fragments.
+fn snap_structural_substring(lit: &str, raw_start: usize, raw_end: usize, min_len: usize) -> Option<&str> {
+    let bytes = lit.as_bytes();
+    let mut start = raw_start.min(bytes.len());
+    let mut end = raw_end.min(bytes.len());
+    while start < end && !lit.is_char_boundary(start) {
+        start += 1;
+    }
+    while end > start && !lit.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end.saturating_sub(start) < min_len {
+        return None;
+    }
+
+    // Snap start forward to a structural boundary if it begins mid-word.
+    let start_aligned = start == 0
+        || is_struct_delim(bytes[start - 1])
+        || is_struct_delim(bytes[start])
+        || (bytes[start - 1].is_ascii_lowercase() && bytes[start].is_ascii_uppercase());
+    if !start_aligned {
+        let mut s = start;
+        while s < end && !is_struct_delim(bytes[s]) {
+            s += 1;
+        }
+        if s >= end {
+            return None;
+        }
+        start = if matches!(bytes[s], b'/' | b'.') { s } else { s + 1 };
+    }
+
+    // Snap end backward to a structural boundary if it ends mid-word.
+    let end_aligned = end == bytes.len()
+        || is_struct_delim(bytes[end])
+        || is_struct_delim(bytes[end - 1])
+        || (bytes[end - 1].is_ascii_lowercase() && bytes[end].is_ascii_uppercase());
+    if !end_aligned {
+        let mut e = end;
+        while e > start && !is_struct_delim(bytes[e - 1]) {
+            e -= 1;
+        }
+        end = e;
+    }
+
+    while start < end && !lit.is_char_boundary(start) {
+        start += 1;
+    }
+    while end > start && !lit.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end.saturating_sub(start) < min_len {
+        return None;
+    }
+
+    let trimmed = lit[start..end].trim_matches(|c: char| matches!(c, ' ' | '\t' | ',' | ';' | '"' | '\''));
+    if trimmed.len() < min_len {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Deterministic O(N log L) prefix-doubling suffix array + O(N) Kasai LCP array over `corpus`.
+fn build_suffix_array_and_lcp(corpus: &[u32]) -> (Vec<usize>, Vec<usize>) {
+    let n = corpus.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if n == 1 {
+        return (vec![0], vec![0]);
+    }
+    let max_val = corpus.iter().copied().max().unwrap_or(0) as usize;
+    let mut cnt = vec![0usize; max_val + 1];
+    for &v in corpus {
+        cnt[v as usize] += 1;
+    }
+    let mut sum = 0usize;
+    for c in &mut cnt {
+        let v = *c;
+        *c = sum;
+        sum += v;
+    }
+    let mut sa = vec![0usize; n];
+    for (p, &v) in corpus.iter().enumerate() {
+        let idx = cnt[v as usize];
+        sa[idx] = p;
+        cnt[v as usize] = idx + 1;
+    }
+    let mut rank = vec![0u32; n];
+    let mut classes = 1usize;
+    rank[sa[0]] = 0;
+    for i in 1..n {
+        if corpus[sa[i]] != corpus[sa[i - 1]] {
+            classes += 1;
+        }
+        rank[sa[i]] = (classes - 1) as u32;
+    }
+
+    let mut order = vec![0usize; n];
+    let mut tmp = vec![0u32; n];
+    let mut k = 1usize;
+    while k < n && classes < n {
+        let m = classes + 1;
+        cnt.clear();
+        cnt.resize(m, 0usize);
+        for p in 0..n {
+            let k2 = if p + k < n { rank[p + k] as usize + 1 } else { 0 };
+            cnt[k2] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut cnt {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for p in 0..n {
+            let k2 = if p + k < n { rank[p + k] as usize + 1 } else { 0 };
+            let idx = cnt[k2];
+            order[idx] = p;
+            cnt[k2] = idx + 1;
+        }
+
+        cnt.clear();
+        cnt.resize(classes, 0usize);
+        for &p in &order {
+            cnt[rank[p] as usize] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut cnt {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &p in &order {
+            let k1 = rank[p] as usize;
+            let idx = cnt[k1];
+            sa[idx] = p;
+            cnt[k1] = idx + 1;
+        }
+
+        tmp[sa[0]] = 0;
+        let mut new_classes = 1usize;
+        for i in 1..n {
+            let prev = sa[i - 1];
+            let cur = sa[i];
+            let p2 = if prev + k < n { rank[prev + k] + 1 } else { 0 };
+            let c2 = if cur + k < n { rank[cur + k] + 1 } else { 0 };
+            if rank[prev] != rank[cur] || p2 != c2 {
+                new_classes += 1;
+            }
+            tmp[cur] = (new_classes - 1) as u32;
+        }
+        core::mem::swap(&mut rank, &mut tmp);
+        classes = new_classes;
+        k <<= 1;
+    }
+
+    let mut inv_sa = vec![0usize; n];
+    for (i, &p) in sa.iter().enumerate() {
+        inv_sa[p] = i;
+    }
+    let mut lcp = vec![0usize; n];
+    let mut h = 0usize;
+    for i in 0..n {
+        let r = inv_sa[i];
+        if r > 0 {
+            let j = sa[r - 1];
+            while i + h < n && j + h < n && corpus[i + h] == corpus[j + h] {
+                h += 1;
+            }
+            lcp[r] = h;
+            h = h.saturating_sub(1);
+        }
+    }
+    (sa, lcp)
+}
+
+fn cmp_corpus_suffix(corpus: &[u32], start: usize, needle: &[u8]) -> core::cmp::Ordering {
+    for (i, &b) in needle.iter().enumerate() {
+        if start + i >= corpus.len() {
+            return core::cmp::Ordering::Less;
+        }
+        let c = corpus[start + i];
+        let target = u32::from(b) + 1;
+        if c != target {
+            return c.cmp(&target);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+fn sorted_intersection_len(a: &[usize], b: &[usize]) -> usize {
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            core::cmp::Ordering::Less => i += 1,
+            core::cmp::Ordering::Greater => j += 1,
+            core::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    inter
+}
+
+fn string_group_id(kind: StringDupKind, text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"blaze-dups/string/1\0");
+    h.update(kind.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(text.as_bytes());
+    format!("str:{}", hex_short(&h.finish(), 6))
+}
+
+/// Detect exact repeated string literals AND maximal shared structural substrings (suffix array + Kasai LCP).
+fn detect_strings(args: &Args, strings: &[StringOcc], items: &mut Vec<Item>, out_groups: &mut Vec<DupGroup>) {
+    if strings.is_empty() {
+        return;
+    }
+    // Group all occurrences by exact decoded string text (BTreeMap for deterministic ordering).
+    let mut by_text: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, occ) in strings.iter().enumerate() {
+        by_text.entry(occ.text.as_str()).or_default().push(idx);
+    }
+
+    // Phase 1: Exact literal duplicates.
+    let mut exact_covered: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (&text, occs) in &by_text {
+        if text.len() < args.min_string_len || occs.len() < 2 {
+            continue;
+        }
+        let any_const = occs.iter().any(|&i| strings[i].is_const_or_static);
+        if is_noisy_string(text, any_const) {
+            continue;
+        }
+        let files: BTreeSet<&str> = occs.iter().map(|&i| strings[i].path.as_str()).collect();
+        let crates: BTreeSet<&str> = occs.iter().map(|&i| strings[i].krate.as_str()).collect();
+        if files.len() < args.min_string_files && crates.len() < 2 {
+            continue;
+        }
+        let mut sorted_occs = occs.clone();
+        sorted_occs.sort_by(|&a, &b| {
+            (&strings[a].krate, &strings[a].path, strings[a].line, strings[a].col)
+                .cmp(&(&strings[b].krate, &strings[b].path, strings[b].line, strings[b].col))
+        });
+
+        let cross_bonus = if crates.len() >= 2 { crates.len() * 20 } else { 0 };
+        let impact = files.len().saturating_sub(1) * text.len().min(64) + cross_bonus;
+        let gid = string_group_id(StringDupKind::ExactLiteral, text);
+
+        let mut members = Vec::with_capacity(sorted_occs.len());
+        let mut occ_meta = Vec::with_capacity(sorted_occs.len());
+        for &oi in &sorted_occs {
+            let occ = &strings[oi];
+            let m_idx = items.len();
+            items.push(make_aux_item(
+                occ.krate.clone(),
+                occ.path.clone(),
+                ItemKind::StringLit,
+                occ.enclosing_item.clone(),
+                format!("{}::string::{}:{}", occ.path, occ.line, occ.col),
+                occ.line,
+                occ.line,
+                occ.start_byte,
+                occ.end_byte,
+            ));
+            members.push(m_idx);
+            occ_meta.push((occ.col, occ.enclosing_item.clone(), occ.is_const_or_static, occ.text.clone()));
+        }
+
+        let mut occ_ids_sorted = sorted_occs;
+        occ_ids_sorted.sort_unstable();
+        exact_covered.push((text, occ_ids_sorted));
+
+        let removable_lines = members.len().saturating_sub(1);
+        out_groups.push(DupGroup {
+            group_id: gid,
+            tier: DupTier::String,
+            members,
+            pairs: Vec::new(),
+            crates: crates.into_iter().map(str::to_owned).collect(),
+            score: 1.0,
+            removable_lines,
+            block: None,
+            meta: Some(GroupMeta::String(StringGroupInfo {
+                kind: StringDupKind::ExactLiteral,
+                text: text.to_owned(),
+                distinct_files: files.len(),
+                distinct_literals: 1,
+                impact,
+                occ_meta,
+            })),
+        });
+    }
+
+    // Phase 2: Maximal shared structural substrings across distinct single-line string literals.
+    struct UniqueLit<'a> {
+        text: &'a str,
+        occs: Vec<usize>,
+        any_const: bool,
+    }
+    let min_sub = args.min_substring_len.max(4);
+    let mut unique_lits: Vec<UniqueLit<'_>> = Vec::new();
+    let mut total_bytes = 0usize;
+    const MAX_CORPUS_BYTES: usize = 2_000_000;
+    for (&text, occs) in &by_text {
+        if text.len() < min_sub || text.len() > 256 || text.contains('\n') || text.contains('\r') {
+            continue;
+        }
+        let any_const = occs.iter().any(|&i| strings[i].is_const_or_static);
+        if !any_const && !has_structural_signal(text) {
+            continue;
+        }
+        if total_bytes + text.len() + 1 > MAX_CORPUS_BYTES {
+            break;
+        }
+        total_bytes += text.len() + 1;
+        unique_lits.push(UniqueLit { text, occs: occs.clone(), any_const });
+    }
+    if unique_lits.len() < 2 {
+        return;
+    }
+
+    // Build concatenated corpus with unique per-literal separators (257 + uid) so LCP never crosses literals.
+    let mut corpus: Vec<u32> = Vec::with_capacity(total_bytes);
+    let mut owner: Vec<u32> = Vec::with_capacity(total_bytes);
+    let mut local_off: Vec<u16> = Vec::with_capacity(total_bytes);
+    for (uid, ul) in unique_lits.iter().enumerate() {
+        for (off, &b) in ul.text.as_bytes().iter().enumerate() {
+            corpus.push(u32::from(b) + 1);
+            owner.push(uid as u32);
+            local_off.push(off as u16);
+        }
+        corpus.push(257 + uid as u32);
+        owner.push(uid as u32);
+        local_off.push(ul.text.len() as u16);
+    }
+
+    let (sa, lcp) = build_suffix_array_and_lcp(&corpus);
+    let n = sa.len();
+
+    // Monotonic stack over LCP array to enumerate all right-maximal repeat intervals of length >= min_sub.
+    let mut raw_cands: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for i in 1..=n {
+        let cur_lcp = if i < n { lcp[i] } else { 0 };
+        let mut start_idx = i - 1;
+        while stack.last().is_some_and(|&(_, h)| h > cur_lcp) {
+            let (s_idx, h) = stack.pop().unwrap();
+            start_idx = s_idx;
+            if h >= min_sub && i - s_idx >= 2 {
+                // Check left-maximality: skip if every suffix in [s_idx..i) has local_off > 0 and same preceding byte.
+                let first_pos = sa[s_idx];
+                let first_off = local_off[first_pos] as usize;
+                let first_uid = owner[first_pos] as usize;
+                let mut left_non_maximal = first_off > 0;
+                let first_prev = if first_off > 0 { unique_lits[first_uid].text.as_bytes()[first_off - 1] } else { 0 };
+                let mut distinct_uids = false;
+                for &pos in &sa[s_idx + 1..i] {
+                    let uid = owner[pos] as usize;
+                    if uid != first_uid {
+                        distinct_uids = true;
+                    }
+                    if left_non_maximal {
+                        let off = local_off[pos] as usize;
+                        if off == 0 || unique_lits[uid].text.as_bytes()[off - 1] != first_prev {
+                            left_non_maximal = false;
+                        }
+                    }
+                }
+                if distinct_uids && !left_non_maximal {
+                    let lit = unique_lits[first_uid].text;
+                    if let Some(snapped) = snap_structural_substring(lit, first_off, first_off + h, min_sub) {
+                        if !is_noisy_string(snapped, false) {
+                            raw_cands.insert(snapped.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if cur_lcp >= min_sub && stack.last().is_none_or(|&(_, h)| h < cur_lcp) {
+            stack.push((start_idx, cur_lcp));
+        }
+    }
+
+    // Resolve each unique snapped candidate via O(log N + matches) binary search in the suffix array.
+    struct SubCand {
+        text: String,
+        occs_sorted: Vec<usize>,
+        distinct_files: usize,
+        distinct_literals: usize,
+        crates: Vec<String>,
+        impact: usize,
+    }
+    let mut sub_cands: Vec<SubCand> = Vec::new();
+    let mut seen_uids: Vec<u32> = Vec::new();
+    for cand in raw_cands {
+        let needle = cand.as_bytes();
+        let lo = sa.partition_point(|&pos| cmp_corpus_suffix(&corpus, pos, needle) == core::cmp::Ordering::Less);
+        let hi = sa.partition_point(|&pos| cmp_corpus_suffix(&corpus, pos, needle) != core::cmp::Ordering::Greater);
+        if hi <= lo {
+            continue;
+        }
+        seen_uids.clear();
+        for &pos in &sa[lo..hi] {
+            seen_uids.push(owner[pos]);
+        }
+        seen_uids.sort_unstable();
+        seen_uids.dedup();
+        // Shared substring must connect >= 2 distinct literal strings (identical literals are Phase 1).
+        if seen_uids.len() < 2 {
+            continue;
+        }
+        let mut occs_sorted: Vec<usize> = Vec::new();
+        let mut files: BTreeSet<&str> = BTreeSet::new();
+        let mut crates: BTreeSet<&str> = BTreeSet::new();
+        let mut any_const = false;
+        for &uid in &seen_uids {
+            let ul = &unique_lits[uid as usize];
+            any_const |= ul.any_const;
+            for &oi in &ul.occs {
+                occs_sorted.push(oi);
+                files.insert(strings[oi].path.as_str());
+                crates.insert(strings[oi].krate.as_str());
+            }
+        }
+        if is_noisy_string(&cand, any_const) {
+            continue;
+        }
+        occs_sorted.sort_unstable();
+        occs_sorted.dedup();
+        let meets_files = files.len() >= args.min_substring_files;
+        let meets_cross = crates.len() >= 2 && occs_sorted.len() >= 4;
+        if !meets_files && !meets_cross {
+            continue;
+        }
+        let cross_bonus = if crates.len() >= 2 { crates.len() * 20 } else { 0 };
+        let impact = files.len().saturating_sub(1) * cand.len().min(64) + cross_bonus;
+        sub_cands.push(SubCand {
+            text: cand,
+            occs_sorted,
+            distinct_files: files.len(),
+            distinct_literals: seen_uids.len(),
+            crates: crates.into_iter().map(str::to_owned).collect(),
+            impact,
+        });
+    }
+
+    // Subsumption pruning: longest / most-specific candidates first.
+    // Drop `a` if a strictly longer `b` (or an already-emitted exact literal `e`) contains `a.text`
+    // and covers >= 85% of `a`'s occurrences.
+    sub_cands.sort_by(|a, b| {
+        b.text
+            .len()
+            .cmp(&a.text.len())
+            .then_with(|| b.impact.cmp(&a.impact))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    let mut kept: Vec<SubCand> = Vec::new();
+    for cand in sub_cands {
+        let subsumed_by_exact = exact_covered.iter().any(|(etext, eoccs)| {
+            etext.contains(cand.text.as_str())
+                && sorted_intersection_len(&cand.occs_sorted, eoccs) * 100 >= cand.occs_sorted.len() * 85
+        });
+        if subsumed_by_exact {
+            continue;
+        }
+        let subsumed_by_longer = kept.iter().any(|longer| {
+            longer.text.len() > cand.text.len()
+                && longer.text.contains(cand.text.as_str())
+                && sorted_intersection_len(&cand.occs_sorted, &longer.occs_sorted) * 100 >= cand.occs_sorted.len() * 85
+        });
+        if !subsumed_by_longer {
+            kept.push(cand);
+        }
+    }
+
+    for sc in kept {
+        let mut display_occs = sc.occs_sorted;
+        display_occs.sort_by(|&a, &b| {
+            (&strings[a].krate, &strings[a].path, strings[a].line, strings[a].col)
+                .cmp(&(&strings[b].krate, &strings[b].path, strings[b].line, strings[b].col))
+        });
+        let gid = string_group_id(StringDupKind::SharedSubstring, &sc.text);
+        let mut members = Vec::with_capacity(display_occs.len());
+        let mut occ_meta = Vec::with_capacity(display_occs.len());
+        for &oi in &display_occs {
+            let occ = &strings[oi];
+            let m_idx = items.len();
+            items.push(make_aux_item(
+                occ.krate.clone(),
+                occ.path.clone(),
+                ItemKind::StringLit,
+                occ.enclosing_item.clone(),
+                format!("{}::string::{}:{}", occ.path, occ.line, occ.col),
+                occ.line,
+                occ.line,
+                occ.start_byte,
+                occ.end_byte,
+            ));
+            members.push(m_idx);
+            occ_meta.push((occ.col, occ.enclosing_item.clone(), occ.is_const_or_static, occ.text.clone()));
+        }
+        let removable_lines = members.len().saturating_sub(1);
+        out_groups.push(DupGroup {
+            group_id: gid,
+            tier: DupTier::String,
+            members,
+            pairs: Vec::new(),
+            crates: sc.crates,
+            score: 0.95,
+            removable_lines,
+            block: None,
+            meta: Some(GroupMeta::String(StringGroupInfo {
+                kind: StringDupKind::SharedSubstring,
+                text: sc.text,
+                distinct_files: sc.distinct_files,
+                distinct_literals: sc.distinct_literals,
+                impact: sc.impact,
+                occ_meta,
+            })),
+        });
+    }
+}
+
+/// Parse a Rust integer literal token (stripping underscores and type suffixes).
+fn parse_rust_int(tok: &str) -> Option<u128> {
+    let mut s = tok;
+    for suf in ["usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"] {
+        if let Some(stripped) = s.strip_suffix(suf) {
+            s = stripped;
+            break;
+        }
+    }
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u128::from_str_radix(hex, 16).ok()
+    } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+        u128::from_str_radix(oct, 8).ok()
+    } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        u128::from_str_radix(bin, 2).ok()
+    } else {
+        clean.parse::<u128>().ok()
+    }
+}
+
+/// True when a `const`/`static` RHS is a trivial scalar or sentinel that should not be flagged as duplicate.
+fn is_trivial_const_rhs(rhs: &[String]) -> bool {
+    if rhs.is_empty() {
+        return true;
+    }
+    if rhs.len() == 1 {
+        let t = rhs[0].as_str();
+        if matches!(t, "true" | "false" | "None" | "\"\"" | "b\"\"" | "c\"\"" | "0.0" | "1.0" | "2.0" | "0.0f32" | "0.0f64" | "1.0f32" | "1.0f64") {
+            return true;
+        }
+        // Single char / byte char literal.
+        if t.starts_with('\'') || t.starts_with("b'") {
+            return true;
+        }
+        // Small integer (< 1024).
+        if let Some(v) = parse_rust_int(t) {
+            return v < 1024;
+        }
+        // Short string literal (< 4 chars inside quotes), but keep 4+ byte magic byte-strings like b"BZR1".
+        if t.starts_with('"') && t.ends_with('"') && t.len() < 6 {
+            return true;
+        }
+        if (t.starts_with("b\"") || t.starts_with("c\"")) && t.ends_with('"') && t.len() < 7 {
+            return true;
+        }
+        // Bare single identifier alias (`const FOO: u32 = BAR;`).
+        if t.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') && !t.contains('"') {
+            return true;
+        }
+        return false;
+    }
+    // Two tokens: `-N` for small N, `()`, `[]`
+    if rhs.len() == 2 {
+        let (a, b) = (rhs[0].as_str(), rhs[1].as_str());
+        if (a == "(" && b == ")") || (a == "[" && b == "]") {
+            return true;
+        }
+        if a == "-" {
+            if let Some(v) = parse_rust_int(b) {
+                return v < 1024;
+            }
+            if matches!(b, "0.0" | "1.0" | "2.0" | "1.0f32" | "1.0f64") {
+                return true;
+            }
+        }
+    }
+    // `&[]`, `Some(0)`, `Some(1)`, `Some(true)`, `Some(false)`, `Some("")`
+    if rhs.len() == 3 && rhs[0] == "&" && rhs[1] == "[" && rhs[2] == "]" {
+        return true;
+    }
+    if rhs.len() == 4 && rhs[0] == "Some" && rhs[1] == "(" && rhs[3] == ")" {
+        return is_trivial_const_rhs(&rhs[2..3]);
+    }
+    // Standard primitive sentinels like `u32::MAX`, `usize::MAX`, `i64::MIN`, `Self::DEFAULT`
+    if rhs.len() == 4
+        && rhs[1] == ":"
+        && rhs[2] == ":"
+        && matches!(rhs[3].as_str(), "MAX" | "MIN" | "BITS" | "ZERO" | "ONE" | "DEFAULT" | "EMPTY")
+    {
+        return true;
+    }
+    false
+}
+
+/// Detect duplicated non-trivial `const`/`static` values across files/crates AND same-name constant drift across crates.
+fn detect_consts(consts: &[RawConst], items: &mut Vec<Item>, out_groups: &mut Vec<DupGroup>) {
+    if consts.len() < 2 {
+        return;
+    }
+
+    // Class 1: Identical normalized non-trivial RHS across >= 2 distinct files.
+    let mut by_val: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    for (idx, c) in consts.iter().enumerate() {
+        by_val.entry(c.rhs_hash).or_default().push(idx);
+    }
+    for (rhs_hash, mut idxs) in by_val {
+        if idxs.len() < 2 || is_trivial_const_rhs(&consts[idxs[0]].rhs_tokens) {
+            continue;
+        }
+        let files: BTreeSet<&str> = idxs.iter().map(|&i| consts[i].path.as_str()).collect();
+        if files.len() < 2 {
+            continue;
+        }
+        idxs.sort_by(|&a, &b| {
+            (&consts[a].krate, &consts[a].path, consts[a].start_line)
+                .cmp(&(&consts[b].krate, &consts[b].path, consts[b].start_line))
+        });
+        let crates: Vec<String> = idxs
+            .iter()
+            .map(|&i| consts[i].krate.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let label = consts[idxs[0]].rhs_preview.clone();
+        let gid = format!("const:{}", hex_short(&rhs_hash, 6));
+        let mut members = Vec::with_capacity(idxs.len());
+        let mut rhs_previews = Vec::with_capacity(idxs.len());
+        let mut total_lines = 0usize;
+        let mut max_lines = 0usize;
+        for &ci in &idxs {
+            let c = &consts[ci];
+            let ln = c.end_line.saturating_sub(c.start_line) + 1;
+            total_lines += ln;
+            max_lines = max_lines.max(ln);
+            let m_idx = items.len();
+            items.push(make_aux_item(
+                c.krate.clone(),
+                c.path.clone(),
+                if c.is_static { ItemKind::Static } else { ItemKind::Const },
+                c.qualified_name.clone(),
+                c.canonical_id.clone(),
+                c.start_line,
+                c.end_line,
+                c.start_byte,
+                c.end_byte,
+            ));
+            members.push(m_idx);
+            rhs_previews.push(c.rhs_preview.clone());
+        }
+        let removable_lines = total_lines.saturating_sub(max_lines).max(members.len().saturating_sub(1));
+        out_groups.push(DupGroup {
+            group_id: gid,
+            tier: DupTier::Const,
+            members,
+            pairs: Vec::new(),
+            crates,
+            score: 1.0,
+            removable_lines,
+            block: None,
+            meta: Some(GroupMeta::Const(ConstGroupInfo {
+                kind: ConstDupKind::DuplicateValue,
+                label,
+                rhs_previews,
+            })),
+        });
+    }
+
+    // Class 2: Same non-generic `const`/`static` name across >= 2 crates with diverged values (constant drift).
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, c) in consts.iter().enumerate() {
+        if c.leaf_name.len() >= 6 && !GENERIC_CONST_NAMES.contains(&c.leaf_name.as_str()) {
+            by_name.entry(c.leaf_name.as_str()).or_default().push(idx);
+        }
+    }
+    for (name, mut idxs) in by_name {
+        let crates: BTreeSet<&str> = idxs.iter().map(|&i| consts[i].krate.as_str()).collect();
+        if crates.len() < 2 {
+            continue;
+        }
+        let distinct_vals: BTreeSet<[u8; 32]> = idxs.iter().map(|&i| consts[i].rhs_hash).collect();
+        if distinct_vals.len() < 2 {
+            continue;
+        }
+        idxs.sort_by(|&a, &b| {
+            (&consts[a].krate, &consts[a].path, consts[a].start_line)
+                .cmp(&(&consts[b].krate, &consts[b].path, consts[b].start_line))
+        });
+        let mut h = Sha256::new();
+        h.update(b"blaze-dups/const-drift/1\0");
+        h.update(name.as_bytes());
+        let gid = format!("const:{}", hex_short(&h.finish(), 6));
+        let mut members = Vec::with_capacity(idxs.len());
+        let mut rhs_previews = Vec::with_capacity(idxs.len());
+        for &ci in &idxs {
+            let c = &consts[ci];
+            let m_idx = items.len();
+            items.push(make_aux_item(
+                c.krate.clone(),
+                c.path.clone(),
+                if c.is_static { ItemKind::Static } else { ItemKind::Const },
+                c.qualified_name.clone(),
+                c.canonical_id.clone(),
+                c.start_line,
+                c.end_line,
+                c.start_byte,
+                c.end_byte,
+            ));
+            members.push(m_idx);
+            rhs_previews.push(c.rhs_preview.clone());
+        }
+        let removable_lines = members.len().saturating_sub(1);
+        out_groups.push(DupGroup {
+            group_id: gid,
+            tier: DupTier::Const,
+            members,
+            pairs: Vec::new(),
+            crates: crates.into_iter().map(str::to_owned).collect(),
+            score: 0.90,
+            removable_lines,
+            block: None,
+            meta: Some(GroupMeta::Const(ConstGroupInfo {
+                kind: ConstDupKind::NameDrift,
+                label: name.to_owned(),
+                rhs_previews,
+            })),
+        });
+    }
+}
+
+/// Detect duplicated `struct`/`enum` type definitions (exact or >= `type_threshold` field/variant overlap).
+fn detect_types(args: &Args, types: &[RawType], items: &mut Vec<Item>, out_groups: &mut Vec<DupGroup>) {
+    if types.len() < 2 {
+        return;
+    }
+    let min_fields = args.type_min_fields.max(1);
+    let thresh = args.type_threshold;
+
+    let mut by_kind: BTreeMap<ItemKind, Vec<usize>> = BTreeMap::new();
+    for (idx, t) in types.iter().enumerate() {
+        if t.entries.len() >= min_fields {
+            by_kind.entry(t.kind).or_default().push(idx);
+        }
+    }
+
+    for (kind, indices) in by_kind {
+        if indices.len() < 2 {
+            continue;
+        }
+        // Build inverted index over normalized field/variant entries for O(N) candidate generation.
+        let mut postings: HashMap<&str, Vec<usize>> = HashMap::new();
+        for &ti in &indices {
+            for e in &types[ti].entries {
+                postings.entry(e.as_str()).or_default().push(ti);
+            }
+        }
+        let mut shared_counts: FxMap<(usize, usize), usize> = FxMap::default();
+        for list in postings.values() {
+            if list.len() < 2 || list.len() > 64 {
+                continue;
+            }
+            for x in 0..list.len() {
+                for y in x + 1..list.len() {
+                    let (a, b) = if list[x] < list[y] { (list[x], list[y]) } else { (list[y], list[x]) };
+                    *shared_counts.entry((a, b)).or_insert(0) += 1;
+                }
+            }
+        }
+        // Also ensure exact shape hashes with > 64 common fields are never missed.
+        let mut by_shape: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+        for &ti in &indices {
+            by_shape.entry(types[ti].shape_hash).or_default().push(ti);
+        }
+        for list in by_shape.into_values() {
+            if list.len() >= 2 {
+                for x in 0..list.len() {
+                    for y in x + 1..list.len() {
+                        let (a, b) = if list[x] < list[y] { (list[x], list[y]) } else { (list[y], list[x]) };
+                        shared_counts.entry((a, b)).or_insert_with(|| types[a].entries.len());
+                    }
+                }
+            }
+        }
+
+        let mut edges: Vec<(usize, usize, f64, bool)> = Vec::new();
+        for ((a, b), inter) in shared_counts {
+            let ta = &types[a];
+            let tb = &types[b];
+            if ta.path == tb.path && ta.start_line <= tb.end_line && tb.start_line <= ta.end_line {
+                continue;
+            }
+            let exact = ta.shape_hash == tb.shape_hash;
+            if exact {
+                edges.push((a, b, 1.0, true));
+                continue;
+            }
+            if inter < min_fields {
+                continue;
+            }
+            let union = ta.entries.len() + tb.entries.len() - inter;
+            let jaccard = if union == 0 { 0.0 } else { inter as f64 / union as f64 };
+            if jaccard >= thresh {
+                edges.push((a, b, jaccard, false));
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        edges.sort_by(|x, y| {
+            y.3.cmp(&x.3)
+                .then_with(|| y.2.total_cmp(&x.2))
+                .then_with(|| (x.0, x.1).cmp(&(y.0, y.1)))
+        });
+
+        let edge_set: HashSet<(usize, usize)> = edges.iter().map(|&(a, b, _, _)| (a, b)).collect();
+        let mut uf = UnionFind::new(types.len());
+        let mut comp_members: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(a, b, _, is_exact) in &edges {
+            let ra = uf.find(a);
+            let rb = uf.find(b);
+            if ra == rb {
+                continue;
+            }
+            let ma = comp_members.get(&ra).map_or(&[][..], Vec::as_slice);
+            let mb = comp_members.get(&rb).map_or(&[][..], Vec::as_slice);
+            let la = ma.len().max(1);
+            let lb = mb.len().max(1);
+            let allow = if is_exact || (la == 1 && lb == 1) {
+                true
+            } else {
+                let members_a: &[usize] = if ma.is_empty() { core::slice::from_ref(&ra) } else { ma };
+                let members_b: &[usize] = if mb.is_empty() { core::slice::from_ref(&rb) } else { mb };
+                let mut cross = 0usize;
+                for &u in members_a {
+                    for &v in members_b {
+                        let (lo, hi) = if u <= v { (u, v) } else { (v, u) };
+                        if edge_set.contains(&(lo, hi)) {
+                            cross += 1;
+                        }
+                    }
+                }
+                cross * 3 >= la * lb * 2
+            };
+            if allow {
+                let mut va = comp_members.remove(&ra).unwrap_or_else(|| vec![ra]);
+                let vb = comp_members.remove(&rb).unwrap_or_else(|| vec![rb]);
+                va.extend(vb);
+                uf.union(ra, rb);
+                let nr = uf.find(ra);
+                comp_members.insert(nr, va);
+            }
+        }
+
+        let mut comp_edges: BTreeMap<usize, Vec<(usize, usize, f64)>> = BTreeMap::new();
+        for &(a, b, score, _) in &edges {
+            let ra = uf.find(a);
+            if ra == uf.find(b) {
+                comp_edges.entry(ra).or_default().push((a, b, score));
+            }
+        }
+
+        for gedges in comp_edges.into_values() {
+            let mut mset = BTreeSet::new();
+            for &(a, b, _) in &gedges {
+                mset.insert(a);
+                mset.insert(b);
+            }
+            let mut t_idxs: Vec<usize> = mset.into_iter().collect();
+            t_idxs.sort_by(|&a, &b| {
+                (&types[a].krate, &types[a].path, types[a].start_line)
+                    .cmp(&(&types[b].krate, &types[b].path, types[b].start_line))
+            });
+            let crates: Vec<String> = t_idxs
+                .iter()
+                .map(|&i| types[i].krate.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let member_ids: Vec<&str> = t_idxs.iter().map(|&i| types[i].canonical_id.as_str()).collect();
+            let gid = format!("type:{}", group_id_for(&member_ids, Some("type")));
+            let score = gedges.iter().map(|e| e.2).sum::<f64>() / gedges.len() as f64;
+
+            // Compute shared intersection & union of normalized fields/variants across the cluster.
+            let mut shared: BTreeSet<&str> = types[t_idxs[0]].entries.iter().map(String::as_str).collect();
+            let mut union_set: BTreeSet<&str> = shared.clone();
+            for &ti in &t_idxs[1..] {
+                let cur: BTreeSet<&str> = types[ti].entries.iter().map(String::as_str).collect();
+                shared.retain(|e| cur.contains(e));
+                union_set.extend(cur);
+            }
+
+            let mut members = Vec::with_capacity(t_idxs.len());
+            let mut total_lines = 0usize;
+            let mut max_lines = 0usize;
+            for &ti in &t_idxs {
+                let t = &types[ti];
+                let ln = t.end_line.saturating_sub(t.start_line) + 1;
+                total_lines += ln;
+                max_lines = max_lines.max(ln);
+                let m_idx = items.len();
+                items.push(make_aux_item(
+                    t.krate.clone(),
+                    t.path.clone(),
+                    t.kind,
+                    t.name.clone(),
+                    t.canonical_id.clone(),
+                    t.start_line,
+                    t.end_line,
+                    t.start_byte,
+                    t.end_byte,
+                ));
+                members.push(m_idx);
+            }
+            let removable_lines = total_lines.saturating_sub(max_lines).max(1);
+            out_groups.push(DupGroup {
+                group_id: gid,
+                tier: DupTier::Type,
+                members,
+                pairs: Vec::new(),
+                crates,
+                score,
+                removable_lines,
+                block: None,
+                meta: Some(GroupMeta::Type(TypeGroupInfo {
+                    kind,
+                    shared_entries: shared.into_iter().map(str::to_owned).collect(),
+                    total_union: union_set.len(),
+                })),
+            });
+        }
+    }
+}
+
+/// Cluster active pairs and merge pre-clustered `string`/`const`/`type` groups into ranked `DupGroup`s.
 /// Exact/alpha pairs always form equivalence classes; near/semantic edges merge two clusters
 /// only when at least 67% of all cross-cluster pairs exist in the edge set (anti-snowball).
-fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &HashMap<String, Dismissal>) -> Vec<DupGroup> {
+fn build_groups(
+    args: &Args,
+    items: &[Item],
+    pairs: &[MatchPair],
+    extra_groups: Vec<DupGroup>,
+    dismissed: &HashMap<String, Dismissal>,
+) -> Vec<DupGroup> {
     let mut item_pairs: Vec<MatchPair> = Vec::new();
     let mut block_pairs: Vec<MatchPair> = Vec::new();
 
@@ -2356,6 +4397,7 @@ fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &Ha
                 score: p.score,
                 removable_lines,
                 block: None,
+                meta: None,
             });
         }
     }
@@ -2394,6 +4436,7 @@ fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &Ha
             score,
             removable_lines,
             block: None,
+            meta: None,
         });
     }
 
@@ -2419,7 +4462,16 @@ fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &Ha
             score: p.score,
             removable_lines,
             block: Some(blk.clone()),
+            meta: None,
         });
+    }
+
+    // Merge pre-clustered `string`, `const`, and `type` groups (honoring group-level dismissals).
+    for g in extra_groups {
+        if !args.include_dismissed && dismissed.contains_key(&g.group_id) {
+            continue;
+        }
+        groups.push(g);
     }
 
     // Apply crate & cross-crate filters.
@@ -2435,11 +4487,10 @@ fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &Ha
         true
     });
 
-    // Rank: highest impact (`removable_lines * score`), then cross-crate, then deterministic group_id.
+    // Rank: highest impact, then cross-crate, then tier, then deterministic group_id.
     groups.sort_by(|a, b| {
-        let ia = (a.removable_lines as f64 * a.score * 1000.0) as u64;
-        let ib = (b.removable_lines as f64 * b.score * 1000.0) as u64;
-        ib.cmp(&ia)
+        b.sort_weight()
+            .cmp(&a.sort_weight())
             .then_with(|| (b.crates.len() >= 2).cmp(&(a.crates.len() >= 2)))
             .then_with(|| a.tier.cmp(&b.tier))
             .then_with(|| a.group_id.cmp(&b.group_id))
@@ -2593,6 +4644,73 @@ fn line_diff(a: &[(usize, String)], b: &[(usize, String)]) -> Vec<String> {
     out
 }
 
+/// Escape control characters in a string literal preview so terminal tables stay single-line.
+fn escape_preview(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render `literal` with the first occurrence of `needle` highlighted as `[[...]]`, capped cleanly.
+fn highlight_substring(literal: &str, needle: &str, max_len: usize) -> String {
+    let rendered = if let Some(pos) = literal.find(needle) {
+        let before = escape_preview(&literal[..pos]);
+        let hit = escape_preview(&literal[pos..pos + needle.len()]);
+        let after = escape_preview(&literal[pos + needle.len()..]);
+        format!("{before}[[{hit}]]{after}")
+    } else {
+        escape_preview(literal)
+    };
+    if rendered.len() > max_len {
+        let mut cut = max_len.saturating_sub(3);
+        while cut > 0 && !rendered.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &rendered[..cut])
+    } else {
+        rendered
+    }
+}
+
+fn refactor_hint(group: &DupGroup) -> &'static str {
+    match &group.meta {
+        Some(GroupMeta::String(info)) => match info.kind {
+            StringDupKind::SharedSubstring => {
+                "extract one shared `pub const` root (e.g. in `crates/blaze-paths` or a shared leaf crate) and register its home in `tools/homes.txt`"
+            }
+            StringDupKind::ExactLiteral => {
+                "extract one shared `pub const` in a leaf crate and reference it from every caller (or register in `tools/homes.txt`)"
+            }
+        },
+        Some(GroupMeta::Const(info)) => match info.kind {
+            ConstDupKind::DuplicateValue => {
+                "extract one shared `pub const` into a leaf crate and delete the duplicated definitions"
+            }
+            ConstDupKind::NameDrift => {
+                "audit whether these crates meant the same constant — unify into one shared `pub const` or rename to make distinct semantics explicit"
+            }
+        },
+        Some(GroupMeta::Type(_)) => {
+            "unify into one canonical `struct`/`enum` in a shared leaf crate (Rule 30: one-concept-one-home) and delete the duplicate"
+        }
+        None => match group.tier {
+            DupTier::Block => "extract the repeated block into a single shared helper function and call it from both sites",
+            _ => "extract one shared helper in a leaf crate and delete the duplicate copy",
+        },
+    }
+}
+
 fn print_group_detail(group: &DupGroup, items: &[Item], sources: &HashMap<String, String>, total_groups: usize, total_lines: usize, dismissed_count: usize) {
     let scope = if group.crates.len() >= 2 { "cross-crate" } else { "same-crate" };
     println!(
@@ -2604,80 +4722,206 @@ fn print_group_detail(group: &DupGroup, items: &[Item], sources: &HashMap<String
         group.removable_lines,
         group.members.len(),
     );
-    println!("Progress: {total_groups} unreviewed groups (~{total_lines} removable lines) | {dismissed_count} dismissed pairs");
+    println!("Progress: {total_groups} unreviewed groups (~{total_lines} removable lines) | {dismissed_count} dismissed");
     println!();
-    println!("Members:");
-    for (idx, &m) in group.members.iter().enumerate() {
-        let it = &items[m];
-        let (sl, el) = match (&group.block, idx) {
-            (Some(b), 0) => (b.a_start_line, b.a_end_line),
-            (Some(b), 1) => (b.b_start_line, b.b_end_line),
-            _ => (it.start_line, it.end_line),
-        };
-        println!(
-            "  [{idx}] {}:{}..{} ({} lines)  {}  [crate: {}]",
-            it.path,
-            sl,
-            el,
-            el.saturating_sub(sl) + 1,
-            it.name,
-            it.krate,
-        );
-    }
-    if group.pairs.len() > 1 {
-        println!();
-        println!("Pairs (dismiss a single pair id to split out a false positive without hiding the rest):");
-        let pos_of = |item_idx: usize| group.members.iter().position(|&m| m == item_idx);
-        let mut sorted_pairs = group.pairs.clone();
-        sorted_pairs.sort_by(|x, y| y.score.total_cmp(&x.score).then_with(|| x.pair_id.cmp(&y.pair_id)));
-        for p in sorted_pairs.iter().take(12) {
-            if let (Some(ia), Some(ib)) = (pos_of(p.a), pos_of(p.b)) {
+
+    match &group.meta {
+        Some(GroupMeta::String(info)) => {
+            let label = match info.kind {
+                StringDupKind::ExactLiteral => "Exact repeated string literal",
+                StringDupKind::SharedSubstring => "Maximal shared structural substring",
+            };
+            println!(
+                "{label}: \"{}\" ({} bytes | {} occurrences across {} files, {} crates, {} distinct literals | impact {})",
+                escape_preview(&info.text),
+                info.text.len(),
+                group.members.len(),
+                info.distinct_files,
+                group.crates.len(),
+                info.distinct_literals,
+                info.impact,
+            );
+            println!();
+            println!("Occurrences:");
+            for (idx, (&m, (col, enc, is_const, full))) in group.members.iter().zip(info.occ_meta.iter()).enumerate().take(40) {
+                let it = &items[m];
+                let tag = if *is_const { "const" } else { "expr " };
+                let shown = highlight_substring(full, &info.text, 96);
                 println!(
-                    "  pair {}  [{ia}] <-> [{ib}]  {:<6} score={:.3}  ident={:.3}",
-                    p.pair_id,
-                    p.tier.as_str(),
-                    p.score,
-                    p.ident_sim
+                    "  [{idx:>2}] {}:{}:{}  [{}]  ({tag}) {}  \"{shown}\"",
+                    it.path, it.start_line, col, it.krate, enc,
                 );
             }
+            if group.members.len() > 40 {
+                println!("  ... ({} more occurrences)", group.members.len() - 40);
+            }
         }
-        if sorted_pairs.len() > 12 {
-            println!("  ... ({} more pairs)", sorted_pairs.len() - 12);
+        Some(GroupMeta::Const(info)) => {
+            match info.kind {
+                ConstDupKind::DuplicateValue => {
+                    println!("Duplicate non-trivial constant value: {}", info.label);
+                }
+                ConstDupKind::NameDrift => {
+                    println!("Cross-crate constant name drift on `{}` (diverged values across {} crates):", info.label, group.crates.len());
+                }
+            }
+            println!();
+            println!("Definitions:");
+            for (idx, (&m, rhs)) in group.members.iter().zip(info.rhs_previews.iter()).enumerate() {
+                let it = &items[m];
+                println!(
+                    "  [{idx}] {}:{}-{}  [{}]  {} {} = {}",
+                    it.path,
+                    it.start_line,
+                    it.end_line,
+                    it.krate,
+                    it.kind.as_str(),
+                    it.name,
+                    rhs,
+                );
+            }
+            if group.members.len() >= 2 {
+                println!();
+                let (a, b) = (group.members[0], group.members[1]);
+                let la = snippet_lines(sources, &items[a].path, items[a].start_line, items[a].end_line);
+                let lb = snippet_lines(sources, &items[b].path, items[b].start_line, items[b].end_line);
+                println!("--- [0] {}:{}..{} ({}) ---", items[a].path, items[a].start_line, items[a].end_line, items[a].name);
+                for (ln, line) in la.iter().take(25) {
+                    println!("{ln:>5} | {line}");
+                }
+                println!("+++ [1] {}:{}..{} ({}) +++", items[b].path, items[b].start_line, items[b].end_line, items[b].name);
+                for (ln, line) in lb.iter().take(25) {
+                    println!("{ln:>5} | {line}");
+                }
+            }
+        }
+        Some(GroupMeta::Type(info)) => {
+            println!(
+                "Duplicated `{}` definition ({}/{} shared normalized fields/variants):",
+                info.kind.as_str(),
+                info.shared_entries.len(),
+                info.total_union,
+            );
+            println!("Shared shape: {}", info.shared_entries.iter().take(12).cloned().collect::<Vec<_>>().join(", "));
+            if info.shared_entries.len() > 12 {
+                println!("  ... (+{} more shared entries)", info.shared_entries.len() - 12);
+            }
+            println!();
+            println!("Members:");
+            for (idx, &m) in group.members.iter().enumerate() {
+                let it = &items[m];
+                println!(
+                    "  [{idx}] {}:{}..{} ({} lines)  {} {}  [crate: {}]",
+                    it.path,
+                    it.start_line,
+                    it.end_line,
+                    it.lines(),
+                    it.kind.as_str(),
+                    it.name,
+                    it.krate,
+                );
+            }
+            if group.members.len() >= 2 {
+                println!();
+                let (a, b) = (group.members[0], group.members[1]);
+                let la = snippet_lines(sources, &items[a].path, items[a].start_line, items[a].end_line);
+                let lb = snippet_lines(sources, &items[b].path, items[b].start_line, items[b].end_line);
+                println!("--- [0] {}:{}..{} ({}) ---", items[a].path, items[a].start_line, items[a].end_line, items[a].name);
+                for (ln, line) in la.iter().take(60) {
+                    println!("{ln:>5} | {line}");
+                }
+                println!();
+                println!("+++ [1] {}:{}..{} ({}) +++", items[b].path, items[b].start_line, items[b].end_line, items[b].name);
+                let diff = line_diff(&la, &lb);
+                let changed = diff.iter().filter(|l| l.starts_with('-') || l.starts_with('+')).count();
+                if changed == 0 {
+                    println!("  (byte-identical trimmed lines)");
+                } else {
+                    for line in diff.iter().take(80) {
+                        println!("{line}");
+                    }
+                    if diff.len() > 80 {
+                        println!("  ... ({} more diff lines)", diff.len() - 80);
+                    }
+                }
+            }
+        }
+        None => {
+            println!("Members:");
+            for (idx, &m) in group.members.iter().enumerate() {
+                let it = &items[m];
+                let (sl, el) = match (&group.block, idx) {
+                    (Some(b), 0) => (b.a_start_line, b.a_end_line),
+                    (Some(b), 1) => (b.b_start_line, b.b_end_line),
+                    _ => (it.start_line, it.end_line),
+                };
+                println!(
+                    "  [{idx}] {}:{}..{} ({} lines)  {}  [crate: {}]",
+                    it.path,
+                    sl,
+                    el,
+                    el.saturating_sub(sl) + 1,
+                    it.name,
+                    it.krate,
+                );
+            }
+            if group.pairs.len() > 1 {
+                println!();
+                println!("Pairs (dismiss a single pair id to split out a false positive without hiding the rest):");
+                let pos_of = |item_idx: usize| group.members.iter().position(|&m| m == item_idx);
+                let mut sorted_pairs = group.pairs.clone();
+                sorted_pairs.sort_by(|x, y| y.score.total_cmp(&x.score).then_with(|| x.pair_id.cmp(&y.pair_id)));
+                for p in sorted_pairs.iter().take(12) {
+                    if let (Some(ia), Some(ib)) = (pos_of(p.a), pos_of(p.b)) {
+                        println!(
+                            "  pair {}  [{ia}] <-> [{ib}]  {:<6} score={:.3}  ident={:.3}",
+                            p.pair_id,
+                            p.tier.as_str(),
+                            p.score,
+                            p.ident_sim
+                        );
+                    }
+                }
+                if sorted_pairs.len() > 12 {
+                    println!("  ... ({} more pairs)", sorted_pairs.len() - 12);
+                }
+            }
+            println!();
+            if group.members.len() >= 2 {
+                let (a, b) = (group.members[0], group.members[1]);
+                let (a_s, a_e, b_s, b_e) = if let Some(ref blk) = group.block {
+                    (blk.a_start_line, blk.a_end_line, blk.b_start_line, blk.b_end_line)
+                } else {
+                    (items[a].start_line, items[a].end_line, items[b].start_line, items[b].end_line)
+                };
+                let la = snippet_lines(sources, &items[a].path, a_s, a_e);
+                let lb = snippet_lines(sources, &items[b].path, b_s, b_e);
+                println!("--- [0] {}:{}..{} ({}) ---", items[a].path, a_s, a_e, items[a].name);
+                for (ln, line) in la.iter().take(60) {
+                    println!("{ln:>5} | {line}");
+                }
+                if la.len() > 60 {
+                    println!("  ... ({} more lines)", la.len() - 60);
+                }
+                println!();
+                println!("+++ [1] {}:{}..{} ({}) +++", items[b].path, b_s, b_e, items[b].name);
+                let diff = line_diff(&la, &lb);
+                let changed = diff.iter().filter(|l| l.starts_with('-') || l.starts_with('+')).count();
+                if changed == 0 {
+                    println!("  (byte-identical trimmed lines)");
+                } else {
+                    for line in diff.iter().take(80) {
+                        println!("{line}");
+                    }
+                    if diff.len() > 80 {
+                        println!("  ... ({} more diff lines)", diff.len() - 80);
+                    }
+                }
+            }
         }
     }
     println!();
-    if group.members.len() >= 2 {
-        let (a, b) = (group.members[0], group.members[1]);
-        let (a_s, a_e, b_s, b_e) = if let Some(ref blk) = group.block {
-            (blk.a_start_line, blk.a_end_line, blk.b_start_line, blk.b_end_line)
-        } else {
-            (items[a].start_line, items[a].end_line, items[b].start_line, items[b].end_line)
-        };
-        let la = snippet_lines(sources, &items[a].path, a_s, a_e);
-        let lb = snippet_lines(sources, &items[b].path, b_s, b_e);
-        println!("--- [0] {}:{}..{} ({}) ---", items[a].path, a_s, a_e, items[a].name);
-        for (ln, line) in la.iter().take(60) {
-            println!("{ln:>5} | {line}");
-        }
-        if la.len() > 60 {
-            println!("  ... ({} more lines)", la.len() - 60);
-        }
-        println!();
-        println!("+++ [1] {}:{}..{} ({}) +++", items[b].path, b_s, b_e, items[b].name);
-        let diff = line_diff(&la, &lb);
-        let changed = diff.iter().filter(|l| l.starts_with('-') || l.starts_with('+')).count();
-        if changed == 0 {
-            println!("  (byte-identical trimmed lines)");
-        } else {
-            for line in diff.iter().take(80) {
-                println!("{line}");
-            }
-            if diff.len() > 80 {
-                println!("  ... ({} more diff lines)", diff.len() - 80);
-            }
-        }
-    }
-    println!();
+    println!("Refactor hint: {}", refactor_hint(group));
     println!("If NOT a duplicate, dismiss it:");
     println!(
         "  blaze run -q -p scripts --bin dups -- '{{\"command\": \"dismiss\", \"id\": \"{}\", \"reason\": \"<why these are distinct>\"}}'",
@@ -2724,8 +4968,25 @@ fn print_scan_table(args: &Args, items: &[Item], groups: &[DupGroup], dismissed_
     let limit = if args.top == 0 { groups.len() } else { args.top.min(groups.len()) };
     for (rank, g) in groups.iter().take(limit).enumerate() {
         let scope = if g.crates.len() >= 2 { format!("{} crates", g.crates.len()) } else { g.crates[0].clone() };
+        let extra = match &g.meta {
+            Some(GroupMeta::String(info)) => {
+                let tag = match info.kind {
+                    StringDupKind::ExactLiteral => "literal",
+                    StringDupKind::SharedSubstring => "shared",
+                };
+                format!("  {tag} \"{}\" (impact={})", escape_preview(&info.text), info.impact)
+            }
+            Some(GroupMeta::Const(info)) => match info.kind {
+                ConstDupKind::DuplicateValue => format!("  val={}", info.label),
+                ConstDupKind::NameDrift => format!("  drift `{}`", info.label),
+            },
+            Some(GroupMeta::Type(info)) => {
+                format!("  {} ({}/{} fields)", info.kind.as_str(), info.shared_entries.len(), info.total_union)
+            }
+            None => String::new(),
+        };
         println!(
-            "{:>3}. [{}] {:<6} score={:.3}  ~{:>4} lines  {:>2} copies  ({})",
+            "{:>3}. [{}] {:<6} score={:.3}  ~{:>4} lines  {:>2} copies  ({}){}",
             rank + 1,
             g.group_id,
             g.tier.as_str(),
@@ -2733,15 +4994,39 @@ fn print_scan_table(args: &Args, items: &[Item], groups: &[DupGroup], dismissed_
             g.removable_lines,
             g.members.len(),
             scope,
+            extra,
         );
-        for (mi, &m) in g.members.iter().take(4).enumerate() {
-            let it = &items[m];
-            let (sl, el) = match (&g.block, mi) {
-                (Some(b), 0) => (b.a_start_line, b.a_end_line),
-                (Some(b), 1) => (b.b_start_line, b.b_end_line),
-                _ => (it.start_line, it.end_line),
-            };
-            println!("       {}:{}-{}  {}", it.path, sl, el, it.name);
+        match &g.meta {
+            Some(GroupMeta::String(info)) => {
+                for (&m, (col, enc, _, full)) in g.members.iter().zip(info.occ_meta.iter()).take(4) {
+                    let it = &items[m];
+                    println!(
+                        "       {}:{}:{}  {}  \"{}\"",
+                        it.path,
+                        it.start_line,
+                        col,
+                        enc,
+                        highlight_substring(full, &info.text, 72)
+                    );
+                }
+            }
+            Some(GroupMeta::Const(info)) => {
+                for (&m, rhs) in g.members.iter().zip(info.rhs_previews.iter()).take(4) {
+                    let it = &items[m];
+                    println!("       {}:{}  {} {} = {}", it.path, it.start_line, it.kind.as_str(), it.name, rhs);
+                }
+            }
+            _ => {
+                for (mi, &m) in g.members.iter().take(4).enumerate() {
+                    let it = &items[m];
+                    let (sl, el) = match (&g.block, mi) {
+                        (Some(b), 0) => (b.a_start_line, b.a_end_line),
+                        (Some(b), 1) => (b.b_start_line, b.b_end_line),
+                        _ => (it.start_line, it.end_line),
+                    };
+                    println!("       {}:{}-{}  {}", it.path, sl, el, it.name);
+                }
+            }
         }
         if g.members.len() > 4 {
             println!("       ... and {} more", g.members.len() - 4);
@@ -2751,6 +5036,204 @@ fn print_scan_table(args: &Args, items: &[Item], groups: &[DupGroup], dismissed_
         println!();
         println!("... showing top {limit} of {} groups (pass `\"top\": 0` for all, or `\"command\": \"next\"` to triage #1)", groups.len());
     }
+}
+
+/// Format the hill-climbing burndown dashboard (`summary` / `hillclimb`).
+fn format_summary_dashboard(out: &PipelineOut) -> String {
+    let mut s = String::new();
+    let groups = &out.groups;
+    let total_removable: usize = groups.iter().map(|g| g.removable_lines).sum();
+    let cross_total = groups.iter().filter(|g| g.crates.len() >= 2).count();
+    let same_total = groups.len().saturating_sub(cross_total);
+    let _ = writeln!(
+        s,
+        "dups summary ({} ms): {} files | {} fns/macros | {} consts | {} types | {} strings",
+        out.elapsed_ms,
+        out.scanned_counts.files,
+        out.scanned_counts.code_items,
+        out.scanned_counts.consts,
+        out.scanned_counts.types,
+        out.scanned_counts.strings,
+    );
+    let _ = writeln!(
+        s,
+        "Unreviewed: {} groups ({} cross-crate, {} same-crate) | ~{} removable lines | {} dismissed",
+        groups.len(),
+        cross_total,
+        same_total,
+        total_removable,
+        out.dismissed.len(),
+    );
+    let _ = writeln!(s);
+    let _ = writeln!(s, "By tier:");
+    let _ = writeln!(s, "  {:<10} {:>7} {:>7} {:>7} {:>8} {:>10}", "tier", "groups", "cross", "same", "sites", "lines/imp");
+    let tiers = [
+        DupTier::Exact,
+        DupTier::Alpha,
+        DupTier::Near,
+        DupTier::Block,
+        DupTier::Const,
+        DupTier::String,
+        DupTier::Type,
+        DupTier::Semantic,
+    ];
+    for tier in tiers {
+        let mut g_cnt = 0usize;
+        let mut cross = 0usize;
+        let mut sites = 0usize;
+        let mut metric = 0usize;
+        for g in groups {
+            if g.tier == tier {
+                g_cnt += 1;
+                if g.crates.len() >= 2 {
+                    cross += 1;
+                }
+                sites += g.members.len();
+                metric += match &g.meta {
+                    Some(GroupMeta::String(info)) => info.impact,
+                    _ => g.removable_lines,
+                };
+            }
+        }
+        if g_cnt > 0 || tier != DupTier::Semantic {
+            let _ = writeln!(
+                s,
+                "  {:<10} {:>7} {:>7} {:>7} {:>8} {:>10}",
+                tier.as_str(),
+                g_cnt,
+                cross,
+                g_cnt.saturating_sub(cross),
+                sites,
+                metric,
+            );
+        }
+    }
+
+    // Top 10 highest-duplication crates.
+    let mut crate_stats: BTreeMap<&str, (usize, usize, usize, BTreeMap<&str, usize>)> = BTreeMap::new();
+    for g in groups {
+        let share = g.removable_lines / g.crates.len().max(1);
+        let is_cross = usize::from(g.crates.len() >= 2);
+        for c in &g.crates {
+            let entry = crate_stats.entry(c.as_str()).or_insert_with(|| (0, 0, 0, BTreeMap::new()));
+            entry.0 += 1;
+            entry.1 += is_cross;
+            entry.2 += share.max(1);
+            *entry.3.entry(g.tier.as_str()).or_insert(0) += 1;
+        }
+    }
+    if !crate_stats.is_empty() {
+        let mut ranked: Vec<(&str, (usize, usize, usize, BTreeMap<&str, usize>))> = crate_stats.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| b.1.0.cmp(&a.1.0)).then_with(|| a.0.cmp(b.0)));
+        let _ = writeln!(s);
+        let _ = writeln!(s, "Top 10 crates by duplication:");
+        for (idx, (krate, (g_cnt, cross, lines, tiers_map))) in ranked.iter().take(10).enumerate() {
+            let breakdown: Vec<String> = tiers_map.iter().map(|(t, n)| format!("{t}={n}")).collect();
+            let _ = writeln!(
+                s,
+                "  {:>2}. {:<28} {:>4} groups ({:>3} cross)  ~{:>5} lines  [{}]",
+                idx + 1,
+                krate,
+                g_cnt,
+                cross,
+                lines,
+                breakdown.join(", "),
+            );
+        }
+    }
+
+    let _ = writeln!(s);
+    if let Some(first) = groups.first() {
+        let _ = writeln!(
+            s,
+            "Next highest-impact target: [{}] {} ({} copies, ~{} removable lines)",
+            first.group_id,
+            first.tier.as_str(),
+            first.members.len(),
+            first.removable_lines,
+        );
+        let _ = writeln!(s, "Run: blaze run -q -p scripts --bin dups -- '{{\"command\": \"next\"}}'");
+        let _ = writeln!(
+            s,
+            "Or focus one tier: blaze run -q -p scripts --bin dups -- '{{\"command\": \"next\", \"tier\": \"{}\"}}'",
+            first.tier.as_str(),
+        );
+    } else {
+        let _ = writeln!(s, "0 unreviewed duplicates remaining! All clear.");
+    }
+    s
+}
+
+fn summary_json(out: &PipelineOut) -> Value {
+    let groups = &out.groups;
+    let total_removable: usize = groups.iter().map(|g| g.removable_lines).sum();
+    let cross_total = groups.iter().filter(|g| g.crates.len() >= 2).count();
+    let tiers = [
+        DupTier::Exact,
+        DupTier::Alpha,
+        DupTier::Near,
+        DupTier::Block,
+        DupTier::Const,
+        DupTier::String,
+        DupTier::Type,
+        DupTier::Semantic,
+    ];
+    let mut by_tier = json::map();
+    for tier in tiers {
+        let mut g_cnt = 0usize;
+        let mut cross = 0usize;
+        let mut sites = 0usize;
+        let mut metric = 0usize;
+        for g in groups {
+            if g.tier == tier {
+                g_cnt += 1;
+                if g.crates.len() >= 2 {
+                    cross += 1;
+                }
+                sites += g.members.len();
+                metric += match &g.meta {
+                    Some(GroupMeta::String(info)) => info.impact,
+                    _ => g.removable_lines,
+                };
+            }
+        }
+        by_tier.put(
+            tier.as_str(),
+            json!({
+                "groups": g_cnt,
+                "cross_crate": cross,
+                "same_crate": g_cnt.saturating_sub(cross),
+                "sites": sites,
+                "impact": metric,
+            }),
+        );
+    }
+    let mut crate_lines: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for g in groups {
+        let share = g.removable_lines / g.crates.len().max(1);
+        for c in &g.crates {
+            let e = crate_lines.entry(c.as_str()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += share.max(1);
+        }
+    }
+    let mut ranked: Vec<(&str, usize, usize)> = crate_lines.into_iter().map(|(c, (g, l))| (c, g, l)).collect();
+    ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(b.0)));
+    let top_crates = json::list(ranked.into_iter().take(10).map(|(c, g, l)| {
+        json!({"crate": c, "groups": g, "removable_lines": l})
+    }));
+    let next_id = groups.first().map(|g| json::text(&g.group_id)).unwrap_or(Value::Null);
+    json!({
+        "schema": REPORT_SCHEMA,
+        "groups_count": groups.len(),
+        "cross_crate_groups": cross_total,
+        "same_crate_groups": groups.len().saturating_sub(cross_total),
+        "removable_lines": total_removable,
+        "dismissed": out.dismissed.len(),
+        "next_id": next_id,
+        "by_tier": Value::Map(by_tier),
+        "top_crates": top_crates,
+    })
 }
 
 fn scan_json(items: &[Item], groups: &[DupGroup], dismissed_count: usize) -> Value {
@@ -2794,6 +5277,25 @@ fn scan_json(items: &[Item], groups: &[DupGroup], dismissed_count: usize) -> Val
         if let Some(ref blk) = g.block {
             gm.put("block_tokens", json::of(&blk.tokens));
         }
+        match &g.meta {
+            Some(GroupMeta::String(info)) => {
+                gm.put("string_kind", json::text(info.kind.as_str()));
+                gm.put("matched_text", json::text(&info.text));
+                gm.put("distinct_files", json::of(&info.distinct_files));
+                gm.put("distinct_literals", json::of(&info.distinct_literals));
+                gm.put("impact", json::of(&info.impact));
+            }
+            Some(GroupMeta::Const(info)) => {
+                gm.put("const_kind", json::text(info.kind.as_str()));
+                gm.put("const_label", json::text(&info.label));
+            }
+            Some(GroupMeta::Type(info)) => {
+                gm.put("type_kind", json::text(info.kind.as_str()));
+                gm.put("shared_fields", json::of(&info.shared_entries.len()));
+                gm.put("union_fields", json::of(&info.total_union));
+            }
+            None => {}
+        }
         Value::Map(gm)
     }));
     json!({
@@ -2830,9 +5332,15 @@ fn write_html_report(out_path: &Path, items: &[Item], groups: &[DupGroup], sourc
     let mut body = String::new();
     for g in groups.iter().take(250) {
         let scope = if g.crates.len() >= 2 { format!("{} crates", g.crates.len()) } else { g.crates[0].clone() };
+        let subtitle = match &g.meta {
+            Some(GroupMeta::String(info)) => format!(" · <code>{}</code> (impact {})", html_escape(&escape_preview(&info.text)), info.impact),
+            Some(GroupMeta::Const(info)) => format!(" · <code>{}</code>", html_escape(&info.label)),
+            Some(GroupMeta::Type(info)) => format!(" · {}/{} fields", info.shared_entries.len(), info.total_union),
+            None => String::new(),
+        };
         let _ = write!(
             body,
-            "<section class=\"tier-{}\"><h3><code>{}</code> · {} <small>{} copies · {} · ~{} removable lines · score {:.3}</small></h3><ul>",
+            "<section class=\"tier-{}\"><h3><code>{}</code> · {} <small>{} copies · {} · ~{} removable lines · score {:.3}{}</small></h3><ul>",
             g.tier.as_str(),
             html_escape(&g.group_id),
             g.tier.as_str(),
@@ -2840,6 +5348,7 @@ fn write_html_report(out_path: &Path, items: &[Item], groups: &[DupGroup], sourc
             html_escape(&scope),
             g.removable_lines,
             g.score,
+            subtitle,
         );
         for (mi, &m) in g.members.iter().take(20).enumerate() {
             let it = &items[m];
@@ -2848,14 +5357,28 @@ fn write_html_report(out_path: &Path, items: &[Item], groups: &[DupGroup], sourc
                 (Some(b), 1) => (b.b_start_line, b.b_end_line),
                 _ => (it.start_line, it.end_line),
             };
+            let extra = match &g.meta {
+                Some(GroupMeta::String(info)) => info
+                    .occ_meta
+                    .get(mi)
+                    .map(|(_, _, _, full)| format!(" · <code>\"{}\"</code>", html_escape(&highlight_substring(full, &info.text, 80))))
+                    .unwrap_or_default(),
+                Some(GroupMeta::Const(info)) => info
+                    .rhs_previews
+                    .get(mi)
+                    .map(|rhs| format!(" = <code>{}</code>", html_escape(rhs)))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
             let _ = write!(
                 body,
-                "<li><span class=crate>{}</span><code>{}:{}-{}</code> · <code>{}</code></li>",
+                "<li><span class=crate>{}</span><code>{}:{}-{}</code> · <code>{}</code>{}</li>",
                 html_escape(&it.krate),
                 html_escape(&it.path),
                 sl,
                 el,
                 html_escape(&it.name),
+                extra,
             );
         }
         body.push_str("</ul>");
@@ -2864,7 +5387,7 @@ fn write_html_report(out_path: &Path, items: &[Item], groups: &[DupGroup], sourc
             g.group_id
         );
         let _ = write!(body, "<div class=cmd>Dismiss: <code>{}</code></div>", html_escape(&dismiss_cmd));
-        if g.members.len() >= 2 {
+        if g.members.len() >= 2 && !matches!(g.meta, Some(GroupMeta::String(_))) {
             body.push_str("<details><summary>compare first two</summary><div class=pair>");
             for (mi, &m) in g.members.iter().take(2).enumerate() {
                 let it = &items[m];
@@ -2896,6 +5419,8 @@ h3{{margin:.2em 0;font-size:15px}} small{{color:#666;font-weight:normal}}
 section{{border:1px solid #e0e0e0;border-left:4px solid #0b62c4;border-radius:6px;padding:.7em 1em;margin:.8em 0}}
 section.tier-exact{{border-left-color:#c62828}} section.tier-alpha{{border-left-color:#e65100}}
 section.tier-near{{border-left-color:#0b62c4}} section.tier-block{{border-left-color:#6a1b9a}}
+section.tier-const{{border-left-color:#00838f}} section.tier-string{{border-left-color:#2e7d32}}
+section.tier-type{{border-left-color:#ad1457}}
 ul{{margin:.3em 0;padding-left:1.2em}} .crate{{display:inline-block;min-width:12em;color:#555}}
 .cmd{{font-size:12px;color:#555;margin:.4em 0}} .pair{{display:grid;grid-template-columns:1fr 1fr;gap:.6em;margin-top:.5em}}
 .cap{{font:12px monospace;color:#555;margin-bottom:.2em}}
@@ -2903,7 +5428,7 @@ pre{{background:#f6f6f6;padding:.6em;overflow:auto;font-size:12px;margin:0;borde
 @media (prefers-color-scheme:dark){{body{{background:#141414;color:#ddd}}section{{border-color:#333}}pre{{background:#1f1f1f}}.crate,.cmd,.cap,small{{color:#999}}}}
 </style>
 <h1>Duplicate code report</h1>
-<p>{} items scanned · <strong>{}</strong> unreviewed groups (~<strong>{}</strong> removable lines) · {} dismissed pairs.</p>
+<p>{} items scanned · <strong>{}</strong> unreviewed groups (~<strong>{}</strong> removable lines) · {} dismissed.</p>
 {}
 "#,
         items.len(),
@@ -2945,45 +5470,157 @@ fn per_crate_counts(items: &[Item], groups: &[DupGroup]) -> BTreeMap<String, Vec
     out
 }
 
-fn run_pipeline(args: &Args, root: &Path) -> (Vec<Item>, HashMap<String, String>, Vec<MatchPair>, Vec<DupGroup>, HashMap<String, Dismissal>, u128) {
+struct ScanCounts {
+    files: usize,
+    code_items: usize,
+    consts: usize,
+    types: usize,
+    strings: usize,
+}
+
+struct PipelineOut {
+    items: Vec<Item>,
+    sources: HashMap<String, String>,
+    pairs: Vec<MatchPair>,
+    groups: Vec<DupGroup>,
+    live_group_ids: HashSet<String>,
+    dismissed: HashMap<String, Dismissal>,
+    scanned_counts: ScanCounts,
+    elapsed_ms: u128,
+}
+
+fn run_pipeline(args: &Args, root: &Path) -> PipelineOut {
     let started = std::time::Instant::now();
     let tests = Tests::new(SCRIPT);
     let skip: HashSet<String> = args.skip.iter().cloned().collect();
-    let wanted_kinds: HashSet<ItemKind> = args
-        .item_kinds
-        .iter()
-        .filter_map(|k| match k.as_str() {
-            "fn" => Some(ItemKind::Fn),
-            "macro" => Some(ItemKind::Macro),
-            "struct" => Some(ItemKind::Struct),
-            "enum" => Some(ItemKind::Enum),
-            _ => None,
-        })
-        .collect();
+    let want = |k: &str| args.kinds.iter().any(|s| s == k);
+    let want_code = want("exact") || want("alpha") || want("near") || want("block") || want("semantic") || args.embed_url.is_some();
+    let want_consts = want("const");
+    let want_types = want("type");
+    let want_strings = want("string");
 
-    let files = collect_sources(root, &args.dirs, &skip, args.include_examples, args.skip_generated, &tests);
+    let wanted_kinds: HashSet<ItemKind> = if want_code {
+        args.item_kinds
+            .iter()
+            .filter_map(|k| match k.as_str() {
+                "fn" => Some(ItemKind::Fn),
+                "macro" => Some(ItemKind::Macro),
+                "struct" => Some(ItemKind::Struct),
+                "enum" => Some(ItemKind::Enum),
+                _ => None,
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let keep_test_files = want_strings && args.include_test_strings;
+    let files = collect_sources(root, &args.dirs, &skip, args.include_examples, args.skip_generated, keep_test_files, &tests);
+    let files_count = files.len();
     let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut raw_items = Vec::new();
+    let mut raw_consts = Vec::new();
+    let mut raw_types = Vec::new();
+    let mut raw_strings = Vec::new();
     fan_out(
         jobs,
         &files,
-        |(sf, tlines)| extract_items(sf, tlines, &wanted_kinds, args.min_lines, args.min_tokens),
-        |mut chunk| raw_items.append(&mut chunk),
+        |(sf, tlines)| {
+            extract_file(
+                sf,
+                tlines,
+                &wanted_kinds,
+                args.min_lines,
+                args.min_tokens,
+                want_consts,
+                want_types,
+                args.type_min_fields,
+                want_strings,
+                args.include_test_strings,
+            )
+        },
+        |mut chunk| {
+            raw_items.append(&mut chunk.items);
+            raw_consts.append(&mut chunk.consts);
+            raw_types.append(&mut chunk.types);
+            raw_strings.append(&mut chunk.strings);
+        },
     );
     raw_items.sort_by(|a, b| (&a.path, a.start_line, &a.canonical_id).cmp(&(&b.path, b.start_line, &b.canonical_id)));
+    raw_consts.sort_by(|a, b| (&a.path, a.start_line, &a.canonical_id).cmp(&(&b.path, b.start_line, &b.canonical_id)));
+    raw_types.sort_by(|a, b| (&a.path, a.start_line, &a.canonical_id).cmp(&(&b.path, b.start_line, &b.canonical_id)));
+    raw_strings.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
+
+    let scanned_counts = ScanCounts {
+        files: files_count,
+        code_items: raw_items.len(),
+        consts: raw_consts.len(),
+        types: raw_types.len(),
+        strings: raw_strings.len(),
+    };
 
     let mut sources: HashMap<String, String> = HashMap::with_capacity(files.len());
     for (sf, _) in files {
         sources.insert(sf.rel_path, sf.text);
     }
 
-    let (items, local_sentinel, vocab) = intern_items(raw_items);
-    let pairs = detect_pairs(args, root, &items, local_sentinel, &vocab, &sources);
+    let (mut items, local_sentinel, vocab) = intern_items(raw_items);
+    let pairs = if want_code {
+        detect_pairs(args, root, &items, local_sentinel, &vocab, &sources)
+    } else {
+        Vec::new()
+    };
+
+    let mut extra_groups = Vec::new();
+    if want_consts {
+        detect_consts(&raw_consts, &mut items, &mut extra_groups);
+    }
+    if want_types {
+        detect_types(args, &raw_types, &mut items, &mut extra_groups);
+    }
+    if want_strings {
+        detect_strings(args, &raw_strings, &mut items, &mut extra_groups);
+    }
+    let live_group_ids: HashSet<String> = extra_groups.iter().map(|g| g.group_id.clone()).collect();
+
     let dismiss_path = root.join(&args.dismissals);
     let dismissed = load_dismissals(&dismiss_path);
-    let groups = build_groups(args, &items, &pairs, &dismissed);
+    let groups = build_groups(args, &items, &pairs, extra_groups, &dismissed);
     let elapsed_ms = started.elapsed().as_millis();
-    (items, sources, pairs, groups, dismissed, elapsed_ms)
+    PipelineOut {
+        items,
+        sources,
+        pairs,
+        groups,
+        live_group_ids,
+        dismissed,
+        scanned_counts,
+        elapsed_ms,
+    }
+}
+
+/// Evaluate ratchet problems against `tools/ratchets/dups.txt` (shared by `check` and `selftest`).
+fn check_ratchet_problems(root: &Path, items: &[Item], groups: &[DupGroup]) -> Result<Vec<String>, String> {
+    let list_path = root.join(RATCHET_LIST);
+    let text = fs::read_to_string(&list_path).map_err(|e| format!("{RATCHET_LIST} could not be read: {e}"))?;
+    let rows = ratchet::parse_rows(RATCHET_LIST, &text).map_err(|e| e.to_string())?;
+    let hits = per_crate_counts(items, groups);
+    let policy = Policy {
+        list: RATCHET_LIST,
+        noun: "duplicate items",
+        instead: INSTEAD_MSG,
+        rule: RULE_MSG,
+        at_zero: &[],
+    };
+    Ok(ratchet::problems(
+        &policy,
+        &hits,
+        &rows,
+        None,
+        None,
+        &ratchet::Moves::none(),
+        |h| format!("{}:{} ({})", h.path, h.line, h.what),
+    ))
 }
 
 fn write_stdout_line(s: &str) {
@@ -3022,35 +5659,42 @@ fn cmd_main(args: Args) {
         return;
     }
 
-    let (items, sources, pairs, groups, mut dismissed, elapsed_ms) = run_pipeline(&args, &root);
+    let mut out = run_pipeline(&args, &root);
 
     match args.command.as_str() {
         "scan" => {
             if let Some(ref html_rel) = args.html_out {
                 let html_path = root.join(html_rel);
-                write_html_report(&html_path, &items, &groups, &sources, dismissed.len());
+                write_html_report(&html_path, &out.items, &out.groups, &out.sources, out.dismissed.len());
             }
             if args.format == "json" {
-                write_stdout_line(&json::to_string(&scan_json(&items, &groups, dismissed.len())));
+                write_stdout_line(&json::to_string(&scan_json(&out.items, &out.groups, out.dismissed.len())));
             } else {
-                print_scan_table(&args, &items, &groups, dismissed.len(), elapsed_ms);
+                print_scan_table(&args, &out.items, &out.groups, out.dismissed.len(), out.elapsed_ms);
+            }
+        }
+        "summary" | "hillclimb" => {
+            if args.format == "json" {
+                write_stdout_line(&json::to_string(&summary_json(&out)));
+            } else {
+                print!("{}", format_summary_dashboard(&out));
             }
         }
         "next" => {
-            if let Some(first) = groups.first() {
-                let total_lines: usize = groups.iter().map(|g| g.removable_lines).sum();
-                print_group_detail(first, &items, &sources, groups.len(), total_lines, dismissed.len());
+            if let Some(first) = out.groups.first() {
+                let total_lines: usize = out.groups.iter().map(|g| g.removable_lines).sum();
+                print_group_detail(first, &out.items, &out.sources, out.groups.len(), total_lines, out.dismissed.len());
             } else {
-                println!("dups: 0 unreviewed duplicates remaining! ({} dismissed pairs)", dismissed.len());
+                println!("dups: 0 unreviewed duplicates remaining! ({} dismissed)", out.dismissed.len());
             }
         }
         "show" => {
             let Some(ref id) = args.id else {
                 fail(SCRIPT, "`show` requires `id`");
             };
-            let total_lines: usize = groups.iter().map(|g| g.removable_lines).sum();
-            if let Some(g) = groups.iter().find(|g| g.group_id == *id || g.pairs.iter().any(|p| p.pair_id == *id)) {
-                print_group_detail(g, &items, &sources, groups.len(), total_lines, dismissed.len());
+            let total_lines: usize = out.groups.iter().map(|g| g.removable_lines).sum();
+            if let Some(g) = out.groups.iter().find(|g| g.group_id == *id || g.pairs.iter().any(|p| p.pair_id == *id)) {
+                print_group_detail(g, &out.items, &out.sources, out.groups.len(), total_lines, out.dismissed.len());
             } else {
                 fail(SCRIPT, &format!("no active group or pair with id {id:?}"));
             }
@@ -3069,21 +5713,66 @@ fn cmd_main(args: Args) {
             }
             let mut added = 0usize;
             for id in &target_ids {
-                // Match either a group_id or an individual pair_id.
-                let target_pairs: Vec<&MatchPair> = if let Some(g) = groups.iter().find(|g| g.group_id == *id) {
-                    g.pairs.iter().collect()
-                } else if let Some(p) = pairs.iter().find(|p| p.pair_id == *id) {
-                    vec![p]
-                } else {
-                    fail(SCRIPT, &format!("no group or pair with id {id:?} found in current scan"));
-                };
-                for p in target_pairs {
-                    let (a_id, b_id) = if items[p.a].canonical_id <= items[p.b].canonical_id {
-                        (items[p.a].canonical_id.clone(), items[p.b].canonical_id.clone())
+                if let Some(g) = out.groups.iter().find(|g| g.group_id == *id) {
+                    if g.tier.is_group_dismissed() {
+                        let (a_desc, b_desc) = match &g.meta {
+                            Some(GroupMeta::String(info)) => (
+                                format!("{}:{}", info.kind.as_str(), escape_preview(&info.text)),
+                                g.crates.join(", "),
+                            ),
+                            Some(GroupMeta::Const(info)) => (
+                                format!("const:{}:{}", info.kind.as_str(), info.label),
+                                g.crates.join(", "),
+                            ),
+                            Some(GroupMeta::Type(_)) => {
+                                let a = g.members.first().map(|&m| out.items[m].canonical_id.clone()).unwrap_or_default();
+                                let b = g.members.get(1).map(|&m| out.items[m].canonical_id.clone()).unwrap_or_else(|| g.crates.join(", "));
+                                (a, b)
+                            }
+                            None => (g.group_id.clone(), g.crates.join(", ")),
+                        };
+                        if out
+                            .dismissed
+                            .insert(
+                                g.group_id.clone(),
+                                Dismissal {
+                                    id: g.group_id.clone(),
+                                    a: a_desc,
+                                    b: b_desc,
+                                    reason: reason.to_owned(),
+                                },
+                            )
+                            .is_none()
+                        {
+                            added += 1;
+                        }
+                        continue;
+                    }
+                    for p in &g.pairs {
+                        let (a_id, b_id) = if out.items[p.a].canonical_id <= out.items[p.b].canonical_id {
+                            (out.items[p.a].canonical_id.clone(), out.items[p.b].canonical_id.clone())
+                        } else {
+                            (out.items[p.b].canonical_id.clone(), out.items[p.a].canonical_id.clone())
+                        };
+                        if out
+                            .dismissed
+                            .insert(
+                                p.pair_id.clone(),
+                                Dismissal { id: p.pair_id.clone(), a: a_id, b: b_id, reason: reason.to_owned() },
+                            )
+                            .is_none()
+                        {
+                            added += 1;
+                        }
+                    }
+                } else if let Some(p) = out.pairs.iter().find(|p| p.pair_id == *id) {
+                    let (a_id, b_id) = if out.items[p.a].canonical_id <= out.items[p.b].canonical_id {
+                        (out.items[p.a].canonical_id.clone(), out.items[p.b].canonical_id.clone())
                     } else {
-                        (items[p.b].canonical_id.clone(), items[p.a].canonical_id.clone())
+                        (out.items[p.b].canonical_id.clone(), out.items[p.a].canonical_id.clone())
                     };
-                    if dismissed
+                    if out
+                        .dismissed
                         .insert(
                             p.pair_id.clone(),
                             Dismissal { id: p.pair_id.clone(), a: a_id, b: b_id, reason: reason.to_owned() },
@@ -3092,22 +5781,24 @@ fn cmd_main(args: Args) {
                     {
                         added += 1;
                     }
+                } else {
+                    fail(SCRIPT, &format!("no group or pair with id {id:?} found in current scan"));
                 }
             }
-            save_dismissals(&dismiss_path, &dismissed);
+            save_dismissals(&dismiss_path, &out.dismissed);
             println!(
-                "dups: dismissed {added} pair(s) across {} id(s) in {} ({} total dismissed)",
+                "dups: dismissed {added} entry/entries across {} id(s) in {} ({} total dismissed)",
                 target_ids.len(),
                 dismiss_path.display(),
-                dismissed.len()
+                out.dismissed.len()
             );
         }
         "prune" => {
-            let live_ids: HashSet<&str> = pairs.iter().map(|p| p.pair_id.as_str()).collect();
-            let before = dismissed.len();
+            let live_pair_ids: HashSet<&str> = out.pairs.iter().map(|p| p.pair_id.as_str()).collect();
+            let before = out.dismissed.len();
             let mut removed: Vec<String> = Vec::new();
-            dismissed.retain(|k, _| {
-                if live_ids.contains(k.as_str()) {
+            out.dismissed.retain(|k, _| {
+                if live_pair_ids.contains(k.as_str()) || out.live_group_ids.contains(k.as_str()) {
                     true
                 } else {
                     removed.push(k.clone());
@@ -3116,39 +5807,46 @@ fn cmd_main(args: Args) {
             });
             removed.sort();
             if !removed.is_empty() {
-                save_dismissals(&dismiss_path, &dismissed);
+                save_dismissals(&dismiss_path, &out.dismissed);
             }
             println!(
                 "dups: pruned {} stale dismissal(s) ({before} -> {})",
                 removed.len(),
-                dismissed.len()
+                out.dismissed.len()
             );
             for id in removed {
                 println!("  removed {id}");
             }
         }
         "findings" => {
-            let mut out = Vec::new();
-            for g in &groups {
+            let mut findings_list = Vec::new();
+            for g in &out.groups {
                 for (mi, &m) in g.members.iter().enumerate() {
-                    let it = &items[m];
+                    let it = &out.items[m];
                     let line = match (&g.block, mi) {
                         (Some(b), 0) => b.a_start_line,
                         (Some(b), 1) => b.b_start_line,
                         _ => it.start_line,
                     };
-                    out.push(Finding {
+                    let extra = match &g.meta {
+                        Some(GroupMeta::String(info)) => format!(" matched={:?}", escape_preview(&info.text)),
+                        Some(GroupMeta::Const(info)) => format!(" const={}={}", info.kind.as_str(), info.label),
+                        Some(GroupMeta::Type(info)) => format!(" fields={}/{}", info.shared_entries.len(), info.total_union),
+                        None => String::new(),
+                    };
+                    findings_list.push(Finding {
                         krate: it.krate.clone(),
                         file: it.path.clone(),
                         line,
                         kind: g.tier.as_str(),
                         detail: Some(format!(
-                            "group={} copies={} removable={} score={:.3} {}",
+                            "group={} copies={} removable={} score={:.3} {}{}",
                             g.group_id,
                             g.members.len(),
                             g.removable_lines,
                             g.score,
-                            it.name
+                            it.name,
+                            extra,
                         )),
                     });
                 }
@@ -3158,14 +5856,17 @@ fn cmd_main(args: Args) {
                 DupTier::Alpha.finding_kind(),
                 DupTier::Near.finding_kind(),
                 DupTier::Block.finding_kind(),
+                DupTier::Const.finding_kind(),
+                DupTier::String.finding_kind(),
+                DupTier::Type.finding_kind(),
                 DupTier::Semantic.finding_kind(),
             ];
-            write_stdout_line(&finding::line(SCRIPT, &kinds, out));
+            write_stdout_line(&finding::line(SCRIPT, &kinds, findings_list));
         }
         "write" | "check" => {
-            let hits = per_crate_counts(&items, &groups);
+            let hits = per_crate_counts(&out.items, &out.groups);
             let total_items: usize = hits.values().map(Vec::len).sum();
-            let summary = format!("{total_items} unreviewed duplicate items across {} crates ({} groups)", hits.len(), groups.len());
+            let summary = format!("{total_items} unreviewed duplicate items across {} crates ({} groups)", hits.len(), out.groups.len());
             let policy = Policy {
                 list: RATCHET_LIST,
                 noun: "duplicate items",
@@ -3185,8 +5886,8 @@ fn cmd_main(args: Args) {
             // The base's count: the same scan of a checkout at `at`, with that checkout's
             // dismissals, so a file moved whole between crates is credited (`ratchet::Moves`).
             ratchet::write_or_check(&run, &hits, |h| format!("{}:{} ({})", h.path, h.line, h.what), |at| {
-                let (items, _, _, groups, _, _) = run_pipeline(&args, at);
-                per_crate_counts(&items, &groups)
+                let base_out = run_pipeline(&args, at);
+                per_crate_counts(&base_out.items, &base_out.groups)
             });
         }
         other => fail(SCRIPT, &format!("unexpected command {other:?}")),
@@ -3423,6 +6124,13 @@ pub fn unrelated_compressor_b(raw: &[u8], tag: u8) -> Vec<u8> {
         ident_threshold: 0.40,
         block_tokens: 55,
         block_min_lines: 10,
+        include_test_strings: false,
+        min_string_len: 10,
+        min_string_files: 3,
+        min_substring_len: 8,
+        min_substring_files: 3,
+        type_min_fields: 3,
+        type_threshold: 0.80,
         top: 30,
         format: "table".to_owned(),
         html_out: None,
@@ -3438,12 +6146,12 @@ pub fn unrelated_compressor_b(raw: &[u8], tag: u8) -> Vec<u8> {
         embed_cache: "target/dups/embed-cache.bin".to_owned(),
     };
 
-    let (items, _, pairs, groups, _, _) = run_pipeline(&base_args("scan"), root);
+    let pipe = run_pipeline(&base_args("scan"), root);
     let has_tier = |tier: DupTier, name_a: &str, name_b: &str| {
-        groups.iter().any(|g| {
+        pipe.groups.iter().any(|g| {
             g.tier == tier
-                && g.members.iter().any(|&m| items[m].name == name_a)
-                && g.members.iter().any(|&m| items[m].name == name_b)
+                && g.members.iter().any(|&m| pipe.items[m].name == name_a)
+                && g.members.iter().any(|&m| pipe.items[m].name == name_b)
         })
     };
     assert!(has_tier(DupTier::Exact, "parse_header_a", "parse_header_b"), "missed exact clone");
@@ -3452,15 +6160,15 @@ pub fn unrelated_compressor_b(raw: &[u8], tag: u8) -> Vec<u8> {
     assert!(has_tier(DupTier::Block, "big_pipeline_a", "unrelated_compressor_b"), "missed block clone");
 
     // Negative control MUST NOT match!
-    let false_pos = pairs.iter().any(|p| {
-        let (na, nb) = (items[p.a].name.as_str(), items[p.b].name.as_str());
+    let false_pos = pipe.pairs.iter().any(|p| {
+        let (na, nb) = (pipe.items[p.a].name.as_str(), pipe.items[p.b].name.as_str());
         (na == "handle_socket_frame" && nb == "bind_shader_uniform")
             || (na == "bind_shader_uniform" && nb == "handle_socket_frame")
     });
     assert!(!false_pos, "negative control falsely matched: unrelated domain functions collided!");
 
     // Test dismiss -> disappears from scan -> prune keeps live -> undismiss restores it.
-    let near_group = groups.iter().find(|g| g.tier == DupTier::Near).unwrap();
+    let near_group = pipe.groups.iter().find(|g| g.tier == DupTier::Near).unwrap();
     let target_group = near_group.group_id.clone();
     let target_pair = near_group.pairs[0].pair_id.clone();
     let mut dismiss_args = base_args("dismiss");
@@ -3468,10 +6176,10 @@ pub fn unrelated_compressor_b(raw: &[u8], tag: u8) -> Vec<u8> {
     dismiss_args.reason = Some("selftest dismissal".to_owned());
     cmd_main(dismiss_args);
 
-    let (_, _, _, groups_after, dismissed_after, _) = run_pipeline(&base_args("scan"), root);
-    assert_eq!(dismissed_after.len(), 1, "expected 1 dismissal saved");
+    let after = run_pipeline(&base_args("scan"), root);
+    assert_eq!(after.dismissed.len(), 1, "expected 1 dismissal saved");
     assert!(
-        !groups_after.iter().any(|g| g.group_id == target_group),
+        !after.groups.iter().any(|g| g.group_id == target_group),
         "dismissed group still appeared in scan!"
     );
 
@@ -3484,10 +6192,10 @@ pub fn unrelated_compressor_b(raw: &[u8], tag: u8) -> Vec<u8> {
     let mut undismiss_args = base_args("undismiss");
     undismiss_args.id = Some(target_pair);
     cmd_main(undismiss_args);
-    let (_, _, _, groups_restored, dismissed_restored, _) = run_pipeline(&base_args("scan"), root);
-    assert_eq!(dismissed_restored.len(), 0, "expected 0 dismissals after undismiss");
+    let restored = run_pipeline(&base_args("scan"), root);
+    assert_eq!(restored.dismissed.len(), 0, "expected 0 dismissals after undismiss");
     assert!(
-        groups_restored.iter().any(|g| g.group_id == target_group),
+        restored.groups.iter().any(|g| g.group_id == target_group),
         "undismissed group did not reappear in scan!"
     );
 
@@ -3507,18 +6215,18 @@ pub fn generated_table_lookup(key: u32, salt: u32) -> Option<u32> {
 "#;
     fs::write(root.join("crates/alpha/src/generated.rs"), gen_fn).unwrap();
     fs::write(root.join("crates/beta/src/generated.rs"), gen_fn).unwrap();
-    let (items_skip, _, _, _, _, _) = run_pipeline(&base_args("scan"), root);
+    let skip_out = run_pipeline(&base_args("scan"), root);
     assert!(
-        !items_skip.iter().any(|it| it.name == "generated_table_lookup"),
+        !skip_out.items.iter().any(|it| it.name == "generated_table_lookup"),
         "generated.rs should be skipped when skip_generated is true"
     );
     let mut include_gen = base_args("scan");
     include_gen.skip_generated = false;
-    let (items_keep, _, _, groups_keep, _, _) = run_pipeline(&include_gen, root);
+    let keep_out = run_pipeline(&include_gen, root);
     assert!(
-        groups_keep.iter().any(|g| {
+        keep_out.groups.iter().any(|g| {
             g.tier == DupTier::Exact
-                && g.members.iter().filter(|&&m| items_keep[m].name == "generated_table_lookup").count() == 2
+                && g.members.iter().filter(|&&m| keep_out.items[m].name == "generated_table_lookup").count() == 2
         }),
         "generated.rs should be scanned when skip_generated is false"
     );
@@ -3564,6 +6272,7 @@ pub fn generated_table_lookup(key: u32, salt: u32) -> Option<u32> {
         score: 0.912_345,
         removable_lines: 5,
         block: Some(span.clone()),
+        meta: None,
     };
     let printed = json::to_string(&scan_json(&[item("alpha", 1), item("beta", 11)], &[group], 3));
     let want = "{\"schema\":\"blaze-dups/1\",\"items_scanned\":2,\"groups_count\":1,\"removable_lines\":5,\"dismissed_pairs\":3,\
@@ -3600,7 +6309,341 @@ pub fn generated_table_lookup(key: u32, salt: u32) -> Option<u32> {
         "an unknown field: {refused:?}"
     );
 
-    println!("dups selftest: ok (exact, alpha, near, block, negative-control, dismiss, prune, undismiss, skip_generated verified)");
+    // Run comprehensive self-tests for `string`, `const`, `type`, `summary`, dismissals, and ratchet `check`.
+    selftest_new_tiers();
+
+    println!(
+        "dups selftest: ok (exact, alpha, near, block, string, substring, const, drift, type, summary, dismiss, prune, undismiss, ratchet check, skip_generated verified)"
+    );
+}
+
+/// Self-test covering `string` (exact literals + maximal shared structural substrings + attribute/format/test filtering),
+/// `const` (duplicate values + cross-crate name drift + trivial scalar exclusion), `type` (struct + enum overlap),
+/// group dismissals (`str:`, `const:`, `type:`), `summary` dashboard, and ratchet `check` regression failure.
+fn selftest_new_tiers() {
+    let tmp = TempDir::new("dups-selftest-tiers").expect("tempdir");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\", \"crates/gamma\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("crates/alpha/src")).unwrap();
+    fs::create_dir_all(root.join("crates/beta/src")).unwrap();
+    fs::create_dir_all(root.join("crates/gamma/src")).unwrap();
+    fs::create_dir_all(root.join("tools/ratchets")).unwrap();
+    fs::write(root.join("crates/alpha/Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+    fs::write(root.join("crates/beta/Cargo.toml"), "[package]\nname = \"beta\"\n").unwrap();
+    fs::write(root.join("crates/gamma/Cargo.toml"), "[package]\nname = \"gamma\"\n").unwrap();
+
+    fs::write(
+        root.join("crates/alpha/src/lib.rs"),
+        r#"
+/// doc/shared/prefix/must_not_flag
+#[doc = "doc/attr/prefix/must_not_flag"]
+#[expect(dead_code, reason = "reason/attr/prefix/must_not_flag")]
+pub const TOOLCHAIN_DIR: &str = ".acme/v2/toolchain";
+pub const WIRE_MAGIC_A: &[u8; 4] = b"BZR1";
+pub const FRAME_CAP_A: usize = 65_536;
+pub const SMALL_SCALAR_A: usize = 1;
+pub const MAX_RING_SLOTS: usize = 4096;
+
+pub struct BuiltFor {
+    pub arch: u32,
+    pub os: u32,
+    pub abi: u32,
+    pub env: u32,
+}
+
+pub enum WireOpcode {
+    Ping,
+    Pong,
+    Push(u64),
+    Pull(u64),
+}
+
+pub fn endpoint_a(v: u32) -> (&'static str, &'static str, String) {
+    let _fmt1 = format!("{:?}", v);
+    let _fmt2 = format!("{}: {}", v, v);
+    ("https://blaze-releases.ix.dev/v1/manifest.json", ".acme/v2/store", _fmt1)
+}
+
+#[cfg(test)]
+mod tests {
+    pub const TEST_ONLY_A: &str = "test/only/fixture/root_alpha";
+    pub const TEST_ONLY_B: &str = "test/only/fixture/root_beta";
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("crates/beta/src/lib.rs"),
+        r#"
+/// doc/shared/prefix/must_not_flag
+#[doc = "doc/attr/prefix/must_not_flag"]
+#[expect(dead_code, reason = "reason/attr/prefix/must_not_flag")]
+pub const WIRE_MAGIC_B: &[u8; 4] = b"BZR1";
+pub const FRAME_CAP_B: usize = 65_536;
+pub const SMALL_SCALAR_B: usize = 1;
+pub const MAX_RING_SLOTS: usize = 8192;
+
+struct BuiltForCopy {
+    arch: u32,
+    os: u32,
+    abi: u32,
+    env: u32,
+}
+
+pub enum WireOpcodeV2 {
+    Ping,
+    Pong,
+    Push(u64),
+    Pull(u64),
+    Reset,
+}
+
+pub fn endpoint_b(v: u32) -> (&'static str, &'static str, String) {
+    let _fmt1 = format!("{:?}", v);
+    let _fmt2 = format!("{}: {}", v, v);
+    ("https://blaze-releases.ix.dev/v1/manifest.json", ".acme/v2/sources", _fmt1)
+}
+
+#[cfg(test)]
+mod tests {
+    pub const TEST_ONLY_C: &str = "test/only/fixture/root_gamma";
+    pub const TEST_ONLY_D: &str = "test/only/fixture/root_delta";
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("crates/gamma/src/lib.rs"),
+        r#"
+/// doc/shared/prefix/must_not_flag
+#[doc = "doc/attr/prefix/must_not_flag"]
+#[expect(dead_code, reason = "reason/attr/prefix/must_not_flag")]
+pub fn profile_path(v: u32) -> (&'static str, String) {
+    let _fmt1 = format!("{:?}", v);
+    let _fmt2 = format!("{}: {}", v, v);
+    (".acme/v2/profile.txt", _fmt1)
+}
+"#,
+    )
+    .unwrap();
+
+    let make_args = |command: &str| Args {
+        command: command.to_owned(),
+        root: root.to_string_lossy().into_owned(),
+        base: None,
+        dirs: vec!["crates".to_owned()],
+        krate: None,
+        skip: Vec::new(),
+        include_examples: true,
+        skip_generated: true,
+        cross_crate_only: false,
+        kinds: ALL_DEFAULT_TIERS.iter().map(|s| (*s).to_owned()).collect(),
+        item_kinds: vec!["fn".to_owned(), "macro".to_owned()],
+        min_lines: 8,
+        min_tokens: 45,
+        threshold: 0.78,
+        ident_threshold: 0.40,
+        block_tokens: 60,
+        block_min_lines: 12,
+        include_test_strings: false,
+        min_string_len: 10,
+        min_string_files: 3,
+        min_substring_len: 8,
+        min_substring_files: 3,
+        type_min_fields: 3,
+        type_threshold: 0.80,
+        top: 30,
+        format: "table".to_owned(),
+        html_out: None,
+        id: None,
+        ids: Vec::new(),
+        reason: None,
+        include_dismissed: false,
+        dismissals: DEFAULT_DISMISSALS.to_owned(),
+        embed_url: None,
+        embed_model: None,
+        embed_mode: "raw".to_owned(),
+        embed_threshold: 0.96,
+        embed_cache: "target/dups/embed-cache.bin".to_owned(),
+    };
+
+    let out = run_pipeline(&make_args("scan"), root);
+
+    // 1. Exact repeated string literal across 2 crates.
+    let exact_str = out.groups.iter().find(|g| {
+        g.tier == DupTier::String
+            && matches!(
+                &g.meta,
+                Some(GroupMeta::String(info))
+                    if info.kind == StringDupKind::ExactLiteral
+                        && info.text == "https://blaze-releases.ix.dev/v1/manifest.json"
+            )
+    });
+    assert!(exact_str.is_some(), "missed exact repeated string literal across crates");
+    assert!(exact_str.unwrap().group_id.starts_with("str:"), "expected str: group id prefix");
+
+    // 2. Maximal shared structural substring `.blaze/v2/` across 4 different literals, WITHOUT noisy fragments.
+    let shared_subs: Vec<&StringGroupInfo> = out
+        .groups
+        .iter()
+        .filter_map(|g| match &g.meta {
+            Some(GroupMeta::String(info)) if info.kind == StringDupKind::SharedSubstring => Some(info),
+            _ => None,
+        })
+        .collect();
+    let blaze_root = shared_subs.iter().find(|info| info.text == ".acme/v2/");
+    assert!(blaze_root.is_some(), "missed maximal shared structural substring `.acme/v2/`: got {shared_subs:?}");
+    assert_eq!(blaze_root.unwrap().distinct_literals, 4, "expected 4 distinct literals under `.acme/v2/`");
+    assert!(
+        !shared_subs.iter().any(|info| info.text == "acme/v2/" || info.text == ".acme/v2/s" || info.text.contains("cme/v2")),
+        "noisy jagged or subsumed fragment emitted: {shared_subs:?}"
+    );
+
+    // 3. Doc comments, attributes (`#[doc = ...]`, `#[expect(..., reason = ...)]`), format strings, and test strings NOT flagged.
+    for g in &out.groups {
+        if let Some(GroupMeta::String(info)) = &g.meta {
+            assert!(!info.text.contains("doc/shared/prefix"), "doc comment falsely flagged: {}", info.text);
+            assert!(!info.text.contains("doc/attr/prefix"), "#[doc] attribute falsely flagged: {}", info.text);
+            assert!(!info.text.contains("reason/attr/prefix"), "#[expect] reason falsely flagged: {}", info.text);
+            assert!(!info.text.contains("{:?}"), "format string falsely flagged: {}", info.text);
+            assert!(!info.text.contains("test/only/fixture"), "test string falsely flagged by default: {}", info.text);
+        }
+    }
+
+    // 4. Duplicate const byte-array, numeric constant >= 1024, and cross-crate constant name drift (and trivial scalar ignored).
+    let has_const_val = |needle: &str| {
+        out.groups.iter().any(|g| {
+            g.tier == DupTier::Const
+                && g.group_id.starts_with("const:")
+                && matches!(&g.meta, Some(GroupMeta::Const(info)) if info.kind == ConstDupKind::DuplicateValue && info.label.contains(needle))
+        })
+    };
+    assert!(has_const_val("BZR1"), "missed duplicate byte-string magic const");
+    assert!(has_const_val("65_536"), "missed duplicate numeric const >= 1024");
+    assert!(!has_const_val("= 1") && !out.groups.iter().any(|g| {
+        matches!(&g.meta, Some(GroupMeta::Const(info)) if info.kind == ConstDupKind::DuplicateValue && info.label == "1")
+    }), "trivial scalar const `1` should not be flagged");
+    let drift = out.groups.iter().find(|g| {
+        g.tier == DupTier::Const
+            && matches!(&g.meta, Some(GroupMeta::Const(info)) if info.kind == ConstDupKind::NameDrift && info.label == "MAX_RING_SLOTS")
+    });
+    assert!(drift.is_some(), "missed cross-crate constant name drift on MAX_RING_SLOTS");
+
+    // 5. Duplicate struct & high-overlap enum caught by `type` tier.
+    let has_type_pair = |a: &str, b: &str| {
+        out.groups.iter().any(|g| {
+            g.tier == DupTier::Type
+                && g.group_id.starts_with("type:")
+                && g.members.iter().any(|&m| out.items[m].name == a)
+                && g.members.iter().any(|&m| out.items[m].name == b)
+        })
+    };
+    assert!(has_type_pair("BuiltFor", "BuiltForCopy"), "missed duplicate struct in `type` tier");
+    assert!(has_type_pair("WireOpcode", "WireOpcodeV2"), "missed high-overlap enum in `type` tier");
+
+    // 6. Dismissing `string`, `const`, and `type` groups persists, hides them, survives `prune`, and `undismiss` restores them.
+    let str_id = out
+        .groups
+        .iter()
+        .find(|g| matches!(&g.meta, Some(GroupMeta::String(info)) if info.text == ".acme/v2/"))
+        .unwrap()
+        .group_id
+        .clone();
+    let const_id = out
+        .groups
+        .iter()
+        .find(|g| matches!(&g.meta, Some(GroupMeta::Const(info)) if info.label.contains("BZR1")))
+        .unwrap()
+        .group_id
+        .clone();
+    let type_id = out
+        .groups
+        .iter()
+        .find(|g| g.tier == DupTier::Type && g.members.iter().any(|&m| out.items[m].name == "BuiltFor"))
+        .unwrap()
+        .group_id
+        .clone();
+
+    let mut d_args = make_args("dismiss");
+    d_args.ids = vec![str_id.clone(), const_id.clone(), type_id.clone()];
+    d_args.reason = Some("selftest group dismissal".to_owned());
+    cmd_main(d_args);
+
+    let after_dismiss = run_pipeline(&make_args("scan"), root);
+    assert_eq!(after_dismiss.dismissed.len(), 3, "expected 3 group dismissals saved");
+    for id in [&str_id, &const_id, &type_id] {
+        assert!(!after_dismiss.groups.iter().any(|g| g.group_id == *id), "dismissed group {id} still appeared");
+    }
+
+    // Prune keeps live `str:`, `const:`, `type:` dismissals.
+    cmd_main(make_args("prune"));
+    assert_eq!(load_dismissals(&root.join(DEFAULT_DISMISSALS)).len(), 3, "prune dropped live group dismissals");
+
+    // Undismiss restores all 3.
+    let mut u_args = make_args("undismiss");
+    u_args.ids = vec![str_id.clone(), const_id.clone(), type_id.clone()];
+    cmd_main(u_args);
+    let after_undismiss = run_pipeline(&make_args("scan"), root);
+    assert_eq!(after_undismiss.dismissed.len(), 0);
+    for id in [&str_id, &const_id, &type_id] {
+        assert!(after_undismiss.groups.iter().any(|g| g.group_id == *id), "undismissed group {id} did not return");
+    }
+
+    // 7. `summary` dashboard formatting + ratchet `check` failing on a newly introduced shared-substring duplicate.
+    let dash = format_summary_dashboard(&after_undismiss);
+    assert!(dash.contains("By tier:") && dash.contains("string") && dash.contains("const") && dash.contains("type"), "summary missing tier rows: {dash}");
+    assert!(dash.contains("Top 10 crates by duplication:"), "summary missing crate leaderboard: {dash}");
+    let sjson = json::to_string(&summary_json(&after_undismiss));
+    assert!(sjson.contains("\"by_tier\"") && sjson.contains("\"top_crates\""), "summary json malformed: {sjson}");
+
+    // Write ratchet baseline and verify clean pass.
+    cmd_main(make_args("write"));
+    let clean_problems = check_ratchet_problems(root, &after_undismiss.items, &after_undismiss.groups).expect("read ratchet");
+    assert!(clean_problems.is_empty(), "expected clean ratchet right after write, got: {clean_problems:?}");
+
+    // Introduce a new shared structural substring across crates and confirm ratchet check fails!
+    let mut alpha_src = fs::read_to_string(root.join("crates/alpha/src/lib.rs")).unwrap();
+    alpha_src.push_str("\npub fn reg_a() -> (&'static str, &'static str) { (\"https://new-regression.ix.dev/one\", \"https://new-regression.ix.dev/two\") }\n");
+    fs::write(root.join("crates/alpha/src/lib.rs"), alpha_src).unwrap();
+
+    let mut beta_src = fs::read_to_string(root.join("crates/beta/src/lib.rs")).unwrap();
+    beta_src.push_str("\npub fn reg_b() -> &'static str { \"https://new-regression.ix.dev/three\" }\n");
+    fs::write(root.join("crates/beta/src/lib.rs"), beta_src).unwrap();
+
+    let mut gamma_src = fs::read_to_string(root.join("crates/gamma/src/lib.rs")).unwrap();
+    gamma_src.push_str("\npub fn reg_c() -> &'static str { \"https://new-regression.ix.dev/four\" }\n");
+    fs::write(root.join("crates/gamma/src/lib.rs"), gamma_src).unwrap();
+
+    let regressed = run_pipeline(&make_args("scan"), root);
+    let problems = check_ratchet_problems(root, &regressed.items, &regressed.groups).expect("read ratchet");
+    assert!(
+        !problems.is_empty() && problems.iter().any(|p| p.contains("over")),
+        "expected ratchet check to fail after adding new shared-substring duplicate, got: {problems:?}"
+    );
+
+    // 8. Verify `include_test_strings: true` catches shared test-fixture substrings and JSON `tier` shorthand parses cleanly.
+    let mut with_tests = make_args("scan");
+    with_tests.include_test_strings = true;
+    with_tests.kinds = vec!["string".to_owned()];
+    let test_out = run_pipeline(&with_tests, root);
+    assert!(
+        test_out.groups.iter().any(|g| {
+            matches!(&g.meta, Some(GroupMeta::String(info)) if info.text == "test/only/fixture/root_")
+        }),
+        "expected include_test_strings=true to catch `test/only/fixture/root_`"
+    );
+
+    let parsed_tier = input::read(r#"{"command": "summary", "tier": "string"}"#)
+        .and_then(|v| input::of::<Args>(&v, ""))
+        .expect("tier shorthand should parse");
+    assert_eq!(parsed_tier.command, "summary");
+    assert_eq!(parsed_tier.kinds, vec!["string".to_owned()]);
 }
 
 fn main() {

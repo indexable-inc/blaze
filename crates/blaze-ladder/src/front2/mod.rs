@@ -314,7 +314,7 @@ mod do_defer_run_tests {
     use crate::front2::program::Front2Program;
     use crate::front2::project::{BodyRef, ProjectWorld};
     use crate::refusal::SourceFile;
-    use crate::run::{FrontChoice, NewFront, run_with};
+    use crate::run::{NewFront, run};
     use crate::seam::FrontEnd;
 
     const EDITION: &str = "blaze-2026.11";
@@ -590,7 +590,7 @@ pub extern "C" fn main() -> i32 {
     #[test]
     fn real_rust_defer_executes_lifo_on_normal_break_and_early_return() {
         let files = [SourceFile { path: "src/main.rs", text: DEFER_PROGRAM }];
-        match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+        match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
             Ok(code) => assert_eq!(code, 77, "real Rust defer program must execute all LIFO traces and return 77"),
             Err(e) => panic!("real Rust defer program failed: {e}"),
         }

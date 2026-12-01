@@ -133,7 +133,7 @@ pub struct ViewerConfig {
 impl ViewerConfig {
     pub fn for_home(home: &Path) -> Self {
         Self {
-            runs_dir: home.join(".blaze/v2/runs"),
+            runs_dir: home.join(blaze_paths::home::ROOT).join("runs"),
             port: DEFAULT_PORT,
             idle_expiry: DEFAULT_IDLE_EXPIRY,
         }

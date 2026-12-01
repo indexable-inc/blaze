@@ -946,6 +946,8 @@ fn is_superopt_pure(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<u32> 
 
 fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, value: u64, loc: u32) -> u32 {
     let bits = ty.bits(ptr_bits);
+    let masked = super::dce::mask_for_ty(ty, ptr_bits, u128::from(value));
+    let value = u64::try_from(masked).unwrap_or(value);
     let idx = to_u32(func.ops.len());
     if bits <= 32 {
         func.ops.push(Op::Iconst.to_byte());
@@ -980,40 +982,83 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
     idx
 }
 
+#[derive(Clone, Copy)]
+struct ValFixup {
+    in_extra: bool,
+    slot: u32,
+    old_val: u32,
+    inst: usize,
+}
+
+fn apply_val_fixups<A: Allocator>(
+    fixups: &[ValFixup],
+    val_map: &[u32],
+    func: &mut Func<A>,
+) -> Result<(), SimplifyError> {
+    for &fix in fixups {
+        let mapped = val_map.get(to_idx(fix.old_val)).copied().unwrap_or(NONE);
+        if mapped == NONE {
+            return Err(SimplifyError::Refused {
+                inst: fix.inst,
+                what: "unmapped operand in superopt",
+            });
+        }
+        if fix.in_extra {
+            set_at(&mut func.extra, to_idx(fix.slot), mapped);
+        } else {
+            set_at(&mut func.data, to_idx(fix.slot), mapped);
+        }
+    }
+    Ok(())
+}
+
 fn copy_inst<A: Allocator + Copy>(
     view: &View<'_>,
     inst: usize,
     val_map: &[u32],
+    fixups: &mut Vec<ValFixup, A>,
     func: &mut Func<A>,
-) -> Result<u32, SimplifyError> {
+) -> u32 {
     let op = view.op(inst);
     let flags = at(view.flags, inst);
     let ty = at(view.tys, inst);
     let attrs = at(view.attrs, inst);
     let loc = at(view.locs, inst);
-    let map_val = |v: u32| -> Result<u32, SimplifyError> {
-        let mapped = val_map.get(to_idx(v)).copied().unwrap_or(NONE);
-        if mapped == NONE {
-            Err(SimplifyError::Refused { inst, what: "unmapped operand in superopt" })
-        } else {
-            Ok(mapped)
-        }
-    };
+    let out_idx = to_u32(func.ops.len());
     let data = match op.info().layout {
         Layout::None => 0,
-        Layout::Data(Field::Value) => map_val(at(view.data, inst))?,
+        Layout::Data(Field::Value) => {
+            let v = at(view.data, inst);
+            let mapped = val_map.get(to_idx(v)).copied().unwrap_or(NONE);
+            if mapped == NONE {
+                fixups.push(ValFixup { in_extra: false, slot: out_idx, old_val: v, inst });
+            }
+            mapped
+        }
         Layout::Data(_) => at(view.data, inst),
         Layout::Extra(fields) => {
             let start = to_u32(func.extra.len());
             let words = view.extra;
             let mut pos = to_idx(at(view.data, inst));
             let mut scrutinee = None;
+            let mut push_mapped = |w: u32, func: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
+                let mapped = val_map.get(to_idx(w)).copied().unwrap_or(NONE);
+                if mapped == NONE {
+                    fixups.push(ValFixup {
+                        in_extra: true,
+                        slot: to_u32(func.extra.len()),
+                        old_val: w,
+                        inst,
+                    });
+                }
+                func.extra.push(mapped);
+            };
             for &field in fields {
                 match field {
                     Field::Value => {
                         let w = at(words, pos);
                         scrutinee = Some(w);
-                        func.extra.push(map_val(w)?);
+                        push_mapped(w, func, fixups);
                         pos += 1;
                     }
                     Field::Block
@@ -1037,7 +1082,7 @@ fn copy_inst<A: Allocator + Copy>(
                         func.extra.push(block);
                         func.extra.push(n_u32);
                         for k in 0..n {
-                            func.extra.push(map_val(at(words, pos + 2 + k))?);
+                            push_mapped(at(words, pos + 2 + k), func, fixups);
                         }
                         pos += 2 + n;
                     }
@@ -1046,7 +1091,7 @@ fn copy_inst<A: Allocator + Copy>(
                         let n = to_idx(n_u32);
                         func.extra.push(n_u32);
                         for k in 0..n {
-                            func.extra.push(map_val(at(words, pos + 1 + k))?);
+                            push_mapped(at(words, pos + 1 + k), func, fixups);
                         }
                         pos += 1 + n;
                     }
@@ -1075,7 +1120,7 @@ fn copy_inst<A: Allocator + Copy>(
                             func.extra.push(block);
                             func.extra.push(argc_u32);
                             for k in 0..argc {
-                                func.extra.push(map_val(at(words, pos + 2 + k))?);
+                                push_mapped(at(words, pos + 2 + k), func, fixups);
                             }
                             pos += 2 + argc;
                         }
@@ -1085,14 +1130,13 @@ fn copy_inst<A: Allocator + Copy>(
             start
         }
     };
-    let out_idx = to_u32(func.ops.len());
     func.ops.push(at(view.ops, inst));
     func.flags.push(flags);
     func.tys.push(ty);
     func.data.push(data);
     func.attrs.push(attrs);
     func.locs.push(loc);
-    Ok(out_idx)
+    out_idx
 }
 
 enum MatFrame {
@@ -1275,6 +1319,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = filled(len, NONE, &alloc);
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut stats = SuperoptStats::default();
     let mut any_rewritten = false;
 
@@ -1287,7 +1332,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         let run_block = !opts.hot_only || hot_blocks.get(b).copied().unwrap_or(false);
         if !run_block {
             for inst in range.start..range.end {
-                let copied = copy_inst(&view, inst, &val_map, &mut func)?;
+                let copied = copy_inst(&view, inst, &val_map, &mut fixups, &mut func);
                 set_at(&mut val_map, inst, copied);
             }
             continue;
@@ -1306,7 +1351,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         }
         if pure_arith == 0 {
             for inst in range.start..range.end {
-                let copied = copy_inst(&view, inst, &val_map, &mut func)?;
+                let copied = copy_inst(&view, inst, &val_map, &mut fixups, &mut func);
                 set_at(&mut val_map, inst, copied);
             }
             continue;
@@ -1327,6 +1372,10 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 if eid != NONE {
                     return Some(eg.uf.find(eid));
                 }
+            } else if val_map.get(vi).copied().unwrap_or(NONE) == NONE {
+                // Operand defined in a dominating block with a higher block index: skip entering
+                // into the e-graph so copy_inst records a ValFixup cleanly.
+                return None;
             }
             eg.add(ENode::Var(v), ty, bits)
         };
@@ -1478,7 +1527,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
                     continue;
                 }
             }
-            let copied = copy_inst(&view, inst, &val_map, &mut func)?;
+            let copied = copy_inst(&view, inst, &val_map, &mut fixups, &mut func);
             set_at(&mut val_map, inst, copied);
             if eid != NONE {
                 let root = eg.uf.find(eid);
@@ -1490,6 +1539,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         }
     }
 
+    apply_val_fixups(fixups.as_slice(), val_map.as_slice(), &mut func)?;
     if !any_rewritten {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats });
     }

@@ -25,7 +25,10 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, each, filled},
+    dce::{
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled,
+        push_bin_emit,
+    },
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -330,8 +333,14 @@ fn emit_scaled_offset<A: Allocator>(func: &mut Func<A>, idx: u32, ty: Ty, scale:
     }
 }
 
-fn emit_addr_with_off<A: Allocator>(func: &mut Func<A>, base: u32, off_val: u32, load_off: i32) -> u32 {
-    let ptr = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, base, off_val);
+fn emit_addr_with_off<A: Allocator>(
+    func: &mut Func<A>,
+    base: EmitVal,
+    off_val: u32,
+    load_off: i32,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    let ptr = push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, base, EmitVal::New(off_val), fixups);
     if load_off != 0 {
         let extra = push_iconst(func, Ty::I64, i64::from(load_off).cast_unsigned());
         push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, ptr, extra)
@@ -494,14 +503,12 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             continue;
         }
         let bound_b = at_u32(&inst_block, to_idx(bound));
-        // Require `body` to be layout-after `hdr` with single predecessor `hdr` and no block params,
-        // and `bound` strictly dominating `hdr` (and defined before `body` in layout order).
-        if body <= hdr
-            || at_u32(&pred_counts, body_i) != 1
+        // Require `body` to have single predecessor `hdr` and no block params, and `bound` strictly
+        // dominating `hdr` (forward references in non-RPO layouts are patched via `ValFixup`).
+        if at_u32(&pred_counts, body_i) != 1
             || !view.params(Block(body)).is_empty()
             || bound_b == hdr
             || !cfg.dominates(bound_b, hdr)
-            || bound_b >= body
         {
             continue;
         }
@@ -565,7 +572,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
 
         let is_invariant_base = |base: u32| -> bool {
             let bb = at_u32(&inst_block, to_idx(base));
-            bb != hdr && bb != body && bb != latch && bb < body && cfg.dominates(bb, hdr)
+            bb != hdr && bb != body && bb != latch && cfg.dominates(bb, hdr)
         };
 
         for inst in brange.start..bterm {
@@ -661,15 +668,24 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         let range = view.block(Block(b32));
 
         if let Some(plan) = plans.iter().find(|p| p.body == b32) {
-            let iv_new = at_u32(&val_map, to_idx(plan.iv));
-            let bound_new = at_u32(&val_map, to_idx(plan.bound));
+            let iv_new = EmitVal::resolve(&val_map, plan.iv);
+            let bound_new = EmitVal::resolve(&val_map, plan.bound);
 
             // Compute clamped lookahead index `i_pf = umin(i + lookahead_delta, bound - 1)`.
             // Inside `body` we are guarded by `i < bound`, so `bound >= 1` and `0 <= i_pf < bound`.
             let k_la = push_iconst(&mut func, Ty::I64, plan.lookahead_delta);
-            let i_plus = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_new, k_la);
+            let i_plus =
+                push_bin_emit(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_new, EmitVal::New(k_la), &mut fixups);
             let k_one = push_iconst(&mut func, Ty::I64, 1);
-            let last_idx = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, bound_new, k_one);
+            let last_idx = push_bin_emit(
+                &mut func,
+                Op::Sub,
+                Flags::NONE,
+                Ty::I64,
+                bound_new,
+                EmitVal::New(k_one),
+                &mut fixups,
+            );
             let i_pf = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, i_plus, last_idx);
 
             let mut inserted_here = 0usize;
@@ -683,9 +699,9 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
                 let Some(&tbl) = plan.strided.get(g.table_idx) else {
                     continue;
                 };
-                let tbl_base = at_u32(&val_map, to_idx(tbl.base));
+                let tbl_base = EmitVal::resolve(&val_map, tbl.base);
                 let t_off = emit_scaled_offset(&mut func, i_pf, Ty::I64, tbl.scale);
-                let t_ptr = emit_addr_with_off(&mut func, tbl_base, t_off, tbl.load_off);
+                let t_ptr = emit_addr_with_off(&mut func, tbl_base, t_off, tbl.load_off, &mut fixups);
 
                 if !at_bool(&strided_handled, g.table_idx) && inserted_here < MAX_PREFETCHES_PER_LOOP {
                     push_prefetch(&mut func, prefetch_id, t_ptr);
@@ -705,8 +721,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
                         }
                     };
                     let d_off = emit_scaled_offset(&mut func, idx_ext, g.scale_ty, g.data_scale);
-                    let d_base = at_u32(&val_map, to_idx(g.data_base));
-                    let d_ptr = emit_addr_with_off(&mut func, d_base, d_off, g.data_load_off);
+                    let d_base = EmitVal::resolve(&val_map, g.data_base);
+                    let d_ptr = emit_addr_with_off(&mut func, d_base, d_off, g.data_load_off, &mut fixups);
                     push_prefetch(&mut func, prefetch_id, d_ptr);
                     inserted_here += 1;
                 }
@@ -730,9 +746,9 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
                     set_at(&mut strided_handled, si, true);
                     continue;
                 }
-                let s_base = at_u32(&val_map, to_idx(s.base));
+                let s_base = EmitVal::resolve(&val_map, s.base);
                 let s_off = emit_scaled_offset(&mut func, i_pf, Ty::I64, s.scale);
-                let s_ptr = emit_addr_with_off(&mut func, s_base, s_off, s.load_off);
+                let s_ptr = emit_addr_with_off(&mut func, s_base, s_off, s.load_off, &mut fixups);
                 push_prefetch(&mut func, prefetch_id, s_ptr);
                 set_at(&mut strided_handled, si, true);
                 inserted_here += 1;
@@ -750,12 +766,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         }
     }
 
-    for fixup in fixups.iter() {
-        match *fixup {
-            ValFixup::Data { inst, old_val } => set_at(&mut func.data, inst, at_u32(&val_map, to_idx(old_val))),
-            ValFixup::Extra { pos, old_val } => set_at(&mut func.extra, pos, at_u32(&val_map, to_idx(old_val))),
-        }
-    }
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in insert_software_prefetch")?;
 
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(PrefetchOutput { func, stats })

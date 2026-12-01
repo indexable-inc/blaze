@@ -168,7 +168,8 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
     assert_eq!(error.what, What::pack(&bstd));
     assert_eq!(error.shelf, shelf::ShelfAt::Home);
     let said = blaze_own::format_in!(heap(), "{error}");
-    assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("`blaze-std`") && said.contains("~/.blaze/v2/toolchain"), "{said}");
+    let want_shelf = blaze_own::format_in!(heap(), "~/{}", blaze_paths::home::TOOLCHAIN);
+    assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("`blaze-std`") && said.contains(want_shelf.as_str()), "{said}");
 
     // Another toolchain is not opened in its place (rule 3).
     let other = ToolchainId([9; 32]);

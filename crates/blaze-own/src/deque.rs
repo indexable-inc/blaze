@@ -636,22 +636,6 @@ impl<T, A: Allocator> IndexMut<usize> for VecDeque<T, A> {
     }
 }
 
-/// The old names, whose cost the name did not say; each forwards to the one that says it.
-impl<T, A: Allocator> VecDeque<T, A> {
-    #[deprecated(note = "linear: use `insert_shift`, which says so")]
-    #[track_caller]
-    #[inline]
-    pub fn insert(&mut self, index: usize, value: T) {
-        self.insert_shift(index, value);
-    }
-
-    #[deprecated(note = "linear: use `remove_shift`, which says so")]
-    #[inline]
-    pub fn remove(&mut self, index: usize) -> Option<T> {
-        self.remove_shift(index)
-    }
-}
-
 impl<T: Clone, A: Allocator + Clone> Clone for VecDeque<T, A> {
     /// Allocates from the collection's own allocator: prefer `clone_in`.
     /// Front first, unwrapped; one block copy per run for `TrivialClone` values.

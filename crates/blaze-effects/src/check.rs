@@ -72,14 +72,18 @@ impl Declared {
         if !(pure || noalloc || nopanic || nonblocking) {
             return None;
         }
-        let mut bound = if pure { EffectSet::PURE_BOUND } else { EffectSet::ALL };
-        let marks = [(noalloc, EffectSet::ALLOC), (nopanic, EffectSet::PANIC), (nonblocking, EffectSet::BLOCK)];
-        for (on, word) in marks {
-            if on {
-                bound = bound.difference(word);
-            }
+        let mut drop = EffectSet::PURE;
+        if noalloc {
+            drop = drop.union(EffectSet::ALLOC);
         }
-        Some(Declared::Bound(bound))
+        if nopanic {
+            drop = drop.union(EffectSet::PANIC);
+        }
+        if nonblocking {
+            drop = drop.union(EffectSet::BLOCK);
+        }
+        let base = if pure { EffectSet::PURE_BOUND } else { EffectSet::ALL };
+        Some(Declared::Bound(base.difference(drop)))
     }
 }
 

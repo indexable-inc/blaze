@@ -16,7 +16,7 @@
 //! root module only, so bstd's row names no `std` and `extern crate std;` in `rt` binds nothing.
 //!
 //! Prints `bstd rt: solved .. over records ..` and the `std` bindings each side holds.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -60,7 +60,7 @@ impl Load<'static> for Kept {
 fn bstd_rt_names_std_over_records_as_over_names() {
     let g = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak_static(Box::new_in(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}")), g));
     let files = Box::leak_static(Box::new_in([("/hb/src/main.rs".to_string(), MAIN.to_string())], g));
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -199,7 +199,7 @@ fn bstd_rt_names_std_over_records_as_over_names() {
 fn the_shelfs_crates_read_with_every_module_file() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf_dir = format!("{home}/.blaze/v2/toolchain");
+    let shelf_dir = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let mut shelf = DirShelf::new(shelf_dir.clone());
     let id = blaze_toolchain::PINNED;
     let manifest = blaze_toolchain::shelf::open_manifest(&mut shelf, id).expect("the manifest");

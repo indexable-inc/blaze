@@ -173,9 +173,12 @@ impl<const N: usize> FixedString<N> {
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        // SAFETY: bytes `..len` are only ever written from whole `str`s (`try_push_str`), so
-        // they are UTF-8 and end at a character's boundary.
-        unsafe { core::str::from_utf8_unchecked(&self.bytes[..self.len]) }
+        // SAFETY: `self.len <= N` is maintained by `new`, `clear`, and `try_push_str`, and
+        // bytes `..self.len` are only ever written from valid UTF-8 `str`s.
+        unsafe {
+            let bytes = core::slice::from_raw_parts(self.bytes.as_ptr(), self.len);
+            core::str::from_utf8_unchecked(bytes)
+        }
     }
 
     #[inline]
@@ -198,12 +201,17 @@ impl<const N: usize> FixedString<N> {
     /// earlier write was refused (the refusal is sticky).
     pub fn try_push_str<'t>(&mut self, text: &'t str) -> Result<(), Full<&'t str>> {
         self.needed = self.needed.saturating_add(text.len());
-        let end = self.len + text.len();
+        let Some(end) = self.len.checked_add(text.len()) else {
+            self.refused = true;
+            return Err(Full { value: text, cap: N });
+        };
         if self.refused || end > N {
             self.refused = true;
             return Err(Full { value: text, cap: N });
         }
-        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        if let Some(dst) = self.bytes.get_mut(self.len..end) {
+            dst.copy_from_slice(text.as_bytes());
+        }
         self.len = end;
         Ok(())
     }

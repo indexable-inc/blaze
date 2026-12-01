@@ -2,7 +2,7 @@
 //! Computer Modern fonts KaTeX ships) turns the source into a flat list of positioned glyphs, rules and outlines in ems;
 //! the painter draws them itself (paint.rs `emit_math`) with its glyph atlas and panels, so a formula is crisp at any zoom
 //! and needs no web view. Nothing here touches the screen or a font: a [`Typeset`] is plain numbers, and the same source
-//! always gives the same one. Ported from den-native's math.rs (docs/math.md there has the choice of RaTeX).
+//! always gives the same one. Ported from den-native's math.rs (den:docs/math.md has the choice of RaTeX).
 //!
 //! Where formulas are found in the words is markdown.rs (`$…$`, `\(…\)` inline, `$$…$$`, `\[…\]` displayed); a chat's
 //! displayed formula on lines of its own, or in a ```math fence, is a row of its own (harness-native's chat.rs).

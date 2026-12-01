@@ -35,7 +35,7 @@ use crate::ids::{FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, UintTy};
 use crate::portable::{PNode, PTy, PTys};
 use crate::region_facts::HeadRegionRead;
 use crate::regions::{Arity, MOST_REGION_STEPS, Region, region_arity};
-use crate::world::{AdtKind, PClause, Question, Reads, Shape, World};
+use crate::world::{AdtKind, AssocItem, PClause, Question, Reads, Shape, World};
 
 mod item_bounds;
 
@@ -91,6 +91,18 @@ fn shape_is_body_local(shape: SShape) -> bool {
         _ => false,
     }
 }
+
+fn typeck_shape_is_body_local(shape: Shape) -> bool {
+    match shape {
+        Shape::Closure => true,
+        Shape::Adt(k) | Shape::FnDef(k) | Shape::Opaque(k) | Shape::Foreign(k) => is_inner_def(k.0),
+        Shape::Dynamic(Some(k)) => is_inner_def(k.0),
+        _ => false,
+    }
+}
+
+/// Maximum cached `(Shape, Name)` inherent-item lookup entries retained per [`FactCache`] (Rule 18).
+const MOST_INHERENT_CACHE: usize = 65_536;
 
 struct TraitRow {
     flags: STraitFlags,
@@ -166,12 +178,19 @@ struct LangRow {
     touched_gen: Cell<u32>,
 }
 
+struct InherentRow {
+    span: Span,
+    reads: Span,
+    touched_gen: Cell<u32>,
+}
+
 /// Key inserted into a persistent [`FactCache`] table during one body round, paired with
 /// whether it is sound to retain across bodies on a clean commit.
 #[derive(Clone, Copy)]
 enum AddedKey {
     Trait(u128),
     Impls(u128, SShape),
+    Inherent(Shape, Name),
     Header(u128),
     Adt(u128),
     Sig(u128),
@@ -191,6 +210,7 @@ struct RoundSnap {
     variants: usize,
     impl_defs: usize,
     impl_columns: usize,
+    inherent_items: usize,
     cached_reads: usize,
     erased: Option<STy>,
 }
@@ -275,6 +295,12 @@ pub struct FactCache<'a> {
     assoc: HashMap<u128, AssocRow, Alloc<'a>>,
     opaques: HashMap<u128, OpaqueRow, Alloc<'a>>,
     lang: HashMap<Lang, LangRow, Alloc<'a>>,
+    /// Per-stretch bounded cache of `Question::Inherent(shape, name)` lookup results, with exact
+    /// `(Question::Inherent(shape, name), digest)` replay on cross-body hits (Rule 21).
+    inherent: HashMap<(Shape, Name), InherentRow, Alloc<'a>>,
+    inherent_items: Vec<AssocItem, Alloc<'a>>,
+    /// Ephemeral scratch buffer used when `inherent` reaches [`MOST_INHERENT_CACHE`].
+    inherent_scratch: Vec<AssocItem, Alloc<'a>>,
     /// Compact side-log of `(Question, digest)` reads captured when each reusable entry was
     /// first populated, replayed into later bodies' `ReadList` on cache hits.
     cached_reads: Vec<(Question, u64), Alloc<'a>>,
@@ -746,6 +772,9 @@ impl<'a> FactCache<'a> {
             assoc: HashMap::new_in(alloc),
             opaques: HashMap::new_in(alloc),
             lang: HashMap::new_in(alloc),
+            inherent: HashMap::new_in(alloc),
+            inherent_items: Vec::new_in(alloc),
+            inherent_scratch: Vec::new_in(alloc),
             cached_reads: Vec::new_in(alloc),
             body_replayed: RefCell::new(Vec::new_in(alloc)),
             reuse_mode: false,
@@ -805,6 +834,9 @@ impl<'a> FactCache<'a> {
             for r in self.lang.values() {
                 r.touched_gen.set(0);
             }
+            for r in self.inherent.values() {
+                r.touched_gen.set(0);
+            }
             self.body_gen = 1;
         } else {
             self.body_gen += 1;
@@ -820,6 +852,7 @@ impl<'a> FactCache<'a> {
             variants: self.variants.len(),
             impl_defs: self.impl_defs.len(),
             impl_columns: self.impl_columns.len(),
+            inherent_items: self.inherent_items.len(),
             cached_reads: self.cached_reads.len(),
             erased: self.erased,
         };
@@ -850,6 +883,7 @@ impl<'a> FactCache<'a> {
             self.variants.truncate(self.round_snap.variants);
             self.impl_defs.truncate(self.round_snap.impl_defs);
             self.impl_columns.truncate(self.round_snap.impl_columns);
+            self.inherent_items.truncate(self.round_snap.inherent_items);
             self.cached_reads.truncate(self.round_snap.cached_reads);
             self.erased = self.round_snap.erased;
         } else {
@@ -873,6 +907,9 @@ impl<'a> FactCache<'a> {
             AddedKey::Impls(d, s) => {
                 self.impls.remove(&(d, s));
                 self.impl_cols.remove(&(d, s));
+            }
+            AddedKey::Inherent(s, n) => {
+                self.inherent.remove(&(s, n));
             }
             AddedKey::Header(k) => {
                 self.headers.remove(&k);
@@ -910,6 +947,7 @@ impl<'a> FactCache<'a> {
         self.header_cols.clear();
         self.header_impl_defs.clear();
         self.header_columns.clear();
+        self.inherent_scratch.clear();
         self.retries = 0;
         self.counted = Converted::default();
     }
@@ -2730,6 +2768,64 @@ impl<'a> FactCache<'a> {
         }
         out.extend_from_slice(bucket);
         Ok(())
+    }
+
+    /// Cached per-stretch lookup for `Question::Inherent(shape, name)`: returns the inherent
+    /// associated items for `(shape, name)`, populating via `reads.inherent(shape, name)` on miss
+    /// and replaying the exact `(Question::Inherent(shape, name), digest)` read on cross-body
+    /// cache hits (Rule 21), with `body_gen` & rollback hygiene matching `Impls` and bounded by
+    /// [`MOST_INHERENT_CACHE`] (Rule 18).
+    pub fn inherent<W: World>(
+        &mut self,
+        shape: Shape,
+        name: Name,
+        reads: &mut Reads<'_, '_, W>,
+    ) -> Result<&[AssocItem], Stop> {
+        let cached = if let Some(row) = self.inherent.get(&(shape, name)) {
+            self.touch_row(&row.touched_gen, row.reads);
+            Some(row.span)
+        } else {
+            None
+        };
+        let span = match cached {
+            Some(span) => Some(span),
+            None => {
+                let holes_before = reads.hole_count();
+                let got = reads.inherent(shape, name)?;
+                if self.inherent.len() >= MOST_INHERENT_CACHE {
+                    self.inherent_scratch.clear();
+                    self.inherent_scratch.extend_from_slice(got);
+                    None
+                } else {
+                    let start = self.inherent_items.len();
+                    self.inherent_items.extend_from_slice(got);
+                    let span = Span::of(&self.inherent_items, start);
+                    let mut reusable = self.reuse_mode
+                        && !typeck_shape_is_body_local(shape)
+                        && reads.hole_count() == holes_before
+                        && got.iter().all(|it| !is_inner_def(it.item.0) && !is_inner_def(it.container.0));
+                    let row_reads = if self.reuse_mode {
+                        let s_start = self.cached_reads.len();
+                        self.push_read(reads, Question::Inherent(shape, name), &mut reusable);
+                        Span::of(&self.cached_reads, s_start)
+                    } else {
+                        Span::default()
+                    };
+                    self.inherent.insert(
+                        (shape, name),
+                        InherentRow { span, reads: row_reads, touched_gen: Cell::new(self.body_gen) },
+                    );
+                    if self.reuse_mode {
+                        self.round_added.push((AddedKey::Inherent(shape, name), reusable));
+                    }
+                    Some(span)
+                }
+            }
+        };
+        Ok(match span {
+            Some(span) => span.get(&self.inherent_items),
+            None => self.inherent_scratch.as_slice(),
+        })
     }
 
     /// The allocator the cache is in.

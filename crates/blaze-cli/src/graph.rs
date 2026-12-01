@@ -443,7 +443,7 @@ pub fn target_of(
     // The build script's run target is this machine's (the unit graph's host today).
     let cuts = blaze_world::panic::Cuts::read(view, TRIPLE).map_err(|e| refused(&e))?;
     let panic = blaze_world::panic::unit_panic(program, blaze_world::Side::Target, kind, &cuts).map_err(|e| refused(&e))?;
-    let atoms = view.cfg(TRIPLE).ok_or(CliError::Text { what: "the pinned toolchain was not cut for this machine's target" })?;
+    let atoms = view.cfg(TRIPLE).ok_or_else(|| CliError::Text { what: "the pinned toolchain was not cut for this machine's target" })?;
     let mut listed = Vec::new_in(frame);
     listed.extend(atoms);
     // What `rustc --print cfg` says for the target, which cargo matches `target.'cfg(..)'` against.

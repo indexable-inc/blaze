@@ -2297,7 +2297,7 @@ fn a_dependency_source_is_never_statted() {
     typed_crates(&io, Typed::Plain);
     let _ = engine_from(&io, 2, false);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let source = Path::new(&format!("h/.blaze/v2/sources/{}/src/lib.rs", "0".repeat(64))).expect("a path");
+    let source = Path::new(&format!("h/{}/{}/src/lib.rs", blaze_paths::home::SOURCES, "0".repeat(64))).expect("a path");
     io.need_fs().expect("files").root().publish(&cx, &source, Content::bytes(b"pub fn dep() {}\n"), Durable::No).expect("write");
     let (_, now) = engine_from(&io, 2, false);
     println!("a dependency's source written: {}", sweep_line(&io));

@@ -80,11 +80,14 @@ pub(crate) trait CloneSlice: Clone {
 impl<T: Clone> CloneSlice for T {
     #[inline]
     default unsafe fn clone_to(values: &[T], dst: *mut T, count: &mut usize) {
-        for value in values {
+        let mut i = 0;
+        while let Some(value) = values.get(i) {
             let copy = value.clone();
             // SAFETY: slot `*count` is one of the empty slots the caller gave.
             unsafe { dst.add(*count).write(copy) };
             *count += 1;
+            let Some(next) = i.checked_add(1) else { break };
+            i = next;
         }
     }
 
@@ -120,7 +123,15 @@ pub(crate) trait Find: PartialEq + Sized {
 impl<T: PartialEq> Find for T {
     #[inline]
     default fn find(values: &[T], needle: &T) -> Option<usize> {
-        values.iter().position(|value| value == needle)
+        let mut i = 0;
+        while let Some(value) = values.get(i) {
+            if value == needle {
+                return Some(i);
+            }
+            let Some(next) = i.checked_add(1) else { break };
+            i = next;
+        }
+        None
     }
 }
 

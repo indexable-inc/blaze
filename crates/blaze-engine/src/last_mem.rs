@@ -247,6 +247,25 @@ impl<'a> Answer<'a> {
         Ok(())
     }
 
+    fn cell_moved_at(&self, id: &CellId) -> Result<Option<Gen>, LastError> {
+        if let Some(slot) = self.work.as_ref().and_then(|work| work.cells.get(id)) {
+            return Ok(slot.map(|(_, at)| at));
+        }
+        if let Some(&(_, at)) = self.cells.get(id) {
+            return Ok(Some(at));
+        }
+        let Some(page) = self.page(id.of, Ask::Cell(id.cell))? else {
+            return Ok(None);
+        };
+        if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            return Ok(page.cell_prefix(id, Some(tasks)).map(|(_, moved_at)| moved_at));
+        }
+        Ok(page.cell(id).map(|(_, at)| at))
+    }
+
     fn cell_entry(&self, id: &CellId) -> Result<Option<(ContentId, Gen)>, LastError> {
         if let Some(slot) = self.work.as_ref().and_then(|work| work.cells.get(id)) {
             return Ok(*slot);
@@ -265,13 +284,12 @@ impl<'a> Answer<'a> {
                 return Ok(None);
             };
             // Compact `BEP7` stores a 16-byte BLAKE3 prefix in `CELLS`; recover the full 32-byte
-            // digest from the definer's `ROWS.defines` on the same content page when it matches.
+            // digest from the definer's `Cell`-sorted `ROWS.defines` in O(log D).
             let full = page
                 .row_with_tasks(id.of, tasks)
                 .and_then(|row| {
-                    row.defines().find_map(|(c, d)| {
-                        (c == id.cell && crate::pages::digest_prefix16(&d) == prefix).then_some(d)
-                    })
+                    row.define_of(id.cell)
+                        .filter(|d| crate::pages::digest_prefix16(d) == prefix)
                 })
                 .unwrap_or_else(|| {
                     let mut bytes = [0u8; 32];
@@ -285,7 +303,7 @@ impl<'a> Answer<'a> {
 
     /// Presence in the cell table, including an explicitly stored absent digest.
     pub fn has_cell(&self, id: &CellId) -> Result<bool, LastError> {
-        Ok(self.cell_entry(id)?.is_some())
+        Ok(self.cell_moved_at(id)?.is_some())
     }
 
     pub fn current_owed_tasks(&self) -> &SMap<'a, Name, Planned> {
@@ -565,8 +583,8 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn moved(&self, cell: CellId) -> Serial {
-        match self.cell_entry(&cell).ok().flatten() {
-            Some((_, at)) => Serial(at.0),
+        match self.cell_moved_at(&cell).ok().flatten() {
+            Some(at) => Serial(at.0),
             None => Serial(self.current_owed_cells().get(&cell).map_or(0, |at| at.0)),
         }
     }

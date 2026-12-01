@@ -42,6 +42,7 @@ use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
 use super::super::item_shown::ItemShown;
+use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
 use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowRefused, BorrowVerdict, FactUnread, NamesSource, Origin, Read, Records, Want, Words, checker_of};
 
@@ -292,16 +293,32 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     file_reads(&g.s, reads);
     let some_variant = r.index.lang("Some").map(checker_of);
     let mut desugar_containers: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-    for lang in ["Try", "future_trait", "fn", "fn_mut", "fn_once", "deref_mut", "index_mut"] {
+    for lang in [
+        "Try",
+        "From",
+        "future_trait",
+        "fn",
+        "fn_mut",
+        "fn_once",
+        "async_fn",
+        "async_fn_mut",
+        "async_fn_once",
+        "deref",
+        "deref_mut",
+        "index",
+        "index_mut",
+    ] {
         if let Some(lib) = r.index.lang(lang) {
             desugar_containers.push(checker_of(lib));
         }
     }
-    for lang in ["branch", "from_residual", "into_future", "poll"] {
+    for lang in ["branch", "from_output", "from_residual", "from_yeet", "from", "into_future", "poll"] {
         if let Some(lib) = r.index.lang(lang) {
             desugar_containers.push(checker_of(lib));
-            if let Some(home) = r.names.home_of(lib) {
-                desugar_containers.push(checker_of(home));
+            if let Some((owner, name)) = r.names.member_owner(lib) {
+                let owner_ck = checker_of(owner);
+                desugar_containers.push(owner_ck);
+                desugar_containers.push(member_key_of(owner_ck, MemberKind::Fn, name));
             }
         }
     }
@@ -665,12 +682,13 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
     if matches!(ItemShown::of(r.names, &*r.keys, k).path(), Some("core::mem::forget" | "core::mem::drop")) {
         return Ok(Callee::Forgets);
     }
-    if let Some(Origin::Member { container, name, .. }) = r.keys.origin(k) {
-        let container = *container;
+    if let Some(Origin::Member { container, kind, name }) = r.keys.origin(k) {
+        let (container, kind) = (*container, *kind);
         let name: &str = name;
         if desugar_containers.contains(&container) || desugar_containers.contains(&k) {
             return Ok(Callee::Plain);
         }
+        let into = name == "into";
         let leak = name == "leak";
         let new = name == "new";
         let tests = match name {
@@ -678,39 +696,53 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
             "is_some" => Some(false),
             _ => None,
         };
-        if leak || new || tests.is_some() {
-            if !r.store.impls.contains_key(&container)
-                && let Some(lib) = r.keys.library_in(r.names, container)
-                && !r.store.maps.traits.contains_key(&lib)
-                && !r.store.trait_defs.contains_key(&container)
-            {
-                super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;
+        if kind == MemberKind::Fn {
+            // `core::convert::Into::into` is the blanket forwarder to `From::from` (which carries
+            // `#[lang = "From"]` / `#[lang = "from"]`, whereas `Into` has no `#[lang]` attribute).
+            if into && matches!(ItemShown::of(r.names, &*r.keys, container).path(), Some("core::convert::Into")) {
+                return Ok(Callee::Plain);
             }
-            if let Some(imp) = r.store.impls.get(&container)
-                && imp.trait_.is_none()
-                && let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty)
-            {
-                if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
-                    return Ok(Callee::Forgets);
-                }
-                if let Some(none_if_true) = tests
-                    && let Some(some) = some_variant
+            if !r.store.trait_defs.contains_key(&container) {
+                if !r.store.impls.contains_key(&container)
+                    && let Some(lib) = r.keys.library_in(r.names, container)
+                    && !r.store.maps.traits.contains_key(&lib)
+                    && r.names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Impl)
                 {
-                    if !r.store.adts.contains_key(&self_adt)
-                        && let Some(lib) = r.keys.library_in(r.names, self_adt)
+                    super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;
+                }
+                if let Some(imp) = r.store.impls.get(&container) {
+                    if let Some(tr) = imp.trait_ {
+                        if desugar_containers.contains(&tr)
+                            || (into && matches!(ItemShown::of(r.names, &*r.keys, tr).path(), Some("core::convert::Into")))
+                        {
+                            return Ok(Callee::Plain);
+                        }
+                    } else if (leak || new || tests.is_some())
+                        && let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty)
                     {
-                        super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
-                    }
-                    if let Some(row) = r.store.adts.get(&self_adt)
-                        && row.variants.len() == 2
-                        && let Some(s) = row.variants.iter().position(|x| x.key == some)
-                    {
-                        let (s, n) = (s as u32, 1 - s as u32);
-                        return Ok(if none_if_true {
-                            Callee::Discriminates { on_true: n, on_false: s }
-                        } else {
-                            Callee::Discriminates { on_true: s, on_false: n }
-                        });
+                        if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
+                            return Ok(Callee::Forgets);
+                        }
+                        if let Some(none_if_true) = tests
+                            && let Some(some) = some_variant
+                        {
+                            if !r.store.adts.contains_key(&self_adt)
+                                && let Some(lib) = r.keys.library_in(r.names, self_adt)
+                            {
+                                super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
+                            }
+                            if let Some(row) = r.store.adts.get(&self_adt)
+                                && row.variants.len() == 2
+                                && let Some(s) = row.variants.iter().position(|x| x.key == some)
+                            {
+                                let (s, n) = (s as u32, 1 - s as u32);
+                                return Ok(if none_if_true {
+                                    Callee::Discriminates { on_true: n, on_false: s }
+                                } else {
+                                    Callee::Discriminates { on_true: s, on_false: n }
+                                });
+                            }
+                        }
                     }
                 }
             }

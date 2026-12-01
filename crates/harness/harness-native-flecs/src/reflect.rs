@@ -1,7 +1,7 @@
 //! The world described from flecs's own reflection: what each component holds, which the host keeps, what reflection still
 //! leaves out, and (with the json addon) the rows a query string matches.
 //!
-//! This is the schema the repl turns into types for a cell's check (docs/repl-live-types.md): it is read from the world as it
+//! This is the schema the repl turns into types for a cell's check (den:docs/repl-live-types.md): it is read from the world as it
 //! is now, so a component a plugin or a script registered later is in it, and nothing is written by hand on either side.
 //!
 //! Driver over flecs's reflection and json addon. Each reader has an `_in` form that writes its text in the allocator it is

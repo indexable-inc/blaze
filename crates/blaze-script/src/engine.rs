@@ -457,16 +457,16 @@ pub struct Layout {
 
 /// The one place a script lays out a daemon's home.
 pub fn layout(home: &Path) -> Layout {
-    let state = home.join("v2");
+    let state = home.to_owned();
     Layout {
         home: home.to_owned(),
         socket: home.join("v2.sock"),
-        store: state.join("store"),
+        store: state.join(blaze_paths::home::names::STORE),
         lock: state.join("serve.lock"),
         log: state.join("serve.log"),
         profile: state.join("profile"),
         builds: home.join("build"),
-        sources: home.join("sources"),
+        sources: home.join(blaze_paths::home::names::SOURCES),
         state,
     }
 }
@@ -1696,6 +1696,6 @@ mod tests {
         assert_eq!(last_chars("hé", 3), "hé");
         assert_eq!(first_chars("héllo", 2), "hé");
         assert_eq!(dumps_sorted(&json!({"b": 1, "a": {"d": 2, "c": [1]}})), r#"{"a": {"c": [1], "d": 2}, "b": 1}"#);
-        assert_eq!(layout(Path::new("/h")).store, PathBuf::from("/h/v2/store"));
+        assert_eq!(layout(Path::new("/h")).store, PathBuf::from("/h").join(blaze_paths::home::names::STORE));
     }
 }

@@ -772,6 +772,9 @@ impl CellKind {
 /// (engine_bodies.rs `run_stretch`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ScopeReadsAs {
+    /// Goldilocks 3-grain interface cells (`ModNames` / `ModExports` / `CrateMeta` + 128-bit
+    /// `ModBloom` filters): the one default production path.
+    Interface,
     /// [`Whole`].
     Whole,
     /// [`Cells`].
@@ -782,9 +785,15 @@ pub(crate) enum ScopeReadsAs {
 }
 
 impl ScopeReadsAs {
-    /// The command's default: cell-grain scope reads and impl tables, so an unrelated item
-    /// added to a crate does not wake bodies or impl tables that never read it.
-    pub(crate) const DEFAULT: ScopeReadsAs = ScopeReadsAs::Cells;
+    /// The command's default: Goldilocks 3-grain interface cells (`ModNames`/`ModExports` +
+    /// `ModBloom`, `CrateMeta`), minimizing reader-edge cardinality while preserving zero false
+    /// negatives.
+    pub(crate) const DEFAULT: ScopeReadsAs = ScopeReadsAs::Interface;
+
+    /// Whether this strategy projects module/binding/crate-meta reads onto [`blaze_scope::names_cells::InterfaceCell`].
+    pub(crate) fn is_interface(self) -> bool {
+        matches!(self, ScopeReadsAs::Interface)
+    }
 }
 
 /// The strategy of one seam: what a body's coarse reads widen to.
@@ -815,12 +824,98 @@ impl ScopeReadsAs {
     /// [`ScopeReads::TABLES_AT_CELLS`] of the chosen strategy.
     pub(crate) fn tables_at_cells(self) -> bool {
         match self {
+            ScopeReadsAs::Interface => <Interface as ScopeReads>::TABLES_AT_CELLS,
             ScopeReadsAs::Whole => <Whole as ScopeReads>::TABLES_AT_CELLS,
             ScopeReadsAs::Cells => <Cells as ScopeReads>::TABLES_AT_CELLS,
             #[cfg(test)]
             ScopeReadsAs::PlantedCells => <PlantedCells as ScopeReads>::TABLES_AT_CELLS,
         }
     }
+}
+
+/// Goldilocks 3-grain interface strategy: module-level `ModNames` (own crate) / `ModExports`
+/// (dependency crate) with 128-bit `ModBloom` masks, plus crate-level `CrateMeta`.
+pub(crate) struct Interface;
+
+impl ScopeReads for Interface {
+    const TABLES_AT_CELLS: bool = true;
+
+    fn incoherent_fact(_scope: &[Name], _push: &mut dyn FnMut(Name, Cell)) {}
+}
+
+/// Projects a [`blaze_scope::names_cells::NameCell`] onto its Goldilocks interface cell key when
+/// operating under [`ScopeReadsAs::Interface`]:
+/// - Own-crate `Binding` / `Module` / `Textual` -> `InterfaceCell::ModNames { module }`
+/// - Foreign-crate `Binding` / `Module` -> `InterfaceCell::ModExports { module }`
+/// - Crate metadata (`Root`, `Lang`, `Incoherent`, `InternalSymbols`, `Links`, `Files`,
+///   `Extensions`, `CfgAtoms`, `Exports`) -> `InterfaceCell::CrateMeta { krate }`
+/// - Item-grain cells (`Item`, `Members`, `Expansion`, `MemberOf`, `VariantOf`, `Variants`,
+///   `Beginning`, `ImplRows`, `Whole`) return `None` and retain their exact `NameCell` key.
+pub(crate) fn project_interface_cell(own_prefix: [u8; 8], cell: blaze_scope::names_cells::NameCell) -> Option<Cell> {
+    use blaze_scope::names_cells::{InterfaceCell, NameCell};
+    let projected = match cell {
+        NameCell::Binding { module, .. } | NameCell::Module { module } => {
+            if module.crate_prefix() == own_prefix {
+                InterfaceCell::ModNames { module }.key()
+            } else {
+                InterfaceCell::ModExports { module }.key()
+            }
+        }
+        NameCell::Textual { module } => InterfaceCell::ModNames { module }.key(),
+        NameCell::Root { krate }
+        | NameCell::Lang { krate }
+        | NameCell::Incoherent { krate }
+        | NameCell::InternalSymbols { krate }
+        | NameCell::Links { krate }
+        | NameCell::Files { krate }
+        | NameCell::Extensions { krate }
+        | NameCell::CfgAtoms { krate }
+        | NameCell::Exports { krate } => InterfaceCell::CrateMeta { krate }.key(),
+        NameCell::Variants { .. }
+        | NameCell::Item { .. }
+        | NameCell::Members { .. }
+        | NameCell::Expansion { .. }
+        | NameCell::MemberOf { .. }
+        | NameCell::VariantOf { .. }
+        | NameCell::Beginning { .. }
+        | NameCell::ImplRows { .. }
+        | NameCell::Whole { .. } => return None,
+    };
+    Some(Cell(projected))
+}
+
+/// Returns the canonical `InterfaceCell` (`ModNames` for own-crate modules, `ModExports` for
+/// foreign-crate modules) for a module read by a task belonging to `own_prefix`.
+#[inline]
+pub(crate) fn module_interface_cell(own_prefix: [u8; 8], module: blaze_id::ItemKey) -> Cell {
+    use blaze_scope::names_cells::InterfaceCell;
+    if module.crate_prefix() == own_prefix {
+        Cell(InterfaceCell::ModNames { module }.key())
+    } else {
+        Cell(InterfaceCell::ModExports { module }.key())
+    }
+}
+
+/// Deterministically sorts and merges duplicate `(CellId, Name, ModBloom)` edges by bitwise-ORing
+/// their 128-bit Bloom masks (Rule 25, Rule 30: one home shared by `Names`, `Heads`, and `Bodies`).
+pub(crate) fn union_reader_blooms<A: core::alloc::Allocator>(
+    blooms: &mut blaze_own::Vec<(CellId, Name, blaze_engine::ModBloom), A>,
+) {
+    if blooms.len() <= 1 {
+        return;
+    }
+    blooms.sort_unstable_by_key(|&(cell, reader, _)| (cell, reader));
+    let mut write = 0usize;
+    for read in 0..blooms.len() {
+        let (cell, reader, mask) = blooms[read];
+        if write > 0 && blooms[write - 1].0 == cell && blooms[write - 1].1 == reader {
+            blooms[write - 1].2 = blooms[write - 1].2.union(mask);
+        } else {
+            blooms[write] = (cell, reader, mask);
+            write += 1;
+        }
+    }
+    blooms.truncate(write);
 }
 
 /// Today's strategy: the impl-bucket fact read as every scope crate's record, whole.

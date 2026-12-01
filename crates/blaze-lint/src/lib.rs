@@ -307,7 +307,8 @@ pub enum Rule {
     UnusedMut = 44,
     /// Calling `.leak()` / `Box::leak` / `Vec::leak` outside process-root initialization: bump
     /// arenas should use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()` (backed
-    /// by `BumpAlloc`), and intentional `'static` allocations should use `ProgramArena` or `const`.
+    /// by `BumpAlloc`), and intentional long-lived arena allocations should use
+    /// `blaze_own::ArenaBase`/`Ref32` or `const`.
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
     /// Three or more adjacent `Vec`/`AVec`/`StdVec` local declarations or struct fields where a

@@ -3,7 +3,7 @@
 //! names. It ends one of two ways, both useful: his `main` type-checks, or the test prints the
 //! work list (every lowering finding, every `Gap`, or the one typed failure, each with the item
 //! it names, in the order met) and the README's port notes carry it. It needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain`, as tests/names.rs does.
+//! toolchain under `$HOME/.blaze/toolchain`, as tests/names.rs does.
 
 #![feature(allocator_api)]
 
@@ -73,7 +73,7 @@ fn outcome(checked: &Result<blaze_typeck::Checked<'static>, CheckFail>) -> Strin
 fn shared_records_hold_no_body_type() {
     const BODY: &str = "fn sorts(v: &[u32]) -> usize {\n    let f = |a: &u32| *a;\n    v.len() + f(&v[0]) as usize\n}\nfn copies(x: u32) -> u32 {\n    x.clone()\n}\nfn main() {}\n";
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BODY.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -127,7 +127,7 @@ fn shared_records_hold_no_body_type() {
 fn a_macro_written_member_checks() {
     const BODY: &str = "fn most() {\n    let _most: u32 = u32::MAX;\n}\n";
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BODY.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -175,7 +175,7 @@ fn a_macro_written_member_checks() {
 fn a_plain_main_is_std_mains_input() {
     const BODY: &str = "fn main() {}\n";
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), BODY.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -204,7 +204,7 @@ fn a_plain_main_is_std_mains_input() {
 fn his_main_through_the_checker() {
     let start = Instant::now();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -634,7 +634,7 @@ fn the_entry_programs_as_far_as_each_gets() {
     use blaze_ladder::run::{NewFront, build_stubbed};
     use std::{env, fs, thread};
     let home = env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     // `Io` is in no prelude (D104): the old shape names it by path, so the refusal is `Grant`'s,
     // not an unresolved name.
     let whole = "use std::Io;\n\nfn main(cx: &Cx, io: Io) -> Result<(), Error> {\n    io.need_out()?.line(cx, \"Hello, world!\")?;\n    Ok(())\n}\n";

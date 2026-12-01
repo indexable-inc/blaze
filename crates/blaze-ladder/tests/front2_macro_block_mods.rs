@@ -1,5 +1,5 @@
 //! Items a macro expansion in statement position declares in a block, through the real front
-//! end with the installed toolchain (`$HOME/.blaze/v2/toolchain`, as tests/front2_block_mods.rs):
+//! end with the installed toolchain (`$HOME/.blaze/toolchain`, as tests/front2_block_mods.rs):
 //! each fixture is a fn whose BODY is checked by front2 and must check clean.
 //!
 //! The Reference, "Statements", "Item declarations" [statement.item.scope]: "Declaring an item
@@ -138,7 +138,7 @@ struct Verdict {
 /// Checks the selected bodies through front2, with the scope table's planted bug `planted`.
 fn run(planted: Planted, cases: &[(&'static str, &str)]) -> Vec<Verdict> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

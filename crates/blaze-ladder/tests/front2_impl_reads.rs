@@ -24,7 +24,7 @@
 //!
 //! Prints `IMPL READS: the selected impl's lifetime moves the key of a call and of a signature;
 //! an unrelated impl's does not`. Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`.
+//! `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -95,7 +95,7 @@ struct Version {
 fn version(text: &'static str) -> Version {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

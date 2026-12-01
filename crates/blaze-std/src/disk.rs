@@ -48,10 +48,16 @@ pub struct DiskCounts {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn dir_of(name: &FileName) -> &str {
-    match name.as_str().rsplit_once('/') {
-        Some((dir, _)) => dir,
-        None => "",
+    let text = name.as_str();
+    let bytes = text.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'/' {
+            return text.get(..i).unwrap_or("");
+        }
     }
+    ""
 }
 
 /// The ledger of one simulated world.

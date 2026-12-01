@@ -33,7 +33,7 @@
 //!     `PartialOrd`). A wrong version prints `provided: reached ; pairs `.
 //!     Line it prints (and asserts): `provided: reached A::hi; pairs hi@A hi@B hi@Param`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_clone.rs
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_clone.rs
 //! does. NOT RUN by the writer (a write-only lane).
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -202,7 +202,7 @@ struct Walked {
 /// Walks `src`'s `run` (crate `krate`), naming the impls of `trait_name` by the types `types`.
 fn walk(krate: &'static str, src: &'static str, trait_name: Option<&'static str>, types: &[&'static str], values: &[&'static str]) -> Walked {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let dir = format!("/{krate}/");
     let root = format!("/{krate}/src/main.rs");

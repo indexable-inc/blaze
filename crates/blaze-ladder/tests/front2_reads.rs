@@ -81,7 +81,7 @@ fn rows_of(name: &str, verdict: &BodyVerdict<'_>) -> Vec<Read> {
 fn lists(param: &str) -> Lists {
     let text = PROGRAM.replace("x: X", &format!("x: {param}"));
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/reads/src/main.rs".to_string(), text.clone())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

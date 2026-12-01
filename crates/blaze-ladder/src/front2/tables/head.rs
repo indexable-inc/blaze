@@ -746,27 +746,31 @@ struct MakingFrame<'n, 'a> {
     const_iters: usize,
 }
 
+/// Pooled empty buffers from a finished [`MakingFrame`] kept in [`SeededHeads::free_stores`] so
+/// repeated per-cell freezes reuse warm `Store`, `Keys`, and `AVec` capacities with zero realloc.
+struct PooledFrame<'n, 'a> {
+    store: blaze_own::Box<Store<'n>, Alloc<'static>>,
+    keys: Keys,
+    stack: AVec<'static, HeadFrame<'n>>,
+    const_stack: AVec<'static, HeadFrame<'n>>,
+    asked: AVec<'a, LibKey>,
+    noted: AVec<'a, Want>,
+}
+
 impl<'n, 'a> MakingFrame<'n, 'a> {
-    fn new(
-        want: Want,
-        store: blaze_own::Box<Store<'n>, Alloc<'static>>,
-        keys: Keys,
-        scratch: Alloc<'static>,
-        alloc: Alloc<'a>,
-    ) -> MakingFrame<'n, 'a> {
-        let mut stack = AVec::new_in(scratch);
-        stack.push(HeadFrame::new(want));
+    fn from_pooled(want: Want, mut pooled: PooledFrame<'n, 'a>) -> MakingFrame<'n, 'a> {
+        pooled.stack.push(HeadFrame::new(want));
         MakingFrame {
             want,
-            store,
-            keys,
-            stack,
-            const_stack: AVec::new_in(scratch),
+            store: pooled.store,
+            keys: pooled.keys,
+            stack: pooled.stack,
+            const_stack: pooled.const_stack,
             in_const: None,
             pending_seed: None,
-            asked: AVec::new_in(alloc),
+            asked: pooled.asked,
             by_eval: 0,
-            noted: AVec::new_in(alloc),
+            noted: pooled.noted,
             const_iters: 0,
         }
     }
@@ -1073,12 +1077,20 @@ fn text_edge_fingerprint(bytes: &[u8]) -> u64 {
 struct FrozenImportCacheIn<'n, 'a> {
     members: core::cell::RefCell<blaze_hash::HashMap<(u8, LibKey, ItemKey), AVec<'a, MemberText<'n>>, Alloc<'a>>>,
     verified: core::cell::RefCell<blaze_hash::HashSet<VerifiedTextKey, Alloc<'a>>>,
+    /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
+    /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
+    /// per-owner `NameCell::Beginning` read recording via `owner_beginning_reads` (Rule 21).
+    beginnings: core::cell::RefCell<blaze_hash::HashMap<[u8; 16], Option<LibKey>, Alloc<'a>>>,
     /// Optional stage-wide bounded cache of verified fn-text proofs shared across stretches.
     shared_verified: Option<&'n dyn VerifiedTextCache>,
     /// Tracks which container `LibKey`s have already emitted `NameCell::Members` for the currently
     /// freezing owner in `SeededHeads` (reset whenever the owner changes) so `with_members` hits
     /// record the container's member read at most once per owner (rule 21).
     owner_member_reads: core::cell::RefCell<Option<(Want, blaze_hash::HashSet<LibKey, Alloc<'a>>)>>,
+    /// Tracks which 16-byte prefixes have already emitted `NameCell::Beginning` for the currently
+    /// freezing owner in `SeededHeads` (reset whenever the owner changes) so `key_beginning` hits
+    /// record each prefix read at most once per owner (rule 21).
+    owner_beginning_reads: core::cell::RefCell<Option<(Want, blaze_hash::HashSet<[u8; 16], Alloc<'a>>)>>,
     alloc: Alloc<'a>,
 }
 
@@ -1091,10 +1103,56 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         Self {
             members: core::cell::RefCell::new(blaze_hash::HashMap::new_in(alloc)),
             verified: core::cell::RefCell::new(blaze_hash::HashSet::new_in(alloc)),
+            beginnings: core::cell::RefCell::new(blaze_hash::HashMap::new_in(alloc)),
             shared_verified,
             owner_member_reads: core::cell::RefCell::new(None),
+            owner_beginning_reads: core::cell::RefCell::new(None),
             alloc,
         }
+    }
+
+    fn note_owner_beginning_read<N: NamesSource<'n>>(&self, names: N, owner: Want, first: [u8; 16]) {
+        let mut slot = self.owner_beginning_reads.borrow_mut();
+        let fresh = match slot.as_mut() {
+            Some((cur, set)) if *cur == owner => set.insert(first),
+            _ => {
+                let mut set = blaze_hash::HashSet::new_in(self.alloc);
+                set.insert(first);
+                *slot = Some((owner, set));
+                true
+            }
+        };
+        drop(slot);
+        if fresh {
+            names.impls_read(crate::front2::tables::recorder::TableRead::Names(
+                blaze_scope::names_cells::NameCell::Beginning { first },
+            ));
+        }
+    }
+
+    fn key_beginning<N: NamesSource<'n>>(&self, names: N, owner: Option<Want>, first: [u8; 16]) -> Option<LibKey> {
+        if let Some(&cached) = self.beginnings.borrow().get(&first) {
+            if let Some(owner) = owner {
+                self.note_owner_beginning_read(names, owner, first);
+            }
+            return cached;
+        }
+        let found = names.key_beginning(first);
+        self.beginnings.borrow_mut().insert(first, found);
+        if let Some(owner) = owner {
+            let mut slot = self.owner_beginning_reads.borrow_mut();
+            match slot.as_mut() {
+                Some((cur, set)) if *cur == owner => {
+                    set.insert(first);
+                }
+                _ => {
+                    let mut set = blaze_hash::HashSet::new_in(self.alloc);
+                    set.insert(first);
+                    *slot = Some((owner, set));
+                }
+            }
+        }
+        found
     }
 
     fn note_owner_member_read<N: NamesSource<'n>>(&self, names: N, owner: Want, container: LibKey) {
@@ -1267,7 +1325,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     } else {
         file_keys(cell, &[], &heads, dst_keys, scratch)?;
     }
-    file_named_items(names, cell, dst, dst_keys, &heads, tys_before)?;
+    file_named_items(cell, dst, dst_keys, &heads, tys_before, &mut |first| cache.0.key_beginning(names, None, first))?;
     dst.file_heads(cell, heads.into_iter().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
         .map_err(|error| FreezeError::Head { want: cell, error })?;
     for (at, kind) in refused_regions {
@@ -1300,7 +1358,7 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
             return Err(e);
         }
     };
-    file_frozen_finish(names, cell, store, keys, &frozen, &members, heads, tys_before, scratch)
+    file_frozen_finish(cell, store, keys, &frozen, &members, heads, tys_before, scratch, &mut |first| names.key_beginning(first))
 }
 
 /// As [`file_frozen`], reusing `cache`'s stretch-scoped sorted container members and verified
@@ -1355,14 +1413,15 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
                 return Err(e);
             }
         };
-        file_frozen_finish(names, cell, store, keys, &frozen, members, heads, tys_before, scratch)
+        file_frozen_finish(cell, store, keys, &frozen, members, heads, tys_before, scratch, &mut |first| {
+            cache.key_beginning(names, owner, first)
+        })
     })
 }
 
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "outlined tail of file_frozen to keep stack frame small")]
-fn file_frozen_finish<'n, N: NamesSource<'n>>(
-    names: N,
+fn file_frozen_finish<'n>(
     cell: Want,
     store: &Store<'n>,
     keys: &Keys,
@@ -1371,9 +1430,10 @@ fn file_frozen_finish<'n, N: NamesSource<'n>>(
     heads: AVec<'static, (HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)>,
     tys_before: usize,
     scratch: Alloc<'static>,
+    lookup_beginning: &mut dyn FnMut([u8; 16]) -> Option<LibKey>,
 ) -> Result<(), FreezeError> {
     file_keys(cell, members, &heads, keys, scratch)?;
-    file_named_items(names, cell, store, keys, &heads, tys_before)?;
+    file_named_items(cell, store, keys, &heads, tys_before, lookup_beginning)?;
     // Each head's recorded regions (form 11) against its record: laid exactly when the record
     // holds the section, and none only for a kind that holds none.
     for ((at, head), e) in heads.iter().zip(frozen.heads()) {
@@ -1529,36 +1589,40 @@ pub(crate) fn member_definition<'n, N: NamesSource<'n>>(names: N, keys: &Keys, i
 /// `Keys::library_in` of each such item through its own recorded view (buckets.rs
 /// `coherence_wants` and `inherent_crates`, `facts.library`): 41 reads more than the lowering
 /// store on a 40-link method chain (front2 tables/enter_once_tests.rs, 2026-11-21).
-fn file_named_items<'n, N: NamesSource<'n>>(
-    names: N,
+fn file_clauses(
+    clauses: &[blaze_typeck::PClause],
+    file_key: &mut impl FnMut(ItemKey) -> Result<(), FreezeError>,
+) -> Result<(), FreezeError> {
+    for c in clauses {
+        match *c {
+            blaze_typeck::PClause::Trait { trait_, .. }
+            | blaze_typeck::PClause::Projection { trait_, .. }
+            | blaze_typeck::PClause::ForFields { trait_, .. } => file_key(trait_)?,
+            blaze_typeck::PClause::Const { .. }
+            | blaze_typeck::PClause::TypeOutlives { .. }
+            | blaze_typeck::PClause::RegionOutlives { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn file_named_items<'n>(
     cell: Want,
     store: &Store<'n>,
     keys: &Keys,
     heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
     from: usize,
+    lookup_beginning: &mut dyn FnMut([u8; 16]) -> Option<LibKey>,
 ) -> Result<(), FreezeError> {
     let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
-    let file_key = |k: ItemKey| -> Result<(), FreezeError> {
+    let mut file_key = |k: ItemKey| -> Result<(), FreezeError> {
         if keys.origin(k).is_some() {
             return Ok(());
         }
         // A key no item row begins with (a body-local item, a member) stays unfiled: its
         // origin is the body's, filed where it is lowered.
-        let Some(lib) = names.key_beginning(k.0.to_be_bytes()) else { return Ok(()) };
+        let Some(lib) = lookup_beginning(k.0.to_be_bytes()) else { return Ok(()) };
         keys.item(lib).map_err(clash)?;
-        Ok(())
-    };
-    let file_clauses = |clauses: &[blaze_typeck::PClause]| -> Result<(), FreezeError> {
-        for c in clauses {
-            match *c {
-                blaze_typeck::PClause::Trait { trait_, .. }
-                | blaze_typeck::PClause::Projection { trait_, .. }
-                | blaze_typeck::PClause::ForFields { trait_, .. } => file_key(trait_)?,
-                blaze_typeck::PClause::Const { .. }
-                | blaze_typeck::PClause::TypeOutlives { .. }
-                | blaze_typeck::PClause::RegionOutlives { .. } => {}
-            }
-        }
         Ok(())
     };
     let view = store.tys.view();
@@ -1582,7 +1646,7 @@ fn file_named_items<'n, N: NamesSource<'n>>(
                     file_key(t)?;
                 }
                 if let Some(p) = preds {
-                    file_clauses(&p.clauses)?;
+                    file_clauses(&p.clauses, &mut file_key)?;
                 }
             }
             Head::Trait { extra, supers, preds, assoc_side, .. } => {
@@ -1590,14 +1654,14 @@ fn file_named_items<'n, N: NamesSource<'n>>(
                     keys.item(lib).map_err(clash)?;
                 }
                 if let Some(x) = extra {
-                    file_clauses(&x.supertraits)?;
+                    file_clauses(&x.supertraits, &mut file_key)?;
                 }
                 if let Some(p) = preds {
-                    file_clauses(&p.clauses)?;
+                    file_clauses(&p.clauses, &mut file_key)?;
                 }
                 for side in assoc_side.iter() {
                     if let Some(b) = &side.bounds {
-                        file_clauses(&b.clauses)?;
+                        file_clauses(&b.clauses, &mut file_key)?;
                     }
                 }
             }
@@ -1608,19 +1672,19 @@ fn file_named_items<'n, N: NamesSource<'n>>(
                     }
                 }
                 if let Some(p) = preds {
-                    file_clauses(&p.clauses)?;
+                    file_clauses(&p.clauses, &mut file_key)?;
                 }
             }
             Head::Fn { preds, .. } | Head::Opaque { preds, .. } => {
                 if let Some(p) = preds {
-                    file_clauses(&p.clauses)?;
+                    file_clauses(&p.clauses, &mut file_key)?;
                 }
             }
             Head::TraitAlias { head, .. } => {
                 for &(lib, _) in head.traits.iter() {
                     keys.item(lib).map_err(clash)?;
                 }
-                file_clauses(&head.clauses)?;
+                file_clauses(&head.clauses, &mut file_key)?;
             }
             Head::Ctor { .. } | Head::Alias { .. } | Head::AliasRefused { .. } | Head::FnRefused { .. } => {}
         }
@@ -1801,6 +1865,12 @@ impl<'b> FrozenHead<'b> {
         let mut b = [0u8; RECORDED];
         b.copy_from_slice(&self.bytes[at..at + RECORDED]);
         b
+    }
+
+    /// Reconstructs a `FrozenHead` from bytes already validated by [`FrozenHead::read`]
+    /// (Rule 74: verify once on insert into `SeededHeads::kept`, never re-scan directory on read).
+    fn from_verified(bytes: &'b [u8], want: Want, count: u32) -> FrozenHead<'b> {
+        FrozenHead { bytes, want, count }
     }
 
     /// The want (the item's cell) it is the frozen head of.
@@ -2092,6 +2162,14 @@ impl<'n, N: NamesSource<'n>> HeadSource for FrozenHeads<'n, '_, N> {
 const KEPT_FROM_KNOWN: u8 = 1 << 0;
 const KEPT_PUBLISHED_EARLY: u8 = 1 << 1;
 
+/// Per-entry metadata verified once on insert into [`SeededHeads::kept`] (Rule 74: verify once).
+#[derive(Clone, Copy)]
+struct KeptMeta {
+    want: Want,
+    count: u32,
+    flags: u8,
+}
+
 /// Heads each frozen in a store seeded from the others ([`freeze_seeded`], this source the
 /// seed's), kept by cell: freezing N items lowers each item once.
 pub struct SeededHeads<'n, 'a, N> {
@@ -2100,9 +2178,10 @@ pub struct SeededHeads<'n, 'a, N> {
     pointers: Pointers,
     frame: &'n blaze_mem::Frame,
     scratch: Alloc<'static>,
-    /// Each kept cell's `(want, bytes, reads, values, lowered_each, flags)` in one SoA slab
-    /// (`flags`: `KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY`).
-    kept: ASoa<'a, (Want, RecordBytes<'a>, AVec<'a, Want>, AVec<'a, (LibKey, u128)>, u32, u8)>,
+    /// Each kept cell's `(want, bytes, reads, values, lowered_each, meta)` in one SoA slab
+    /// (`meta.flags`: `KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY`; `meta.want`/`meta.count` from
+    /// the single [`FrozenHead::read`] check on insert).
+    kept: ASoa<'a, (Want, RecordBytes<'a>, AVec<'a, Want>, AVec<'a, (LibKey, u128)>, u32, KeptMeta)>,
     /// The cells being frozen now, innermost last: the driver's explicit stack ([`MOST_MAKING`]
     /// deep at most) holding `(want, parked MakingFrame, singleflight claim)` in one SoA slab.
     making: ASoa<'a, (Want, Option<MakingFrame<'n, 'a>>, Option<(Want, u64)>)>,
@@ -2110,9 +2189,10 @@ pub struct SeededHeads<'n, 'a, N> {
     /// `FreezeError::Unfrozen`, transferred into `making` by `drive` (or released by
     /// `ClearScratchGuard` on error/unwind).
     pending_claim: Option<(Want, u64)>,
-    /// Small LIFO pool of reset, empty `(Box<Store>, Keys)` pairs reused across freezes in this
-    /// source (bounded to 16 so deep dependency chains stay warm without hoarding memory).
-    free_stores: AVec<'a, (blaze_own::Box<Store<'n>, Alloc<'static>>, Keys)>,
+    /// Small LIFO pool of reset, empty [`PooledFrame`]s (`Box<Store>`, `Keys`, and frame vecs)
+    /// reused across freezes in this source (bounded to 16 so deep dependency chains stay warm
+    /// without hoarding memory).
+    free_stores: AVec<'a, PooledFrame<'n, 'a>>,
     /// Reusable head-record encoding buffers shared across all `export` calls in this source.
     enc_scratch: head_record::EncodeScratch<'a>,
     /// Reusable container-member and verified-fn-text cache shared across all frozen imports
@@ -2488,13 +2568,13 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// its frozen bytes, in the order finished: what a caller publishes after an ask
     /// (seeds.rs `RequestSeed`).
     pub fn frozen_from(&self, from: usize) -> impl Iterator<Item = (Want, &[u8])> + '_ {
-        let (wants, bytes, _, _, _, flags) = self.kept.columns();
+        let (wants, bytes, _, _, _, meta) = self.kept.columns();
         wants
             .iter()
             .zip(bytes.iter())
-            .zip(flags.iter())
+            .zip(meta.iter())
             .skip(from)
-            .filter(|(_, flag)| (**flag & (KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY)) == 0)
+            .filter(|(_, m)| (m.flags & (KEPT_FROM_KNOWN | KEPT_PUBLISHED_EARLY)) == 0)
             .map(|((&w, b), _)| (w, &b[..]))
     }
 
@@ -2526,9 +2606,11 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             None => None,
         };
         if let Some(bytes) = bytes {
+            let parsed = FrozenHead::read(bytes).map_err(|error| FreezeError::Read { want, error })?;
+            let meta = KeptMeta { want: parsed.want, count: parsed.count, flags: KEPT_FROM_KNOWN };
             let mut copy = RecordBytes::with_capacity_in(bytes.len(), self.alloc);
             copy.extend_from_slice(bytes);
-            self.kept.push((want, copy, AVec::new_in(self.alloc), AVec::new_in(self.alloc), 0, KEPT_FROM_KNOWN));
+            self.kept.push((want, copy, AVec::new_in(self.alloc), AVec::new_in(self.alloc), 0, meta));
             self.index_last(want);
             self.taken += 1;
             return Ok(self.kept.len() - 1);
@@ -2572,24 +2654,43 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         self.at.get(&key).copied().ok_or(FreezeError::Unfrozen { need: want })
     }
 
-    /// Acquires a clean `(Box<Store>, Keys)` from `self.free_stores` or allocates a new one.
-    /// Entries returned to `self.free_stores` by [`Self::recycle_store`] are already reset.
-    fn take_store(&mut self) -> (blaze_own::Box<Store<'n>, Alloc<'static>>, Keys) {
-        if let Some(reused) = self.free_stores.pop() {
+    /// Acquires a clean [`MakingFrame`] from `self.free_stores` or allocates a new one.
+    /// Entries returned to `self.free_stores` by [`Self::recycle_frame`] are already reset.
+    fn take_frame(&mut self, want: Want) -> MakingFrame<'n, 'a> {
+        let pooled = if let Some(reused) = self.free_stores.pop() {
             reused
         } else {
-            (store_boxed(self.sized, self.pointers, self.frame, self.scratch), Keys::new_in(self.scratch))
-        }
+            PooledFrame {
+                store: store_boxed(self.sized, self.pointers, self.frame, self.scratch),
+                keys: Keys::new_in(self.scratch),
+                stack: AVec::new_in(self.scratch),
+                const_stack: AVec::new_in(self.scratch),
+                asked: AVec::new_in(self.alloc),
+                noted: AVec::new_in(self.alloc),
+            }
+        };
+        MakingFrame::from_pooled(want, pooled)
     }
 
-    /// Resets and returns a `(Box<Store>, Keys)` pair to `self.free_stores` (up to 16 cached
-    /// for the duration of one `drive` call; cleared before `made` returns).
-    fn recycle_store(&mut self, mut store: blaze_own::Box<Store<'n>, Alloc<'static>>, mut keys: Keys) {
+    /// Resets and returns a [`MakingFrame`]'s store, keys, and vec capacities to `self.free_stores`
+    /// (up to 16 cached across calls in this `SeededHeads` batch).
+    fn recycle_frame(&mut self, mut frame: MakingFrame<'n, 'a>) {
         const MAX_POOLED_STORES: usize = 16;
         if self.free_stores.len() < MAX_POOLED_STORES {
-            store.reset(self.sized, self.pointers);
-            keys.clear();
-            self.free_stores.push((store, keys));
+            frame.store.reset(self.sized, self.pointers);
+            frame.keys.clear();
+            frame.stack.clear();
+            frame.const_stack.clear();
+            frame.asked.clear();
+            frame.noted.clear();
+            self.free_stores.push(PooledFrame {
+                store: frame.store,
+                keys: frame.keys,
+                stack: frame.stack,
+                const_stack: frame.const_stack,
+                asked: frame.asked,
+                noted: frame.noted,
+            });
         }
     }
 
@@ -2623,8 +2724,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 None => match cell_of(names, top) {
                     Ok(cell) if cell != top => (None, Err(FreezeError::NotACell { want: top, cell })),
                     Ok(_) => {
-                        let (store, keys) = self.take_store();
-                        let mut frame = MakingFrame::new(top, store, keys, scratch, alloc);
+                        let mut frame = self.take_frame(top);
                         let res = freeze_frame_step(names, &mut frame, self, scratch, alloc, &mut enc_scratch, &import_cache, record_owner_members);
                         (Some(frame), res)
                     }
@@ -2643,26 +2743,31 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     }
                     let claim = self.making.pop().and_then(|(_, _, c)| c);
                     if let Some(frame) = active.take() {
-                        self.recycle_store(frame.store, frame.keys);
+                        self.recycle_frame(frame);
                     }
-                    // Immediately publish newly frozen cells (closed deps and member heads) before
-                    // releasing any singleflight claim so woken peers observe the published bytes
-                    // on their very next lookup.
-                    let early = if let Some(known) = self.known {
-                        match FrozenHead::read(&f.bytes) {
-                            Ok(frozen) => known.publish_frozen(top, &f.bytes, frozen.meaning(), &f.reads, &f.consts),
-                            Err(_) => false,
+                    // Verify once on insert (Rule 74) and immediately publish newly frozen cells
+                    // before releasing any singleflight claim so woken peers observe the published
+                    // bytes on their very next lookup.
+                    let parsed = FrozenHead::read(&f.bytes).map_err(|error| FreezeError::Read { want: top, error });
+                    let meta = match parsed {
+                        Ok(frozen) => {
+                            let early = if let Some(known) = self.known {
+                                known.publish_frozen(top, &f.bytes, frozen.meaning(), &f.reads, &f.consts)
+                            } else {
+                                false
+                            };
+                            let flags = if early { KEPT_PUBLISHED_EARLY } else { 0 };
+                            Ok(KeptMeta { want: frozen.want, count: frozen.count, flags })
                         }
-                    } else {
-                        false
+                        Err(err) => Err(err),
                     };
                     if let (Some((w, tok)), Some(known)) = (claim, self.known) {
                         known.release_claim(w, tok);
                     }
+                    let meta = meta?;
                     self.lowered += f.lowered;
                     self.eval_lowered += f.eval_lowered;
-                    let flags = if early { KEPT_PUBLISHED_EARLY } else { 0 };
-                    self.kept.push((top, f.bytes, f.reads, f.consts, f.lowered, flags));
+                    self.kept.push((top, f.bytes, f.reads, f.consts, f.lowered, meta));
                     self.index_last(top);
                 }
                 Err(FreezeError::Unfrozen { need }) => {
@@ -2704,9 +2809,9 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                     let mut noted: AVec<'a, AVec<'a, Want>> = AVec::with_capacity_in(stack.len(), alloc);
                     for slot in stack.column_mut::<1>().iter_mut() {
                         match slot.take() {
-                            Some(frame) => {
-                                noted.push(frame.noted);
-                                self.recycle_store(frame.store, frame.keys);
+                            Some(mut frame) => {
+                                noted.push(core::mem::replace(&mut frame.noted, AVec::new_in(alloc)));
+                                self.recycle_frame(frame);
                             }
                             None => noted.push(AVec::new_in(alloc)),
                         }
@@ -2837,8 +2942,9 @@ pub trait HeadCells: HeadSource {
 impl<'n, N: NamesSource<'n>> HeadCells for SeededHeads<'n, '_, N> {
     fn cell(&mut self, want: Want) -> Result<(FrozenHead<'_>, CellReads<'_>), FreezeError> {
         let at = self.made(want)?;
-        let (_, bytes, reads, values, _, _) = self.kept.columns();
-        let frozen = FrozenHead::read(&bytes[at]).map_err(|error| FreezeError::Read { want, error })?;
+        let (_, bytes, reads, values, _, meta) = self.kept.columns();
+        let m = meta[at];
+        let frozen = FrozenHead::from_verified(&bytes[at], m.want, m.count);
         Ok((frozen, CellReads { heads: &reads[at][..], consts: &values[at][..] }))
     }
 }
@@ -2846,8 +2952,9 @@ impl<'n, N: NamesSource<'n>> HeadCells for SeededHeads<'n, '_, N> {
 impl<'n, N: NamesSource<'n>> HeadSource for SeededHeads<'n, '_, N> {
     fn frozen(&mut self, want: Want) -> Result<FrozenHead<'_>, FreezeError> {
         let at = self.made(want)?;
-        let bytes = &self.kept.column::<1>()[at];
-        FrozenHead::read(bytes).map_err(|error| FreezeError::Read { want, error })
+        let (_, bytes, _, _, _, meta) = self.kept.columns();
+        let m = meta[at];
+        Ok(FrozenHead::from_verified(&bytes[at], m.want, m.count))
     }
 
     fn open(&mut self, want: Want) -> bool {
@@ -2890,34 +2997,34 @@ impl FreezeReset<'_, '_> {
 struct ResettableFrameAlloc<'k, 'm>(&'k core::cell::RefCell<&'m mut blaze_mem::Frame>);
 
 unsafe impl core::alloc::Allocator for ResettableFrameAlloc<'_, '_> {
-    #[inline]
+    #[inline(never)]
     fn allocate(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
         let frame = self.0.borrow();
         core::alloc::Allocator::allocate(&**frame, layout)
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
         let frame = self.0.borrow();
         // SAFETY: forwards to `Frame`'s allocator impl for a pointer from this frame.
         unsafe { core::alloc::Allocator::deallocate(&**frame, ptr, layout) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn grow(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
         let frame = self.0.borrow();
         // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
         unsafe { core::alloc::Allocator::grow(&**frame, ptr, old_layout, new_layout) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn grow_zeroed(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
         let frame = self.0.borrow();
         // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.
         unsafe { core::alloc::Allocator::grow_zeroed(&**frame, ptr, old_layout, new_layout) }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn shrink(&self, ptr: core::ptr::NonNull<u8>, old_layout: core::alloc::Layout, new_layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
         let frame = self.0.borrow();
         // SAFETY: forwards to `Frame`'s allocator impl for a live block from this frame.

@@ -14,7 +14,7 @@
 //! `FRONT2_CENSUS_SECS` (a safety stop, default 600: a stop by it is printed as such and makes
 //! the run not comparable), `FRONT2_CENSUS_OUT` (a file the report is written to, also written
 //! every 250 bodies so a killed run leaves its prefix). It needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -352,7 +352,7 @@ fn census_with_the_world() {
     let secs: u64 = std::env::var("FRONT2_CENSUS_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
     let out_path = std::env::var("FRONT2_CENSUS_OUT").ok();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

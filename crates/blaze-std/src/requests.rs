@@ -160,9 +160,9 @@ impl fmt::Display for HeaderError<'_> {
 impl core::error::Error for HeaderError<'_> {}
 
 impl<'a> Header<'a> {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::nopanic(trusted = "blaze_h1::check_header only scans name/value bytes via Iterator::all/any without panicking")]
+    #[blaze::noalloc(trusted = "blaze_h1::check_header only scans name/value bytes without allocating")]
+    #[blaze::nonblocking(trusted = "blaze_h1::check_header only scans name/value bytes without blocking")]
     pub fn new(name: &'a str, value: &'a str) -> Result<Header<'a>, HeaderError<'a>> {
         match blaze_h1::check_header(name, value) {
             Ok(()) => Ok(Header { name, value }),
@@ -398,8 +398,8 @@ impl Http {
 
     /// Requests answered by `handler`: a fake for a test, a cache, a proxy. The handler is kept
     /// in `alloc` (a `Heap`'s `shared()`), shared by every clone of the capability.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "allocates the handler once in the caller's SharedAlloc")]
+    #[blaze::nonblocking(trusted = "SharedAlloc::allocate is non-blocking")]
     pub fn handler(
         handler: impl Fn(&Cx, &Request<'_>, &mut Bytes<'_>) -> Result<u16, Stopped> + Send + Sync + 'static,
         alloc: SharedAlloc<'static>,

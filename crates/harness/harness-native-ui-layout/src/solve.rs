@@ -1,4 +1,4 @@
-//! The flex solver, pure over an index tree so it needs no world (docs/ui-model.md section 4, the Clay model).
+//! The flex solver, pure over an index tree so it needs no world (den:docs/ui-model.md section 4, the Clay model).
 //!
 //! Passes, per axis `a` (0 width, 1 height): `natural(a)` bottom-up content sizes, `assign(a)` top-down sizes (Fixed,
 //! Percent, Fit, Grow by weight with min and max, shrink down to min, lowest `LayoutPriority` first). Width runs first,

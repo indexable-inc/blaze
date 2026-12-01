@@ -15,15 +15,19 @@ pub trait Plants: Copy + Eq + 'static {}
 /// [`Plant<P>`].
 pub trait Planted<P: Copy + Eq>: Copy {
     /// Whether the bug `plant` is planted.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     fn has(self, plant: P) -> bool;
 }
 
 impl<P: Plants> Planted<P> for P {
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "Plants impls are plain Copy + Eq unit enums")]
+    #[blaze::nopanic(trusted = "Plants impls are plain Copy + Eq unit enums")]
+    #[blaze::noalloc(trusted = "Plants impls are plain Copy + Eq unit enums")]
+    #[blaze::nonblocking(trusted = "Plants impls are plain Copy + Eq unit enums")]
     fn has(self, plant: P) -> bool {
         self == plant
     }
@@ -51,10 +55,10 @@ pub struct Plant<P>(pub P);
 
 impl<P: Copy + Eq> Planted<P> for Plant<P> {
     #[inline]
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "Plant wraps a plain Copy + Eq unit enum")]
+    #[blaze::nopanic(trusted = "Plant wraps a plain Copy + Eq unit enum")]
+    #[blaze::noalloc(trusted = "Plant wraps a plain Copy + Eq unit enum")]
+    #[blaze::nonblocking(trusted = "Plant wraps a plain Copy + Eq unit enum")]
     fn has(self, plant: P) -> bool {
         self.0 == plant
     }

@@ -28,11 +28,10 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 use core::iter::FusedIterator;
-use core::mem::DropGuard;
 
 use blaze_blake3::Hasher;
 use blaze_id::ContentId;
-use blaze_own::{AllocFailure, BrandedAlloc, UnmanagedVec};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::tier::NativeModuleKey;
 use crate::unmanaged::{ct_eq_32, try_clone_slice};
@@ -509,7 +508,7 @@ fn push_bytes<'id, A: Allocator>(
     bytes: &[u8],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), AbiError> {
-    out.try_extend_from_slice(bytes, alloc).map_err(|_| AbiError::AllocFailure)
+    out.try_extend_from_slice(alloc, bytes).map_err(|_| AbiError::AllocFailure)
 }
 
 fn check_export_bounds(
@@ -614,10 +613,12 @@ pub fn encode_native_module_image<'id, A: Allocator>(
         check_reloc_bounds(idx, reloc, input.code.len())?;
     }
 
-    let sorted_exports =
-        try_clone_slice(input.exports, alloc).map_err(|_: AllocFailure| AbiError::AllocFailure)?;
+    let sorted_exports = match try_clone_slice(input.exports, alloc) {
+        Ok(v) => v,
+        Err(_) => return Err(AbiError::AllocFailure),
+    };
     let mut exports_guard =
-        DropGuard::new(sorted_exports, |v: UnmanagedVec<'id, NativeExportDesc>| v.free(alloc));
+        LinearGuard::new(sorted_exports, |v: UnmanagedVec<'id, NativeExportDesc>| v.free(alloc));
     exports_guard
         .as_mut_slice()
         .sort_unstable_by(|a, b| a.symbol_hash.cmp(&b.symbol_hash));
@@ -702,9 +703,11 @@ pub fn encode_native_module_image<'id, A: Allocator>(
     }
     let image_digest = hasher.finalize();
 
-    let out = UnmanagedVec::try_with_capacity_in(total_len, alloc)
-        .map_err(|_| AbiError::AllocFailure)?;
-    let mut out_guard = DropGuard::new(out, |v: UnmanagedVec<'id, u8>| v.free(alloc));
+    let out = match UnmanagedVec::try_with_capacity_in(alloc, total_len) {
+        Ok(v) => v,
+        Err(_) => return Err(AbiError::AllocFailure),
+    };
+    let mut out_guard = LinearGuard::new(out, |v: UnmanagedVec<'id, u8>| v.free(alloc));
 
     push_bytes(&mut out_guard, &header_prefix, alloc)?;
     push_bytes(&mut out_guard, &image_digest, alloc)?;
@@ -725,7 +728,7 @@ pub fn encode_native_module_image<'id, A: Allocator>(
         push_bytes(&mut out_guard, &reloc.symbol_hash.to_le_bytes(), alloc)?;
     }
 
-    Ok(DropGuard::dismiss(out_guard))
+    Ok(LinearGuard::dismiss(out_guard))
 }
 
 /// Proof-carrying zero-copy view over a verified `BZNM01` native module image (Rule #74).

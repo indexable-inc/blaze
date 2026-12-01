@@ -4,34 +4,26 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::mem::DropGuard;
 
 use blaze_own::{AllocFailure, BrandedAlloc, DropWith, Refused, UnmanagedVec};
 
 /// Panic-safe contextual teardown for an [`UnmanagedVec`] whose elements themselves own
 /// unmanaged allocations implementing [`DropWith`].
+#[blaze::consumes]
 pub(crate) fn drop_vec_with<'a, 'id, T, A: Allocator>(
     vec: UnmanagedVec<'id, T>,
     alloc: &'a BrandedAlloc<'id, A>,
 ) where
     T: DropWith<&'a BrandedAlloc<'id, A>>,
 {
-    let mut guard = DropGuard::new(vec, |mut v| {
-        while let Some(elem) = v.pop() {
-            elem.drop_with(alloc);
-        }
-        v.free(alloc);
-    });
-    while let Some(elem) = guard.pop() {
-        elem.drop_with(alloc);
-    }
+    vec.free_elements_with(alloc);
 }
 
 /// Pushes a linear element onto `vec`, automatically tearing down the element on allocation
 /// refusal so no backing memory leaks on error paths.
 pub(crate) fn try_push_linear<'a, 'id, T, A: Allocator>(
-    vec: &mut UnmanagedVec<'id, T>,
-    value: T,
+    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
+    #[blaze::consumes] value: T,
     alloc: &'a BrandedAlloc<'id, A>,
 ) -> Result<(), AllocFailure>
 where
@@ -60,7 +52,10 @@ pub(crate) fn try_clone_slice<'id, T: Copy, A: Allocator>(
 }
 
 /// Removes the element at `index` while preserving the relative order of remaining elements.
-pub(crate) fn remove_shift<'id, T>(vec: &mut UnmanagedVec<'id, T>, index: usize) -> Option<T> {
+pub(crate) fn remove_shift<'id, T>(
+    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
+    index: usize,
+) -> Option<T> {
     if index >= vec.len() {
         return None;
     }
@@ -72,9 +67,9 @@ pub(crate) fn remove_shift<'id, T>(vec: &mut UnmanagedVec<'id, T>, index: usize)
 
 /// Inserts `value` at `index` while preserving the relative order of subsequent elements.
 pub(crate) fn insert_shift<'id, T, A: Allocator>(
-    vec: &mut UnmanagedVec<'id, T>,
+    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
     index: usize,
-    value: T,
+    #[blaze::consumes] value: T,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), Refused<T>> {
     vec.try_push(alloc, value)?;

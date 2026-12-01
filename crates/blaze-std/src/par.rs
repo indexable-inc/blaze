@@ -626,9 +626,9 @@ where
         let mut state = init()?;
         return work(cx, 0, items, &mut state);
     }
+    let mut state = init()?;
     let scope = cx.scope();
     scope.narrow_workers(workers, Class::Foreground);
-    let mut state = init()?;
     let ctx = MutCtx { cx, scope: &scope, workers, span, frame_bytes, grain, init: &init, leaf: &work };
     let res = mut_d10(&ctx, 0, items, &mut state);
     drop(state);

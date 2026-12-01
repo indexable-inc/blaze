@@ -14,7 +14,10 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-base64.workspace = true
+blaze-blake3.workspace = true
 blaze-deflate.workspace = true
+blaze-ed25519.workspace = true
 blaze-git-fetch.workspace = true
 blaze-hash.workspace = true
 # A delta's base and target sizes (pack_write.rs): LEB128's one home.

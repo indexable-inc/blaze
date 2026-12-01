@@ -224,8 +224,10 @@ pub const SIGNATURE_DOMAIN: &str = "blaze v2 file item signature 2";
 /// The domain of an entry's names digest ([`Outline::names_digest`]): what name resolution can
 /// observe of it without its types (crate::names_digest). `2` since #2861: `lowered_one_by_one`
 /// includes `ItemDetail::Trait` and `ItemDetail::Impl` so attributes on associated items move
-/// their names digest and file surface.
-pub const NAMES_DOMAIN: &str = "blaze v2 file item names 2";
+/// their names digest and file surface. `3`: body-elided structural surface digest in
+/// `nested::digest_body_blocks` (hashing written blocks, gating `#[cfg]`/`#[cfg_attr]`, inner
+/// items, and macro calls while eliding ordinary expression/statement tokens in item bodies).
+pub const NAMES_DOMAIN: &str = "blaze v2 file item names 3";
 
 /// The domain of [`Outline::surface`] (the drive's `Surface` part). `v2` since 2026-11-16: the
 /// surface hashes each entry's names digest, no longer its signature digest, so a surface of

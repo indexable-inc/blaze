@@ -58,12 +58,28 @@ impl Kind {
     /// The kind of the test named `test` (a libtest path), by its last segment; `None` for a test
     /// not declared with [`kind_test!`](crate::kind_test).
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get(start..) returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn of_test(test: &str) -> Option<Kind> {
-        let leaf = test.rsplit("::").next()?;
-        Kind::ALL.into_iter().find(|kind| kind.leaf() == leaf)
+        let bytes = test.as_bytes();
+        let mut start = 0usize;
+        let mut i = bytes.len();
+        while i >= 2 {
+            let prev = i.wrapping_sub(2);
+            if bytes.get(prev..i) == Some(b"::") {
+                start = i;
+                break;
+            }
+            i = i.wrapping_sub(1);
+        }
+        let leaf = test.get(start..)?;
+        for &kind in &Kind::ALL {
+            if kind.leaf() == leaf {
+                return Some(kind);
+            }
+        }
+        None
     }
 }
 

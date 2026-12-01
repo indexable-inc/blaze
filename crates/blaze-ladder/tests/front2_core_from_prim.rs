@@ -19,7 +19,7 @@
 //! It is a measurement (blaze-solve witness.rs, "the trait-goal trace"); its one assertion is
 //! that the trace saw the goal, so it never passes without the check having asked it (rule 61).
 //! The finding it is for is printed, not asserted: the fix's own rows are tests/front2_cast_infer.rs's.
-//! It needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 #![feature(allocator_api)]
 
@@ -119,7 +119,7 @@ fn core_from_prim_alone_with_the_trace() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");

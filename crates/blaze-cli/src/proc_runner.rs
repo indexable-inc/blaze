@@ -83,7 +83,7 @@ impl core::fmt::Display for MakeError {
 }
 
 /// Where [`ProcRunner::keep`] writes: the store [`make`] opens under the home.
-pub(crate) const ANSWERS_STORE: &str = "<home>/.blaze/v2/proc-macro/expansions";
+pub(crate) const ANSWERS_STORE: &str = "<home>/.blaze/proc-macro/expansions";
 
 /// The expansion records' folder beneath scripts.rs `STORE_UNDER_HOME` ([`make`] joins it; the
 /// layout's row, layout.rs, is this joined, a test holds [`ANSWERS_STORE`] to it).
@@ -421,7 +421,7 @@ mod with_sandbox {
     /// crate's sandbox package built lazily on first proc-macro call in that crate.
     pub(crate) fn make(cx: &bstd::cx::Cx, names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         let home = side.place.home.ok_or(MakeError::NoHome)?;
-        let modules = std::path::Path::new(home).join(".blaze/v2");
+        let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
         let locked = LockedPackages::of(side.lock.lock);
         let folders = git_folders(&modules).map_err(|e| MakeError::Store(e.to_string()))?;
         // The process's heap, handed from `main` through the side (D102, D120).

@@ -274,7 +274,7 @@ fn planted<'s, 'n>(module: ItemKey, scope: &'s ScopeBuilder<'n, &'n str>, done: 
     let mut changed = scope.clone();
     match plant {
         Plant::DropEntry => {
-            changed.bindings.remove(0);
+            changed.bindings.remove_shift(0);
         }
         Plant::FlipVis => {
             let vis = &mut changed.bindings[0].binding.vis;

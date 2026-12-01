@@ -142,7 +142,7 @@ fn refusals(said: &str) -> Vec<&str> {
 
 /// The profile's phase lines and its bodies lines, for a message.
 fn profile_of(ws: &Path) -> String {
-    let profile = std::fs::read_to_string(ws.join(".blaze/v2/profile.txt")).unwrap_or_else(|error| format!("(no profile: {error})"));
+    let profile = std::fs::read_to_string(ws.join(blaze_paths::checkout::PROFILE)).unwrap_or_else(|error| format!("(no profile: {error})"));
     let phases = profile.lines().skip_while(|line| !line.starts_with("engine phases")).take_while(|line| !line.starts_with("entered because"));
     let bodies = profile.lines().filter(|line| line.starts_with("bodies:"));
     phases.chain(bodies).collect::<Vec<_>>().join("\n")
@@ -151,7 +151,7 @@ fn profile_of(ws: &Path) -> String {
 /// The profile's item bodies line (engine_bodies.rs `BodiesStage::profile`): how many item bodies
 /// were checked, in how many tasks, and how many bodies a macro wrote that no entry covers.
 fn item_bodies(ws: &Path) -> (u32, u32, u32, String) {
-    let profile = std::fs::read_to_string(ws.join(".blaze/v2/profile.txt")).unwrap_or_else(|error| panic!("no profile in {}: {error}", ws.display()));
+    let profile = std::fs::read_to_string(ws.join(blaze_paths::checkout::PROFILE)).unwrap_or_else(|error| panic!("no profile in {}: {error}", ws.display()));
     let line = profile.lines().find(|line| line.starts_with("bodies: ") && line.contains(" item bodies checked in ")).unwrap_or_else(|| panic!("no item bodies line in the profile:\n{profile}")).to_owned();
     let numbers: Vec<u32> = line.split(|c: char| !c.is_ascii_digit()).filter(|word| !word.is_empty()).filter_map(|word| word.parse().ok()).collect();
     match numbers[..] {

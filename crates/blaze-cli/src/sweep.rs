@@ -91,7 +91,7 @@ fn read_c_probe_reply_with(
     let Some((cx, dir)) = home else {
         return Ok(crate::engine_script_reads::NONE);
     };
-    const PREFIX: &[u8] = b"v2/build-script/records/c-probe/";
+    const PREFIX: &[u8] = b"build-script/records/c-probe/";
     if key_hex.len() != 64 || !key_hex.is_ascii() {
         return Ok(crate::engine_script_reads::NONE);
     }
@@ -179,7 +179,7 @@ impl<'a> FactFiles<'a> {
                         })?;
                         self.root_reader = Some(created);
                     }
-                    let elf_dir = Path::new("v2/build-script/records/elf-inodes-v1")
+                    let elf_dir = Path::new("build-script/records/elf-inodes-v1")
                         .ok()
                         .map(|rel| home_dir.subdir(&rel));
                     let computed = match self.root_reader.as_ref() {
@@ -228,7 +228,7 @@ impl<'a> FactFiles<'a> {
                     return Ok::<_, CliError>(std::path::Path::new(dir).join(blaze_build_script::fact_shim::SHIM_NAME));
                 }
                 let exe = std::env::current_exe().map_err(|_| CliError::Text { what: "cannot locate blaze to follow the native fact shim image" })?;
-                let dir = exe.parent().ok_or(CliError::Text { what: "blaze has no parent folder for its native fact shim" })?;
+                let dir = exe.parent().ok_or_else(|| CliError::Text { what: "blaze has no parent folder for its native fact shim" })?;
                 Ok::<_, CliError>(dir.join(blaze_build_script::fact_shim::SHIM_NAME))
             };
             #[cfg(test)]
@@ -259,7 +259,7 @@ impl<'a> FactFiles<'a> {
         if path == EXECUTOR_FILE {
             return Ok(setting.executor_id(alloc).unwrap_or(crate::engine_script_reads::NONE));
         }
-        let subject = path.strip_prefix(REPLY_FILES).ok_or(CliError::Text { what: "unknown file in the saved build-script fact mount" })?;
+        let subject = path.strip_prefix(REPLY_FILES).ok_or_else(|| CliError::Text { what: "unknown file in the saved build-script fact mount" })?;
         match fact_now(subject, setting.pins.as_ref(), alloc) {
             FactNow::Answer(Some(answer)) => Ok(answer),
             FactNow::Answer(None) | FactNow::NoPins => Ok(crate::engine_script_reads::NONE),
@@ -490,7 +490,12 @@ pub const DIRECT_PATH: u8 = 16;
 /// preserves `Stood` graph read-back while still appearing in `Followed::changed` so the
 /// affected `MacroModule` task updates on the phase path.
 pub const POST_GRAPH_MACRO: u8 = 32;
-const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH | POST_GRAPH_MACRO;
+/// A library root (`src/lib.rs`) whose `LeafKind::Manifest` row hashes ONLY the std-gate inner
+/// attribute marks ([`crate::units::root_marks_gate_id`]) instead of the whole file bytes, so
+/// normal function-body edits inside `src/lib.rs` do not trip `layout_moved` while any change to
+/// `#![no_std]` / `#![deny(blaze::std_use)]` / shipped hatches still triggers a sound re-lay.
+pub const ROOT_MARKS: u8 = 64;
+const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH | POST_GRAPH_MACRO | ROOT_MARKS;
 
 /// One row: what was read (or probed) at a path, and how it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -781,6 +786,30 @@ pub fn read_manifest(
     }
 }
 
+/// Reads a library root (`src/lib.rs`) solely for the std-gate root marks in [`crate::units::lay`]:
+/// fills `text` and pushes a `LeafKind::Manifest` row tagged with [`ROOT_MARKS`] whose id is
+/// [`crate::units::root_marks_gate_id`] rather than the full file hash.
+pub fn read_root_marks(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    stamps: &impl Stamps,
+    path: &str,
+    rows: &mut Rows<'_>,
+    text: &mut Bytes<'_>,
+) -> Result<bool, CliError> {
+    match look(cx, root, stamps, Plant::None, path, None, text)? {
+        Some((stamp, _whole_id)) => {
+            let gate_id = crate::units::root_marks_gate_id(text.as_slice());
+            rows.push(LeafKind::Manifest, ROOT_MARKS, path, stamp, gate_id);
+            Ok(true)
+        }
+        None => {
+            rows.push(LeafKind::Manifest, ABSENT | ROOT_MARKS, path, None, ContentId([0; 32]));
+            Ok(false)
+        }
+    }
+}
+
 /// The names in directory `dir` the layout may read: each subdirectory, `lib.rs` and `main.rs`,
 /// and in a directory named `bin` each `.rs` file; in a directory named `src`, only `lib.rs`,
 /// `main.rs` and `bin`. What blaze-manifest's layout reads of a listing (member globs match
@@ -791,12 +820,12 @@ pub fn read_manifest(
 /// One level, from bstd's `Dir::entries` (sorted by name bytes): the folder's own entries and
 /// nothing beneath them. A symbolic link counts as a file and is not followed; a FIFO, a
 /// socket, a device or an entry gone since the listing is no name the layout reads.
-/// blaze's home in the checkout's root (`.blaze/v2/...`): not listed. The rule's one home is
+/// blaze's home in the checkout's root (`.blaze/...`): not listed. The rule's one home is
 /// blaze_build_script::served.
 pub const HOME: &str = blaze_build_script::served::BLAZE_FOLDER;
 /// The ignore file of blaze's folder in the checkout's root, made by the first command (print.rs
 /// `ensure_checkout_ignore`) so its state stays out of the checkout's git status.
-pub const HOME_IGNORE: &str = ".blaze/.gitignore";
+pub const HOME_IGNORE: &str = blaze_paths::checkout::GITIGNORE;
 /// Its bytes: every name beneath blaze's folder ignored (journal_sweep.rs
 /// `CheckoutChanges::ignored_whole` stands on exactly these).
 pub const HOME_IGNORE_TEXT: &[u8] = b"*\n";
@@ -1092,8 +1121,9 @@ const NO_LOOK: u32 = u32::MAX;
 /// pool workers (below this threshold a single `facts_of` call runs in < 1 ms inline).
 const PAR_SWEEP_MIN_PATHS: usize = 64;
 
-/// Worker frame size for parallel parent-directory-sharded `facts_of` calls.
-const PAR_SWEEP_FRAME: usize = 256 << 10;
+/// Worker frame size for parallel parent-directory-sharded `facts_of` calls (large enough for
+/// 2-worker sweeps over multi-thousand-file workspaces without exhausting the worker frame).
+const PAR_SWEEP_FRAME: usize = 4 << 20;
 
 /// Error returned by a parallel directory-shard worker in [`Looked::of_with_workers`].
 enum ShardFactsError {
@@ -1152,6 +1182,21 @@ impl<'f> Looked<'f> {
                 LeafKind::Manifest | LeafKind::MacroFile => wanted.push((path, row, 0)),
                 // The checkout's root is listed again whatever its stamp (`dir_stamp`).
                 LeafKind::Listing if !path.is_empty() => wanted.push((path, row, 0)),
+                LeafKind::ScriptFile
+                    if old.flags & DIRECT_PATH != 0
+                        && !path.is_empty()
+                        && !path.starts_with(FACT_MOUNT)
+                        && crate::engine_script_reads::relative(path) =>
+                {
+                    wanted.push((path, row, 0));
+                }
+                LeafKind::ScriptListing | LeafKind::ScriptStat
+                    if old.flags & DIRECT_PATH != 0
+                        && !path.is_empty()
+                        && crate::engine_script_reads::relative(path) =>
+                {
+                    wanted.push((path, row, 0));
+                }
                 _ => {}
             }
         }
@@ -1326,6 +1371,29 @@ impl<'f> Looked<'f> {
             LeafKind::Manifest | LeafKind::MacroFile => proved(0, false),
             LeafKind::Listing if old.absent() => gone(0),
             LeafKind::Listing => proved(0, true),
+            LeafKind::ScriptFile
+                if old.flags & DIRECT_PATH != 0
+                    && old.id != crate::engine_script_reads::NONE
+                    && old.id != crate::engine_script_reads::DENIED =>
+            {
+                let is_dir = old.id == crate::engine_script_reads::NOT_A_FILE;
+                proved(0, is_dir)
+            }
+            LeafKind::ScriptListing
+                if old.flags & DIRECT_PATH != 0
+                    && old.id != crate::engine_script_reads::NONE
+                    && old.id != crate::engine_script_reads::DENIED =>
+            {
+                let is_dir = old.id != crate::engine_script_reads::NOT_A_FOLDER;
+                proved(0, is_dir)
+            }
+            LeafKind::ScriptStat
+                if old.flags & DIRECT_PATH != 0
+                    && old.id != crate::engine_script_reads::NONE
+                    && old.id != crate::engine_script_reads::DENIED =>
+            {
+                proved(0, false) || proved(0, true)
+            }
             _ => false,
         };
         stands.then_some((old.flags, old.stamp, old.id))
@@ -1531,17 +1599,23 @@ impl<S: Stamps> Follow<S> {
                 LeafKind::Manifest if old.absent() && self.plant == Plant::AbsentForgotten => (ABSENT, None, old.id),
                 LeafKind::Manifest | LeafKind::MacroFile => {
                     let post_graph = old.flags & POST_GRAPH_MACRO;
+                    let root_marks = old.flags & ROOT_MARKS;
                     let reuse = old.stamp.filter(|_| !old.absent()).map(|stamp| (stamp, old.id));
                     // Emptied first: after the look, bytes are there only when it read them.
                     bytes.truncate(0);
                     match look(&cx, root, &self.stamps, self.plant, path, reuse, &mut bytes)? {
                         Some((stamp, id)) => {
-                            if old.kind == LeafKind::Manifest && !bytes.as_slice().is_empty() {
+                            let id = if root_marks != 0 && !bytes.as_slice().is_empty() {
+                                crate::units::root_marks_gate_id(bytes.as_slice())
+                            } else {
+                                id
+                            };
+                            if old.kind == LeafKind::Manifest && root_marks == 0 && !bytes.as_slice().is_empty() {
                                 now.lock_read(path, bytes.as_slice(), frame);
                             }
-                            (post_graph, stamp, id)
+                            (post_graph | root_marks, stamp, id)
                         }
-                        None => (ABSENT | post_graph, None, ContentId([0; 32])),
+                        None => (ABSENT | post_graph | root_marks, None, ContentId([0; 32])),
                     }
                 }
                 LeafKind::Listing if old.absent() && self.plant == Plant::AbsentForgotten => (ABSENT, None, old.id),
@@ -1578,7 +1652,7 @@ impl<S: Stamps> Follow<S> {
                 }
                 LeafKind::ScriptFile if fact_file => (0, None, fact_files.read(path, erased.handle())?),
                 LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => {
-                    let kind = crate::engine_script_reads::ReadKind::of_leaf(old.kind).ok_or(CliError::Text { what: "a script read's leaf row has no read kind (sweep.rs `follow_served`)" })?;
+                    let kind = crate::engine_script_reads::ReadKind::of_leaf(old.kind).ok_or_else(|| CliError::Text { what: "a script read's leaf row has no read kind (sweep.rs `follow_served`)" })?;
                     match served.as_deref_mut() {
                         Some(checkout) => {
                             // The served tree's reads go around the effect layer (std paths,
@@ -1595,22 +1669,34 @@ impl<S: Stamps> Follow<S> {
                                 }
                                 crate::engine_script_reads::ReadKind::Stat | crate::engine_script_reads::ReadKind::Git => None,
                             };
-                            asked.event("asked");
-                            let (flags, _, id) = checkout.row(kind, path)?;
-                            asked.event("answered");
-                            let stamp = match crate::engine_script_reads::settled_meta_stamp(&cx, root, &self.stamps, self.plant, kind, path, id) {
-                                Some(stamp) => Some(stamp),
-                                None if matches!(kind, crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing)
-                                    && before_stamp.is_some()
-                                    && id != crate::engine_script_reads::NONE
-                                    && id != crate::engine_script_reads::DENIED =>
-                                {
-                                    let after_stamp = crate::engine_script_reads::settled_path_stamp(&cx, root, &self.stamps, self.plant, path);
-                                    (after_stamp == before_stamp).then_some(before_stamp).flatten()
-                                }
-                                None => None,
-                            };
-                            (flags, stamp, id)
+                            if old.flags & DIRECT_PATH != 0
+                                && matches!(kind, crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing)
+                                && before_stamp.is_some()
+                                && before_stamp == old.stamp
+                                && old.id != crate::engine_script_reads::NONE
+                                && old.id != crate::engine_script_reads::DENIED
+                                && old.id != crate::engine_script_reads::NOT_A_FILE
+                                && old.id != crate::engine_script_reads::NOT_A_FOLDER
+                            {
+                                (old.flags, old.stamp, old.id)
+                            } else {
+                                asked.event("asked");
+                                let (flags, _, id) = checkout.row(kind, path)?;
+                                asked.event("answered");
+                                let stamp = match crate::engine_script_reads::settled_meta_stamp(&cx, root, &self.stamps, self.plant, kind, path, id) {
+                                    Some(stamp) => Some(stamp),
+                                    None if matches!(kind, crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing)
+                                        && before_stamp.is_some()
+                                        && id != crate::engine_script_reads::NONE
+                                        && id != crate::engine_script_reads::DENIED =>
+                                    {
+                                        let after_stamp = crate::engine_script_reads::settled_path_stamp(&cx, root, &self.stamps, self.plant, path);
+                                        (after_stamp == before_stamp).then_some(before_stamp).flatten()
+                                    }
+                                    None => None,
+                                };
+                                (flags, stamp, id)
+                            }
                         }
                         None => crate::engine_script_reads::now(&cx, root, &self.stamps, self.plant, kind, path, Some((old.stamp, old.id)), frame)?,
                     }
@@ -1645,7 +1731,36 @@ impl<S: Stamps> Follow<S> {
 }
 
 /// What an [`Older`] leaf table is named as: it is the pointer file's second part (seal.rs).
-const LEAVES: &str = "a pointer in .blaze/v2/at (its leaf table)";
+const LEAVES_PREFIX: &str = "a pointer in ";
+const LEAVES_SUFFIX: &str = " (its leaf table)";
+const LEAVES_LEN: usize = LEAVES_PREFIX.len() + blaze_paths::checkout::AT.len() + LEAVES_SUFFIX.len();
+const LEAVES_BUF: &[u8; 64] = &{
+    let prefix = LEAVES_PREFIX.as_bytes();
+    let at = blaze_paths::checkout::AT.as_bytes();
+    let suffix = LEAVES_SUFFIX.as_bytes();
+    assert!(LEAVES_LEN <= 64);
+    let mut buf = [0u8; 64];
+    let mut i = 0;
+    while i < prefix.len() {
+        buf[i] = prefix[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < at.len() {
+        buf[prefix.len() + j] = at[j];
+        j += 1;
+    }
+    let mut k = 0;
+    while k < suffix.len() {
+        buf[prefix.len() + at.len() + k] = suffix[k];
+        k += 1;
+    }
+    buf
+};
+const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).0) {
+    Ok(s) => s,
+    Err(_) => panic!("LEAVES is UTF-8"),
+};
 /// What the last answer read, as rows read in place:
 ///
 /// ```text
@@ -2126,7 +2241,7 @@ mod tests {
         write("Cargo.toml");
         write("crates/a/Cargo.toml");
         let before = id();
-        write(".blaze/v2/last");
+        write(blaze_paths::checkout::LAST);
         assert_eq!(id(), before, "the home moved the root's listing");
         write("crates2/b/Cargo.toml");
         assert_ne!(id(), before, "control: a new directory at the root moves its listing");
@@ -2200,7 +2315,7 @@ mod tests {
             dir.publish(&cx, &Path::new(path).expect("a path"), Content::bytes(b"x"), Durable::No).expect("write");
         };
         put(&root, "Cargo.toml");
-        put(&home, "v2/proc-macro/modules/aaaa/wasm-sha256");
+        put(&home, "proc-macro/modules/aaaa/wasm-sha256");
         let model = Model { now: Cell::new(10 * TICK), mtimes: RefCell::new(StdMap::new()) };
         let mut rows = Rows::new_in(frame);
         read_home_listing(&cx, Some(&home), &&model, crate::macros::MODULE_LISTING, &mut rows, frame).expect("the home's listing");
@@ -2210,7 +2325,7 @@ mod tests {
         let follow = || Follow { stamps: &model, plant: Plant::None }.follow(&cx, &root, Some(&home), &last, frame).expect("the sweep");
         let same = follow();
         assert!(!same.layout_moved && source(&same.now) == source(&rows), "an unchanged store moved the layout");
-        put(&home, "v2/proc-macro/modules/bbbb/wasm-sha256");
+        put(&home, "proc-macro/modules/bbbb/wasm-sha256");
         let moved = follow();
         assert!(moved.layout_moved && source(&moved.now) != source(&rows), "a module put in the store moved nothing");
     }
@@ -2253,8 +2368,7 @@ mod tests {
         let fs = io.need_fs().expect("files");
         let root = fs.open_dir(&cx, &Path::new("data").expect("a path")).expect("open");
         let home = fs.open_dir(&cx, &Path::new("home/.blaze").expect("a path")).expect("open");
-        let store_dir = home.subdir(&Path::new("v2").expect("v2"));
-        let dir_store = blaze_proc_macro::record::DirStore::build_scripts(io.spawner(), None, &store_dir);
+        let dir_store = blaze_proc_macro::record::DirStore::build_scripts(io.spawner(), None, &home);
 
         let key_a = ProbeKey(ContentId([0x11; 32]));
         let key_b = ProbeKey(ContentId([0x22; 32]));
@@ -2336,7 +2450,7 @@ mod tests {
         let mut sealed = std::vec::Vec::with_capacity(enc_a2.len() + 32);
         sealed.extend_from_slice(enc_a2.as_slice());
         sealed.extend_from_slice(&ContentId::of("blaze expansion record seal 1", enc_a2.as_slice()).0);
-        let rel_a = std::format!("v2/build-script/records/c-probe/{key_a_hex}");
+        let rel_a = std::format!("build-script/records/c-probe/{key_a_hex}");
         home.publish(&cx, &Path::new(&rel_a).expect("rel_a"), Content::bytes(&sealed), Durable::No).expect("overwrite A");
 
         assert_eq!(

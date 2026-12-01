@@ -70,8 +70,8 @@ impl Outcome for Result<(), Broke> {
 impl<E: fmt::Display> Outcome for Result<(), Broken<E>> {
     /// The typed oracle's finding as the search records a failure: its origin is the oracle, its
     /// text the error's `Display` (a control judges the typed value itself, control.rs).
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "error Display impls format values without external state or blocking")]
+    #[blaze::nonblocking(trusted = "error Display impls do not block")]
     fn ended(self) -> Ended {
         match self {
             Ok(()) => Ended::Passed,
@@ -216,8 +216,8 @@ impl Inside {
 }
 
 impl Drop for Inside {
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "const-init Cell<usize> thread-local never allocates")]
+    #[blaze::nonblocking(trusted = "const-init Cell<usize> thread-local never blocks")]
     #[expect(
         blaze::std_use,
         reason = "the depth is the thread's, so the process-wide hook can tell a panic inside a search from one outside"
@@ -920,8 +920,8 @@ pub(crate) fn place(at: &Location<'_>, test: Option<&str>) -> String {
 }
 
 /// What a verdict says to a person. `test` is the test's name when known.
-#[blaze::pure]
-#[blaze::nonblocking]
+#[blaze::pure(trusted = "formatting Verdict and Location into String never blocks, suspends, or mutates ambient state")]
+#[blaze::nonblocking(trusted = "formatting Verdict and Location into String never blocks")]
 pub fn report(verdict: &Verdict, at: &Location<'_>, test: Option<&str>) -> String {
     let place = place(at, test);
     match verdict {

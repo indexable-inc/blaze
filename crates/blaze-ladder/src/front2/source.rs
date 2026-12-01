@@ -473,6 +473,17 @@ pub trait NamesSource<'n>: Copy {
     /// run path's reach, a census), never for one body.
     fn each_item(self, krate: usize, each: &mut dyn FnMut(ItemKey, ItemKey)) -> bool;
 
+    /// Same scan as [`NamesSource::each_item`], also yielding each item's `ItemKind` and `ctor`
+    /// bit straight from the identity row so whole-crate indexers avoid two extra binary searches
+    /// (`kind_of_item` + `is_ctor`) per item.
+    fn each_item_kind(self, krate: usize, each: &mut dyn FnMut(ItemKey, ItemKind, bool)) -> bool {
+        self.each_item(krate, &mut |key, _module| {
+            if let Some(kind) = self.kind_of_item(key) {
+                each(key, kind, self.is_ctor(key));
+            }
+        })
+    }
+
     /// Question 25: each non-extern function item of crate `krate` whose signature head mentions
     /// `no_mangle` or `export_name`, in key order, passing `(key, name, has_no_mangle, has_export_name)`.
     /// Over records this scans only the `meta` column of `ItemsRecord` (zero file reads); under a
@@ -1344,6 +1355,10 @@ pub struct Records<'n> {
     /// The crates that may write incoherent impls and the fact's digest
     /// ([`Records::name_lang_crates`]); `None` until the lang crates are named.
     incoherent: Cell<Option<(&'n [usize], blaze_id::ContentId)>>,
+    /// Pre-built impl tables (front2 buckets/records.rs, `TableSet::paged`) attached directly to
+    /// these records so `LazyProgram` reads `check`'s `ImplBucket` tables in place instead of
+    /// scanning crate `ItemsRecord` buckets.
+    impl_tables: Cell<Option<&'n super::buckets::TableSet<'n>>>,
     /// A test's planted bug: the item whose row is withheld ([`Records::plant_no_item`]).
     no_item: Cell<Option<ItemKey>>,
     /// A test's planted bug: the item whose declared lifetimes are not answered
@@ -1405,6 +1420,7 @@ impl<'n> Records<'n> {
             no_impls: Cell::new(None),
             no_bucket_impl: Cell::new(None),
             incoherent: Cell::new(None),
+            impl_tables: Cell::new(None),
             no_item: Cell::new(None),
             no_lifetimes: Cell::new(None),
             marks: RefCell::new(HashMap::new_in(alloc)),
@@ -1473,6 +1489,12 @@ impl<'n> Records<'n> {
 
     pub fn log(&self) -> &'n Log<'n> {
         self.log
+    }
+
+    /// Attaches check-built paged impl tables (`TableSet::paged`) so [`NamesSource::impl_tables`]
+    /// answers directly from them without reading `ItemsRecord` bucket sections.
+    pub fn set_impl_tables(&self, tables: &'n super::buckets::TableSet<'n>) {
+        self.impl_tables.set(Some(tables));
     }
 
     /// The whole text `at` of crate `krate`, as the loader has it today and the items record
@@ -2425,6 +2447,10 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         self.incoherent.get()
     }
 
+    fn impl_tables(self) -> Option<&'n super::buckets::TableSet<'n>> {
+        self.impl_tables.get()
+    }
+
     fn each_impl_row(self, krate: usize, each: &mut dyn FnMut(ImplRow<'n>)) -> bool {
         // No record: the loader filed `NoRecord`; the crate then has no impl this can file.
         let Some(record) = self.items_of(krate) else { return true };
@@ -2508,6 +2534,16 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         for i in 0..record.items() {
             if let Some(Some(row)) = self.read(krate, record.identity_at(i)) {
                 each(row.key, row.module);
+            }
+        }
+        true
+    }
+
+    fn each_item_kind(self, krate: usize, each: &mut dyn FnMut(ItemKey, ItemKind, bool)) -> bool {
+        let Some(record) = self.items_of(krate) else { return false };
+        for i in 0..record.items() {
+            if let Some(Some(row)) = self.read(krate, record.identity_at(i)) {
+                each(row.key, row.kind, row.ctor);
             }
         }
         true

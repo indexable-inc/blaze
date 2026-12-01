@@ -435,7 +435,7 @@ fn every_rung_through_the_command() {
     // The scratch home's toolchain is the owner's shelf, hard-linked (read only) by
     // `fresh_home`; without one the command cannot build a blaze edition.
     let owner = std::env::var_os("HOME").expect("HOME, to find the toolchain's shelf a scratch home is given");
-    let shelf = Path::new(&owner).join(".blaze/v2/toolchain");
+    let shelf = Path::new(&owner).join(blaze_paths::home::TOOLCHAIN);
     assert!(shelf.is_dir(), "no toolchain shelf for a scratch home: {} is not a folder", shelf.display());
     let path = std::env::var_os("PATH").expect("PATH, the one variable of this process's environment blaze is given");
     let base = fresh_home("command_rungs", true);

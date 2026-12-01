@@ -20,7 +20,7 @@
 //! - The negative twin: a crate of [`FEW_MODULES`] modules, where a body's work is small, so
 //!   the two homes are close; the gap is the modules' (it widens with them).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 use core::cell::RefCell;
 use core::fmt::Write as _;
@@ -120,7 +120,7 @@ fn up(modules: usize) -> Up {
 fn up_with(modules: usize, file_mods: usize) -> Up {
     let alloc = blaze_own::testing::heap().alloc();
     let home_dir = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home_dir}/.blaze/v2/toolchain");
+    let shelf = format!("{home_dir}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
     let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
     let mut root = text(modules);

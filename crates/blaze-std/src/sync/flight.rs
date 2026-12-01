@@ -102,12 +102,12 @@ impl<K: Eq, H: Clone, A: core::alloc::Allocator> Table<K, H, A> {
             if !again {
                 return Ask::Wait { attempt: entry.attempt, held: entry.held.clone() };
             }
-            self.entries.remove(at);
+            self.entries.remove_shift(at);
         }
         if self.entries.len() == self.capacity.get() {
             // The oldest finished key gives its place; entries are in the order they came.
             match self.entries.iter().position(|entry| !entry.running) {
-                Some(at) => drop(self.entries.remove(at)),
+                Some(at) => drop(self.entries.remove_shift(at)),
                 None => return Ask::Full,
             }
         }
@@ -126,7 +126,7 @@ impl<K: Eq, H: Clone, A: core::alloc::Allocator> Table<K, H, A> {
         };
         match succeeded {
             true => self.entries[at].running = false,
-            false => drop(self.entries.remove(at)),
+            false => drop(self.entries.remove_shift(at)),
         }
     }
 

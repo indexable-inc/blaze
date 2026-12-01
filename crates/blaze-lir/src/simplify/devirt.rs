@@ -20,7 +20,10 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::{SimplifyError, dce::{NONE, copy_remapped, filled}};
+use super::{
+    SimplifyError,
+    dce::{EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled, push_emit_val},
+};
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     func::{BlockKind, RefId, RefKind, SigId},
@@ -206,18 +209,12 @@ pub fn direct_devirt<A: Allocator + Copy>(
             continue;
         }
 
-        // Append fresh `Op::Call` extra payload `[callee_ref, sig_id, argc, args...]` so no
-        // shared `extra` slice is mutated and all instruction indices stay invariant.
-        let new_extra_at = u32_of(func.extra.len());
-        func.extra.push(target.callee.0);
-        func.extra.push(sig_word);
-        func.extra.push(argc_u32);
-        for k in 0..argc {
-            let arg = at(&func.extra, args_start + k, 0);
-            func.extra.push(arg);
-        }
+        // `Op::CallIndirect` and `Op::Call` share identical `extra` layout length
+        // (`[fn_ptr|callee_ref, sig_id, argc, args...]`). Rewrite word 0 in place so
+        // `func.data[ci] == extra_at` stays strictly contiguous with neighboring instructions'
+        // `extra` slices (required by `verify.rs` `Layout::Extra`).
+        set_at(&mut func.extra, extra_at, target.callee.0);
         set_at(&mut func.ops, ci, Op::Call.to_byte());
-        set_at(&mut func.data, ci, new_extra_at);
         devirtualized = devirtualized.saturating_add(1);
     }
 
@@ -459,6 +456,8 @@ fn devirt_one<A: Allocator + Copy>(
         idx
     };
 
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+
     for b in 0..blocks {
         func.block_starts.push(u32_of(func.ops.len()));
         func.block_kinds.push(at(view.block_kinds, b, 0));
@@ -467,24 +466,22 @@ fn devirt_one<A: Allocator + Copy>(
         if b == split_b {
             // Emit instructions strictly before `ci`.
             for inst in range.start..ci {
-                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             let loc = at(view.locs, ci, 0);
-            let fp_new = at(&val_map, to_idx(fp_val), NONE);
-            let mut args_new: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
+            let fp_emit = EmitVal::resolve(&val_map, fp_val);
+            let mut args_emit: Vec<EmitVal, A> = Vec::with_capacity_in(argc, alloc);
             for k in 0..argc {
-                args_new.push(at(&val_map, to_idx(at(view.extra, extra_at + 3 + k, 0)), NONE));
+                args_emit.push(EmitVal::resolve(&val_map, at(view.extra, extra_at + 3 + k, 0)));
             }
 
-            // Guard 1: `ptr_addr(fp) == ptr_addr(func_addr(callee1))`.
+            // Guard 1: `fp == func_addr(callee1)` (direct pointer equality preserves provenance and evaluates cleanly).
             let expected_fp = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, target.callee.0, loc);
-            let fp_int = push(&mut func, Op::PtrAddr, Flags::NONE, Ty::I64, fp_new, loc);
-            let exp_int = push(&mut func, Op::PtrAddr, Flags::NONE, Ty::I64, expected_fp, loc);
             let cmp_at = u32_of(func.extra.len());
             func.extra.push(int_cond_word(IntCond::Eq));
-            func.extra.push(fp_int);
-            func.extra.push(exp_int);
+            push_emit_val(&mut func, fp_emit, &mut fixups);
+            func.extra.push(expected_fp);
             let is_hot = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
             let br_at = u32_of(func.extra.len());
             func.extra.push(is_hot);
@@ -501,8 +498,8 @@ fn devirt_one<A: Allocator + Copy>(
             func.extra.push(target.callee.0);
             func.extra.push(sig_id.0);
             func.extra.push(argc_u32);
-            for &a in &args_new {
-                func.extra.push(a);
+            for &a in &args_emit {
+                push_emit_val(&mut func, a, &mut fixups);
             }
             let fast_res = push(&mut func, Op::Call, Flags::NONE, ret_ty, fast_call_at, loc);
             let fj_at = u32_of(func.extra.len());
@@ -520,11 +517,10 @@ fn devirt_one<A: Allocator + Copy>(
                 func.block_starts.push(u32_of(func.ops.len()));
                 func.block_kinds.push(block_kind_byte(BlockKind::Normal));
                 let exp2 = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee2.0, loc);
-                let exp2_int = push(&mut func, Op::PtrAddr, Flags::NONE, Ty::I64, exp2, loc);
                 let cmp2_at = u32_of(func.extra.len());
                 func.extra.push(int_cond_word(IntCond::Eq));
-                func.extra.push(fp_int);
-                func.extra.push(exp2_int);
+                push_emit_val(&mut func, fp_emit, &mut fixups);
+                func.extra.push(exp2);
                 let is_hot2 = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp2_at, loc);
                 let br2_at = u32_of(func.extra.len());
                 func.extra.push(is_hot2);
@@ -540,8 +536,8 @@ fn devirt_one<A: Allocator + Copy>(
                 func.extra.push(callee2.0);
                 func.extra.push(sig_id.0);
                 func.extra.push(argc_u32);
-                for &a in &args_new {
-                    func.extra.push(a);
+                for &a in &args_emit {
+                    push_emit_val(&mut func, a, &mut fixups);
                 }
                 let fast2_res = push(&mut func, Op::Call, Flags::NONE, ret_ty, fast2_call_at, loc);
                 let fj2_at = u32_of(func.extra.len());
@@ -559,11 +555,11 @@ fn devirt_one<A: Allocator + Copy>(
             func.block_starts.push(u32_of(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
             let slow_call_at = u32_of(func.extra.len());
-            func.extra.push(fp_new);
+            push_emit_val(&mut func, fp_emit, &mut fixups);
             func.extra.push(sig_id.0);
             func.extra.push(argc_u32);
-            for &a in &args_new {
-                func.extra.push(a);
+            for &a in &args_emit {
+                push_emit_val(&mut func, a, &mut fixups);
             }
             let slow_res = push(&mut func, Op::CallIndirect, Flags::COLD, ret_ty, slow_call_at, loc);
             let sj_at = u32_of(func.extra.len());
@@ -584,17 +580,18 @@ fn devirt_one<A: Allocator + Copy>(
                 set_at(&mut val_map, ci, merged);
             }
             for inst in (ci + 1)..range.end {
-                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         } else {
             for inst in range {
-                let mapped = copy_remapped(&view, inst, &val_map, Some(&blk_map), &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         }
     }
 
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in speculative_devirt")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok((func, true))
 }
@@ -653,5 +650,38 @@ mod tests {
         assert_eq!(bi.stats.sites_devirtualized, 1);
         let direct_calls = (0..bi.func.view().len()).filter(|&i| bi.func.view().op(i) == Op::Call).count();
         assert_eq!(direct_calls, 2, "bimorphic dyn devirt must emit 2 direct Call arms");
+    }
+
+    #[test]
+    fn direct_devirt_rewrites_extra_in_place_preserving_contiguity() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let cb_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let fn_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(fn_sig);
+        let callee_ref = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let k1 = b.iconst(Ty::I64, 1);
+        let before = b.binary(Op::Add, Flags::NONE, x, k1);
+        let fp = b.func_addr(callee_ref);
+        let res = b.call_indirect(Flags::NONE, fp, cb_sig, &[before]);
+        let after = b.binary(Op::Add, Flags::NONE, res, k1);
+        b.ret(&[after]);
+        let func = b.finish_checked().unwrap();
+
+        let call_inst = (0..func.view().len())
+            .find(|&i| func.view().op(i) == Op::CallIndirect)
+            .unwrap() as u32;
+        let dev = direct_devirt(
+            func.view(),
+            &[DirectTarget::new(call_inst, callee_ref, cb_sig)],
+            TestHeap,
+        )
+        .unwrap();
+        assert_eq!(dev.stats.sites_devirtualized, 1);
+        let v = dev.func.view();
+        assert_eq!(v.op(call_inst as usize), Op::Call);
+        assert_eq!(v.extra.len(), func.view().extra.len(), "in-place rewrite must not grow extra");
     }
 }

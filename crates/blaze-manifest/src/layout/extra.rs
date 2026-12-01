@@ -247,7 +247,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             while at < out.len() {
                 match out[start..at].iter().find(|other| other.name == out[at].name).map(|first| first.span) {
                     Some(first) => {
-                        let second = out.remove(at);
+                        let second = out.remove_shift(at);
                         refused.push(RefusedTarget { kind, target: second.name, at: second.span, why: TargetRefused::Duplicate { first } });
                     }
                     None => at += 1,

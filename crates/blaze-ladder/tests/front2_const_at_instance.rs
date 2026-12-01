@@ -19,7 +19,7 @@
 //!   "BSTD: KIND at Out = OUT_KIND's bytes; KIND at Clock = CLOCK_KIND's bytes; SELECTED, OUT_NAME, MANIFEST checked"
 //! TODAY the bstd half is expected to fail with Class Q's gap (`checker key .. is in no row of the
 //! front end's key map`) on SELECTED or MANIFEST; the panic line names the static and the key
-//! whole. Needs `$HOME/.blaze/v2/toolchain`. NEVER RUN by its writer (hello-e, 2026-11-16).
+//! whole. Needs `$HOME/.blaze/toolchain`. NEVER RUN by its writer (hello-e, 2026-11-16).
 
 #![feature(allocator_api)]
 
@@ -79,7 +79,7 @@ fn root_bytes(rec: &blaze_consteval::ConstRecord<Alloc<'_>>) -> Vec<u8> {
 #[test]
 fn trait_const_has_one_value_per_instance() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc_ = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/inst/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

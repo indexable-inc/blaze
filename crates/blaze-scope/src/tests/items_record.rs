@@ -757,15 +757,14 @@ pub fn with_nested_block() {
     let bump = super::SyncFrame::leaked();
     let alloc = bump.alloc();
     let krate = input("d189_rec", "/d189/lib.rs", &[]);
-    let mut texts = Texts::new();
-    texts.add(0, "/d189/lib.rs", SRC);
+    let texts = Texts(&[&[("/d189/lib.rs", SRC)]]);
     let sysroot = Sysroot { core: None, alloc: None, std: None, proc_macro: None, bstd: None };
     let names = resolve_crates(&[krate], sysroot, &texts, &BodiesPar, bump).expect("resolve under BlockScopes::Bodies");
     let c = names.krate(0);
     assert!(!c.bodies.is_empty(), "expected held bodies under BlockScopes::Bodies");
 
     // Persist NamesRecord, ItemsRecord, TreeRecord, and HeldBodiesRecord (`BZHB` v1).
-    let names_bytes = encode_names(c, alloc).expect("encode NamesRecord");
+    let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
     let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
     let items_bytes = encode(c, alloc).expect("encode ItemsRecord");
     let mut items_rec = ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open ItemsRecord");

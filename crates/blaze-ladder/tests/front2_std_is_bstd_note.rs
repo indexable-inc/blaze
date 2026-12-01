@@ -20,7 +20,7 @@
 //! Control: without the wiring (world_path_miss.rs answering `PathPrefix::Module` for every
 //! module), `blaze-2026.11 once_lock` says "`OnceLock` (segment 2) not found on the module .."
 //! with no note, and the test fails with "blaze-2026.11 once_lock: no note naming bstd".
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_e0425_values.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_e0425_values.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -48,7 +48,7 @@ const NOTE: &str = "`std` here names bstd, under edition blaze-2026.11";
 fn said_under(edition: &str) -> Vec<(&'static str, String)> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/note/src/main.rs".to_string(), MAIN.to_string())];
     let package = edition::PackageEdition::of_manifest(edition).unwrap_or_else(|e| panic!("edition {edition}: {e:?}"));

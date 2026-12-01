@@ -65,7 +65,7 @@ fn workspace(dir: &Path) {
 /// The native module record of `app 0.1.0` with no features in `home`'s module store.
 fn put_module(home: &Path, app_dir: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
-    let record = home.join(".blaze/v2/build-script/modules/app-0.1.0-test");
+    let record = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join("app-0.1.0-test");
     std::fs::create_dir_all(&record).unwrap_or_else(|error| panic!("making {}: {error}", record.display()));
     let files = blaze_proc_macro::script_unit::script_files_digest(app_dir, "build.rs").expect("script files digest");
     let host = if cfg!(target_os = "macos") {
@@ -189,7 +189,7 @@ fn a_failed_script_is_a_finding_naming_it_and_its_unit() {
 /// Each phase `engine-check` ran, from the profile it wrote in `dir` (engine_check.rs
 /// `profile_text`): (stage, wave, planned, entered).
 fn engine_phases(dir: &Path) -> Vec<(String, u32, u32, u32)> {
-    let at = dir.join(".blaze/v2/profile.txt");
+    let at = dir.join(blaze_paths::checkout::PROFILE);
     let text = std::fs::read_to_string(&at).unwrap_or_else(|error| panic!("reading {}: {error}", at.display()));
     let mut lines = text.lines().skip_while(|line| !line.starts_with("engine phases")).skip(1);
     let mut phases = Vec::new();
@@ -255,7 +255,7 @@ fn engine_check_names_a_missing_script_module() {
         said_ok.contains("0 errors: blaze check") && !said_ok.lines().any(|line| line.contains("`made`")),
         "self-compiled build.rs did not reach #[cfg(from_script)]:\n{said_ok}"
     );
-    let published = home_ok.join(".blaze/v2/build-script/modules");
+    let published = home_ok.join(blaze_paths::home::BUILD_SCRIPT_MODULES);
     assert!(
         std::fs::read_dir(&published)
             .into_iter()
@@ -348,8 +348,7 @@ dependencies = [\"cc\"]
         std::fs::write(ws.join("src/lib.rs"), "").unwrap();
         std::fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
 
-        let store = home.join(".blaze/v2");
-        let module = store.join("build-script/modules/sha3-asm-jobs");
+        let module = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join("sha3-asm-jobs");
         std::fs::create_dir_all(&module).unwrap();
         let files = blaze_proc_macro::script_unit::script_files_digest(&ws, "build.rs").expect("sha3-asm files digest");
         std::fs::write(

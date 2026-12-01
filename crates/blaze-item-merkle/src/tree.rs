@@ -19,15 +19,14 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::iter::FusedIterator;
-use core::mem::DropGuard;
 
 use blaze_blake3::Hasher;
 use blaze_id::{ContentId, ItemKey};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
 use crate::node::{
-    BodyDigest, ItemNodeInput, MerkleError, NodeDigest, SurfaceDigest, VerifiedItemNode,
+    BodyDigest, ItemNodeInput, MerkleError, NodeDigest, SurfaceDigest, VerifiedItemNode, alloc_vec,
     dedup_sorted_unmanaged, encode_item_node_planted, push_bytes, read_array_32, read_u32_le,
     read_u64_le,
 };
@@ -109,13 +108,12 @@ impl ModuleTreeRecord {
         entries: &[TreeEntry],
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<UnmanagedVec<'id, u8>, MerkleError> {
-        let mut sorted = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(entries.len(), alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut sorted = LinearGuard::new(
+            alloc_vec(alloc, entries.len())?,
             move |v: UnmanagedVec<'id, TreeEntry>| v.free(alloc),
         );
         sorted
-            .try_extend_from_slice(entries, alloc)
+            .try_extend_from_slice(alloc, entries)
             .map_err(|_| MerkleError::AllocFailure)?;
         sorted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
 
@@ -162,9 +160,8 @@ impl ModuleTreeRecord {
         }
         let checksum = checksum_hasher.finalize();
 
-        let mut out = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(total_len, alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut out = LinearGuard::new(
+            alloc_vec(alloc, total_len)?,
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
         push_bytes(&mut out, &TREE_MAGIC, alloc)?;
@@ -181,7 +178,7 @@ impl ModuleTreeRecord {
             push_bytes(&mut out, entry.body_digest.as_bytes(), alloc)?;
         }
 
-        Ok(DropGuard::dismiss(out))
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -451,9 +448,9 @@ impl<'id> MerkleDiff<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let MerkleDiff { unchanged: _, surface_changed, body_only_changed, added, removed } = self;
-        let _removed_guard = DropGuard::new(removed, move |v| v.free(alloc));
-        let _added_guard = DropGuard::new(added, move |v| v.free(alloc));
-        let _body_guard = DropGuard::new(body_only_changed, move |v| v.free(alloc));
+        let _removed_guard = LinearGuard::new(removed, move |v| v.free(alloc));
+        let _added_guard = LinearGuard::new(added, move |v| v.free(alloc));
+        let _body_guard = LinearGuard::new(body_only_changed, move |v| v.free(alloc));
         surface_changed.free(alloc);
     }
 }
@@ -495,13 +492,13 @@ pub fn try_diff_trees<'id, A: Allocator>(
 
     let mut unchanged = 0usize;
     let mut surface_changed =
-        DropGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
+        LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
     let mut body_only_changed =
-        DropGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
+        LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
     let mut added =
-        DropGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
+        LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
     let mut removed =
-        DropGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
+        LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
 
     let mut i = 0usize;
     let mut j = 0usize;
@@ -509,13 +506,13 @@ pub fn try_diff_trees<'id, A: Allocator>(
         match a.key.cmp(&b.key) {
             Ordering::Less => {
                 removed
-                    .try_push(a.key, alloc)
+                    .try_push(alloc, a.key)
                     .map_err(|_| MerkleError::AllocFailure)?;
                 i += 1;
             }
             Ordering::Greater => {
                 added
-                    .try_push(b.key, alloc)
+                    .try_push(alloc, b.key)
                     .map_err(|_| MerkleError::AllocFailure)?;
                 j += 1;
             }
@@ -524,11 +521,11 @@ pub fn try_diff_trees<'id, A: Allocator>(
                     unchanged += 1;
                 } else if a.surface_digest == b.surface_digest && a.body_digest != b.body_digest {
                     body_only_changed
-                        .try_push(b.key, alloc)
+                        .try_push(alloc, b.key)
                         .map_err(|_| MerkleError::AllocFailure)?;
                 } else {
                     surface_changed
-                        .try_push(b.key, alloc)
+                        .try_push(alloc, b.key)
                         .map_err(|_| MerkleError::AllocFailure)?;
                 }
                 i += 1;
@@ -539,23 +536,23 @@ pub fn try_diff_trees<'id, A: Allocator>(
 
     while let Some(a) = old.get(i) {
         removed
-            .try_push(a.key, alloc)
+            .try_push(alloc, a.key)
             .map_err(|_| MerkleError::AllocFailure)?;
         i += 1;
     }
     while let Some(b) = new.get(j) {
         added
-            .try_push(b.key, alloc)
+            .try_push(alloc, b.key)
             .map_err(|_| MerkleError::AllocFailure)?;
         j += 1;
     }
 
     Ok(MerkleDiff {
         unchanged,
-        surface_changed: DropGuard::dismiss(surface_changed),
-        body_only_changed: DropGuard::dismiss(body_only_changed),
-        added: DropGuard::dismiss(added),
-        removed: DropGuard::dismiss(removed),
+        surface_changed: LinearGuard::dismiss(surface_changed),
+        body_only_changed: LinearGuard::dismiss(body_only_changed),
+        added: LinearGuard::dismiss(added),
+        removed: LinearGuard::dismiss(removed),
     })
 }
 
@@ -588,9 +585,9 @@ impl<'id> TransitiveInvalidation<'id> {
             invalidated_dependents,
             all_dirty,
         } = self;
-        let _all_guard = DropGuard::new(all_dirty, move |v| v.free(alloc));
-        let _dep_guard = DropGuard::new(invalidated_dependents, move |v| v.free(alloc));
-        let _roots_guard = DropGuard::new(surface_roots, move |v| v.free(alloc));
+        let _all_guard = LinearGuard::new(all_dirty, move |v| v.free(alloc));
+        let _dep_guard = LinearGuard::new(invalidated_dependents, move |v| v.free(alloc));
+        let _roots_guard = LinearGuard::new(surface_roots, move |v| v.free(alloc));
         body_only.free(alloc);
     }
 
@@ -622,28 +619,23 @@ impl<'id> TransitiveInvalidation<'id> {
     ) -> Result<TransitiveInvalidation<'id>, MerkleError> {
         let propagate_body = plant.has(MerklePlant::PropagateBodyOnly);
 
-        let mut body_only = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(diff.body_only_changed.len(), alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut body_only = LinearGuard::new(
+            alloc_vec(alloc, diff.body_only_changed.len())?,
             move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
         );
         body_only
-            .try_extend_from_slice(diff.body_only_changed.as_slice(), alloc)
+            .try_extend_from_slice(alloc, diff.body_only_changed.as_slice())
             .map_err(|_| MerkleError::AllocFailure)?;
 
-        let mut surface_roots = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(
-                diff.surface_changed.len().saturating_add(diff.added.len()),
-                alloc,
-            )
-            .map_err(|_| MerkleError::AllocFailure)?,
+        let mut surface_roots = LinearGuard::new(
+            alloc_vec(alloc, diff.surface_changed.len().saturating_add(diff.added.len()))?,
             move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
         );
         surface_roots
-            .try_extend_from_slice(diff.surface_changed.as_slice(), alloc)
+            .try_extend_from_slice(alloc, diff.surface_changed.as_slice())
             .map_err(|_| MerkleError::AllocFailure)?;
         surface_roots
-            .try_extend_from_slice(diff.added.as_slice(), alloc)
+            .try_extend_from_slice(alloc, diff.added.as_slice())
             .map_err(|_| MerkleError::AllocFailure)?;
         surface_roots.sort_unstable();
         dedup_sorted_unmanaged(&mut surface_roots);
@@ -660,8 +652,8 @@ impl<'id> TransitiveInvalidation<'id> {
                 alloc,
             )?;
             return Ok(TransitiveInvalidation {
-                body_only: DropGuard::dismiss(body_only),
-                surface_roots: DropGuard::dismiss(surface_roots),
+                body_only: LinearGuard::dismiss(body_only),
+                surface_roots: LinearGuard::dismiss(surface_roots),
                 invalidated_dependents: UnmanagedVec::new(),
                 all_dirty,
             });
@@ -669,7 +661,7 @@ impl<'id> TransitiveInvalidation<'id> {
 
         // Build flat sorted reverse-edge index `(target_node_digest, reader_old_tree_idx)` in one
         // contiguous allocation (cache-friendly, deterministic, zero hash tables).
-        let mut rev_pairs = DropGuard::new(
+        let mut rev_pairs = LinearGuard::new(
             UnmanagedVec::new(),
             move |v: UnmanagedVec<'id, (NodeDigest, u32)>| v.free(alloc),
         );
@@ -680,7 +672,7 @@ impl<'id> TransitiveInvalidation<'id> {
                 .ok_or(MerkleError::MissingNode { digest: entry.node_digest })?;
             for edge in node.edges().iter() {
                 rev_pairs
-                    .try_push((edge.target, reader_u32), alloc)
+                    .try_push(alloc, (edge.target, reader_u32))
                     .map_err(|_| MerkleError::AllocFailure)?;
             }
         }
@@ -689,9 +681,8 @@ impl<'id> TransitiveInvalidation<'id> {
 
         // Dense 1-bit-per-item visited bitset over `0..old_tree.len()`.
         let bitset_bytes = old_tree.len().div_ceil(8);
-        let mut visited = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(bitset_bytes, alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut visited = LinearGuard::new(
+            alloc_vec(alloc, bitset_bytes)?,
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
         let zeros = [0u8; 64];
@@ -700,7 +691,7 @@ impl<'id> TransitiveInvalidation<'id> {
             let step = rem.min(zeros.len());
             let chunk = zeros.get(..step).ok_or(MerkleError::LengthOverflow)?;
             visited
-                .try_extend_from_slice(chunk, alloc)
+                .try_extend_from_slice(alloc, chunk)
                 .map_err(|_| MerkleError::AllocFailure)?;
             rem -= step;
         }
@@ -710,9 +701,8 @@ impl<'id> TransitiveInvalidation<'id> {
             .len()
             .saturating_add(diff.removed.len())
             .saturating_add(if propagate_body { diff.body_only_changed.len() } else { 0 });
-        let mut worklist = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(initial_seeds, alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut worklist = LinearGuard::new(
+            alloc_vec(alloc, initial_seeds)?,
             move |v: UnmanagedVec<'id, u32>| v.free(alloc),
         );
 
@@ -729,7 +719,7 @@ impl<'id> TransitiveInvalidation<'id> {
         }
 
         let mut invalidated_dependents =
-            DropGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc));
 
         // Iterative reverse-edge closure (zero recursion, cycle-safe via dense visited bitset).
         while let Some(dirty_idx_u32) = worklist.pop() {
@@ -752,7 +742,7 @@ impl<'id> TransitiveInvalidation<'id> {
                     continue;
                 }
                 worklist
-                    .try_push(reader_u32, alloc)
+                    .try_push(alloc, reader_u32)
                     .map_err(|_| MerkleError::AllocFailure)?;
                 let Some(reader_entry) = old_tree.get(reader_idx) else {
                     continue;
@@ -762,7 +752,7 @@ impl<'id> TransitiveInvalidation<'id> {
                     && surface_roots.binary_search(&reader_key).is_err()
                 {
                     invalidated_dependents
-                        .try_push(reader_key, alloc)
+                        .try_push(alloc, reader_key)
                         .map_err(|_| MerkleError::AllocFailure)?;
                 }
             }
@@ -779,9 +769,9 @@ impl<'id> TransitiveInvalidation<'id> {
         )?;
 
         Ok(TransitiveInvalidation {
-            body_only: DropGuard::dismiss(body_only),
-            surface_roots: DropGuard::dismiss(surface_roots),
-            invalidated_dependents: DropGuard::dismiss(invalidated_dependents),
+            body_only: LinearGuard::dismiss(body_only),
+            surface_roots: LinearGuard::dismiss(surface_roots),
+            invalidated_dependents: LinearGuard::dismiss(invalidated_dependents),
             all_dirty,
         })
     }
@@ -828,7 +818,7 @@ impl<'id> MerkleModuleTree<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let MerkleModuleTree { arena, index } = self;
-        let _index_guard = DropGuard::new(index, move |v| v.free(alloc));
+        let _index_guard = LinearGuard::new(index, move |v| v.free(alloc));
         arena.free(alloc);
     }
 
@@ -867,7 +857,7 @@ impl<'id> MerkleModuleTree<'id> {
         alloc: &BrandedAlloc<'id, A>,
         plant: impl Planted<MerklePlant>,
     ) -> Result<NodeDigest, MerkleError> {
-        let bytes = DropGuard::new(
+        let bytes = LinearGuard::new(
             encode_item_node_planted(input, alloc, plant)?,
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
@@ -880,9 +870,9 @@ impl<'id> MerkleModuleTree<'id> {
                     u32::try_from(old_arena_len).map_err(|_| MerkleError::LengthOverflow)?;
                 let len = u32::try_from(bytes.len()).map_err(|_| MerkleError::LengthOverflow)?;
                 self.arena
-                    .try_extend_from_slice(bytes.as_slice(), alloc)
+                    .try_extend_from_slice(alloc, bytes.as_slice())
                     .map_err(|_| MerkleError::AllocFailure)?;
-                if self.index.try_push(NodeSpan { digest, offset, len }, alloc).is_err() {
+                if self.index.try_push(alloc, NodeSpan { digest, offset, len }).is_err() {
                     self.arena.truncate(old_arena_len);
                     return Err(MerkleError::AllocFailure);
                 }
@@ -966,7 +956,9 @@ impl<'id> MerkleModuleTree<'id> {
             plant,
         );
         if let Some(err) = decode_err {
-            result.drop_with(alloc);
+            if let Ok(inv) = result {
+                inv.free(alloc);
+            }
             return Err(err);
         }
         result
@@ -1033,7 +1025,7 @@ fn seed_worklist<'id, A: Allocator>(
         if bitset_set(visited.as_mut_slice(), idx) {
             let idx_u32 = u32::try_from(idx).map_err(|_| MerkleError::LengthOverflow)?;
             worklist
-                .try_push(idx_u32, alloc)
+                .try_push(alloc, idx_u32)
                 .map_err(|_| MerkleError::AllocFailure)?;
         }
     }
@@ -1047,17 +1039,17 @@ fn merge_sorted_unique_keys<'id, A: Allocator>(
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, ItemKey>, MerkleError> {
     let cap = a.len().saturating_add(b.len()).saturating_add(c.len());
-    let mut out = DropGuard::new(
-        UnmanagedVec::try_with_capacity_in(cap, alloc).map_err(|_| MerkleError::AllocFailure)?,
+    let mut out = LinearGuard::new(
+        alloc_vec(alloc, cap)?,
         move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
     );
-    out.try_extend_from_slice(a, alloc)
+    out.try_extend_from_slice(alloc, a)
         .map_err(|_| MerkleError::AllocFailure)?;
-    out.try_extend_from_slice(b, alloc)
+    out.try_extend_from_slice(alloc, b)
         .map_err(|_| MerkleError::AllocFailure)?;
-    out.try_extend_from_slice(c, alloc)
+    out.try_extend_from_slice(alloc, c)
         .map_err(|_| MerkleError::AllocFailure)?;
     out.sort_unstable();
     dedup_sorted_unmanaged(&mut out);
-    Ok(DropGuard::dismiss(out))
+    Ok(LinearGuard::dismiss(out))
 }

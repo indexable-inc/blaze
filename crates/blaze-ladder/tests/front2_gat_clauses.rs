@@ -1,7 +1,7 @@
 //! A generic associated type's own clauses through front2 (decision D89 (b); front2/preds.rs
 //! `Builder::assoc_own_clauses`, blaze-solve structural.rs's `Projection` well-formedness arm).
 //! Each fixture is a fn whose BODY is checked through front2 with the real core. Needs the
-//! installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_bounds.rs does.
+//! installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_bounds.rs does.
 //!
 //! The Reference, "Associated Items", "Associated Types": "Associated types may include generic
 //! parameters and where clauses; these are often referred to as generic associated types, or
@@ -49,7 +49,7 @@ fn g(x: <u8 as Tr>::Out<NotClone>) { let _v = x; }
 #[test]
 fn gat_own_clauses_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/gatc/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

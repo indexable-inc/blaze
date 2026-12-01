@@ -594,7 +594,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let Some(term) = args.pop() else {
                 return Err(CheckError::Malformed(Malformed::ObjectPreds { node: row.0 }).into());
             };
-            args.insert(0, source);
+            args.insert_shift(0, source);
             let args = self.mk_list(&args)?;
             let goal = Goal::Projection { trait_, args, name, term };
             if self.ty.may_hold(goal, &mut self.reads)? {

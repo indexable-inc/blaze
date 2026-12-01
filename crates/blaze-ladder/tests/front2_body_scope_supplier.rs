@@ -65,7 +65,7 @@ fn records_are_read_from_the_store_or_made_once_and_a_missing_one_is_refused() {
     let alloc = blaze_own::testing::heap().alloc();
     let bump = blaze_own::testing::bump();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
     let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/user/src/main.rs".to_string(), USER.to_string())].into_boxed_slice());

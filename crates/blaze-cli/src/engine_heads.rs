@@ -85,7 +85,7 @@ use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
 use blaze_ids::ContentId;
-use blaze_ladder::front2::buckets::{ImplShelf, TableSet, file_impl_rows_chunk, finish_impl_tables, framed, impl_tables_name, impl_tables_out, impl_tables_task};
+use blaze_ladder::front2::buckets::{ImplShelf, ImplTables, TableSet, file_impl_rows_chunk, finish_impl_tables, impl_tables_name, impl_tables_out, impl_tables_task};
 use blaze_ladder::front2::by_origin;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
@@ -203,6 +203,14 @@ struct Job<'r, 'p> {
     scope: SVec<'p, Name>,
     /// The cells a refusal of its tables is a function of ([`scope_cells`]).
     cells: SVec<'p, CellId>,
+    /// Prior `bzimpl3` framed impl tables payload when rebuilding incrementally via
+    /// [`ImplTables::delta`].
+    prev_framed: Option<SVec<'p, u8>>,
+    /// Modules whose impl rows or binding interfaces changed since `prev_framed`.
+    changed_modules: Option<SVec<'p, blaze_id::ItemKey>>,
+    /// Carried-forward reads from the prior `ImplBucket` row so Rule 21 reads of untouched rows
+    /// skipped by [`ImplTables::delta`] are preserved.
+    prev_reads: Option<SVec<'p, CellId>>,
 }
 
 impl<'r> Job<'r, '_> {
@@ -741,6 +749,37 @@ fn scope_cells<'p>(graph: Name, list: &blaze_world::crate_list::CrateList<'stati
     cells
 }
 
+/// Prior-request inputs for an incremental O(delta) `ImplBucket` rebuild (`ImplTables::delta`).
+struct PrevImplDelta {
+    krate: blaze_id::CrateItemKey,
+    prev_framed: std::vec::Vec<u8, Global>,
+    changed_modules: std::vec::Vec<blaze_id::ItemKey, Global>,
+    prev_reads: std::vec::Vec<CellId, Global>,
+}
+
+fn take_prev_impl_delta<'p>(
+    deltas: &mut std::vec::Vec<PrevImplDelta, Global>,
+    krate: blaze_id::CrateItemKey,
+    shelf: &ImplShelf,
+    at_phase: SharedAlloc<'p>,
+) -> (Option<SVec<'p, u8>>, Option<SVec<'p, blaze_id::ItemKey>>, Option<SVec<'p, CellId>>) {
+    let Some(pos) = deltas.iter().position(|d| d.krate == krate) else {
+        return (None, None, None);
+    };
+    let entry = deltas.swap_remove(pos);
+    let prev_bytes = if !entry.prev_framed.is_empty() {
+        Some(SVec::from_slice_in(&entry.prev_framed, at_phase))
+    } else {
+        shelf.framed_bytes(krate).map(|bytes| SVec::from_slice_in(bytes, at_phase))
+    };
+    let Some(prev_framed) = prev_bytes else {
+        return (None, None, None);
+    };
+    let changed_modules = SVec::from_slice_in(&entry.changed_modules, at_phase);
+    let prev_reads = SVec::from_slice_in(&entry.prev_reads, at_phase);
+    (Some(prev_framed), Some(changed_modules), Some(prev_reads))
+}
+
 /// The stage: each task's result and refusal.
 pub(crate) struct HeadsStage {
     /// Each task entered and made, sorted by name after its phase.
@@ -773,11 +812,58 @@ pub(crate) struct HeadsStage {
     /// Human-readable labels (`entry_name`) for entered `Signature` tasks, sorted by `Name` after
     /// each phase, so `profile.txt` can name `Heads` tasks instead of raw `Name` hex subjects.
     task_labels: std::vec::Vec<(Name, &'static str), Global>,
+    /// Per-reader `(CellId, Name, ModBloom)` masks collected from entered `Signature` tasks
+    /// (wired into `Answer::insert_reader_bloom` by `engine_check.rs`).
+    reader_blooms: blaze_own::Vec<(CellId, Name, blaze_engine::ModBloom), Global>,
+    /// Optional incremental delta-rebuild inputs for `ImplBucket` tasks (`ImplTables::delta`).
+    prev_impl_deltas: std::vec::Vec<PrevImplDelta, Global>,
 }
 
 impl HeadsStage {
     pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs) -> HeadsStage {
-        HeadsStage { made: std::vec::Vec::new_in(Global), refused: std::vec::Vec::new_in(Global), read_back: 0, freeze: HeadUnits::Each, units: UnitCounts::default(), scope_reads, head_sources: crate::engine_heads_once::Sources::Job, once_counts: crate::engine_heads_once::OnceCounts::default(), once_put_keys: None, jobs: HeadJobs::RULE, listings: None, task_labels: std::vec::Vec::new_in(Global) }
+        HeadsStage {
+            made: std::vec::Vec::new_in(Global),
+            refused: std::vec::Vec::new_in(Global),
+            read_back: 0,
+            freeze: HeadUnits::Each,
+            units: UnitCounts::default(),
+            scope_reads,
+            head_sources: crate::engine_heads_once::Sources::Job,
+            once_counts: crate::engine_heads_once::OnceCounts::default(),
+            once_put_keys: None,
+            jobs: HeadJobs::RULE,
+            listings: None,
+            task_labels: std::vec::Vec::new_in(Global),
+            reader_blooms: blaze_own::Vec::new_in(Global),
+            prev_impl_deltas: std::vec::Vec::new_in(Global),
+        }
+    }
+
+    /// Deduplicated, bitwise-OR-unioned `(CellId, reader, ModBloom)` triples collected from
+    /// entered `Signature` tasks (hook for `engine_check.rs` -> `Answer::insert_reader_bloom`).
+    #[allow(dead_code, reason = "hook for `engine_check.rs` reader bloom wiring")]
+    pub(crate) fn reader_blooms(&mut self) -> &[(CellId, Name, blaze_engine::ModBloom)] {
+        crate::engine_scope_reads::union_reader_blooms(&mut self.reader_blooms);
+        self.reader_blooms.as_slice()
+    }
+
+    /// Registers prior-request inputs so an entering `ImplBucket` task for `krate` rebuilds in
+    /// O(delta) via [`ImplTables::delta`] instead of refiling every untouched impl row.
+    #[allow(dead_code, reason = "hook for `engine_check.rs` incremental ImplBucket delta wiring")]
+    pub(crate) fn set_prev_impl_delta(
+        &mut self,
+        krate: blaze_id::CrateItemKey,
+        prev_framed: std::vec::Vec<u8, Global>,
+        changed_modules: std::vec::Vec<blaze_id::ItemKey, Global>,
+        prev_reads: std::vec::Vec<CellId, Global>,
+    ) {
+        if let Some(existing) = self.prev_impl_deltas.iter_mut().find(|d| d.krate == krate) {
+            existing.prev_framed = prev_framed;
+            existing.changed_modules = changed_modules;
+            existing.prev_reads = prev_reads;
+        } else {
+            self.prev_impl_deltas.push(PrevImplDelta { krate, prev_framed, changed_modules, prev_reads });
+        }
     }
 
     /// Writes a human-readable label for a `Kind::Signature` task (`entry_name`, e.g. `foo::Bar`),
@@ -895,7 +981,7 @@ impl HeadsStage {
         once: &crate::engine_heads_once::HeadsOnce,
     ) -> Result<(), CliError> {
         let cx = cx.span("engine: the heads phase");
-        let snapshot_owner = store.snapshot()?.ok_or(CliError::Text { what: "the Heads stage needs a committed store snapshot for expansion text (engine_heads.rs)" })?;
+        let snapshot_owner = store.snapshot()?.ok_or_else(|| CliError::Text { what: "the Heads stage needs a committed store snapshot for expansion text (engine_heads.rs)" })?;
         let snapshot = snapshot_owner.as_ref();
         // Reuse one immutable post-Names snapshot across all Heads waves so non-member scope
         // records (`core`, `alloc`, `std`, deps) open and validate at most once per request.
@@ -918,6 +1004,7 @@ impl HeadsStage {
         let g = heap.alloc();
         let at_cells = self.scope_reads.tables_at_cells();
         let listings_plant = self.jobs.listings;
+        let mut prev_deltas = core::mem::replace(&mut self.prev_impl_deltas, std::vec::Vec::new_in(Global));
         let mut scope_cache: Option<HeadsScopeCache<'r>> = None;
         let mut closed_jobs: SVec<'p, (usize, Job<'r, 'p>)> = SVec::new_in(at_phase);
         let mut pre_refused: SVec<'p, (usize, &'static str, SVec<'p, CellId>)> = SVec::new_in(at_phase);
@@ -948,7 +1035,11 @@ impl HeadsStage {
                         let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
                         let own = names.input_of(blaze_drive::key::crate_scope_name(&list.key(at))).map(|input| input.name);
                         if let Some(own) = own {
-                            closed_jobs.push((idx, Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells }));
+                            let (prev_framed, changed_modules, prev_reads) = take_prev_impl_delta(&mut prev_deltas, list.key(at), shelf, at_phase);
+                            closed_jobs.push((
+                                idx,
+                                Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells, prev_framed, changed_modules, prev_reads },
+                            ));
                         } else {
                             pre_refused.push((idx, "its crate has no names record this command (its `Names` task failed)", cells));
                         }
@@ -978,6 +1069,9 @@ impl HeadsStage {
         let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap.as_ref(), heads_lazy, once, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
         let done_after_items = buffer.done.len();
         if tasks.is_empty() {
+            if !prev_deltas.is_empty() {
+                self.prev_impl_deltas.extend(prev_deltas);
+            }
             return Ok(());
         }
         // Stopped while the head tasks ran (engine_status.rs): the crates' tables are not begun,
@@ -1062,7 +1156,8 @@ impl HeadsStage {
                         refuse(task, "its crate has no names record this command (its `Names` task failed)", &cells, buffer);
                         continue;
                     };
-                    jobs.push(Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells });
+                    let (prev_framed, changed_modules, prev_reads) = take_prev_impl_delta(&mut prev_deltas, list.key(at), shelf, at_phase);
+                    jobs.push(Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells, prev_framed, changed_modules, prev_reads });
                     job_indices.push(idx);
                 }
                 // The crate's names cell and each scope crate's that had records, and the first
@@ -1084,6 +1179,9 @@ impl HeadsStage {
                     refuse(task, why, &scope_cells(graph.name, &list, at, None, at_phase), buffer);
                 }
             }
+        }
+        if !prev_deltas.is_empty() {
+            self.prev_impl_deltas.extend(prev_deltas);
         }
         // Source text belongs to its outline under either names-read strategy; only member crates
         // appearing in the active jobs' scopes can ever be queried by `Owners::place`. Reuse any
@@ -1125,7 +1223,7 @@ impl HeadsStage {
                     at,
                     scope.may_overlap("engine impl tables", HEADS_FRAME, move |cx: &Cx| {
                         let began = clock.now();
-                        let made = work::unwinding(|| tables_of(cx, root, fs, outlined, packs, corrected, procs, job, scope_records, subjects, at_cells, heap, listings, snapshot, max_workers, at_phase));
+                        let made = work::unwinding(|| tables_of(cx, root, fs, outlined, packs, corrected, procs, job, scope_records, subjects, at_cells, heap, listings, snapshot, max_workers, Some(once), at_phase));
                         Ok::<_, Infallible>((made, clock.now().since(began).map_or(0, crate::engine_times::ns), crate::engine_times::ns(began.since_start())))
                     }),
                 ));
@@ -1319,7 +1417,7 @@ impl HeadsStage {
 /// answer keeps (`record`), so every body reads one shelf holding every crate. A crate whose
 /// task failed, or that has no row, is left off: a body asking it fails naming the crate
 /// (buckets/records.rs `NoTables`), never answered from less (rule 3).
-pub(crate) fn complete(cx: &Cx, store: &mut dyn crate::store::Store<'_>, names: &NamesStage<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, shelf: &mut ImplShelf, record: &dyn Fn(Name) -> Option<Key>, view: View<'_, '_>, frame: &Frame) -> Result<u32, CliError> {
+pub(crate) fn complete(cx: &Cx, store: &mut dyn crate::store::Store<'_>, names: &NamesStage<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, shelf: &mut ImplShelf, record: &dyn Fn(Name) -> Result<Option<Key>, CliError>, view: View<'_, '_>, frame: &Frame) -> Result<u32, CliError> {
     let Some(world) = names.names.as_ref() else { return Ok(0) };
     let mut read_back = 0u32;
     let list = world.list();
@@ -1339,7 +1437,7 @@ pub(crate) fn complete(cx: &Cx, store: &mut dyn crate::store::Store<'_>, names: 
         if row.failed {
             continue;
         }
-        let Some(at) = record(name) else {
+        let Some(at) = record(name)? else {
             return Err(CliError::Text { what: "a standing `ImplBucket` row has no record key (pages.rs `records`; engine_heads.rs `complete`)" });
         };
         let read = work::payload(cx, store, &Input { name, at, out: row.out }, frame)?;
@@ -1464,12 +1562,15 @@ where
             continue;
         }
         match cell_id(view, *read) {
-            // A names read: at cell grain its cell (the coordinator keeps it where its crate
-            // defines a cell table, `names_read`); else its crate's names record whole, the cell
-            // the Names stage defines.
-            Ok(Some(id)) if id.of.kind == Kind::CrateScope => reads.push(match at_cells {
-                true => id,
-                false => CellId { of: id.of, cell: WHOLE },
+            // A names read: at cell grain keep the exact `NameCell` (per-symbol `Binding`,
+            // structural `Module`, `Root`, etc. — the coordinator retains it where its crate
+            // defines a cell table via `names_read`). `ImplBucket` attaches no `ModBloom` edges,
+            // so coarsening onto `ModNames`/`ModExports`/`CrateMeta` would wake every downstream
+            // crate's impl tables on any unrelated `pub use` / `pub mod` / private-item edit.
+            Ok(Some(id)) if id.of.kind == Kind::CrateScope => reads.push(if at_cells {
+                id
+            } else {
+                CellId { of: id.of, cell: WHOLE }
             }),
             // A header's head read: at cell grain placed as a body's is; a head of no crate the
             // records hold (or `Whole`) is left for the coordinator, which widens it.
@@ -1510,6 +1611,7 @@ fn tables_of<'p>(
     listings: &Listings,
     snapshot: &crate::store::StoreSnapshot,
     max_workers: NonZeroU32,
+    once: Option<&crate::engine_heads_once::HeadsOnce>,
     at_phase: SharedAlloc<'p>,
 ) -> Result<Worked<'p>, &'static str> {
     let frame = cx.frame();
@@ -1517,6 +1619,20 @@ fn tables_of<'p>(
     let scope_crates = job.scope_crates(scope_records);
     let opened = open_scope_by_need(cx, root, fs, outlined, scope_crates, packs, corrected, procs, crate::run_names::Envs { owner: None, rest: None }, frame, g, snapshot).map_err(OpenScopeRefused::message)?;
     let records = opened.records;
+    if let Some((framed_bytes, out, cached_defines, cached_reads)) = once.and_then(|o| o.member_impl(job.krate)) {
+        let (reads, heads) = place_table_reads(records, scope_crates, subjects, at_cells, listings, cached_reads, frame, g, at_phase).map_err(|e| e.0)?;
+        if let Some((_, why)) = opened.load.refused() {
+            return Err(why);
+        }
+        if let Some(why) = packs.refused() {
+            return Err(why);
+        }
+        let mut defines: SVec<'p, (Cell, ContentId)> = SVec::with_capacity_in(cached_defines.len(), at_phase);
+        defines.extend_from_slice(cached_defines);
+        let mut payload = std::vec::Vec::with_capacity_in(framed_bytes.len(), Global);
+        payload.extend_from_slice(framed_bytes);
+        return Ok(Worked { out, defines, reads, heads, payload });
+    }
     let mut rows: Vec<ImplRow<'_>, &Frame> = Vec::new_in(frame);
     if !NamesSource::each_impl_row(records, 0, &mut |row| rows.push(row)) {
         if let Some((_, why)) = opened.load.refused() {
@@ -1526,6 +1642,43 @@ fn tables_of<'p>(
             return Err(why);
         }
         return Err("its crate's records hold no impl rows (front2 source.rs `each_impl_row`)");
+    }
+    // Incremental O(delta) rebuild when prior `bzimpl3` bytes and `changed_modules` are known:
+    // refiles only dirty modules / changed row digests and reuses untouched buckets verbatim
+    // without re-encoding or re-hashing (Rule 60).
+    if let (Some(prev_framed), Some(changed_modules)) = (job.prev_framed.as_deref(), job.changed_modules.as_deref()) {
+        let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
+        let fa = bump.alloc();
+        let recorder = Recorder::new(RecorderOpts { alloc: fa });
+        let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &recorder });
+        let (written, row_idx) = ImplTables::delta(view, 0, &rows, prev_framed, changed_modules, g)
+            .map_err(|_| "its impl tables were not written (front2 buckets/records.rs `delta_impl_tables`: a row its writer refuses)")?;
+        if let Some((_, why)) = opened.load.refused() {
+            return Err(why);
+        }
+        if let Some(why) = packs.refused() {
+            return Err(why);
+        }
+        let recorded = recorder
+            .finish()
+            .map_err(|_| "its impl tables read more names cells than the recorder holds (front2 tables/recorder.rs)")?;
+        let (mut reads, heads) = place_table_reads(records, scope_crates, subjects, at_cells, listings, &recorded, frame, g, at_phase).map_err(|e| e.0)?;
+        if let Some(prev_reads) = job.prev_reads.as_deref() {
+            reads.extend_from_slice(prev_reads);
+            reads.sort_unstable();
+            reads.dedup();
+        }
+        if let Some((_, why)) = opened.load.refused() {
+            return Err(why);
+        }
+        if let Some(why) = packs.refused() {
+            return Err(why);
+        }
+        let out = impl_tables_out(&written.records);
+        let mut defines: SVec<'p, (Cell, ContentId)> = SVec::with_capacity_in(written.defines.len(), at_phase);
+        defines.extend(written.defines.iter().map(|(cell, digest)| (Cell(*cell), *digest)));
+        let payload = ImplTables::framed_with_rows(&written.records, &row_idx, Global);
+        return Ok(Worked { out, defines, reads, heads, payload });
     }
     let workers = usize::try_from(cx.workers().min(max_workers.get())).unwrap_or(1);
     let total_weight: usize = rows.iter().map(|row| if is_slow_impl_row(row) { IMPL_SLOW_WEIGHT } else { 1 }).sum();
@@ -1677,7 +1830,8 @@ fn tables_of<'p>(
         defines.extend(done.defines.iter().copied());
         (done.out, defines, reads, heads, tables)
     };
-    Ok(Worked { out, defines, reads, heads, payload: framed(&tables, Global) })
+    let row_idx = ImplTables::row_index_of(&tables, &rows, g);
+    Ok(Worked { out, defines, reads, heads, payload: ImplTables::framed_with_rows(&tables, &row_idx, Global) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2082,9 +2236,9 @@ const LARGE_FILE_CHUNK_WEIGHT: usize = 48;
 /// sibling tasks in a multi-second straggler split. Small files (`weight < RULE_LARGE_FILE_MIN_WEIGHT`)
 /// stay whole (zero unnecessary file splits), while heavy files cut into balanced chunks targeting
 /// [`RULE_FILE_CHUNK_WEIGHT`] and multi-file groups target at most [`RULE_MAX_SPLIT_WEIGHT`].
-const RULE_LARGE_FILE_MIN_WEIGHT: usize = 48;
-const RULE_FILE_CHUNK_WEIGHT: usize = 24;
-const RULE_MAX_SPLIT_WEIGHT: usize = 48;
+const RULE_LARGE_FILE_MIN_WEIGHT: usize = 512;
+const RULE_FILE_CHUNK_WEIGHT: usize = 256;
+const RULE_MAX_SPLIT_WEIGHT: usize = 512;
 
 /// The requested number of jobs. A crate gets its share of `workers * JOBS_A_WORKER`
 /// proportionally to its share of the phase's tasks. [`file_splits`] chooses the actual cuts.
@@ -4189,6 +4343,8 @@ struct WorkedHead<'p> {
     /// crosses back from the worker and is unmapped when the phase ends.
     items: SVec<'p, (Cell, Cell, [u8; 8])>,
     reads: SVec<'p, CellId>,
+    /// Per-module `ModBloom` masks for `ModNames`/`ModExports` cells read by this head task.
+    blooms: SVec<'p, (CellId, blaze_engine::ModBloom)>,
     /// Each cell's want (front2 head.rs `want_bytes`), its cell ([`head_cell`], 16 bytes), its
     /// frozen bytes' length (u32 LE) and the frozen bytes, in cell order. The row's record adds
     /// the run facts after them ([`ctor_facts`]; engine_seeds.rs `runs_from`).
@@ -4280,6 +4436,8 @@ struct UnitsMade<'a> {
     out: blaze_ids::Hasher,
     /// What every unit read, and the refusal cells of a holding unit that was not whole.
     reads: SVec<'a, CellId>,
+    /// Union of per-module `ModBloom` masks across holding units for this head task.
+    blooms: SVec<'a, (CellId, blaze_engine::ModBloom)>,
     /// The first unit's freeze, the later units' defines, items, runs and failed heads
     /// appended in unit order ([`WorkedHead::payload`]: one run a (unit, cell)).
     first: Option<WorkedHead<'a>>,
@@ -4287,7 +4445,16 @@ struct UnitsMade<'a> {
 
 impl<'a> UnitsMade<'a> {
     fn new(alloc: SharedAlloc<'a>) -> UnitsMade<'a> {
-        UnitsMade { alloc, ns: 0, label: None, failed: None, out: blaze_ids::Hasher::new(HEAD_UNITS_OUT_DOMAIN), reads: SVec::new_in(alloc), first: None }
+        UnitsMade {
+            alloc,
+            ns: 0,
+            label: None,
+            failed: None,
+            out: blaze_ids::Hasher::new(HEAD_UNITS_OUT_DOMAIN),
+            reads: SVec::new_in(alloc),
+            blooms: SVec::new_in(alloc),
+            first: None,
+        }
     }
 
     /// Unit `prefix`'s freeze of the task (its items carry `prefix` already, `heads_of`).
@@ -4298,6 +4465,9 @@ impl<'a> UnitsMade<'a> {
         // with the first unit's freeze (lane H8: each list was held three times until its row).
         one.reads.clear();
         one.reads.shrink_to_fit();
+        self.blooms.extend(one.blooms.iter().copied());
+        one.blooms.clear();
+        one.blooms.shrink_to_fit();
         match &mut self.first {
             None => self.first = Some(one),
             Some(all) => {
@@ -4411,6 +4581,7 @@ impl HeadsStage {
         if tasks.is_empty() {
             return Ok(SVec::new_in(at_phase));
         }
+        let interface_reads = self.scope_reads.is_interface();
         let refused = &mut self.refused;
         // A refusal with the cells it is a function of, each as the view holds it today (ABSENT
         // where no task defines it), through `failed_with` (sorted, once each): its row stands
@@ -5001,7 +5172,7 @@ impl HeadsStage {
                         let made = if board.stopping().is_some() {
                             Ok(Err(NOT_BEGUN))
                         } else {
-                            work::unwinding(|| tables_of(cx, root, fs, outlined, packs, corrected, procs, job, scope_records, &[], at_cells, heap, listings, snapshot, max_workers, at_phase))
+                            work::unwinding(|| tables_of(cx, root, fs, outlined, packs, corrected, procs, job, scope_records, &[], at_cells, heap, listings, snapshot, max_workers, None, at_phase))
                         };
                         Ok::<_, Infallible>((made, clock.now().since(began).map_or(0, crate::engine_times::ns), crate::engine_times::ns(began.since_start())))
                     }),
@@ -5193,6 +5364,7 @@ impl HeadsStage {
                     subjects,
                     view,
                     expansion_reads,
+                    interface_reads,
                     heap,
                     once,
                     shelf: &*shelf,
@@ -5462,6 +5634,11 @@ impl HeadsStage {
                 }
             }
             let out = made.out.finish();
+            for &(cell, bloom) in made.blooms.iter() {
+                if bloom.0 != 0 {
+                    self.reader_blooms.push((cell, name, bloom));
+                }
+            }
             buffer.done.push(Done { name, key: task.key, out, defines, reads, findings, failed: false });
             self.made.push(Made { name, out, reads: record_reads, payload });
         }
@@ -5776,7 +5953,7 @@ fn crate_setup<'p>(
 /// [`HEADS_SCRATCH_KEEP`]). Both scale inversely past [`HEADS_FRAME_CAP_BASE_WORKERS`] cores so
 /// 64–128 core machines stay within a fixed aggregate frame budget while 8–18 core Macs keep full
 /// working-set caps.
-const HEADS_SCRATCH_RESET_AT: usize = 32 << 20;
+const HEADS_SCRATCH_RESET_AT: usize = 128 << 20;
 const HEADS_SCRATCH_KEEP: usize = 8 << 20;
 const HEADS_FRAME_CAP_BASE_WORKERS: usize = 18;
 const HEADS_SCRATCH_RESET_MIN: usize = 4 << 20;
@@ -5817,6 +5994,7 @@ struct HeadsWorkerEnv<'e, 'a, 'p, 'r, 'h> {
     subjects: &'e Subjects,
     view: View<'e, 'a>,
     expansion_reads: bool,
+    interface_reads: bool,
     heap: &'static blaze_own::Heap,
     once: &'e crate::engine_heads_once::HeadsOnce,
     shelf: &'e ImplShelf,
@@ -6104,6 +6282,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 engine_refusal: core::cell::Cell::new(None),
                 members,
                 crate_scopes: &crate_scopes,
+                interface_own: env.interface_reads.then_some(job.prefix),
                 sources: body_sources,
                 texts: opened.sources.0,
             };
@@ -6151,6 +6330,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                                 defines: SVec::new_in(env.at_phase),
                                 items: SVec::new_in(env.at_phase),
                                 reads: SVec::new_in(env.at_phase),
+                                blooms: SVec::new_in(env.at_phase),
                                 payload: std::vec::Vec::new_in(Global),
                                 failed: SVec::new_in(env.at_phase),
                                 ctors: SVec::new_in(env.at_phase),
@@ -6243,6 +6423,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                             // `one_head`; a head that does not freeze is frozen again alone, as before).
                             let unserved_before = opened.load.unserved_len();
                             let made = crate::engine_heads_once::one_head(&job_cx, &mut source, &owners, &data_mark, *want, task, &mut |id| cur.worked.reads.push(id), &mut cur.failed);
+                            crate::engine_heads_once::task_blooms(&job_cx, *want, &mut |cell, bloom| {
+                                if cell.of != task.planned.name {
+                                    cur.worked.blooms.push((cell, bloom));
+                                }
+                            });
                             cur.incomplete_reads |= cur.failed.is_some();
                             cur.at_head += 1;
                             if let Some(why) = job_cx.engine_refusal.get() {
@@ -6628,21 +6813,57 @@ mod nested {
         assert_eq!(small.len(), 8);
         assert!(small.iter().all(|(r, _)| r.len() == 5));
 
-        // 1 heavy macro file (120 tasks, weight 3 each = 360) with low proportional `requested = 1`
-        // or `2` on 18 workers: must still split into fine work-stealing chunks (~weight 24),
-        // never a single 120-task or 60-task straggler split.
-        let heavy_files = [(120usize, 360usize)];
-        let heavy_weights = [3usize; 120];
+        // 1 heavy macro file (400 tasks, weight 3 each = 1200) with low proportional `requested = 1`
+        // or `2` on 18 workers: must still split into balanced work-stealing chunks (~weight 240,
+        // <= RULE_FILE_CHUNK_WEIGHT), never a single 400-task straggler split.
+        let heavy_files = [(400usize, 1200usize)];
+        let heavy_weights = [3usize; 400];
         for requested in [1usize, 2usize] {
-            let chunks: std::vec::Vec<_> = rule_weighted_splits(&heavy_files, &heavy_weights, 360, requested, 18).collect();
-            assert_eq!(chunks.len(), 15, "expected 15 balanced chunks of weight 24 (requested={requested}): {chunks:?}");
-            assert_eq!(chunks.iter().map(|(r, _)| r.len()).sum::<usize>(), 120);
+            let chunks: std::vec::Vec<_> = rule_weighted_splits(&heavy_files, &heavy_weights, 1200, requested, 18).collect();
+            assert_eq!(chunks.len(), 5, "expected 5 balanced chunks of weight 240 (requested={requested}): {chunks:?}");
+            assert_eq!(chunks.iter().map(|(r, _)| r.len()).sum::<usize>(), 400);
             assert!(chunks.iter().all(|(_, w)| *w <= RULE_FILE_CHUNK_WEIGHT));
         }
 
         // Single-worker run keeps the file whole.
-        let serial: std::vec::Vec<_> = rule_weighted_splits(&heavy_files, &heavy_weights, 360, 1, 1).collect();
+        let serial: std::vec::Vec<_> = rule_weighted_splits(&heavy_files, &heavy_weights, 1200, 1, 1).collect();
         assert_eq!(serial.len(), 1);
-        assert_eq!(serial[0].0, 0..120);
+        assert_eq!(serial[0].0, 0..400);
+    }
+
+    #[test]
+    fn heads_stage_reader_blooms_unions_and_prev_impl_delta_transfers() {
+        let heap = blaze_own::testing::heap();
+        let at_phase = heap.shared();
+        let mut stage = HeadsStage::new(crate::engine_scope_reads::ScopeReadsAs::DEFAULT);
+        assert!(stage.scope_reads.is_interface());
+
+        let cell_a = CellId { of: Name::file(b"a.rs"), cell: Cell([1; 16]) };
+        let reader_a = Name::file(b"sig_a.rs");
+        let reader_b = Name::file(b"sig_b.rs");
+        stage.reader_blooms.push((cell_a, reader_b, blaze_engine::ModBloom(0b1000)));
+        stage.reader_blooms.push((cell_a, reader_a, blaze_engine::ModBloom(0b0011)));
+        stage.reader_blooms.push((cell_a, reader_a, blaze_engine::ModBloom(0b0101)));
+        let blooms = stage.reader_blooms();
+        assert_eq!(blooms.len(), 2);
+        assert_eq!(blooms[0], (cell_a, reader_a, blaze_engine::ModBloom(0b0111)));
+        assert_eq!(blooms[1], (cell_a, reader_b, blaze_engine::ModBloom(0b1000)));
+
+        let krate = blaze_id::CrateItemKey(ContentId([0x44; 32]));
+        let mod_a = blaze_id::ItemKey(0x4444_0000_0000_0001);
+        let mut prev_bytes = std::vec::Vec::new_in(Global);
+        prev_bytes.extend_from_slice(b"bzimpl3-payload");
+        let mut changed_mods = std::vec::Vec::new_in(Global);
+        changed_mods.push(mod_a);
+        let mut prev_reads = std::vec::Vec::new_in(Global);
+        prev_reads.push(cell_a);
+        stage.set_prev_impl_delta(krate, prev_bytes, changed_mods, prev_reads);
+
+        let shelf = ImplShelf::new(blaze_ladder::front2::buckets::ImplShelfOpts {});
+        let (got_framed, got_mods, got_reads) = take_prev_impl_delta(&mut stage.prev_impl_deltas, krate, &shelf, at_phase);
+        assert_eq!(got_framed.as_deref(), Some(&b"bzimpl3-payload"[..]));
+        assert_eq!(got_mods.as_deref(), Some(&[mod_a][..]));
+        assert_eq!(got_reads.as_deref(), Some(&[cell_a][..]));
+        assert!(stage.prev_impl_deltas.is_empty());
     }
 }

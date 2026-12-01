@@ -71,12 +71,12 @@ pub fn is_whole_capability(name: &str) -> bool {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn narrows_to_device(capability: &str) -> bool {
-    let mut at = 0;
-    while at < ONE_DEVICE.len() {
-        if super::same(ONE_DEVICE[at], capability) {
+    let mut rest: &[&str] = &ONE_DEVICE;
+    while let Some((&entry, tail)) = rest.split_first() {
+        if super::same(entry, capability) {
             return true;
         }
-        at += 1;
+        rest = tail;
     }
     false
 }

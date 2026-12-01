@@ -13,11 +13,10 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_blake3::Hasher;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AllocFailure, BrandedAlloc, UnmanagedVec};
+use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, UnmanagedVec};
 
 /// Domain separator for [`NativeModuleKey`] BLAKE3 derivation.
 pub const NATIVE_MODULE_KEY_DOMAIN: &str = "blaze v2 native macro module 1";
@@ -326,7 +325,7 @@ impl NativeModuleKey {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<NativeModuleKey, AllocFailure> {
         let scratch = crate::unmanaged::try_clone_slice(dependency_digests, alloc)?;
-        let mut scratch_guard = DropGuard::new(scratch, |vec: UnmanagedVec<'id, ContentId>| {
+        let mut scratch_guard = LinearGuard::new(scratch, |vec: UnmanagedVec<'id, ContentId>| {
             vec.free(alloc);
         });
         scratch_guard.as_mut_slice().sort_unstable();

@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! {"tree": "/path/to/blaze", "targets": ["aarch64-apple-darwin"],
-//!  "registry": "~/.cargo/registry/cache/index.crates.io-…", "shelf": "~/.blaze/v2/toolchain",
+//!  "registry": "~/.cargo/registry/cache/index.crates.io-…", "shelf": "~/.blaze/toolchain",
 //!  "write_pin": true, "check": false, "macro_side": false}
 //! ```
 //!
@@ -55,7 +55,7 @@ struct Args {
     tree: String,
     targets: Vec<String>,
     registry: String,
-    /// Optional path to blaze's fetched source packs (`$HOME/.blaze/v2/sources`). When present,
+    /// Optional path to blaze's fetched source packs (`$HOME/.blaze/sources`). When present,
     /// workspace registry crates already stored there are verified with `PackView::open_source`
     /// and reused without `.crate` archives.
     sources: String,

@@ -11,7 +11,7 @@
 //!
 //! Environment: `FLOW_CENSUS_CRATE` (default `core`), `FLOW_CENSUS_CAP` (default 3000 bodies,
 //! taken in key order), `FLOW_CENSUS_OUT` (a file the report is written to). Needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain`. Expected time, a debug build: the toolchain's
+//! toolchain under `$HOME/.blaze/toolchain`. Expected time, a debug build: the toolchain's
 //! names solved in under a minute, then about 50 to 100 ms a body (core's bodies are larger and
 //! more generic than bstd's 18 ms), so 3 to 6 minutes at the default cap.
 
@@ -41,7 +41,7 @@ fn flow_census_core() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");

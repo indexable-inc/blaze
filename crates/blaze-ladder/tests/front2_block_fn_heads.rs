@@ -1,5 +1,5 @@
 //! A fn declared in a body whose HEAD names a type declared beside it in the same block, through
-//! the real front end with the installed toolchain (`$HOME/.blaze/v2/toolchain`, as
+//! the real front end with the installed toolchain (`$HOME/.blaze/toolchain`, as
 //! tests/front2_block_mods.rs): each fixture's body is checked by front2 and must check clean.
 //!
 //! The form is the pinned std's `panicking::catch_unwind`: `union Data<F, R> { .. }` and
@@ -49,7 +49,7 @@ const CLEAN: &[(&str, &str)] = &[
 #[test]
 fn block_fn_heads_read_at_their_block() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

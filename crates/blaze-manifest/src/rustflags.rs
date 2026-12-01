@@ -126,7 +126,7 @@ impl<'a> RustflagsConfig<'a> {
                 let value = value_of(file, key, flags, alloc)?;
                 match self.tables.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
                     Ok(at) => merge_into(&mut self.tables[at].1, value, key, alloc)?,
-                    Err(at) => self.tables.insert(at, (String::from_str_in(key, alloc), value)),
+                    Err(at) => self.tables.insert_shift(at, (String::from_str_in(key, alloc), value)),
                 }
             }
         }

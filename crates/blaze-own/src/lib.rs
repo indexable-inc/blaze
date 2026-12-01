@@ -25,7 +25,7 @@
 //! | [`Cow`] | borrowed or owned, copied into the allocator the caller names when it must own |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
 //! | [`BitCol`], [`SmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
-//! | [`Csr`] | a zero-unsafe Compressed Sparse Row container: flat `offsets: Vec<u32, A>` (`[0, ..]`) + `values: Vec<T, A>` |
+//! | [`Lists`] | ragged rows (CSR) in two flat arrays: `items: Vec<T, A>` + `ends: Vec<u32, A>` (4 bytes per row) |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
@@ -140,7 +140,6 @@ pub mod brand;
 pub mod btree;
 pub mod byte_cursor;
 pub mod cow;
-pub mod csr;
 pub mod deque;
 pub mod disjoint_ranges;
 mod error;
@@ -213,13 +212,18 @@ pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
 pub use bit_col::{BitCol, OnesIter, SmallTagCol};
 pub use boxed::{Box, CallOnce};
-pub use brand::{Arena, Brand, BrandedAlloc, BrandedBump, DropWith, with_brand};
+pub use brand::{
+    Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
+    take_option, with_brand,
+};
 pub use frame_box::FrameBox;
 pub use frame_deque::FrameDeque;
 pub use frame_flat::{FrameLists, FrameTexts};
 pub use frame_sorted::{FrameSortedEntry, FrameSortedMap, FrameSortedSet, OccupiedFrameSortedEntry, VacantFrameSortedEntry};
 pub use frame_bytes::FrameBytes;
-pub use frame_string::{FrameSink, FrameString};
+pub use frame_string::{
+    FrameSink, FrameString, FrameStringIdx, LargeFrameString, SmallFrameString,
+};
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, RevBitCursor, SeqExecCtx, SeqLeafResult, SeqOp, SliceWriter, common_prefix_len,
@@ -236,7 +240,6 @@ pub use lz77::{
     lz77_preload_default, lz77_preload_fast, lz77_scan_default, lz77_scan_fast,
 };
 pub use cow::{Cow, ToOwnedIn};
-pub use csr::Csr;
 pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;
 pub use error::AllocFailure;
@@ -263,7 +266,7 @@ pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
 pub use thin_vec::ThinVec;
 pub use unmanaged_str::{
-    LargeFrameString, LargeUnmanagedString, SmallFrameString, SmallUnmanagedString, UnmanagedString,
+    LargeUnmanagedString, SmallUnmanagedString, UnmanagedString,
 };
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};

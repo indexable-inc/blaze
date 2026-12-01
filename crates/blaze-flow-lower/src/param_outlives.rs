@@ -200,7 +200,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         let known = self.plant != Plant::NoKnown;
         match own {
             Some(b) => {
-                certain &= u >= b.unread_below && b.trait_bounded.binary_search(&u).is_err();
+                if u < b.unread_below || b.trait_bounded.binary_search(&u).is_ok() {
+                    certain = false;
+                }
                 for &(subject, r) in b.outlives {
                     if subject == OutlivesType::Param(u) && known {
                         let x = self.universal(r);

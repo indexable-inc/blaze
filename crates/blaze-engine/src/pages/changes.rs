@@ -1413,110 +1413,325 @@ fn collect_old_entries<'a, 'p>(
     out
 }
 
-/// Scratch-allocated merged `READERS` entry produced inside `PageJob::run_in`.
-struct MergedReaders<A: Allocator + Copy> {
+/// Packed slice span for one merged `READERS` entry inside a page's flat arena.
+#[derive(Clone, Copy)]
+struct MergedReaderSpan {
     id: CellId,
-    names: Vec<Name, A>,
-    blooms: Option<Vec<ModBloom, A>>,
+    start: usize,
+    len: usize,
+    bloom_start: Option<usize>,
 }
 
-/// Merge one cell's old `BEP7` `READERS` entry with `edits` + `bloom_edits` directly inside worker
-/// `scratch` (`O(old_deg + |edits|)`). Returns `None` if the resulting reader list is empty.
-fn merge_one_reader_list<A: Allocator + Copy>(
+/// Flat heap-backed arena holding all merged `READERS` names (and sparse blooms) for one page
+/// in non-compact mode, avoiding per-cell `Vec` doubling inside the worker's bump `Frame`.
+struct MergedNamesArena<'a> {
+    names: Vec<Name, SharedAlloc<'a>>,
+    blooms: Vec<ModBloom, SharedAlloc<'a>>,
+}
+
+impl<'a> MergedNamesArena<'a> {
+    fn new_in(alloc: SharedAlloc<'a>) -> Self {
+        Self { names: Vec::new_in(alloc), blooms: Vec::new_in(alloc) }
+    }
+
+    fn names_of(&self, span: MergedReaderSpan) -> &[Name] {
+        self.names.get(span.start..span.start + span.len).unwrap_or(&[])
+    }
+
+    fn blooms_of(&self, span: MergedReaderSpan) -> Option<&[ModBloom]> {
+        let start = span.bloom_start?;
+        self.blooms.get(start..start + span.len)
+    }
+}
+
+/// Reusable per-page scratch buffers for merging non-compact `READERS` lists (Rule 11).
+/// Backed by `alloc` (`SharedAlloc`), cleared between cells, and never allocates `out_blooms`
+/// unless a cell actually carries a non-`None` `ModBloom`.
+struct ReaderScratch<'a> {
+    out_names: Vec<Name, SharedAlloc<'a>>,
+    out_blooms: Vec<ModBloom, SharedAlloc<'a>>,
+}
+
+impl<'a> ReaderScratch<'a> {
+    fn new_in(alloc: SharedAlloc<'a>) -> Self {
+        Self { out_names: Vec::new_in(alloc), out_blooms: Vec::new_in(alloc) }
+    }
+}
+
+/// Flat heap-backed arena holding all merged `READERS` `TaskId`s (4 B/reader) and sparse blooms
+/// for one page in compact `TaskTable` mode.
+struct MergedIdsArena<'a> {
+    ids: Vec<TaskId, SharedAlloc<'a>>,
+    blooms: Vec<ModBloom, SharedAlloc<'a>>,
+}
+
+impl<'a> MergedIdsArena<'a> {
+    fn new_in(alloc: SharedAlloc<'a>) -> Self {
+        Self { ids: Vec::new_in(alloc), blooms: Vec::new_in(alloc) }
+    }
+
+    fn ids_of(&self, span: MergedReaderSpan) -> &[TaskId] {
+        self.ids.get(span.start..span.start + span.len).unwrap_or(&[])
+    }
+
+    fn blooms_of(&self, span: MergedReaderSpan) -> Option<&[ModBloom]> {
+        let start = span.bloom_start?;
+        self.blooms.get(start..start + span.len)
+    }
+}
+
+/// Reusable per-page scratch buffers for merging compact `TaskTable` `READERS` lists directly in
+/// `TaskId` order (zero `Name` materialization, zero `Option<ModBloom>` vectors, zero bump-frame
+/// accumulation).
+struct CompactReaderScratch<'a> {
+    edit_ids: Vec<(TaskId, bool), SharedAlloc<'a>>,
+    bloom_overrides: Vec<(TaskId, Option<ModBloom>), SharedAlloc<'a>>,
+    fallback_old_ids: Vec<(TaskId, Option<ModBloom>), SharedAlloc<'a>>,
+    out_ids: Vec<TaskId, SharedAlloc<'a>>,
+    out_blooms: Vec<ModBloom, SharedAlloc<'a>>,
+}
+
+impl<'a> CompactReaderScratch<'a> {
+    fn new_in(alloc: SharedAlloc<'a>) -> Self {
+        Self {
+            edit_ids: Vec::new_in(alloc),
+            bloom_overrides: Vec::new_in(alloc),
+            fallback_old_ids: Vec::new_in(alloc),
+            out_ids: Vec::new_in(alloc),
+            out_blooms: Vec::new_in(alloc),
+        }
+    }
+}
+
+/// Merge one cell's old non-compact `BEP7` `READERS` entry with `edits` + `bloom_edits` using
+/// reusable `scratch` and packing the final slice into `arena` (`O(old_deg + |edits|)`).
+/// Returns `None` if the resulting reader list is empty.
+fn merge_one_reader_names<'a>(
     id: CellId,
     base_entry: Option<(&VerifiedPage<'_>, &[u8])>,
     edits: Option<crate::readers::Edits<'_>>,
     bloom_edits: Option<&SMap<'_, (CellId, Name), Option<ModBloom>>>,
-    tasks: Option<&TaskTable<'_>>,
-    scratch: A,
-) -> Option<MergedReaders<A>> {
-    let mut names: Vec<Name, A> = Vec::new_in(scratch);
-    let mut blooms_raw: Vec<Option<ModBloom>, A> = Vec::new_in(scratch);
-    let mut any_bloom = false;
+    scratch: &mut ReaderScratch<'a>,
+    arena: &mut MergedNamesArena<'a>,
+) -> Option<MergedReaderSpan> {
+    scratch.out_names.clear();
+    scratch.out_blooms.clear();
 
-    let resolve_bloom = |reader: Name, old_bloom: Option<ModBloom>| -> Option<ModBloom> {
-        if let Some(map) = bloom_edits
-            && let Some(&overridden) = map.get(&(id, reader))
-        {
-            return overridden;
+    let min_name = Name::new(Kind::Units, ContentId([0u8; 32]));
+    let cell_bloom_edits = bloom_edits.filter(|map| {
+        map.range((id, min_name)..).next().is_some_and(|(&(cid, _), _)| cid == id)
+    });
+
+    let push_reader = |reader: Name, old_b: Option<ModBloom>, out_names: &mut Vec<Name, SharedAlloc<'a>>, out_blooms: &mut Vec<ModBloom, SharedAlloc<'a>>| {
+        let b = match cell_bloom_edits.and_then(|map| map.get(&(id, reader)).copied()) {
+            Some(overridden) => overridden,
+            None => old_b,
+        };
+        if let Some(bloom) = b {
+            if out_blooms.is_empty() {
+                out_blooms.resize(out_names.len(), ModBloom::ALL);
+            }
+            out_blooms.push(bloom);
+        } else if !out_blooms.is_empty() {
+            out_blooms.push(ModBloom::ALL);
         }
-        old_bloom
+        out_names.push(reader);
     };
 
-    // Extract sorted `(Name, Option<ModBloom>)` from `base_entry`.
-    let mut old_list: Vec<(Name, Option<ModBloom>), A> = Vec::new_in(scratch);
+    let mut ch = edits.map(|e| e.iter().peekable());
     if let Some((base_page, raw)) = base_entry {
         let (ids_bytes, blooms_bytes) = VerifiedPage::split_readers_entry(raw);
         let dicts = base_page.dicts();
-        let is_compact = base_page.is_compact();
         for (i, chunk) in ids_bytes.chunks_exact(bep7::IDX).enumerate() {
-            let raw_id = view::word(chunk);
-            let reader_opt = if is_compact {
-                tasks.and_then(|t| t.name_of(TaskId(raw_id)))
-            } else {
-                Some(dicts.name(raw_id))
-            };
-            let Some(reader) = reader_opt else { continue };
+            let reader = dicts.name(view::word(chunk));
             let old_b = blooms_bytes
                 .and_then(|bs| bs.get(i * 16..(i + 1) * 16))
                 .map(|s| ModBloom(view::u128_le(s)))
                 .filter(|&b| b != ModBloom::ALL);
-            old_list.push((reader, old_b));
-        }
-        if is_compact {
-            old_list.sort_unstable_by_key(|&(n, _)| n);
-        }
-    }
-
-    let mut push_reader = |reader: Name, old_b: Option<ModBloom>| {
-        let b = resolve_bloom(reader, old_b);
-        if b.is_some() {
-            any_bloom = true;
-        }
-        names.push(reader);
-        blooms_raw.push(b);
-    };
-
-    if let Some(edits) = edits {
-        let mut ch = edits.iter().peekable();
-        for &(reader, old_b) in old_list.iter() {
-            while ch.peek().is_some_and(|item| item.0 < reader) {
-                if let Some((name, true)) = ch.next() {
-                    push_reader(name, None);
+            if let Some(ref mut ch_iter) = ch {
+                while ch_iter.peek().is_some_and(|item| item.0 < reader) {
+                    if let Some((name, true)) = ch_iter.next() {
+                        push_reader(name, None, &mut scratch.out_names, &mut scratch.out_blooms);
+                    }
                 }
-            }
-            if ch.peek().is_some_and(|item| item.0 == reader) {
-                if let Some((name, true)) = ch.next() {
-                    push_reader(name, old_b);
+                if ch_iter.peek().is_some_and(|item| item.0 == reader) {
+                    if let Some((name, true)) = ch_iter.next() {
+                        push_reader(name, old_b, &mut scratch.out_names, &mut scratch.out_blooms);
+                    }
+                } else {
+                    push_reader(reader, old_b, &mut scratch.out_names, &mut scratch.out_blooms);
                 }
             } else {
-                push_reader(reader, old_b);
+                push_reader(reader, old_b, &mut scratch.out_names, &mut scratch.out_blooms);
             }
         }
-        for (name, add) in ch {
+    }
+    if let Some(ch_iter) = ch {
+        for (name, add) in ch_iter {
             if add {
-                push_reader(name, None);
+                push_reader(name, None, &mut scratch.out_names, &mut scratch.out_blooms);
             }
-        }
-    } else {
-        for &(reader, old_b) in old_list.iter() {
-            push_reader(reader, old_b);
         }
     }
 
-    if names.is_empty() {
+    let len = scratch.out_names.len();
+    if len == 0 {
         return None;
     }
-    let blooms = if any_bloom {
-        let mut col = Vec::with_capacity_in(names.len(), scratch);
-        for b in blooms_raw {
-            col.push(b.unwrap_or(ModBloom::ALL));
-        }
-        Some(col)
+    let start = arena.names.len();
+    arena.names.extend_from_slice(&scratch.out_names);
+    let bloom_start = if !scratch.out_blooms.is_empty() {
+        let bs = arena.blooms.len();
+        arena.blooms.extend_from_slice(&scratch.out_blooms);
+        Some(bs)
     } else {
         None
     };
-    Some(MergedReaders { id, names, blooms })
+    Some(MergedReaderSpan { id, start, len, bloom_start })
+}
+
+/// Merge one cell's old compact `BEP7` `READERS` entry with `edits` + `bloom_edits` directly in
+/// ascending `TaskId` order using reusable `scratch`, packing the final tight `TaskId` slice into
+/// `arena` (zero `Name` expansion, zero `Option<ModBloom>` allocation, zero bump-frame waste).
+fn merge_one_reader_ids<'a>(
+    id: CellId,
+    base_entry: Option<(&VerifiedPage<'_>, &[u8])>,
+    edits: Option<crate::readers::Edits<'_>>,
+    bloom_edits: Option<&SMap<'_, (CellId, Name), Option<ModBloom>>>,
+    tasks: &TaskTable<'_>,
+    scratch: &mut CompactReaderScratch<'a>,
+    arena: &mut MergedIdsArena<'a>,
+) -> Option<MergedReaderSpan> {
+    scratch.edit_ids.clear();
+    scratch.bloom_overrides.clear();
+    scratch.out_ids.clear();
+    scratch.out_blooms.clear();
+
+    if let Some(edits) = edits {
+        for (reader, add) in edits.iter() {
+            if let Some(tid) = tasks.id_of(reader) {
+                scratch.edit_ids.push((tid, add));
+            }
+        }
+        scratch.edit_ids.sort_unstable_by_key(|&(tid, _)| tid);
+    }
+
+    if let Some(map) = bloom_edits {
+        let min_name = Name::new(Kind::Units, ContentId([0u8; 32]));
+        for (&(cid, reader), &overridden) in map.range((id, min_name)..) {
+            if cid != id {
+                break;
+            }
+            if let Some(tid) = tasks.id_of(reader) {
+                scratch.bloom_overrides.push((tid, overridden));
+            }
+        }
+        scratch.bloom_overrides.sort_unstable_by_key(|&(tid, _)| tid);
+    }
+
+    let bloom_overrides = scratch.bloom_overrides.as_slice();
+    let push_id = |tid: TaskId, old_b: Option<ModBloom>, out_ids: &mut Vec<TaskId, SharedAlloc<'a>>, out_blooms: &mut Vec<ModBloom, SharedAlloc<'a>>| {
+        let b = if bloom_overrides.is_empty() {
+            old_b
+        } else {
+            match bloom_overrides.binary_search_by_key(&tid, |&(t, _)| t) {
+                Ok(idx) => bloom_overrides[idx].1,
+                Err(_) => old_b,
+            }
+        };
+        if let Some(bloom) = b {
+            if out_blooms.is_empty() {
+                out_blooms.resize(out_ids.len(), ModBloom::ALL);
+            }
+            out_blooms.push(bloom);
+        } else if !out_blooms.is_empty() {
+            out_blooms.push(ModBloom::ALL);
+        }
+        out_ids.push(tid);
+    };
+
+    let mut ei = 0usize;
+    let edit_slice = scratch.edit_ids.as_slice();
+    if let Some((base_page, raw)) = base_entry {
+        let (ids_bytes, blooms_bytes) = VerifiedPage::split_readers_entry(raw);
+        if base_page.is_compact() {
+            // Compact base page `ids_bytes` are already strictly ascending by `TaskId`.
+            for (i, chunk) in ids_bytes.chunks_exact(bep7::IDX).enumerate() {
+                let tid = TaskId(view::word(chunk));
+                if tasks.name_of(tid).is_none() {
+                    continue;
+                }
+                let old_b = blooms_bytes
+                    .and_then(|bs| bs.get(i * 16..(i + 1) * 16))
+                    .map(|s| ModBloom(view::u128_le(s)))
+                    .filter(|&b| b != ModBloom::ALL);
+                while let Some(&(etid, add)) = edit_slice.get(ei) && etid < tid {
+                    ei += 1;
+                    if add {
+                        push_id(etid, None, &mut scratch.out_ids, &mut scratch.out_blooms);
+                    }
+                }
+                if let Some(&(etid, add)) = edit_slice.get(ei) && etid == tid {
+                    ei += 1;
+                    if add {
+                        push_id(etid, old_b, &mut scratch.out_ids, &mut scratch.out_blooms);
+                    }
+                } else {
+                    push_id(tid, old_b, &mut scratch.out_ids, &mut scratch.out_blooms);
+                }
+            }
+        } else {
+            scratch.fallback_old_ids.clear();
+            let dicts = base_page.dicts();
+            for (i, chunk) in ids_bytes.chunks_exact(bep7::IDX).enumerate() {
+                let reader = dicts.name(view::word(chunk));
+                let Some(tid) = tasks.id_of(reader) else { continue };
+                let old_b = blooms_bytes
+                    .and_then(|bs| bs.get(i * 16..(i + 1) * 16))
+                    .map(|s| ModBloom(view::u128_le(s)))
+                    .filter(|&b| b != ModBloom::ALL);
+                scratch.fallback_old_ids.push((tid, old_b));
+            }
+            scratch.fallback_old_ids.sort_unstable_by_key(|&(tid, _)| tid);
+            for &(tid, old_b) in scratch.fallback_old_ids.iter() {
+                while let Some(&(etid, add)) = edit_slice.get(ei) && etid < tid {
+                    ei += 1;
+                    if add {
+                        push_id(etid, None, &mut scratch.out_ids, &mut scratch.out_blooms);
+                    }
+                }
+                if let Some(&(etid, add)) = edit_slice.get(ei) && etid == tid {
+                    ei += 1;
+                    if add {
+                        push_id(etid, old_b, &mut scratch.out_ids, &mut scratch.out_blooms);
+                    }
+                } else {
+                    push_id(tid, old_b, &mut scratch.out_ids, &mut scratch.out_blooms);
+                }
+            }
+        }
+    }
+    while let Some(&(etid, add)) = edit_slice.get(ei) {
+        ei += 1;
+        if add {
+            push_id(etid, None, &mut scratch.out_ids, &mut scratch.out_blooms);
+        }
+    }
+
+    let len = scratch.out_ids.len();
+    if len == 0 {
+        return None;
+    }
+    let start = arena.ids.len();
+    arena.ids.extend_from_slice(&scratch.out_ids);
+    let bloom_start = if !scratch.out_blooms.is_empty() {
+        let bs = arena.blooms.len();
+        arena.blooms.extend_from_slice(&scratch.out_blooms);
+        Some(bs)
+    } else {
+        None
+    };
+    Some(MergedReaderSpan { id, start, len, bloom_start })
 }
 
 /// Re-pages `(last, work)` into `new_bits > last.bits` when the answer has outgrown `last.bits`.
@@ -1969,37 +2184,50 @@ where
         }
     }
 
-    // 8. READERS (merged into per-page owned buffers, zero intermediate 33-byte flat strings).
-    let mut merged_readers_store: SVec<'a, (u32, CellId, SVec<'a, Name>, Option<SVec<'a, ModBloom>>)> = SVec::new_in(alloc);
+    // 8. READERS (merged into one flat arena with reusable scratch, zero per-cell Vec or Option<ModBloom> bloat).
+    let mut reader_scratch = ReaderScratch::new_in(alloc);
+    let mut merged_arena = MergedNamesArena::new_in(alloc);
+    let mut merged_readers_store: SVec<'a, (u32, MergedReaderSpan)> = SVec::new_in(alloc);
     {
         let mut updates = work.readers.iter().peekable();
         for &(k, page, old_bytes) in old_readers.iter() {
             while let Some(&(id, changes)) = updates.peek() && id < k {
                 updates.next();
-                if let Some(m) = merge_one_reader_list(id, None, Some(changes), blooms_opt, None, alloc) {
-                    merged_readers_store.push((readers_page_of(&id, new_bits), id, m.names, m.blooms));
+                if let Some(span) =
+                    merge_one_reader_names(id, None, Some(changes), blooms_opt, &mut reader_scratch, &mut merged_arena)
+                {
+                    merged_readers_store.push((readers_page_of(&id, new_bits), span));
                 }
             }
             if let Some(&(id, changes)) = updates.peek() && id == k {
                 updates.next();
-                if let Some(m) = merge_one_reader_list(id, Some((page, old_bytes)), Some(changes), blooms_opt, None, alloc) {
-                    merged_readers_store.push((readers_page_of(&id, new_bits), id, m.names, m.blooms));
+                if let Some(span) = merge_one_reader_names(
+                    id,
+                    Some((page, old_bytes)),
+                    Some(changes),
+                    blooms_opt,
+                    &mut reader_scratch,
+                    &mut merged_arena,
+                ) {
+                    merged_readers_store.push((readers_page_of(&id, new_bits), span));
                 }
             } else if let Some(buf) = bufs.get_mut(usize::try_from(readers_page_of(&k, new_bits)).unwrap_or(0)) {
                 buf.push_source(READERS, EntrySource::from_page(page, old_bytes));
             }
         }
         for (id, changes) in updates {
-            if let Some(m) = merge_one_reader_list(id, None, Some(changes), blooms_opt, None, alloc) {
-                merged_readers_store.push((readers_page_of(&id, new_bits), id, m.names, m.blooms));
+            if let Some(span) =
+                merge_one_reader_names(id, None, Some(changes), blooms_opt, &mut reader_scratch, &mut merged_arena)
+            {
+                merged_readers_store.push((readers_page_of(&id, new_bits), span));
             }
         }
     }
-    // Bind merged reader slices into `bufs` (each page's readers are re-sorted by CellId in `finish_in`?
-    // Even better: keep them in exact sorted order by inserting into a per-page sorted vec!).
-    for (pidx, id, names, blooms) in merged_readers_store.iter() {
-        if let Some(buf) = bufs.get_mut(usize::try_from(*pidx).unwrap_or(0)) {
-            buf.push_merged_reader(*id, names.as_slice(), blooms.as_ref().map(|b| b.as_slice()));
+    drop(reader_scratch);
+    // Bind merged reader slices into `bufs`.
+    for &(pidx, span) in merged_readers_store.iter() {
+        if let Some(buf) = bufs.get_mut(usize::try_from(pidx).unwrap_or(0)) {
+            buf.push_merged_reader(span.id, merged_arena.names_of(span), merged_arena.blooms_of(span));
         }
     }
 
@@ -2038,6 +2266,29 @@ where
     Ok(Some(root.finish_whole(flat_pages, None, puts, task_puts, records, PagesPlant::None, alloc)))
 }
 
+/// Permutes `items` in place according to `order`, where `order[dst].1` is the source index
+/// currently holding the element that belongs at `dst`. Consumes `order[..].1` as visited marks.
+fn apply_compact_permutation<T>(items: &mut [T], order: &mut [((u32, Cell), usize)]) {
+    debug_assert_eq!(items.len(), order.len());
+    for start in 0..order.len() {
+        let mut dst = start;
+        let first_src = order[dst].1;
+        if first_src == usize::MAX || first_src == dst {
+            order[dst].1 = usize::MAX;
+            continue;
+        }
+        loop {
+            let src = order[dst].1;
+            order[dst].1 = usize::MAX;
+            if src == start || src == usize::MAX {
+                break;
+            }
+            items.swap(dst, src);
+            dst = src;
+        }
+    }
+}
+
 /// Merge the old `BEP7` page's entries with borrowed `PageEdits` directly inside `PageJob::run_in`
 /// using worker `scratch` (zero main-thread per-entry flat `SVec<u8>` allocations!).
 #[expect(clippy::too_many_arguments, reason = "parallel BEP7 page merge: base, edits, mode flags, tasks, output and scratch")]
@@ -2052,8 +2303,22 @@ fn merge_page<'a, A: Allocator + Copy>(
     alloc: SharedAlloc<'a>,
     scratch: A,
 ) -> (SVec<'a, u8>, SVec<'a, (Name, Key)>) {
+    let edit_caps: [usize; SECTIONS] = [
+        change.rows.len(),
+        change.cells.len(),
+        change.owed_cells.len(),
+        change.owed_tasks.len(),
+        change.files.len(),
+        change.causes.len(),
+        change.records.len(),
+        change.readers.len(),
+    ];
+    let section_cap = |sec: usize| -> usize {
+        let base_n = base.map_or(0, |bp| bp.entries(sec).size_hint().0);
+        base_n.saturating_add(edit_caps.get(sec).copied().unwrap_or(0))
+    };
     let mut sections: [Vec<EntrySource<'_, '_>, A>; SECTIONS] =
-        core::array::from_fn(|_| Vec::new_in(scratch));
+        core::array::from_fn(|sec| Vec::with_capacity_in(section_cap(sec), scratch));
     let is_compact = (page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
     let row_blooms = bloom_edits.map_or(RowBlooms::None, RowBlooms::Delta);
 
@@ -2243,9 +2508,12 @@ fn merge_page<'a, A: Allocator + Copy>(
                 }
             }
         }
-        // 7. READERS — merged directly in parallel inside worker `scratch`!
-        let mut merged_readers: Vec<MergedReaders<A>, A> = Vec::with_capacity_in(change.readers.len(), scratch);
-        let mut reader_slots: Vec<Result<usize, (&VerifiedPage<'_>, &[u8])>, A> = Vec::new_in(scratch);
+        // 7. READERS — merged via one reusable scratch + flat arena (zero per-cell bump accumulation).
+        let mut reader_scratch = ReaderScratch::new_in(alloc);
+        let mut merged_arena = MergedNamesArena::new_in(alloc);
+        let mut merged_spans: Vec<MergedReaderSpan, A> = Vec::with_capacity_in(change.readers.len(), scratch);
+        let mut reader_slots: Vec<Result<usize, (&VerifiedPage<'_>, &[u8])>, A> =
+            Vec::with_capacity_in(section_cap(READERS), scratch);
         {
             let mut edits = change.readers.iter().peekable();
             if let Some(bp) = base {
@@ -2253,19 +2521,33 @@ fn merge_page<'a, A: Allocator + Copy>(
                     let key = bp.entry_key(READERS, bytes);
                     while edits.peek().is_some_and(|item| *item.0 < key) {
                         if let Some((&id, &cell_edits)) = edits.next()
-                            && let Some(m) = merge_one_reader_list(id, None, cell_edits, bloom_edits, None, scratch)
+                            && let Some(span) = merge_one_reader_names(
+                                id,
+                                None,
+                                cell_edits,
+                                bloom_edits,
+                                &mut reader_scratch,
+                                &mut merged_arena,
+                            )
                         {
-                            let slot = merged_readers.len();
-                            merged_readers.push(m);
+                            let slot = merged_spans.len();
+                            merged_spans.push(span);
                             reader_slots.push(Ok(slot));
                         }
                     }
                     if edits.peek().is_some_and(|item| *item.0 == key) {
                         if let Some((&id, &cell_edits)) = edits.next()
-                            && let Some(m) = merge_one_reader_list(id, Some((bp, bytes)), cell_edits, bloom_edits, None, scratch)
+                            && let Some(span) = merge_one_reader_names(
+                                id,
+                                Some((bp, bytes)),
+                                cell_edits,
+                                bloom_edits,
+                                &mut reader_scratch,
+                                &mut merged_arena,
+                            )
                         {
-                            let slot = merged_readers.len();
-                            merged_readers.push(m);
+                            let slot = merged_spans.len();
+                            merged_spans.push(span);
                             reader_slots.push(Ok(slot));
                         }
                     } else {
@@ -2274,22 +2556,25 @@ fn merge_page<'a, A: Allocator + Copy>(
                 }
             }
             for (&id, &cell_edits) in edits {
-                if let Some(m) = merge_one_reader_list(id, None, cell_edits, bloom_edits, None, scratch) {
-                    let slot = merged_readers.len();
-                    merged_readers.push(m);
+                if let Some(span) =
+                    merge_one_reader_names(id, None, cell_edits, bloom_edits, &mut reader_scratch, &mut merged_arena)
+                {
+                    let slot = merged_spans.len();
+                    merged_spans.push(span);
                     reader_slots.push(Ok(slot));
                 }
             }
         }
+        drop(reader_scratch);
         if let Some(sec) = sections.get_mut(READERS) {
             for slot in reader_slots.iter() {
                 match *slot {
                     Ok(i) => {
-                        if let Some(m) = merged_readers.get(i) {
+                        if let Some(&span) = merged_spans.get(i) {
                             sec.push(EntrySource::ReadersNames {
-                                id: m.id,
-                                names: m.names.as_slice(),
-                                blooms: m.blooms.as_ref().map(|b| b.as_slice()),
+                                id: span.id,
+                                names: merged_arena.names_of(span),
+                                blooms: merged_arena.blooms_of(span),
                             });
                         }
                     }
@@ -2310,144 +2595,186 @@ fn merge_page<'a, A: Allocator + Copy>(
     let task_key = |name: Name| -> u32 { t.id_of(name).map_or(u32::MAX, |id| id.0) };
     let cell_key = |id: CellId| -> (u32, Cell) { (task_key(id.of), id.cell) };
 
-    // Collect & sort each section by `(TaskId, Cell)` in worker scratch.
-    let mut keyed: [Vec<((u32, Cell), EntrySource<'_, '_>), A>; SECTIONS] =
-        core::array::from_fn(|_| Vec::new_in(scratch));
-
-    // Helper: carry surviving base entries not overwritten/deleted by edits.
-    if let Some(bp) = base {
-        if let Some(sec) = keyed.get_mut(ROWS) {
+    // Collect & sort each section by `(TaskId, Cell)` in worker scratch using compact index
+    // orders (`((u32, Cell), usize)` = 32 B/entry) and in-place cycle permutation so large
+    // single-page answers never duplicate `EntrySource` buffers or double-grow in bump frames.
+    if let Some(sec) = sections.get_mut(ROWS) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(ROWS), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(ROWS) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.rows.contains_key(&name)
                 {
-                    sec.push(((tid, Cell([0; CELL])), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-        if let Some(sec) = keyed.get_mut(CELLS) {
+        for (&name, val) in change.rows.iter() {
+            if let Some(row) = val {
+                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                sec.push(EntrySource::RowRef { name, row, blooms: row_blooms });
+            }
+        }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+    }
+    if let Some(sec) = sections.get_mut(CELLS) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(CELLS), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(CELLS) {
                 let (tid, cell) = bp.entry_compact_key(CELLS, bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.cells.contains_key(&CellId { of: name, cell })
                 {
-                    sec.push(((tid, cell), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, cell), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-        if let Some(sec) = keyed.get_mut(OWED_CELLS) {
+        for (&id, val) in change.cells.iter() {
+            if let Some((digest, moved)) = val {
+                order.push((cell_key(id), sec.len()));
+                sec.push(EntrySource::CellVal { id, digest: *digest, moved: *moved });
+            }
+        }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+    }
+    if let Some(sec) = sections.get_mut(OWED_CELLS) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(OWED_CELLS), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(OWED_CELLS) {
                 let (tid, cell) = bp.entry_compact_key(OWED_CELLS, bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.owed_cells.contains_key(&CellId { of: name, cell })
                 {
-                    sec.push(((tid, cell), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, cell), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-        if let Some(sec) = keyed.get_mut(OWED_TASKS) {
+        for (&id, val) in change.owed_cells.iter() {
+            if let Some(moved) = val {
+                order.push((cell_key(id), sec.len()));
+                sec.push(EntrySource::OwedCellVal { id, moved: *moved });
+            }
+        }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+    }
+    if let Some(sec) = sections.get_mut(OWED_TASKS) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(OWED_TASKS), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(OWED_TASKS) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.owed_tasks.contains_key(&name)
                 {
-                    sec.push(((tid, Cell([0; CELL])), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-        if let Some(sec) = keyed.get_mut(FILES) {
+        for (&name, val) in change.owed_tasks.iter() {
+            if let Some(planned) = val {
+                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                sec.push(EntrySource::OwedTaskVal { planned: *planned });
+            }
+        }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+    }
+    if let Some(sec) = sections.get_mut(FILES) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(FILES), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(FILES) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.files.contains_key(&name)
                 {
-                    sec.push(((tid, Cell([0; CELL])), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-        if let Some(sec) = keyed.get_mut(CAUSES) {
+        for (&file, val) in change.files.iter() {
+            if let Some(flat) = val {
+                order.push(((task_key(file), Cell([0; CELL])), sec.len()));
+                sec.push(EntrySource::FileFlat(flat.as_slice()));
+            }
+        }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+    }
+    if let Some(sec) = sections.get_mut(CAUSES) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(CAUSES), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(CAUSES) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.causes.contains_key(&name)
                 {
-                    sec.push(((tid, Cell([0; CELL])), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-        if let Some(sec) = keyed.get_mut(RECORDS) {
+        for (&name, val) in change.causes.iter() {
+            if let Some((serial, cause)) = val {
+                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                sec.push(EntrySource::CauseVal { name, serial: *serial, cause: *cause });
+            }
+        }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+    }
+    if let Some(sec) = sections.get_mut(RECORDS) {
+        let mut order: Vec<((u32, Cell), usize), A> = Vec::with_capacity_in(section_cap(RECORDS), scratch);
+        if let Some(bp) = base {
             for bytes in bp.entries(RECORDS) {
                 let tid = view::word(bytes);
                 if let Some(name) = t.name_of(TaskId(tid))
                     && !change.records.contains_key(&name)
                 {
-                    sec.push(((tid, Cell([0; CELL])), EntrySource::from_page(bp, bytes)));
+                    order.push(((tid, Cell([0; CELL])), sec.len()));
+                    sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
         }
-    }
-    if let Some(sec) = keyed.get_mut(ROWS) {
-        for (&name, val) in change.rows.iter() {
-            if let Some(row) = val {
-                sec.push(((task_key(name), Cell([0; CELL])), EntrySource::RowRef { name, row, blooms: row_blooms }));
-            }
-        }
-    }
-    if let Some(sec) = keyed.get_mut(CELLS) {
-        for (&id, val) in change.cells.iter() {
-            if let Some((digest, moved)) = val {
-                sec.push((cell_key(id), EntrySource::CellVal { id, digest: *digest, moved: *moved }));
-            }
-        }
-    }
-    if let Some(sec) = keyed.get_mut(OWED_CELLS) {
-        for (&id, val) in change.owed_cells.iter() {
-            if let Some(moved) = val {
-                sec.push((cell_key(id), EntrySource::OwedCellVal { id, moved: *moved }));
-            }
-        }
-    }
-    if let Some(sec) = keyed.get_mut(OWED_TASKS) {
-        for (&name, val) in change.owed_tasks.iter() {
-            if let Some(planned) = val {
-                sec.push(((task_key(name), Cell([0; CELL])), EntrySource::OwedTaskVal { planned: *planned }));
-            }
-        }
-    }
-    if let Some(sec) = keyed.get_mut(FILES) {
-        for (&file, val) in change.files.iter() {
-            if let Some(flat) = val {
-                sec.push(((task_key(file), Cell([0; CELL])), EntrySource::FileFlat(flat.as_slice())));
-            }
-        }
-    }
-    if let Some(sec) = keyed.get_mut(CAUSES) {
-        for (&name, val) in change.causes.iter() {
-            if let Some((serial, cause)) = val {
-                sec.push(((task_key(name), Cell([0; CELL])), EntrySource::CauseVal { name, serial: *serial, cause: *cause }));
-            }
-        }
-    }
-    if let Some(sec) = keyed.get_mut(RECORDS) {
         for (&name, val) in change.records.iter() {
             if let Some(rec_key) = val {
-                sec.push(((task_key(name), Cell([0; CELL])), EntrySource::RecordVal { name, key: *rec_key }));
+                order.push(((task_key(name), Cell([0; CELL])), sec.len()));
+                sec.push(EntrySource::RecordVal { name, key: *rec_key });
             }
         }
+        order.sort_unstable_by_key(|&(k, _)| k);
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
     }
 
-    let mut merged_readers: Vec<MergedReaders<A>, A> = Vec::with_capacity_in(change.readers.len(), scratch);
-    let mut reader_keyed: Vec<((u32, Cell), Result<usize, (&VerifiedPage<'_>, &[u8])>), A> = Vec::new_in(scratch);
+    let mut reader_scratch = CompactReaderScratch::new_in(alloc);
+    let mut merged_arena = MergedIdsArena::new_in(alloc);
+    let mut merged_spans: Vec<MergedReaderSpan, A> = Vec::with_capacity_in(change.readers.len(), scratch);
+    let mut reader_keyed: Vec<((u32, Cell), Result<usize, (&VerifiedPage<'_>, &[u8])>), A> =
+        Vec::with_capacity_in(section_cap(READERS), scratch);
     if let Some(bp) = base {
         for bytes in bp.entries(READERS) {
             let (tid, cell) = bp.entry_compact_key(READERS, bytes);
             if let Some(name) = t.name_of(TaskId(tid)) {
                 let cid = CellId { of: name, cell };
                 if let Some(&cell_edits) = change.readers.get(&cid) {
-                    if let Some(m) = merge_one_reader_list(cid, Some((bp, bytes)), cell_edits, bloom_edits, Some(t), scratch) {
-                        let slot = merged_readers.len();
-                        merged_readers.push(m);
+                    if let Some(span) = merge_one_reader_ids(
+                        cid,
+                        Some((bp, bytes)),
+                        cell_edits,
+                        bloom_edits,
+                        t,
+                        &mut reader_scratch,
+                        &mut merged_arena,
+                    ) {
+                        let slot = merged_spans.len();
+                        merged_spans.push(span);
                         reader_keyed.push(((tid, cell), Ok(slot)));
                     }
                 } else {
@@ -2459,23 +2786,25 @@ fn merge_page<'a, A: Allocator + Copy>(
     for (&id, &cell_edits) in change.readers.iter() {
         let already_on_base = base.is_some_and(|bp| bp.readers_ids(&id, Some(t)).len() > 0);
         if !already_on_base
-            && let Some(m) = merge_one_reader_list(id, None, cell_edits, bloom_edits, Some(t), scratch)
+            && let Some(span) =
+                merge_one_reader_ids(id, None, cell_edits, bloom_edits, t, &mut reader_scratch, &mut merged_arena)
         {
-            let slot = merged_readers.len();
-            merged_readers.push(m);
+            let slot = merged_spans.len();
+            merged_spans.push(span);
             reader_keyed.push((cell_key(id), Ok(slot)));
         }
     }
+    drop(reader_scratch);
     reader_keyed.sort_unstable_by_key(|(k, _)| *k);
     if let Some(sec) = sections.get_mut(READERS) {
         for (_, slot) in reader_keyed.iter() {
             match *slot {
                 Ok(i) => {
-                    if let Some(m) = merged_readers.get(i) {
-                        sec.push(EntrySource::ReadersNames {
-                            id: m.id,
-                            names: m.names.as_slice(),
-                            blooms: m.blooms.as_ref().map(|b| b.as_slice()),
+                    if let Some(&span) = merged_spans.get(i) {
+                        sec.push(EntrySource::ReadersIds {
+                            id: span.id,
+                            ids: merged_arena.ids_of(span),
+                            blooms: merged_arena.blooms_of(span),
                         });
                     }
                 }
@@ -2483,12 +2812,6 @@ fn merge_page<'a, A: Allocator + Copy>(
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
             }
-        }
-    }
-    for (sec_keyed, sec_out) in keyed.iter_mut().zip(sections.iter_mut()).take(READERS) {
-        sec_keyed.sort_unstable_by_key(|(k, _)| *k);
-        for &(_, src) in sec_keyed.iter() {
-            sec_out.push(src);
         }
     }
     let slices: [&[EntrySource<'_, '_>]; SECTIONS] = sections.each_ref().map(|v| v.as_slice());

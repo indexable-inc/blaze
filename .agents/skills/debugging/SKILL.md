@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/v2/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/v2/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -10,8 +10,8 @@ description: "How to find out why a blaze run did what it did from what it recor
 ## ask-the-profile-first (rule 17)
 
 Every check already records each phase's tasks planned and entered, its wasted entries and why tasks
-were entered, in `.blaze/v2/profile.txt` in the checkout; `blaze run` writes its start to
-`.blaze/v2/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
+were entered, in `.blaze/profile.txt` in the checkout; `blaze run` writes its start to
+`.blaze/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
 unfinished: `slow-is-p0-traced`). A why question (slow, rerunning, memory-hungry, idle workers,
 hung) starts with those lines, `blaze why <file[::item]>`, `blaze explain <status>` or a stack
 sample of the hang, and quotes them. A guess or a fresh experiment comes only after the lines can't
@@ -47,13 +47,15 @@ measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-Whenever you are iterating on performance, codegen, debugging, or a multi-wave fix and feel blind or
-slow — stripped binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing
-diff/regression harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit
-local Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the
-box, write clean textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast
-single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
-itself on iteration two and compounds across every agent that touches the tree.
+Reach for `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`,
+`blaze codemod`, and `blaze prof` before grepping or paging large files. Whenever you are iterating
+on performance, codegen, debugging, or a multi-wave fix and still feel blind or slow — stripped
+binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing diff/regression
+harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit local Mach-O/ELF
+`N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean
+textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast single-function
+harnesses before grinding through blind iterations. Sharpening the tool pays for itself on iteration
+two and compounds across every agent that touches the tree.
 
 ## alarm-on-any-compile-failure (rule 90)
 

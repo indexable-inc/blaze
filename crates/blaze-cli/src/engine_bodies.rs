@@ -97,6 +97,9 @@ enum Ignore {
     SaidInRefusal,
     /// The snapshot's error whose words a member group's shared front state holds.
     GroupFrontWords,
+    /// Optional D189 (`BZHB`) held-bodies snapshot read failed; returning `None` falls through to
+    /// the standard per-body parsing path.
+    D189Snapshot,
 }
 
 impl bstd::error::Why for Ignore {
@@ -104,6 +107,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the member's refusal, a notes record of words by design (`refuse_all`: each body's stored refusal text); the member is refused, never checked as if it had read",
             Ignore::GroupFrontWords => "group-front-words: a member group's front state is made once and shared by each of its bodies, which surface it (`GroupFrontState::Error`, words by design); the snapshot's refusal is in them and no body is checked without the front",
+            Ignore::D189Snapshot => "d189-snapshot: optional D189 held-bodies snapshot open failed; returning None falls through to standard per-body parsing",
         }
     }
 }
@@ -5368,7 +5372,7 @@ impl BodyDepFlights {
         let key = blaze_ladder::front2::tables::head::want_bytes(cell);
         let mut guard = shard.entries.lock();
         if let Some(pos) = guard.iter().position(|e| e.key == key && e.token == token) {
-            guard.swap_remove(pos);
+            guard.remove_swap(pos);
             shard.signal.notify_all();
         }
     }
@@ -5796,11 +5800,15 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
         let mut first_err: Option<CliError> = None;
         for handle in handles.into_iter() {
             if let Err(err) = handle.join(&pre_cx) {
-                first_err.get_or_insert_with(|| CliError::Pool(err));
+                if first_err.is_none() {
+                    first_err = Some(CliError::Pool(err));
+                }
             }
         }
         if let Err(err) = scope.join(&pre_cx) {
-            first_err.get_or_insert_with(|| CliError::Pool(err));
+            if first_err.is_none() {
+                first_err = Some(CliError::Pool(err));
+            }
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -6306,7 +6314,7 @@ impl<'f> BodiesStage<'f> {
     pub(crate) fn reader_blooms(&mut self) -> &[(CellId, Name, blaze_engine::ModBloom)] {
         match self.reader_blooms.as_mut() {
             Some(blooms) => {
-                union_reader_blooms(blooms);
+                crate::engine_scope_reads::union_reader_blooms(blooms);
                 blooms.as_slice()
             }
             None => &[],
@@ -6386,7 +6394,7 @@ impl<'f> BodiesStage<'f> {
     ) -> Result<Prepared<'s, 'f, 'r>, CliError> {
         let cx = cx.span("engine: the bodies phase's setup");
         let heap = handles.env.heap;
-        let snapshot_owner = store.snapshot()?.ok_or(CliError::Text { what: "the Bodies stage needs a committed store snapshot for lazy expansion texts (engine_bodies.rs)" })?;
+        let snapshot_owner = store.snapshot()?.ok_or_else(|| CliError::Text { what: "the Bodies stage needs a committed store snapshot for lazy expansion texts (engine_bodies.rs)" })?;
         let snapshot: &StoreSnapshot = snapshot_owner.as_ref();
         // In the request's heap through its handle that crosses threads: the body workers insert
         // (a frame is one thread's, and the set's `insert` takes a `'static` allocator).
@@ -6608,7 +6616,7 @@ impl<'f> BodiesStage<'f> {
                         Decision::Unreached => {
                             self.ownerless += 1;
                             if let Err(slot) = self.ownerless_files.binary_search(&file) {
-                                self.ownerless_files.insert(slot, file);
+                                self.ownerless_files.insert_shift(slot, file);
                             }
                             let mut reads: SVec<'a, (CellId, ContentId)> = SVec::new_in(alloc);
                             for member in found.members.iter() {
@@ -7154,8 +7162,10 @@ impl<'f> BodiesStage<'f> {
             body_ir_keys.clear();
             for one in run_out.body_ir.iter() {
                 let cas_key = crate::engine_body_record::put_body_ir(cx, store, one.check, one.owner, &one.bytes)
-                    .map_err(|err| CliError::Text {
-                        what: crate::engine_head_notes::leak(heap.alloc(), format_args!("{err}")),
+                    .map_err(|err| {
+                        let what = crate::engine_head_notes::leak(heap.alloc(), format_args!("{err}"));
+                        bstd::error::ignored(err, Ignore::SaidInRefusal);
+                        CliError::Text { what }
                     })?;
                 debug_assert_eq!(cas_key, one.key, "BZIR01 CAS key must match worker precomputed key");
                 self.body_ir_count = self.body_ir_count.saturating_add(1);
@@ -7886,14 +7896,17 @@ impl<'f> BodiesStage<'f> {
                         (Some(rest), Some(own)) => Some(GroupCrates::ByNeed { own, rest }),
                         (Some(_), None) => None,
                     };
-                    let d189_parts = snapshot
-                        .get(own.at)
-                        .ok()
-                        .flatten()
-                        .and_then(|bytes| match blaze_drive::record::open(bytes) {
+                    let d189_parts = match snapshot.get(own.at) {
+                        Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
                             Ok(blaze_drive::record::Stored::Whole(whole)) => crate::engine_body_plan::d189_parts_of(own.name, &whole),
                             _ => None,
-                        });
+                        },
+                        Ok(None) => None,
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::D189Snapshot);
+                            None
+                        }
+                    };
                     (whole, cut_words, cut_missing, scope_cells, crates.map(|crates| Group { list, own: own.name, tool: handles.tool, crates, env, script, lang: scope.lang, scope: scope.scope, front: bstd::sync::Once::new("bodies group front"), bodies: 0, goals: bstd::sync::Once::new("bodies group goals"), own_module_cache: bstd::sync::PublishOnce::new(), d189_parts }))
                 }
                 None => (true, None, None, own_cells, None),
@@ -9329,6 +9342,169 @@ impl<'a> FrozenScope<'a> {
     }
 }
 
+/// Maximum distinct fine-grained `ImplBucket` cells retained per body for a foreign non-frozen
+/// crate (workspace member dependency, path dep, script/proc-macro dep) before collapsing that
+/// crate's impl reads to its single `ImplBucket::WHOLE` cell (Rules 21, 60, 62).
+const FOREIGN_IMPL_WIDEN_THRESHOLD: u32 = 2;
+
+/// Maximum distinct fine-grained `ImplBucket` cells retained per body for the body's own crate
+/// before collapsing to `ImplBucket::WHOLE`, keeping fine local incrementality for normal edits
+/// while bounding mega-functions.
+const OWN_IMPL_WIDEN_THRESHOLD: u32 = 32;
+
+#[derive(Clone, Copy)]
+enum ForeignImplState {
+    Fine { buckets: [[u8; 16]; FOREIGN_IMPL_WIDEN_THRESHOLD as usize], len: u8 },
+    Widened,
+}
+
+/// Per-body adaptive `ImplBucket` read widener for non-frozen crates (`!fine_buckets`).
+///
+/// Tracks distinct fine-grained `ImplBucket` cells per non-frozen crate up to
+/// [`FOREIGN_IMPL_WIDEN_THRESHOLD`] (foreign workspace/path deps) or [`OWN_IMPL_WIDEN_THRESHOLD`]
+/// (the body's own crate). Once a crate exceeds its threshold — or observes [`WHOLE`] directly —
+/// every subsequent `ImplBucket` read of that crate collapses in O(1) to `CellId { of, cell: WHOLE }`,
+/// bounding both `Recorder` scratch memory and kept `Done::reads` rows while remaining 100% sound
+/// (Rule 21: `ImplBucket::WHOLE` hashes the crate's directory and `NoImplsOf`, so any added,
+/// removed, or modified impl moves `WHOLE`).
+struct ImplBucketWidener<'w> {
+    own_tables: Option<Name>,
+    own_widened: bool,
+    own_buckets: blaze_own::AVec<'w, [u8; 16]>,
+    foreign: blaze_hash::Map<Name, ForeignImplState, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'w>>,
+    last_widened: Option<Name>,
+    collapsed: u64,
+}
+
+impl<'w> ImplBucketWidener<'w> {
+    fn new(own_tables: Option<Name>, alloc: blaze_own::Alloc<'w>) -> Self {
+        Self {
+            own_tables,
+            own_widened: false,
+            own_buckets: blaze_own::AVec::new_in(alloc),
+            foreign: blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::BuildKeyHasher::default(),
+                alloc,
+                capacity: None,
+            }),
+            last_widened: None,
+            collapsed: 0,
+        }
+    }
+
+    #[inline]
+    fn collapsed(&self) -> u64 {
+        self.collapsed
+    }
+
+    #[inline]
+    fn is_widened(&self, of: Name) -> bool {
+        if Some(of) == self.own_tables {
+            return self.own_widened;
+        }
+        if self.last_widened == Some(of) {
+            return true;
+        }
+        matches!(self.foreign.get(&of), Some(ForeignImplState::Widened))
+    }
+
+    #[inline]
+    fn mark_widened(&mut self, of: Name) {
+        if Some(of) == self.own_tables {
+            self.own_widened = true;
+            self.own_buckets.clear();
+        } else {
+            self.foreign.insert(of, ForeignImplState::Widened);
+            self.last_widened = Some(of);
+        }
+    }
+
+    fn observe(&mut self, of: Name, bucket: [u8; 16]) -> Cell {
+        if bucket == WHOLE.0 {
+            self.mark_widened(of);
+            return WHOLE;
+        }
+        if Some(of) == self.own_tables {
+            if self.own_widened {
+                self.collapsed = self.collapsed.saturating_add(1);
+                return WHOLE;
+            }
+            if self.own_buckets.as_slice().contains(&bucket) {
+                return Cell(bucket);
+            }
+            let limit = OWN_IMPL_WIDEN_THRESHOLD as usize;
+            if self.own_buckets.len() < limit {
+                if self.own_buckets.capacity() == 0 {
+                    self.own_buckets.reserve_exact(limit);
+                }
+                self.own_buckets.push(bucket);
+                return Cell(bucket);
+            }
+            self.own_widened = true;
+            self.own_buckets.clear();
+            self.collapsed = self.collapsed.saturating_add(1);
+            return WHOLE;
+        }
+        if self.last_widened == Some(of) {
+            self.collapsed = self.collapsed.saturating_add(1);
+            return WHOLE;
+        }
+        match self.foreign.get_mut(&of) {
+            Some(ForeignImplState::Widened) => {
+                self.last_widened = Some(of);
+                self.collapsed = self.collapsed.saturating_add(1);
+                WHOLE
+            }
+            Some(state @ ForeignImplState::Fine { .. }) => {
+                let ForeignImplState::Fine { buckets, len } = state else {
+                    return WHOLE;
+                };
+                let count = usize::from(*len);
+                if buckets.get(..count).is_some_and(|seen| seen.contains(&bucket)) {
+                    return Cell(bucket);
+                }
+                if let Some(slot) = buckets.get_mut(count) {
+                    *slot = bucket;
+                    *len = len.saturating_add(1);
+                    return Cell(bucket);
+                }
+                *state = ForeignImplState::Widened;
+                self.last_widened = Some(of);
+                self.collapsed = self.collapsed.saturating_add(1);
+                WHOLE
+            }
+            None => {
+                let mut buckets = [[0u8; 16]; FOREIGN_IMPL_WIDEN_THRESHOLD as usize];
+                buckets[0] = bucket;
+                self.foreign.insert(of, ForeignImplState::Fine { buckets, len: 1 });
+                Cell(bucket)
+            }
+        }
+    }
+
+    fn emit_into(&self, wide: &mut DistinctIds<'_>, mem: &mut BodyMem) {
+        if let Some(own) = self.own_tables {
+            if self.own_widened {
+                mem.place(wide, CellId { of: own, cell: WHOLE });
+            } else {
+                for &bucket in self.own_buckets.iter() {
+                    mem.place(wide, CellId { of: own, cell: Cell(bucket) });
+                }
+            }
+        }
+        for (&of, &state) in self.foreign.iter() {
+            match state {
+                ForeignImplState::Widened => mem.place(wide, CellId { of, cell: WHOLE }),
+                ForeignImplState::Fine { buckets, len } => {
+                    for &bucket in buckets.iter().take(usize::from(len)) {
+                        mem.place(wide, CellId { of, cell: Cell(bucket) });
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct BodyReadKeyer<'g, 'ga, 'fs, 't, 'n, 'a, 'w> {
     grains: &'g ReadGrains<'ga>,
     frozen: &'g FrozenScope<'fs>,
@@ -9340,6 +9516,11 @@ struct BodyReadKeyer<'g, 'ga, 'fs, 't, 'n, 'a, 'w> {
     /// `frozen_seen` and short-circuited in O(1) without touching `ReadIds`.
     frozen_collapsed: core::cell::Cell<u64>,
     fine_buckets: bool,
+    /// When `Some(own_prefix)` (`ScopeReadsAs::Interface`), projects `NameCell::{Binding, Module,
+    /// Textual}` and crate-meta cells onto `InterfaceCell::{ModNames, ModExports, CrateMeta}`.
+    interface_own: Option<[u8; 8]>,
+    /// Optional per-body adaptive `ImplBucket` widener for non-frozen crates (`!fine_buckets`).
+    impl_widener: Option<&'g core::cell::RefCell<ImplBucketWidener<'w>>>,
     ids: core::cell::RefCell<&'g mut ReadIds<'t, 'n, 'a>>,
 }
 
@@ -9358,8 +9539,20 @@ impl<'g, 'ga, 'fs, 't, 'n, 'a, 'w> BodyReadKeyer<'g, 'ga, 'fs, 't, 'n, 'a, 'w> {
             last_frozen: core::cell::Cell::new(None),
             frozen_collapsed: core::cell::Cell::new(0),
             fine_buckets,
+            interface_own: None,
+            impl_widener: None,
             ids: core::cell::RefCell::new(ids),
         }
+    }
+
+    fn with_interface_own(mut self, own_prefix: Option<[u8; 8]>) -> Self {
+        self.interface_own = own_prefix;
+        self
+    }
+
+    fn with_impl_widener(mut self, widener: &'g core::cell::RefCell<ImplBucketWidener<'w>>) -> Self {
+        self.impl_widener = Some(widener);
+        self
     }
 
     #[inline]
@@ -9417,6 +9610,17 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
     }
 
     fn key(&self, _: Tables<'_, '_>, read: TableRead) -> Result<Option<PlacedCell>, TaskError> {
+        if let TableRead::Impls { krate: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], bucket } = read
+            && bucket == ImplShelf::WIDEN_PROBE
+        {
+            return Ok((!self.fine_buckets && self.impl_widener.is_some()).then(|| {
+                ImplShelf::encode_widen_limits(
+                    kind_to_u8(Kind::ImplBucket),
+                    FOREIGN_IMPL_WIDEN_THRESHOLD,
+                    OWN_IMPL_WIDEN_THRESHOLD,
+                )
+            }));
+        }
         if let Some(entry) = self.match_frozen(read) {
             if self.frozen_seen.test_and_set(entry.slot) {
                 self.frozen_collapsed.set(self.frozen_collapsed.get().saturating_add(1));
@@ -9428,8 +9632,25 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
             // `Owners::place` / `source_read` places it at exact item/file grain in `widen`.
             return Ok(None);
         }
-        let Some(id) = self.ids.borrow_mut().id(read)? else { return Ok(None) };
-        let id = self.grains.place(id, self.fine_buckets);
+        let Some(mut id) = self.ids.borrow_mut().id(read)? else { return Ok(None) };
+        if let (Some(own_prefix), TableRead::Names(cell)) = (self.interface_own, read)
+            && !matches!(
+                cell,
+                blaze_scope::names_cells::NameCell::Root { .. }
+                    | blaze_scope::names_cells::NameCell::Files { .. }
+            )
+            && let Some(projected) = crate::engine_scope_reads::project_interface_cell(own_prefix, cell)
+        {
+            id.cell = projected;
+        }
+        let mut id = self.grains.place(id, self.fine_buckets);
+        if !self.fine_buckets
+            && id.of.kind == Kind::ImplBucket
+            && id.of.subject != ABSENT
+            && let Some(widener) = self.impl_widener
+        {
+            id.cell = widener.borrow_mut().observe(id.of, id.cell.0);
+        }
         Ok(Some(placed_cell_of(id)))
     }
 }
@@ -10285,7 +10506,9 @@ fn join_slices<'a, 'b, 'f>(
             for out in run_out.outs.iter() {
                 whole.update(&out.0);
             }
-            verdict &= !done.defines.is_empty();
+            if done.defines.is_empty() {
+                verdict = false;
+            }
             failed |= done.failed;
             findings = findings.saturating_add(done.findings);
             joined.items += run_out.items;
@@ -10667,9 +10890,13 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     let set_records = clock.now();
     // D189 (`BZHB` v1): open the member's verified `HeldBodiesRecord` + `TreeRecord` once per
     // stretch in O(1) header-check time when the member's `CrateScope` record carries them.
-    let d189_held = group
-        .d189_parts
-        .and_then(|parts| crate::engine_body_plan::OpenedHeldBodies::open_from_parts(parts, shared.snapshot, fb).ok());
+    let d189_held = group.d189_parts.and_then(|parts| match crate::engine_body_plan::OpenedHeldBodies::open_from_parts(parts, shared.snapshot, fb) {
+        Ok(opened) => Some(opened),
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::D189Snapshot);
+            None
+        }
+    });
     let unused: &Recorder<'_> = frame.alloc(Recorder::new(RecorderOpts { alloc: fa }));
     let tables = Tables::new(TablesOpts { records: opened.records, impls: Some(impls), lang_crates: &group.lang, reads: unused });
     // A stack owner drops the memo when this stretch ends. Its caller's heap reclaims old
@@ -10745,9 +10972,13 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     // Pre-place `StretchFront.reads` once per stretch via `ReadKeyer::key`, collapsing duplicate
     // `PlacedCell`s so each body seeds them directly via `Recorder::seed_preplaced` instead of
     // re-placing every lang/root read on every body.
+    let own_prefix = group.crates.own().map_or([0u8; 8], |c| c.records.key.prefix());
+    let own_tables = group.crates.own().map(|c| blaze_ladder::front2::buckets::impl_tables_name(c.records.key));
+    let interface_own = shared.scope_reads.is_interface().then_some(own_prefix);
     let preplaced_frozen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), fa);
     let preplaced_front: Option<blaze_own::AVec<'_, (TableRead, Option<PlacedCell>)>> = if let Some(sf) = front_ref {
-        let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &preplaced_frozen, shared.plants.fine_buckets, &mut ids);
+        let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &preplaced_frozen, shared.plants.fine_buckets, &mut ids)
+            .with_interface_own(interface_own);
         let mut out: blaze_own::AVec<'_, (TableRead, Option<PlacedCell>)> = blaze_own::AVec::with_capacity_in(sf.reads().len(), fa);
         let mut ok = true;
         for &read in sf.reads() {
@@ -10921,6 +11152,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         let mut body_tally = crate::engine_seeds::SeedTally::default();
         let mut recording = Some(Recorder::with_shared_bindings(RecorderOpts { alloc: w }, &binding_keys));
         let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
+        let impl_widener = core::cell::RefCell::new(ImplBucketWidener::new(own_tables, w));
         if let Some(active) = recording.as_ref() {
             if !one.items.is_empty()
                 && let Some(preplaced) = preplaced_front.as_deref()
@@ -11008,7 +11240,9 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 #[cfg(test)]
                 crate::engine_check::stack_probe::at("run_stretch: a body's check");
                 let result = {
-                    let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &frozen_seen, shared.plants.fine_buckets, &mut ids);
+                    let keyer = BodyReadKeyer::new(shared.grains, &frozen_scope, &frozen_seen, shared.plants.fine_buckets, &mut ids)
+                        .with_interface_own(interface_own)
+                        .with_impl_widener(&impl_widener);
                     let active = recording.as_mut().expect("the entry owns its recorder");
                     let mut check = || check_body_item(tables, &asked, &body_frame, w, active, Some(&keyer), &mut encoding, stretch_store.as_mut());
                     #[cfg(test)]
@@ -11096,7 +11330,17 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                         reads.reserve(body.reads.len());
                         for &key in &body.reads {
                             match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets) {
-                                Ok(Some(id)) => reads.push(id),
+                                Ok(Some(mut id)) => {
+                                    if !shared.plants.fine_buckets && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT {
+                                        let mut widener = impl_widener.borrow_mut();
+                                        if id.cell == WHOLE {
+                                            widener.mark_widened(id.of);
+                                        } else if widener.is_widened(id.of) {
+                                            id.cell = WHOLE;
+                                        }
+                                    }
+                                    reads.push(id);
+                                }
                                 Ok(None) => {}
                                 Err(error) => {
                                     scope_required = true;
@@ -11255,7 +11499,13 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                                     Ok(keys) => {
                                         for &key in keys.iter() {
                                             match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets) {
-                                                Ok(id) => reads.extend(id),
+                                                Ok(Some(mut id)) => {
+                                                    if !shared.plants.fine_buckets && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT && impl_widener.borrow().is_widened(id.of) {
+                                                        id.cell = WHOLE;
+                                                    }
+                                                    reads.push(id);
+                                                }
+                                                Ok(None) => {}
                                                 Err(_) => { scope_required = true; break; }
                                             }
                                         }
@@ -11483,7 +11733,10 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                     (done, Stands::ByReads)
                 } else {
                     reads.extend_from_slice(&eval.ids);
-                    mem.before = u64::try_from(reads.len()).unwrap_or(u64::MAX).saturating_add(frozen_collapsed);
+                    mem.before = u64::try_from(reads.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(frozen_collapsed)
+                        .saturating_add(impl_widener.borrow().collapsed());
                     let (wide, _) = widen_as(shared, &reads, group, &mut owners, opened.records, w, &mut mem);
                     let row = row_of(wide, one.held, &data_reads, shared, &mut mem, sc, alloc);
                     Outcome::failed(&one.task, row, alloc)
@@ -11522,7 +11775,10 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 reads.push(CellId { of: group.own, cell: WHOLE });
             }
             reads.extend_from_slice(&eval.ids);
-            mem.before = u64::try_from(reads.len()).unwrap_or(u64::MAX).saturating_add(frozen_collapsed);
+            mem.before = u64::try_from(reads.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(frozen_collapsed)
+                .saturating_add(impl_widener.borrow().collapsed());
             mem.work.cells = (reads.capacity() * core::mem::size_of::<CellId>()) as u64;
             let (wide, unfrozen) = widen_as(shared, &reads, group, &mut owners, opened.records, w, &mut mem);
             // The row, made now from what it keeps: its reads copied out of the scratch at their
@@ -11580,7 +11836,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 Some(active) => {
                     let collected = {
                         let raw = active.mod_blooms();
-                        collect_mod_blooms(opened.records, &raw, Some(&frozen_scope), sc)
+                        collect_mod_blooms(opened.records, own_prefix, &raw, Some(&frozen_scope), sc)
                     };
                     active.clear_mod_blooms();
                     collected
@@ -12103,13 +12359,14 @@ fn widen_as<'w, 'n, 's: 'n, R: ?Sized + CellDigests>(
     work: blaze_own::Alloc<'w>,
     mem: &mut BodyMem,
 ) -> (DistinctIds<'w>, Option<(Name, Cell)>) {
-    use crate::engine_scope_reads::{Cells, ScopeReadsAs, Whole};
+    use crate::engine_scope_reads::{Cells, Interface, ScopeReadsAs, Whole};
     mem.allocating = "the widened cell ID hash table";
     #[cfg(test)]
     if mem.fault == Some(BodyFault::WidenPanic) {
         panic!("planted panic in body read widening");
     }
     match shared.scope_reads {
+        ScopeReadsAs::Interface => widen::<Interface, R>(shared, reads, group, owners, records, work, mem),
         ScopeReadsAs::Whole => widen::<Whole, R>(shared, reads, group, owners, records, work, mem),
         ScopeReadsAs::Cells => widen::<Cells, R>(shared, reads, group, owners, records, work, mem),
         #[cfg(test)]
@@ -12128,17 +12385,16 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
 ) -> (DistinctIds<'w>, Option<(Name, Cell)>) {
     let mut unfrozen = None;
     let mut wide = DistinctIds::new_in(work);
-    #[cfg(test)]
-    let own_key = group.crates.own().expect("a group's member is its crate 0").records.key;
-    #[cfg(test)]
-    let own_tables = blaze_ladder::front2::buckets::impl_tables_name(own_key);
+    let own_key = group.crates.own().map(|own| own.records.key);
+    let own_tables = own_key.map(blaze_ladder::front2::buckets::impl_tables_name);
+    let mut impl_buckets = (!shared.plants.fine_buckets).then(|| ImplBucketWidener::new(own_tables, work));
     for &id in reads {
         #[cfg(test)]
         if shared.plants.all_dependencies_settled && match id.of.kind {
             Kind::CrateScope => id.of != group.own,
-            Kind::ImplBucket => id.of.subject != ABSENT && id.of != own_tables,
-            Kind::Signature => id.of.subject.0[..8] != own_key.prefix(),
-            Kind::FileItems => !shared.heads.iter().any(|subject| subject.prefix == own_key.prefix() && subject.slot == id.of),
+            Kind::ImplBucket => id.of.subject != ABSENT && own_tables != Some(id.of),
+            Kind::Signature => own_key.is_none_or(|k| id.of.subject.0[..8] != k.prefix()),
+            Kind::FileItems => own_key.is_none_or(|k| !shared.heads.iter().any(|subject| subject.prefix == k.prefix() && subject.slot == id.of)),
             _ => false,
         } {
             mem.place(&mut wide, CellId { of: Name::unit_graph(), cell: WHOLE });
@@ -12164,7 +12420,18 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
             },
             _ => id,
         };
-        mem.place(&mut wide, shared.grains.place(placed, shared.plants.fine_buckets));
+        let final_id = shared.grains.place(placed, shared.plants.fine_buckets);
+        if let Some(buckets) = impl_buckets.as_mut()
+            && final_id.of.kind == Kind::ImplBucket
+            && final_id.of.subject != ABSENT
+        {
+            let _ = buckets.observe(final_id.of, final_id.cell.0);
+        } else {
+            mem.place(&mut wide, final_id);
+        }
+    }
+    if let Some(buckets) = impl_buckets.as_ref() {
+        buckets.emit_into(&mut wide, mem);
     }
     if let Some(of) = group.script {
         mem.place(&mut wide, CellId { of, cell: WHOLE });
@@ -12302,19 +12569,19 @@ fn collect_body_ir_bytes<'s>(
     None
 }
 
-/// Translates per-module 128-bit Bloom masks accumulated by `Recorder::mod_blooms()` into
-/// `(CellId, ModBloom)` pairs for each module's `InterfaceCell::ModNames` and
-/// `InterfaceCell::ModExports` cells, sorted strictly ascending by `CellId` with duplicates
-/// coalesced via bitwise OR (rule 25). Modules belonging to immutable frozen crates (which have
-/// no `CELLS` / `InterfaceCell` definitions and are tracked solely via `Graph(crate_cell)`) are
-/// skipped in O(1).
+/// Translates per-module 128-bit Bloom masks accumulated by `Recorder::mod_blooms()` into exact
+/// 1x `(CellId, ModBloom)` pairs matching `Done::reads`: `InterfaceCell::ModNames` when `module`
+/// belongs to `own_prefix`, or `InterfaceCell::ModExports` for foreign crates, sorted strictly
+/// ascending by `CellId` with duplicates coalesced via bitwise OR (rule 25). Modules belonging to
+/// immutable frozen crates are skipped in O(1).
 fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
     records: S,
+    own_prefix: [u8; 8],
     blooms: &[(ItemKey, u128)],
     frozen: Option<&FrozenScope<'_>>,
     sc: &'s Frame,
 ) -> Vec<(CellId, blaze_engine::ModBloom), &'s Frame> {
-    let mut out = Vec::with_capacity_in(blooms.len().saturating_mul(2), sc);
+    let mut out = Vec::with_capacity_in(blooms.len(), sc);
     for &(module, mask) in blooms {
         if mask == 0 {
             continue;
@@ -12325,15 +12592,8 @@ fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
         let Some(krate) = records.crate_of(module) else { continue };
         let Some(crate_key) = records.crate_key(krate) else { continue };
         let of = blaze_drive::key::crate_scope_name(&crate_key);
-        let bloom = blaze_engine::ModBloom(mask);
-        out.push((
-            CellId { of, cell: Cell(blaze_scope::names_cells::InterfaceCell::ModNames { module }.key()) },
-            bloom,
-        ));
-        out.push((
-            CellId { of, cell: Cell(blaze_scope::names_cells::InterfaceCell::ModExports { module }.key()) },
-            bloom,
-        ));
+        let cell = crate::engine_scope_reads::module_interface_cell(own_prefix, module);
+        out.push((CellId { of, cell }, blaze_engine::ModBloom(mask)));
     }
     out.sort_unstable_by_key(|&(cell, _)| cell);
     let mut write = 0usize;
@@ -12348,26 +12608,6 @@ fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
     }
     out.truncate(write);
     out
-}
-
-/// Sorts `blooms` strictly ascending by `(CellId, Name)` and coalesces duplicate `(cell, reader)`
-/// edges via bitwise OR so `ModBloom` filters are order-independent across worker completions and
-/// macro-slice merges (rule 25).
-fn union_reader_blooms<A: core::alloc::Allocator>(
-    blooms: &mut Vec<(CellId, Name, blaze_engine::ModBloom), A>,
-) {
-    blooms.sort_unstable_by_key(|&(cell, reader, _)| (cell, reader));
-    let mut write = 0usize;
-    for read in 0..blooms.len() {
-        let cur = blooms[read];
-        if write > 0 && blooms[write - 1].0 == cur.0 && blooms[write - 1].1 == cur.1 {
-            blooms[write - 1].2 = blaze_engine::ModBloom(blooms[write - 1].2.0 | cur.2.0);
-        } else {
-            blooms[write] = cur;
-            write += 1;
-        }
-    }
-    blooms.truncate(write);
 }
 
 /// Record-backed [`blaze_ladder::front2::locals::BodyScopes`] supplier over a crate's persisted
@@ -13639,30 +13879,29 @@ mod worker_frame_caps_tests {
         let sc = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch");
         let recorder = Recorder::new(RecorderOpts { alloc });
 
-        // Body 1 reads `A` in `Types`.
+        // Body 1 reads `A` in `Types` of its own crate -> emits exact 1x `ModNames`.
         recorder.binding(root_mod, Namespace::Types, "A");
         let body1_blooms = {
             let raw = recorder.mod_blooms();
-            collect_mod_blooms(&names, &raw, None, &sc)
+            collect_mod_blooms(&names, krate_key.prefix(), &raw, None, &sc)
         };
         let bit_a = blaze_engine::ModBloom(name_bloom_bits(Namespace::Types, "A"));
-        assert_eq!(body1_blooms.len(), 2);
+        assert_eq!(body1_blooms.len(), 1);
         assert!(body1_blooms.contains(&(mod_names_id, bit_a)));
-        assert!(body1_blooms.contains(&(mod_exports_id, bit_a)));
 
         // Reset between bodies prevents Body 1 bits from leaking into Body 2.
         recorder.clear_mod_blooms();
         assert!(recorder.mod_blooms().is_empty());
 
-        // Body 2 reads `f` in `Values`.
+        // Body 2 from a foreign crate reads `f` in `Values` -> emits exact 1x `ModExports`.
+        let foreign_prefix = [0xFF; 8];
         recorder.binding(root_mod, Namespace::Values, "f");
         let body2_blooms = {
             let raw = recorder.mod_blooms();
-            collect_mod_blooms(&names, &raw, None, &sc)
+            collect_mod_blooms(&names, foreign_prefix, &raw, None, &sc)
         };
         let bit_f = blaze_engine::ModBloom(name_bloom_bits(Namespace::Values, "f"));
-        assert_eq!(body2_blooms.len(), 2);
-        assert!(body2_blooms.contains(&(mod_names_id, bit_f)));
+        assert_eq!(body2_blooms.len(), 1);
         assert!(body2_blooms.contains(&(mod_exports_id, bit_f)));
 
         // `union_reader_blooms` is order-independent and preserves `ModBloom::ALL`.
@@ -13678,8 +13917,8 @@ mod worker_frame_caps_tests {
         let mut rev = Vec::new_in(alloc);
         rev.extend(fwd.iter().rev().copied());
 
-        union_reader_blooms(&mut fwd);
-        union_reader_blooms(&mut rev);
+        crate::engine_scope_reads::union_reader_blooms(&mut fwd);
+        crate::engine_scope_reads::union_reader_blooms(&mut rev);
         assert_eq!(fwd.as_slice(), rev.as_slice(), "union_reader_blooms must be order-independent");
         assert_eq!(fwd.len(), 3);
         let at_r1 = fwd.iter().find(|&&(c, r, _)| c == mod_names_id && r == r1).expect("r1 edge");
@@ -14267,12 +14506,348 @@ mod worker_frame_caps_tests {
         let mask_f = name_bloom_bits(Namespace::Types, "Option");
         let raw = [(frozen_mod, mask_f), (member_mod, mask_m)];
 
-        let collected = collect_mod_blooms(&records, &raw, Some(&frozen_scope), &sc);
+        let collected = collect_mod_blooms(&records, member_key.prefix(), &raw, Some(&frozen_scope), &sc);
         let member_scope = blaze_drive::key::crate_scope_name(&member_key);
         let want_names = CellId { of: member_scope, cell: Cell(InterfaceCell::ModNames { module: member_mod }.key()) };
-        let want_exports = CellId { of: member_scope, cell: Cell(InterfaceCell::ModExports { module: member_mod }.key()) };
-        assert_eq!(collected.len(), 2, "only workspace member blooms should be emitted");
+        assert_eq!(collected.len(), 1, "only own workspace member ModNames bloom should be emitted");
         assert!(collected.contains(&(want_names, blaze_engine::ModBloom(mask_m))));
-        assert!(collected.contains(&(want_exports, blaze_engine::ModBloom(mask_m))));
+    }
+
+    /// Recording 10,000 `TableRead::Impls` reads across 50 non-frozen workspace member crates
+    /// (200 distinct traits/buckets per crate) collapses via `ImplBucketWidener` at recording time
+    /// and in widening to exactly 50 `ImplBucket::WHOLE` cells (`200x` reduction) with strictly
+    /// bounded scratch memory, while preserving fine-grained cells below threshold and under
+    /// `fine_buckets = true` (`PLANT_FINE_BUCKETS`).
+    #[test]
+    fn non_frozen_workspace_ten_thousand_impl_reads_collapse_and_bound_scratch() {
+        const CRATES: usize = 50;
+        const BUCKETS_PER_CRATE: u32 = 200;
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "records frame reservation");
+        let Ok(frame) = frame_res else { return };
+        let scratch_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(scratch_res.is_ok(), "scratch frame reservation");
+        let Ok(scratch) = scratch_res else { return };
+        let erased = blaze_own::Erased::new(&scratch);
+        let w = erased.handle();
+
+        let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_workspace_10k_crate", &(i as u32).to_le_bytes()))
+        });
+        let names = ["member"; CRATES];
+        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
+        let load = StubLoad;
+        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let unused = Recorder::new(RecorderOpts { alloc });
+        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+
+        let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
+        let grains = ReadGrains::for_test_frozen(&[], graph, heap.shared());
+        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        assert!(frozen_scope.is_empty(), "all 50 workspace crates are non-frozen");
+        let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(0, w);
+        let own_tables = blaze_ladder::front2::buckets::impl_tables_name(keys[0]);
+        let widener = core::cell::RefCell::new(ImplBucketWidener::new(Some(own_tables), w));
+        let mut ids = ReadIds::new(tables, alloc);
+        let recorder = Recorder::new(RecorderOpts { alloc: w });
+
+        {
+            let keyer = BodyReadKeyer::new(&grains, &frozen_scope, &frozen_seen, false, &mut ids)
+                .with_impl_widener(&widener);
+
+            // Bulk-cache widen probe advertises exact active limits when `!fine_buckets`.
+            let probe = keyer.key(tables, TableRead::Impls { krate: [0; 16], bucket: ImplShelf::WIDEN_PROBE });
+            assert_eq!(
+                probe.ok().flatten().and_then(ImplShelf::decode_widen_limits),
+                Some((kind_to_u8(Kind::ImplBucket), FOREIGN_IMPL_WIDEN_THRESHOLD, OWN_IMPL_WIDEN_THRESHOLD)),
+            );
+
+            // 200 distinct impl buckets x 50 non-frozen workspace crates = 10,000 offers.
+            for seq in 0..BUCKETS_PER_CRATE {
+                let b = bucket16(seq);
+                for key in keys.iter() {
+                    let placed = record_with_keyer(&keyer, tables, &recorder, TableRead::Impls { krate: krate16(*key), bucket: b });
+                    assert!(matches!(placed, Ok(Some(cell)) if cell.kind == kind_to_u8(Kind::ImplBucket)));
+                }
+            }
+        }
+
+        let finished = recorder.finish_tallied();
+        assert!(finished.is_ok(), "recorder within bound");
+        let Ok((kept, tally)) = finished else { return };
+        assert_eq!(tally.offered, u64::try_from(CRATES).unwrap_or(0) * u64::from(BUCKETS_PER_CRATE));
+        let max_recorder_kept = (CRATES - 1) * (FOREIGN_IMPL_WIDEN_THRESHOLD as usize + 1) + (OWN_IMPL_WIDEN_THRESHOLD as usize + 1);
+        assert!(
+            kept.len() <= max_recorder_kept,
+            "recording-time widening must bound Recorder::reads to <= {max_recorder_kept}, got {}",
+            kept.len(),
+        );
+
+        // Place and widen kept reads (mirroring `run_stretch_with` + `widen`).
+        let mut final_widener = ImplBucketWidener::new(Some(own_tables), w);
+        for &key in kept.iter() {
+            let placed = EvalReadError::place(key, &mut ids, &records, &[], &frozen_scope, false);
+            assert!(matches!(placed, Ok(Some(_))));
+            if let Ok(Some(mut id)) = placed {
+                if widener.borrow().is_widened(id.of) {
+                    id.cell = WHOLE;
+                }
+                let _ = final_widener.observe(id.of, id.cell.0);
+            }
+        }
+        let mut wide = DistinctIds::new_in(w);
+        let mut mem = BodyMem::default();
+        final_widener.emit_into(&mut wide, &mut mem);
+
+        // 10,000 non-frozen impl reads collapse to 50 WHOLE cells (200x reduction).
+        assert_eq!(wide.len(), CRATES, "10,000 impl reads across {CRATES} crates must collapse to {CRATES} WHOLE cells");
+        for key in keys.iter() {
+            let expected = CellId { of: blaze_ladder::front2::buckets::impl_tables_name(*key), cell: WHOLE };
+            assert!(wide.contains(&expected), "missing WHOLE ImplBucket cell for crate {key:?}");
+        }
+        assert!(
+            scratch.used() < 256 * 1024,
+            "scratch memory must stay bounded (< 256 KiB) for 10,000 impl reads, used {} bytes",
+            scratch.used(),
+        );
+
+        // Below-threshold precision: <= FOREIGN_IMPL_WIDEN_THRESHOLD on a foreign crate and
+        // <= OWN_IMPL_WIDEN_THRESHOLD on own crate stay fine-grained (never widened to WHOLE).
+        let fine_widener = core::cell::RefCell::new(ImplBucketWidener::new(Some(own_tables), w));
+        let fine_rec = Recorder::new(RecorderOpts { alloc: w });
+        {
+            let keyer = BodyReadKeyer::new(&grains, &frozen_scope, &frozen_seen, false, &mut ids)
+                .with_impl_widener(&fine_widener);
+            for seq in 0..FOREIGN_IMPL_WIDEN_THRESHOLD {
+                let res = record_with_keyer(&keyer, tables, &fine_rec, TableRead::Impls { krate: krate16(keys[1]), bucket: bucket16(seq) });
+                assert!(matches!(res, Ok(Some(cell)) if cell.cell != WHOLE.0));
+            }
+            for seq in 0..20u32 {
+                let res = record_with_keyer(&keyer, tables, &fine_rec, TableRead::Impls { krate: krate16(keys[0]), bucket: bucket16(seq) });
+                assert!(matches!(res, Ok(Some(cell)) if cell.cell != WHOLE.0));
+            }
+        }
+        assert!(!fine_widener.borrow().is_widened(own_tables));
+        assert!(!fine_widener.borrow().is_widened(blaze_ladder::front2::buckets::impl_tables_name(keys[1])));
+
+        // `fine_buckets = true` (`PLANT_FINE_BUCKETS`) disables bulk widening probe and adaptive collapse.
+        let plant_keyer = BodyReadKeyer::new(&grains, &frozen_scope, &frozen_seen, true, &mut ids)
+            .with_impl_widener(&fine_widener);
+        let plant_probe = plant_keyer.key(tables, TableRead::Impls { krate: [0; 16], bucket: ImplShelf::WIDEN_PROBE });
+        assert_eq!(plant_probe.ok(), Some(None), "fine_buckets plant must disable bulk widen probe");
+    }
+
+    /// Rule 21 soundness + Rule 23 planted-bug control:
+    /// After collapsing 1,600 `TableRead::Impls` reads across 16 non-frozen workspace crates,
+    /// adding or modifying an impl in ANY crate (even for a bucket #99 dropped during recording)
+    /// moves that crate's `ImplBucket::WHOLE` digest and invalidates the body's row, while an
+    /// unrelated body stays valid.
+    ///
+    /// PLANTED CONTROL: skipping the `WHOLE` canonicalization after recording-time collapsing
+    /// leaves only the first `K+1` fine buckets (`b_0..b_2`) in the row, missing an impl added to
+    /// bucket `#99` — proving canonicalization to `WHOLE` is load-bearing.
+    #[test]
+    fn non_frozen_impl_widening_invalidates_on_any_crate_impl_change_with_planted_control() {
+        const CRATES: usize = 16;
+        const BUCKETS_PER_CRATE: u32 = 100;
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "records frame reservation");
+        let Ok(frame) = frame_res else { return };
+
+        let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_soundness_crate", &(i as u32).to_le_bytes()))
+        });
+        let table_names: [Name; CRATES] = core::array::from_fn(|i| blaze_ladder::front2::buckets::impl_tables_name(keys[i]));
+        let names = ["member"; CRATES];
+        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
+        let load = StubLoad;
+        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let unused = Recorder::new(RecorderOpts { alloc });
+        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+
+        let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
+        let grains = ReadGrains::for_test_frozen(&[], graph, heap.shared());
+        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+        let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(0, alloc);
+        let widener = core::cell::RefCell::new(ImplBucketWidener::new(Some(table_names[0]), alloc));
+        let mut ids = ReadIds::new(tables, alloc);
+        let recorder = Recorder::new(RecorderOpts { alloc });
+
+        {
+            let keyer = BodyReadKeyer::new(&grains, &frozen_scope, &frozen_seen, false, &mut ids)
+                .with_impl_widener(&widener);
+            for c in 0..CRATES {
+                for seq in 0..BUCKETS_PER_CRATE {
+                    let res = record_with_keyer(
+                        &keyer,
+                        tables,
+                        &recorder,
+                        TableRead::Impls { krate: krate16(keys[c]), bucket: bucket16(seq) },
+                    );
+                    assert!(res.is_ok());
+                }
+            }
+        }
+        let finished = recorder.finish();
+        assert!(finished.is_ok(), "recorder within bound");
+        let Ok(kept) = finished else { return };
+
+        // Build both: (a) real canonicalized row (widened to `WHOLE`), and (b) planted-bug row
+        // that omits `WHOLE` canonicalization after recording-time collapsing.
+        let mut final_widener = ImplBucketWidener::new(Some(table_names[0]), alloc);
+        let mut planted_row_ids: blaze_own::AVec<'_, CellId> = blaze_own::AVec::new_in(alloc);
+        for &key in kept.iter() {
+            let placed = EvalReadError::place(key, &mut ids, &records, &[], &frozen_scope, false);
+            assert!(matches!(placed, Ok(Some(_))));
+            if let Ok(Some(mut id)) = placed {
+                planted_row_ids.push(id);
+                if widener.borrow().is_widened(id.of) {
+                    id.cell = WHOLE;
+                }
+                let _ = final_widener.observe(id.of, id.cell.0);
+            }
+        }
+        let mut wide = DistinctIds::new_in(alloc);
+        let mut mem = BodyMem::default();
+        final_widener.emit_into(&mut wide, &mut mem);
+        assert_eq!(wide.len(), CRATES);
+
+        // Digest model: each crate `c` starts with empty tables (every bucket cell = `ABSENT`,
+        // `WHOLE` = `v1(c)`). Adding an impl in crate `edited` for bucket `#99` moves BOTH
+        // `bucket(#99)` (`ABSENT` -> `TRAIT_HELD`) AND `WHOLE` (`v1(edited)` -> `v2(edited)`).
+        let digest_of = |id: &CellId, edited: Option<usize>| -> ContentId {
+            let Some(c) = table_names.iter().position(|&of| of == id.of) else {
+                return ABSENT;
+            };
+            if id.cell == WHOLE {
+                let tag = if edited == Some(c) { b"v2" } else { b"v1" };
+                let mut input = [0u8; 6];
+                input[..4].copy_from_slice(&(c as u32).to_le_bytes());
+                input[4..6].copy_from_slice(tag);
+                ContentId::of("test impl tables whole", &input)
+            } else if edited == Some(c) && id.cell == Cell(bucket16(BUCKETS_PER_CRATE - 1)) {
+                blaze_ladder::front2::buckets::TRAIT_HELD
+            } else {
+                ABSENT
+            }
+        };
+
+        let mut real_row: blaze_own::AVec<'_, (CellId, ContentId)> = blaze_own::AVec::with_capacity_in(wide.len(), alloc);
+        for &id in wide.iter() {
+            real_row.push((id, digest_of(&id, None)));
+        }
+        let mut planted_row: blaze_own::AVec<'_, (CellId, ContentId)> = blaze_own::AVec::with_capacity_in(planted_row_ids.len(), alloc);
+        for &id in planted_row_ids.iter() {
+            planted_row.push((id, digest_of(&id, None)));
+        }
+
+        // Real soundness check: adding an impl to bucket #99 of ANY crate invalidates `real_row`.
+        for edited in 0..CRATES {
+            let invalidated = real_row.iter().any(|&(id, saw)| digest_of(&id, Some(edited)) != saw);
+            assert!(invalidated, "Rule 21: adding an impl in crate {edited} bucket #99 must invalidate widened row");
+        }
+        // Unrelated body that only read crate 0 stays valid when crate 5 is edited.
+        let own_only = (CellId { of: table_names[0], cell: WHOLE }, digest_of(&CellId { of: table_names[0], cell: WHOLE }, None));
+        assert_eq!(digest_of(&own_only.0, Some(5)), own_only.1, "body not reading crate 5 must stay valid");
+
+        // Planted-bug control: without `WHOLE` canonicalization, bucket #99 was dropped during
+        // recording so adding an impl in foreign crate 1 bucket #99 is silently missed!
+        let planted_invalidated = planted_row.iter().any(|&(id, saw)| digest_of(&id, Some(1)) != saw);
+        assert!(
+            !planted_invalidated,
+            "PLANTED CONTROL: omitting WHOLE canonicalization must miss bucket #99 in crate 1",
+        );
+    }
+
+    /// Rule 25 determinism: `ImplBucketWidener` produces the exact same sorted `CellId` set
+    /// regardless of the order in which `TableRead::Impls` reads arrive.
+    #[test]
+    fn non_frozen_impl_widening_is_order_independent() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame_res = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other);
+        assert!(frame_res.is_ok(), "records frame reservation");
+        let Ok(frame) = frame_res else { return };
+
+        let keys: [blaze_id::CrateItemKey; 4] = core::array::from_fn(|i| {
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_order_crate", &(i as u32).to_le_bytes()))
+        });
+        let own_tables = blaze_ladder::front2::buckets::impl_tables_name(keys[0]);
+        let names = ["own", "dep_fine", "dep_wide", "dep_whole"];
+        let log = blaze_ladder::front2::source::Log::new(&names, alloc);
+        let load = StubLoad;
+        let records = blaze_ladder::front2::source::Records::new(&keys, &load, &log, &frame, alloc);
+        let unused = Recorder::new(RecorderOpts { alloc });
+        let tables = Tables::new(TablesOpts { records: &records, impls: None, lang_crates: &[], reads: &unused });
+        let graph = CellId { of: Name::unit_graph(), cell: WHOLE };
+        let grains = ReadGrains::for_test_frozen(&[], graph, heap.shared());
+        let frozen_scope = FrozenScope::new(&records, &grains, &[], alloc);
+
+        let mut tape: blaze_own::AVec<'_, TableRead> = blaze_own::AVec::new_in(alloc);
+        // Own crate: 5 fine buckets (<= OWN_IMPL_WIDEN_THRESHOLD)
+        for seq in 0..5u32 {
+            tape.push(TableRead::Impls { krate: krate16(keys[0]), bucket: bucket16(seq) });
+        }
+        // dep_fine: 2 fine buckets (<= FOREIGN_IMPL_WIDEN_THRESHOLD)
+        for seq in 0..2u32 {
+            tape.push(TableRead::Impls { krate: krate16(keys[1]), bucket: bucket16(seq) });
+        }
+        // dep_wide: 10 buckets (> FOREIGN_IMPL_WIDEN_THRESHOLD -> WHOLE)
+        for seq in 0..10u32 {
+            tape.push(TableRead::Impls { krate: krate16(keys[2]), bucket: bucket16(seq) });
+        }
+        // dep_whole: explicit WHOLE_BUCKET + 1 fine bucket -> WHOLE
+        tape.push(TableRead::Impls { krate: krate16(keys[3]), bucket: bucket16(42) });
+        tape.push(TableRead::Impls { krate: krate16(keys[3]), bucket: ImplShelf::WHOLE_BUCKET });
+
+        let run_order = |reversed: bool| -> blaze_own::AVec<'_, CellId> {
+            let mut ids = ReadIds::new(tables, alloc);
+            let frozen_seen = crate::engine_scope_reads::FrozenCrateBitset::new(0, alloc);
+            let widener = core::cell::RefCell::new(ImplBucketWidener::new(Some(own_tables), alloc));
+            let rec = Recorder::new(RecorderOpts { alloc });
+            {
+                let keyer = BodyReadKeyer::new(&grains, &frozen_scope, &frozen_seen, false, &mut ids)
+                    .with_impl_widener(&widener);
+                if reversed {
+                    for &read in tape.iter().rev() {
+                        assert!(record_with_keyer(&keyer, tables, &rec, read).is_ok());
+                    }
+                } else {
+                    for &read in tape.iter() {
+                        assert!(record_with_keyer(&keyer, tables, &rec, read).is_ok());
+                    }
+                }
+            }
+            let finished = rec.finish();
+            assert!(finished.is_ok(), "recorder within bound");
+            let Ok(kept) = finished else { return blaze_own::AVec::new_in(alloc) };
+            let mut final_widener = ImplBucketWidener::new(Some(own_tables), alloc);
+            for &key in kept.iter() {
+                if let Ok(Some(mut id)) = EvalReadError::place(key, &mut ids, &records, &[], &frozen_scope, false) {
+                    if widener.borrow().is_widened(id.of) {
+                        id.cell = WHOLE;
+                    }
+                    let _ = final_widener.observe(id.of, id.cell.0);
+                }
+            }
+            let mut wide = DistinctIds::new_in(alloc);
+            let mut mem = BodyMem::default();
+            final_widener.emit_into(&mut wide, &mut mem);
+            let mut out: blaze_own::AVec<'_, CellId> = blaze_own::AVec::with_capacity_in(wide.len(), alloc);
+            out.extend(wide.into_iter());
+            out.sort_unstable();
+            out
+        };
+
+        let fwd = run_order(false);
+        let rev = run_order(true);
+        assert_eq!(fwd.as_slice(), rev.as_slice(), "Rule 25: widened CellId set must be order-independent");
+        assert_eq!(fwd.len(), 5 + 2 + 1 + 1, "5 own + 2 dep_fine + 1 dep_wide(WHOLE) + 1 dep_whole(WHOLE)");
     }
 }

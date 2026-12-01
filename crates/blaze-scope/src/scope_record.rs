@@ -84,7 +84,10 @@ pub(crate) const MAGIC: [u8; 4] = *b"BZCS";
 // 11: D189 persists each macro row's `MacroEffect` (`0..=3`: bit 0 = `emits_surface`, bit 1 =
 // `binds_at_top`) in byte 93 of `MACRO_ROW` (zero row growth); a version-10 record is refused
 // (`NotThisRecord`).
-pub(crate) const VERSION: u32 = 11;
+// 12: Goldilocks 3-grain widens `MODULE_ROW` from 48 to 64 bytes to store each module's canonical
+// 128-bit `export_bloom: u128` at bytes `48..64`, verified in `check()`, for O(1) zero-fault
+// `DepRecord::may_export` / `module_export_bloom`; a version-11 record is refused (`NotThisRecord`).
+pub(crate) const VERSION: u32 = 12;
 pub(crate) const ALIGN: usize = 16;
 /// The errored flag of an error crate's record (crate_scope.rs `error_record`); 0 in any other.
 pub(crate) const ERRORED: u8 = 1;
@@ -99,7 +102,7 @@ const HAS_PROC_AT: usize = 73;
 const PROC_AT: usize = 76;
 const NAME_AT: usize = 108;
 const SECTIONS_AT: usize = 116;
-const MODULE_ROW: usize = 48;
+const MODULE_ROW: usize = 64;
 const ENUM_ROW: usize = 40;
 const VARIANT_ROW: usize = VARIANT_ROW_WIDTH;
 const MACRO_ROW: usize = 128;
@@ -185,6 +188,26 @@ fn put(strings: &mut RecordBytes<'_>, s: &str) -> Result<(u32, u32), BuildError>
     Ok((at, len))
 }
 
+/// Computes the canonical 128-bit export Bloom mask for `module`'s encoded `ModuleScope` bytes,
+/// copying into `scratch` if `scope` is not 16-byte aligned.
+fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut AVec<'_, u128>) -> u128 {
+    let view = if scope.as_ptr().align_offset(ALIGN) == 0 {
+        ScopeView::read(scope)
+    } else {
+        let words = scope.len().div_ceil(16);
+        scratch.clear();
+        scratch.resize(words, 0u128);
+        // SAFETY: `scratch` holds `words * 16 >= scope.len()` initialized bytes aligned to 16.
+        let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), words * 16) };
+        buf[..scope.len()].copy_from_slice(scope);
+        ScopeView::read(&buf[..scope.len()])
+    };
+    match view {
+        Ok(v) => crate::names_cells::mod_export_bloom(&v, module),
+        Err(_) => u128::MAX,
+    }
+}
+
 /// The indices `0..n` in increasing order of `key`; two equal keys are [`BuildError::Twice`].
 fn order<'b>(n: usize, key: impl Fn(usize) -> ItemKey, table: &'static str, alloc: Alloc<'b>) -> Result<AVec<'b, usize>, BuildError> {
     let mut order = AVec::from_iter_in(0..n, alloc);
@@ -215,6 +238,7 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
     let mut module_rows = RecordBytes::with_capacity_in(modules.len() * MODULE_ROW, alloc);
     let mut chain_keys = RecordBytes::new_in(alloc);
     let mut blob = RecordBytes::new_in(alloc);
+    let mut align_scratch: AVec<'b, u128> = AVec::new_in(alloc);
     let mut chains = 0usize;
     for &i in modules.iter() {
         let m = &parts.modules[i];
@@ -237,6 +261,8 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
                 module_rows.extend_from_slice(&0u32.to_le_bytes());
             }
         }
+        let export_bloom = scope_export_bloom(m.key, m.scope, &mut align_scratch);
+        module_rows.extend_from_slice(&export_bloom.to_le_bytes());
     }
 
     let mut enum_rows = RecordBytes::with_capacity_in(enums.len() * ENUM_ROW, alloc);
@@ -531,6 +557,13 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
         }
         if holds == Holds::Exports && (view.textual().next().is_some() || view.marks().next().is_some()) {
             return Err(RecordRead::NotExports { module });
+        }
+        let mut bloom_bytes = [0u8; 16];
+        bloom_bytes.copy_from_slice(&bytes[row + 48..row + 64]);
+        let stored_bloom = u128::from_le_bytes(bloom_bytes);
+        let want_bloom = crate::names_cells::mod_export_bloom(&view, module);
+        if stored_bloom != want_bloom {
+            return Err(RecordRead::BadByte { at: row + 48, what: "module export bloom" });
         }
         let (first, n) = (le32(bytes, row + 40), le32(bytes, row + 44) as usize);
         if first == NONE {
@@ -913,6 +946,26 @@ impl<'a> DepRecord<'a> {
         self.view(module, true).map(ExportsScope)
     }
 
+    /// Reads the canonical 128-bit export Bloom mask for `module` directly from its fixed-width
+    /// `MODULE_ROW` in O(log M) without faulting the `BLOB` section (`None` if `module` is absent).
+    pub fn module_export_bloom(&self, module: ItemKey) -> Option<u128> {
+        let row = self.row(MODULES, module)?;
+        let slice = self.bytes.get(row + 48..row + 64)?;
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(slice);
+        Some(u128::from_le_bytes(raw))
+    }
+
+    /// O(log M) zero-fault negative filter: returns `false` when `module` is absent or definitely
+    /// exports no `(ns, name)` binding/macro (zero false negatives; modules with exported globs or
+    /// refused macro calls store `u128::MAX` and always return `true`).
+    pub fn may_export(&self, module: ItemKey, ns: Namespace, name: &str) -> bool {
+        let Some(bloom) = self.module_export_bloom(module) else {
+            return false;
+        };
+        crate::names_cells::bloom_may_contain(bloom, ns, name)
+    }
+
     /// The module's chain up to the crate's root, itself first: a slice of the bytes.
     pub fn chain(&self, module: ItemKey) -> Option<&'a [ItemKey]> {
         let bytes: &'a [u8] = self.bytes;
@@ -1169,5 +1222,140 @@ impl<'a> Reaches<'a> {
             Reaches::Keys(k) => k[i],
             Reaches::Words(w) => CrateItemKey(ContentId(w[i])),
         })
+    }
+}
+
+#[cfg(test)]
+mod bzcs_v12_export_bloom_tests {
+    use super::*;
+    use blaze_own::testing::{TestArena, TestArenaOpts};
+    use blaze_sim::{Broke, Config};
+    use blaze_surface::{BindingState, Def, DefKind, GlobEdge, Origin, ScopeEntry, Visibility};
+
+    fn key(tag: &str) -> ItemKey {
+        ItemKey(ContentId::of("bzcs v12 bloom test", tag.as_bytes()))
+    }
+
+    #[test]
+    fn export_bloom_zero_false_negatives_and_checked_canonical() {
+        const NAMES: [&str; 12] = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"];
+        const NSS: [Namespace; 3] = [Namespace::Types, Namespace::Values, Namespace::Macros];
+
+        let heap = blaze_own::testing::heap();
+        blaze_sim::check(Config::cases(200), |tape| {
+            let alloc = heap.alloc();
+            let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+            let bump = arena.arena().bump();
+            let krate = CrateItemKey(ContentId::of("bzcs v12 krate", &[tape.range(0..256, "k") as u8]));
+            let root = key("root");
+            let sub = key("sub");
+
+            let mut sb_root = ScopeBuilder::new_in(root, alloc);
+            let count = tape.index(8, "n_bindings");
+            let mut exported: AVec<'_, (Namespace, &str)> = AVec::new_in(alloc);
+            for i in 0..count {
+                let ns = NSS[tape.index(NSS.len(), "ns")];
+                let name = NAMES[tape.index(NAMES.len(), "name")];
+                let is_pub = tape.bool("pub");
+                let vis = if is_pub { Visibility::Public } else { Visibility::Restricted(root) };
+                let def = Def { key: key(NAMES[(i + 1) % NAMES.len()]), kind: DefKind::Other };
+                if !sb_root.bindings.iter().any(|e| e.ns == ns && e.name == name) {
+                    sb_root.bindings.push(ScopeEntry {
+                        ns,
+                        name,
+                        binding: Binding { def, vis, origin: Origin::Declared, expansion: 0, state: BindingState::Determined },
+                    });
+                    if is_pub {
+                        exported.push((ns, name));
+                    }
+                }
+            }
+            sb_root.bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
+            let has_glob = tape.bool("glob");
+            if has_glob {
+                sb_root.globs.push(GlobEdge { source: Def::module(sub), vis: Visibility::Public, expansion: 0 });
+            }
+            let root_scope = sb_root.write(alloc).map_err(|e| Broke::Oracle(std::format!("write scope: {e:?}")))?;
+            let sub_scope = ScopeBuilder::<&str>::new_in(sub, alloc).write(alloc).map_err(|e| Broke::Oracle(std::format!("write sub: {e:?}")))?;
+            let mods = [
+                Module { key: root, scope: &root_scope, chain: None },
+                Module { key: sub, scope: &sub_scope, chain: Some(&[sub, root]) },
+            ];
+            let parts = Parts {
+                key: krate,
+                root,
+                edition: Edition::E2024,
+                proc_key: None,
+                errored: false,
+                name: "demo",
+                reaches: &[],
+                modules: &mods,
+                enums: &[],
+                macros: &[],
+                macro_effects: None,
+            };
+            let raw = write(&parts, alloc).map_err(|e| Broke::Oracle(std::format!("write bzcs: {e:?}")))?;
+            let aligned_bytes = crate::resolve::aligned(&raw, bump);
+            let verified = Verified::check(aligned_bytes).map_err(|e| Broke::Oracle(std::format!("check: {e:?}")))?;
+            let dep = DepRecord::open(verified);
+
+            // Zero false negatives for every exported binding.
+            for &(ns, name) in exported.iter() {
+                if !dep.may_export(root, ns, name) {
+                    return Err(Broke::Oracle(std::format!("false negative for ({ns:?}, {name})")));
+                }
+            }
+            // Public glob forces u128::MAX.
+            if has_glob && dep.module_export_bloom(root) != Some(u128::MAX) {
+                return Err(Broke::Oracle(std::string::String::from("exported glob must store u128::MAX bloom")));
+            }
+            // Empty submodule exports nothing and absent module returns false.
+            if dep.module_export_bloom(sub) != Some(0) {
+                return Err(Broke::Oracle(std::string::String::from("empty module must store 0 bloom")));
+            }
+            if dep.may_export(key("absent"), Namespace::Types, "alpha") {
+                return Err(Broke::Oracle(std::string::String::from("absent module must return false")));
+            }
+            Ok(())
+        });
+
+        // Corrupted `export_bloom` bytes must be refused by `Verified::check`.
+        let alloc = heap.alloc();
+        let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+        let bump = arena.arena().bump();
+        let krate = CrateItemKey(ContentId([0x55; 32]));
+        let root = key("corrupt_root");
+        let mut sb = ScopeBuilder::new_in(root, alloc);
+        sb.bindings.push(ScopeEntry {
+            ns: Namespace::Values,
+            name: "pub_fn",
+            binding: Binding {
+                def: Def { key: key("d"), kind: DefKind::Other },
+                vis: Visibility::Public,
+                origin: Origin::Declared,
+                expansion: 0,
+                state: BindingState::Determined,
+            },
+        });
+        let scope = sb.write(alloc).expect("write scope");
+        let mods = [Module { key: root, scope: &scope, chain: None }];
+        let parts = Parts {
+            key: krate,
+            root,
+            edition: Edition::E2024,
+            proc_key: None,
+            errored: false,
+            name: "corrupt",
+            reaches: &[],
+            modules: &mods,
+            enums: &[],
+            macros: &[],
+            macro_effects: None,
+        };
+        let mut raw = write(&parts, alloc).expect("write bzcs");
+        let mod_at = le32(&raw, field_of(MODULES) + 4) as usize;
+        raw[mod_at + 48] ^= 0xFF;
+        let aligned_corrupt = crate::resolve::aligned(&raw, bump);
+        assert!(matches!(Verified::check(aligned_corrupt), Err(RecordRead::BadByte { what: "module export bloom", .. })));
     }
 }

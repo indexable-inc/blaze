@@ -93,7 +93,7 @@ impl<'a, K, V> FrameSortedMap<'a, K, V> {
     }
 
     pub fn pop_first(&mut self) -> Option<(K, V)> {
-        if self.entries.is_empty() { None } else { Some(self.entries.remove(0)) }
+        if self.entries.is_empty() { None } else { Some(self.entries.remove_shift(0)) }
     }
 
     pub fn clear(&mut self) {
@@ -166,7 +166,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
     fn put(&mut self, arena: &Arena<'a>, at: usize, entry: (K, V)) -> Result<(), Refused<(K, V)>> {
         #[cfg(test)]
         let at = if crate::plant::on(crate::plant::Plant::FrameSortedInsertAppends) { self.entries.len() } else { at };
-        self.entries.try_insert(arena, at, entry)
+        self.entries.try_insert_shift(arena, at, entry)
     }
 
     /// [`FrameSortedMap::insert`], the key and value given back with why when the map must
@@ -262,7 +262,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(self.entries.remove(at))
+        Some(self.entries.remove_shift(at))
     }
 
     /// The entries with keys in `range`, in key order: two searches, then a slice walk.
@@ -379,7 +379,7 @@ impl<'m, 'a, K, V> OccupiedFrameSortedEntry<'m, 'a, K, V> {
     }
 
     pub fn remove_entry(self) -> (K, V) {
-        self.map.entries.remove(self.at)
+        self.map.entries.remove_shift(self.at)
     }
 
     pub fn remove(self) -> V {
@@ -504,7 +504,7 @@ impl<'a, T: Ord> FrameSortedSet<'a, T> {
     pub fn try_insert(&mut self, arena: &Arena<'a>, value: T) -> Result<bool, Refused<T>> {
         match self.find(&value) {
             Ok(_) => Ok(false),
-            Err(at) => self.values.try_insert(arena, at, value).map(|()| true),
+            Err(at) => self.values.try_insert_shift(arena, at, value).map(|()| true),
         }
     }
 
@@ -531,7 +531,7 @@ impl<'a, T: Ord> FrameSortedSet<'a, T> {
         T: Borrow<Q>,
     {
         let at = self.find(value).ok()?;
-        Some(self.values.remove(at))
+        Some(self.values.remove_shift(at))
     }
 }
 

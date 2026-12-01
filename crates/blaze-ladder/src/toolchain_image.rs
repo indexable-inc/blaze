@@ -31,10 +31,9 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_ids::ContentId;
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{AllocFailure, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 use blaze_typeck::ItemKey;
 
 /// Magic header identifying a `BZTI01` zero-copy toolchain image.
@@ -266,7 +265,7 @@ impl<'id> ToolchainImageBuilder<'id> {
         // Build deterministic sorted permutation of staged entries without mutating `self`.
         let order_vec: UnmanagedVec<'id, u32> = UnmanagedVec::try_with_capacity_in(alloc, count_usize)
             .map_err(ToolchainImageError::Alloc)?;
-        let mut order = DropGuard::new(order_vec, |v| v.free(alloc));
+        let mut order = LinearGuard::new(order_vec, |v| v.free(alloc));
         for idx in 0..entry_count {
             order
                 .try_push(alloc, idx)
@@ -319,7 +318,7 @@ impl<'id> ToolchainImageBuilder<'id> {
 
         let out_vec = UnmanagedVec::try_with_capacity_in(alloc, total_len)
             .map_err(ToolchainImageError::Alloc)?;
-        let mut out = DropGuard::new(out_vec, |v| v.free(alloc));
+        let mut out = LinearGuard::new(out_vec, |v| v.free(alloc));
 
         // 1. Header (32 bytes, 8-byte aligned).
         out.try_extend_from_slice(alloc, &TOOLCHAIN_IMAGE_MAGIC)
@@ -399,7 +398,7 @@ impl<'id> ToolchainImageBuilder<'id> {
         out.try_extend_from_slice(alloc, &checksum.0)
             .map_err(ToolchainImageError::Alloc)?;
 
-        Ok(DropGuard::dismiss(out))
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Releases all backing buffers using `alloc`.
@@ -407,7 +406,7 @@ impl<'id> ToolchainImageBuilder<'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let Self { entries, payloads } = self;
-        let _guard = DropGuard::new(payloads, |p| p.free(alloc));
+        let _guard = LinearGuard::new(payloads, |p| p.free(alloc));
         entries.free(alloc);
     }
 }

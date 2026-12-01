@@ -161,8 +161,12 @@ pub(in crate::posix::io) mod sys_time {
 
     unsafe extern "C" {
         /// time.h: `int nanosleep(const struct timespec *rqtp, struct timespec *rmtp)`.
+        #[blaze::noalloc(trusted = "POSIX nanosleep C syscall")]
+        #[blaze::nopanic(trusted = "POSIX nanosleep C syscall")]
         pub(in crate::posix::io) fn nanosleep(span: *const Timespec, left: *mut Timespec) -> c_int;
         /// time.h: `struct tm *localtime_r(const time_t *clock, struct tm *result)`.
+        #[blaze::noalloc(trusted = "POSIX localtime_r C call")]
+        #[blaze::nopanic(trusted = "POSIX localtime_r C call")]
         pub(in crate::posix::io) fn localtime_r(at: *const i64, into: *mut super::Tm) -> *mut super::Tm;
     }
 }

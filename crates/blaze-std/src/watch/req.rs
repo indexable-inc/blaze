@@ -157,6 +157,12 @@ impl<'io, 'a> WatchDirReq<'io, 'a> {
             _brand: PhantomData,
         }
     }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_parts(self) -> (&'a str, bool) {
+        (self.dir, self.recursive)
+    }
 }
 
 impl<'io, 'a> Request for WatchDirReq<'io, 'a> {
@@ -187,6 +193,12 @@ impl<'io> NextChangeReq<'io> {
     #[inline]
     pub const fn generation(&self) -> NonZeroU32 {
         self.generation
+    }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_parts(self) -> (u32, NonZeroU32) {
+        (self.slot, self.generation)
     }
 }
 
@@ -380,7 +392,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
     }
 
     fn handle_watch_dir(&mut self, req: WatchDirReq<'io, '_>) -> Result<WatchHandle<'io>, WatchError> {
-        let WatchDirReq { dir, recursive, _brand: _ } = req;
+        let (dir, recursive) = req.into_parts();
         if dir.is_empty() {
             return Err(WatchError::InvalidDir);
         }
@@ -418,7 +430,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
         &mut self,
         req: NextChangeReq<'io>,
     ) -> Result<Option<WatchChange>, WatchError> {
-        let NextChangeReq { slot, generation, _brand: _ } = req;
+        let (slot, generation) = req.into_parts();
         let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(WatchError::StaleHandle { slot, generation });
         };

@@ -4546,36 +4546,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             // inside the body but no slot in the external C signature column: give each of its
             // lifetime positions a fresh placeholder unrelated to `'static` or other parameters.
             if c_variadic && i == sig_inputs {
-                let p = match usize::try_from(i).ok().and_then(|idx| self.body.params.get(idx)) {
-                    Some(&p) => p,
-                    None => return self.refuse(Form::Malformed, root),
-                };
-                let pat_ty = match self.ck.pat_ty.get(p.ix()) {
-                    Some(&t) => t,
-                    None => return self.refuse_pat(Form::Malformed, p),
-                };
-                let t = TyD::of(pat_ty);
-                let l = Local(1 + i);
-                let n = self.npos_d(t, root)?;
-                let start = match u32::try_from(self.origs.len()) {
-                    Ok(s) => s,
-                    Err(_) => return self.refuse(Form::Bound, root),
-                };
-                let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
-                if n > 0 {
-                    self.origin_live_mask(t, &mut live_mask, root)?;
-                }
-                for k in 0..n {
-                    let o = self.hidden_placeholder();
-                    match usize::try_from(k).ok().and_then(|ki| live_mask.get(ki)).copied().unwrap_or(OriginLive::Full) {
-                        OriginLive::Full => self.b.mentions(l.0, o),
-                        OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
-                        OriginLive::None => {}
-                    }
-                    self.origs.push(o);
-                }
-                self.set_local(l, t, start, n);
-                self.vars.push(l);
+                self.signature_c_variadic_param(i, root)?;
                 continue;
             }
             let Some(regions) = (if is_out { sig.output() } else { sig.input(i) }) else {
@@ -4660,7 +4631,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if !self.lay_over_rpit(inner_declared, t.ty, rest_r, &mut laid, None, root)? {
                     return self.refuse(unaligned(SigSite::Unlaid { input }), root);
                 }
-                laid.insert(0, Some(first_r));
+                laid.push(Some(first_r));
+                laid.as_mut_slice().rotate_right(1);
                 if u32::try_from(laid.len()) != Ok(n) {
                     return self.refuse(unaligned(SigSite::Count { input }), root);
                 }
@@ -4669,105 +4641,176 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             } else if laid.len() != n as usize {
                 return self.refuse(unaligned(SigSite::Count { input }), root);
             }
-            let start = self.origs.len() as u32;
-            // The return value's slots an opaque output relates (each into its region below):
-            // its outlives components, never a `dyn`'s predicate slots, which hold the object's
-            // own `for<..>` regions (a rigid `dyn_bound_placeholders` entry once the body calls
-            // through it or hands it to a generic callee). Rust's hidden-type check reads the
-            // type's FREE regions; a region its binder binds is none. Before, every slot was
-            // related: `fn granted<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator
-            // + 's { self.inputs.iter().filter(move |i| i.granted(on)) }` (blaze-manifest
-            // native.rs) was "a lifetime must outlive another" at the body: the captured `on`'s
-            // predicate placeholder into the opaque's region. KNOWN LOOSENESS (diagnostic only,
-            // not soundness: `dyn Tr<'r> + 'o: 'x` iff `'o: 'x`): a NAMED region in a dyn's
-            // predicate that the opaque does not capture (`use<..>`) is not reported (E0700).
-            let mut free: Vec<bool, A> = Vec::new_in(self.alloc);
-            if rpit_opaque || !rpit_laid.slots.is_empty() {
-                let walked = self.outlives_slots(t.ty, n, false, &mut free, root)?;
-                if walked != n {
-                    return self.refuse(unaligned(SigSite::Count { input }), root);
-                }
-            }
-            if rpit_opaque {
-                let out_o = self.future_region(regions);
-                for k in 0..n {
-                    if free.get(k as usize).copied() == Some(true) {
-                        self.rpit_outs.push((k, out_o));
-                    }
-                }
-            }
-            let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
-            for &(cap_start, cap_len) in rpit_laid.groups.iter() {
-                let lo = usize::try_from(cap_start).unwrap_or(usize::MAX);
-                let hi = lo.saturating_add(usize::try_from(cap_len).unwrap_or(0));
-                let caps = rpit_laid.caps.get(lo..hi).unwrap_or(&[]);
-                rpit_group_origins.push(self.future_region(caps));
-            }
-            let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
-            if n > 0 && !async_body {
-                self.origin_live_mask(t, &mut live_mask, root)?;
-            }
-            for k in 0..n as usize {
-                let o = if async_body {
-                    self.future_region(regions)
-                } else if rpit_future || rpit_opaque {
-                    // The concrete future's or RPIT opaque's positions: distinct existentials,
-                    // never one shared placeholder (that would relate independent captures or
-                    // conflict with invariant positions like `&'static` in a closure). For
-                    // `rpit_opaque`, each return constrains every position one-way into
-                    // `self.rpit_outs` (`future_region(regions)`).
-                    self.b.origin(false)
-                } else if let Ok(k32) = u32::try_from(k)
-                    && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
-                    && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
-                {
-                    // A slot under a nested opaque: related into its group's region when it
-                    // is an outlives component (`free`, above), as the whole opaque's are.
-                    if free.get(k).copied() == Some(true) {
-                        self.rpit_outs.push((k32, out_o));
-                    }
-                    self.b.origin(false)
-                } else {
-                    match laid.get(k) {
-                        Some(&Some(r)) => self.universal(r),
-                        // An opaque type's or a projection's one position (`lay_positions`).
-                        Some(&None) => self.hidden_placeholder(),
-                        None => return self.refuse(Form::Malformed, root),
-                    }
-                };
-                match live_mask.get(k).copied().unwrap_or(OriginLive::Full) {
-                    OriginLive::Full => self.b.mentions(l.0, o),
-                    OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
-                    OriginLive::None => {}
-                }
-                self.origs.push(o);
-            }
+            let start = self.signature_bind_origins(
+                l,
+                t,
+                n,
+                regions,
+                &laid,
+                &rpit_laid,
+                async_body,
+                rpit_future,
+                rpit_opaque,
+                input,
+                root,
+            )?;
             self.set_local(l, t, start, n);
             if !is_out {
                 self.vars.push(l);
             }
             self.sig_param_bounds(t, start, root)?;
             self.ref_ranges(t, root, &mut ranges)?;
-            for j in 0..ranges.len() {
-                let Some(&(at, inner)) = ranges.get(j) else {
-                    return self.refuse(Form::Malformed, root);
-                };
-                let Some(&outer) = self.origs.get((start + at) as usize) else {
-                    return self.refuse(Form::Malformed, root);
-                };
-                for k in 1..=inner {
-                    let Some(&o) = self.origs.get((start + at + k) as usize) else {
-                        return self.refuse(Form::Malformed, root);
-                    };
-                    if o != outer && self.plant != Plant::NoKnown {
-                        self.b.known(o, outer);
-                    }
-                }
-            }
+            self.signature_record_ref_ranges(start, &ranges, root)?;
         }
         // The declared outlives clauses (`'a: 'b` and concrete structural `T: 'r` components).
         self.load_declared_bounds(sig, root)?;
         self.stats.sig_read = true;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn signature_c_variadic_param(&mut self, i: u32, root: ExprId) -> Result<(), Refusal> {
+        let p = match usize::try_from(i).ok().and_then(|idx| self.body.params.get(idx)) {
+            Some(&p) => p,
+            None => return self.refuse(Form::Malformed, root),
+        };
+        let pat_ty = match self.ck.pat_ty.get(p.ix()) {
+            Some(&t) => t,
+            None => return self.refuse_pat(Form::Malformed, p),
+        };
+        let t = TyD::of(pat_ty);
+        let l = Local(1 + i);
+        let n = self.npos_d(t, root)?;
+        let start = match u32::try_from(self.origs.len()) {
+            Ok(s) => s,
+            Err(_) => return self.refuse(Form::Bound, root),
+        };
+        let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
+        if n > 0 {
+            self.origin_live_mask(t, &mut live_mask, root)?;
+        }
+        for k in 0..n {
+            let o = self.hidden_placeholder();
+            match usize::try_from(k).ok().and_then(|ki| live_mask.get(ki)).copied().unwrap_or(OriginLive::Full) {
+                OriginLive::Full => self.b.mentions(l.0, o),
+                OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
+                OriginLive::None => {}
+            }
+            self.origs.push(o);
+        }
+        self.set_local(l, t, start, n);
+        self.vars.push(l);
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, reason = "extracted per-parameter origin binding from signature")]
+    fn signature_bind_origins(
+        &mut self,
+        l: Local,
+        t: TyD,
+        n: u32,
+        regions: &[Region],
+        laid: &[Option<Region>],
+        rpit_laid: &grain::RpitLaid<A>,
+        async_body: bool,
+        rpit_future: bool,
+        rpit_opaque: bool,
+        input: Option<u32>,
+        root: ExprId,
+    ) -> Result<u32, Refusal> {
+        let start = self.origs.len() as u32;
+        let unaligned = |site| Form::SigPositionsUnaligned { positions: n as usize, regions: regions.len(), site };
+        // The return value's slots an opaque output relates (each into its region below):
+        // its outlives components, never a `dyn`'s predicate slots, which hold the object's
+        // own `for<..>` regions (a rigid `dyn_bound_placeholders` entry once the body calls
+        // through it or hands it to a generic callee). Rust's hidden-type check reads the
+        // type's FREE regions; a region its binder binds is none. Before, every slot was
+        // related: `fn granted<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator
+        // + 's { self.inputs.iter().filter(move |i| i.granted(on)) }` (blaze-manifest
+        // native.rs) was "a lifetime must outlive another" at the body: the captured `on`'s
+        // predicate placeholder into the opaque's region. KNOWN LOOSENESS (diagnostic only,
+        // not soundness: `dyn Tr<'r> + 'o: 'x` iff `'o: 'x`): a NAMED region in a dyn's
+        // predicate that the opaque does not capture (`use<..>`) is not reported (E0700).
+        let mut free: Vec<bool, A> = Vec::new_in(self.alloc);
+        if rpit_opaque || !rpit_laid.slots.is_empty() {
+            let walked = self.outlives_slots(t.ty, n, false, &mut free, root)?;
+            if walked != n {
+                return self.refuse(unaligned(SigSite::Count { input }), root);
+            }
+        }
+        if rpit_opaque {
+            let out_o = self.future_region(regions);
+            for k in 0..n {
+                if free.get(k as usize).copied() == Some(true) {
+                    self.rpit_outs.push((k, out_o));
+                }
+            }
+        }
+        let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
+        for &(cap_start, cap_len) in rpit_laid.groups.iter() {
+            let lo = usize::try_from(cap_start).unwrap_or(usize::MAX);
+            let hi = lo.saturating_add(usize::try_from(cap_len).unwrap_or(0));
+            let caps = rpit_laid.caps.get(lo..hi).unwrap_or(&[]);
+            rpit_group_origins.push(self.future_region(caps));
+        }
+        let mut live_mask: Vec<OriginLive, A> = Vec::new_in(self.alloc);
+        if n > 0 && !async_body {
+            self.origin_live_mask(t, &mut live_mask, root)?;
+        }
+        for k in 0..n as usize {
+            let o = if async_body {
+                self.future_region(regions)
+            } else if rpit_future || rpit_opaque {
+                // The concrete future's or RPIT opaque's positions: distinct existentials,
+                // never one shared placeholder (that would relate independent captures or
+                // conflict with invariant positions like `&'static` in a closure). For
+                // `rpit_opaque`, each return constrains every position one-way into
+                // `self.rpit_outs` (`future_region(regions)`).
+                self.b.origin(false)
+            } else if let Ok(k32) = u32::try_from(k)
+                && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
+                && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
+            {
+                // A slot under a nested opaque: related into its group's region when it
+                // is an outlives component (`free`, above), as the whole opaque's are.
+                if free.get(k).copied() == Some(true) {
+                    self.rpit_outs.push((k32, out_o));
+                }
+                self.b.origin(false)
+            } else {
+                match laid.get(k) {
+                    Some(&Some(r)) => self.universal(r),
+                    // An opaque type's or a projection's one position (`lay_positions`).
+                    Some(&None) => self.hidden_placeholder(),
+                    None => return self.refuse(Form::Malformed, root),
+                }
+            };
+            match live_mask.get(k).copied().unwrap_or(OriginLive::Full) {
+                OriginLive::Full => self.b.mentions(l.0, o),
+                OriginLive::NoDrop => self.b.mentions_no_drop(l.0, o),
+                OriginLive::None => {}
+            }
+            self.origs.push(o);
+        }
+        Ok(start)
+    }
+
+    #[inline(never)]
+    fn signature_record_ref_ranges(&mut self, start: u32, ranges: &[(u32, u32)], root: ExprId) -> Result<(), Refusal> {
+        for &(at, inner) in ranges {
+            let Some(&outer) = self.origs.get((start + at) as usize) else {
+                return self.refuse(Form::Malformed, root);
+            };
+            for k in 1..=inner {
+                let Some(&o) = self.origs.get((start + at + k) as usize) else {
+                    return self.refuse(Form::Malformed, root);
+                };
+                if o != outer && self.plant != Plant::NoKnown {
+                    self.b.known(o, outer);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -6024,7 +6067,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let Some(at) = self.temps.iter().rposition(|l| l.0 == d.0) else {
             return self.refuse(Form::Malformed, e);
         };
-        let l = self.temps.remove(at);
+        let l = self.temps.remove_shift(at);
         self.temp_left(at);
         self.temps.push(l);
         Ok(())
@@ -7739,7 +7782,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if at >= self.temps.len() || (depth != STATIC_EXTENDED && d > self.scope_marks.len()) {
             return self.refuse(Form::Malformed, e);
         }
-        let l = self.temps.remove(at);
+        let l = self.temps.remove_shift(at);
         self.temp_left(at);
         // A temporary scope opened since it was made (an arm's, a tail's) and a `break` or
         // `continue` target's count start one earlier.
@@ -7759,7 +7802,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         match self.scope_marks.get(d) {
             Some(&m) => {
-                self.vars.insert(m as usize, l);
+                self.vars.insert_shift(m as usize, l);
                 for x in self.scope_marks.iter_mut().skip(d) {
                     *x += 1;
                 }
@@ -12482,7 +12525,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if pi.parent == u32::MAX
                         && let Some(at) = self.temps.iter().rposition(|l| l.0 == pi.local)
                     {
-                        let l = self.temps.remove(at);
+                        let l = self.temps.remove_shift(at);
                         self.temp_left(at);
                         self.vars.push(l);
                     }
@@ -12524,7 +12567,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if pi.parent == u32::MAX
                         && let Some(at) = self.temps.iter().rposition(|l| l.0 == pi.local)
                     {
-                        let l = self.temps.remove(at);
+                        let l = self.temps.remove_shift(at);
                         self.temp_left(at);
                         self.vars.push(l);
                     }

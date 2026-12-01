@@ -586,7 +586,7 @@ impl<'a, N: Name> Work<'a, N> {
         while k < self.needs.len() {
             let p = self.needs[k];
             if p.relaxed {
-                self.needs.swap_remove(k);
+                self.needs.remove_swap(k);
                 if self.mark(p.m, p.item).era == p.era {
                     self.push(p.m, p.item);
                 }
@@ -598,7 +598,7 @@ impl<'a, N: Name> Work<'a, N> {
         while k < self.waits.len() {
             let p = self.waits[k];
             if p.relaxed {
-                self.waits.swap_remove(k);
+                self.waits.remove_swap(k);
                 if self.mark(p.m, p.item).era == p.era {
                     self.push(p.m, p.item);
                 }
@@ -1042,7 +1042,7 @@ impl<'a, N: Name> Work<'a, N> {
             if still {
                 k += 1;
             } else {
-                self.resolved.swap_remove(k);
+                self.resolved.remove_swap(k);
             }
         }
         Ok(())

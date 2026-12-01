@@ -32,7 +32,7 @@
 //!
 //! Control (the cause in): today's tree fails both, the first at `SELECTED` / `PARAM_SELECTED` /
 //! `MANIFEST` refused (or wherever the gap is: the lines name it), the second with "is not
-//! checked: static `static MANIFEST: ..`". Needs `$HOME/.blaze/v2/toolchain`. NOT RUN by the
+//! checked: static `static MANIFEST: ..`". Needs `$HOME/.blaze/toolchain`. NOT RUN by the
 //! writer (a write-only lane).
 
 #![feature(allocator_api)]
@@ -102,7 +102,7 @@ fn le8(bytes: &[u8], at: usize) -> u64 {
 #[test]
 fn manifest_statics_evaluate() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/manifest/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
@@ -202,7 +202,7 @@ fn manifest_statics_evaluate() {
 #[test]
 fn hello_d104_gets_past_the_manifest() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [SourceFile { path: "src/main.rs", text: HELLO }];
     let new = NewFront { package: "hello", edition: "blaze-2026.11", shelf: Some(&shelf), overflow: blaze_build::OverflowChecks::On };

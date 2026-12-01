@@ -45,6 +45,7 @@ blaze-mem.workspace = true
 # pinned clang's digest (the shelf folder's name).
 blaze-build-script.workspace = true
 blaze-pins.workspace = true
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

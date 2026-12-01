@@ -3,7 +3,7 @@
 //! macros/join.rs: `<$rotator_select as $crate::macros::support::RotatorSelect>::Rotator::<{
 //! $($total)* }>::default()`, the trait `pub trait RotatorSelect { type Rotator<const COUNT:
 //! u32>: Default; }`). Through the real front end with the installed toolchain
-//! (`$HOME/.blaze/v2/toolchain`, as tests/front2_macro_block_mods.rs).
+//! (`$HOME/.blaze/toolchain`, as tests/front2_macro_block_mods.rs).
 //!
 //! The Reference, "Associated Items", "Associated Types": "Associated types may include generic
 //! parameters and where clauses; these are often referred to as generic associated types";
@@ -62,7 +62,7 @@ enum Outcome {
 
 fn run(cases: &[&'static str]) -> Vec<(&'static str, Outcome)> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/w8gat/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

@@ -46,6 +46,23 @@ use blaze_toolchain::ToolchainId;
 use super::plain_place::{PlaceError, PlainPlace, StoreAlloc};
 use super::roots::{RootName, TOOLCHAIN_LIFE_NS};
 
+/// Why store/published.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later store error inside a workspace-base decode callback after the first was kept.
+    AfterFirstWalkStoreError,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstWalkStoreError => {
+                "after-first-walk-store-error: the workspace-base walk already holds the first store refusal, which is returned; this later one was met while finishing the decode callback"
+            }
+        }
+    }
+}
+
 // A floor record is filed under [`ReservedTag::Floor`] (blaze-keyed's registry).
 const FLOOR_DOMAIN: &str = "blaze-cli published floor 1";
 const FLOOR_MAGIC: [u8; 4] = *b"BLPF";
@@ -240,6 +257,8 @@ pub enum PublishedError {
     TestReceipt { what: &'static str, key: CasKey },
     #[cfg(any(test, feature = "publish"))]
     Lay(blaze_remote::published::LayOutError),
+    #[cfg(any(test, feature = "publish"))]
+    Pack(blaze_remote::read::publish::PublishError),
 }
 
 impl fmt::Display for PublishedError {
@@ -263,6 +282,8 @@ impl fmt::Display for PublishedError {
             PublishedError::TestReceipt { what, key } => write!(f, "walking test receipt {what} ({}): invalid or mismatched record", key.0),
             #[cfg(any(test, feature = "publish"))]
             PublishedError::Lay(error) => write!(f, "the published set's layout: {error}"),
+            #[cfg(any(test, feature = "publish"))]
+            PublishedError::Pack(error) => write!(f, "the published set's BZPK pack index: {error}"),
         }
     }
 }
@@ -373,11 +394,15 @@ pub fn walk_workspace_base<'l, D: Driver>(
                 },
                 Ok(None) => None,
                 Err(why) => {
-                    dir_err.get_or_insert(PublishedError::RecordStore {
-                        what: "workspace base BER7 directory sub-record",
-                        key: cas,
-                        why,
-                    });
+                    if dir_err.is_none() {
+                        dir_err = Some(PublishedError::RecordStore {
+                            what: "workspace base BER7 directory sub-record",
+                            key: cas,
+                            why,
+                        });
+                    } else {
+                        bstd::error::ignored(why, Ignore::AfterFirstWalkStoreError);
+                    }
                     None
                 }
             }
@@ -409,11 +434,15 @@ pub fn walk_workspace_base<'l, D: Driver>(
                     Ok(Some(rec)) => Some(PageSealed::hashed(chunk_key, rec.bytes)),
                     Ok(None) => None,
                     Err(why) => {
-                        chunk_err.get_or_insert(PublishedError::RecordStore {
-                            what: "workspace base BEXT task chunk",
-                            key: cas,
-                            why,
-                        });
+                        if chunk_err.is_none() {
+                            chunk_err = Some(PublishedError::RecordStore {
+                                what: "workspace base BEXT task chunk",
+                                key: cas,
+                                why,
+                            });
+                        } else {
+                            bstd::error::ignored(why, Ignore::AfterFirstWalkStoreError);
+                        }
                         None
                     }
                 }
@@ -1034,6 +1063,40 @@ pub(crate) mod folder {
         let generation = generation + 1;
         let laid = lay(generation)?;
         Ok(Plan { objects: laid.objects, generation, unchanged: false, published: laid.published, left_out: laid.left_out })
+    }
+
+    /// Seals a `BZPK` v1 pack index (`Object::PackIndex(pack_digest)`) summarizing every
+    /// `Object::Segment` (and optional `Object::WireSegment` companion) in `plan.objects`.
+    pub(crate) fn seal_pack_index<'a>(
+        closure_id: blaze_ids::ContentId,
+        plan: &Plan<'_>,
+        alloc: Alloc<'a>,
+    ) -> Result<Sealed<'a>, PublishedError> {
+        blaze_remote::read::publish::seal_pack_index(Namespace::PUBLIC, closure_id, plan.objects.as_slice(), alloc)
+            .map_err(PublishedError::Pack)
+    }
+
+    /// [`plan_sized`] plus a sealed `BZPK` v1 `Object::PackIndex(pack_digest)` appended to
+    /// `plan.objects` (rank 0: written before the rank-2 `head` by [`write`]).
+    #[expect(clippy::too_many_arguments, reason = "pack-emitting twin of plan_sized")]
+    pub(crate) fn plan_with_pack<'a>(
+        cx: &Cx,
+        dir: &Dir<ReadWrite>,
+        set: &SetName<'_>,
+        records: &[Walked<'_>],
+        signer: &Signer,
+        segment_bytes: u64,
+        closure_id: blaze_ids::ContentId,
+        alloc: Alloc<'a>,
+    ) -> Result<(Plan<'a>, blaze_ids::ContentId), PublishedError> {
+        let mut plan = plan_sized(cx, dir, set, records, signer, segment_bytes, alloc)?;
+        let pack_obj = seal_pack_index(closure_id, &plan, alloc)?;
+        let pack_digest = match pack_obj.object {
+            Object::PackIndex(id) => id,
+            _ => unreachable!("seal_pack_index always returns Object::PackIndex"),
+        };
+        plan.objects.push(pack_obj);
+        Ok((plan, pack_digest))
     }
 
     /// The plan's objects written into `dir` in `order`, each whole by a rename with its bytes

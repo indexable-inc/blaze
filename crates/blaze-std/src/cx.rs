@@ -151,12 +151,19 @@ pub struct Cx {
     end: Option<SpanEnd>,
 }
 
+/// Shared allocation for a non-hosted task's placement and world handle: one `Rc` per task,
+/// always carrying its `world` without an `Option`.
+struct TaskPlaced {
+    placed: Placed,
+    world: Io,
+}
+
 /// Where a context's task placement and world handle are held.
 #[derive(Clone)]
 enum Placement {
-    /// Shared by the task's contexts: one allocation per task; holds `world: Some(Io)` so
+    /// Shared by the task's contexts: one allocation per task; holds `world` beside `placed` so
     /// child contexts never atomically clone `Io`'s `Arc`.
-    Task(Rc<Placed>),
+    Task(Rc<TaskPlaced>),
     /// The root task of a hosted run: held by the run itself ([`crate::guest::Run`], in
     /// `bstd_hosted_start`'s frame), reached through the calling thread's run as every hosted
     /// reach is, so it needs no allocation and no atomic (`Io` is `Reach::Hosted`).
@@ -167,7 +174,7 @@ impl Placement {
     #[inline]
     fn get(&self) -> &Placed {
         match self {
-            Placement::Task(placed) => placed,
+            Placement::Task(task) => &task.placed,
             Placement::HostedRoot(_) => crate::guest::Run::current().placed(),
         }
     }
@@ -175,7 +182,7 @@ impl Placement {
     #[inline]
     fn io(&self) -> &Io {
         match self {
-            Placement::Task(placed) => placed.world.as_ref().expect("bstd::cx: task placement holds its world"),
+            Placement::Task(task) => &task.world,
             Placement::HostedRoot(io) => io,
         }
     }
@@ -218,9 +225,6 @@ pub(crate) struct Placed {
     /// Which worker cell its `on_worker` holds (D171, crate::workers): read at each
     /// `on_worker`, never kept across a wait.
     seat: Seat,
-    /// The world handle for `Placement::Task` (`None` only for `Placed::hosted_root`, whose
-    /// `Placement::HostedRoot` carries the zero-atomic hosted `Io`).
-    world: Option<Io>,
 }
 
 /// Which cell of the world's [`Workers`] a task's `on_worker` holds.
@@ -241,13 +245,13 @@ enum Seat {
 impl Placed {
     fn on(worker: u32, pool: Option<Pool>, here: Here, seat: Seat, frame: Option<Frame>, scratch: usize, world: Io) -> Placement {
         // alloc: once per task, where it runs, its world handle, and its frame.
-        Placement::Task(Rc::new(Placed::new(worker, pool, here, seat, frame, scratch, Some(world))))
+        Placement::Task(Rc::new(TaskPlaced { placed: Placed::new(worker, pool, here, seat, frame, scratch), world }))
     }
 
     /// A hosted run's root task's placement, held by the run: on no pool, outside, its frame
     /// of `scratch` bytes made at its first use.
     pub(crate) fn hosted_root(scratch: usize) -> Placed {
-        Placed::new(0, None, Here::Outside, Seat::Root(OnceCell::new()), None, scratch, None)
+        Placed::new(0, None, Here::Outside, Seat::Root(OnceCell::new()), None, scratch)
     }
 
     /// The cell of `workers` (the world's) this task holds in `on_worker` now. `span` names the
@@ -279,7 +283,7 @@ impl Placed {
         }
     }
 
-    fn new(worker: u32, pool: Option<Pool>, here: Here, seat: Seat, frame: Option<Frame>, scratch: usize, world: Option<Io>) -> Placed {
+    fn new(worker: u32, pool: Option<Pool>, here: Here, seat: Seat, frame: Option<Frame>, scratch: usize) -> Placed {
         let made = OnceCell::new();
         if let Some(frame) = frame {
             // A fresh cell takes its value: `set` cannot find one there.
@@ -295,7 +299,6 @@ impl Placed {
             frame: made,
             scratch,
             seat,
-            world,
         }
     }
 
@@ -759,7 +762,7 @@ impl Cx {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn is_simulated(&self) -> bool {
-        self.io().with_sim(|_| ()).is_some()
+        self.io().is_sim()
     }
 
     /// A scope of tasks inside this one: spawn its tasks with [`Scope::spawn`], then
@@ -790,9 +793,9 @@ impl Cx {
     pub fn drive_machine<M, Ctx, H>(
         &self,
         span: &'static str,
-        handler: &mut H,
+        #[blaze::consumes] handler: &mut H,
         machine_cx: &mut Ctx,
-        machine: M,
+        #[blaze::consumes] machine: M,
         opts: blaze_machine::DriveOpts,
     ) -> Result<M::Out, blaze_machine::DriveError<M::Err, H::Error>>
     where
@@ -1109,8 +1112,8 @@ impl Cx {
 
     /// [`Cx::stopped_by`] at `io`'s now, read only when there is a deadline to compare it
     /// with: a context with none (a hello's root) asks the clock nothing.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "Io::now reads the monotonic clock without allocating")]
+    #[blaze::nonblocking(trusted = "Io::now reads the monotonic clock without blocking")]
     pub(crate) fn stopped(&self, io: &Io) -> Result<(), Stopped> {
         match self.deadline {
             Some(_) => self.stopped_by(io.now()),
@@ -1192,9 +1195,6 @@ impl Cx {
 
     /// How many workers its scopes run tasks on: the pool's count, one under `Inline`. What a
     /// [`crate::task::PerWorker`] is made with.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn workers(&self) -> u32 {
         self.layout().workers()
     }
@@ -1208,9 +1208,6 @@ impl Cx {
     }
 
     /// The layout a scope of this context runs: `Threads` on a pool, `Inline` without one.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub(crate) fn layout(&self) -> Layout {
         match &self.placed().pool {
             Some(pool) => Layout::Threads { workers: pool.workers() },
@@ -1328,7 +1325,7 @@ impl CxSpawn {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn is_simulated(&self) -> bool {
-        self.world.with_sim(|_| ()).is_some()
+        self.world.is_sim()
     }
 }
 

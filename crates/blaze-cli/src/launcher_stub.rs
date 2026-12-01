@@ -1095,11 +1095,25 @@ impl<'a> JitBuildManifest<'a> {
     /// Serializes this manifest into deterministic `key=value\n` UTF-8 text (all paths hex-encoded
     /// so arbitrary spaces/newlines never corrupt line parsing).
     pub(crate) fn encode(&self, out: &mut AString<'_>) {
+        self.encode_with_blaze(self.blaze.as_str(), out);
+    }
+
+    /// Like [`Self::encode`], but resolves `self.blaze` through
+    /// [`resolve_canonical_blaze_path`] so built `--jit` executables pin to an immutable CAS
+    /// binary snapshot (`~/.blaze/bins/<16-hex>/blaze`) whenever active instead of a mutable
+    /// symlink or relative `target/release/blaze` path.
+    #[allow(dead_code, reason = "used by write_jit_launcher and tests")]
+    pub(crate) fn encode_canonical(&self, out: &mut AString<'_>, alloc: Alloc<'_>) {
+        let canonical = resolve_canonical_blaze_path(self.blaze.as_str(), self.store_home.as_str(), alloc);
+        self.encode_with_blaze(canonical.as_str(), out);
+    }
+
+    fn encode_with_blaze(&self, blaze_path: &str, out: &mut AString<'_>) {
         out.clear();
         let _ = writeln!(out, "mode=jit-exec");
         let _ = writeln!(out, "version={JIT_MANIFEST_VERSION}");
         out.push_str("blaze_hex=");
-        blaze_hex::encode_append(self.blaze.as_bytes(), out);
+        blaze_hex::encode_append(blaze_path.as_bytes(), out);
         out.push('\n');
         out.push_str("checkout_hex=");
         blaze_hex::encode_append(self.checkout.as_bytes(), out);
@@ -1223,6 +1237,35 @@ impl<'a> JitBuildManifest<'a> {
             .map_err(|why| JitManifestError::InvalidField { field: "manifest", why: FieldWhy::Hex(why) })?;
         Self::decode(raw.as_slice(), alloc)
     }
+}
+
+/// Resolves the host `blaze` binary path to its canonical immutable CAS shelf path
+/// (`<store_home>/.blaze/bins/<16-hex>/blaze`) whenever an active CAS snapshot matches, or its
+/// canonical absolute path otherwise — never relying on a mutable `target/release/blaze` or
+/// `current` symlink when an immutable CAS binary is active.
+pub(crate) fn resolve_canonical_blaze_path<'a>(
+    blaze_exe: &str,
+    store_home: &str,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    crate::bin_shelf::resolve_canonical_blaze(blaze_exe, store_home, alloc)
+}
+
+/// Writes a JIT-on-call executable at `output_path` by resolving `manifest.blaze` to its
+/// canonical/immutable CAS binary path (via [`resolve_canonical_blaze_path`]) and patching
+/// `launcher_path` via [`clone_and_patch_launcher`].
+#[allow(dead_code, reason = "canonical JIT launcher writer pinning immutable CAS blaze path")]
+pub(crate) fn write_jit_launcher(
+    launcher_path: &str,
+    output_path: &str,
+    geom: &LauncherGeometry,
+    manifest: &JitBuildManifest<'_>,
+    pid: u32,
+    alloc: Alloc<'_>,
+) -> Result<ClonePatchOutcome, ClonePatchError> {
+    let mut payload = String::new_in(alloc);
+    manifest.encode_canonical(&mut payload, alloc);
+    clone_and_patch_launcher(launcher_path, output_path, geom, payload.as_bytes(), pid, alloc)
 }
 
 #[cfg(test)]

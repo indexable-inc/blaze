@@ -70,6 +70,7 @@ required-features = ["sign"]
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sha256.workspace = true
 blaze-sim.workspace = true
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

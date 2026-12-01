@@ -12,7 +12,7 @@
 //! functions (rule 30), so the census's records never drift from the command's:
 //! - the setting: blaze-world `script_setting::ScriptSetup::open_recorded` over the world of
 //!   the graph, its library-features records held for this process alone ([`ONE_RUN_TOOL`])
-//!   (the toolchain from `$HOME/.blaze/v2/toolchain`, `blaze_toolchain::PINNED`): each side's
+//!   (the toolchain from `$HOME/.blaze/toolchain`, `blaze_toolchain::PINNED`): each side's
 //!   probe table (pinned rows, ships facts, the toolchain's library-feature listings), the spawn
 //!   setting and the native runner;
 //! - the run: `script_unit::outputs_given`, served the records of its `links` closure's runs
@@ -62,7 +62,7 @@ fn script_runtime(store: &Path) -> ScriptRuntime {
     ScriptRuntime::new(store).unwrap_or_else(|error| panic!("the script runtime: {error}"))
 }
 
-/// The installed toolchain's files (`$HOME/.blaze/v2/toolchain`, by 64-hex name), read whole
+/// The installed toolchain's files (`$HOME/.blaze/toolchain`, by 64-hex name), read whole
 /// and kept for the run, as blaze-world's `names` example reads them.
 struct DirShelf(String);
 
@@ -277,11 +277,11 @@ fn main() {
     // The world of the graph, as `blaze check` makes it (blaze-world `open_list` and `world`):
     // the crate list, both sides' toolchain crates from the pinned toolchain, and their texts,
     // over which the probe tables are made.
-    let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set: the pinned toolchain is read from $HOME/.blaze/v2/toolchain"));
+    let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set: the pinned toolchain is read from $HOME/{}", blaze_paths::home::TOOLCHAIN));
     let checkout: &'static blaze_world::Checkout = Box::leak(Box::new(blaze_world::Checkout::new(root.clone())));
     let world: &'static blaze_world::World<'static> = {
         let mut packages = blaze_world::Fetched { store: &mut sources, paths: &paths, lock, alloc: bump };
-        let mut shelf = DirShelf(format!("{home}/.blaze/v2/toolchain"));
+        let mut shelf = DirShelf(format!("{home}/{}", blaze_paths::home::TOOLCHAIN));
         let listed = blaze_world::open_list(&mut shelf, blaze_toolchain::PINNED, TARGET, graph, lock, &mut packages, bump).unwrap_or_else(|e| panic!("the crate list: {e}"));
         let listed: &'static blaze_world::Listed<'static, &'static [u8]> = Box::leak(Box::new(listed));
         Box::leak(Box::new(blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("the world: {e}"))))

@@ -15,7 +15,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_body::{Callee, Place, Span, Verified};
+use blaze_body::{Callee, Place, Span, TyListRef, Verified};
 use blaze_effects::check::{
     ArgViolation, Declared, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
@@ -25,7 +25,7 @@ use blaze_effects::scan::{BoundArg, Cause, Op, ScanError, scan};
 use blaze_effects::solve::{Known, SolveError, Solver, Source, Summary};
 use blaze_effects::{EffectError, EffectSet};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
-use blaze_typeck::{BodyView, Checked, FnPtrHeader, ItemKey, List, PNode, PTy, PTys};
+use blaze_typeck::{BodyView, Checked, FnPtrHeader, ItemKey, List, Mutbl, PNode, PTy, PTys};
 
 /// Maximum wrapper indirections (`PNode::Pat`, `PNode::Ref`, `PNode::Param`) peeled in one type
 /// lookup so cyclic or pathological type tables stay bounded (rule 18).
@@ -100,26 +100,80 @@ impl<'a> FnEffectSummary<'a> {
         };
         match self.param_row(param_ix) {
             ItemRow::Unmarked => Ok(None),
-            ItemRow::Declared(Declared::Bound(bound) | Declared::Exact(bound)) => Ok(Some(bound)),
+            ItemRow::Declared(Declared::Bound(bound) | Declared::Exact(bound))
+            | ItemRow::Trusted { bound, .. } => Ok(Some(bound)),
             ItemRow::Malformed(error) => Err(EffectDriverError::MalformedParamMark { callee, param: param_ix, error }),
         }
     }
 }
 
 /// Identity of a body instance scanned and solved by [`blaze_effects`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum EffectInst {
-    /// A function, method, or associated-item body.
-    Item(ItemKey),
-    /// Closure expression `ordinal` inside `owner`'s body (`PNode::Closure`).
-    Closure { owner: ItemKey, ordinal: u32 },
+    /// A function, method, or associated-item body, optionally specialized with interned type
+    /// arguments living in [`EffectProvider::store_tys`].
+    Item { key: ItemKey, args: Option<List> },
+    /// Closure expression `ordinal` inside `owner`'s body (`PNode::Closure`), optionally carrying
+    /// `owner`'s specialized type arguments living in [`EffectProvider::store_tys`].
+    Closure { owner: ItemKey, ordinal: u32, args: Option<List> },
+}
+
+impl PartialOrd for EffectInst {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EffectInst {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        let key_of = |i: EffectInst| match i {
+            EffectInst::Item { key, args } => (0u8, key, 0u32, args.map(|l| (l.start, l.len))),
+            EffectInst::Closure { owner, ordinal, args } => (1u8, owner, ordinal, args.map(|l| (l.start, l.len))),
+        };
+        key_of(*self).cmp(&key_of(*other))
+    }
 }
 
 impl EffectInst {
+    /// Unspecialized item body instance.
+    pub(crate) const fn item(key: ItemKey) -> Self {
+        Self::Item { key, args: None }
+    }
+
+    /// Item body instance with optional specialized type arguments in `store_tys`.
+    pub(crate) const fn item_with_args(key: ItemKey, args: Option<List>) -> Self {
+        Self::Item { key, args }
+    }
+
+    /// Unspecialized closure body instance.
+    pub(crate) const fn closure(owner: ItemKey, ordinal: u32) -> Self {
+        Self::Closure { owner, ordinal, args: None }
+    }
+
+    /// Closure body instance with optional specialized owner type arguments in `store_tys`.
+    pub(crate) const fn closure_with_args(owner: ItemKey, ordinal: u32, args: Option<List>) -> Self {
+        Self::Closure { owner, ordinal, args }
+    }
+
     /// The item key owning this body (`key` for an item, `owner` for a closure).
     pub(crate) const fn owner_key(self) -> ItemKey {
         match self {
-            EffectInst::Item(key) | EffectInst::Closure { owner: key, .. } => key,
+            EffectInst::Item { key, .. } | EffectInst::Closure { owner: key, .. } => key,
+        }
+    }
+
+    /// Interned specialized type arguments living in `store_tys`, if any.
+    pub(crate) const fn type_args(self) -> Option<List> {
+        match self {
+            EffectInst::Item { args, .. } | EffectInst::Closure { args, .. } => args,
+        }
+    }
+
+    /// Strips specialized type arguments so multiple specializations share one cached body IR.
+    pub(crate) const fn unspecialized(self) -> Self {
+        match self {
+            EffectInst::Item { key, .. } => EffectInst::Item { key, args: None },
+            EffectInst::Closure { owner, ordinal, .. } => EffectInst::Closure { owner, ordinal, args: None },
         }
     }
 }
@@ -135,6 +189,24 @@ pub(crate) enum EffectNeed {
     Static(ItemKey),
     /// Drop glue target for ADT `ItemKey`.
     DropGlue(ItemKey),
+    /// ADT field layout needed for `transmute` pointer-freedom and `UnsafeCell` checks.
+    Adt(ItemKey),
+    /// Resolve a call (`Callee::Method` or generic `Callee::FnItem`) from `caller`'s body type
+    /// table, copying concrete arguments into `store_tys` and resolving trait impls.
+    ResolveCall {
+        caller: EffectInst,
+        callee: ItemKey,
+        args: List,
+        is_method: bool,
+    },
+    /// Resolve a `PNode::FnDef(callee, args)` whose arguments already live in `store_tys`.
+    ResolveStoreCall {
+        callee: ItemKey,
+        args: List,
+    },
+    /// Evaluate a `const` item's scalar bit pattern (`ConstKind::Item`) for constant assert /
+    /// dead-branch folding.
+    ConstItem(ItemKey),
 }
 
 /// Terminal error returned by [`CheckedEffectFacts`] or [`EffectProvider`].
@@ -240,8 +312,98 @@ pub(crate) trait EffectProvider {
     /// Resolves a direct fn item, trait method, or intrinsic call to its [`Target`].
     fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError>;
 
+    /// Resolves a call occurring inside `caller`, allowing trait-method impl selection and generic
+    /// type-argument specialization using `caller`'s body type table and `caller.type_args()`.
+    fn resolve_call_in(
+        &self,
+        _caller: EffectInst,
+        callee: Callee,
+    ) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
+        self.resolve_callee(callee)
+    }
+
+    /// Resolves a `PNode::FnDef(key, args)` whose `args` already live in [`Self::store_tys`].
+    fn resolve_store_fn_def(
+        &self,
+        key: ItemKey,
+        args: List,
+    ) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
+        self.resolve_callee(Callee::FnItem { key, args })
+    }
+
+    /// Shared store portable type table holding `EffectInst::type_args()` and `adt_fields()` types.
+    fn store_tys(&self) -> PTys<'_> {
+        PTys::EMPTY
+    }
+
     /// Whether `adt` is the `owned_box` (`Box<T>`) lang item (`Shape::Boxed`).
     fn is_box_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `adt` is the `non_null` (`core::ptr::NonNull<T>`) lang item.
+    fn is_non_null_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `adt` is the `unsafe_cell` (`core::cell::UnsafeCell<T>`) lang item.
+    fn is_unsafe_cell_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `adt` is `core::num::nonzero::NonZero<T>` (always pointer-free: `ZeroablePrimitive`
+    /// is sealed to primitive integers and `char`).
+    fn is_nonzero_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `adt` is `core::sync::atomic::Atomic<T>` (pointer-free whenever `T` is pointer-free).
+    fn is_atomic_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `adt` is `core::mem::MaybeUninit<T>` (`#[lang = "maybe_uninit"]`).
+    fn is_maybe_uninit_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `adt` is `core::mem::ManuallyDrop<T>` (`#[lang = "manually_drop"]`).
+    fn is_manually_drop_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    /// Evaluates a `const` item (`ConstKind::Item`) to its scalar bit pattern if statically known.
+    fn const_item_scalar(
+        &self,
+        _key: ItemKey,
+    ) -> Result<Answer<Option<u128>, EffectNeed>, EffectDriverError> {
+        Ok(Answer::Have(None))
+    }
+
+    /// Fields of ADT `adt` (whose `field.ty` handles live in [`Self::store_tys`]), or `None` if
+    /// unavailable after an attempted load.
+    fn adt_fields(
+        &self,
+        _adt: ItemKey,
+    ) -> Result<Answer<Option<&[blaze_typeck::Field]>, EffectNeed>, EffectDriverError> {
+        Ok(Answer::Have(None))
+    }
+
+    /// Whether `key` is one of the `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once` lang trait
+    /// methods (dispatched through [`EffectFacts::callable`] on `args[0]`).
+    fn is_fn_trait_method(&self, _key: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `key` is `core::intrinsics::transmute` or `transmute_unchecked` (pure on
+    /// pointer-free scalars/ADTs/arrays, shared-to-shared Freeze refs, and `NonNull` <-> `*mut`).
+    fn is_transmute_intrinsic(&self, _key: ItemKey) -> bool {
+        false
+    }
+
+    /// Whether `key` is `core::intrinsics::const_eval_select` (dispatched at runtime to `G`, the
+    /// third type parameter `args[2]`).
+    fn is_const_eval_select_intrinsic(&self, _key: ItemKey) -> bool {
         false
     }
 
@@ -270,10 +432,10 @@ pub(crate) trait EffectProvider {
     /// Formats a human-readable name for body instance `inst` into `out`.
     fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
         match inst {
-            EffectInst::Item(k) => {
+            EffectInst::Item { key: k, .. } => {
                 let _ = write!(out, "item#{:x}", k.0);
             }
-            EffectInst::Closure { owner, ordinal } => {
+            EffectInst::Closure { owner, ordinal, .. } => {
                 let _ = write!(out, "item#{:x}::{{closure#{ordinal}}}", owner.0);
             }
         }
@@ -309,52 +471,581 @@ pub(crate) trait EffectBodies<'a> {
     ) -> Result<Answer<BodyOrSummary<'_, 'a>, EffectNeed>, EffectDriverError>;
 }
 
-/// [`blaze_effects::facts::EffectFacts`] adapter over `blaze_typeck::{BodyView, Checked, PTys}`
-/// and an [`EffectProvider`].
-pub(crate) struct CheckedEffectFacts<'s, 'p, P: EffectProvider> {
+/// Portable type table namespace for [`CheckedEffectFacts`]: handles from the scanned body's own
+/// table vs handles living in [`EffectProvider::store_tys`] (`EffectInst::type_args()` and ADT
+/// field signatures).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TySpace {
+    Body,
+    Store,
+}
+
+enum SpaceList<'b, 's, 'p> {
+    Body(TyListRef<'b, 's>),
+    Store(&'p [PTy]),
+}
+
+impl SpaceList<'_, '_, '_> {
+    fn len(&self) -> usize {
+        match self {
+            SpaceList::Body(l) => l.len(),
+            SpaceList::Store(s) => s.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<PTy> {
+        match self {
+            SpaceList::Body(l) => l.get(index),
+            SpaceList::Store(s) => s.get(index).copied(),
+        }
+    }
+}
+
+/// Maximum ADT generic arguments unpacked on the stack while checking `transmute` pointer-freedom
+/// or `UnsafeCell` reachability (rule 18).
+const MAX_ADT_ENV_ARGS: usize = 16;
+
+/// [`blaze_effects::facts::EffectFacts`] adapter over a verified [`blaze_body::Body`]'s type
+/// overlay, `blaze_typeck::{BodyView, Checked, PTys}`, and an [`EffectProvider`].
+pub(crate) struct CheckedEffectFacts<'b, 's, 'p, P: EffectProvider> {
+    body: Verified<'b>,
+    inst: EffectInst,
     owner: ItemKey,
     tys: PTys<'s>,
     owner_summary: FnEffectSummary<'s>,
-    type_args: &'s [PTy],
+    store_tys: PTys<'p>,
+    type_args: &'p [PTy],
     provider: &'p P,
 }
 
-impl<'s, 'p, P: EffectProvider> CheckedEffectFacts<'s, 'p, P> {
-    /// Builds facts for the checked body `body_view` / `checked` with its head's `owner_summary`.
+impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
+    /// Builds facts for the checked body `body_view` / `checked` with its verified IR overlay and
+    /// head `owner_summary`.
     pub(crate) fn from_checked(
+        body: Verified<'b>,
         body_view: BodyView<'_>,
         checked: &'s Checked<'_>,
         owner_summary: FnEffectSummary<'s>,
         provider: &'p P,
     ) -> Self {
         Self {
+            body,
+            inst: EffectInst::item(body_view.owner),
             owner: body_view.owner,
             tys: checked.types.view(),
             owner_summary,
+            store_tys: provider.store_tys(),
             type_args: &[],
             provider,
         }
     }
 
-    /// Builds facts from an explicit owner key, portable type table, and function effect summary
-    /// (for callee bodies and closure bodies).
+    /// Builds facts from a verified body, instance identity, portable type table, and function
+    /// effect summary (for callee bodies and closure bodies).
     pub(crate) fn from_parts(
-        owner: ItemKey,
+        body: Verified<'b>,
+        inst: EffectInst,
         tys: PTys<'s>,
         owner_summary: FnEffectSummary<'s>,
         provider: &'p P,
     ) -> Self {
-        Self { owner, tys, owner_summary, type_args: &[], provider }
-    }
-
-    /// Attaches ground generic type arguments so `PNode::Param(ix)` resolves to `type_args[ix]`.
-    pub(crate) fn with_type_args(mut self, type_args: &'s [PTy]) -> Self {
-        self.type_args = type_args;
-        self
+        let store_tys = provider.store_tys();
+        let type_args = inst
+            .type_args()
+            .and_then(|l| store_tys.list(l).ok())
+            .unwrap_or(&[]);
+        Self { body, inst, owner: inst.owner_key(), tys, owner_summary, store_tys, type_args, provider }
     }
 
     fn node(&self, ty: PTy) -> Result<PNode, EffectDriverError> {
-        self.tys.get(ty).copied().ok_or(EffectDriverError::MissingType(ty))
+        self.body.ty(&self.tys, ty).map_err(|_| EffectDriverError::MissingType(ty))
+    }
+
+    fn ty_list(&self, list: List) -> Result<TyListRef<'b, 's>, EffectDriverError> {
+        self.body.ty_list(&self.tys, list).map_err(|_| EffectDriverError::MissingTypeList(list))
+    }
+
+    fn node_in(&self, space: TySpace, ty: PTy) -> Result<PNode, EffectDriverError> {
+        match space {
+            TySpace::Body => self.node(ty),
+            TySpace::Store => self.store_tys.get(ty).copied().ok_or(EffectDriverError::MissingType(ty)),
+        }
+    }
+
+    fn list_in(&self, space: TySpace, list: List) -> Result<SpaceList<'b, 's, 'p>, EffectDriverError> {
+        match space {
+            TySpace::Body => Ok(SpaceList::Body(self.ty_list(list)?)),
+            TySpace::Store => self
+                .store_tys
+                .list(list)
+                .map(SpaceList::Store)
+                .map_err(|_| EffectDriverError::MissingTypeList(list)),
+        }
+    }
+
+    fn resolve_in(
+        &self,
+        mut space: TySpace,
+        mut ty: PTy,
+        env: &[(TySpace, PTy)],
+    ) -> Result<(TySpace, PTy, PNode), EffectDriverError> {
+        let mut active_env = env;
+        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+            let node = self.node_in(space, ty)?;
+            match node {
+                PNode::Pat(base, _) => ty = base,
+                PNode::Param(ix) => {
+                    if let Some(i) = usize::try_from(ix).ok() {
+                        if let Some(&(next_space, next_ty)) = active_env.get(i) {
+                            space = next_space;
+                            ty = next_ty;
+                            // Once substituted from an ADT's field env, fall back to the
+                            // instance's own `type_args` for any outer params inside `next_ty`.
+                            active_env = &[];
+                            continue;
+                        }
+                        if space == TySpace::Body
+                            && let Some(&inst_ty) = self.type_args.get(i)
+                        {
+                            space = TySpace::Store;
+                            ty = inst_ty;
+                            continue;
+                        }
+                    }
+                    return Ok((space, ty, node));
+                }
+                other => return Ok((space, ty, other)),
+            }
+        }
+        Err(EffectDriverError::TypeCycle(ty))
+    }
+
+    fn is_pointer_free(
+        &self,
+        space: TySpace,
+        ty: PTy,
+        env: &[(TySpace, PTy)],
+        depth: usize,
+    ) -> Result<Answer<bool, EffectNeed>, EffectDriverError> {
+        if depth >= MAX_TYPE_UNWRAP_DEPTH {
+            return Ok(Answer::Have(false));
+        }
+        let (sp, _, node) = self.resolve_in(space, ty, env)?;
+        match node {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::FnDef(_, _)
+            | PNode::ConstValue { .. }
+            | PNode::ConstParam(_) => Ok(Answer::Have(true)),
+            PNode::Tuple(list) => {
+                let elems = self.list_in(sp, list)?;
+                for i in 0..elems.len() {
+                    if let Some(elem) = elems.get(i) {
+                        match self.is_pointer_free(sp, elem, &[], depth + 1)? {
+                            Answer::Have(true) => {}
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                Ok(Answer::Have(true))
+            }
+            PNode::Array(elem, _) => self.is_pointer_free(sp, elem, &[], depth + 1),
+            PNode::Adt(adt, args) => {
+                if self.provider.is_nonzero_adt(adt) {
+                    return Ok(Answer::Have(true));
+                }
+                if self.provider.is_atomic_adt(adt) {
+                    let list = self.list_in(sp, args)?;
+                    return match list.get(0) {
+                        Some(inner) => self.is_pointer_free(sp, inner, &[], depth + 1),
+                        None => Ok(Answer::Have(false)),
+                    };
+                }
+                let fields = match self.provider.adt_fields(adt)? {
+                    Answer::Have(Some(f)) => f,
+                    Answer::Have(None) => return Ok(Answer::Have(false)),
+                    Answer::Need(need) => return Ok(Answer::Need(need)),
+                };
+                if fields.is_empty() {
+                    return Ok(Answer::Have(true));
+                }
+                let list = self.list_in(sp, args)?;
+                if list.len() > MAX_ADT_ENV_ARGS {
+                    return Ok(Answer::Have(false));
+                }
+                let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
+                for i in 0..list.len() {
+                    if let Some(a) = list.get(i) {
+                        child_env[i] = (sp, a);
+                    }
+                }
+                let child = &child_env[..list.len()];
+                for f in fields {
+                    match self.is_pointer_free(TySpace::Store, f.ty, child, depth + 1)? {
+                        Answer::Have(true) => {}
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Answer::Have(true))
+            }
+            _ => Ok(Answer::Have(false)),
+        }
+    }
+
+    fn ty_has_unsafe_cell(
+        &self,
+        space: TySpace,
+        ty: PTy,
+        env: &[(TySpace, PTy)],
+        depth: usize,
+    ) -> Result<Answer<bool, EffectNeed>, EffectDriverError> {
+        if depth >= MAX_TYPE_UNWRAP_DEPTH {
+            return Ok(Answer::Have(true));
+        }
+        let (sp, _, node) = self.resolve_in(space, ty, env)?;
+        match node {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Ref(_, _)
+            | PNode::Ptr(_, _)
+            | PNode::FnPtr(_, _)
+            | PNode::FnDef(_, _)
+            | PNode::ConstValue { .. }
+            | PNode::ConstParam(_)
+            | PNode::Foreign(_) => Ok(Answer::Have(false)),
+            PNode::Array(elem, _) | PNode::Slice(elem) => self.ty_has_unsafe_cell(sp, elem, &[], depth + 1),
+            PNode::Tuple(list) => {
+                let elems = self.list_in(sp, list)?;
+                for i in 0..elems.len() {
+                    if let Some(elem) = elems.get(i) {
+                        match self.ty_has_unsafe_cell(sp, elem, &[], depth + 1)? {
+                            Answer::Have(false) => {}
+                            other => return Ok(other),
+                        }
+                    }
+                }
+                Ok(Answer::Have(false))
+            }
+            PNode::Adt(adt, args) => {
+                if self.provider.is_unsafe_cell_adt(adt) {
+                    return Ok(Answer::Have(true));
+                }
+                let fields = match self.provider.adt_fields(adt)? {
+                    Answer::Have(Some(f)) => f,
+                    Answer::Have(None) => return Ok(Answer::Have(true)),
+                    Answer::Need(need) => return Ok(Answer::Need(need)),
+                };
+                if fields.is_empty() {
+                    return Ok(Answer::Have(false));
+                }
+                let list = self.list_in(sp, args)?;
+                if list.len() > MAX_ADT_ENV_ARGS {
+                    return Ok(Answer::Have(true));
+                }
+                let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
+                for i in 0..list.len() {
+                    if let Some(a) = list.get(i) {
+                        child_env[i] = (sp, a);
+                    }
+                }
+                let child = &child_env[..list.len()];
+                for f in fields {
+                    match self.ty_has_unsafe_cell(TySpace::Store, f.ty, child, depth + 1)? {
+                        Answer::Have(false) => {}
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Answer::Have(false))
+            }
+            _ => Ok(Answer::Have(true)),
+        }
+    }
+
+    /// Structural equality of two resolved types across `TySpace::Body` and `TySpace::Store`
+    /// (bounded by `MAX_TYPE_UNWRAP_DEPTH`).
+    fn tys_equal(
+        &self,
+        s1: TySpace,
+        t1: PTy,
+        s2: TySpace,
+        t2: PTy,
+        depth: usize,
+    ) -> Result<bool, EffectDriverError> {
+        if depth >= MAX_TYPE_UNWRAP_DEPTH {
+            return Ok(false);
+        }
+        let (sp1, rt1, n1) = self.resolve_in(s1, t1, &[])?;
+        let (sp2, rt2, n2) = self.resolve_in(s2, t2, &[])?;
+        if sp1 == sp2 && rt1 == rt2 {
+            return Ok(true);
+        }
+        match (n1, n2) {
+            (PNode::Bool, PNode::Bool)
+            | (PNode::Char, PNode::Char)
+            | (PNode::Str, PNode::Str)
+            | (PNode::Never, PNode::Never) => Ok(true),
+            (PNode::Int(a), PNode::Int(b)) => Ok(a == b),
+            (PNode::Uint(a), PNode::Uint(b)) => Ok(a == b),
+            (PNode::Float(a), PNode::Float(b)) => Ok(a == b),
+            (PNode::Param(a), PNode::Param(b)) => Ok(a == b),
+            (PNode::ConstParam(a), PNode::ConstParam(b)) => Ok(a == b),
+            (PNode::Foreign(a), PNode::Foreign(b)) => Ok(a == b),
+            (PNode::Ref(m1, a), PNode::Ref(m2, b)) | (PNode::Ptr(m1, a), PNode::Ptr(m2, b)) => {
+                Ok(m1 == m2 && self.tys_equal(sp1, a, sp2, b, depth + 1)?)
+            }
+            (PNode::Slice(a), PNode::Slice(b)) => self.tys_equal(sp1, a, sp2, b, depth + 1),
+            (PNode::Array(a1, l1), PNode::Array(a2, l2)) => {
+                Ok(self.tys_equal(sp1, a1, sp2, a2, depth + 1)?
+                    && self.tys_equal(sp1, l1, sp2, l2, depth + 1)?)
+            }
+            (PNode::Tuple(l1), PNode::Tuple(l2)) => {
+                let e1 = self.list_in(sp1, l1)?;
+                let e2 = self.list_in(sp2, l2)?;
+                if e1.len() != e2.len() {
+                    return Ok(false);
+                }
+                for i in 0..e1.len() {
+                    let (Some(x), Some(y)) = (e1.get(i), e2.get(i)) else { return Ok(false) };
+                    if !self.tys_equal(sp1, x, sp2, y, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (PNode::Adt(k1, l1), PNode::Adt(k2, l2)) if k1 == k2 => {
+                let e1 = self.list_in(sp1, l1)?;
+                let e2 = self.list_in(sp2, l2)?;
+                if e1.len() != e2.len() {
+                    return Ok(false);
+                }
+                for i in 0..e1.len() {
+                    let (Some(x), Some(y)) = (e1.get(i), e2.get(i)) else { return Ok(false) };
+                    if !self.tys_equal(sp1, x, sp2, y, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (
+                PNode::ConstValue { ty: ty1, bits: b1 },
+                PNode::ConstValue { ty: ty2, bits: b2 },
+            ) => Ok(b1 == b2 && self.tys_equal(sp1, ty1, sp2, ty2, depth + 1)?),
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether a single-field transparent wrapper ADT `(adt_sp, adt, args)` directly wraps
+    /// `(other_sp, other_ty)` as its sole payload (e.g. `NonZero<T>`, `Atomic<T>`,
+    /// `MaybeUninit<T>`, `ManuallyDrop<T>`, or any 1-field ADT wrapping `T`, even when `T` is a
+    /// generic `Param`).
+    fn is_single_field_wrap_of(
+        &self,
+        adt_sp: TySpace,
+        adt: ItemKey,
+        args: List,
+        other_sp: TySpace,
+        other_ty: PTy,
+    ) -> Result<Answer<bool, EffectNeed>, EffectDriverError> {
+        if self.provider.is_nonzero_adt(adt)
+            || self.provider.is_atomic_adt(adt)
+            || self.provider.is_maybe_uninit_adt(adt)
+            || self.provider.is_manually_drop_adt(adt)
+        {
+            let list = self.list_in(adt_sp, args)?;
+            if let Some(inner) = list.get(0) {
+                return Ok(Answer::Have(self.tys_equal(adt_sp, inner, other_sp, other_ty, 0)?));
+            }
+        }
+        let fields = match self.provider.adt_fields(adt)? {
+            Answer::Have(Some(f)) => f,
+            Answer::Have(None) => return Ok(Answer::Have(false)),
+            Answer::Need(need) => return Ok(Answer::Need(need)),
+        };
+        if fields.len() != 1 {
+            return Ok(Answer::Have(false));
+        }
+        let list = self.list_in(adt_sp, args)?;
+        if list.len() > MAX_ADT_ENV_ARGS {
+            return Ok(Answer::Have(false));
+        }
+        let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
+        for i in 0..list.len() {
+            if let Some(a) = list.get(i) {
+                child_env[i] = (adt_sp, a);
+            }
+        }
+        let (fs, ft, _) = self.resolve_in(TySpace::Store, fields[0].ty, &child_env[..list.len()])?;
+        Ok(Answer::Have(self.tys_equal(fs, ft, other_sp, other_ty, 0)?))
+    }
+
+    fn transmute_is_pure(&self, src: PTy, dst: PTy) -> Result<Answer<bool, EffectNeed>, EffectDriverError> {
+        self.transmute_is_pure_in(TySpace::Body, src, TySpace::Body, dst, 0)
+    }
+
+    fn transmute_is_pure_in(
+        &self,
+        src_sp: TySpace,
+        src: PTy,
+        dst_sp: TySpace,
+        dst: PTy,
+        depth: usize,
+    ) -> Result<Answer<bool, EffectNeed>, EffectDriverError> {
+        if depth >= MAX_TYPE_UNWRAP_DEPTH {
+            return Ok(Answer::Have(false));
+        }
+        let (ss, st, sn) = self.resolve_in(src_sp, src, &[])?;
+        let (ds, dt, dn) = self.resolve_in(dst_sp, dst, &[])?;
+
+        // 1. Destination holds no pointers (scalars, unit enums like `Alignment`, transparent
+        //    scalar wrappers like `NonZero<usize>`, owned `Atomic*` of scalars, tuples/arrays of
+        //    pointer-free types). This also covers pointer-to-address extraction (`*const () ->
+        //    usize` in `const_ptr::addr`, `NonNull<T> -> NonZero<usize>` in `NonNull::addr`):
+        //    converting to a pointer-free value cannot fabricate a pointer or mutate memory.
+        let dst_pf = match self.is_pointer_free(ds, dt, &[], 0)? {
+            Answer::Have(v) => v,
+            Answer::Need(need) => return Ok(Answer::Need(need)),
+        };
+        if dst_pf {
+            return Ok(Answer::Have(true));
+        }
+
+        // 2. Shared-to-shared reference reinterpretation (`&str -> &[u8]`, `&[u8] -> &str`, etc.)
+        //    where neither pointee contains `UnsafeCell`.
+        if let (PNode::Ref(Mutbl::Not, p1), PNode::Ref(Mutbl::Not, p2)) = (sn, dn) {
+            let c1 = match self.ty_has_unsafe_cell(ss, p1, &[], 0)? {
+                Answer::Have(v) => v,
+                Answer::Need(need) => return Ok(Answer::Need(need)),
+            };
+            if !c1 {
+                let c2 = match self.ty_has_unsafe_cell(ds, p2, &[], 0)? {
+                    Answer::Have(v) => v,
+                    Answer::Need(need) => return Ok(Answer::Need(need)),
+                };
+                if !c2 {
+                    return Ok(Answer::Have(true));
+                }
+            }
+        }
+
+        // 3. Exclusive-to-exclusive reference reinterpretation (`&mut T -> &mut U`).
+        if matches!((sn, dn), (PNode::Ref(Mutbl::Mut, _), PNode::Ref(Mutbl::Mut, _))) {
+            return Ok(Answer::Have(true));
+        }
+
+        // 4. `NonNull<T>` <-> `*mut T` / `&mut T` (`NonNull::as_ptr`, `NonNull::from_mut`),
+        //    and `*const T` / `&T` -> `NonNull<T>` (`NonNull::from_ref`) when `T` holds no
+        //    `UnsafeCell`.
+        if let (PNode::Adt(adt, _), PNode::Ptr(Mutbl::Mut, _)) = (sn, dn)
+            && self.provider.is_non_null_adt(adt)
+        {
+            return Ok(Answer::Have(true));
+        }
+        if let (PNode::Ptr(Mutbl::Mut, _) | PNode::Ref(Mutbl::Mut, _), PNode::Adt(adt, _)) = (sn, dn)
+            && self.provider.is_non_null_adt(adt)
+        {
+            return Ok(Answer::Have(true));
+        }
+        if let (PNode::Ptr(Mutbl::Not, p) | PNode::Ref(Mutbl::Not, p), PNode::Adt(adt, _)) = (sn, dn)
+            && self.provider.is_non_null_adt(adt)
+        {
+            return match self.ty_has_unsafe_cell(ss, p, &[], 0)? {
+                Answer::Have(has_cell) => Ok(Answer::Have(!has_cell)),
+                Answer::Need(need) => Ok(Answer::Need(need)),
+            };
+        }
+
+        // 5. Element-wise array transmute (`[T; N] -> [MaybeUninit<T>; N]` in `[T; N]::into_iter`,
+        //    `[MaybeUninit<T>; N] -> [T; N]` in `MaybeUninit::array_assume_init`).
+        if let (PNode::Array(e1, _), PNode::Array(e2, _)) = (sn, dn) {
+            return self.transmute_is_pure_in(ss, e1, ds, e2, depth + 1);
+        }
+
+        // 6. Generic single-field / transparent wrapper unwrap/wrap (`NonZero<T> <-> T`,
+        //    `MaybeUninit<T> <-> T`, `ManuallyDrop<T> <-> T`, `UnsafeCell<T> <-> T` by value)
+        //    even when `T` is an unspecialized `Param`.
+        if let PNode::Adt(adt, args) = sn {
+            match self.is_single_field_wrap_of(ss, adt, args, ds, dt)? {
+                Answer::Have(true) => return Ok(Answer::Have(true)),
+                Answer::Need(need) => return Ok(Answer::Need(need)),
+                Answer::Have(false) => {}
+            }
+        }
+        if let PNode::Adt(adt, args) = dn {
+            match self.is_single_field_wrap_of(ds, adt, args, ss, st)? {
+                Answer::Have(true) => return Ok(Answer::Have(true)),
+                Answer::Need(need) => return Ok(Answer::Need(need)),
+                Answer::Have(false) => {}
+            }
+        }
+
+        Ok(Answer::Have(false))
+    }
+
+    fn callable_in(
+        &self,
+        mut space: TySpace,
+        mut ty: PTy,
+    ) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
+        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+            let (sp, _, node) = self.resolve_in(space, ty, &[])?;
+            space = sp;
+            match node {
+                PNode::Ref(_, inner) => ty = inner,
+                PNode::Closure { owner, ordinal, args } => {
+                    let closure_args = if space == TySpace::Store && args.len != 0 {
+                        Some(args)
+                    } else if owner == self.owner {
+                        self.inst.type_args()
+                    } else {
+                        None
+                    };
+                    return Ok(Answer::Have(Target::Body(EffectInst::closure_with_args(
+                        owner,
+                        ordinal,
+                        closure_args,
+                    ))));
+                }
+                PNode::FnDef(key, args) => {
+                    return match space {
+                        TySpace::Body => self.provider.resolve_call_in(self.inst, Callee::FnItem { key, args }),
+                        TySpace::Store => self.provider.resolve_store_fn_def(key, args),
+                    };
+                }
+                PNode::FnPtr(_, header) => {
+                    return Ok(Answer::Have(match self.provider.fn_ptr_effects(header) {
+                        Some(row) => Target::Row { row, from: RowFrom::FnPtrType },
+                        None => Target::Unseen(Unseen::FnPtr),
+                    }));
+                }
+                PNode::Param(ix) => {
+                    return match self.owner_summary.param_row(ix) {
+                        ItemRow::Unmarked => Ok(Answer::Have(Target::Unseen(Unseen::Generic))),
+                        ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row))
+                        | ItemRow::Trusted { bound: row, .. } => {
+                            Ok(Answer::Have(Target::Row { row, from: RowFrom::Bound }))
+                        }
+                        ItemRow::Malformed(error) => Err(EffectDriverError::MalformedParamMark {
+                            callee: self.owner,
+                            param: ix,
+                            error,
+                        }),
+                    };
+                }
+                PNode::Dynamic(_) => return Ok(Answer::Have(Target::Unseen(Unseen::Dyn))),
+                _ => return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr))),
+            }
+        }
+        Err(EffectDriverError::TypeCycle(ty))
     }
 
     fn resolve_param_ty(&self, ty: PTy) -> Result<(PTy, PNode), EffectDriverError> {
@@ -363,16 +1054,6 @@ impl<'s, 'p, P: EffectProvider> CheckedEffectFacts<'s, 'p, P> {
             let node = self.node(cur)?;
             match node {
                 PNode::Pat(base, _) => cur = base,
-                PNode::Param(ix) => {
-                    if let Some(i) = usize::try_from(ix).ok()
-                        && let Some(&inst_ty) = self.type_args.get(i)
-                        && inst_ty != cur
-                    {
-                        cur = inst_ty;
-                        continue;
-                    }
-                    return Ok((cur, node));
-                }
                 other => return Ok((cur, other)),
             }
         }
@@ -380,7 +1061,7 @@ impl<'s, 'p, P: EffectProvider> CheckedEffectFacts<'s, 'p, P> {
     }
 }
 
-impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, P> {
+impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
     type Inst = EffectInst;
     type Need = EffectNeed;
     type Error = EffectDriverError;
@@ -400,7 +1081,7 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, P> {
             | PNode::ConstParam(_)
             | PNode::Foreign(_) => Shape::Scalar,
             PNode::Tuple(list) => {
-                let elems = self.tys.list(list).map_err(|_| EffectDriverError::MissingTypeList(list))?;
+                let elems = self.ty_list(list)?;
                 if elems.is_empty() { Shape::Scalar } else { Shape::Other }
             }
             PNode::Ref(mutbl, pointee) => Shape::Ref { mutbl, pointee },
@@ -408,8 +1089,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, P> {
             PNode::Array(elem, _) | PNode::Slice(elem) => Shape::Elem(elem),
             PNode::Adt(key, args) => {
                 if self.provider.is_box_adt(key) {
-                    let elems = self.tys.list(args).map_err(|_| EffectDriverError::MissingTypeList(args))?;
-                    if let Some(&pointee) = elems.first() {
+                    let elems = self.ty_list(args)?;
+                    if let Some(pointee) = elems.get(0) {
                         Shape::Boxed { pointee }
                     } else {
                         Shape::Other
@@ -445,48 +1126,80 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, P> {
     fn callee(&self, callee: Callee) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error> {
         match callee {
             Callee::Value(_) => Err(EffectDriverError::ValueCalleeDirectly),
-            Callee::FnItem { .. } | Callee::Method { .. } | Callee::Intrinsic { .. } => {
-                self.provider.resolve_callee(callee)
+            Callee::Method { key, args } if self.provider.is_fn_trait_method(key) => {
+                let list = self.ty_list(args)?;
+                if let Some(self_ty) = list.get(0) {
+                    return self.callable_in(TySpace::Body, self_ty);
+                }
+                self.provider.resolve_call_in(self.inst, callee)
+            }
+            Callee::FnItem { key, args } | Callee::Intrinsic { key, args }
+                if self.provider.is_const_eval_select_intrinsic(key) =>
+            {
+                // `const_eval_select<ARG, F, G, RET>`: at runtime always invokes `G` (arg #2).
+                let list = self.ty_list(args)?;
+                if let Some(rt_fn_ty) = list.get(2) {
+                    return self.callable_in(TySpace::Body, rt_fn_ty);
+                }
+                self.provider.resolve_call_in(self.inst, callee)
+            }
+            Callee::FnItem { key, args } | Callee::Intrinsic { key, args }
+                if self.provider.is_transmute_intrinsic(key) =>
+            {
+                let list = self.ty_list(args)?;
+                let row = if let (Some(src), Some(dst)) = (list.get(0), list.get(1)) {
+                    match self.transmute_is_pure(src, dst)? {
+                        Answer::Have(true) => EffectSet::PURE,
+                        Answer::Have(false) => EffectSet::STATE,
+                        Answer::Need(need) => return Ok(Answer::Need(need)),
+                    }
+                } else {
+                    EffectSet::STATE
+                };
+                Ok(Answer::Have(Target::Row { row, from: RowFrom::Intrinsic }))
+            }
+            Callee::Method { key, args } => {
+                // If `Self` is an uninstantiated type parameter of this body that carries an
+                // explicit effect bound (`impl<#[blaze::pure] P: Plants>`, `fn f<#[blaze::pure] Y>`),
+                // honor that bound directly for any trait method call on `Self`.
+                let list = self.ty_list(args)?;
+                if let Some(mut cur_ty) = list.get(0) {
+                    let mut cur_sp = TySpace::Body;
+                    for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+                        let (sp, _, node) = self.resolve_in(cur_sp, cur_ty, &[])?;
+                        cur_sp = sp;
+                        match node {
+                            PNode::Ref(_, inner) => cur_ty = inner,
+                            PNode::Param(ix) if cur_sp == TySpace::Body => {
+                                match self.owner_summary.param_row(ix) {
+                                    ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row))
+                                    | ItemRow::Trusted { bound: row, .. } => {
+                                        return Ok(Answer::Have(Target::Row { row, from: RowFrom::Bound }));
+                                    }
+                                    ItemRow::Malformed(error) => {
+                                        return Err(EffectDriverError::MalformedParamMark {
+                                            callee: self.owner,
+                                            param: ix,
+                                            error,
+                                        });
+                                    }
+                                    ItemRow::Unmarked => break,
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                self.provider.resolve_call_in(self.inst, Callee::Method { key, args })
+            }
+            Callee::FnItem { .. } | Callee::Intrinsic { .. } => {
+                self.provider.resolve_call_in(self.inst, callee)
             }
         }
     }
 
     fn callable(&self, ty: PTy) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error> {
-        let mut cur = ty;
-        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
-            let (_, node) = self.resolve_param_ty(cur)?;
-            match node {
-                PNode::Ref(_, inner) => cur = inner,
-                PNode::Closure { owner, ordinal, .. } => {
-                    return Ok(Answer::Have(Target::Body(EffectInst::Closure { owner, ordinal })));
-                }
-                PNode::FnDef(key, args) => {
-                    return self.provider.resolve_callee(Callee::FnItem { key, args });
-                }
-                PNode::FnPtr(_, header) => {
-                    return Ok(Answer::Have(match self.provider.fn_ptr_effects(header) {
-                        Some(row) => Target::Row { row, from: RowFrom::FnPtrType },
-                        None => Target::Unseen(Unseen::FnPtr),
-                    }));
-                }
-                PNode::Param(ix) => {
-                    return match self.owner_summary.param_row(ix) {
-                        ItemRow::Unmarked => Ok(Answer::Have(Target::Unseen(Unseen::Generic))),
-                        ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row)) => {
-                            Ok(Answer::Have(Target::Row { row, from: RowFrom::Bound }))
-                        }
-                        ItemRow::Malformed(error) => Err(EffectDriverError::MalformedParamMark {
-                            callee: self.owner,
-                            param: ix,
-                            error,
-                        }),
-                    };
-                }
-                PNode::Dynamic(_) => return Ok(Answer::Have(Target::Unseen(Unseen::Dyn))),
-                _ => return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr))),
-            }
-        }
-        Err(EffectDriverError::TypeCycle(ty))
+        self.callable_in(TySpace::Body, ty)
     }
 
     fn drop_glue(&self, ty: PTy) -> Result<Answer<Option<Target<Self::Inst>>, Self::Need>, Self::Error> {
@@ -509,7 +1222,7 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, P> {
                 | PNode::ConstParam(_)
                 | PNode::Foreign(_) => return Ok(Answer::Have(None)),
                 PNode::Tuple(list) => {
-                    let elems = self.tys.list(list).map_err(|_| EffectDriverError::MissingTypeList(list))?;
+                    let elems = self.ty_list(list)?;
                     if elems.is_empty() {
                         return Ok(Answer::Have(None));
                     }
@@ -534,6 +1247,52 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, P> {
             Answer::Need(need) => return Ok(Answer::Need(need)),
         };
         Ok(Answer::Have(summary.arg_bound(arg, key)?))
+    }
+
+    fn int_width(&self, ty: PTy) -> Option<(bool, u32)> {
+        let (_, node) = self.resolve_param_ty(ty).ok()?;
+        match node {
+            PNode::Int(blaze_typeck::IntTy::I8) => Some((true, 8)),
+            PNode::Int(blaze_typeck::IntTy::I16) => Some((true, 16)),
+            PNode::Int(blaze_typeck::IntTy::I32) => Some((true, 32)),
+            PNode::Int(blaze_typeck::IntTy::I64 | blaze_typeck::IntTy::Isize) => Some((true, 64)),
+            PNode::Int(blaze_typeck::IntTy::I128) => Some((true, 128)),
+            PNode::Uint(blaze_typeck::UintTy::U8) => Some((false, 8)),
+            PNode::Uint(blaze_typeck::UintTy::U16) => Some((false, 16)),
+            PNode::Uint(blaze_typeck::UintTy::U32) => Some((false, 32)),
+            PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize) => Some((false, 64)),
+            PNode::Uint(blaze_typeck::UintTy::U128) => Some((false, 128)),
+            _ => None,
+        }
+    }
+
+    fn const_item_scalar(&self, key: ItemKey) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
+        self.provider.const_item_scalar(key)
+    }
+
+    fn const_param_scalar(&self, index: u32) -> Option<u128> {
+        let ty = *self.type_args.get(usize::try_from(index).ok()?)?;
+        match self.store_tys.get(ty).copied()? {
+            PNode::ConstValue { bits, .. } => Some(bits),
+            _ => None,
+        }
+    }
+
+    fn type_size(&self, ty: PTy) -> Option<u64> {
+        let (_, _, node) = self.resolve_in(TySpace::Body, ty, &[]).ok()?;
+        match node {
+            PNode::Bool | PNode::Int(blaze_typeck::IntTy::I8) | PNode::Uint(blaze_typeck::UintTy::U8) => Some(1),
+            PNode::Int(blaze_typeck::IntTy::I16) | PNode::Uint(blaze_typeck::UintTy::U16) => Some(2),
+            PNode::Char
+            | PNode::Int(blaze_typeck::IntTy::I32)
+            | PNode::Uint(blaze_typeck::UintTy::U32)
+            | PNode::Float(blaze_typeck::FloatTy::F32) => Some(4),
+            PNode::Int(blaze_typeck::IntTy::I64 | blaze_typeck::IntTy::Isize)
+            | PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize)
+            | PNode::Float(blaze_typeck::FloatTy::F64) => Some(8),
+            PNode::Int(blaze_typeck::IntTy::I128) | PNode::Uint(blaze_typeck::UintTy::U128) => Some(16),
+            _ => None,
+        }
     }
 }
 
@@ -587,6 +1346,26 @@ where
     P: EffectProvider,
     B: EffectBodies<'a>,
 {
+    let mut solver = Solver::new(alloc);
+    check_body_effects_with_solver(&mut solver, body_view, checked, owner_summary, provider, bodies, alloc)
+}
+
+/// Resumable version of [`check_body_effects`] that preserves `solver`'s cached scans and settled
+/// SCC summaries across [`EffectCheckOutcome::Need`] rounds so deep call graphs resolve in O(N)
+/// scans instead of O(N^2).
+pub(crate) fn check_body_effects_with_solver<'a, 'b, 'c, P, B>(
+    solver: &mut Solver<'a, EffectInst>,
+    body_view: BodyView<'b>,
+    checked: &'b Checked<'c>,
+    owner_summary: FnEffectSummary<'b>,
+    provider: &'b P,
+    bodies: &mut B,
+    alloc: Alloc<'a>,
+) -> EffectCheckOutcome<'a>
+where
+    P: EffectProvider,
+    B: EffectBodies<'a>,
+{
     if let ItemRow::Malformed(err) = owner_summary.declared {
         return EffectCheckOutcome::Malformed(err);
     }
@@ -600,13 +1379,18 @@ where
         Err(e) => return EffectCheckOutcome::Error(EffectCheckError::Driver(e)),
     };
 
-    // Zero-cost fast path for unmarked code that calls no effect-bounded generic function.
-    if owner_summary.declared == ItemRow::Unmarked && !any_bounded_callee {
+    let all_trusted = matches!(
+        owner_summary.declared,
+        ItemRow::Trusted { bound, trusted } if bound.union(trusted) == EffectSet::ALL
+    );
+
+    // Zero-cost fast path for unmarked or fully-trusted code that calls no effect-bounded generic
+    // function.
+    if (owner_summary.declared == ItemRow::Unmarked || all_trusted) && !any_bounded_callee {
         return EffectCheckOutcome::Clean;
     }
 
-    let root = EffectInst::Item(body_view.owner);
-    let mut solver = Solver::new(alloc);
+    let root = EffectInst::item(body_view.owner);
     let mut src = DriverSource {
         root,
         body_view,
@@ -616,8 +1400,6 @@ where
         bodies,
         alloc,
         need_root_bound_args: any_bounded_callee,
-        root_bound_args: Vec::new_in(alloc),
-        root_scanned: false,
     };
 
     let mut declared_violation: Option<(Declared, Violation<EffectInst>)> = None;
@@ -635,19 +1417,34 @@ where
                 }
             }
         }
-        ItemRow::Unmarked => {
+        ItemRow::Trusted { bound, trusted } if bound.union(trusted) != EffectSet::ALL => {
+            let declared = Declared::Bound(bound);
+            match solver.solve(root, &mut src) {
+                Ok(Answer::Have(())) => {}
+                Ok(Answer::Need(need)) => return EffectCheckOutcome::Need(need),
+                Err(e) => return EffectCheckOutcome::Error(EffectCheckError::from_solve(e)),
+            }
+            if let Some(summary) = solver.summary(root) {
+                let judged = judge(summary);
+                if let Err(v) = check_declared(&judged, declared) {
+                    declared_violation = Some((declared, v));
+                }
+            }
+        }
+        ItemRow::Unmarked | ItemRow::Trusted { .. } => {
             // Only scan the root body to collect its bounded call arguments; avoid solving
             // unrelated unmarked callees of this body.
-            match src.ask(root) {
-                Ok(Answer::Have(_)) => {}
+            match solver.ensure_known(root, &mut src) {
+                Ok(Answer::Have(())) => {}
                 Ok(Answer::Need(need)) => return EffectCheckOutcome::Need(need),
-                Err(e) => return EffectCheckOutcome::Error(e),
+                Err(e) => return EffectCheckOutcome::Error(EffectCheckError::from_solve(e)),
             }
         }
         ItemRow::Malformed(err) => return EffectCheckOutcome::Malformed(err),
     }
 
-    let root_bound_args = core::mem::replace(&mut src.root_bound_args, Vec::new_in(alloc));
+    let mut root_bound_args: AVec<'a, BoundArg<EffectInst>> = Vec::new_in(alloc);
+    root_bound_args.extend_from_slice(solver.bound_args(root));
     for ba in root_bound_args.iter() {
         if let Target::Body(inst) | Target::Allocator(inst) = ba.value {
             match solver.solve(inst, &mut src) {
@@ -669,10 +1466,10 @@ where
 
     let mut findings: AVec<'a, EffectFinding<'a>> = Vec::new_in(alloc);
     if let Some((declared, violation)) = declared_violation {
-        findings.push(format_declared_finding(root, declared, violation, &solver, provider, alloc));
+        findings.push(format_declared_finding(root, declared, violation, solver, provider, alloc));
     }
     for v in arg_violations.iter() {
-        findings.push(format_arg_finding(root, *v, &solver, provider, alloc));
+        findings.push(format_arg_finding(root, *v, solver, provider, alloc));
     }
     EffectCheckOutcome::Violations(findings)
 }
@@ -714,8 +1511,6 @@ struct DriverSource<'a, 'b, 'c, 'm, P: EffectProvider, B: EffectBodies<'a>> {
     bodies: &'m mut B,
     alloc: Alloc<'a>,
     need_root_bound_args: bool,
-    root_bound_args: AVec<'a, BoundArg<EffectInst>>,
-    root_scanned: bool,
 }
 
 impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a, '_, '_, '_, P, B> {
@@ -729,32 +1524,32 @@ impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a,
             Ok(Answer::Need(need)) => return Ok(Answer::Need(need)),
             Err(e) => return Err(EffectCheckError::Driver(e)),
         };
-        let scanned = match got {
+        let (declared, scanned) = match got {
             BodyOrSummary::RootBody(body) => {
                 let facts = CheckedEffectFacts::from_checked(
+                    body,
                     self.body_view,
                     self.checked,
                     self.owner_summary,
                     self.provider,
                 );
-                scan(body, &facts, self.alloc)
+                (self.owner_summary.declared, scan(body, &facts, self.alloc))
             }
             BodyOrSummary::Body { body, tys, summary } => {
-                let facts = CheckedEffectFacts::from_parts(inst.owner_key(), tys, summary, self.provider);
-                scan(body, &facts, self.alloc)
+                let facts = CheckedEffectFacts::from_parts(body, inst, tys, summary, self.provider);
+                (summary.declared, scan(body, &facts, self.alloc))
             }
             BodyOrSummary::Summary(summary) => {
-                if inst == self.root && self.need_root_bound_args && !self.root_scanned {
+                if inst == self.root && self.need_root_bound_args {
                     return Ok(Answer::Need(EffectNeed::Body(self.root)));
                 }
                 return Ok(Answer::Have(Known::Summary(summary)));
             }
         };
         match scanned {
-            Ok(Answer::Have(s)) => {
-                if inst == self.root && !self.root_scanned {
-                    self.root_bound_args.extend_from_slice(&s.bound_args);
-                    self.root_scanned = true;
+            Ok(Answer::Have(mut s)) => {
+                if let ItemRow::Trusted { trusted, .. } = declared {
+                    s.trusted = trusted;
                 }
                 Ok(Answer::Have(Known::Scan(s)))
             }
@@ -1304,7 +2099,7 @@ bb1:
                 | K_ALLOC_HELPER
                 | K_CALLER_IMPURE
                 | K_CALLER_PURE
-                | K_MAP_SELF_CALL => Target::Body(EffectInst::Item(key)),
+                | K_MAP_SELF_CALL => Target::Body(EffectInst::item(key)),
                 _ => Target::Unseen(Unseen::Foreign),
             };
             Ok(Answer::Have(target))
@@ -1312,19 +2107,19 @@ bb1:
 
         fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
             let name = match inst {
-                EffectInst::Item(K_CELL_SET) => "Cell::set",
-                EffectInst::Item(K_BUMP) => "bump",
-                EffectInst::Item(K_OUTER) => "outer",
-                EffectInst::Item(K_BUMP_MUT) => "bump_mut",
-                EffectInst::Item(K_TOUCH_STATIC) => "touch_static",
-                EffectInst::Item(K_ALLOC_WRAPPER) => "alloc_wrapper",
-                EffectInst::Item(K_ALLOC_HELPER) => "alloc_helper",
-                EffectInst::Item(K_MAP) => "map",
-                EffectInst::Item(K_CALLER_IMPURE) => "caller_impure",
-                EffectInst::Item(K_CALLER_PURE) => "caller_pure",
-                EffectInst::Item(K_MAP_SELF_CALL) => "map_self",
-                EffectInst::Closure { owner: K_CALLER_IMPURE, ordinal: 0 } => "caller_impure::{closure#0}",
-                EffectInst::Closure { owner: K_CALLER_PURE, ordinal: 0 } => "caller_pure::{closure#0}",
+                EffectInst::Item { key: K_CELL_SET, .. } => "Cell::set",
+                EffectInst::Item { key: K_BUMP, .. } => "bump",
+                EffectInst::Item { key: K_OUTER, .. } => "outer",
+                EffectInst::Item { key: K_BUMP_MUT, .. } => "bump_mut",
+                EffectInst::Item { key: K_TOUCH_STATIC, .. } => "touch_static",
+                EffectInst::Item { key: K_ALLOC_WRAPPER, .. } => "alloc_wrapper",
+                EffectInst::Item { key: K_ALLOC_HELPER, .. } => "alloc_helper",
+                EffectInst::Item { key: K_MAP, .. } => "map",
+                EffectInst::Item { key: K_CALLER_IMPURE, .. } => "caller_impure",
+                EffectInst::Item { key: K_CALLER_PURE, .. } => "caller_pure",
+                EffectInst::Item { key: K_MAP_SELF_CALL, .. } => "map_self",
+                EffectInst::Closure { owner: K_CALLER_IMPURE, ordinal: 0, .. } => "caller_impure::{closure#0}",
+                EffectInst::Closure { owner: K_CALLER_PURE, ordinal: 0, .. } => "caller_pure::{closure#0}",
                 _ => {
                     let _ = write!(out, "{inst:?}");
                     return;
@@ -1392,7 +2187,7 @@ bb1:
         let view = make_body_view(K_UNMARKED);
         let checked = make_checked(&[K_BUMP, K_CELL_SET], alloc);
         let owner_summary = FnEffectSummary::unmarked(&[], checked.types.view());
-        let mut bodies = TestBodies::new(EffectInst::Item(K_UNMARKED), &[], alloc);
+        let mut bodies = TestBodies::new(EffectInst::item(K_UNMARKED), &[], alloc);
 
         let outcome = check_body_effects(view, &checked, owner_summary, &world, &mut bodies, alloc);
         assert!(matches!(outcome, EffectCheckOutcome::Clean), "unexpected outcome: {outcome:?}");
@@ -1423,8 +2218,8 @@ bb1:
             input_tys: checked.types.view(),
         };
         let mut bodies = TestBodies::new(
-            EffectInst::Item(K_BUMP_MUT),
-            &[(EffectInst::Item(K_BUMP_MUT), BUMP_MUT_BODY)],
+            EffectInst::item(K_BUMP_MUT),
+            &[(EffectInst::item(K_BUMP_MUT), BUMP_MUT_BODY)],
             alloc,
         );
 
@@ -1447,11 +2242,11 @@ bb1:
             input_tys: checked.types.view(),
         };
         let mut bodies = TestBodies::new(
-            EffectInst::Item(K_OUTER),
+            EffectInst::item(K_OUTER),
             &[
-                (EffectInst::Item(K_OUTER), OUTER_BODY),
-                (EffectInst::Item(K_BUMP), BUMP_BODY),
-                (EffectInst::Item(K_CELL_SET), CELL_SET_BODY),
+                (EffectInst::item(K_OUTER), OUTER_BODY),
+                (EffectInst::item(K_BUMP), BUMP_BODY),
+                (EffectInst::item(K_CELL_SET), CELL_SET_BODY),
             ],
             alloc,
         );
@@ -1473,7 +2268,7 @@ bb1:
         };
         assert_eq!(
             chain_bodies.as_slice(),
-            &[EffectInst::Item(K_OUTER), EffectInst::Item(K_BUMP), EffectInst::Item(K_CELL_SET)]
+            &[EffectInst::item(K_OUTER), EffectInst::item(K_BUMP), EffectInst::item(K_CELL_SET)]
         );
         assert_eq!(f.chain.last().map(|s| s.witness.cause), Some(Cause::Op(Op::SharedToMut)));
         assert!(f.message.as_str().contains("outer"), "msg: {}", f.message.as_str());
@@ -1503,8 +2298,8 @@ bb1:
             input_tys: checked.types.view(),
         };
         let mut bodies = TestBodies::new(
-            EffectInst::Item(K_TOUCH_STATIC),
-            &[(EffectInst::Item(K_TOUCH_STATIC), TOUCH_STATIC_BODY)],
+            EffectInst::item(K_TOUCH_STATIC),
+            &[(EffectInst::item(K_TOUCH_STATIC), TOUCH_STATIC_BODY)],
             alloc,
         );
         let outcome = check_body_effects(view, &checked, pure_summary, &world, &mut bodies, alloc);
@@ -1530,10 +2325,10 @@ bb1:
             input_tys: checked.types.view(),
         };
         let mut bodies = TestBodies::new(
-            EffectInst::Item(K_ALLOC_WRAPPER),
+            EffectInst::item(K_ALLOC_WRAPPER),
             &[
-                (EffectInst::Item(K_ALLOC_WRAPPER), ALLOC_WRAPPER_BODY),
-                (EffectInst::Item(K_ALLOC_HELPER), ALLOC_HELPER_BODY),
+                (EffectInst::item(K_ALLOC_WRAPPER), ALLOC_WRAPPER_BODY),
+                (EffectInst::item(K_ALLOC_HELPER), ALLOC_HELPER_BODY),
             ],
             alloc,
         );
@@ -1544,8 +2339,8 @@ bb1:
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].word, EffectSet::ALLOC);
         assert_eq!(findings[0].chain.len(), 2);
-        assert_eq!(findings[0].chain[0].body, EffectInst::Item(K_ALLOC_WRAPPER));
-        assert_eq!(findings[0].chain[1].body, EffectInst::Item(K_ALLOC_HELPER));
+        assert_eq!(findings[0].chain[0].body, EffectInst::item(K_ALLOC_WRAPPER));
+        assert_eq!(findings[0].chain[1].body, EffectInst::item(K_ALLOC_HELPER));
         assert_eq!(findings[0].chain[1].witness.cause, Cause::Row(RowFrom::Foreign));
         assert!(findings[0].message.as_str().contains("alloc_wrapper"), "msg: {}", findings[0].message.as_str());
         assert!(findings[0].message.as_str().contains("alloc_helper"), "msg: {}", findings[0].message.as_str());
@@ -1567,11 +2362,11 @@ bb1:
         let checked_impure = make_checked(&[K_MAP], alloc);
         let summary_impure = FnEffectSummary::unmarked(&[], checked_impure.types.view());
         let mut bodies_impure = TestBodies::new(
-            EffectInst::Item(K_CALLER_IMPURE),
+            EffectInst::item(K_CALLER_IMPURE),
             &[
-                (EffectInst::Item(K_CALLER_IMPURE), CALLER_IMPURE_BODY),
-                (EffectInst::Closure { owner: K_CALLER_IMPURE, ordinal: 0 }, IMPURE_CLOSURE_BODY),
-                (EffectInst::Item(K_CELL_SET), CELL_SET_BODY),
+                (EffectInst::item(K_CALLER_IMPURE), CALLER_IMPURE_BODY),
+                (EffectInst::closure(K_CALLER_IMPURE, 0), IMPURE_CLOSURE_BODY),
+                (EffectInst::item(K_CELL_SET), CELL_SET_BODY),
             ],
             alloc,
         );
@@ -1591,8 +2386,8 @@ bb1:
         assert_eq!(f.word, EffectSet::STATE);
         assert_eq!(f.span, Span { lo: 10, hi: 30 });
         assert_eq!(f.chain.len(), 2);
-        assert_eq!(f.chain[0].body, EffectInst::Closure { owner: K_CALLER_IMPURE, ordinal: 0 });
-        assert_eq!(f.chain[1].body, EffectInst::Item(K_CELL_SET));
+        assert_eq!(f.chain[0].body, EffectInst::closure(K_CALLER_IMPURE, 0));
+        assert_eq!(f.chain[1].body, EffectInst::item(K_CELL_SET));
         assert_eq!(f.chain[1].witness.cause, Cause::Op(Op::SharedToMut));
         assert!(f.message.as_str().contains("argument #0"), "msg: {}", f.message.as_str());
         assert!(
@@ -1607,10 +2402,10 @@ bb1:
         let checked_pure = make_checked(&[K_MAP], alloc);
         let summary_pure = FnEffectSummary::unmarked(&[], checked_pure.types.view());
         let mut bodies_pure = TestBodies::new(
-            EffectInst::Item(K_CALLER_PURE),
+            EffectInst::item(K_CALLER_PURE),
             &[
-                (EffectInst::Item(K_CALLER_PURE), CALLER_PURE_BODY),
-                (EffectInst::Closure { owner: K_CALLER_PURE, ordinal: 0 }, PURE_CLOSURE_BODY),
+                (EffectInst::item(K_CALLER_PURE), CALLER_PURE_BODY),
+                (EffectInst::closure(K_CALLER_PURE, 0), PURE_CLOSURE_BODY),
             ],
             alloc,
         );
@@ -1635,8 +2430,8 @@ bb1:
             input_tys: checked_self.types.view(),
         };
         let mut bodies_self = TestBodies::new(
-            EffectInst::Item(K_MAP_SELF_CALL),
-            &[(EffectInst::Item(K_MAP_SELF_CALL), MAP_SELF_CALL_BODY)],
+            EffectInst::item(K_MAP_SELF_CALL),
+            &[(EffectInst::item(K_MAP_SELF_CALL), MAP_SELF_CALL_BODY)],
             alloc,
         );
         let outcome = check_body_effects(
@@ -1656,8 +2451,8 @@ bb1:
             input_tys: checked_self.types.view(),
         };
         let mut bodies_unbounded = TestBodies::new(
-            EffectInst::Item(K_MAP_SELF_CALL),
-            &[(EffectInst::Item(K_MAP_SELF_CALL), MAP_SELF_CALL_BODY)],
+            EffectInst::item(K_MAP_SELF_CALL),
+            &[(EffectInst::item(K_MAP_SELF_CALL), MAP_SELF_CALL_BODY)],
             alloc,
         );
         let rejected = check_body_effects(

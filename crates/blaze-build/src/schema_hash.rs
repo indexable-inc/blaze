@@ -1,7 +1,8 @@
 //! Deterministic, structural BLAKE3 schema hashing for ground Rust/blaze types.
 //!
-//! Computes a 32-byte schema digest under [`SCHEMA_DOMAIN`] (`"blaze v2 schema 1"`, matching
-//! `blaze-format-core/src/schema.rs`) for any persistable ground [`PTy`]: primitives, arrays
+//! Computes a 32-byte schema digest under [`SCHEMA_DOMAIN`] (`"blaze-build type schema 1"`,
+//! distinct from `blaze-format-core`'s `"blaze v2 schema 1"` since it hashes structural `PTy`
+//! tags rather than `Part`-framed descriptions) for any persistable ground [`PTy`]: primitives, arrays
 //! `[T; N]`, slices `[T]`, tuples, structural `Record`s (canonicalized by sorted field name),
 //! structural unions, `Pat` range and const-set types, const-generic value arguments, and
 //! nominal ADTs (`struct`, `enum`, `union`) with their `repr` attributes, canonical item paths,
@@ -41,8 +42,8 @@ use blaze_typeck::{
 
 use crate::layout::{IntRepr, ReprAttrs};
 
-/// BLAKE3 derive-key domain shared with `blaze_format_core::schema::SCHEMA_DOMAIN`.
-pub const SCHEMA_DOMAIN: &str = "blaze v2 schema 1";
+/// BLAKE3 derive-key domain for structural `PTy` schema hashes (`blaze_type_schema_hash`).
+pub const SCHEMA_DOMAIN: &str = "blaze-build type schema 1";
 
 /// Maximum number of type/variant/field walk steps allowed in a single [`hash_type_schema`] call
 /// (Rule 18 bounded worklist).
@@ -961,8 +962,8 @@ mod tests {
     }
 
     #[test]
-    fn domain_matches_blaze_format_core() {
-        assert_eq!(SCHEMA_DOMAIN, "blaze v2 schema 1");
+    fn domain_is_distinct_type_schema_domain() {
+        assert_eq!(SCHEMA_DOMAIN, "blaze-build type schema 1");
     }
 
     #[test]

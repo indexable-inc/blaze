@@ -82,9 +82,9 @@ fn bindgen_is_told_the_shelf_resource_dir() {
     let alloc = blaze_own::testing::heap().alloc();
     let major = clang_major(PIN).expect("the pin's version");
     assert_eq!(major, "23");
-    let shelf = "/h/.blaze/v2/toolchain/clang/5d3179db";
+    let shelf = std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN);
     let c = CInputs {
-        shelf: Shelf { dir: shelf, clang_major: major },
+        shelf: Shelf { dir: &shelf, clang_major: major },
         sysroot: "/sdk",
         out_dir: "/o",
         package: "/p",
@@ -93,7 +93,8 @@ fn bindgen_is_told_the_shelf_resource_dir() {
     };
     let env = c_env(&c, alloc);
     let args = env.iter().find(|(k, _)| k.as_str() == "BINDGEN_EXTRA_CLANG_ARGS").map(|(_, v)| v.as_str());
-    assert_eq!(args, Some("-isysroot /sdk -resource-dir /h/.blaze/v2/toolchain/clang/5d3179db/lib/clang/23"));
+    let want_args = std::format!("-isysroot /sdk -resource-dir {shelf}/lib/clang/23");
+    assert_eq!(args, Some(want_args.as_str()));
     assert_eq!(clang_major("{\"version\": \"x.1\"}"), Err(PinError::NoVersion));
     assert_eq!(clang_major("{\"version\": \"23\"}"), Err(PinError::NoVersion));
     assert_eq!(clang_major("{}"), Err(PinError::NoVersion));

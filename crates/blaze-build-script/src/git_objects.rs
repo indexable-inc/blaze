@@ -70,7 +70,7 @@ impl<'a> Store<'a> {
                 dirs.push(dir);
             }
         }
-        dirs.insert(0, objects);
+        dirs.insert_shift(0, objects);
         for dir in dirs.iter() {
             if files.stat(&join(dir, "pack/multi-pack-index", alloc)).is_some() {
                 return Err(Refused::MultiPackIndex);

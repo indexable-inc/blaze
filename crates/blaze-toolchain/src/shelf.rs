@@ -36,7 +36,7 @@ pub trait Shelf {
 }
 
 /// The per-user shelf's folder beneath the home (toolchain.md, section 2).
-pub const HOME_SHELF: &str = ".blaze/v2/toolchain";
+pub const HOME_SHELF: &str = blaze_paths::home::TOOLCHAIN;
 
 /// Which shelf a file was looked for on ([`Shelf::at`]): with the file's digest, the whole
 /// place, since the shelf is flat (one file per record, named by its digest).

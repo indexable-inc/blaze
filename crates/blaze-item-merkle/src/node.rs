@@ -32,12 +32,11 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 use core::iter::FusedIterator;
-use core::mem::DropGuard;
 
 use blaze_blake3::Hasher;
 use blaze_id::ItemKey;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, UnmanagedVec};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::plant::MerklePlant;
 
@@ -450,13 +449,12 @@ pub fn encode_item_node_planted<'id, A: Allocator>(
     alloc: &BrandedAlloc<'id, A>,
     plant: impl Planted<MerklePlant>,
 ) -> Result<UnmanagedVec<'id, u8>, MerkleError> {
-    let mut edges = DropGuard::new(
-        UnmanagedVec::try_with_capacity_in(input.edges.len(), alloc)
-            .map_err(|_| MerkleError::AllocFailure)?,
+    let mut edges = LinearGuard::new(
+        alloc_vec(alloc, input.edges.len())?,
         move |v: UnmanagedVec<'id, MerkleEdge>| v.free(alloc),
     );
     edges
-        .try_extend_from_slice(input.edges, alloc)
+        .try_extend_from_slice(alloc, input.edges)
         .map_err(|_| MerkleError::AllocFailure)?;
     edges.sort_unstable();
     dedup_sorted_unmanaged(&mut edges);
@@ -497,9 +495,8 @@ pub fn encode_item_node_planted<'id, A: Allocator>(
         plant,
     )?;
 
-    let mut out = DropGuard::new(
-        UnmanagedVec::try_with_capacity_in(total_len, alloc)
-            .map_err(|_| MerkleError::AllocFailure)?,
+    let mut out = LinearGuard::new(
+        alloc_vec(alloc, total_len)?,
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
     );
     push_bytes(&mut out, &NODE_MAGIC, alloc)?;
@@ -526,7 +523,7 @@ pub fn encode_item_node_planted<'id, A: Allocator>(
         push_bytes(&mut out, edge.target.as_bytes(), alloc)?;
     }
 
-    Ok(DropGuard::dismiss(out))
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Zero-copy, zero-allocation borrowed view over the verified, strictly sorted edges table of a
@@ -889,9 +886,8 @@ pub fn canonicalize_surface_text<'id, A: Allocator>(
     raw: &[u8],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, MerkleError> {
-    let mut out = DropGuard::new(
-        UnmanagedVec::try_with_capacity_in(raw.len(), alloc)
-            .map_err(|_| MerkleError::AllocFailure)?,
+    let mut out = LinearGuard::new(
+        alloc_vec(alloc, raw.len())?,
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
     );
     let mut i = 0usize;
@@ -941,19 +937,19 @@ pub fn canonicalize_surface_text<'id, A: Allocator>(
         }
 
         if pending_space && !out.is_empty() {
-            out.try_push(b' ', alloc)
+            out.try_push(alloc, b' ')
                 .map_err(|_| MerkleError::AllocFailure)?;
         }
         pending_space = false;
 
         // String literal preserved verbatim (including comments/whitespace inside quotes)
         if b == b'"' {
-            out.try_push(b, alloc)
+            out.try_push(alloc, b)
                 .map_err(|_| MerkleError::AllocFailure)?;
             i += 1;
             let mut escaped = false;
             while let Some(&c) = raw.get(i) {
-                out.try_push(c, alloc)
+                out.try_push(alloc, c)
                     .map_err(|_| MerkleError::AllocFailure)?;
                 i += 1;
                 if escaped {
@@ -967,12 +963,12 @@ pub fn canonicalize_surface_text<'id, A: Allocator>(
             continue;
         }
 
-        out.try_push(b, alloc)
+        out.try_push(alloc, b)
             .map_err(|_| MerkleError::AllocFailure)?;
         i += 1;
     }
 
-    Ok(DropGuard::dismiss(out))
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// In-place deduplication of a sorted [`UnmanagedVec`] (zero unsafe, zero panicking indexing).
@@ -1012,12 +1008,23 @@ fn align_up_8(n: usize) -> Result<usize, MerkleError> {
 }
 
 #[inline]
+pub(crate) fn alloc_vec<'id, T, A: Allocator>(
+    alloc: &BrandedAlloc<'id, A>,
+    cap: usize,
+) -> Result<UnmanagedVec<'id, T>, MerkleError> {
+    match UnmanagedVec::try_with_capacity_in(alloc, cap) {
+        Ok(vec) => Ok(vec),
+        Err(_) => Err(MerkleError::AllocFailure),
+    }
+}
+
+#[inline]
 pub(crate) fn push_bytes<'id, A: Allocator>(
     out: &mut UnmanagedVec<'id, u8>,
     bytes: &[u8],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), MerkleError> {
-    out.try_extend_from_slice(bytes, alloc)
+    out.try_extend_from_slice(alloc, bytes)
         .map_err(|_| MerkleError::AllocFailure)
 }
 

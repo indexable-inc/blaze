@@ -460,7 +460,8 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
             let bit = 1u64 << i;
             if h.args & bit != 0 {
                 let sub = self.holds_at(a, depth + 1);
-                b |= if h.args_m & bit != 0 { sub } else { sub & !M };
+                let mask: u8 = if h.args_m & bit != 0 { 0xff } else { !M };
+                b |= sub & mask;
             }
         }
         b
@@ -1057,7 +1058,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 Some(up) => {
                     let above = p.mmask.get(up.index()).copied().unwrap_or(u8::MAX);
                     let in_struct = matches!(row.proj, Some(Proj::Field(_))) && p.is_struct(up);
-                    if in_struct { above & !(M | (M << REST_SHIFT)) } else { above }
+                    let keep = if in_struct { !(M | (M << REST_SHIFT)) } else { u8::MAX };
+                    above & keep
                 }
             };
             p.mmask.push(mask);
@@ -1717,10 +1719,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 if adt != k || a.boxed {
                     return self.types.holds(t);
                 }
-                let mut b = Types::<A>::mark_bits(a.mark);
-                if unguarded && a.mark == Mark::MustHandle && a.is_enum {
-                    b &= !M;
-                }
+                let mut b = if unguarded && a.mark == Mark::MustHandle && a.is_enum {
+                    0
+                } else {
+                    Types::<A>::mark_bits(a.mark)
+                };
                 if a.holder {
                     b |= self.types.apply(Holds::ALL_ARGS, args, 0);
                 }

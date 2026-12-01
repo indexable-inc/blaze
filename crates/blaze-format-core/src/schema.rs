@@ -41,8 +41,8 @@ const fn blaze_type_schema_hash<T: ?Sized>() -> [u8; 32] {
 ///
 /// Under Blaze (`cfg(blaze)`), delegates to the compiler-backed `blaze_type_schema_hash::<T>()`
 /// intrinsic (implemented by `blaze_build::schema_hash::hash_type_schema` under
-/// [`SCHEMA_DOMAIN`]). Under `rustc` (`cfg(not(blaze))`), falls back to hashing `T`'s size and
-/// alignment via [`schema_of`].
+/// `blaze_build::schema_hash::SCHEMA_DOMAIN`). Under `rustc` (`cfg(not(blaze))`), falls back to
+/// hashing `T`'s size and alignment via [`schema_of`].
 pub const fn schema_hash_of<T: 'static>() -> SchemaHash {
     #[cfg(blaze)]
     {

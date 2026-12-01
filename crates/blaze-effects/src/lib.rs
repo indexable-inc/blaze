@@ -49,7 +49,7 @@ pub use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet};
 pub use check::{
     ArgViolation, Declared, Judged, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
-pub use facts::{Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen};
+pub use facts::{Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen, intrinsic_effect_row};
 pub use marks::{Args, ItemRow, MarkError, MarksReader};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};
 pub use solve::{Known, SolveError, Solver, Source, Summary};

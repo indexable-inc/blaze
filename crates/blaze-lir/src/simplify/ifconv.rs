@@ -381,7 +381,11 @@ fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, dat
 }
 
 fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    if ty.bits(64) <= 32 {
+    let bits = ty.bits(64);
+    if bits < 32 {
+        let masked = trunc_u32(val & ((1u64 << bits) - 1));
+        push_inst(func, Op::Iconst, Flags::NONE, ty, masked)
+    } else if bits == 32 {
         push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
     } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
         push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
@@ -1063,7 +1067,7 @@ fn emit_switch_head<A: Allocator + Copy>(
         }
 
         let pty = Ty(at_u16(view.tys, j_params.start + k));
-        let res = if is_dense {
+        let res = if is_dense && sw.scrut_ty.bits(64) >= 4 {
             let mut vals = [default_val; MAX_SWITCH_CASES];
             for j in 0..m {
                 let case_idx = dense_order.get(j).copied().unwrap_or(0);

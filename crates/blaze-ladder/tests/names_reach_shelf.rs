@@ -21,7 +21,7 @@
 //! record bytes; cells read <c> (root directly <d>) of <n> defined; <u> reads of no group`
 //! then `DEPS` (the dependencies' totals) and `SOLVE` (seconds).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as
 //! tests/names_groups_shelf.rs.
 
 #![feature(allocator_api)]
@@ -169,7 +169,7 @@ fn table_kind(c: &blaze_scope::resolve::CrateNames<'_>, table: ItemKey) -> &'sta
 /// lines are also written to `<temp>/names_reach_shelf.<label>.out`.
 fn reach(label: &str, main: &str) {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/reach/src/main.rs".to_string(), main.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

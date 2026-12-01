@@ -77,6 +77,14 @@ impl<'io> LeasedBuf<'io> {
         ReturnBuf { lease: self }
     }
 
+    /// Consumes this lease when returning it to its originating [`BufferRing`],
+    /// yielding its `(group, buf_id)` coordinates.
+    #[blaze::consumes]
+    #[inline]
+    fn into_parts(self) -> (RingGroupId, RingBufId) {
+        (self.group, self.buf_id)
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) const fn new_for_ring(
@@ -312,20 +320,20 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
         req: ReturnBuf<'io>,
         plant: P,
     ) -> Result<(), LeaseError> {
-        let lease = req.into_lease();
-        if lease.group != self.group || lease.buf_id.0 >= self.count {
-            return Err(LeaseError::InvalidBufId { buf_id: lease.buf_id });
+        let (group, buf_id) = req.into_lease().into_parts();
+        if group != self.group || buf_id.0 >= self.count {
+            return Err(LeaseError::InvalidBufId { buf_id });
         }
-        let idx = usize::from(lease.buf_id.0);
+        let idx = usize::from(buf_id.0);
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
         let Some(slot) = self.in_flight_bits.get_mut(word) else {
-            return Err(LeaseError::InvalidBufId { buf_id: lease.buf_id });
+            return Err(LeaseError::InvalidBufId { buf_id });
         };
         let was_in_flight = (*slot & bit) != 0;
         if !was_in_flight {
             if !plant.has(LeasePlant::SkipDoubleReturnCheck) {
-                return Err(LeaseError::AlreadyReturned { buf_id: lease.buf_id });
+                return Err(LeaseError::AlreadyReturned { buf_id });
             }
             return Ok(());
         }

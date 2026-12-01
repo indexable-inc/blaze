@@ -1,4 +1,4 @@
-//! Flex layout components (the Clay model, docs/ui-model.md section 4). Plain data: layout reads these and writes `Laid`.
+//! Flex layout components (the Clay model, den:docs/ui-model.md section 4). Plain data: layout reads these and writes `Laid`.
 #![no_std]
 #![feature(register_tool)]
 #![register_tool(blaze)]

@@ -278,30 +278,6 @@ impl<T, const N: usize> FixedVec<T, N> {
     }
 }
 
-/// The old names, whose cost the name did not say; each forwards to the one that says it.
-impl<T, const N: usize> FixedVec<T, N> {
-    #[deprecated(note = "linear: use `insert_shift`, which says so")]
-    #[track_caller]
-    #[inline]
-    pub fn insert(&mut self, index: usize, value: T) -> Result<(), Full<T>> {
-        self.insert_shift(index, value)
-    }
-
-    #[deprecated(note = "linear: use `remove_shift`, or `remove_swap` when order does not matter")]
-    #[track_caller]
-    #[inline]
-    pub fn remove(&mut self, index: usize) -> T {
-        self.remove_shift(index)
-    }
-
-    #[deprecated(note = "renamed `remove_swap`, beside `remove_shift`")]
-    #[track_caller]
-    #[inline]
-    pub fn swap_remove(&mut self, index: usize) -> T {
-        self.remove_swap(index)
-    }
-}
-
 impl<T, const N: usize> Default for FixedVec<T, N> {
     #[inline]
     fn default() -> FixedVec<T, N> {

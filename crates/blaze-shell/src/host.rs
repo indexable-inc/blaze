@@ -1229,7 +1229,7 @@ fn run_child(
     };
     let blaze_profile = match snapshot {
         Snapshot::Take { blaze_profile_in } if program_base(program) == "blaze" => {
-            Some(Path::new(blaze_profile_in).join(".blaze/v2/profile.txt"))
+            Some(Path::new(blaze_profile_in).join(blaze_paths::checkout::PROFILE))
         }
         _ => None,
     };
@@ -1350,7 +1350,7 @@ pub struct ExternalEnd {
     /// Its status just before the first stop signal (`None`: nothing stopped it, or it was
     /// already reaped), or why `ps` could not read it.
     pub status_before_stop: Option<Result<ChildStatus, Box<ExternalError>>>,
-    /// The profile a `blaze` run writes (`<cwd>/.blaze/v2/profile.txt`), which says what a slow
+    /// The profile a `blaze` run writes (`<cwd>/.blaze/profile.txt`), which says what a slow
     /// one did (`blaze explain`); `None` for other programs.
     pub blaze_profile: Option<PathBuf>,
 }

@@ -145,20 +145,24 @@ pub fn detect_remote_context<'a>(
     let cmd_name = cmd_tok.raw.rsplit('/').next().unwrap_or(cmd_tok.raw);
     let rest = &completed[cmd_idx + 1..];
 
-    let provider = match cmd_name {
-        "git" => detect_git(rest)?,
-        "gh" => detect_gh(rest)?,
-        "cargo" => detect_cargo(rest)?,
-        "npm" | "bun" | "pnpm" => detect_js_pkg(rest, active_text, false)?,
-        "yarn" => detect_js_pkg(rest, active_text, true)?,
-        "brew" => detect_brew(rest)?,
+    let (provider, query_text, final_replace_start) = match cmd_name {
+        "git" => (detect_git(rest)?, active_text, replace_start),
+        "gh" => (detect_gh(rest)?, active_text, replace_start),
+        "cargo" => (detect_cargo(rest)?, active_text, replace_start),
+        "npm" | "bun" | "pnpm" => (detect_js_pkg(rest, active_text, false)?, active_text, replace_start),
+        "yarn" => (detect_js_pkg(rest, active_text, true)?, active_text, replace_start),
+        "brew" => (detect_brew(rest)?, active_text, replace_start),
+        "blaze" => {
+            let (provider, query, offset) = detect_blaze(rest, active_text)?;
+            (provider, query, replace_start + offset)
+        }
         _ => return None,
     };
 
     Some(RemoteContext {
         provider,
-        query: String::from_str_in(active_text, alloc),
-        replace_start,
+        query: String::from_str_in(query_text, alloc),
+        replace_start: final_replace_start,
         hint: provider.hint(),
     })
 }
@@ -608,6 +612,41 @@ fn detect_brew(rest: &[Token<'_>]) -> Option<RemoteProvider> {
     }
     let _pos = count_positionals(&rest[1..], is_brew_value_flag)?;
     Some(RemoteProvider::Homebrew)
+}
+
+fn is_blaze_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-p" | "--package"
+            | "--bin"
+            | "-o"
+            | "--output"
+            | "--target"
+            | "--grants"
+            | "--grant"
+            | "--workers"
+            | "--status-every"
+            | "--color"
+            | "--view"
+            | "--origin"
+            | "--origin-key"
+            | "--driver"
+            | "--block-scopes"
+    )
+}
+
+fn detect_blaze<'s>(rest: &[Token<'_>], active_text: &'s str) -> Option<(RemoteProvider, &'s str, usize)> {
+    let sub = rest.first()?.raw;
+    if !matches!(sub, "run" | "check" | "build" | "test") {
+        return None;
+    }
+    let pos = count_positionals(&rest[1..], is_blaze_value_flag)?;
+    if pos != 0 {
+        return None;
+    }
+    const PREFIX: &str = "github:";
+    let query = active_text.strip_prefix(PREFIX)?;
+    Some((RemoteProvider::GitHubRepo { insert_git_url: false }, query, PREFIX.len()))
 }
 
 /// Build the remote API URL, optional `gh api` path, and cache key for `(provider, query)`.
@@ -2192,6 +2231,36 @@ mod tests {
             let cut = br#"{"crates": [{"name": "serde", "max_version": "1.0.0", "downloads": 1}, {"name": "ser"#;
             let refused = parse_response(RemoteProvider::CratesIo, cut, alloc).map(|c| c.len());
             assert!(matches!(refused, Err(RemoteParseError { provider: RemoteProvider::CratesIo, len, .. }) if len == cut.len()), "{refused:?}");
+        });
+    }
+
+    #[test]
+    fn detect_blaze_github_prefix_across_commands() {
+        with_test_alloc(|alloc| {
+            for sub in ["run", "check", "build", "test"] {
+                let mut line = String::new_in(alloc);
+                let _ = write!(line, "blaze {sub} github:Burnt");
+                let ctx = detect_remote_context(line.as_str(), alloc)
+                    .expect("expected GitHub remote context for blaze");
+                assert_eq!(
+                    ctx.provider,
+                    RemoteProvider::GitHubRepo { insert_git_url: false }
+                );
+                assert_eq!(ctx.query.as_str(), "Burnt");
+                assert_eq!(&line.as_str()[ctx.replace_start..], "Burnt");
+            }
+
+            // Options with values before `github:` are skipped cleanly.
+            let with_opts = "blaze run -p app --grant net github:tokio-rs/tok";
+            let ctx = detect_remote_context(with_opts, alloc).expect("opts before github:");
+            assert_eq!(ctx.query.as_str(), "tokio-rs/tok");
+            assert_eq!(&with_opts[ctx.replace_start..], "tokio-rs/tok");
+
+            // Local path without `github:` prefix or non-target subcommand does not trigger remote search.
+            assert!(detect_remote_context("blaze run ./local", alloc).is_none());
+            assert!(detect_remote_context("blaze run ", alloc).is_none());
+            assert!(detect_remote_context("blaze gc github:rip", alloc).is_none());
+            assert!(detect_remote_context("blaze run -p github:rip", alloc).is_none());
         });
     }
 }

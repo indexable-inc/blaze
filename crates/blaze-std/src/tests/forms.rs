@@ -454,6 +454,7 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         opts: &[],
         positionals: &[],
         subcommands: &[],
+        ..
     };
     let parsed = spec.parse_in(&["-vv"], alloc).expect("cli");
     assert!(matches!(parsed, crate::cli::ParseOutcome::Matched(ref m) if m.flag_count("verbose") == 2));

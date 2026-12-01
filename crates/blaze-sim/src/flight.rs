@@ -88,7 +88,18 @@ impl<T> Flight<T> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn earliest(&self) -> Option<Nanos> {
-        self.waiting.iter().map(|&(due, _)| due).min()
+        let mut earliest: Option<Nanos> = None;
+        let waiting = self.waiting.as_slice();
+        let mut i = 0;
+        while i < waiting.len() {
+            let due = waiting[i].0;
+            earliest = Some(match earliest {
+                Some(cur) if cur <= due => cur,
+                _ => due,
+            });
+            i += 1;
+        }
+        earliest
     }
 
     /// One of the answers due by `now`, chosen by the tape: calm is the one asked first. `None`
@@ -118,7 +129,7 @@ impl<T> Flight<T> {
 
     /// A kill: everything in flight is gone. How many were.
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn kill(&mut self) -> usize {

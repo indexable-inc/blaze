@@ -55,6 +55,27 @@ use crate::run_parent::Front;
 use crate::start_list::{Certificate, Group, TodayGroup};
 use crate::store::plain_place::StoreAlloc;
 
+/// Why boot_image.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A refusal met after the first one `BuildBinder::refused` already holds.
+    AfterFirstRefusal,
+    /// A malformed vtable entry skipped while scanning for a vtable datum; missing datum fails at the caller.
+    MalformedVtableEntry,
+    /// A cached `BZBI01` image that fails structural validation is treated as a cache miss and rebuilt.
+    InvalidCachedImage,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
+            Ignore::MalformedVtableEntry => "malformed-vtable-entry: vtable entry scan failed while searching for a datum; absent datum is refused by the caller as MissingStatic",
+            Ignore::InvalidCachedImage => "invalid-cached-image: cached BZBI01 bytes failed structural verification and are treated as a cache miss so a fresh image is built",
+        }
+    }
+}
+
 /// Magic header for `WarmBootImage` version 1 (`BZBI01\0\0`).
 pub(crate) const MAGIC: [u8; 8] = *b"BZBI01\0\0";
 
@@ -660,15 +681,12 @@ impl<'b> ImageView<'b> {
             let desc_bytes = u64::try_from(TLS_DESC_BYTES).map_err(|_| BootImageError::Overflow { what: "tls_desc_bytes" })?;
             let row_bytes = u64::try_from(TLS_ROW_BYTES).map_err(|_| BootImageError::Overflow { what: "tls_row_bytes" })?;
             let desc_end = u64::from(tls_desc_area_off)
-                .checked_add(desc_bytes + TLS_CAP * row_bytes)
-                .ok_or(BootImageError::Overflow { what: "tls_desc_area_off" })?;
+                .checked_add(desc_bytes + TLS_CAP * row_bytes).ok_or_else(|| BootImageError::Overflow { what: "tls_desc_area_off" })?;
             let vars_bytes = u64::try_from(n_tls_vars)
                 .map_err(|_| BootImageError::Overflow { what: "tls_vars" })?
-                .checked_mul(8)
-                .ok_or(BootImageError::Overflow { what: "tls_vars end" })?;
+                .checked_mul(8).ok_or_else(|| BootImageError::Overflow { what: "tls_vars end" })?;
             let vars_end = desc_end
-                .checked_add(vars_bytes)
-                .ok_or(BootImageError::Overflow { what: "tls_vars end" })?;
+                .checked_add(vars_bytes).ok_or_else(|| BootImageError::Overflow { what: "tls_vars end" })?;
             if vars_end > u64::from(area_reserved_len) {
                 return Err(BootImageError::BadSection { what: "tls descriptor or index words past area_reserved_len" });
             }
@@ -682,8 +700,8 @@ impl<'b> ImageView<'b> {
 
         let mut cursor = HEADER_LEN;
         let take_padded = |cur: &mut usize, raw_len: usize, what: &'static str| -> Result<&'b [u8], BootImageError> {
-            let end = cur.checked_add(raw_len).ok_or(BootImageError::Overflow { what })?;
-            let padded = end.checked_next_multiple_of(8).ok_or(BootImageError::Overflow { what })?;
+            let end = cur.checked_add(raw_len).ok_or_else(|| BootImageError::Overflow { what })?;
+            let padded = end.checked_next_multiple_of(8).ok_or_else(|| BootImageError::Overflow { what })?;
             if padded > bytes.len() {
                 return Err(BootImageError::Short { len: bytes.len(), want: padded });
             }
@@ -704,13 +722,13 @@ impl<'b> ImageView<'b> {
         let data_len = usize::try_from(data_bytes_len).map_err(|_| BootImageError::Overflow { what: "data_bytes_len" })?;
         let area_bytes = take_padded(&mut cursor, area_len, "area_bytes")?;
         let data_bytes = take_padded(&mut cursor, data_len, "data_bytes")?;
-        let slots = take_padded(&mut cursor, n_slots.checked_mul(SLOT_ROW_LEN).ok_or(BootImageError::Overflow { what: "slots" })?, "slots")?;
-        let statics = take_padded(&mut cursor, n_statics.checked_mul(STATIC_ROW_LEN).ok_or(BootImageError::Overflow { what: "statics" })?, "statics")?;
-        let outside = take_padded(&mut cursor, n_outside.checked_mul(OUTSIDE_ROW_LEN).ok_or(BootImageError::Overflow { what: "outside" })?, "outside")?;
+        let slots = take_padded(&mut cursor, n_slots.checked_mul(SLOT_ROW_LEN).ok_or_else(|| BootImageError::Overflow { what: "slots" })?, "slots")?;
+        let statics = take_padded(&mut cursor, n_statics.checked_mul(STATIC_ROW_LEN).ok_or_else(|| BootImageError::Overflow { what: "statics" })?, "statics")?;
+        let outside = take_padded(&mut cursor, n_outside.checked_mul(OUTSIDE_ROW_LEN).ok_or_else(|| BootImageError::Overflow { what: "outside" })?, "outside")?;
         let outside_text = take_padded(&mut cursor, n_outside_text, "outside_text")?;
-        let tls_vars = take_padded(&mut cursor, n_tls_vars.checked_mul(TLS_VAR_ROW_LEN).ok_or(BootImageError::Overflow { what: "tls_vars" })?, "tls_vars")?;
-        let fixes = take_padded(&mut cursor, n_fixes.checked_mul(FIX_ROW_LEN).ok_or(BootImageError::Overflow { what: "fixes" })?, "fixes")?;
-        let unwind_spans = take_padded(&mut cursor, n_unwinds.checked_mul(UNWIND_ROW_LEN).ok_or(BootImageError::Overflow { what: "unwind_spans" })?, "unwind_spans")?;
+        let tls_vars = take_padded(&mut cursor, n_tls_vars.checked_mul(TLS_VAR_ROW_LEN).ok_or_else(|| BootImageError::Overflow { what: "tls_vars" })?, "tls_vars")?;
+        let fixes = take_padded(&mut cursor, n_fixes.checked_mul(FIX_ROW_LEN).ok_or_else(|| BootImageError::Overflow { what: "fixes" })?, "fixes")?;
+        let unwind_spans = take_padded(&mut cursor, n_unwinds.checked_mul(UNWIND_ROW_LEN).ok_or_else(|| BootImageError::Overflow { what: "unwind_spans" })?, "unwind_spans")?;
 
         if cursor != bytes.len() {
             return Err(BootImageError::Short { len: bytes.len(), want: cursor });
@@ -747,11 +765,11 @@ impl<'b> ImageView<'b> {
         for i in 0..n_slots {
             let s = view.slot(i);
             if s.code_off != NONE_U32 {
-                let code_end = u64::from(s.code_off).checked_add(u64::from(s.code_len)).ok_or(BootImageError::Overflow { what: "slot code range" })?;
+                let code_end = u64::from(s.code_off).checked_add(u64::from(s.code_len)).ok_or_else(|| BootImageError::Overflow { what: "slot code range" })?;
                 if code_end > u64::from(code_exec_len) {
                     return Err(BootImageError::BadSection { what: "slot code past code_exec_len" });
                 }
-                let relro_end = u64::from(s.relro_off).checked_add(u64::from(s.relro_len)).ok_or(BootImageError::Overflow { what: "slot relro range" })?;
+                let relro_end = u64::from(s.relro_off).checked_add(u64::from(s.relro_len)).ok_or_else(|| BootImageError::Overflow { what: "slot relro range" })?;
                 if s.relro_len > 0 && relro_end > u64::from(area_bytes_len) {
                     return Err(BootImageError::BadSection { what: "slot relro past area_bytes_len" });
                 }
@@ -763,7 +781,7 @@ impl<'b> ImageView<'b> {
                 Slab::Area => u64::from(area_reserved_len),
                 Slab::Data => u64::from(data_reserved_len),
             };
-            let end = u64::from(st.off).checked_add(u64::from(st.len)).ok_or(BootImageError::Overflow { what: "static range" })?;
+            let end = u64::from(st.off).checked_add(u64::from(st.len)).ok_or_else(|| BootImageError::Overflow { what: "static range" })?;
             if end > limit || !st.align.is_power_of_two() {
                 return Err(BootImageError::BadSection { what: "static out of range or bad alignment" });
             }
@@ -771,8 +789,7 @@ impl<'b> ImageView<'b> {
         for i in 0..n_outside {
             let o = view.outside_entry(i)?;
             let start = usize::try_from(o.name_off).map_err(|_| BootImageError::Overflow { what: "outside name_off" })?;
-            let end = start.checked_add(usize::try_from(o.name_len).map_err(|_| BootImageError::Overflow { what: "outside name_len" })?)
-                .ok_or(BootImageError::Overflow { what: "outside name end" })?;
+            let end = start.checked_add(usize::try_from(o.name_len).map_err(|_| BootImageError::Overflow { what: "outside name_len" })?).ok_or_else(|| BootImageError::Overflow { what: "outside name end" })?;
             let Some(name_bytes) = outside_text.get(start..end) else {
                 return Err(BootImageError::BadSection { what: "outside name past outside_text" });
             };
@@ -784,8 +801,7 @@ impl<'b> ImageView<'b> {
             let tv = view.tls_var(i);
             let want_idx = u32::try_from(i).map_err(|_| BootImageError::Overflow { what: "tls var index" })?;
             let want_off = tls_desc_end
-                .checked_add(u64::from(want_idx).checked_mul(8).ok_or(BootImageError::Overflow { what: "tls var off" })?)
-                .ok_or(BootImageError::Overflow { what: "tls var off" })?;
+                .checked_add(u64::from(want_idx).checked_mul(8).ok_or_else(|| BootImageError::Overflow { what: "tls var off" })?).ok_or_else(|| BootImageError::Overflow { what: "tls var off" })?;
             if tv.var_index != want_idx || tv.template_static_index >= tls_desc_static_index || u64::from(tv.index_word_off) != want_off {
                 return Err(BootImageError::BadSection { what: "tls_var entry out of order or out of range" });
             }
@@ -796,7 +812,7 @@ impl<'b> ImageView<'b> {
                 Slab::Area => u64::from(area_bytes_len),
                 Slab::Data => u64::from(data_bytes_len),
             };
-            let end = u64::from(fix.offset).checked_add(8).ok_or(BootImageError::Overflow { what: "fix offset" })?;
+            let end = u64::from(fix.offset).checked_add(8).ok_or_else(|| BootImageError::Overflow { what: "fix offset" })?;
             if end > limit {
                 return Err(BootImageError::BadSection { what: "fix offset past slab" });
             }
@@ -810,7 +826,7 @@ impl<'b> ImageView<'b> {
             if span.code_lo_off >= span.code_hi_off || span.code_hi_off > code_exec_len || span.eh_len == 0 {
                 return Err(BootImageError::BadSection { what: "invalid unwind span" });
             }
-            let eh_end = u64::from(span.eh_at_off).checked_add(u64::from(span.eh_len)).ok_or(BootImageError::Overflow { what: "eh_end" })?;
+            let eh_end = u64::from(span.eh_at_off).checked_add(u64::from(span.eh_len)).ok_or_else(|| BootImageError::Overflow { what: "eh_end" })?;
             if eh_end > u64::from(area_bytes_len) || span.slot >= slot_count {
                 return Err(BootImageError::BadSection { what: "unwind span eh/slot out of range" });
             }
@@ -873,11 +889,10 @@ impl<'b> ImageView<'b> {
     pub(crate) fn static_entry(&self, i: usize) -> Result<StaticEntry, BootImageError> {
         let row = i
             .checked_mul(STATIC_ROW_LEN)
-            .and_then(|base| self.statics.get(base..base + STATIC_ROW_LEN))
-            .ok_or(BootImageError::BadSection { what: "static entry index out of range" })?;
+            .and_then(|base| self.statics.get(base..base + STATIC_ROW_LEN)).ok_or_else(|| BootImageError::BadSection { what: "static entry index out of range" })?;
         let mut symbol = [0u8; 32];
         symbol.copy_from_slice(&row[0..32]);
-        let room = Slab::from_byte(row[44]).ok_or(BootImageError::BadSection { what: "invalid static room byte" })?;
+        let room = Slab::from_byte(row[44]).ok_or_else(|| BootImageError::BadSection { what: "invalid static room byte" })?;
         Ok(StaticEntry {
             symbol,
             off: read_u32(row, 32),
@@ -894,8 +909,7 @@ impl<'b> ImageView<'b> {
     pub(crate) fn outside_entry(&self, i: usize) -> Result<OutsideEntry, BootImageError> {
         let row = i
             .checked_mul(OUTSIDE_ROW_LEN)
-            .and_then(|base| self.outside.get(base..base + OUTSIDE_ROW_LEN))
-            .ok_or(BootImageError::BadSection { what: "outside entry index out of range" })?;
+            .and_then(|base| self.outside.get(base..base + OUTSIDE_ROW_LEN)).ok_or_else(|| BootImageError::BadSection { what: "outside entry index out of range" })?;
         let mut symbol = [0u8; 32];
         symbol.copy_from_slice(&row[0..32]);
         let weak = match row[40] {
@@ -943,10 +957,9 @@ impl<'b> ImageView<'b> {
     pub(crate) fn fix_entry(&self, i: usize) -> Result<FixEntry, BootImageError> {
         let row = i
             .checked_mul(FIX_ROW_LEN)
-            .and_then(|base| self.fixes.get(base..base + FIX_ROW_LEN))
-            .ok_or(BootImageError::BadSection { what: "fix entry index out of range" })?;
-        let slab = Slab::from_byte(row[8]).ok_or(BootImageError::BadSection { what: "invalid fix slab" })?;
-        let kind = FixKind::from_byte(row[9]).ok_or(BootImageError::BadSection { what: "invalid fix kind" })?;
+            .and_then(|base| self.fixes.get(base..base + FIX_ROW_LEN)).ok_or_else(|| BootImageError::BadSection { what: "fix entry index out of range" })?;
+        let slab = Slab::from_byte(row[8]).ok_or_else(|| BootImageError::BadSection { what: "invalid fix slab" })?;
+        let kind = FixKind::from_byte(row[9]).ok_or_else(|| BootImageError::BadSection { what: "invalid fix kind" })?;
         Ok(FixEntry { offset: read_u32(row, 0), index: read_u32(row, 4), slab, kind })
     }
 
@@ -1083,12 +1096,12 @@ pub(crate) fn build_image_with_sota_flag(
     let mut group_code_off: AVec<'_, u32> = Vec::with_capacity_in(groups.len(), alloc);
     for view in code_views.iter() {
         let align = 1usize << usize::from(view.code_align());
-        let off = code_cursor.checked_next_multiple_of(align).ok_or(BootImageError::Overflow { what: "code align" })?;
-        let end = off.checked_add(view.code().len()).ok_or(BootImageError::Overflow { what: "code len" })?;
+        let off = code_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
+        let end = off.checked_add(view.code().len()).ok_or_else(|| BootImageError::Overflow { what: "code len" })?;
         group_code_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "code_off" })?);
         code_cursor = end;
     }
-    let code_exec_len = code_cursor.checked_next_multiple_of(16).ok_or(BootImageError::Overflow { what: "code_exec_len" })?;
+    let code_exec_len = code_cursor.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "code_exec_len" })?;
 
     // 4. Layout pass 1: non-executable area data (RO statics, relro, eh, TLS index words) + writable/zeroed data.
     let mut area_cursor = code_exec_len;
@@ -1110,14 +1123,14 @@ pub(crate) fn build_image_with_sota_flag(
         let len_u32 = u32::try_from(len_usize).map_err(|_| BootImageError::Overflow { what: "static len u32" })?;
         match dview.place() {
             DatumPlace::ReadOnly => {
-                let off = area_cursor.checked_next_multiple_of(align_usize).ok_or(BootImageError::Overflow { what: "ro static align" })?;
-                area_cursor = off.checked_add(len_usize.max(1)).ok_or(BootImageError::Overflow { what: "ro static len" })?;
+                let off = area_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "ro static align" })?;
+                area_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "ro static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "ro static off" })?;
                 static_list.push(StaticEntry { symbol: sym, off: off_u32, len: len_u32, align: align_u32, room: Slab::Area });
             }
             DatumPlace::Writable => {
-                let off = data_cursor.checked_next_multiple_of(align_usize).ok_or(BootImageError::Overflow { what: "rw static align" })?;
-                data_cursor = off.checked_add(len_usize.max(1)).ok_or(BootImageError::Overflow { what: "rw static len" })?;
+                let off = data_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "rw static align" })?;
+                data_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "rw static len" })?;
                 let off_u32 = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "rw static off" })?;
                 static_list.push(StaticEntry { symbol: sym, off: off_u32, len: len_u32, align: align_u32, room: Slab::Data });
             }
@@ -1135,11 +1148,11 @@ pub(crate) fn build_image_with_sota_flag(
     let data_bytes_len = data_cursor;
     let mut data_reserved_cursor = data_bytes_len;
     for &(_, st_pos) in zeroed_indices.iter() {
-        let st = static_list.get_mut(st_pos).ok_or(BootImageError::BadSection { what: "zeroed static index out of range" })?;
+        let st = static_list.get_mut(st_pos).ok_or_else(|| BootImageError::BadSection { what: "zeroed static index out of range" })?;
         let align_usize = usize::try_from(st.align).map_err(|_| BootImageError::Overflow { what: "zeroed align" })?;
         let len_usize = usize::try_from(st.len).map_err(|_| BootImageError::Overflow { what: "zeroed len" })?;
-        let off = data_reserved_cursor.checked_next_multiple_of(align_usize).ok_or(BootImageError::Overflow { what: "zeroed off" })?;
-        data_reserved_cursor = off.checked_add(len_usize.max(1)).ok_or(BootImageError::Overflow { what: "zeroed end" })?;
+        let off = data_reserved_cursor.checked_next_multiple_of(align_usize).ok_or_else(|| BootImageError::Overflow { what: "zeroed off" })?;
+        data_reserved_cursor = off.checked_add(len_usize.max(1)).ok_or_else(|| BootImageError::Overflow { what: "zeroed end" })?;
         st.off = u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "zeroed off u32" })?;
     }
     let data_reserved_len = data_reserved_cursor;
@@ -1151,8 +1164,8 @@ pub(crate) fn build_image_with_sota_flag(
             group_relro_off.push(0);
         } else {
             let align = 1usize << usize::from(view.relro_align());
-            let off = area_cursor.checked_next_multiple_of(align).ok_or(BootImageError::Overflow { what: "relro align" })?;
-            area_cursor = off.checked_add(view.relro().len()).ok_or(BootImageError::Overflow { what: "relro len" })?;
+            let off = area_cursor.checked_next_multiple_of(align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
+            area_cursor = off.checked_add(view.relro().len()).ok_or_else(|| BootImageError::Overflow { what: "relro len" })?;
             group_relro_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "relro off" })?);
         }
     }
@@ -1174,8 +1187,8 @@ pub(crate) fn build_image_with_sota_flag(
         let code_at = u64::from(geometry.area_start) + u64::from(code_off);
         eh::entry(&uw, Placed { entry_at: 0, code_at, personality: personality_thunk }, &mut eh_scratch)
             .map_err(|why| BootImageError::Eh { symbol: g.symbol, why })?;
-        let off = area_cursor.checked_next_multiple_of(8).ok_or(BootImageError::Overflow { what: "eh align" })?;
-        area_cursor = off.checked_add(eh_scratch.len()).ok_or(BootImageError::Overflow { what: "eh len" })?;
+        let off = area_cursor.checked_next_multiple_of(8).ok_or_else(|| BootImageError::Overflow { what: "eh align" })?;
+        area_cursor = off.checked_add(eh_scratch.len()).ok_or_else(|| BootImageError::Overflow { what: "eh len" })?;
         group_eh_off.push(u32::try_from(off).map_err(|_| BootImageError::Overflow { what: "eh off" })?);
     }
 
@@ -1207,18 +1220,16 @@ pub(crate) fn build_image_with_sota_flag(
         if static_list.len() >= MOST_STATICS {
             return Err(BootImageError::LimitExceeded { what: "statics", count: static_list.len() + 1, cap: MOST_STATICS });
         }
-        let desc_off = area_bytes_len.checked_next_multiple_of(16).ok_or(BootImageError::Overflow { what: "tls desc align" })?;
+        let desc_off = area_bytes_len.checked_next_multiple_of(16).ok_or_else(|| BootImageError::Overflow { what: "tls desc align" })?;
         let desc_total = TLS_DESC_BYTES
-            .checked_add(usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })? * TLS_ROW_BYTES)
-            .ok_or(BootImageError::Overflow { what: "tls desc size" })?;
-        let desc_end = desc_off.checked_add(desc_total).ok_or(BootImageError::Overflow { what: "tls desc end" })?;
+            .checked_add(usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })? * TLS_ROW_BYTES).ok_or_else(|| BootImageError::Overflow { what: "tls desc size" })?;
+        let desc_end = desc_off.checked_add(desc_total).ok_or_else(|| BootImageError::Overflow { what: "tls desc end" })?;
         for (vi, &sym) in tls_symbols.iter().enumerate() {
             let Some(&tpl_idx) = static_map.get(&sym) else {
                 return Err(BootImageError::MissingStatic { symbol: sym });
             };
             let word_off = desc_end
-                .checked_add(vi.checked_mul(8).ok_or(BootImageError::Overflow { what: "tls word off" })?)
-                .ok_or(BootImageError::Overflow { what: "tls word off" })?;
+                .checked_add(vi.checked_mul(8).ok_or_else(|| BootImageError::Overflow { what: "tls word off" })?).ok_or_else(|| BootImageError::Overflow { what: "tls word off" })?;
             let word_off_u32 = u32::try_from(word_off).map_err(|_| BootImageError::Overflow { what: "tls word off" })?;
             let var_index = u32::try_from(vi).map_err(|_| BootImageError::Overflow { what: "tls var index" })?;
             tls_vars.push(TlsVarEntry {
@@ -1230,8 +1241,7 @@ pub(crate) fn build_image_with_sota_flag(
             tls_var_map.insert(sym, word_off_u32);
         }
         let reserved = desc_end
-            .checked_add(tls_symbols.len().checked_mul(8).ok_or(BootImageError::Overflow { what: "area_reserved_len" })?)
-            .ok_or(BootImageError::Overflow { what: "area_reserved_len" })?;
+            .checked_add(tls_symbols.len().checked_mul(8).ok_or_else(|| BootImageError::Overflow { what: "area_reserved_len" })?).ok_or_else(|| BootImageError::Overflow { what: "area_reserved_len" })?;
         let desc_off_u32 = u32::try_from(desc_off).map_err(|_| BootImageError::Overflow { what: "tls_desc_area_off" })?;
         let st_idx = u32::try_from(static_list.len()).map_err(|_| BootImageError::Overflow { what: "tls desc static index" })?;
         let desc_len_u32 = u32::try_from(TLS_DESC_BYTES).map_err(|_| BootImageError::Overflow { what: "tls desc len" })?;
@@ -1275,18 +1285,18 @@ pub(crate) fn build_image_with_sota_flag(
             return Err(BootImageError::MissingStatic { symbol: sym });
         };
         let st_usize = usize::try_from(st_idx).map_err(|_| BootImageError::Overflow { what: "st_idx" })?;
-        let st = *static_list.get(st_usize).ok_or(BootImageError::MissingStatic { symbol: sym })?;
+        let st = *static_list.get(st_usize).ok_or_else(|| BootImageError::MissingStatic { symbol: sym })?;
         let off = usize::try_from(st.off).map_err(|_| BootImageError::Overflow { what: "static off" })?;
         let len = dview.bytes().len();
-        let end = off.checked_add(len).ok_or(BootImageError::Overflow { what: "static end" })?;
+        let end = off.checked_add(len).ok_or_else(|| BootImageError::Overflow { what: "static end" })?;
         let (base_at, dst_slice) = match st.room {
             Slab::Area => (
                 u64::from(geometry.area_start) + u64::from(st.off),
-                area_bytes.get_mut(off..end).ok_or(BootImageError::BadSection { what: "area static slice out of range" })?,
+                area_bytes.get_mut(off..end).ok_or_else(|| BootImageError::BadSection { what: "area static slice out of range" })?,
             ),
             Slab::Data => (
                 u64::from(st.off),
-                data_bytes.get_mut(off..end).ok_or(BootImageError::BadSection { what: "data static slice out of range" })?,
+                data_bytes.get_mut(off..end).ok_or_else(|| BootImageError::BadSection { what: "data static slice out of range" })?,
             ),
         };
         let mut binder = BuildBinder {
@@ -1302,15 +1312,16 @@ pub(crate) fn build_image_with_sota_flag(
             refused: None,
         };
         let filled = datum::fill(&dview, CodeSymbol(sym), base_at, &mut binder, dst_slice);
-        if let Some(why) = binder.refused.take() {
-            return Err(why);
+        match binder.refused {
+            Some(why) => return Err(why),
+            None => binder.refused = None,
         }
         filled.map_err(|why| BootImageError::Fill { symbol: sym, why })?;
 
         // Record rebase fixes for every word of the datum.
         for w in 0..dview.words() {
             let word = dview.word(w);
-            let fix_off = st.off.checked_add(word.at).ok_or(BootImageError::Overflow { what: "datum word off" })?;
+            let fix_off = st.off.checked_add(word.at).ok_or_else(|| BootImageError::Overflow { what: "datum word off" })?;
             let (kind, index) = match word.target {
                 OWN_DATUM => match st.room {
                     Slab::Area => (FixKind::CodeBase, 0),
@@ -1327,11 +1338,11 @@ pub(crate) fn build_image_with_sota_flag(
 
     // Place every function group's code, relro, and `.eh_frame`.
     for (gi, g) in groups.iter().enumerate() {
-        let view = *code_views.get(gi).ok_or(BootImageError::BadSection { what: "code_views index out of range" })?;
-        let slot_idx = *group_slots.get(gi).ok_or(BootImageError::BadSection { what: "group_slots index out of range" })?;
-        let code_off = *group_code_off.get(gi).ok_or(BootImageError::BadSection { what: "group_code_off index out of range" })?;
+        let view = *code_views.get(gi).ok_or_else(|| BootImageError::BadSection { what: "code_views index out of range" })?;
+        let slot_idx = *group_slots.get(gi).ok_or_else(|| BootImageError::BadSection { what: "group_slots index out of range" })?;
+        let code_off = *group_code_off.get(gi).ok_or_else(|| BootImageError::BadSection { what: "group_code_off index out of range" })?;
         let code_len = u32::try_from(view.code().len()).map_err(|_| BootImageError::Overflow { what: "code_len" })?;
-        let relro_off = *group_relro_off.get(gi).ok_or(BootImageError::BadSection { what: "group_relro_off index out of range" })?;
+        let relro_off = *group_relro_off.get(gi).ok_or_else(|| BootImageError::BadSection { what: "group_relro_off index out of range" })?;
         let relro_len = u32::try_from(view.relro().len()).map_err(|_| BootImageError::Overflow { what: "relro_len" })?;
 
         let code_start = usize::try_from(code_off).map_err(|_| BootImageError::Overflow { what: "code_start" })?;
@@ -1362,17 +1373,15 @@ pub(crate) fn build_image_with_sota_flag(
         // so `split_at_mut(code_exec_len)` gives disjoint mutable slices with zero extra copy!
         let (exec_slab, ro_slab) = area_bytes.split_at_mut(code_exec_len);
         let code_dst = exec_slab
-            .get_mut(code_start..code_end)
-            .ok_or(BootImageError::BadSection { what: "code slice out of range" })?;
+            .get_mut(code_start..code_end).ok_or_else(|| BootImageError::BadSection { what: "code slice out of range" })?;
         let mut empty_relro = [0u8; 0];
         let relro_dst: &mut [u8] = if relro_len == 0 {
             &mut empty_relro
         } else {
-            let rel_start = relro_start.checked_sub(code_exec_len).ok_or(BootImageError::BadSection { what: "relro before code_exec_len" })?;
-            let rel_end = relro_end.checked_sub(code_exec_len).ok_or(BootImageError::BadSection { what: "relro end before code_exec_len" })?;
+            let rel_start = relro_start.checked_sub(code_exec_len).ok_or_else(|| BootImageError::BadSection { what: "relro before code_exec_len" })?;
+            let rel_end = relro_end.checked_sub(code_exec_len).ok_or_else(|| BootImageError::BadSection { what: "relro end before code_exec_len" })?;
             ro_slab
-                .get_mut(rel_start..rel_end)
-                .ok_or(BootImageError::BadSection { what: "relro slice out of range" })?
+                .get_mut(rel_start..rel_end).ok_or_else(|| BootImageError::BadSection { what: "relro slice out of range" })?
         };
 
         let placed = blaze_code::place::place_resolved(
@@ -1384,15 +1393,16 @@ pub(crate) fn build_image_with_sota_flag(
             relro_dst,
             g.values,
         );
-        if let Some(why) = binder.refused.take() {
-            return Err(why);
+        match binder.refused {
+            Some(why) => return Err(why),
+            None => binder.refused = None,
         }
         placed.map_err(|why| BootImageError::Place { symbol: g.symbol, why })?;
 
         // Record rebase fixes for relro words.
         for w in 0..view.words() {
             let word = view.word(w);
-            let fix_off = relro_off.checked_add(word.at).ok_or(BootImageError::Overflow { what: "relro word off" })?;
+            let fix_off = relro_off.checked_add(word.at).ok_or_else(|| BootImageError::Overflow { what: "relro word off" })?;
             let (kind, index) = match word.target {
                 OWN_CODE | OWN_RELRO => (FixKind::CodeBase, 0),
                 t_idx => {
@@ -1405,7 +1415,7 @@ pub(crate) fn build_image_with_sota_flag(
 
         // Update slot metadata.
         let slot_usize = usize::try_from(slot_idx).map_err(|_| BootImageError::Overflow { what: "slot_idx" })?;
-        let slot_entry = slot_list.get_mut(slot_usize).ok_or(BootImageError::BadSection { what: "slot_list index out of range" })?;
+        let slot_entry = slot_list.get_mut(slot_usize).ok_or_else(|| BootImageError::BadSection { what: "slot_list index out of range" })?;
         *slot_entry = SlotEntry {
             symbol: g.symbol,
             record_id: g.record_id,
@@ -1416,7 +1426,7 @@ pub(crate) fn build_image_with_sota_flag(
         };
 
         // Build `.eh_frame` + LSDA entry and verify & record its 1–3 ABSPTR CodeBase fixes.
-        let eh_off = *group_eh_off.get(gi).ok_or(BootImageError::BadSection { what: "group_eh_off index out of range" })?;
+        let eh_off = *group_eh_off.get(gi).ok_or_else(|| BootImageError::BadSection { what: "group_eh_off index out of range" })?;
         if eh_off != NONE_U32 {
             let uw = unwind::read(view).map_err(|why| BootImageError::Unwind { symbol: g.symbol, why })?;
             let entry_at = u64::from(geometry.area_start) + u64::from(eh_off);
@@ -1425,13 +1435,12 @@ pub(crate) fn build_image_with_sota_flag(
             let eh_start = usize::try_from(eh_off).map_err(|_| BootImageError::Overflow { what: "eh_start" })?;
             let eh_end = eh_start + eh_scratch.len();
             area_bytes
-                .get_mut(eh_start..eh_end)
-                .ok_or(BootImageError::BadSection { what: "eh slice out of range" })?
+                .get_mut(eh_start..eh_end).ok_or_else(|| BootImageError::BadSection { what: "eh slice out of range" })?
                 .copy_from_slice(&eh_scratch);
 
             // Verify exact ABSPTR byte offsets written by `blaze_code::eh::entry` before recording fixes.
             if uw.lands() {
-                let p_addr = personality_thunk.ok_or(BootImageError::Eh { symbol: g.symbol, why: EhError::NoPersonality })?;
+                let p_addr = personality_thunk.ok_or_else(|| BootImageError::Eh { symbol: g.symbol, why: EhError::NoPersonality })?;
                 if eh_scratch.get(19..27) != Some(&p_addr.to_le_bytes()) {
                     return Err(BootImageError::EhOffsetMismatch { symbol: g.symbol, what: "CIE personality" });
                 }
@@ -1608,11 +1617,10 @@ pub(crate) fn build_image_with_sota_flag(
         out.truncate(start_pos);
         return Err(BootImageError::Oversized { len: total_len });
     }
-    let payload = out.get(start_pos + 48..).ok_or(BootImageError::Short { len: out.len(), want: start_pos + 48 })?;
+    let payload = out.get(start_pos + 48..).ok_or_else(|| BootImageError::Short { len: out.len(), want: start_pos + 48 })?;
     let digest = blaze_blake3::hash(payload);
     let out_len = out.len();
-    out.get_mut(start_pos + 16..start_pos + 48)
-        .ok_or(BootImageError::Short { len: out_len, want: start_pos + 48 })?
+    out.get_mut(start_pos + 16..start_pos + 48).ok_or_else(|| BootImageError::Short { len: out_len, want: start_pos + 48 })?
         .copy_from_slice(&digest);
     Ok(())
 }
@@ -1695,7 +1703,7 @@ impl BuildBinder<'_, '_> {
                     return Err(BootImageError::MissingStatic { symbol: target.symbol.0 });
                 };
                 let st_usize = usize::try_from(st_idx).map_err(|_| BootImageError::Overflow { what: "st_idx" })?;
-                let st = *self.static_list.get(st_usize).ok_or(BootImageError::MissingStatic { symbol: target.symbol.0 })?;
+                let st = *self.static_list.get(st_usize).ok_or_else(|| BootImageError::MissingStatic { symbol: target.symbol.0 })?;
                 Ok(match st.room {
                     Slab::Area => (FixKind::CodeBase, 0),
                     Slab::Data => (FixKind::DataBase, 0),
@@ -1707,7 +1715,7 @@ impl BuildBinder<'_, '_> {
                 }
                 if let Some(&st_idx) = self.static_map.get(&target.symbol.0) {
                     let st_usize = usize::try_from(st_idx).map_err(|_| BootImageError::Overflow { what: "st_idx" })?;
-                    let st = *self.static_list.get(st_usize).ok_or(BootImageError::MissingStatic { symbol: target.symbol.0 })?;
+                    let st = *self.static_list.get(st_usize).ok_or_else(|| BootImageError::MissingStatic { symbol: target.symbol.0 })?;
                     return Ok(match st.room {
                         Slab::Area => (FixKind::CodeBase, 0),
                         Slab::Data => (FixKind::DataBase, 0),
@@ -1723,6 +1731,8 @@ impl BuildBinder<'_, '_> {
     fn fail(&mut self, target: Target, why: BootImageError) -> ImageError {
         if self.refused.is_none() {
             self.refused = Some(why);
+        } else {
+            bstd::error::ignored(why, Ignore::AfterFirstRefusal);
         }
         ImageError::Unbound { target }
     }
@@ -1834,12 +1844,10 @@ pub(crate) fn rebase_buffers(
         return Err(BootImageError::BadSection { what: "outside_addrs length mismatch" });
     }
     area_buf
-        .get_mut(..view.area_bytes().len())
-        .ok_or(BootImageError::BadSection { what: "rebase buffer shorter than image slab" })?
+        .get_mut(..view.area_bytes().len()).ok_or_else(|| BootImageError::BadSection { what: "rebase buffer shorter than image slab" })?
         .copy_from_slice(view.area_bytes());
     data_buf
-        .get_mut(..view.data_bytes().len())
-        .ok_or(BootImageError::BadSection { what: "rebase buffer shorter than image slab" })?
+        .get_mut(..view.data_bytes().len()).ok_or_else(|| BootImageError::BadSection { what: "rebase buffer shorter than image slab" })?
         .copy_from_slice(view.data_bytes());
     for i in 0..view.fix_count() {
         let fix = view.fix_entry(i)?;
@@ -1848,7 +1856,7 @@ pub(crate) fn rebase_buffers(
             FixKind::DataBase => data_base,
             FixKind::Outside => {
                 let idx = usize::try_from(fix.index).map_err(|_| BootImageError::Overflow { what: "outside fix idx" })?;
-                *outside_addrs.get(idx).ok_or(BootImageError::BadSection { what: "outside fix index out of range" })?
+                *outside_addrs.get(idx).ok_or_else(|| BootImageError::BadSection { what: "outside fix index out of range" })?
             }
         };
         let off = usize::try_from(fix.offset).map_err(|_| BootImageError::Overflow { what: "fix off" })?;
@@ -1991,7 +1999,7 @@ pub(crate) fn build_from_groups_with_sota<'g, 'a, 'o, F: Front, I: Iterator<Item
     }
     let mut inputs: AVec<'_, GroupInput<'_>> = Vec::with_capacity_in(staged.len(), alloc);
     for (sg, &(from, to)) in staged.iter().zip(datum_spans.iter()) {
-        let datums = flat_datums.get(from..to).ok_or(BootImageError::BadSection { what: "datum span out of range" })?;
+        let datums = flat_datums.get(from..to).ok_or_else(|| BootImageError::BadSection { what: "datum span out of range" })?;
         inputs.push(GroupInput {
             symbol: sg.symbol,
             record_id: sg.record_id,
@@ -2100,7 +2108,7 @@ pub(crate) fn build_from_today_groups_with_sota<F: Front>(
     }
     let mut inputs: AVec<'_, GroupInput<'_>> = Vec::with_capacity_in(staged.len(), alloc);
     for (sg, &(from, to)) in staged.iter().zip(datum_spans.iter()) {
-        let datums = flat_datums.get(from..to).ok_or(BootImageError::BadSection { what: "datum span out of range" })?;
+        let datums = flat_datums.get(from..to).ok_or_else(|| BootImageError::BadSection { what: "datum span out of range" })?;
         inputs.push(GroupInput {
             symbol: sg.symbol,
             record_id: sg.record_id,
@@ -2131,12 +2139,14 @@ fn fetch_datum_bytes<'a, F: Front>(
         && let Some(entry) = store.get(under).map_err(BootImageError::Store)?
     {
         let mut found: Option<AVec<'a, u8>> = None;
-        let _ = front.each_vtable(datum.symbol.0, entry, &mut |vtable_sym, bytes| {
+        if let Err(why) = front.each_vtable(datum.symbol.0, entry, &mut |vtable_sym, bytes| {
             if found.is_none() && vtable_sym == datum.symbol && blaze_blake3::hash(bytes) == datum.record.0 {
                 found = Some(Vec::from_slice_in(bytes, alloc));
             }
             Ok(())
-        });
+        }) {
+            bstd::error::ignored(why, Ignore::MalformedVtableEntry);
+        }
         return Ok(found);
     }
     Ok(None)
@@ -2170,7 +2180,12 @@ pub(crate) fn save_cas<D: Driver>(
     let ptr = key.ptr_key();
     let rec = CasKey(ContentId::of(REC_DOMAIN, bytes));
     let tag = ReservedTag::Image.tag();
-    if !matches!(lent.pointed(tag, &ptr), Ok(Some(cur)) if cur == rec) {
+    let already = match lent.pointed(tag, &ptr) {
+        Ok(Some(cur)) => cur == rec,
+        Ok(None) | Err(LentError::TargetGone { .. }) => false,
+        Err(why) => return Err(BootImageError::Cas(why)),
+    };
+    if !already {
         lent.put(&rec, Namespace::LOCAL, tag, bytes).map_err(BootImageError::Cas)?;
         lent.point(tag, &ptr, &rec).map_err(BootImageError::Cas)?;
     }
@@ -2221,7 +2236,8 @@ pub(crate) fn find_and_materialize<'m, D: Driver>(
         return Ok(None);
     };
     // Structural check before trusting cached image for fast boot.
-    if ImageView::read(bytes).is_err() {
+    if let Err(why) = ImageView::read(bytes) {
+        bstd::error::ignored(why, Ignore::InvalidCachedImage);
         return Ok(None);
     }
     materialize_file(cx, records_dir, key, bytes)?;

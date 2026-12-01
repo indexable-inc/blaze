@@ -69,12 +69,16 @@ pub enum CheckoutEntry {
     Start,
     /// `at`: the old pointer folder (blaze-drive pointers.rs `FOLDER`; store.rs `OLD_CHECKOUT`).
     At,
+    /// `answer`: checkout answer marker.
+    Answer,
     /// `packs`: the checkout store before the one store (store.rs `OLD_CHECKOUT`).
     Packs,
     /// `fsevents`: the file watch's cookies, `<pid>-<n>` (blaze-core fsevents.rs `COOKIE_AREA`,
     /// journal_ask.rs `OWN_TRAFFIC`). Before it was listed, a clean of any checkout a watch had
     /// run in was refused by this name.
     Cookies,
+    /// `.gitignore`: keeps blaze's folder out of the checkout's git status.
+    Ignore,
     /// `last`, `leaves`, `records`: older forms a checkout may still hold.
     Last,
     Leaves,
@@ -82,9 +86,11 @@ pub enum CheckoutEntry {
 }
 
 impl CheckoutEntry {
-    pub const ALL: [CheckoutEntry; 8] = [
+    pub const ALL: [CheckoutEntry; 10] = [
+        CheckoutEntry::Answer,
         CheckoutEntry::At,
         CheckoutEntry::Cookies,
+        CheckoutEntry::Ignore,
         CheckoutEntry::Last,
         CheckoutEntry::Leaves,
         CheckoutEntry::Packs,
@@ -93,17 +99,19 @@ impl CheckoutEntry {
         CheckoutEntry::Start,
     ];
 
-    /// Its name in `.blaze/v2`.
+    /// Its name in `.blaze`.
     pub const fn name(self) -> &'static str {
         match self {
-            CheckoutEntry::Profile => "profile.txt",
-            CheckoutEntry::Start => "start.txt",
-            CheckoutEntry::At => "at",
-            CheckoutEntry::Packs => "packs",
-            CheckoutEntry::Cookies => "fsevents",
-            CheckoutEntry::Last => "last",
-            CheckoutEntry::Leaves => "leaves",
-            CheckoutEntry::Records => "records",
+            CheckoutEntry::Profile => blaze_paths::checkout::names::PROFILE,
+            CheckoutEntry::Start => blaze_paths::checkout::names::START,
+            CheckoutEntry::At => blaze_paths::checkout::names::AT,
+            CheckoutEntry::Answer => blaze_paths::checkout::names::ANSWER,
+            CheckoutEntry::Packs => blaze_paths::checkout::names::PACKS,
+            CheckoutEntry::Cookies => blaze_paths::checkout::names::FSEVENTS,
+            CheckoutEntry::Ignore => ".gitignore",
+            CheckoutEntry::Last => blaze_paths::checkout::names::LAST,
+            CheckoutEntry::Leaves => blaze_paths::checkout::names::LEAVES,
+            CheckoutEntry::Records => blaze_paths::checkout::names::RECORDS,
         }
     }
 
@@ -111,19 +119,21 @@ impl CheckoutEntry {
     /// holds every one so).
     pub const fn path(self) -> &'static str {
         match self {
-            CheckoutEntry::Profile => ".blaze/v2/profile.txt",
-            CheckoutEntry::Start => ".blaze/v2/start.txt",
-            CheckoutEntry::At => ".blaze/v2/at",
-            CheckoutEntry::Packs => ".blaze/v2/packs",
-            CheckoutEntry::Cookies => ".blaze/v2/fsevents",
-            CheckoutEntry::Last => ".blaze/v2/last",
-            CheckoutEntry::Leaves => ".blaze/v2/leaves",
-            CheckoutEntry::Records => ".blaze/v2/records",
+            CheckoutEntry::Profile => blaze_paths::checkout::PROFILE,
+            CheckoutEntry::Start => blaze_paths::checkout::START,
+            CheckoutEntry::At => blaze_paths::checkout::AT,
+            CheckoutEntry::Answer => blaze_paths::checkout::ANSWER,
+            CheckoutEntry::Packs => blaze_paths::checkout::PACKS,
+            CheckoutEntry::Cookies => blaze_paths::checkout::FSEVENTS,
+            CheckoutEntry::Ignore => crate::sweep::HOME_IGNORE,
+            CheckoutEntry::Last => blaze_paths::checkout::LAST,
+            CheckoutEntry::Leaves => blaze_paths::checkout::LEAVES,
+            CheckoutEntry::Records => blaze_paths::checkout::RECORDS,
         }
     }
 }
 
-/// The names [`CheckoutEntry::ALL`] gives: any other name under a checkout's `.blaze/v2` is not
+/// The names [`CheckoutEntry::ALL`] gives: any other name under a checkout's `.blaze` is not
 /// blaze's, and the clean is refused.
 pub const CHECKOUT_ENTRIES: [&str; CheckoutEntry::ALL.len()] = {
     let mut names = [""; CheckoutEntry::ALL.len()];
@@ -136,11 +146,11 @@ pub const CHECKOUT_ENTRIES: [&str; CheckoutEntry::ALL.len()] = {
 };
 
 /// The checkout's state, beneath the checkout.
-pub const CHECKOUT_STATE: &str = ".blaze/v2";
+pub const CHECKOUT_STATE: &str = blaze_paths::checkout::STATE;
 
 /// The store root, beneath the home: `.blaze/` and plain_place.rs `STORE_ROOT` (a test holds
 /// them equal); this blaze's store is the folder of its forms in it (`STORE_DIR`).
-pub const HOME_STORE: &str = ".blaze/v2/store";
+pub const HOME_STORE: &str = blaze_paths::home::STORE;
 
 // The derived per-user cache folders `--all` removes besides [`HOME_STORE`] are layout.rs's
 // `Scope::All` rows (one table, rule 30); `toolchain` and `sources`, fetched upstream, are kept.
@@ -198,7 +208,7 @@ impl fmt::Display for Place {
 impl fmt::Display for CleanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CleanError::NoHome => f.write_str("blaze clean --store: HOME is not set, and the store is under the home's .blaze/v2/store"),
+            CleanError::NoHome => write!(f, "blaze clean --store: HOME is not set, and the store is under the home's {HOME_STORE}"),
             CleanError::Home(error) => write!(f, "blaze clean --store: the home: {error}"),
             CleanError::Link { place, path } => write!(f, "blaze clean: {place}{path} is a link; blaze never follows one out of its folder, so nothing was removed"),
             CleanError::NotAFolder { place, path } => write!(f, "blaze clean: {place}{path} is not a folder, so it is not blaze's; nothing was removed"),
@@ -749,22 +759,22 @@ mod store_root_tests {
                 .expect("write file");
         };
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
-        let own_head = bstd::mem::format_in!(&frame, "user_home/.blaze/{}/head", crate::store::plain_place::STORE_DIR);
+        let own_head = bstd::mem::format_in!(&frame, "user_home/{}/{}/head", blaze_paths::ROOT, crate::store::plain_place::STORE_DIR);
         write_file("nested/checkout/Cargo.toml", b"[package]\n");
-        write_file("nested/checkout/.blaze/v2/profile.txt", b"profile\n");
-        write_file(
-            "user_home/.blaze/v2/store/CACHEDIR.TAG",
-            blaze_cas::plain::CACHEDIR_SIGNATURE,
-        );
+        let checkout_profile = bstd::mem::format_in!(&frame, "nested/checkout/{}", blaze_paths::checkout::PROFILE);
+        write_file(checkout_profile.as_str(), b"profile\n");
+        let store_tag = bstd::mem::format_in!(&frame, "user_home/{}/CACHEDIR.TAG", blaze_paths::home::STORE);
+        write_file(store_tag.as_str(), blaze_cas::plain::CACHEDIR_SIGNATURE);
         write_file(own_head.as_str(), b"head");
-        write_file("user_home/.blaze/v2/toolchain/abc/lib.rlib", b"toolchain");
+        let tc_file = bstd::mem::format_in!(&frame, "user_home/{}/abc/lib.rlib", blaze_paths::home::TOOLCHAIN);
+        write_file(tc_file.as_str(), b"toolchain");
         drop((setup_root, setup_cx, setup_io));
 
         let checkout = base.join("nested").join("checkout");
         let home = base.join("user_home");
-        let checkout_v2 = checkout.join(".blaze").join("v2");
-        let home_store = home.join(".blaze").join("v2").join("store");
-        let home_toolchain = home.join(".blaze").join("v2").join("toolchain").join("abc");
+        let checkout_state = checkout.join(blaze_paths::checkout::STATE);
+        let home_store = home.join(blaze_paths::home::STORE);
+        let home_toolchain = home.join(blaze_paths::home::TOOLCHAIN).join("abc");
 
         // Native world rooted at `checkout` (`fs.root() != "/"` and does NOT contain `home`).
         let io = bstd::test::native(&checkout).expect("native world over subdirectory checkout");
@@ -785,10 +795,10 @@ mod store_root_tests {
         let status = run_with(&cx, &fs, ["--store"].into_iter(), Some(home_str), &out)
             .expect("blaze clean --store from subdirectory checkout");
         assert!(matches!(status, bstd::entry::Status::OK), "expected Status::OK");
-        assert!(!checkout_v2.exists(), "checkout .blaze/v2 must be removed");
+        assert!(!checkout_state.exists(), "checkout .blaze must be removed");
         assert!(
             !home_store.exists(),
-            "<HOME>/.blaze/v2/store must be removed when invoked from a subdirectory checkout"
+            "<HOME>/.blaze/store must be removed when invoked from a subdirectory checkout"
         );
         assert!(home_toolchain.join("lib.rlib").exists(), "toolchain shelf must be kept");
 

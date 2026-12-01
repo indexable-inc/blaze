@@ -8,18 +8,18 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem::{self, DropGuard};
+use core::mem;
 
 use blaze_id::{ContentId, ItemKey};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, replace_linear, with_brand};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::node::{
     BodyDigest, EDGE_WIRE_SIZE, EdgeKind, ItemKind, ItemNodeInput, MerkleEdge, MerkleError,
-    NODE_HEADER_SIZE, NodeDigest, VerifiedItemNode, canonicalize_surface_text, encode_item_node,
-    encode_item_node_planted,
+    NODE_HEADER_SIZE, NodeDigest, VerifiedItemNode, alloc_vec, canonicalize_surface_text,
+    encode_item_node, encode_item_node_planted,
 };
 use crate::plant::MerklePlant;
 use crate::tree::{
@@ -27,39 +27,48 @@ use crate::tree::{
     TransitiveInvalidation, TreeDigest, TreeEntry, VerifiedModuleTree, diff_trees, try_diff_trees,
 };
 
-fn assert_ok<T, E: fmt::Debug>(res: Result<T, E>) -> Option<T> {
-    if let Err(ref err) = res {
-        assert!(res.is_ok(), "expected Ok, got Err({err:?})");
+fn assert_ok<#[blaze::linear] T, E: fmt::Debug>(res: Result<T, E>) -> Option<T> {
+    match res {
+        Ok(val) => Some(val),
+        Err(err) => {
+            let ok = false;
+            assert!(ok, "expected Ok, got Err({err:?})");
+            None
+        }
     }
-    res.ok()
 }
 
-fn assert_some<T>(opt: Option<T>) -> Option<T> {
-    assert!(opt.is_some(), "expected Some, got None");
-    opt
+fn assert_some<#[blaze::linear] T>(opt: Option<T>) -> Option<T> {
+    match opt {
+        Some(val) => Some(val),
+        None => {
+            let is_some = false;
+            assert!(is_some, "expected Some, got None");
+            None
+        }
+    }
 }
 
 fn replace_unmanaged<'id, T, A: Allocator>(
-    slot: &mut UnmanagedVec<'id, T>,
-    next: UnmanagedVec<'id, T>,
+    #[blaze::consumes] slot: &mut UnmanagedVec<'id, T>,
+    #[blaze::consumes] next: UnmanagedVec<'id, T>,
     alloc: &BrandedAlloc<'id, A>,
 ) {
-    let old = mem::replace(slot, next);
-    old.drop_with(alloc);
+    let old = replace_linear(slot, next);
+    old.free(alloc);
 }
 
 fn copy_slice<'id, T: Clone, A: Allocator>(
     src: &[T],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, T>, MerkleError> {
-    let mut out = DropGuard::new(
-        UnmanagedVec::try_with_capacity_in(src.len(), alloc)
-            .map_err(|_| MerkleError::AllocFailure)?,
+    let mut out = LinearGuard::new(
+        alloc_vec(alloc, src.len())?,
         move |v: UnmanagedVec<'id, T>| v.free(alloc),
     );
-    out.try_extend_from_slice(src, alloc)
+    out.try_extend_from_slice(alloc, src)
         .map_err(|_| MerkleError::AllocFailure)?;
-    Ok(DropGuard::dismiss(out))
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Builds a deterministic portable [`ItemKey`] sharing `crate_tag` in its 8-byte crate prefix
@@ -100,8 +109,8 @@ fn surface_tokens_bytes<'id, A: Allocator>(
     messy: bool,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, MerkleError> {
-    let mut raw = DropGuard::new(
-        UnmanagedVec::try_with_capacity_in(64, alloc).map_err(|_| MerkleError::AllocFailure)?,
+    let mut raw = LinearGuard::new(
+        alloc_vec(alloc, 64)?,
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
     );
     let prefix: &[u8] = if messy {
@@ -109,7 +118,7 @@ fn surface_tokens_bytes<'id, A: Allocator>(
     } else {
         b"pub fn "
     };
-    raw.try_extend_from_slice(prefix, alloc)
+    raw.try_extend_from_slice(alloc, prefix)
         .map_err(|_| MerkleError::AllocFailure)?;
     let name = [
         b'i',
@@ -122,14 +131,14 @@ fn surface_tokens_bytes<'id, A: Allocator>(
         b'(',
         b')',
     ];
-    raw.try_extend_from_slice(&name, alloc)
+    raw.try_extend_from_slice(alloc, &name)
         .map_err(|_| MerkleError::AllocFailure)?;
     let suffix: &[u8] = if messy {
         b"   ->   u32   // trailing comment\n  "
     } else {
         b" -> u32"
     };
-    raw.try_extend_from_slice(suffix, alloc)
+    raw.try_extend_from_slice(alloc, suffix)
         .map_err(|_| MerkleError::AllocFailure)?;
     canonicalize_surface_text(raw.as_slice(), alloc)
 }
@@ -173,25 +182,25 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = DropGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
+        let mut store = LinearGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
 
         let key_a = make_item_key(0x11, 1);
         let key_b = make_item_key(0x11, 2);
         let key_c = make_item_key(0x11, 3);
 
         let Some(surf_a_clean) = assert_ok(surface_tokens_bytes(1, 0, false, &alloc)) else { return };
-        let surf_a_clean = DropGuard::new(surf_a_clean, |v| v.drop_with(&alloc));
+        let surf_a_clean = LinearGuard::new(surf_a_clean, |v| v.drop_with(&alloc));
         let Some(surf_b_clean) = assert_ok(surface_tokens_bytes(2, 0, false, &alloc)) else { return };
-        let surf_b_clean = DropGuard::new(surf_b_clean, |v| v.drop_with(&alloc));
+        let surf_b_clean = LinearGuard::new(surf_b_clean, |v| v.drop_with(&alloc));
         let Some(surf_c_clean) = assert_ok(surface_tokens_bytes(3, 0, false, &alloc)) else { return };
-        let surf_c_clean = DropGuard::new(surf_c_clean, |v| v.drop_with(&alloc));
+        let surf_c_clean = LinearGuard::new(surf_c_clean, |v| v.drop_with(&alloc));
 
         let Some(surf_a_messy) = assert_ok(surface_tokens_bytes(1, 0, true, &alloc)) else { return };
-        let surf_a_messy = DropGuard::new(surf_a_messy, |v| v.drop_with(&alloc));
+        let surf_a_messy = LinearGuard::new(surf_a_messy, |v| v.drop_with(&alloc));
         let Some(surf_b_messy) = assert_ok(surface_tokens_bytes(2, 0, true, &alloc)) else { return };
-        let surf_b_messy = DropGuard::new(surf_b_messy, |v| v.drop_with(&alloc));
+        let surf_b_messy = LinearGuard::new(surf_b_messy, |v| v.drop_with(&alloc));
         let Some(surf_c_messy) = assert_ok(surface_tokens_bytes(3, 0, true, &alloc)) else { return };
-        let surf_c_messy = DropGuard::new(surf_c_messy, |v| v.drop_with(&alloc));
+        let surf_c_messy = LinearGuard::new(surf_c_messy, |v| v.drop_with(&alloc));
 
         assert_eq!(surf_a_clean.as_slice(), surf_a_messy.as_slice());
         assert_eq!(surf_b_clean.as_slice(), surf_b_messy.as_slice());
@@ -268,13 +277,13 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         else {
             return;
         };
-        let tree_order1_bytes = DropGuard::new(tree_order1_bytes, |v| v.drop_with(&alloc));
+        let tree_order1_bytes = LinearGuard::new(tree_order1_bytes, |v| v.drop_with(&alloc));
         let Some(tree_order2_bytes) =
             assert_ok(store.seal_entries(&[entry_c, entry_a, entry_b], &alloc))
         else {
             return;
         };
-        let tree_order2_bytes = DropGuard::new(tree_order2_bytes, |v| v.drop_with(&alloc));
+        let tree_order2_bytes = LinearGuard::new(tree_order2_bytes, |v| v.drop_with(&alloc));
         assert_eq!(tree_order1_bytes.as_slice(), tree_order2_bytes.as_slice());
 
         let Some(tree_a1) = assert_ok(VerifiedModuleTree::open(tree_order1_bytes.as_slice()))
@@ -290,7 +299,7 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         let Some(diff_reordered) = assert_ok(diff_trees(&tree_a1, &tree_a2, &alloc)) else {
             return;
         };
-        let diff_reordered = DropGuard::new(diff_reordered, |d| d.drop_with(&alloc));
+        let diff_reordered = LinearGuard::new(diff_reordered, |d| d.drop_with(&alloc));
         assert!(diff_reordered.is_empty());
         assert_eq!(diff_reordered.unchanged, 3);
 
@@ -298,7 +307,7 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         else {
             return;
         };
-        let inv_reordered = DropGuard::new(inv_reordered, |v| v.drop_with(&alloc));
+        let inv_reordered = LinearGuard::new(inv_reordered, |v| v.drop_with(&alloc));
         assert!(inv_reordered.all_dirty.is_empty());
         assert!(inv_reordered.invalidated_dependents.is_empty());
 
@@ -306,7 +315,7 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         let Some(surf_a_branch_b) = assert_ok(surface_tokens_bytes(1, 9, false, &alloc)) else {
             return;
         };
-        let surf_a_branch_b = DropGuard::new(surf_a_branch_b, |v| v.drop_with(&alloc));
+        let surf_a_branch_b = LinearGuard::new(surf_a_branch_b, |v| v.drop_with(&alloc));
         let Some(dig_a_branch_b) = assert_ok(store.put_node(
             &ItemNodeInput {
                 kind: ItemKind::Fn,
@@ -330,7 +339,7 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         )) else {
             return;
         };
-        let tree_branch_b_bytes = DropGuard::new(tree_branch_b_bytes, |v| v.drop_with(&alloc));
+        let tree_branch_b_bytes = LinearGuard::new(tree_branch_b_bytes, |v| v.drop_with(&alloc));
         let Some(tree_branch_b) =
             assert_ok(VerifiedModuleTree::open(tree_branch_b_bytes.as_slice()))
         else {
@@ -361,7 +370,7 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         )) else {
             return;
         };
-        let tree_a_back_bytes = DropGuard::new(tree_a_back_bytes, |v| v.drop_with(&alloc));
+        let tree_a_back_bytes = LinearGuard::new(tree_a_back_bytes, |v| v.drop_with(&alloc));
         let Some(tree_a_back) = assert_ok(VerifiedModuleTree::open(tree_a_back_bytes.as_slice()))
         else {
             return;
@@ -370,7 +379,7 @@ fn reformat_comments_reorder_and_branch_switch_zero_dirty() {
         let Some(diff_back) = assert_ok(diff_trees(&tree_a1, &tree_a_back, &alloc)) else {
             return;
         };
-        let diff_back = DropGuard::new(diff_back, |d| d.drop_with(&alloc));
+        let diff_back = LinearGuard::new(diff_back, |d| d.drop_with(&alloc));
         assert!(diff_back.is_empty());
         assert_eq!(diff_back.unchanged, 3);
     });
@@ -382,7 +391,7 @@ fn body_only_edit_invalidates_zero_dependents() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = DropGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
+        let mut store = LinearGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
 
         let key_a = make_item_key(0x22, 10);
         let key_b = make_item_key(0x22, 20);
@@ -458,7 +467,7 @@ fn body_only_edit_invalidates_zero_dependents() {
         )) else {
             return;
         };
-        let old_bytes = DropGuard::new(old_bytes, |v| v.drop_with(&alloc));
+        let old_bytes = LinearGuard::new(old_bytes, |v| v.drop_with(&alloc));
 
         // Edit ONLY fn_a's body (identical signature/surface).
         let Some(dig_a_v2) = assert_ok(store.put_node(
@@ -486,7 +495,7 @@ fn body_only_edit_invalidates_zero_dependents() {
         )) else {
             return;
         };
-        let new_bytes = DropGuard::new(new_bytes, |v| v.drop_with(&alloc));
+        let new_bytes = LinearGuard::new(new_bytes, |v| v.drop_with(&alloc));
 
         let Some(old_tree) = assert_ok(VerifiedModuleTree::open(old_bytes.as_slice())) else {
             return;
@@ -496,7 +505,7 @@ fn body_only_edit_invalidates_zero_dependents() {
         };
 
         let Some(diff) = assert_ok(diff_trees(&old_tree, &new_tree, &alloc)) else { return };
-        let diff = DropGuard::new(diff, |d| d.drop_with(&alloc));
+        let diff = LinearGuard::new(diff, |d| d.drop_with(&alloc));
         assert_eq!(diff.unchanged, 3);
         assert_eq!(diff.body_only_changed.as_slice(), &[key_a]);
         assert!(diff.surface_changed.is_empty());
@@ -504,7 +513,7 @@ fn body_only_edit_invalidates_zero_dependents() {
         assert!(diff.removed.is_empty());
 
         let Some(inv) = assert_ok(store.invalidate(&old_tree, &diff, &alloc)) else { return };
-        let inv = DropGuard::new(inv, |v| v.drop_with(&alloc));
+        let inv = LinearGuard::new(inv, |v| v.drop_with(&alloc));
         assert_eq!(inv.body_only.as_slice(), &[key_a]);
         assert!(inv.surface_roots.is_empty());
         assert!(inv.invalidated_dependents.is_empty());
@@ -518,7 +527,7 @@ fn surface_edit_propagates_only_to_transitive_readers_and_handles_cycles() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
-        let mut store = DropGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
+        let mut store = LinearGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
 
         let key_struct = make_item_key(0x33, 1);
         let key_reader1 = make_item_key(0x33, 2);
@@ -665,7 +674,7 @@ fn surface_edit_propagates_only_to_transitive_readers_and_handles_cycles() {
         )) else {
             return;
         };
-        let old_bytes = DropGuard::new(old_bytes, |v| v.drop_with(&alloc));
+        let old_bytes = LinearGuard::new(old_bytes, |v| v.drop_with(&alloc));
 
         // Edit struct Point surface (add field `z: u32`).
         let Some(dig_struct_v2) = assert_ok(store.put_node(
@@ -699,7 +708,7 @@ fn surface_edit_propagates_only_to_transitive_readers_and_handles_cycles() {
         )) else {
             return;
         };
-        let new_bytes = DropGuard::new(new_bytes, |v| v.drop_with(&alloc));
+        let new_bytes = LinearGuard::new(new_bytes, |v| v.drop_with(&alloc));
 
         let Some(old_tree) = assert_ok(VerifiedModuleTree::open(old_bytes.as_slice())) else {
             return;
@@ -709,13 +718,13 @@ fn surface_edit_propagates_only_to_transitive_readers_and_handles_cycles() {
         };
 
         let Some(diff) = assert_ok(diff_trees(&old_tree, &new_tree, &alloc)) else { return };
-        let diff = DropGuard::new(diff, |d| d.drop_with(&alloc));
+        let diff = LinearGuard::new(diff, |d| d.drop_with(&alloc));
         assert_eq!(diff.surface_changed.as_slice(), &[key_struct]);
         assert!(diff.body_only_changed.is_empty());
         assert_eq!(diff.unchanged, 6);
 
         let Some(inv) = assert_ok(store.invalidate(&old_tree, &diff, &alloc)) else { return };
-        let inv = DropGuard::new(inv, |v| v.drop_with(&alloc));
+        let inv = LinearGuard::new(inv, |v| v.drop_with(&alloc));
         let mut expected_deps = [key_reader1, key_reader2, key_diamond];
         expected_deps.sort_unstable();
         assert_eq!(inv.invalidated_dependents.as_slice(), expected_deps.as_slice());
@@ -754,7 +763,7 @@ fn surface_edit_propagates_only_to_transitive_readers_and_handles_cycles() {
         )) else {
             return;
         };
-        let cyc_new_bytes = DropGuard::new(cyc_new_bytes, |v| v.drop_with(&alloc));
+        let cyc_new_bytes = LinearGuard::new(cyc_new_bytes, |v| v.drop_with(&alloc));
         let Some(cyc_new_tree) = assert_ok(VerifiedModuleTree::open(cyc_new_bytes.as_slice()))
         else {
             return;
@@ -762,11 +771,11 @@ fn surface_edit_propagates_only_to_transitive_readers_and_handles_cycles() {
         let Some(cyc_diff) = assert_ok(diff_trees(&old_tree, &cyc_new_tree, &alloc)) else {
             return;
         };
-        let cyc_diff = DropGuard::new(cyc_diff, |d| d.drop_with(&alloc));
+        let cyc_diff = LinearGuard::new(cyc_diff, |d| d.drop_with(&alloc));
         let Some(cyc_inv) = assert_ok(store.invalidate(&old_tree, &cyc_diff, &alloc)) else {
             return;
         };
-        let cyc_inv = DropGuard::new(cyc_inv, |v| v.drop_with(&alloc));
+        let cyc_inv = LinearGuard::new(cyc_inv, |v| v.drop_with(&alloc));
         assert_eq!(cyc_inv.invalidated_dependents.as_slice(), &[key_cyc_a]);
     });
     counting.assert_empty();
@@ -794,7 +803,7 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
         )) else {
             return;
         };
-        let node_bytes = DropGuard::new(node_bytes, |v| v.drop_with(&alloc));
+        let node_bytes = LinearGuard::new(node_bytes, |v| v.drop_with(&alloc));
 
         let Some(opened) = assert_ok(VerifiedItemNode::open(node_bytes.as_slice())) else {
             return;
@@ -807,7 +816,7 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
 
         // Every single 1-bit flip across the entire BZMN01 record must be rejected loudly!
         let Some(scratched) = assert_ok(copy_slice(node_bytes.as_slice(), &alloc)) else { return };
-        let mut scratched = DropGuard::new(scratched, |v| v.drop_with(&alloc));
+        let mut scratched = LinearGuard::new(scratched, |v| v.drop_with(&alloc));
         for byte_idx in 0..node_bytes.len() {
             if let Some(slot) = scratched.get_mut(byte_idx) {
                 *slot ^= 0x01;
@@ -837,7 +846,7 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
         let Some(unsorted_node) = assert_ok(copy_slice(node_bytes.as_slice(), &alloc)) else {
             return;
         };
-        let mut unsorted_node = DropGuard::new(unsorted_node, |v| v.drop_with(&alloc));
+        let mut unsorted_node = LinearGuard::new(unsorted_node, |v| v.drop_with(&alloc));
         let Some(first_edge_slice) = assert_some(
             node_bytes
                 .as_slice()
@@ -853,9 +862,9 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
             return;
         };
         let Some(first_edge) = assert_ok(copy_slice(first_edge_slice, &alloc)) else { return };
-        let first_edge = DropGuard::new(first_edge, |v| v.drop_with(&alloc));
+        let first_edge = LinearGuard::new(first_edge, |v| v.drop_with(&alloc));
         let Some(second_edge) = assert_ok(copy_slice(second_edge_slice, &alloc)) else { return };
-        let second_edge = DropGuard::new(second_edge, |v| v.drop_with(&alloc));
+        let second_edge = LinearGuard::new(second_edge, |v| v.drop_with(&alloc));
 
         if let Some(dst) = unsorted_node.get_mut(edges_start..edges_start + EDGE_WIRE_SIZE) {
             dst.copy_from_slice(second_edge.as_slice());
@@ -874,18 +883,23 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
         let e1 = TreeEntry::from_verified_node(make_item_key(0x55, 1), &opened);
         let e2 = TreeEntry::from_verified_node(make_item_key(0x55, 2), &opened);
         let e3 = TreeEntry::from_verified_node(make_item_key(0x55, 3), &opened);
-        let dup_res = ModuleTreeRecord::encode(&[e1, e1], &alloc);
-        assert_eq!(dup_res.as_ref().err(), Some(&MerkleError::DuplicateItemKey { key: e1.key }));
-        dup_res.drop_with(&alloc);
+        let dup_err = match ModuleTreeRecord::encode(&[e1, e1], &alloc) {
+            Ok(unexpected) => {
+                unexpected.free(&alloc);
+                None
+            }
+            Err(err) => Some(err),
+        };
+        assert_eq!(dup_err, Some(MerkleError::DuplicateItemKey { key: e1.key }));
 
         let Some(tree_bytes) = assert_ok(ModuleTreeRecord::encode(&[e1, e2, e3], &alloc)) else {
             return;
         };
-        let tree_bytes = DropGuard::new(tree_bytes, |v| v.drop_with(&alloc));
+        let tree_bytes = LinearGuard::new(tree_bytes, |v| v.drop_with(&alloc));
         let Some(scratched_tree) = assert_ok(copy_slice(tree_bytes.as_slice(), &alloc)) else {
             return;
         };
-        let mut scratched_tree = DropGuard::new(scratched_tree, |v| v.drop_with(&alloc));
+        let mut scratched_tree = LinearGuard::new(scratched_tree, |v| v.drop_with(&alloc));
         for byte_idx in 0..tree_bytes.len() {
             if let Some(slot) = scratched_tree.get_mut(byte_idx) {
                 *slot ^= 0x01;
@@ -903,7 +917,7 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
         let Some(unsorted_tree) = assert_ok(copy_slice(tree_bytes.as_slice(), &alloc)) else {
             return;
         };
-        let mut unsorted_tree = DropGuard::new(unsorted_tree, |v| v.drop_with(&alloc));
+        let mut unsorted_tree = LinearGuard::new(unsorted_tree, |v| v.drop_with(&alloc));
         let Some(row0_slice) = assert_some(
             tree_bytes
                 .as_slice()
@@ -917,9 +931,9 @@ fn bit_flip_corruption_and_unsorted_edges_rejected() {
             return;
         };
         let Some(row0) = assert_ok(copy_slice(row0_slice, &alloc)) else { return };
-        let row0 = DropGuard::new(row0, |v| v.drop_with(&alloc));
+        let row0 = LinearGuard::new(row0, |v| v.drop_with(&alloc));
         let Some(row1) = assert_ok(copy_slice(row1_slice, &alloc)) else { return };
-        let row1 = DropGuard::new(row1, |v| v.drop_with(&alloc));
+        let row1 = LinearGuard::new(row1, |v| v.drop_with(&alloc));
 
         if let Some(dst) =
             unsorted_tree.get_mut(TREE_HEADER_SIZE..TREE_HEADER_SIZE + TREE_ENTRY_WIRE_SIZE)
@@ -1043,9 +1057,8 @@ impl BranchModel {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(UnmanagedVec<'id, u8>, [NodeDigest; MAX_SIM_ITEMS]), MerkleError> {
         let mut digests = [NodeDigest::EMPTY; MAX_SIM_ITEMS];
-        let mut entries = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(usize::from(n_items), alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut entries = LinearGuard::new(
+            alloc_vec(alloc, usize::from(n_items))?,
             move |v: UnmanagedVec<'id, TreeEntry>| v.free(alloc),
         );
 
@@ -1065,14 +1078,14 @@ impl BranchModel {
                 None => 0,
             };
 
-            let surface = DropGuard::new(
+            let surface = LinearGuard::new(
                 surface_tokens_bytes(slot, s_rev, messy, alloc)?,
                 move |v: UnmanagedVec<'id, u8>| v.free(alloc),
             );
             let bindings = [b'B', slot, dep_bits];
             let body = [b'B', b'Z', b'I', b'R', slot, b_rev];
 
-            let mut edges = DropGuard::new(
+            let mut edges = LinearGuard::new(
                 UnmanagedVec::new(),
                 move |v: UnmanagedVec<'id, MerkleEdge>| v.free(alloc),
             );
@@ -1083,8 +1096,8 @@ impl BranchModel {
                 {
                     edges
                         .try_push(
-                            MerkleEdge { edge_kind: EdgeKind::Call, target: target_digest },
                             alloc,
+                            MerkleEdge { edge_kind: EdgeKind::Call, target: target_digest },
                         )
                         .map_err(|_| MerkleError::AllocFailure)?;
                 }
@@ -1110,8 +1123,8 @@ impl BranchModel {
                 .ok_or(MerkleError::MissingNode { digest })?;
             entries
                 .try_push(
-                    TreeEntry::from_verified_node(make_item_key(0x77, u32::from(slot)), &node),
                     alloc,
+                    TreeEntry::from_verified_node(make_item_key(0x77, u32::from(slot)), &node),
                 )
                 .map_err(|_| MerkleError::AllocFailure)?;
             slot += 1;
@@ -1150,14 +1163,14 @@ impl BranchModel {
             None => 0,
         };
 
-        let surface = DropGuard::new(
+        let surface = LinearGuard::new(
             surface_tokens_bytes(target, s_rev, false, alloc)?,
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
         let bindings = [b'B', target, dep_bits];
         let body = [b'B', b'Z', b'I', b'R', target, b_rev];
 
-        let mut edges = DropGuard::new(
+        let mut edges = LinearGuard::new(
             UnmanagedVec::new(),
             move |v: UnmanagedVec<'id, MerkleEdge>| v.free(alloc),
         );
@@ -1168,15 +1181,15 @@ impl BranchModel {
             {
                 edges
                     .try_push(
-                        MerkleEdge { edge_kind: EdgeKind::Call, target: target_digest },
                         alloc,
+                        MerkleEdge { edge_kind: EdgeKind::Call, target: target_digest },
                     )
                     .map_err(|_| MerkleError::AllocFailure)?;
             }
             dep += 1;
         }
 
-        let new_bytes = DropGuard::new(
+        let new_bytes = LinearGuard::new(
             encode_item_node_planted(
                 &ItemNodeInput {
                     kind: ItemKind::Fn,
@@ -1193,23 +1206,31 @@ impl BranchModel {
         let new_node = VerifiedItemNode::open_planted(new_bytes.as_slice(), plant)?;
         let target_key = make_item_key(0x77, u32::from(target));
 
-        let mut entries = DropGuard::new(
-            UnmanagedVec::try_with_capacity_in(usize::from(n_items), alloc)
-                .map_err(|_| MerkleError::AllocFailure)?,
+        let mut entries = LinearGuard::new(
+            alloc_vec(alloc, usize::from(n_items))?,
             move |v: UnmanagedVec<'id, TreeEntry>| v.free(alloc),
         );
         for entry in old_tree.iter() {
             if entry.key == target_key {
                 entries
-                    .try_push(TreeEntry::from_verified_node(target_key, &new_node), alloc)
+                    .try_push(alloc, TreeEntry::from_verified_node(target_key, &new_node))
                     .map_err(|_| MerkleError::AllocFailure)?;
             } else {
                 entries
-                    .try_push(entry, alloc)
+                    .try_push(alloc, entry)
                     .map_err(|_| MerkleError::AllocFailure)?;
             }
         }
         store.seal_entries(entries.as_slice(), alloc)
+    }
+}
+
+fn map_merkle_err<#[blaze::linear] T>(
+    res: Result<T, MerkleError>,
+) -> Result<T, Broken<MerkleBroken>> {
+    match res {
+        Ok(val) => Ok(val),
+        Err(err) => Err(Broken::Oracle(MerkleBroken::UnexpectedError(err))),
     }
 }
 
@@ -1237,16 +1258,17 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
             slot += 1;
         }
 
-        let mut store = DropGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
+        let mut store = LinearGuard::new(MerkleModuleTree::new(), |s| s.drop_with(&alloc));
         let mut branches = [BranchModel::new(deps), BranchModel::new(deps)];
         let mut active: usize = 0;
 
-        let (init_bytes, mut cur_digests) = branches
+        let first_branch = branches
             .first()
-            .ok_or(Broken::Oracle(MerkleBroken::BranchSwitchMismatch))?
-            .seal_full(n_items, false, false, &mut store, plant, &alloc)
-            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-        let mut cur_tree_bytes = DropGuard::new(init_bytes, |v| v.drop_with(&alloc));
+            .ok_or(Broken::Oracle(MerkleBroken::BranchSwitchMismatch))?;
+        let (init_bytes, mut cur_digests) = map_merkle_err(
+            first_branch.seal_full(n_items, false, false, &mut store, plant, &alloc),
+        )?;
+        let mut cur_tree_bytes = LinearGuard::new(init_bytes, |v| v.drop_with(&alloc));
 
         let mut saved_branch_roots: [Option<TreeDigest>; 2] = [None, None];
         if let Some(r0) = saved_branch_roots.first_mut() {
@@ -1265,11 +1287,11 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     let model = *branches
                         .get(active)
                         .ok_or(Broken::Oracle(MerkleBroken::BranchSwitchMismatch))?;
-                    let (reformatted_bytes, _) = model
-                        .seal_full(n_items, true, true, &mut store, plant, &alloc)
-                        .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
+                    let (reformatted_bytes, _) = map_merkle_err(
+                        model.seal_full(n_items, true, true, &mut store, plant, &alloc),
+                    )?;
                     let reformatted_bytes =
-                        DropGuard::new(reformatted_bytes, |v| v.drop_with(&alloc));
+                        LinearGuard::new(reformatted_bytes, |v| v.drop_with(&alloc));
                     let old_tree = VerifiedModuleTree::open(cur_tree_bytes.as_slice())
                         .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
                     let new_tree = VerifiedModuleTree::open(reformatted_bytes.as_slice())
@@ -1277,15 +1299,12 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     if old_tree.root_digest() != new_tree.root_digest() {
                         return Err(Broken::Oracle(MerkleBroken::SpuriousDiffOnNoop));
                     }
-                    let diff = DropGuard::new(
-                        try_diff_trees(&old_tree, &new_tree, &alloc)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let diff = LinearGuard::new(
+                        map_merkle_err(try_diff_trees(&old_tree, &new_tree, &alloc))?,
                         |d| d.drop_with(&alloc),
                     );
-                    let inv = DropGuard::new(
-                        store
-                            .invalidate_planted(&old_tree, &diff, &alloc, plant)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let inv = LinearGuard::new(
+                        map_merkle_err(store.invalidate_planted(&old_tree, &diff, &alloc, plant))?,
                         |v| v.drop_with(&alloc),
                     );
                     if !diff.is_empty() || !inv.all_dirty.is_empty() {
@@ -1305,31 +1324,26 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                         .ok_or(Broken::Oracle(MerkleBroken::BranchSwitchMismatch))?;
                     let old_tree = VerifiedModuleTree::open(cur_tree_bytes.as_slice())
                         .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let patched_bytes = DropGuard::new(
-                        model
-                            .seal_single_item_update(
-                                n_items,
-                                target,
-                                &old_tree,
-                                &cur_digests,
-                                &store,
-                                plant,
-                                &alloc,
-                            )
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let patched_bytes = LinearGuard::new(
+                        map_merkle_err(model.seal_single_item_update(
+                            n_items,
+                            target,
+                            &old_tree,
+                            &cur_digests,
+                            &store,
+                            plant,
+                            &alloc,
+                        ))?,
                         |v| v.drop_with(&alloc),
                     );
                     let new_tree = VerifiedModuleTree::open(patched_bytes.as_slice())
                         .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let diff = DropGuard::new(
-                        try_diff_trees(&old_tree, &new_tree, &alloc)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let diff = LinearGuard::new(
+                        map_merkle_err(try_diff_trees(&old_tree, &new_tree, &alloc))?,
                         |d| d.drop_with(&alloc),
                     );
-                    let inv = DropGuard::new(
-                        store
-                            .invalidate_planted(&old_tree, &diff, &alloc, plant)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let inv = LinearGuard::new(
+                        map_merkle_err(store.invalidate_planted(&old_tree, &diff, &alloc, plant))?,
                         |v| v.drop_with(&alloc),
                     );
                     let target_key = make_item_key(0x77, u32::from(target));
@@ -1347,16 +1361,16 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     drop(diff);
                     drop(patched_bytes);
 
-                    let (next_bytes, next_digests) = model
-                        .seal_full(n_items, false, false, &mut store, plant, &alloc)
-                        .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let next_bytes = DropGuard::new(next_bytes, |v| v.drop_with(&alloc));
+                    let (next_bytes, next_digests) = map_merkle_err(
+                        model.seal_full(n_items, false, false, &mut store, plant, &alloc),
+                    )?;
+                    let next_bytes = LinearGuard::new(next_bytes, |v| v.drop_with(&alloc));
                     if let Some(root_slot) = saved_branch_roots.get_mut(active) {
                         let t = VerifiedModuleTree::open(next_bytes.as_slice())
                             .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
                         *root_slot = Some(t.root_digest());
                     }
-                    replace_unmanaged(&mut cur_tree_bytes, DropGuard::dismiss(next_bytes), &alloc);
+                    replace_unmanaged(&mut cur_tree_bytes, LinearGuard::dismiss(next_bytes), &alloc);
                     cur_digests = next_digests;
                 }
                 // 2: Surface-only edit => surface_changed == [target] and exact transitive closure.
@@ -1372,25 +1386,22 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                         .ok_or(Broken::Oracle(MerkleBroken::BranchSwitchMismatch))?;
                     let old_tree = VerifiedModuleTree::open(cur_tree_bytes.as_slice())
                         .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let patched_bytes = DropGuard::new(
-                        model
-                            .seal_single_item_update(
-                                n_items,
-                                target,
-                                &old_tree,
-                                &cur_digests,
-                                &store,
-                                plant,
-                                &alloc,
-                            )
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let patched_bytes = LinearGuard::new(
+                        map_merkle_err(model.seal_single_item_update(
+                            n_items,
+                            target,
+                            &old_tree,
+                            &cur_digests,
+                            &store,
+                            plant,
+                            &alloc,
+                        ))?,
                         |v| v.drop_with(&alloc),
                     );
                     let new_tree = VerifiedModuleTree::open(patched_bytes.as_slice())
                         .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let diff = DropGuard::new(
-                        try_diff_trees(&old_tree, &new_tree, &alloc)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let diff = LinearGuard::new(
+                        map_merkle_err(try_diff_trees(&old_tree, &new_tree, &alloc))?,
                         |d| d.drop_with(&alloc),
                     );
                     let target_key = make_item_key(0x77, u32::from(target));
@@ -1399,14 +1410,12 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     {
                         return Err(Broken::Oracle(MerkleBroken::MissedSurfaceChange));
                     }
-                    let inv = DropGuard::new(
-                        store
-                            .invalidate_planted(&old_tree, &diff, &alloc, plant)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let inv = LinearGuard::new(
+                        map_merkle_err(store.invalidate_planted(&old_tree, &diff, &alloc, plant))?,
                         |v| v.drop_with(&alloc),
                     );
                     let expected_mask = model.reverse_closure_mask(n_items, target);
-                    let mut expected_deps = DropGuard::new(
+                    let mut expected_deps = LinearGuard::new(
                         UnmanagedVec::new(),
                         |v: UnmanagedVec<'_, ItemKey>| v.drop_with(&alloc),
                     );
@@ -1414,7 +1423,7 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     while idx < n_items {
                         if (expected_mask & (1u8 << idx)) != 0 {
                             expected_deps
-                                .try_push(make_item_key(0x77, u32::from(idx)), &alloc)
+                                .try_push(&alloc, make_item_key(0x77, u32::from(idx)))
                                 .map_err(|_| {
                                     Broken::Oracle(MerkleBroken::UnexpectedError(
                                         MerkleError::AllocFailure,
@@ -1432,16 +1441,16 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     drop(diff);
                     drop(patched_bytes);
 
-                    let (next_bytes, next_digests) = model
-                        .seal_full(n_items, false, false, &mut store, plant, &alloc)
-                        .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let next_bytes = DropGuard::new(next_bytes, |v| v.drop_with(&alloc));
+                    let (next_bytes, next_digests) = map_merkle_err(
+                        model.seal_full(n_items, false, false, &mut store, plant, &alloc),
+                    )?;
+                    let next_bytes = LinearGuard::new(next_bytes, |v| v.drop_with(&alloc));
                     if let Some(root_slot) = saved_branch_roots.get_mut(active) {
                         let t = VerifiedModuleTree::open(next_bytes.as_slice())
                             .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
                         *root_slot = Some(t.root_digest());
                     }
-                    replace_unmanaged(&mut cur_tree_bytes, DropGuard::dismiss(next_bytes), &alloc);
+                    replace_unmanaged(&mut cur_tree_bytes, LinearGuard::dismiss(next_bytes), &alloc);
                     cur_digests = next_digests;
                 }
                 // 3: Switch between branch 0 and branch 1; returning to a saved branch matches root.
@@ -1450,10 +1459,10 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     let model = *branches
                         .get(active)
                         .ok_or(Broken::Oracle(MerkleBroken::BranchSwitchMismatch))?;
-                    let (next_bytes, next_digests) = model
-                        .seal_full(n_items, false, false, &mut store, plant, &alloc)
-                        .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?;
-                    let next_bytes = DropGuard::new(next_bytes, |v| v.drop_with(&alloc));
+                    let (next_bytes, next_digests) = map_merkle_err(
+                        model.seal_full(n_items, false, false, &mut store, plant, &alloc),
+                    )?;
+                    let next_bytes = LinearGuard::new(next_bytes, |v| v.drop_with(&alloc));
                     let next_root = VerifiedModuleTree::open(next_bytes.as_slice())
                         .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?
                         .root_digest();
@@ -1465,7 +1474,7 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                     if let Some(root_slot) = saved_branch_roots.get_mut(active) {
                         *root_slot = Some(next_root);
                     }
-                    replace_unmanaged(&mut cur_tree_bytes, DropGuard::dismiss(next_bytes), &alloc);
+                    replace_unmanaged(&mut cur_tree_bytes, LinearGuard::dismiss(next_bytes), &alloc);
                     cur_digests = next_digests;
                 }
                 // 4: Verify zero-copy binary-search lookup & O(1) self-diff.
@@ -1477,9 +1486,8 @@ fn run_branch_oracle(tape: &Tape, plant: impl Planted<MerklePlant>) -> Result<()
                             return Err(Broken::Oracle(MerkleBroken::LookupMismatch));
                         }
                     }
-                    let self_diff = DropGuard::new(
-                        diff_trees(&cur_tree, &cur_tree, &alloc)
-                            .map_err(|err| Broken::Oracle(MerkleBroken::UnexpectedError(err)))?,
+                    let self_diff = LinearGuard::new(
+                        map_merkle_err(diff_trees(&cur_tree, &cur_tree, &alloc))?,
                         |d| d.drop_with(&alloc),
                     );
                     if !self_diff.is_empty() || self_diff.unchanged != cur_tree.len() {

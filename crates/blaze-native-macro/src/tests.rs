@@ -9,12 +9,11 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::testing::Counting;
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::abi::{
@@ -48,11 +47,15 @@ fn make_crate_key(tag: u8, id: u32) -> CrateItemKey {
     CrateItemKey(make_content_id(tag, id))
 }
 
-fn assert_ok<T, E: fmt::Debug>(res: Result<T, E>) -> Option<T> {
-    if let Err(ref err) = res {
-        assert!(res.is_ok(), "expected Ok, got Err({err:?})");
+fn assert_ok<#[blaze::linear] T, E: fmt::Debug>(res: Result<T, E>) -> Option<T> {
+    match res {
+        Ok(val) => Some(val),
+        Err(err) => {
+            let ok = false;
+            assert!(ok, "expected Ok, got Err({err:?})");
+            None
+        }
     }
-    res.ok()
 }
 
 #[test]
@@ -293,7 +296,7 @@ fn bznm01_round_trip_sorted_exports_and_every_1bit_corruption_rejected() {
         )) else {
             return;
         };
-        let encoded_a = DropGuard::new(encoded_a_raw, |v| v.free(&alloc));
+        let encoded_a = LinearGuard::new(encoded_a_raw, |v| v.free(&alloc));
 
         let Some(encoded_b_raw) = assert_ok(encode_native_module_image(
             &NativeModuleInput {
@@ -307,7 +310,7 @@ fn bznm01_round_trip_sorted_exports_and_every_1bit_corruption_rejected() {
         )) else {
             return;
         };
-        let encoded_b = DropGuard::new(encoded_b_raw, |v| v.free(&alloc));
+        let encoded_b = LinearGuard::new(encoded_b_raw, |v| v.free(&alloc));
 
         assert_eq!(encoded_a.as_slice(), encoded_b.as_slice());
 
@@ -344,12 +347,12 @@ fn bznm01_round_trip_sorted_exports_and_every_1bit_corruption_rejected() {
         }
 
         // Flip EVERY single bit across the ENTIRE encoded BZNM01 image; every flip MUST fail open().
-        let Some(scratch_raw) = assert_ok(UnmanagedVec::try_with_capacity_in(encoded_a.len(), &alloc))
+        let Some(scratch_raw) = assert_ok(UnmanagedVec::try_with_capacity_in(&alloc, encoded_a.len()))
         else {
             return;
         };
-        let mut scratch = DropGuard::new(scratch_raw, |v| v.free(&alloc));
-        if assert_ok(scratch.try_extend_from_slice(encoded_a.as_slice(), &alloc)).is_none() {
+        let mut scratch = LinearGuard::new(scratch_raw, |v| v.free(&alloc));
+        if assert_ok(scratch.try_extend_from_slice(&alloc, encoded_a.as_slice())).is_none() {
             return;
         }
         let total_bytes = scratch.len();
@@ -392,52 +395,60 @@ fn bznm01_rejects_truncation_trailing_bad_header_oob_export_and_oob_reloc() {
 
         // Encoder rejects OOB export.
         let oob_export = NativeExportDesc::new(sym1, 12, 8, NativeExportKind::FnLike);
-        assert!(matches!(
-            encode_native_module_image(
-                &NativeModuleInput {
-                    module_key,
-                    code: &code,
-                    rodata,
-                    exports: &[oob_export],
-                    relocs: &[],
-                },
-                &alloc,
-            ),
-            Err(AbiError::ExportOutOfBounds { .. })
-        ));
+        let oob_res = encode_native_module_image(
+            &NativeModuleInput {
+                module_key,
+                code: &code,
+                rodata,
+                exports: &[oob_export],
+                relocs: &[],
+            },
+            &alloc,
+        );
+        let is_oob_export = matches!(oob_res, Err(AbiError::ExportOutOfBounds { .. }));
+        if let Ok(unexpected) = oob_res {
+            unexpected.free(&alloc);
+        }
+        assert!(is_oob_export);
 
         // Encoder rejects duplicate export symbol hash.
         let dup_a = NativeExportDesc::new(sym1, 0, 4, NativeExportKind::Derive);
         let dup_b = NativeExportDesc::new(sym1, 4, 4, NativeExportKind::Attr);
-        assert_eq!(
-            encode_native_module_image(
-                &NativeModuleInput {
-                    module_key,
-                    code: &code,
-                    rodata,
-                    exports: &[dup_a, dup_b],
-                    relocs: &[],
-                },
-                &alloc,
-            ),
-            Err(AbiError::DuplicateExportSymbol { symbol_hash: sym1 })
-        );
+        let dup_err = match encode_native_module_image(
+            &NativeModuleInput {
+                module_key,
+                code: &code,
+                rodata,
+                exports: &[dup_a, dup_b],
+                relocs: &[],
+            },
+            &alloc,
+        ) {
+            Ok(unexpected) => {
+                unexpected.free(&alloc);
+                None
+            }
+            Err(err) => Some(err),
+        };
+        assert_eq!(dup_err, Some(AbiError::DuplicateExportSymbol { symbol_hash: sym1 }));
 
         // Encoder rejects OOB reloc (AdrpAdd requires 8 bytes, offset 12 exceeds 16).
         let oob_reloc = NativeReloc::new(12, NativeRelocKind::AdrpAdd, sym1);
-        assert!(matches!(
-            encode_native_module_image(
-                &NativeModuleInput {
-                    module_key,
-                    code: &code,
-                    rodata,
-                    exports: &[dup_a],
-                    relocs: &[oob_reloc],
-                },
-                &alloc,
-            ),
-            Err(AbiError::RelocOutOfBounds { .. })
-        ));
+        let reloc_res = encode_native_module_image(
+            &NativeModuleInput {
+                module_key,
+                code: &code,
+                rodata,
+                exports: &[dup_a],
+                relocs: &[oob_reloc],
+            },
+            &alloc,
+        );
+        let is_oob_reloc = matches!(reloc_res, Err(AbiError::RelocOutOfBounds { .. }));
+        if let Ok(unexpected) = reloc_res {
+            unexpected.free(&alloc);
+        }
+        assert!(is_oob_reloc);
 
         // Build a valid image to mutate and test open() rejections.
         let valid_exports = [
@@ -457,7 +468,7 @@ fn bznm01_rejects_truncation_trailing_bad_header_oob_export_and_oob_reloc() {
         )) else {
             return;
         };
-        let encoded = DropGuard::new(encoded_raw, |v| v.free(&alloc));
+        let encoded = LinearGuard::new(encoded_raw, |v| v.free(&alloc));
 
         // Every strict prefix must be rejected.
         let mut cut = 0usize;
@@ -473,22 +484,22 @@ fn bznm01_rejects_truncation_trailing_bad_header_oob_export_and_oob_reloc() {
 
         // Trailing bytes (both unaligned +1 and aligned +8) must be rejected.
         let Some(trailing_raw) =
-            assert_ok(UnmanagedVec::try_with_capacity_in(encoded.len() + 8, &alloc))
+            assert_ok(UnmanagedVec::try_with_capacity_in(&alloc, encoded.len() + 8))
         else {
             return;
         };
-        let mut trailing = DropGuard::new(trailing_raw, |v| v.free(&alloc));
-        if assert_ok(trailing.try_extend_from_slice(encoded.as_slice(), &alloc)).is_none() {
+        let mut trailing = LinearGuard::new(trailing_raw, |v| v.free(&alloc));
+        if assert_ok(trailing.try_extend_from_slice(&alloc, encoded.as_slice())).is_none() {
             return;
         }
-        if assert_ok(trailing.try_push(0, &alloc)).is_none() {
+        if assert_ok(trailing.try_push(&alloc, 0)).is_none() {
             return;
         }
         assert!(matches!(
             NativeModuleImage::open(trailing.as_slice()),
             Err(AbiError::UnalignedLength { .. })
         ));
-        if assert_ok(trailing.try_extend_from_slice(&[0u8; 7], &alloc)).is_none() {
+        if assert_ok(trailing.try_extend_from_slice(&alloc, &[0u8; 7])).is_none() {
             return;
         }
         assert!(matches!(
@@ -497,12 +508,12 @@ fn bznm01_rejects_truncation_trailing_bad_header_oob_export_and_oob_reloc() {
         ));
 
         // Bad magic -> BadMagic.
-        let Some(bad_raw) = assert_ok(UnmanagedVec::try_with_capacity_in(encoded.len(), &alloc))
+        let Some(bad_raw) = assert_ok(UnmanagedVec::try_with_capacity_in(&alloc, encoded.len()))
         else {
             return;
         };
-        let mut bad = DropGuard::new(bad_raw, |v| v.free(&alloc));
-        if assert_ok(bad.try_extend_from_slice(encoded.as_slice(), &alloc)).is_none() {
+        let mut bad = LinearGuard::new(bad_raw, |v| v.free(&alloc));
+        if assert_ok(bad.try_extend_from_slice(&alloc, encoded.as_slice())).is_none() {
             return;
         }
         if let Some(first) = bad.as_mut_slice().first_mut() {
@@ -584,7 +595,7 @@ fn session_read_tracing_canonical_order_sensitivity_paths_and_zero_leaks() {
         };
 
         // Session A: records reads in forward order, plus a duplicate identical env read.
-        let mut sa = DropGuard::new(
+        let mut sa = LinearGuard::new(
             NativeMacroSession::new(
                 brand,
                 module_key,
@@ -628,7 +639,7 @@ fn session_read_tracing_canonical_order_sensitivity_paths_and_zero_leaks() {
         );
 
         // Session B: records the exact same observations in REVERSE order -> identical ExpansionSeal!
-        let mut sb = DropGuard::new(
+        let mut sb = LinearGuard::new(
             NativeMacroSession::new(
                 brand,
                 module_key,
@@ -658,7 +669,7 @@ fn session_read_tracing_canonical_order_sensitivity_paths_and_zero_leaks() {
         assert_ne!(digest_file_answer(None), digest_file_answer(Some(b"")));
         assert_ne!(digest_stat_answer(None), digest_stat_answer(Some(stat_ok)));
 
-        let mut sc = DropGuard::new(
+        let mut sc = LinearGuard::new(
             NativeMacroSession::new(
                 brand,
                 module_key,
@@ -694,7 +705,7 @@ fn session_rejects_conflicting_reads_and_enforces_bounded_limits() {
         let input_digest = digest_tokens(b"fn f() {}");
 
         // Conflicting env observations for the same key fail seal().
-        let mut s_conflict = DropGuard::new(
+        let mut s_conflict = LinearGuard::new(
             NativeMacroSession::new(brand, module_key, 7, input_digest, SessionLimits::STANDARD),
             |s| s.drop_with(&alloc),
         );
@@ -714,7 +725,7 @@ fn session_rejects_conflicting_reads_and_enforces_bounded_limits() {
             max_out_writes: 1,
             max_directives: 1,
         };
-        let mut s_tight = DropGuard::new(
+        let mut s_tight = LinearGuard::new(
             NativeMacroSession::new(brand, module_key, 7, input_digest, tight),
             |s| s.drop_with(&alloc),
         );
@@ -741,7 +752,7 @@ fn native_module_table_ologn_dispatch_idempotence_conflict_and_zero_leaks() {
     let counting = Counting::new(blaze_own::testing::heap().alloc());
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
-        let mut table = DropGuard::new(NativeModuleTable::new(brand, 3), |t| t.drop_with(&alloc));
+        let mut table = LinearGuard::new(NativeModuleTable::new(brand, 3), |t| t.drop_with(&alloc));
         assert!(table.is_empty());
 
         let key_hi = NativeModuleKey::from_bytes([0xCC; 32]);
@@ -759,35 +770,35 @@ fn native_module_table_ologn_dispatch_idempotence_conflict_and_zero_leaks() {
         )) else {
             return;
         };
-        let buf_hi = DropGuard::new(buf_hi_raw, |v| v.free(&alloc));
+        let buf_hi = LinearGuard::new(buf_hi_raw, |v| v.free(&alloc));
         let Some(buf_lo_raw) = assert_ok(encode_native_module_image(
             &NativeModuleInput { module_key: key_lo, code: &code_a, rodata: b"lo", exports: &exp, relocs: &[] },
             &alloc,
         )) else {
             return;
         };
-        let buf_lo = DropGuard::new(buf_lo_raw, |v| v.free(&alloc));
+        let buf_lo = LinearGuard::new(buf_lo_raw, |v| v.free(&alloc));
         let Some(buf_mid_raw) = assert_ok(encode_native_module_image(
             &NativeModuleInput { module_key: key_mid, code: &code_a, rodata: b"mid", exports: &exp, relocs: &[] },
             &alloc,
         )) else {
             return;
         };
-        let buf_mid = DropGuard::new(buf_mid_raw, |v| v.free(&alloc));
+        let buf_mid = LinearGuard::new(buf_mid_raw, |v| v.free(&alloc));
         let Some(buf_conflict_raw) = assert_ok(encode_native_module_image(
             &NativeModuleInput { module_key: key_mid, code: &code_b, rodata: b"diff", exports: &exp, relocs: &[] },
             &alloc,
         )) else {
             return;
         };
-        let buf_conflict = DropGuard::new(buf_conflict_raw, |v| v.free(&alloc));
+        let buf_conflict = LinearGuard::new(buf_conflict_raw, |v| v.free(&alloc));
         let Some(buf_extra_raw) = assert_ok(encode_native_module_image(
             &NativeModuleInput { module_key: key_extra, code: &code_a, rodata: b"ex", exports: &exp, relocs: &[] },
             &alloc,
         )) else {
             return;
         };
-        let buf_extra = DropGuard::new(buf_extra_raw, |v| v.free(&alloc));
+        let buf_extra = LinearGuard::new(buf_extra_raw, |v| v.free(&alloc));
 
         let Some(img_hi) = assert_ok(NativeModuleImage::open(buf_hi.as_slice())) else { return };
         let Some(img_lo) = assert_ok(NativeModuleImage::open(buf_lo.as_slice())) else { return };
@@ -925,7 +936,7 @@ fn run_one_sim_session<'id, A: Allocator, P: Planted<SessionPlant>>(
     reverse_order: bool,
     plant: P,
 ) -> Result<ExpansionSeal, SessionError> {
-    let mut session = DropGuard::new(
+    let mut session = LinearGuard::new(
         NativeMacroSession::new(
             brand,
             module_key,

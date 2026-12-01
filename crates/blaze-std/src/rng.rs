@@ -53,9 +53,9 @@ impl Rng {
         self.draws.below(n.get())
     }
 
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state")]
+    #[blaze::noalloc(trusted = "SplitMix64::fill writes directly into out and never allocates")]
+    #[blaze::nonblocking(trusted = "SplitMix64::fill is in-memory PRNG arithmetic and never blocks")]
     pub fn fill(&mut self, out: &mut [u8]) {
         self.draws.fill(out);
     }

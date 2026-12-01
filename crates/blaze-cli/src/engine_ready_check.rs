@@ -195,7 +195,7 @@ impl<'a, 'f> Sunk<'a, 'f> {
     /// The typed error a run kept for `name`, taken.
     pub(crate) fn failure(&mut self, name: Name) -> Option<KindError> {
         let at = self.failed.iter().position(|(one, _)| *one == name)?;
-        Some(self.failed.swap_remove(at).1)
+        Some(self.failed.remove_swap(at).1)
     }
 
     /// The lint units whose tasks ran, into the stage (`LintsStage::keep`), in name order (rule 25).
@@ -464,7 +464,7 @@ impl<'a> TaskKind<'a, Cx> for BodyKind<'_, '_, '_, 'a> {
         let Some(at) = run.out.done.iter().position(|done| done.name == name) else {
             return self.sink.fail(name, KindError::Host { task: name, what: "its body run filed no row of it" });
         };
-        let done = run.out.done.swap_remove(at);
+        let done = run.out.done.remove_swap(at);
         let standing = match run.out.owed.contains(&name) {
             true => Standing::Owed,
             false => Standing::As(Stands::ByReads),

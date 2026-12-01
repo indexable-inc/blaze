@@ -367,6 +367,7 @@ pub struct Io {
 // more on the hosted hello's path (ladder README, "What the hosted hello executes"); the
 // `Copy` fields are copied.
 impl Clone for Io {
+    #[blaze::nopanic(trusted = "Arc::clone only aborts on isize::MAX refcount overflow")]
     fn clone(&self) -> Io {
         Io { reach: blaze_own::Share::share(&self.reach), offers: self.offers, limits: self.limits, plant: self.plant, peer_temp: self.peer_temp }
     }
@@ -1728,9 +1729,12 @@ impl Io {
     }
 
     /// Whether this world is the simulation's.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn is_sim(&self) -> bool {
         match &self.reach {
-            Reach::Shared { world, .. } => matches!(world.lock().driver, Backend::Sim(_)),
+            Reach::Shared { beside, .. } => beside.has_disk,
             Reach::Hosted => false,
         }
     }

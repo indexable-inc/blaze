@@ -16,7 +16,7 @@
 //! child process run with an environment built from nothing, under a deadline at which its
 //! whole process group is killed (`blaze_script::child`): a hang ends as `TIMEOUT`, never as a
 //! hang of this script. A step that fails is reported with what makes it debuggable without a
-//! rerun (its output's tail, the daemon's `serve.log`, the tail of its `.blaze/v2/profile.txt`), and
+//! rerun (its output's tail, the daemon's `serve.log`, the tail of its `.blaze/profile.txt`), and
 //! the steps after it run only where they still mean something; nothing is retried.
 
 #![feature(allocator_api)]
@@ -556,7 +556,7 @@ impl Smoke {
             ("PATH", self.path.as_os_str()),
             ("TERM", OsStr::new("dumb")),
             ("LANG", OsStr::new("C.UTF-8")),
-            ("BLAZE_HOME", home.as_os_str()),
+            (blaze_paths::env_vars::BLAZE_HOME, home.as_os_str()),
         ]
     }
 
@@ -648,7 +648,7 @@ impl Smoke {
     }
 
     /// What makes a failed step debuggable without a rerun, on standard error: the tails of
-    /// its output, of the daemon's log, and of the command's profile (`.blaze/v2/profile.txt`).
+    /// its output, of the daemon's log, and of the command's profile (`.blaze/profile.txt`).
     fn diagnose(&self, project: &str, step: Step, dir: &Path, home: &Path) {
         let log = self.log(project, step.word());
         for ext in ["err", "out"] {
@@ -656,12 +656,12 @@ impl Smoke {
             eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), path.display());
             print_tail(&path);
         }
-        let serve = home.join("v2").join("serve.log");
+        let serve = home.join("serve.log");
         if serve.is_file() {
             eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), serve.display());
             print_tail(&serve);
         }
-        let profile = dir.join(".blaze").join("v2").join("profile.txt");
+        let profile = dir.join(blaze_paths::checkout::PROFILE);
         eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), profile.display());
         print_tail(&profile);
     }

@@ -3607,7 +3607,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
         if let Err(at) = seen.binary_search_by_key(&k, |&(s, _)| s)
             && seen.len() < MOST_ADTS
         {
-            seen.insert(at, (k, None));
+            seen.insert_shift(at, (k, None));
             todo.push(k);
         }
     }
@@ -3673,7 +3673,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
         }
         for &tr in traits_found.iter() {
             if let Err(at) = traits_seen.binary_search(&tr) {
-                traits_seen.insert(at, tr);
+                traits_seen.insert_shift(at, tr);
                 let tr_key = tc::ItemKey(tr);
                 if !r.store.maps.trait_lifetimes.contains_key(&tr_key)
                     && let Some(lib) = r.keys.library_in(r.names, tr_key)
@@ -3690,7 +3690,7 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
             if let Err(at) = seen.binary_search_by_key(&a, |&(s, _)| s)
                 && seen.len() < MOST_ADTS
             {
-                seen.insert(at, (a, None));
+                seen.insert_shift(at, (a, None));
                 todo.push(a);
             }
         }
@@ -4584,7 +4584,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/l3/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "l3", dir: "/l3/", root: "/l3/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -4750,7 +4750,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/f18/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "f18", dir: "/f18/", root: "/f18/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -4880,7 +4880,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/cenv/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "cenv", dir: "/cenv/", root: "/cenv/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -5026,7 +5026,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/dynr/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "dynr", dir: "/dynr/", root: "/dynr/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -5192,7 +5192,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/defarg/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "defarg", dir: "/defarg/", root: "/defarg/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -5319,7 +5319,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/clrec/src/main.rs".to_string(), SRC.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "clrec", dir: "/clrec/", root: "/clrec/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -5492,7 +5492,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/nlate/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "nlate", dir: "/nlate/", root: "/nlate/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -5609,7 +5609,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/cself/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "cself", dir: "/cself/", root: "/cself/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -5793,7 +5793,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/w4sound/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "w4sound", dir: "/w4sound/", root: "/w4sound/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -6142,7 +6142,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/w5sound/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "w5sound", dir: "/w5sound/", root: "/w5sound/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
@@ -6512,7 +6512,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let shelf = blaze_own::format_in!(alloc, "{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
         let files = [("/w6sound/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
@@ -6837,7 +6837,7 @@ fn main() {}
             let alloc = heap.alloc();
             let home = std::env::var("HOME").expect("HOME is set");
             let mut tc_path = blaze_own::AString::new_in(alloc);
-            let _ = write!(tc_path, "{home}/.blaze/v2/toolchain");
+            let _ = write!(tc_path, "{home}/{}", blaze_paths::home::TOOLCHAIN);
             let tc = Toolchain::open(&mut DirShelf::new(tc_path.as_str().into())).expect("installed toolchain");
             let mut root_path = blaze_own::AString::new_in(alloc);
             let _ = write!(root_path, "/{crate_name}/src/main.rs");
@@ -7350,7 +7350,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let shelf = blaze_own::format_in!(alloc, "{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
         let files = [("/rfc1156_dyn/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
@@ -7504,7 +7504,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let shelf = blaze_own::format_in!(alloc, "{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
         let files = [("/opaque_free/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

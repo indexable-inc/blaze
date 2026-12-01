@@ -2,7 +2,7 @@
 //! `?Sized` and the sized hierarchy, higher-ranked bounds. Each fixture is a fn whose BODY is
 //! checked through front2 with the real core: a body that uses the bound checks clean only when
 //! its head says what the language says. Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 //!
 //! The Reference, "Paths", "Paths in types": the parenthesized form `Fn(A, B) -> C` is sugar for
 //! the trait with one argument, the tuple `(A, B)`, and the binding `Output = C` (`()` with no
@@ -287,7 +287,7 @@ const REFUSED: [(&str, &str, &str); 7] = [
 #[test]
 fn bounds_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/bnds/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

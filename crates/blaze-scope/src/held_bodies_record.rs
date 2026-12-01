@@ -591,7 +591,8 @@ mod tests {
     fn round_trip_and_determinism_of_bzhb_v1() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let bump = blaze_own::Bump::new(heap);
+        let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let bump = arena.arena().bump();
         let krate = CrateItemKey(ContentId::of("bzhb test crate", b"demo"));
 
         let row_a = HeldBodyRow {
@@ -665,7 +666,8 @@ mod tests {
     fn empty_record_round_trips() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let bump = blaze_own::Bump::new(heap);
+        let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        let bump = arena.arena().bump();
         let krate = CrateItemKey(ContentId::of("bzhb empty crate", b"empty"));
         let bytes = write_rows(krate, &[], alloc).expect("empty write");
         assert_eq!(bytes.len(), HEADER);

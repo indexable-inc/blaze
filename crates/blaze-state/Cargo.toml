@@ -1,0 +1,41 @@
+[package]
+name = "blaze-state"
+description = "Explicit queryable schema state roots, iterative typed schema diffing and deterministic auto-migration, LLM migration prompt and verification hooks, quiescent turn-boundary dual-version JIT ReloadHost, and commit-per-transaction VfsTxGate; no_std, forbid(unsafe_code), sans-IO"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Deterministic RFC 8949 §4.2.1 CBOR snapshots for V1 -> V2 handoff & rollback checkpoints.
+blaze-cbor.workspace = true
+# Format-neutral Value, Cursor, ShapeError, lossy unknown-field preservation, and pointer/JSONPath queries.
+blaze-data.workspace = true
+# Shared SchemaHash and SCHEMA_DOMAIN ("blaze v2 schema 1").
+blaze-format-core.workspace = true
+# Lowercase hex formatting for real Git SHA-1 commit OIDs.
+blaze-hex.workspace = true
+# BLAKE3 ContentId & Hasher for schema hashes, snapshot digests, and plan digests.
+blaze-ids.workspace = true
+# Sans-IO Machine / DoWorkflow / Request compatibility.
+blaze-machine.workspace = true
+# Explicit-allocator containers (`Vec`, `String`, `Box`, `VecDeque`, `Alloc`, `Erased`, `planted`).
+blaze-own.workspace = true
+# Compact tabular LLM format for query output, state diffs, and migration prompts.
+blaze-tab.workspace = true
+
+[dev-dependencies]
+# `blaze_own::testing::heap()` root test allocator.
+blaze-own = { workspace = true, features = ["testing"] }
+# Deterministic simulation & typed planted-bug controls (`blaze_sim::controls`).
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

@@ -29,8 +29,11 @@ use bstd::cx::Cx;
 
 use crate::engine_answer::Stored;
 use crate::engine_body_facts::Class;
-use crate::run_ids::{Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError, Seen, Today, Unread, cell_fact, open_record};
-use crate::store::Store;
+use crate::run_ids::{
+    Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError,
+    Seen, SyncAnswer, SyncWalkError, Today, Unread, cell_fact, open_record,
+};
+use crate::store::{Store, StoreSnapshot};
 
 /// Where the record of a row is: the key the driver put it under.
 pub(crate) trait Records: Sync {
@@ -41,6 +44,24 @@ pub(crate) trait Records: Sync {
     /// Whether the file `file`'s place carries engine_check.rs `PLACE_SKIPPED`: reached only from
     /// a target its features skip, outlined, with no body task (run_ids.rs `Answer::skipped`).
     fn skipped(&self, file: Name) -> bool;
+
+    /// Fast bulk lookup of `name`'s `RowFacts` and stored record key in a single page lookup with
+    /// zero `note_ask` lock overhead. Returns `Some(res)` when supported (e.g. [`Stored`]), or
+    /// `None` when callers should use the serial [`EngineAnswer`] path.
+    fn row_facts_and_record(&self, _name: Name) -> Option<Result<Option<(blaze_engine::RowFacts, Option<Key>)>, PagesError>> {
+        None
+    }
+
+    /// Fast bulk lookup of `name`'s stored record key with zero `note_ask` lock overhead.
+    fn record_fast(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        self.record(name)
+    }
+
+    /// Whether this `Records` implementation supports lock-free parallel [`SyncEngineAnswer`]
+    /// walks via [`Records::row_facts_and_record`].
+    fn supports_sync_walk(&self) -> bool {
+        false
+    }
 }
 
 /// Whether `place` is a features-skipped target's file (engine_check.rs `PLACE_SKIPPED`).
@@ -62,6 +83,18 @@ impl Records for Stored<'_> {
     /// The root's place of the file (the root holds every planned file's place, D187).
     fn skipped(&self, file: Name) -> bool {
         place_skipped(self.root.places.get(&file))
+    }
+
+    fn row_facts_and_record(&self, name: Name) -> Option<Result<Option<(blaze_engine::RowFacts, Option<Key>)>, PagesError>> {
+        Some(Stored::row_facts_and_record(self, name))
+    }
+
+    fn record_fast(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        Stored::record_fast(self, name)
+    }
+
+    fn supports_sync_walk(&self) -> bool {
+        true
     }
 }
 
@@ -237,6 +270,115 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
         }
         self.refused(scope)?;
         Ok(Some(h.finish().0))
+    }
+}
+
+/// Lock-free `Sync` answer read path backed by a paged [`Records`] implementation (typically
+/// [`Stored`]) and a committed [`StoreSnapshot`]: performs 1 page lookup per body with zero
+/// `note_ask` lock overhead so cold `workspace_of_scoped_sync` walks scale across `cx.workers()`.
+pub(crate) struct SyncEngineAnswer<'r, 's> {
+    records: &'r dyn Records,
+    snapshot: &'s StoreSnapshot,
+}
+
+impl<'r, 's> SyncEngineAnswer<'r, 's> {
+    /// Lock-free `Sync` answer over `Standing::records()` and a committed [`StoreSnapshot`];
+    /// returns `None` when `records` does not support fast bulk `row_facts_and_record` lookups.
+    pub(crate) fn from_records(records: &'r dyn Records, snapshot: &'s StoreSnapshot) -> Option<Self> {
+        records.supports_sync_walk().then_some(SyncEngineAnswer { records, snapshot })
+    }
+}
+
+impl SyncAnswer for SyncEngineAnswer<'_, '_> {
+    fn open(
+        &self,
+        name: Name,
+        seen: &mut dyn FnMut(Seen<'_>) -> Result<(), SyncWalkError>,
+    ) -> Result<bool, SyncWalkError> {
+        let record = self
+            .records
+            .record_fast(name)
+            .map_err(|why| SyncWalkError::EngineAnswer { name, why: LastError::Pages(why) })?;
+        let Some(at) = record else {
+            return Ok(false);
+        };
+        let bytes = self
+            .snapshot
+            .get(at)
+            .map_err(|why| SyncWalkError::SnapshotStore { name, key: at, why })?;
+        let Some(bytes) = bytes else {
+            return Err(SyncWalkError::AnswerGone { name });
+        };
+        match blaze_drive::record::open(bytes).map_err(|why| SyncWalkError::AnswerRecord { name, why })? {
+            blaze_drive::record::Stored::Whole(whole) => {
+                for part in whole.parts() {
+                    seen(Seen::Part(part))?;
+                }
+                seen(Seen::Payload(whole.payload))?;
+                Ok(true)
+            }
+            blaze_drive::record::Stored::Shape(_) => Err(SyncWalkError::AnswerShape { name }),
+        }
+    }
+
+    fn skipped(&self, file: Name) -> bool {
+        self.records.skipped(file)
+    }
+
+    fn body(
+        &self,
+        check: Name,
+        _tool: Tool,
+        on_cover: &mut dyn FnMut(blaze_typeck::ItemKey),
+    ) -> Result<Option<BodyFacts>, SyncWalkError> {
+        let Some(res) = self.records.row_facts_and_record(check) else {
+            return Ok(None);
+        };
+        let Some((row, record)) =
+            res.map_err(|why| SyncWalkError::EngineAnswer { name: check, why: LastError::Pages(why) })?
+        else {
+            return Ok(None);
+        };
+        let held = BodyFacts {
+            key: row.key.0,
+            checked: Checked::Absent(Missing::NoRecord),
+            text: row.source,
+            file: row.file,
+        };
+        let Some(at) = record else {
+            return Ok(Some(held));
+        };
+        let bytes = self
+            .snapshot
+            .get(at)
+            .map_err(|why| SyncWalkError::SnapshotStore { name: check, key: at, why })?;
+        let Some(bytes) = bytes else {
+            return Err(SyncWalkError::AnswerGone { name: check });
+        };
+        let whole = match blaze_drive::record::open(bytes).map_err(|why| SyncWalkError::AnswerRecord { name: check, why })? {
+            blaze_drive::record::Stored::Whole(whole) => whole,
+            blaze_drive::record::Stored::Shape(_) => {
+                return Err(SyncWalkError::EngineBody {
+                    check,
+                    what: "its facts record is a shape record, which holds no payload",
+                });
+            }
+        };
+        let facts = facts_of(check, whole.payload).map_err(|what| SyncWalkError::EngineBody { check, what })?;
+        let facts = crate::engine_body_facts::read(facts).map_err(|_| SyncWalkError::EngineBody {
+            check,
+            what: "its facts record does not read (engine_body_facts.rs)",
+        })?;
+        let checked = match facts.class {
+            Class::Clean => Checked::Clean,
+            Class::Errors { errors, first } => Checked::Errors { errors, first },
+            Class::Typed { rule } => Checked::Typed { rule },
+            Class::Untyped { rule } => Checked::Incomplete { rule },
+        };
+        for item in facts.covered() {
+            on_cover(item);
+        }
+        Ok(Some(BodyFacts { checked, ..held }))
     }
 }
 

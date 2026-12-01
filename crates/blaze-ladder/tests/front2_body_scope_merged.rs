@@ -15,7 +15,7 @@
 //!
 //! What this does not show: `down` type-checked THROUGH the type checker reading the merged rows.
 //! The items record does not take them until the step-6 switch (merged.rs names the readers).
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_own::Alloc;
@@ -56,7 +56,7 @@ impl Par for Bodies {
 /// `up`'s one surface body `f`, solved under `Bodies` from `text`: its record.
 fn f_scope(text: &'static str, alloc: Alloc<'static>) -> &'static BodyScope<'static> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))));
     let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
     let files: &'static [(String, String)] = Box::leak(vec![("/up/src/main.rs".to_string(), text.to_string())].into_boxed_slice());

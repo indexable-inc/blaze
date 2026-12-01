@@ -22,7 +22,6 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_compute_quic::protocol::TaskSpec;
 use blaze_compute_quic::{
@@ -32,7 +31,9 @@ use blaze_compute_quic::{
     WireFrame, WorkerKeyId, decode_frame, encode_frame, sign_slice_response_keyed_blake3,
 };
 use blaze_ids::{ContentId, b3};
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, Refused, UnmanagedVec};
+use blaze_own::{
+    AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, UnmanagedVec, replace_linear,
+};
 
 /// Bounded ring capacity for recently cancelled slice IDs tracked per simulated peer (Rule #18).
 const MAX_CANCELLED_SLICES_PER_PEER: usize = 32;
@@ -41,26 +42,19 @@ const MAX_CANCELLED_SLICES_PER_PEER: usize = 32;
 // Allocator-free branded UnmanagedVec helpers (panic-safe contextual teardown, zero stored alloc).
 // -----------------------------------------------------------------------------------------------
 
+#[blaze::consumes]
 fn drop_vec_with<'a, 'id, T, A: Allocator>(
     vec: UnmanagedVec<'id, T>,
     alloc: &'a BrandedAlloc<'id, A>,
 ) where
     T: DropWith<&'a BrandedAlloc<'id, A>>,
 {
-    let mut guard = DropGuard::new(vec, |mut v| {
-        while let Some(elem) = v.pop() {
-            elem.drop_with(alloc);
-        }
-        v.free(alloc);
-    });
-    while let Some(elem) = guard.pop() {
-        elem.drop_with(alloc);
-    }
+    vec.free_elements_with(alloc);
 }
 
 fn try_push_linear<'a, 'id, T, A: Allocator>(
-    vec: &mut UnmanagedVec<'id, T>,
-    value: T,
+    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
+    #[blaze::consumes] value: T,
     alloc: &'a BrandedAlloc<'id, A>,
 ) -> Result<(), AllocFailure>
 where
@@ -87,7 +81,10 @@ fn try_clone_slice<'id, T: Copy, A: Allocator>(
     Ok(out)
 }
 
-fn remove_shift<'id, T>(vec: &mut UnmanagedVec<'id, T>, index: usize) -> Option<T> {
+fn remove_shift<'id, T>(
+    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
+    index: usize,
+) -> Option<T> {
     if index >= vec.len() {
         return None;
     }
@@ -98,9 +95,9 @@ fn remove_shift<'id, T>(vec: &mut UnmanagedVec<'id, T>, index: usize) -> Option<
 }
 
 fn insert_shift<'id, T, A: Allocator>(
-    vec: &mut UnmanagedVec<'id, T>,
+    #[blaze::consumes] vec: &mut UnmanagedVec<'id, T>,
     index: usize,
-    value: T,
+    #[blaze::consumes] value: T,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), Refused<T>> {
     vec.try_push(alloc, value)?;
@@ -237,7 +234,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for MemBlobStore<
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         let MemBlobStore { data, index } = self;
-        let _g_index = DropGuard::new(index, |v| v.free(cx));
+        let _g_index = LinearGuard::new(index, |v| v.free(cx));
         data.free(cx);
     }
 }
@@ -512,9 +509,9 @@ impl ComputeSessionDriver {
         A: Allocator,
     {
         let mut wire_out =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         let mut blob_scratch =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         self.dispatch_actions_with_scratch_in(
             actions,
             transport,
@@ -545,11 +542,11 @@ impl ComputeSessionDriver {
         A: Allocator,
     {
         let mut wire_in =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         let mut wire_out =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         let mut blob_scratch =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         self.step_once_with_scratch_in(
             cluster,
             now_ms,
@@ -583,11 +580,11 @@ impl ComputeSessionDriver {
         A: Allocator,
     {
         let mut wire_in =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         let mut wire_out =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
         let mut blob_scratch =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
 
         let initial_actions =
             match cluster.step(start_ms, ClusterEvent::SubmitTasks(tasks), verifier, alloc) {
@@ -750,8 +747,8 @@ impl ComputeSessionDriver {
     {
         // Reverse so `pop()` visits actions in canonical FIFO order while DropGuard guarantees
         // every remaining linear frame is torn down cleanly on any error or panic.
-        actions.as_mut_slice().reverse();
-        let mut actions_guard = DropGuard::new(actions, |v| drop_vec_with(v, alloc));
+        actions.reverse();
+        let mut actions_guard = LinearGuard::new(actions, |v| drop_vec_with(v, alloc));
 
         let mut outcome = ClusterOutcome::Running;
 
@@ -775,6 +772,7 @@ impl ComputeSessionDriver {
                     self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(sent_len);
                 }
                 ClusterAction::ShipBlob { peer_id, slice_id, digest } => {
+                    action.drop_with(alloc);
                     let Some(raw_blob) = blobs.get_blob(&digest) else {
                         return Err(DriverError::MissingBlob { peer_id, slice_id, digest });
                     };
@@ -782,11 +780,11 @@ impl ComputeSessionDriver {
                     if let Err(err) = blob_scratch.try_extend_from_slice(alloc, raw_blob) {
                         return Err(DriverError::Alloc(err));
                     }
-                    let chunk_bytes = core::mem::replace(blob_scratch, UnmanagedVec::new());
+                    let chunk_bytes = replace_linear(blob_scratch, UnmanagedVec::new());
                     let chunk = BlobChunk { digest, bytes: chunk_bytes };
                     if let Err(error) = chunk.verify_digest() {
                         let BlobChunk { bytes, .. } = chunk;
-                        let placeholder = core::mem::replace(blob_scratch, bytes);
+                        let placeholder = replace_linear(blob_scratch, bytes);
                         placeholder.free(alloc);
                         return Err(DriverError::WireEncode { peer_id, error });
                     }
@@ -795,7 +793,7 @@ impl ComputeSessionDriver {
                     let encode_res = frame.encode_into(wire_out, alloc);
                     match frame {
                         WireFrame::BlobChunk(BlobChunk { bytes, .. }) => {
-                            let placeholder = core::mem::replace(blob_scratch, bytes);
+                            let placeholder = replace_linear(blob_scratch, bytes);
                             placeholder.free(alloc);
                         }
                         WireFrame::HaveBlobsOffer(msg) => msg.drop_with(alloc),
@@ -818,20 +816,25 @@ impl ComputeSessionDriver {
                     self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(sent_len);
                 }
                 ClusterAction::CancelSlice { peer_id, slice_id } => {
+                    action.drop_with(alloc);
                     transport.cancel_slice(peer_id, slice_id);
                     self.stats.slices_cancelled = self.stats.slices_cancelled.saturating_add(1);
                 }
                 ClusterAction::QuarantinePeer { peer_id, reason: _ } => {
+                    action.drop_with(alloc);
                     transport.close_peer(peer_id);
                     self.stats.peers_quarantined = self.stats.peers_quarantined.saturating_add(1);
                 }
                 ClusterAction::TaskCompleted { task_id: _, peer_id: _, output_digest: _ } => {
+                    action.drop_with(alloc);
                     self.stats.tasks_completed = self.stats.tasks_completed.saturating_add(1);
                 }
                 ClusterAction::ClusterCompleted => {
+                    action.drop_with(alloc);
                     outcome = ClusterOutcome::Completed;
                 }
                 ClusterAction::ClusterFailed(err) => {
+                    action.drop_with(alloc);
                     return Err(DriverError::Cluster(err));
                 }
             }
@@ -1110,11 +1113,11 @@ impl<'a, 'id, F, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
             in_flight,
             ..
         } = self;
-        let _g_in_flight = DropGuard::new(in_flight, |v| drop_vec_with(v, cx));
-        let _g_peer_index = DropGuard::new(peer_index, |v| v.free(cx));
-        let _g_peers = DropGuard::new(peers, |v| drop_vec_with(v, cx));
-        let _g_scratch = DropGuard::new(worker_scratch, |v| v.free(cx));
-        let _g_slots = DropGuard::new(send_slots, |v| v.free(cx));
+        let _g_in_flight = LinearGuard::new(in_flight, |v| drop_vec_with(v, cx));
+        let _g_peer_index = LinearGuard::new(peer_index, |v| v.free(cx));
+        let _g_peers = LinearGuard::new(peers, |v| drop_vec_with(v, cx));
+        let _g_scratch = LinearGuard::new(worker_scratch, |v| v.free(cx));
+        let _g_slots = LinearGuard::new(send_slots, |v| v.free(cx));
         send_arena.free(cx);
     }
 }
@@ -1138,34 +1141,34 @@ where
             config.worker_output_scratch_bytes
         };
 
-        let mut send_arena = DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| {
+        let mut send_arena = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| {
             v.free(alloc);
         });
-        if let Err(err) = send_arena.try_resize(arena_cap, 0u8, alloc) {
+        if let Err(err) = send_arena.try_resize(alloc, arena_cap, 0u8) {
             return Err(TransportError::Alloc(err));
         }
 
         let mut send_slots =
-            DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SendSlot>| {
+            LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, SendSlot>| {
                 v.free(alloc);
             });
-        if let Err(err) = send_slots.try_resize(slots_cap, SendSlot::EMPTY, alloc) {
+        if let Err(err) = send_slots.try_resize(alloc, slots_cap, SendSlot::EMPTY) {
             return Err(TransportError::Alloc(err));
         }
 
-        let mut worker_scratch = DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| {
+        let mut worker_scratch = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| {
             v.free(alloc);
         });
-        if let Err(err) = worker_scratch.try_resize(scratch_cap, 0u8, alloc) {
+        if let Err(err) = worker_scratch.try_resize(alloc, scratch_cap, 0u8) {
             return Err(TransportError::Alloc(err));
         }
 
         Ok(SimComputeTransport {
-            send_arena: DropGuard::dismiss(send_arena),
+            send_arena: LinearGuard::dismiss(send_arena),
             send_write_pos: 0,
-            send_slots: DropGuard::dismiss(send_slots),
+            send_slots: LinearGuard::dismiss(send_slots),
             send_slot_count: 0,
-            worker_scratch: DropGuard::dismiss(worker_scratch),
+            worker_scratch: LinearGuard::dismiss(worker_scratch),
             peers: UnmanagedVec::new(),
             peer_index: UnmanagedVec::new(),
             in_flight: UnmanagedVec::new(),
@@ -1360,7 +1363,7 @@ where
 
         match frame {
             WireFrame::HaveBlobsOffer(offer) => {
-                let offer_guard = DropGuard::new(offer, |o| o.drop_with(alloc));
+                let offer_guard = LinearGuard::new(offer, |o| o.drop_with(alloc));
                 let slice_id = offer_guard.slice_id;
 
                 let (drop_offer, latency_ms) = match self.peers.get_mut(peer_idx) {
@@ -1381,7 +1384,7 @@ where
                 }
 
                 let mut missing =
-                    DropGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Digest>| {
+                    LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Digest>| {
                         v.free(alloc);
                     });
                 if let Some(peer) = self.peers.get(peer_idx) {
@@ -1397,7 +1400,7 @@ where
 
                 let reply_frame = WireFrame::WantBlobsReply(WantBlobsReply {
                     slice_id,
-                    missing_digests: DropGuard::dismiss(missing),
+                    missing_digests: LinearGuard::dismiss(missing),
                 });
                 let encoded = encode_frame(&reply_frame, alloc);
                 reply_frame.drop_with(alloc);
@@ -1414,7 +1417,7 @@ where
                 )
             }
             WireFrame::BlobChunk(chunk) => {
-                let chunk_guard = DropGuard::new(chunk, |c| c.drop_with(alloc));
+                let chunk_guard = LinearGuard::new(chunk, |c| c.drop_with(alloc));
                 if let Some(peer) = self.peers.get_mut(peer_idx) {
                     peer.frames_received = peer.frames_received.saturating_add(1);
                     peer.blobs_received = peer.blobs_received.saturating_add(1);
@@ -1432,7 +1435,7 @@ where
                 Ok(())
             }
             WireFrame::TaskSliceRequest(req) => {
-                let req_guard = DropGuard::new(req, |r| r.drop_with(alloc));
+                let req_guard = LinearGuard::new(req, |r| r.drop_with(alloc));
                 let slice_id = req_guard.slice_id;
 
                 let (drop_slice, peer_cfg) = match self.peers.get_mut(peer_idx) {
@@ -1462,7 +1465,7 @@ where
                     | SimByzantineMode::CorruptWireMagic => req_guard.tasks.len(),
                 };
 
-                let mut records_guard = DropGuard::new(
+                let mut records_guard = LinearGuard::new(
                     UnmanagedVec::new(),
                     |v: UnmanagedVec<'id, TaskResultRecord<'id>>| drop_vec_with(v, alloc),
                 );
@@ -1524,7 +1527,7 @@ where
 
                 let mut resp = SignedSliceResponse {
                     slice_id,
-                    records: DropGuard::dismiss(records_guard),
+                    records: LinearGuard::dismiss(records_guard),
                     worker_key_id: peer_cfg.worker_key_id,
                     auth_tag: [0u8; AUTH_TAG_LEN],
                 };

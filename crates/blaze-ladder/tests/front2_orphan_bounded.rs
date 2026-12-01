@@ -22,7 +22,7 @@
 //!
 //! Expected line: `orphan bounded: Debug for Missing: candidate at Local, Ref, Pin; not at u8,
 //! Ordering, Param, Closure; PartialEq<Local> and Mine wide; impl Missing at Local only`.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 #![feature(allocator_api)]
 
@@ -53,7 +53,7 @@ fn main() {}
 #[test]
 fn a_refused_header_is_a_candidate_only_where_coherence_allows() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), C.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

@@ -27,6 +27,7 @@ required-features = ["sandbox"]
 [dependencies]
 # The request machine, its records and keys, the line table and the profile.
 blaze-drive.workspace = true
+blaze-paths.workspace = true
 # The execution engine (docs/v2/plan/design/end-state.md D157, D131): `blaze engine-check` drives a request through it
 # (engine_check.rs, engine_pool.rs, engine_tasks.rs) beside the old machine until the switch.
 blaze-engine.workspace = true
@@ -85,6 +86,8 @@ blaze-lir.workspace = true
 blaze-export.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).
 blaze-cli-spec.workspace = true
+blaze-codemod.workspace = true
+blaze-ws-query.workspace = true
 # The run parent (run_parent.rs): the run wire to the launcher's run mode, the records' ISA, and
 # the BLAKE3 a record's file is named by (blaze-launch-rt `run_mode::Folder`).
 blaze-launch.workspace = true

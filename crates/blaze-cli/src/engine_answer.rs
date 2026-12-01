@@ -1357,6 +1357,41 @@ impl<'a> Stored<'a> {
         Ok(page.record(name))
     }
 
+    /// Fast bulk lookup of `name`'s `RowFacts` and stored record key in a single `page_at`
+    /// lookup with zero `note_ask` lock overhead (for parallel `SyncEngineAnswer` walks).
+    pub(crate) fn row_facts_and_record(
+        &self,
+        name: Name,
+    ) -> Result<Option<(blaze_engine::RowFacts, Option<Key>)>, PagesError> {
+        let page_idx = usize::try_from(pages::content_page_of(name, self.root.bits)).unwrap_or(usize::MAX);
+        let Some(page) = self.page_at(page_idx)? else {
+            return Ok(None);
+        };
+        if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            let Some(row) = page.row_with_tasks(name, tasks) else {
+                return Ok(None);
+            };
+            return Ok(Some((row.facts, page.record_with_tasks(name, tasks))));
+        }
+        let Some(row) = page.row(name) else {
+            return Ok(None);
+        };
+        Ok(Some((row.facts, page.record(name))))
+    }
+
+    /// Fast bulk lookup of `name`'s stored record key in a single `page_at` lookup with zero
+    /// `note_ask` lock overhead (for parallel `SyncEngineAnswer` walks).
+    pub(crate) fn record_fast(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        let page_idx = usize::try_from(pages::content_page_of(name, self.root.bits)).unwrap_or(usize::MAX);
+        let Some(page) = self.page_at(page_idx)? else {
+            return Ok(None);
+        };
+        self.record_on(page, name)
+    }
+
     /// Reads `name`'s cause from `page`, routing compact `BEP7` pages through `self.task_table()`.
     #[cfg(test)]
     pub(crate) fn cause_on(&self, page: &VerifiedPage<'_>, name: Name) -> Result<Option<(blaze_engine::Gen, blaze_engine::Cause)>, PagesError> {
@@ -1367,6 +1402,21 @@ impl<'a> Stored<'a> {
             return page.cause_with_tasks(name, tasks);
         }
         page.cause(name)
+    }
+
+    /// Reads the stored `ModBloom` for `(cell, reader)` directly from its `READERS` page (caching
+    /// the page once in `self.pages`), returning `Ok(None)` when absent or `ModBloom::ALL`.
+    pub(crate) fn reader_bloom(
+        &self,
+        cell: blaze_engine::CellId,
+        reader: Name,
+    ) -> Result<Option<blaze_engine::ModBloom>, PagesError> {
+        let page_idx = usize::try_from(pages::readers_page_of(&cell, self.root.bits)).unwrap_or(usize::MAX);
+        let Some(page) = self.page_at(page_idx)? else {
+            return Ok(None);
+        };
+        let tasks = if page.is_compact() { self.task_table()? } else { None };
+        Ok(page.reader_bloom(&cell, reader, tasks))
     }
 
     /// Zero-alloc Bloom-filtered traversal of `delta.id`'s live readers on `page`, routing compact
@@ -2230,7 +2280,7 @@ pub(crate) fn save_changes_compact<'m, D: Driver, S: Sharing>(
 const SAVE_TASK_FRAME: usize = 64 << 10;
 /// Reusable per-worker bump frame reserved for `BEP6` page dictionary & merge scratch.
 /// Virtual reservation only; pages are committed lazily and trimmed back to [`PAGE_SCRATCH_KEEP`].
-const PAGE_SCRATCH_FRAME: usize = 1 << 30;
+const PAGE_SCRATCH_FRAME: usize = 4 << 30;
 /// Retained warm capacity for per-worker page encoding scratch frames after trimming (one 2 MiB
 /// `blaze_mem` chunk so normal pages stay warm without triggering `madvise`/`mprotect`).
 const PAGE_SCRATCH_KEEP: usize = 2 << 20;
@@ -2423,7 +2473,14 @@ where
 
 /// Maximum changed causes in an incremental `save()` that reuse `request_alloc` directly instead
 /// of creating and dropping a fresh 64 GiB `PHASE_RESERVE` `blaze_mem::Root`.
-const SAVE_SCOPED_ARENA_CAUSES: usize = 64;
+const SAVE_SCOPED_ARENA_CAUSES: usize = 256;
+/// Maximum changed tasks on a `Writer::Phases` incremental commit that transitions `Headers::Current`
+/// to `Headers::Absent` (page-only commit, matching `Writer::Ready`) instead of reading and
+/// rewriting producer header shards (must also be strictly under `1 / SMALL_PHASES_HEADER_ABSENT_DIV`
+/// of total tasks/pages so full rebuilds still keep shards).
+const SMALL_PHASES_HEADER_ABSENT_MAX_TASKS: usize = 2048;
+/// Inverse ratio (`< 5%`) for small `Writer::Phases` edits skipping header-shard rewrites.
+const SMALL_PHASES_HEADER_ABSENT_DIV: usize = 20;
 
 enum FramedJobError {
     Pool(bstd::task::TaskError),
@@ -2734,6 +2791,35 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     Ok((indexed_beside, total_pages))
 }
 
+/// Inserts a task's `(cell, reader, bloom)` into `answer` ONLY when it differs from the
+/// standing `stored` answer (or on a cold/whole build when `bloom != ModBloom::ALL`), so
+/// unchanged `READERS` pages and wildcard `ModBloom::ALL` entries never dirty, re-encode, or
+/// rewrite clean answer pages on incremental commits. Returns `Ok(true)` if an entry was inserted.
+pub(crate) fn insert_changed_reader_bloom(
+    answer: &mut blaze_engine::Answer<'_>,
+    stored: Option<&Stored<'_>>,
+    cell: blaze_engine::CellId,
+    reader: Name,
+    bloom: blaze_engine::ModBloom,
+) -> Result<bool, PagesError> {
+    let want = (bloom != blaze_engine::ModBloom::ALL).then_some(bloom);
+    if answer.work().is_some()
+        && let Some(last) = stored
+    {
+        let prev = last.reader_bloom(cell, reader)?;
+        if prev == want && !answer.reader_blooms.contains_key(&(cell, reader)) {
+            return Ok(false);
+        }
+        answer.insert_reader_bloom(cell, reader, bloom);
+        return Ok(true);
+    }
+    if want.is_none() && !answer.reader_blooms.contains_key(&(cell, reader)) {
+        return Ok(false);
+    }
+    answer.insert_reader_bloom(cell, reader, bloom);
+    Ok(true)
+}
+
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
 fn save<'m, D: Driver, S: Sharing>(
@@ -2786,9 +2872,13 @@ fn save<'m, D: Driver, S: Sharing>(
     let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
     let drive_crc = |key: &[u8; 32], bytes: &[u8]| blaze_cas::plain::record_crc(&ContentId(*key), drive_tag, bytes);
     let encode_cx = cx.span("answer: encode");
-    let use_compact = mode == EncodeMode::Compact || last.is_some_and(|s| s.root.is_compact());
-    let (mut encoded, page_crcs) = match (use_compact, last) {
-        (true, Some(stored)) if stored.root.is_compact() => {
+    // A delta `Answer` (`work().is_some()`) MUST be merged into `last`'s existing page format:
+    // compact bases take `encode_changes_compact` and non-compact bases take `encode_changes_radix`.
+    // Only whole answers (`work().is_none()`) go through whole-answer encoders (`encode_compact_par`
+    // / `encode_par`); routing a delta `kept` into a whole encoder silently encodes an empty root.
+    let is_delta = kept.answer.work().is_some();
+    let (mut encoded, page_crcs) = match (is_delta, last, mode) {
+        (true, Some(stored), _) if stored.root.is_compact() => {
             let mut tasks = stored.clone_task_table(alloc).map_err(page_error)?;
             let mut pool_err: Option<CliError> = None;
             let mut snap_err: Option<CliError> = None;
@@ -2820,12 +2910,7 @@ fn save<'m, D: Driver, S: Sharing>(
             }
             (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
-        (true, _) => {
-            let mut tasks = blaze_engine::TaskTable::new_in(alloc);
-            let encoded = pages::encode_compact(kept, &mut tasks, last.map(|s| s.root), alloc).map_err(page_error)?;
-            (encoded, blaze_own::Vec::new_in(alloc))
-        }
-        (false, Some(stored)) => {
+        (true, Some(stored), _) => {
             let mut pool_err: Option<CliError> = None;
             let mut snap_err: Option<CliError> = None;
             let encoded = pages::encode_changes_radix(
@@ -2835,7 +2920,7 @@ fn save<'m, D: Driver, S: Sharing>(
                 |key| match stored.get_radix_record(key) {
                     Ok(got) => got,
                     Err(err) => {
-                        snap_err.get_or_insert_with(|| CliError::from(crate::store::PlaceError::Snapshot(err)));
+                        keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
                         None
                     }
                 },
@@ -2855,17 +2940,22 @@ fn save<'m, D: Driver, S: Sharing>(
             }
             (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
-        (false, None) => {
+        (true, None, _) => {
+            return Err(page_error(PagesError::Base { serial: kept.answer.serial }));
+        }
+        (false, _, EncodeMode::Compact) => {
+            let mut tasks = blaze_engine::TaskTable::new_in(alloc);
             let mut part_err: Option<CliError> = None;
             let mut pool_err: Option<CliError> = None;
-            let out = pages::encode_par(
+            let out = pages::encode_compact_par(
                 kept,
-                None,
+                &mut tasks,
+                last.map(|s| s.root),
                 alloc,
                 |part_jobs| match run_jobs_par(&encode_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
                     Ok(built) => built,
                     Err(error) => {
-                        part_err = Some(error);
+                        keep_first(&mut part_err, error);
                         blaze_own::Vec::new_in(alloc)
                     }
                 },
@@ -2875,7 +2965,42 @@ fn save<'m, D: Driver, S: Sharing>(
                     }) {
                         Ok(built) => built,
                         Err(error) => {
-                            pool_err = Some(error);
+                            keep_first(&mut pool_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
+                    }
+                },
+            )
+            .map_err(page_error)?;
+            if let Some(error) = part_err {
+                return Err(error);
+            }
+            if let Some(error) = pool_err {
+                return Err(error);
+            }
+            (out.encoded, out.page_crcs)
+        }
+        (false, _, EncodeMode::Standard) => {
+            let mut part_err: Option<CliError> = None;
+            let mut pool_err: Option<CliError> = None;
+            let out = pages::encode_par(
+                kept,
+                last.map(|s| s.root),
+                alloc,
+                |part_jobs| match run_jobs_par(&encode_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
+                    Ok(built) => built,
+                    Err(error) => {
+                        keep_first(&mut part_err, error);
+                        blaze_own::Vec::new_in(alloc)
+                    }
+                },
+                |jobs| {
+                    match run_jobs_par_framed(&encode_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
+                        job.run_in_with_crc(alloc, scratch, Some(drive_crc))
+                    }) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut pool_err, error);
                             blaze_own::Vec::new_in(alloc)
                         }
                     }
@@ -2924,11 +3049,11 @@ fn save<'m, D: Driver, S: Sharing>(
             break;
         }
         let known = page_crcs.len().saturating_sub(at).min(chunk_buf.len());
-        let tail_crcs = if chunk_buf.len().saturating_sub(known) >= 32 {
+        let tail_crcs = if chunk_buf.len().saturating_sub(known) >= PAGE_PAR_MIN {
             Some(run_jobs_par(
                 &put_cx,
                 workers,
-                32,
+                PAGE_PAR_MIN,
                 "answer page crc",
                 &chunk_buf[known..],
                 alloc,
@@ -2982,7 +3107,43 @@ fn save<'m, D: Driver, S: Sharing>(
     let headers_cx = cx.span("answer: headers");
     let headers_par = crate::store::CxPar::new(&headers_cx);
     let mut header_pool_err: Option<CliError> = None;
-    let (headers, writes) = Headers::after_with(last.map(|base| base.headers), kept, writer, kept.answer.serial, HeadersPlant::None, |index| match last {
+    // Small `Writer::Phases` incremental edits that touch producer header slots skip rewriting
+    // header shards and transition `Headers::Current` -> `Headers::Absent` (identical to
+    // `Writer::Ready`: every later lookup reads directly from the row's content page). Edits that
+    // touch zero producer header slots (e.g. body-only commits) keep `Headers::Current` at zero
+    // cost.
+    let has_dirty_header_shard = match kept.answer.work() {
+        Some(work) => {
+            work.rows.keys().any(|name| HeaderPages::slot(*name).is_some())
+                || kept.causes.keys().any(|name| HeaderPages::slot(*name).is_some())
+        }
+        None => true,
+    };
+    let small_phases_edit = writer == Writer::Phases
+        && has_dirty_header_shard
+        && last.is_some_and(|base| {
+            let changed = kept
+                .answer
+                .work()
+                .map_or(kept.causes.len(), |work| work.rows.len().max(kept.causes.len()));
+            if changed > SMALL_PHASES_HEADER_ABSENT_MAX_TASKS {
+                return false;
+            }
+            let total_tasks = if base.root.is_compact() {
+                base.root.task_chunks.len().saturating_mul(blaze_engine::TASK_CHUNK_SIZE)
+            } else {
+                0
+            };
+            if total_tasks > 0 {
+                changed.saturating_mul(SMALL_PHASES_HEADER_ABSENT_DIV) < total_tasks
+            } else {
+                let live_pages = usize::try_from(base.root.live_pages).unwrap_or(usize::MAX);
+                let changed_pages = usize::try_from(encoded.changed_pages).unwrap_or(usize::MAX);
+                live_pages > 0 && changed_pages.saturating_mul(SMALL_PHASES_HEADER_ABSENT_DIV) < live_pages
+            }
+        });
+    let headers_writer = if small_phases_edit { Writer::Ready } else { writer };
+    let (headers, writes) = Headers::after_with(last.map(|base| base.headers), kept, headers_writer, kept.answer.serial, HeadersPlant::None, |index| match last {
         Some(base) => base.headers_at(index),
         None => Ok(None),
     }, alloc, |jobs| match run_jobs_par(&headers_cx, workers, HEADER_PAR_MIN, "answer headers", jobs, alloc, |job| job.run_with_crc(alloc, Some(drive_crc))) {
@@ -3582,6 +3743,7 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
         }
     } else if !root_dir.is_radix() {
         direct.push(blaze_cas::Key(pointer.root.0));
+        direct.extend(root_dir.task_chunks.iter().filter(|k| **k != Key::default()).map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(pointer.lines.0));
         if let Some(keys) = pointer.headers.current() {
             direct.extend(keys.keys.iter().filter(|k| **k != Key::default()).map(|k| blaze_cas::Key(k.0)));
@@ -4258,7 +4420,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
             }) {
                 Ok(built) => built,
                 Err(error) => {
-                    tc_page_err = Some(error);
+                    keep_first(&mut tc_page_err, error);
                     blaze_own::Vec::new_in(alloc)
                 }
             }
@@ -5918,8 +6080,9 @@ mod reach_shard_tests {
     #[test]
     fn compact_bep7_ber7_save_edit_and_incremental_changes_roundtrip_with_bext_chunks() {
         use blaze_drive::cells::Cell;
+        use blaze_drive::key::Tool;
         use blaze_drive::Kind;
-        use blaze_engine::{Answer, Cause, Done, Edit, Engine, Everything, Gen, Phase, Planned, Row, Stage, Tool};
+        use blaze_engine::{Answer, Cause, Done, Edit, Engine, Everything, Gen, Phase, Planned, Row, Stage};
 
         let io = Io::simulated(SimWorld::new(88, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
@@ -6106,5 +6269,378 @@ mod reach_shard_tests {
         assert_eq!(decoded_inc.answer.rows.len(), 2);
         assert_eq!(decoded_inc.records.get(&task_a).copied(), Some(rec_a));
         assert_eq!(decoded_inc.records.get(&task_b).copied(), Some(rec_b));
+    }
+
+    /// Guards Rule 21 on `adopt_certified`: when adopting a flat compact (`BER7` + `BEXT`) root
+    /// whose source pointer's `beside_key` is absent, `adopt_certified` must still include
+    /// `root_dir.task_chunks` in `base_direct`, producing byte-identical `beside_key(new_key)` to
+    /// `save_edit` (no `TwoValues` conflict and no unpinned `BEXT` task chunks).
+    #[test]
+    fn adopt_certified_flat_compact_without_old_beside_preserves_task_chunks() {
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(59, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
+        let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
+        let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        let lock_bytes = b"version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        for dir in [&wt_a_dir, &wt_b_dir] {
+            dir.publish(&cx, &bstd::path::Path::new("Cargo.toml").expect("manifest"), bstd::fs::Content::bytes(manifest_bytes), bstd::fs::Durable::No).expect("write Cargo.toml");
+            dir.publish(&cx, &bstd::path::Path::new("Cargo.lock").expect("lock"), bstd::fs::Content::bytes(lock_bytes), bstd::fs::Durable::No).expect("write Cargo.lock");
+        }
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 59 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+        let tools = Tools([Tool(ContentId([9; 32])); blaze_drive::key::KINDS]);
+        let toolchain = blaze_toolchain::ToolchainId([3; 32]);
+        let journal = crate::journal_sweep::take(&cx, &fs, &wt_a_dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let mut rows = Rows::new_in(frame);
+        rows.workspace = Workspace::of_lock(lock_bytes, frame);
+        let manifest_path = u32::try_from(rows.names.push("Cargo.toml")).expect("path idx");
+        let lock_path = u32::try_from(rows.names.push("Cargo.lock")).expect("path idx");
+        rows.rows.push(crate::sweep::Leaf {
+            kind: crate::sweep::LeafKind::Manifest,
+            flags: 0,
+            path: manifest_path,
+            stamp: None,
+            id: ContentId::of(crate::sweep::FILE_DOMAIN, manifest_bytes),
+        });
+        rows.rows.push(crate::sweep::Leaf {
+            kind: crate::sweep::LeafKind::Manifest,
+            flags: 0,
+            path: lock_path,
+            stamp: None,
+            id: ContentId::of(crate::sweep::FILE_DOMAIN, lock_bytes),
+        });
+
+        let payload = blaze_drive::key::content_key(b"compact-adopt-payload");
+        store.put(&cx, payload, b"compact-adopt-payload").expect("put payload");
+        let mut cold = Kept::new_in(alloc);
+        cold.answer.serial = Gen(1);
+        let file = Name::new(Kind::FileItems, ContentId::of("adopt compact file", b"lib.rs"));
+        let task = Name::new(Kind::BodyCheck, ContentId::of("adopt compact body", b"f"));
+        let src = ContentId::of("adopt compact src", b"v1");
+        cold.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task);
+        cold.answer.rows.insert(task, Row {
+            key: tools.key(task, &src),
+            phase: Phase::new(Stage::Bodies, 0),
+            file,
+            source: src,
+            out: payload.0,
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads: blaze_own::Vec::new_in(alloc),
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        cold.causes.insert(task, (Gen(1), Cause::New));
+        cold.records.insert(task, payload);
+
+        let wt_a_root = root_name("/wt_a_compact", frame);
+        let wt_b_root = root_name("/wt_b_compact", frame);
+        let saved = save_edit(
+            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, &tools, &cold,
+            Printed { names: true, bodies_whole: true, replayable: true },
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Keep,
+        ).expect("save wt_a compact");
+        lent.commit().expect("commit wt_a compact");
+
+        let mut loaded = open_base_for_tools(&cx, &mut store, &lent, &wt_b_dir, &tools, None, true, alloc, frame)
+            .expect("open base")
+            .expect("found base");
+        assert!(loaded.root.is_compact() && !loaded.root.is_radix() && !loaded.root.task_chunks.is_empty());
+        // Force the `else if !root_dir.is_radix()` branch where `old_beside` is absent while
+        // `new_key == saved.pointer_key` collides with `wt_a`'s committed `beside_key` if
+        // `task_chunks` are omitted.
+        loaded.pointer.key = Key(ContentId([0xaa; 32]));
+        let adopted = adopt_certified(
+            &cx, &mut store, &lent, wt_b_root.as_str(), &loaded.pointer, &loaded.root,
+            loaded.aux, &rows, &journal, alloc, frame,
+        ).expect("adopt_certified without old_beside must match save's base_direct_index");
+        assert_eq!(adopted, Some(saved.pointer_key));
+    }
+
+    /// Rule 21: `scoped_root_name` produces strictly disjoint roots for `--lib`, `--test <name>`,
+    /// `--bin <name>`, combined target filters, and unfiltered `-p <pkg>` test scopes so target-
+    /// scoped checks never collide or pollute each other's stored answers.
+    #[test]
+    fn scoped_root_name_separates_lib_test_and_bin_target_scopes() {
+        use crate::engine_check::CheckScope;
+        let frame = Frame::with_reserve(128 << 10, blaze_mem::Tag::Query).expect("frame");
+        let whole = scoped_root_name("/ws", CheckScope::Whole, &frame);
+        let all_pkg = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &[] },
+            &frame,
+        );
+        let only_lib = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &["crates/blaze-ladder/src/lib.rs"] },
+            &frame,
+        );
+        let only_test_a = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &["crates/blaze-ladder/tests/a.rs"] },
+            &frame,
+        );
+        let only_test_b = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &["crates/blaze-ladder/tests/b.rs"] },
+            &frame,
+        );
+        let lib_and_a = scoped_root_name(
+            "/ws",
+            CheckScope::Test {
+                packages: &["blaze-ladder"],
+                bin: None,
+                bin_roots: &["crates/blaze-ladder/src/lib.rs", "crates/blaze-ladder/tests/a.rs"],
+            },
+            &frame,
+        );
+        let only_bin = scoped_root_name(
+            "/ws",
+            CheckScope::Test {
+                packages: &["blaze-ladder"],
+                bin: Some("tool"),
+                bin_roots: &["crates/blaze-ladder/src/bin/tool.rs"],
+            },
+            &frame,
+        );
+        let roots = [
+            whole.as_str(),
+            all_pkg.as_str(),
+            only_lib.as_str(),
+            only_test_a.as_str(),
+            only_test_b.as_str(),
+            lib_and_a.as_str(),
+            only_bin.as_str(),
+        ];
+        for (i, a) in roots.iter().enumerate() {
+            assert!(is_checkout_root(a, whole.as_str()), "scoped root `{a}` must stay under checkout prefix");
+            for (j, b) in roots.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "target scopes {i} and {j} must not collide");
+                }
+            }
+        }
+    }
+
+    /// Dirty-only answer pages (with planted control): on a multi-cell compact `BER7`/`BEP7`
+    /// answer, re-running one task whose read blooms did not change (including `ModBloom::ALL`
+    /// wildcard reads) via `insert_changed_reader_bloom` writes ONLY the task's own dirty content
+    /// page(s) and zero clean reader pages; the planted control (unconditional
+    /// `insert_reader_bloom`) dirties and rewrites the clean reader pages.
+    #[test]
+    fn dirty_only_answer_pages_skip_unchanged_and_wildcard_reader_blooms() {
+        use blaze_drive::cells::Cell;
+        use blaze_drive::key::Tool;
+        use blaze_drive::Kind;
+        use blaze_engine::{Answer, Cause, CellId, Done, Edit, Engine, Everything, Gen, ModBloom, Phase, Planned, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let wt_dir = fs.create_dir_all("/wt_dirty_pages").expect("wt dir");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 91 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+        let toolchain = blaze_toolchain::ToolchainId([4; 32]);
+        let tools = Tools([Tool(ContentId([5; 32])); blaze_drive::key::KINDS]);
+        let rows = Rows::new_in(frame);
+        let journal = crate::journal_sweep::take(&cx, &fs, &wt_dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let file_a = Name::new(Kind::FileItems, ContentId::of("dp-file", b"a.rs"));
+        let task_reader = Name::new(Kind::BodyCheck, ContentId::of("dp-task", b"reader"));
+        let src_v1 = ContentId::of("dp-src", b"v1");
+        let src_v2 = ContentId::of("dp-src", b"v2");
+        let rec_v1 = blaze_drive::key::content_key(b"dp-payload-v1");
+        let rec_v2 = blaze_drive::key::content_key(b"dp-payload-v2");
+        store.put(&cx, rec_v1, b"dp-payload-v1").expect("put rec_v1");
+        store.put(&cx, rec_v2, b"dp-payload-v2").expect("put rec_v2");
+
+        // Create 16 distinct producer cells: half narrowed with a non-ALL bloom, half wildcard
+        // (`ModBloom::ALL`, omitted on disk).
+        let mut cell_ids: blaze_own::Vec<CellId, &Frame> = blaze_own::Vec::new_in(frame);
+        let mut reader_pairs: blaze_engine::SVec<'_, (CellId, Name)> = blaze_own::Vec::new_in(alloc);
+        let mut cold = Kept::new_in(alloc);
+        cold.answer = Answer::new_in(alloc);
+        cold.answer.serial = Gen(1);
+        let mut reads_v1 = blaze_own::Vec::new_in(alloc);
+        for i in 0u8..16 {
+            let prod_file = Name::new(Kind::FileItems, ContentId::of("dp-pfile", &[i]));
+            let prod = Name::new(Kind::CrateScope, ContentId::of("dp-prod", &[i]));
+            let psrc = ContentId::of("dp-psrc", &[i]);
+            let pval = ContentId::of("dp-pval", &[i]);
+            let cell = Cell([i.wrapping_add(1); 16]);
+            let cid = CellId { of: prod, cell };
+            cell_ids.push(cid);
+            cold.answer.by_file.entry(prod_file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(prod);
+            let mut defs = blaze_own::Vec::new_in(alloc);
+            defs.push((cell, pval));
+            cold.answer.cells.insert(cid, (pval, Gen(1)));
+            cold.answer.rows.insert(prod, Row {
+                key: tools.key(prod, &psrc),
+                phase: Phase::new(Stage::Names, 0),
+                file: prod_file,
+                source: psrc,
+                out: pval,
+                serial: Gen(1),
+                defines: defs,
+                reads: blaze_own::Vec::new_in(alloc),
+                by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            });
+            cold.causes.insert(prod, (Gen(1), Cause::New));
+            reader_pairs.push((cid, task_reader));
+            reads_v1.push((cid, pval));
+            if i < 8 {
+                let bloom = ModBloom(1u128 << u32::from(i));
+                assert!(insert_changed_reader_bloom(&mut cold.answer, None, cid, task_reader, bloom).expect("cold bloom"));
+            } else {
+                assert!(!insert_changed_reader_bloom(&mut cold.answer, None, cid, task_reader, ModBloom::ALL).expect("cold all"));
+            }
+        }
+        cold.answer.readers = blaze_engine::Readers::from_pairs(reader_pairs, alloc);
+        cold.answer.by_file.entry(file_a).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task_reader);
+        cold.answer.rows.insert(task_reader, Row {
+            key: tools.key(task_reader, &src_v1),
+            phase: Phase::new(Stage::Bodies, 0),
+            file: file_a,
+            source: src_v1,
+            out: rec_v1.0,
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads: reads_v1,
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        cold.causes.insert(task_reader, (Gen(1), Cause::New));
+        cold.records.insert(task_reader, rec_v1);
+
+        let saved_cold = save_edit_compact(
+            &cx, &mut store, &lent, "dirty.pages.test", toolchain, &tools, &cold,
+            Printed { names: true, bodies_whole: true, replayable: true },
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect("save cold");
+        lent.commit().expect("commit cold");
+
+        let root_cold = open_root(&cx, &mut store, saved_cold.root, alloc).expect("store").expect("root_cold");
+        let snap_cold = store.snapshot_in(alloc).expect("snap_cold");
+        let headers_absent = Headers::Absent { since: Gen(1) };
+        let stored = Stored::new(&root_cold, &snap_cold, &headers_absent, pages::Check::Store, alloc);
+        assert_eq!(stored.reader_bloom(cell_ids[0], task_reader).expect("read narrow"), Some(ModBloom(1u128)));
+        assert_eq!(stored.reader_bloom(cell_ids[8], task_reader).expect("read wildcard"), None);
+        // Verify changed bloom (narrow -> narrower, narrow -> ALL, ALL -> narrow) returns true.
+        {
+            let mut probe = stored.answer();
+            assert!(!insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[0], task_reader, ModBloom(1u128)).expect("same narrow"));
+            assert!(!insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[8], task_reader, ModBloom::ALL).expect("same wildcard"));
+            assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[0], task_reader, ModBloom(1u128 << 5)).expect("changed narrow"));
+            assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[1], task_reader, ModBloom::ALL).expect("widen to wildcard"));
+            assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[8], task_reader, ModBloom(1u128 << 9)).expect("narrow from wildcard"));
+        }
+
+        let build_delta = |filtered: bool| -> Saved {
+            let phase = Phase::new(Stage::Bodies, 0);
+            let plan = [Planned {
+                name: task_reader,
+                phase,
+                file: file_a,
+                source: src_v2,
+            }];
+            let edit = Edit { files: &[(file_a, &plan[..])] };
+            let mut eng = Engine::new_in(tools, stored.answer(), &edit, Everything, blaze_engine::Plant::None, alloc).expect("engine");
+            assert_eq!(eng.next_phase().expect("phase"), Some(phase));
+            let mut batch = blaze_engine::Buffer::new_in(alloc);
+            let mut inc_records = blaze_own::BTreeMap::new_in(alloc);
+            for task in eng.tasks() {
+                let mut reads = blaze_own::Vec::new_in(alloc);
+                for (i, &cid) in cell_ids.iter().enumerate() {
+                    reads.push((cid, ContentId::of("dp-pval", &[i as u8])));
+                }
+                batch.done.push(Done {
+                    name: task.planned.name,
+                    key: task.key,
+                    out: rec_v2.0,
+                    defines: blaze_own::Vec::new_in(alloc),
+                    reads,
+                    findings: 0,
+                    failed: false,
+                });
+                inc_records.insert(task.planned.name, rec_v2);
+            }
+            eng.merge(core::slice::from_mut(&mut batch)).expect("merge");
+            assert_eq!(eng.next_phase().expect("settled"), None);
+            let blaze_engine::Finished { answer: mut edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
+            for (i, &cid) in cell_ids.iter().enumerate() {
+                let bloom = if i < 8 { ModBloom(1u128 << u32::from(i as u8)) } else { ModBloom::ALL };
+                if filtered {
+                    assert!(
+                        !insert_changed_reader_bloom(&mut edit_answer, Some(&stored), cid, task_reader, bloom).expect("filtered bloom"),
+                        "unchanged bloom {i} must not dirty its reader page"
+                    );
+                } else {
+                    edit_answer.insert_reader_bloom(cid, task_reader, bloom);
+                }
+            }
+            let kept = Kept {
+                answer: edit_answer,
+                causes: edit_causes,
+                records: inc_records,
+                places: blaze_own::BTreeMap::new_in(alloc),
+            };
+            save_changes_compact(
+                &cx, &mut store, &lent, "dirty.pages.test", toolchain, &tools, &kept,
+                Printed { names: true, bodies_whole: true, replayable: true },
+                (lines.0, &lines.1), &stored, &rows, &journal, alloc, frame, &[],
+                (Some(saved_cold.root), core::num::NonZeroU32::MIN), SaveBase::Skip, LastSaveHint::NONE,
+            ).expect("save delta")
+        };
+
+        let saved_filtered = build_delta(true);
+        let saved_unfiltered = build_delta(false);
+        assert_eq!(
+            saved_filtered.changed.1, 1,
+            "1-task edit with unchanged blooms must dirty only its 1 content page (0 reader pages), got {}",
+            saved_filtered.changed.1,
+        );
+        assert!(
+            saved_unfiltered.changed.1 > saved_filtered.changed.1,
+            "control: unconditional insert_reader_bloom must dirty clean reader page(s) ({} vs {})",
+            saved_unfiltered.changed.1,
+            saved_filtered.changed.1,
+        );
+        assert!(
+            saved_filtered.new_pages < saved_unfiltered.new_pages,
+            "filtering unchanged/ALL reader blooms must write strictly fewer pages ({} vs control {})",
+            saved_filtered.new_pages,
+            saved_unfiltered.new_pages,
+        );
     }
 }

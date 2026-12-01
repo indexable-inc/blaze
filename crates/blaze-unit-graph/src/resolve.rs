@@ -476,7 +476,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         self.seed(&mut st)?;
         while !st.work.is_empty() {
             let at = pick(st.work.len());
-            let work = st.work.swap_remove(at);
+            let work = st.work.remove_swap(at);
             self.step(&mut st, work)?;
         }
         Ok(st)

@@ -290,7 +290,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("variable `").str(span(0).unwrap_or(range)).str("` does not need to be mutable: remove `mut` (`blaze check --fix`)");
         }
         Template::HeapLeak => {
-            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `ProgramArena` for intentional `'static` state");
+            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `blaze_own::ArenaBase`/`Ref32` for intentional long-lived arena state");
         }
         Template::ParallelVecs => {
             out.str("3+ adjacent `Vec`/`AVec` columns in `").str(range)

@@ -54,11 +54,11 @@ impl OsVersion {
             match byte {
                 b'0'..=b'9' => {
                     let part = parts.get_mut(at)?;
-                    *part = part.checked_mul(10)?.checked_add(u16::from(byte - b'0'))?;
-                    digits += 1;
+                    *part = part.checked_mul(10)?.checked_add(u16::from(byte.wrapping_sub(b'0')))?;
+                    digits = digits.wrapping_add(1);
                 }
                 b'.' if digits > 0 => {
-                    at += 1;
+                    at = at.wrapping_add(1);
                     digits = 0;
                     if at >= parts.len() {
                         return None;
@@ -147,7 +147,13 @@ impl MacFacts {
         }
         // The string's bytes, without the NUL the kernel counts.
         let written = text.get(..len).ok_or(FactsError::Version)?;
-        let end = written.iter().position(|&byte| byte == 0).unwrap_or(written.len());
+        let mut end = 0usize;
+        while let Some(&byte) = written.get(end) {
+            if byte == 0 {
+                break;
+            }
+            end = end.wrapping_add(1);
+        }
         let os = OsVersion::parse(written.get(..end).ok_or(FactsError::Version)?).ok_or(FactsError::Version)?;
 
         let (numer, denom) = crate::macos::timebase();
@@ -156,8 +162,10 @@ impl MacFacts {
         };
 
         let mut present = [false; KERNEL_ENTRIES.len()];
-        for (slot, symbol) in present.iter_mut().zip(KERNEL_ENTRIES.iter()) {
+        let mut i = 0usize;
+        while let (Some(slot), Some(symbol)) = (present.get_mut(i), KERNEL_ENTRIES.get(i)) {
             *slot = !find(symbol.name).is_null();
+            i = i.wrapping_add(1);
         }
         Ok(MacFacts { os, timebase: Timebase { numer, denom }, present })
     }
@@ -173,7 +181,15 @@ impl MacFacts {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn kernel_entries(&self) -> usize {
-        self.present.iter().filter(|&&there| there).count()
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while let Some(&there) = self.present.get(i) {
+            if there {
+                count = count.wrapping_add(1);
+            }
+            i = i.wrapping_add(1);
+        }
+        count
     }
 }
 

@@ -1,6 +1,6 @@
 //! A crate's tests as ONE program (docs/v2/plan/design/test.md, pieces 8, 13 and 18), on a small
 //! library with three tests, in the style of tests/front2_project.rs. Needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain`.
+//! toolchain under `$HOME/.blaze/toolchain`.
 //!
 //! The Rust Reference, "Testing attributes" (`attributes.testing.test.allowed-positions`): "The
 //! test attribute may only be applied to free functions that are monomorphic, that take no
@@ -108,7 +108,7 @@ fn source() -> ContentId {
 
 fn toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

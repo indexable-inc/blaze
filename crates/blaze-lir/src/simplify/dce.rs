@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// No value, block or target.
-pub(super) const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// One edge out of a terminator.
 #[derive(Clone, Copy, Debug)]
@@ -163,7 +163,7 @@ pub(super) fn for_each_operand_use(view: &View<'_>, inst: usize, mut f: impl FnM
 }
 
 /// `len` copies of `item` in `alloc`.
-pub(super) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
+pub(crate) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
     Vec::from_elem_in(item, len, *alloc)
 }
 
@@ -621,6 +621,7 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
             return self.raw(Op::FconstWide, 0, ty.0, start, 0, loc);
         }
         let bits = ty.bits(self.view.head.ptr_bits);
+        let value = mask_for_ty(ty, self.view.head.ptr_bits, value);
         if bits <= 32 {
             return self.raw(Op::Iconst, 0, ty.0, value as u32, 0, loc);
         }
@@ -1107,12 +1108,299 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     rebuild(view, &edit, alloc)
 }
 
+/// Masks `value` to `ty`'s scalar integer bit width at `ptr_bits`, ensuring narrow `Op::Iconst`
+/// immediates (`I1`, `I8`, `I16`, ...) never carry stray high bits past `ty.bits(ptr_bits)`.
+#[inline]
+pub(crate) fn mask_for_ty(ty: Ty, ptr_bits: u32, value: u128) -> u128 {
+    let bits = ty.bits(ptr_bits);
+    value & crate::arith::mask(bits)
+}
+
 /// Deferred value-operand fixup recorded by [`copy_remapped_with_fixups`] when an operand
 /// references a value not yet emitted into `val_map` (`val_map[old] == NONE`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ValFixup {
     Data { inst: usize, old_val: u32 },
     Extra { pos: usize, old_val: u32 },
+}
+
+/// Either an already-emitted output instruction index or an old value index whose remapped output
+/// instruction has not yet been emitted (to be resolved via [`ValFixup`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EmitVal {
+    New(u32),
+    Pending(u32),
+}
+
+impl EmitVal {
+    /// Resolves `old_val` through `val_map`, returning `Pending(old_val)` when not yet emitted.
+    #[inline]
+    pub(crate) fn resolve(val_map: &[u32], old_val: u32) -> Self {
+        let mapped = val_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
+        if mapped == NONE { Self::Pending(old_val) } else { Self::New(mapped) }
+    }
+}
+
+/// Appends `val` to `func.extra`, recording a [`ValFixup::Extra`] if it is still [`EmitVal::Pending`].
+#[inline]
+pub(crate) fn push_emit_val<A: Allocator>(
+    func: &mut Func<A>,
+    val: EmitVal,
+    fixups: &mut Vec<ValFixup, A>,
+) {
+    match val {
+        EmitVal::New(v) => func.extra.push(v),
+        EmitVal::Pending(old_val) => {
+            let pos = func.extra.len();
+            fixups.push(ValFixup::Extra { pos, old_val });
+            func.extra.push(0);
+        }
+    }
+}
+
+/// Looks up `old_val` in `val_map` and appends it to `func.extra`, recording a [`ValFixup::Extra`]
+/// when `val_map[old_val] == NONE`.
+#[inline]
+pub(crate) fn push_mapped_extra<A: Allocator>(
+    func: &mut Func<A>,
+    val_map: &[u32],
+    old_val: u32,
+    fixups: &mut Vec<ValFixup, A>,
+) {
+    push_emit_val(func, EmitVal::resolve(val_map, old_val), fixups);
+}
+
+/// Looks up `old_val` in `val_map` for a `Layout::Data(Field::Value)` instruction at `out_inst`,
+/// recording a [`ValFixup::Data`] when `val_map[old_val] == NONE`.
+#[inline]
+pub(crate) fn map_data_val<A: Allocator>(
+    out_inst: usize,
+    val_map: &[u32],
+    old_val: u32,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    match EmitVal::resolve(val_map, old_val) {
+        EmitVal::New(v) => v,
+        EmitVal::Pending(old) => {
+            fixups.push(ValFixup::Data { inst: out_inst, old_val: old });
+            0
+        }
+    }
+}
+
+/// Converts an [`EmitVal`] into a `data` word for a `Layout::Data(Field::Value)` instruction at
+/// `out_inst`, recording a [`ValFixup::Data`] when still [`EmitVal::Pending`].
+#[inline]
+pub(crate) fn emit_data_val<A: Allocator>(
+    out_inst: usize,
+    val: EmitVal,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    match val {
+        EmitVal::New(v) => v,
+        EmitVal::Pending(old) => {
+            fixups.push(ValFixup::Data { inst: out_inst, old_val: old });
+            0
+        }
+    }
+}
+
+fn push_raw_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
+    let idx = u32::try_from(func.ops.len()).unwrap_or(u32::MAX);
+    func.ops.push(op.to_byte());
+    func.flags.push(flags.0);
+    func.tys.push(ty.0);
+    func.data.push(data);
+    func.attrs.push(0);
+    func.locs.push(0);
+    idx
+}
+
+/// Emits a 1-value (`Layout::Data(Field::Value)`) instruction whose operand may be
+/// [`EmitVal::Pending`].
+pub(crate) fn push_unary_emit<A: Allocator>(
+    func: &mut Func<A>,
+    op: Op,
+    ty: Ty,
+    a: EmitVal,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    let data = emit_data_val(func.ops.len(), a, fixups);
+    push_raw_inst(func, op, Flags::NONE, ty, data)
+}
+
+/// Emits a binary instruction whose operands may be [`EmitVal::Pending`].
+pub(crate) fn push_bin_emit<A: Allocator>(
+    func: &mut Func<A>,
+    op: Op,
+    flags: Flags,
+    ty: Ty,
+    a: EmitVal,
+    b: EmitVal,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
+    push_emit_val(func, a, fixups);
+    push_emit_val(func, b, fixups);
+    push_raw_inst(func, op, flags, ty, idx)
+}
+
+/// Emits an `Op::Icmp` whose operands may be [`EmitVal::Pending`].
+pub(crate) fn push_icmp_emit<A: Allocator>(
+    func: &mut Func<A>,
+    cond: crate::IntCond,
+    a: EmitVal,
+    b: EmitVal,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    let cond_word = match cond {
+        crate::IntCond::Eq => 0,
+        crate::IntCond::Ne => 1,
+        crate::IntCond::Ult => 2,
+        crate::IntCond::Ule => 3,
+        crate::IntCond::Ugt => 4,
+        crate::IntCond::Uge => 5,
+        crate::IntCond::Slt => 6,
+        crate::IntCond::Sle => 7,
+        crate::IntCond::Sgt => 8,
+        crate::IntCond::Sge => 9,
+    };
+    let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
+    func.extra.push(cond_word);
+    push_emit_val(func, a, fixups);
+    push_emit_val(func, b, fixups);
+    push_raw_inst(func, Op::Icmp, Flags::NONE, Ty::I1, idx)
+}
+
+/// Emits an `Op::Jump` whose edge arguments may be [`EmitVal::Pending`].
+pub(crate) fn push_jump_emit<A: Allocator>(
+    func: &mut Func<A>,
+    target: u32,
+    args: &[EmitVal],
+    fixups: &mut Vec<ValFixup, A>,
+) {
+    let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
+    func.extra.push(target);
+    func.extra.push(u32::try_from(args.len()).unwrap_or(u32::MAX));
+    for &a in args {
+        push_emit_val(func, a, fixups);
+    }
+    push_raw_inst(func, Op::Jump, Flags::NONE, Ty::NONE, idx);
+}
+
+/// Emits an `Op::Br` whose condition and edge arguments may be [`EmitVal::Pending`].
+pub(crate) fn push_br_emit<A: Allocator>(
+    func: &mut Func<A>,
+    cond: EmitVal,
+    t_blk: u32,
+    t_args: &[EmitVal],
+    e_blk: u32,
+    e_args: &[EmitVal],
+    fixups: &mut Vec<ValFixup, A>,
+) {
+    let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
+    push_emit_val(func, cond, fixups);
+    func.extra.push(t_blk);
+    func.extra.push(u32::try_from(t_args.len()).unwrap_or(u32::MAX));
+    for &a in t_args {
+        push_emit_val(func, a, fixups);
+    }
+    func.extra.push(e_blk);
+    func.extra.push(u32::try_from(e_args.len()).unwrap_or(u32::MAX));
+    for &a in e_args {
+        push_emit_val(func, a, fixups);
+    }
+    push_raw_inst(func, Op::Br, Flags::NONE, Ty::NONE, idx);
+}
+
+/// Drains `local_fixups` into `outer_fixups`, rewriting any `old_val` matching an `(from, to)`
+/// alias entry (latest entry wins) to `to`.
+pub(crate) fn forward_fixups_with_aliases<A: Allocator>(
+    local_fixups: &mut Vec<ValFixup, A>,
+    aliases: &[(u32, u32)],
+    outer_fixups: &mut Vec<ValFixup, A>,
+) {
+    for fix in local_fixups.drain(..) {
+        let remap = |v: u32| -> u32 {
+            for &(from, to) in aliases.iter().rev() {
+                if from == v {
+                    return to;
+                }
+            }
+            v
+        };
+        outer_fixups.push(match fix {
+            ValFixup::Data { inst, old_val } => ValFixup::Data { inst, old_val: remap(old_val) },
+            ValFixup::Extra { pos, old_val } => ValFixup::Extra { pos, old_val: remap(old_val) },
+        });
+    }
+}
+
+/// Resolves every deferred [`ValFixup`] against the final `val_map`, returning
+/// [`SimplifyError::Refused`] if any operand remains unmapped (`NONE`).
+pub(crate) fn apply_val_fixups<A: Allocator>(
+    func: &mut Func<A>,
+    val_map: &[u32],
+    fixups: &[ValFixup],
+    what: &'static str,
+) -> Result<(), SimplifyError> {
+    for &fix in fixups {
+        match fix {
+            ValFixup::Data { inst, old_val } => {
+                let mapped = val_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
+                if mapped == NONE {
+                    return Err(SimplifyError::Refused { inst, what });
+                }
+                if let Some(slot) = func.data.get_mut(inst) {
+                    *slot = mapped;
+                }
+            }
+            ValFixup::Extra { pos, old_val } => {
+                let mapped = val_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
+                if mapped == NONE {
+                    return Err(SimplifyError::Refused { inst: pos, what });
+                }
+                if let Some(slot) = func.extra.get_mut(pos) {
+                    *slot = mapped;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves fixups recorded for a cloned region against `local_map`; any fixup still unmapped
+/// (`NONE`, i.e. referencing an outer block not yet emitted) is forwarded to `outer_fixups`.
+pub(crate) fn resolve_or_forward_fixups<A: Allocator>(
+    func: &mut Func<A>,
+    local_map: &[u32],
+    local_fixups: &[ValFixup],
+    outer_fixups: &mut Vec<ValFixup, A>,
+) {
+    for &fix in local_fixups {
+        match fix {
+            ValFixup::Data { inst, old_val } => {
+                let mapped = local_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
+                if mapped != NONE {
+                    if let Some(slot) = func.data.get_mut(inst) {
+                        *slot = mapped;
+                    }
+                } else {
+                    outer_fixups.push(fix);
+                }
+            }
+            ValFixup::Extra { pos, old_val } => {
+                let mapped = local_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
+                if mapped != NONE {
+                    if let Some(slot) = func.extra.get_mut(pos) {
+                        *slot = mapped;
+                    }
+                } else {
+                    outer_fixups.push(fix);
+                }
+            }
+        }
+    }
 }
 
 /// Core instruction copier: appends instruction `inst` from `view` into `func`, remapping every

@@ -598,7 +598,9 @@ fn plain_key<T: Tys>(tys: &T, mode: TypingMode, goal: Goal) -> Result<Option<(Pl
         other => {
             let mut ok = true;
             pred_terms(tys, other, &mut |t| {
-                ok &= !tys.flags(t).has(infer_flags);
+                if tys.flags(t).has(infer_flags) {
+                    ok = false;
+                }
                 Ok(())
             })?;
             if !ok {
@@ -1265,7 +1267,9 @@ impl<'a, E: Emit> Solver<'a, E> {
         if self.root_keys.is_some() && self.canon.orig.is_empty() {
             let mut ground = true;
             pred_terms(&*tys, goal.pred, &mut |t| {
-                ground &= tys.flags(t).is_global_ground();
+                if !tys.flags(t).is_global_ground() {
+                    ground = false;
+                }
                 Ok(())
             })?;
             if ground {

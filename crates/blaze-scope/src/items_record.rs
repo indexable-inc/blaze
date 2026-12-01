@@ -1105,7 +1105,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     impls.sort_by(|a, b| (a.trait_path.as_bytes(), a.module, a.key).cmp(&(b.trait_path.as_bytes(), b.module, b.key)));
     #[cfg(test)]
     if plant::is(plant::Plant::DropImpl) && !impls.is_empty() {
-        impls.remove(0);
+        impls.remove_shift(0);
     }
 
     // The modules: those `Names::modules` lists (walked, then made), and any other key a row

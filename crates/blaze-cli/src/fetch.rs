@@ -56,7 +56,7 @@ pub const CANNOT_FETCH: u16 = 13;
 /// `HOME_FOLDER`). One record a unit, keyed from the lock's text alone, so every project and
 /// every worktree on the machine reads the same bytes in place and none fetches or adopts a
 /// unit another already holds. Never under a checkout.
-pub const SOURCES: &str = ".blaze/v2/sources";
+pub const SOURCES: &str = blaze_paths::home::SOURCES;
 
 /// The sources store ([`SOURCES`] beneath the home main.rs read, rule 75), through the effect
 /// layer's second tree (`Fs::home`). No home is a typed stop, never a folder chosen instead.
@@ -378,7 +378,7 @@ pub(crate) fn run<'b>(
         // what they gave is named beside the network's outcome when no place gave the unit.
         match net.outcome(&cx, root, &mut lockfile.cargo, env, units, &lockfile.index, at)? {
             Ok(outcome) => {
-                let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or(CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
+                let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or_else(|| CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
                 if let fetch_task::Made::Failed { message, .. } = &mut made
                     && let Some(tried) = net.tried(at)
                 {
@@ -1347,8 +1347,9 @@ mod net {
                 }
                 self.steps += 1;
                 blaze_fetch::drive::step(&mut self.machine, &mut scope, STEP_MOST_NS);
-                if let Some(error) = scope.failed.take() {
-                    return Err(error);
+                match scope.failed {
+                    Some(error) => return Err(error),
+                    None => scope.failed = None,
                 }
             }
         }

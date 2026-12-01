@@ -1083,7 +1083,6 @@ pub(crate) fn process_id() -> u32 {
 }
 
 /// Ends the process with `status`.
-#[blaze::pure]
 pub(crate) fn exit(status: i32) -> ! {
     std::process::exit(status)
 }
@@ -1106,9 +1105,9 @@ pub(crate) fn thread_mark() -> ThreadMark {
 
 /// Whether the calling thread is unwinding: a debug check in a destructor says nothing then,
 /// since a second panic would abort the process.
-#[blaze::nopanic]
-#[blaze::noalloc]
-#[blaze::nonblocking]
+#[blaze::nopanic(trusted = "std::thread::panicking reads the per-thread panic counter without panicking")]
+#[blaze::noalloc(trusted = "std::thread::panicking reads the per-thread panic counter without allocating")]
+#[blaze::nonblocking(trusted = "std::thread::panicking reads the per-thread panic counter without blocking")]
 pub(crate) fn panicking() -> bool {
     std::thread::panicking()
 }
@@ -1352,7 +1351,7 @@ impl NativeRootDir {
                 let _ = opened.set(OpenedRootDir { fd, dev, ino });
             }
             // Match `blaze_core::native_in`: a native world may be opened over a not-yet-created
-            // directory (e.g. `~/.blaze/v2/proc-macro/expansions` on a fresh `$HOME`) and lazily
+            // directory (e.g. `~/.blaze/proc-macro/expansions` on a fresh `$HOME`) and lazily
             // created on first write; pin the directory descriptor on first lock instead.
             Err(blaze_sys::Errno::NoEnt) => {}
             Err(errno) => return Err(errno),

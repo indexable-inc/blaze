@@ -503,7 +503,7 @@ impl SourceTexts<'static> for Texts {
 }
 
 /// The names of the workspace at `root`, its dependencies read from the fetch store `store`
-/// (the folder holding `records/`), the toolchain from `$HOME/.blaze/v2/toolchain`.
+/// (the folder holding `records/`), the toolchain from `$HOME/.blaze/toolchain`.
 /// With `modules` (the proc-macro module store, and a folder of this run's for compiled modules
 /// and expansion records), each proc-macro crate gets the runner ([`Procs`]); without it every
 /// proc macro's call is refused.
@@ -563,7 +563,7 @@ pub fn load(root: &Path, store: &Path, modules: Option<(&Path, &Path)>, scripts:
     let graph = leak(graph);
 
     let home = std::env::var("HOME").map_err(|_| LoadError::Toolchain("HOME is not set".to_string()))?;
-    let mut shelf = DirShelf { place: format!("{home}/.blaze/v2/toolchain") };
+    let mut shelf = DirShelf { place: format!("{home}/{}", blaze_paths::home::TOOLCHAIN) };
     let id = blaze_toolchain::PINNED;
     let manifest = blaze_toolchain::shelf::open_manifest(&mut shelf, id).map_err(|e| LoadError::Toolchain(format!("{}: {e}", shelf.place)))?;
     let manifest: &'static [u8] = Box::leak(manifest.into_boxed_slice());

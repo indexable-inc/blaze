@@ -345,7 +345,7 @@ pub mod prefab;
 mod native;
 pub mod pending;
 /// RFC 6901 JSON Pointer, RFC 7396 JSON Merge Patch, and bounded JSONPath queries over `blaze_data::Value`.
-pub mod pointer;
+pub use blaze_data::pointer;
 /// Power: the battery, and keeping the machine awake.
 pub mod power;
 /// Other processes: `Procs`, from `Host`, narrowed to one.

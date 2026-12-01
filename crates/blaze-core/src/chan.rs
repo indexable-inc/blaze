@@ -422,7 +422,7 @@ impl<T> Sender<T> {
     }
 
     /// Sends `value` if there is room now (for a rendezvous: a receiver waits now).
-    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+    pub fn try_send(&self, #[blaze::consumes] value: T) -> Result<(), TrySendError<T>> {
         let shared = &*self.shared;
         if shared.disconnected_from_receivers() {
             return Err(TrySendError::Disconnected(value));

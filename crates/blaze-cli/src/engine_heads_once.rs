@@ -102,7 +102,7 @@ use blaze_drive::{Key, Name};
 use blaze_engine::{CellId, Stage, Task, View};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::ContentId;
-use blaze_ladder::front2::buckets::{ImplShelf, ShelfSource, TableSet, check_framed, framed, impl_tables_task};
+use blaze_ladder::front2::buckets::{ImplShelf, ShelfSource, TableSet, check_framed, impl_tables_name, impl_tables_task};
 use blaze_ladder::front2::consts::ConstFail;
 use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::index::Index;
@@ -112,7 +112,7 @@ use blaze_ladder::front2::tables::head::{CellFailure, ConstValues, FreezeError, 
 #[cfg(test)]
 use blaze_ladder::front2::tables::head::SeededHeadsOpts;
 use blaze_ladder::front2::tables::owned_reads::{BothOwners, OwnedRecorder, ReadOwners};
-use blaze_ladder::front2::tables::recorder::{ReadOf, ReadSink, Recorder, RecorderOpts, TableRead};
+use blaze_ladder::front2::tables::recorder::{ReadSink, Recorder, RecorderOpts, TableRead};
 use blaze_ladder::front2::tables::seeds::MOST_CELLS;
 use blaze_ladder::front2::tables::task::cell_id;
 use blaze_ladder::front2::tables::view::Tables;
@@ -268,6 +268,7 @@ struct StoredEntry {
     bytes: SliceRef,
     out: ContentId,
     reads: SliceRef,
+    blooms: SliceRef,
     heads: SliceRef,
     consts: SliceRef,
     record: Option<(Key, Key)>,
@@ -316,12 +317,23 @@ enum AuxKey {
     MemberImpl(CrateItemKey),
 }
 
+/// `'static` handle stored inside `HeadsOnce::aux` for a member crate's on-demand impl tables:
+/// 16-byte aligned framed bytes, digest, cell defines, and exact `TableRead`s so `tables_of`
+/// reuses the built tables without running `impl_tables_task` a second time.
+#[derive(Clone, Copy, Debug)]
+struct StoredMemberImpl {
+    framed: SliceRef,
+    out: ContentId,
+    defines: SliceRef,
+    reads: SliceRef,
+}
+
 /// Unified value for [`HeadsOnce::aux`].
 #[derive(Clone, Copy, Debug)]
 enum AuxVal {
     Const(StoredConst),
     ClosedConst(u128),
-    MemberImpl(SliceRef),
+    MemberImpl(StoredMemberImpl),
 }
 
 /// Compile-time guarantee that `SliceSlab<u128>` satisfies `framed`'s 16-byte in-place alignment
@@ -331,7 +343,8 @@ const _: () = assert!(
         && blaze_drive::record::PAYLOAD_ALIGN == 16
 );
 
-/// Sharding and Rule 18 bounds for rank-ordered closed-dep head and `OnceConsts` singleflight.
+/// Sharding and Rule 18 bounds for rank-ordered closed-dep head, `OnceConsts`, and member impl
+/// table singleflight.
 const FLIGHT_SHARDS: usize = 64;
 const MOST_IN_FLIGHT_PER_SHARD: usize = 256;
 const FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -341,6 +354,7 @@ const MOST_MEMBER_IMPL_TABLES: usize = 1024;
 enum FlightKey {
     Head([u8; WANT_BYTES]),
     Const(([u8; 8], LibKey)),
+    MemberImpl(CrateItemKey),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +368,16 @@ struct FlightShard {
     signal: Signal,
 }
 
+fn shard_of_crate_key(krate: CrateItemKey) -> u64 {
+    let mut acc = 0x517c_c1b7_2722_0a95u64;
+    for chunk in krate.0.0.chunks_exact(8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        acc = (acc ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    acc ^ (acc >> 32)
+}
+
 fn shard_of_const_key(unit: [u8; 8], c: LibKey) -> u64 {
     let mut acc = u64::from_le_bytes(unit).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for chunk in c.0.0.chunks_exact(8) {
@@ -362,6 +386,20 @@ fn shard_of_const_key(unit: [u8; 8], c: LibKey) -> u64 {
         acc = (acc ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
     acc ^ (acc >> 32)
+}
+
+/// RAII guard releasing a `MemberImpl` singleflight claim on every exit path (success, error, or
+/// panic unwind, rule 20) and waking waiting peer workers.
+struct MemberImplFlightGuard<'a, R: HeadRecords> {
+    once: &'a HeadsOnce<R>,
+    krate: CrateItemKey,
+    token: u64,
+}
+
+impl<R: HeadRecords> Drop for MemberImplFlightGuard<'_, R> {
+    fn drop(&mut self) {
+        self.once.release_member_impl_flight(self.krate, self.token);
+    }
 }
 
 /// RAII guard releasing a `const_flights` claim on every exit path (success, error, or panic
@@ -495,6 +533,9 @@ pub(crate) struct Entry<'a> {
     /// Its own reads as cells, sorted, each once: its freeze's names reads, its constants'
     /// evaluation's (with the lang index's when it evaluated) and its constants' text cells.
     pub(crate) reads: &'a [CellId],
+    /// Per-module 128-bit `ModBloom` masks accumulated on `ModNames`/`ModExports` reads while
+    /// freezing this cell, sorted by `CellId`.
+    pub(crate) blooms: &'a [(CellId, blaze_engine::ModBloom)],
     /// The heads its freeze read (head.rs `CellReads::heads`), sorted by their bytes.
     pub(crate) heads: &'a [Want],
     /// The constants' values its store held (head.rs `CellReads::consts`), sorted by key.
@@ -639,6 +680,7 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     /// Owned slice slabs backing all entries, failures, and covers; freed completely on drop.
     bytes_slab: SliceSlab<u8>,
     reads_slab: SliceSlab<CellId>,
+    blooms_slab: SliceSlab<(CellId, blaze_engine::ModBloom)>,
     heads_slab: SliceSlab<Want>,
     consts_slab: SliceSlab<(LibKey, u128)>,
     plant: OncePlant,
@@ -695,6 +737,7 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     dep_freeze_ns: CachePadded<AtomicU64>,
     member_impl_tables_count: CachePadded<AtomicUsize>,
     aligned_impl_slab: SliceSlab<u128>,
+    member_defines_slab: SliceSlab<(blaze_drive::cells::Cell, ContentId)>,
 }
 
 /// What a read of a DEPENDENCY's head is, for a head task (lane H8; rule 77): the `WHOLE` cell
@@ -860,6 +903,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             heap,
             bytes_slab: SliceSlab::new(shared),
             reads_slab: SliceSlab::new(shared),
+            blooms_slab: SliceSlab::new(shared),
             heads_slab: SliceSlab::new(shared),
             consts_slab: SliceSlab::new(shared),
             plant,
@@ -894,6 +938,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             dep_freeze_ns: CachePadded::new(AtomicU64::new(0)),
             member_impl_tables_count: CachePadded::new(AtomicUsize::new(0)),
             aligned_impl_slab: SliceSlab::new(shared),
+            member_defines_slab: SliceSlab::new(shared),
         }
     }
 
@@ -904,6 +949,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             bytes: self.bytes_slab.get(stored.bytes),
             out: stored.out,
             reads: self.reads_slab.get(stored.reads),
+            blooms: self.blooms_slab.get(stored.blooms),
             heads: self.heads_slab.get(stored.heads),
             consts: self.consts_slab.get(stored.consts),
             record: stored.record,
@@ -936,6 +982,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             bytes: self.bytes_slab.push(shard, entry.bytes).ok_or_else(full)?,
             out: entry.out,
             reads: self.reads_slab.push(shard, entry.reads).ok_or_else(full)?,
+            blooms: self.blooms_slab.push(shard, entry.blooms).ok_or_else(full)?,
             heads: self.heads_slab.push(shard, entry.heads).ok_or_else(full)?,
             consts: self.consts_slab.push(shard, entry.consts).ok_or_else(full)?,
             record: entry.record,
@@ -1372,7 +1419,51 @@ impl<R: HeadRecords> HeadsOnce<R> {
         };
         let mut guard = shard.entries.lock();
         if let Some(pos) = guard.iter().position(|e| e.key == key && e.token == token) {
-            guard.swap_remove(pos);
+            guard.remove_swap(pos);
+            shard.signal.notify_all();
+        }
+    }
+
+    fn acquire_member_impl_flight(&self, krate: CrateItemKey) -> Result<Option<MemberImplFlightGuard<'_, R>>, ()> {
+        let key = FlightKey::MemberImpl(krate);
+        let shard_idx = usize::try_from(shard_of_crate_key(krate)).unwrap_or(0) & (FLIGHT_SHARDS - 1);
+        let Some(shard) = self.flights.get(shard_idx) else {
+            return Ok(None);
+        };
+        let mut guard = shard.entries.lock();
+        if let Some(in_flight) = guard.iter().find(|e| e.key == key).copied() {
+            self.flight_waits.fetch_add(1, Ordering::Relaxed);
+            let target_tok = in_flight.token;
+            let timed_out = shard.signal.wait_while_for(
+                &mut guard,
+                |entries| entries.iter().any(|e| e.key == key && e.token == target_tok),
+                FLIGHT_WAIT_TIMEOUT,
+            );
+            if timed_out {
+                self.flight_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            drop(guard);
+            return Err(());
+        }
+        if guard.len() >= MOST_IN_FLIGHT_PER_SHARD {
+            drop(guard);
+            return Ok(None);
+        }
+        let token = self.next_flight_token.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        guard.push(InFlightEntry { key, token });
+        drop(guard);
+        Ok(Some(MemberImplFlightGuard { once: self, krate, token }))
+    }
+
+    fn release_member_impl_flight(&self, krate: CrateItemKey, token: u64) {
+        let key = FlightKey::MemberImpl(krate);
+        let shard_idx = usize::try_from(shard_of_crate_key(krate)).unwrap_or(0) & (FLIGHT_SHARDS - 1);
+        let Some(shard) = self.flights.get(shard_idx) else {
+            return;
+        };
+        let mut guard = shard.entries.lock();
+        if let Some(pos) = guard.iter().position(|e| e.key == key && e.token == token) {
+            guard.remove_swap(pos);
             shard.signal.notify_all();
         }
     }
@@ -1381,6 +1472,8 @@ impl<R: HeadRecords> HeadsOnce<R> {
     /// `shelf` (e.g. member crates whose `ImplBucket` tasks run after `HeadsSplit`) so
     /// `TableSet::paged(shelf, self, ...)` can answer `Buckets::admit_tables` inside `OnceConsts`
     /// without hitting `NoTables` or re-parsing unfiled impls across `core`/`std`/deps.
+    /// Per-crate singleflight eliminates N-worker duplicate `impl_tables_task` builds, and the
+    /// stored metadata (`out`, `defines`, `reads`, `framed`) is reused by `tables_of`.
     pub(crate) fn ensure_member_tables<'n>(&self, records: &'n Records<'n>, shelf: &ImplShelf, alloc: Alloc<'static>) -> bool {
         let count = NamesSource::crate_count(records);
         for ci in 0..count {
@@ -1393,6 +1486,25 @@ impl<R: HeadRecords> HeadsOnce<R> {
             if self.aux.pin().get(&AuxKey::MemberImpl(krate)).is_some() {
                 continue;
             }
+            let mut claimed: Option<Option<MemberImplFlightGuard<'_, R>>> = None;
+            let mut already_built = false;
+            for _ in 0..2 {
+                if shelf.holds(krate) || self.aux.pin().get(&AuxKey::MemberImpl(krate)).is_some() {
+                    already_built = true;
+                    break;
+                }
+                match self.acquire_member_impl_flight(krate) {
+                    Ok(guard) => {
+                        claimed = Some(guard);
+                        break;
+                    }
+                    Err(()) => continue,
+                }
+            }
+            if already_built || shelf.holds(krate) || self.aux.pin().get(&AuxKey::MemberImpl(krate)).is_some() {
+                continue;
+            }
+            let _flight_guard = claimed;
             if self.member_impl_tables_count.load(Ordering::Relaxed) >= MOST_MEMBER_IMPL_TABLES {
                 return false;
             }
@@ -1401,13 +1513,14 @@ impl<R: HeadRecords> HeadsOnce<R> {
                 return false;
             }
             let done = impl_tables_task(records, ci, &rows, alloc);
-            if done.failed.is_some() {
+            if done.failed.is_some() || done.name != impl_tables_name(krate) {
                 return false;
             }
             let Some(tables) = done.records else {
                 return false;
             };
-            let raw = framed(&tables, alloc);
+            let row_idx = blaze_ladder::front2::buckets::ImplTables::row_index_of(&tables, &rows, alloc);
+            let raw = blaze_ladder::front2::buckets::ImplTables::framed_with_rows(&tables, &row_idx, alloc);
             if !raw.len().is_multiple_of(16) {
                 return false;
             }
@@ -1420,15 +1533,38 @@ impl<R: HeadRecords> HeadsOnce<R> {
             if check_framed(krate, bytes_of_slice(&words)).is_err() {
                 return false;
             }
-            let hint = u64::from_le_bytes(krate.prefix());
+            let hint = shard_of_crate_key(krate);
             let Some(slice_ref) = self.aligned_impl_slab.push_vec(hint, words) else {
                 return false;
             };
-            if self.aux.pin().try_insert(AuxKey::MemberImpl(krate), AuxVal::MemberImpl(slice_ref)).is_ok() {
+            let Some(defines_ref) = self.member_defines_slab.push(hint, done.defines.as_slice()) else {
+                return false;
+            };
+            let Some(reads_ref) = self.const_reads_slab.push(hint, done.reads.as_slice()) else {
+                return false;
+            };
+            let stored = StoredMemberImpl { framed: slice_ref, out: done.out, defines: defines_ref, reads: reads_ref };
+            if self.aux.pin().try_insert(AuxKey::MemberImpl(krate), AuxVal::MemberImpl(stored)).is_ok() {
                 self.member_impl_tables_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         true
+    }
+
+    /// Returns the framed impl table bytes, digest, defines, and recorded `TableRead`s for `krate`
+    /// if [`ensure_member_tables`] already built them during `HeadsSplit`, so `tables_of` reuses
+    /// them directly instead of rebuilding `impl_tables_task` a second time.
+    pub(crate) fn member_impl(&self, krate: CrateItemKey) -> Option<(&[u8], ContentId, &[(blaze_drive::cells::Cell, ContentId)], &[TableRead])> {
+        let AuxVal::MemberImpl(stored) = self.aux.pin().get(&AuxKey::MemberImpl(krate)).copied()? else {
+            return None;
+        };
+        let words = self.aligned_impl_slab.get(stored.framed);
+        Some((
+            bytes_of_slice(words),
+            stored.out,
+            self.member_defines_slab.get(stored.defines),
+            self.const_reads_slab.get(stored.reads),
+        ))
     }
 
     /// One job source's counts, when its job is done (engine_heads.rs `heads_of`).
@@ -1450,7 +1586,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
     /// key `key` over names key `names_at`: put into the table with no reads (a reader reads its
     /// crate's `WHOLE`), counted as a freeze of a dependency head, for the phase's put.
     pub(crate) fn put_closed(&self, cell: Want, bytes: &[u8], out: ContentId, key: Key, names_at: Key) -> Result<Put, OnceError> {
-        let entry = Entry { want: cell, member: false, bytes, out, reads: &[], heads: &[], consts: &[], record: Some((key, names_at)) };
+        let entry = Entry { want: cell, member: false, bytes, out, reads: &[], blooms: &[], heads: &[], consts: &[], record: Some((key, names_at)) };
         self.frozen.fetch_add(1, Ordering::Relaxed);
         self.deps_frozen.fetch_add(1, Ordering::Relaxed);
         self.put(entry)
@@ -1607,10 +1743,10 @@ fn look_up<R: HeadRecords>(
 
 impl<R: HeadRecords> ShelfSource for HeadsOnce<R> {
     fn framed(&self, krate: CrateItemKey) -> Option<&[u8]> {
-        let AuxVal::MemberImpl(slice_ref) = self.aux.pin().get(&AuxKey::MemberImpl(krate)).copied()? else {
+        let AuxVal::MemberImpl(stored) = self.aux.pin().get(&AuxKey::MemberImpl(krate)).copied()? else {
             return None;
         };
-        let words = self.aligned_impl_slab.get(slice_ref);
+        let words = self.aligned_impl_slab.get(stored.framed);
         Some(bytes_of_slice(words))
     }
 }
@@ -1708,6 +1844,7 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
             bytes,
             out,
             reads: &[],
+            blooms: &[],
             heads: &[],
             consts: &[],
             record: Some((key, names_at)),
@@ -1731,7 +1868,7 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
         };
         let mut guard = shard.entries.lock();
         if let Some(pos) = guard.iter().position(|e| e.key == key && e.token == token) {
-            guard.swap_remove(pos);
+            guard.remove_swap(pos);
             shard.signal.notify_all();
         }
     }
@@ -2072,6 +2209,9 @@ pub(crate) struct JobCx<'j, 't, 'n, 'v, 'w> {
     pub(crate) sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>,
     /// Underlying `JobTexts` recording data-file reads made during head constant evaluation (rule 21).
     pub(crate) texts: &'n crate::job_texts::JobTexts<'n>,
+    /// When `Some(own_prefix)` (`ScopeReadsAs::Interface`), projects `Signature` binding/module
+    /// reads onto `InterfaceCell::{ModNames, ModExports, CrateMeta}` and collects `ModBloom` masks.
+    pub(crate) interface_own: Option<[u8; 8]>,
 }
 
 /// Whether `want`'s item is a member crate's: its key's crate prefix is a member unit's (one of
@@ -2141,12 +2281,14 @@ impl<'n, 's: 'n> KnownHeads for JobKnown<'_, '_, '_, 'n, '_, '_, 's> {
         let Ok(reads) = cell_reads(self.job, &mut owners, want, consts) else {
             return false;
         };
+        let blooms = cell_blooms(self.job, want);
         let entry = Entry {
             want,
             member: is_member(self.job.subjects, want),
             bytes,
             out,
             reads: &reads,
+            blooms: &blooms,
             heads,
             consts,
             record: None,
@@ -2314,12 +2456,14 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
             reads.sort_unstable();
             reads.dedup();
         }
+        let blooms = cell_blooms(job, w);
         let entry = Entry {
             want: w,
             member: is_member(job.subjects, w),
             bytes: frozen.bytes(),
             out: frozen.meaning(),
             reads: &reads,
+            blooms: &blooms,
             heads: read.heads,
             consts: read.consts,
             record: None,
@@ -2370,6 +2514,38 @@ fn names_of<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>
     result
 }
 
+/// Projects a [`blaze_scope::names_cells::NameCell`] read by a `Signature` head task under
+/// `ScopeReadsAs::Interface`:
+///
+/// - **Foreign crates (`cell.crate_prefix() != own_prefix`)**: returns `None`, keeping the exact
+///   per-symbol `NameCell::Binding { module, name }`, structural `NameCell::Module { module }`
+///   (logged lazily by `LoggedScope` ONLY for actual globs, misses, traits, refused calls, or
+///   absent modules), and exact crate metadata (`NameCell::Root`, `Lang`, `Incoherent`, `Files`,
+///   etc.). This eliminates both 128-bit `ModBloom` false positives on `ModExports` and
+///   `files_digest` invalidation cascades through `InterfaceCell::CrateMeta` when a root crate
+///   like `bstd` moves `pub mod pointer;` -> `pub use blaze_data::pointer;`.
+/// - **Own crate (`cell.crate_prefix() == own_prefix`)**:
+///   - `Binding { module, .. } | Module { module } | Textual { module }` -> `InterfaceCell::ModNames { module }`
+///     (paired with exact per-module 128-bit `ModBloom` masks in [`cell_blooms`]).
+///   - Crate-metadata cells (`Root`, `Files`, `Lang`, ...) stay exact (`None`) so adding/removing
+///     a submodule file (`NameCell::Files`) never wakes `NameCell::Root` readers via `CrateMeta`.
+pub(crate) fn project_head_interface_cell(
+    own_prefix: [u8; 8],
+    cell: blaze_scope::names_cells::NameCell,
+) -> Option<blaze_drive::cells::Cell> {
+    use blaze_scope::names_cells::{InterfaceCell, NameCell};
+    match cell {
+        NameCell::Binding { module, .. }
+        | NameCell::Module { module }
+        | NameCell::Textual { module }
+            if module.crate_prefix() == own_prefix =>
+        {
+            Some(blaze_drive::cells::Cell(InterfaceCell::ModNames { module }.key()))
+        }
+        _ => None,
+    }
+}
+
 /// A recorded head fact names the item by checker key. The Signature task
 /// publishes the cell from the member listing, just as it does for a frozen need.
 fn place_read<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, read: TableRead) -> Result<Option<CellId>, &'static str> {
@@ -2381,7 +2557,8 @@ fn place_read<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'
     }
     // Fast path for `TableRead::Names`: resolve crate scope from precomputed `job.crate_scopes`,
     // skipping `crate_scope_name` BLAKE3, `view.cell(CELLS)`, and (for dependencies) `NameCell::key()`.
-    if let ReadOf::Names { krate } = read.of() {
+    if let TableRead::Names(name_cell) = read {
+        let krate = name_cell.crate_prefix();
         if krate == blaze_scope::BUILTIN_PREFIX {
             return Ok(None);
         }
@@ -2391,12 +2568,21 @@ fn place_read<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'
             if !sc.is_member || !sc.has_cells {
                 return Ok(Some(CellId { of: sc.scope, cell: WHOLE }));
             }
-            return Ok(Some(CellId { of: sc.scope, cell: blaze_drive::cells::Cell(read.cell()) }));
+            let cell = job
+                .interface_own
+                .and_then(|own| project_head_interface_cell(own, name_cell))
+                .unwrap_or_else(|| blaze_drive::cells::Cell(read.cell()));
+            return Ok(Some(CellId { of: sc.scope, cell }));
         }
     }
-    let Some(id) = cell_id(job.base, read).map_err(|why| leak(job.g, format_args!("placing a head's read {read:?}: {why}")))? else {
+    let Some(mut id) = cell_id(job.base, read).map_err(|why| leak(job.g, format_args!("placing a head's read {read:?}: {why}")))? else {
         return Ok(None);
     };
+    if let (Some(own_prefix), TableRead::Names(name_cell)) = (job.interface_own, read)
+        && let Some(projected) = project_head_interface_cell(own_prefix, name_cell)
+    {
+        id.cell = projected;
+    }
     let cell = match read {
         TableRead::Head { .. } => match owners.place(job.records, &id, job.g) {
             Some(HeadAt::Cell { cell, .. }) => cell,
@@ -2407,6 +2593,72 @@ fn place_read<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'
         _ => coarse(job.members, names_read(job.view, id)),
     };
     Ok(Some(cell))
+}
+
+/// Collects per-module 128-bit `ModBloom` masks accumulated on `job.names` and `job.evals` for
+/// `want`, projected to own-crate `InterfaceCell::ModNames` cells matching [`place_read`]
+/// (foreign-crate reads stay on exact per-symbol `NameCell::Binding` / `NameCell::Module` cells
+/// and therefore emit no `ModExports` Bloom edge).
+fn cell_blooms(job: &JobCx<'_, '_, '_, '_, '_>, want: Want) -> Vec<(CellId, blaze_engine::ModBloom), Alloc<'static>> {
+    let mut out: Vec<(CellId, blaze_engine::ModBloom), Alloc<'static>> = Vec::new_in(job.g);
+    let Some(own_prefix) = job.interface_own else {
+        return out;
+    };
+    let mut push_one = |module: LibKey, bits: u128| {
+        if bits == 0 {
+            return;
+        }
+        let prefix = module.crate_prefix();
+        if prefix != own_prefix {
+            return;
+        }
+        if let Ok(at) = job.crate_scopes.binary_search_by_key(&prefix, |c| c.prefix)
+            && let Some(&sc) = job.crate_scopes.get(at)
+            && sc.is_member
+            && sc.has_cells
+        {
+            let cell = blaze_drive::cells::Cell(blaze_scope::names_cells::InterfaceCell::ModNames { module }.key());
+            out.push((CellId { of: sc.scope, cell }, blaze_engine::ModBloom(bits)));
+        }
+    };
+    let _ = job.names.mod_blooms_of(want, &mut push_one);
+    let _ = job.evals.mod_blooms_of(want, &mut push_one);
+    if out.len() > 1 {
+        out.sort_unstable_by_key(|&(c, _)| c);
+        let mut write = 0usize;
+        for read in 0..out.len() {
+            let cur = out[read];
+            if write > 0 && out[write - 1].0 == cur.0 {
+                out[write - 1].1 = out[write - 1].1.union(cur.1);
+            } else {
+                out[write] = cur;
+                write += 1;
+            }
+        }
+        out.truncate(write);
+    }
+    out
+}
+
+/// Emits every `(CellId, ModBloom)` filter recorded for `want` (both from its stored `HeadsOnce`
+/// entry and from this worker's own `names`/`evals` recorders) so `HeadsStage` can attach exact
+/// reader blooms to `Signature` tasks.
+pub(crate) fn task_blooms(
+    job: &JobCx<'_, '_, '_, '_, '_>,
+    want: Want,
+    push: &mut dyn FnMut(CellId, blaze_engine::ModBloom),
+) {
+    if job.interface_own.is_none() {
+        return;
+    }
+    if let Some(entry) = job.once.look(want) {
+        for &(cell, bloom) in entry.blooms.iter() {
+            push(cell, bloom);
+        }
+    }
+    for (cell, bloom) in cell_blooms(job, want).into_iter() {
+        push(cell, bloom);
+    }
 }
 
 /// Task `name`'s reads for its head `want`, frozen and in the table (module docs, "A TASK'S
@@ -2759,8 +3011,8 @@ mod slab_tests {
         let want_a = Want::Fn(key_a);
         let want_b = Want::Fn(key_b);
         let out = ContentId::of("test heads_once_o1", b"a");
-        let entry_a = Entry { want: want_a, member: true, bytes: b"hello", out, reads: &[], heads: &[], consts: &[], record: None };
-        let entry_b = Entry { want: want_b, member: false, bytes: b"world", out, reads: &[], heads: &[], consts: &[], record: None };
+        let entry_a = Entry { want: want_a, member: true, bytes: b"hello", out, reads: &[], blooms: &[], heads: &[], consts: &[], record: None };
+        let entry_b = Entry { want: want_b, member: false, bytes: b"world", out, reads: &[], blooms: &[], heads: &[], consts: &[], record: None };
         assert_eq!(table.put(entry_a), Ok(Put::Kept));
         assert_eq!(table.put(entry_a), Ok(Put::Twice));
         assert_eq!(table.put(entry_b), Ok(Put::Kept));
@@ -3077,5 +3329,88 @@ mod slab_tests {
         assert_eq!(table.counts().flight_timeouts, 0, "panic unwind must wake peers immediately without timeout");
         assert_eq!(table.look_closed_const(c), Some(99));
         assert_eq!(table.look(dep_want).map(|e| e.bytes), Some(&b"recovered"[..]));
+    }
+
+    /// Rearch Lane R3: `project_head_interface_cell` preserves exact per-symbol `NameCell::Binding`,
+    /// structural `NameCell::Module`, and exact `NameCell::Root`/`Files` for foreign crates (and
+    /// exact crate metadata for own crates) so moving `pub mod pointer;` -> `pub use blaze_data::pointer;`
+    /// in a root crate (`bstd`) invalidates ONLY readers of `pointer` (or `Files`), never unrelated
+    /// downstream heads reading `bstd::mem` or `NameCell::Root { bstd }`.
+    ///
+    /// Includes a Rule 23 planted-bug control showing that coarsening via `project_interface_cell`
+    /// collapses both `Binding(bstd_root, "mem")` onto moved `ModExports(bstd_root)` and
+    /// `Root(bstd)` onto moved `CrateMeta(bstd)`.
+    #[test]
+    fn project_head_interface_cell_preserves_per_symbol_foreign_cutoff_and_avoids_crate_meta_cascade() {
+        use blaze_drive::cells::Cell;
+        use blaze_scope::cell_key::cell_key;
+        use blaze_scope::names_cells::{InterfaceCell, NameCell};
+        use blaze_surface::Namespace;
+
+        let own_prefix = [0x11u8; 8];
+        let bstd_prefix = [0x22u8; 8];
+        let own_mod = make_lib_key(own_prefix, 1);
+        let bstd_root = make_lib_key(bstd_prefix, 1);
+
+        let foreign_mem = NameCell::Binding { module: bstd_root, name: cell_key(Namespace::Types, "mem") };
+        let foreign_pointer = NameCell::Binding { module: bstd_root, name: cell_key(Namespace::Types, "pointer") };
+        let foreign_mod = NameCell::Module { module: bstd_root };
+        let foreign_root = NameCell::Root { krate: bstd_prefix };
+        let foreign_files = NameCell::Files { krate: bstd_prefix };
+        let own_binding = NameCell::Binding { module: own_mod, name: cell_key(Namespace::Types, "Local") };
+        let own_textual = NameCell::Textual { module: own_mod };
+        let own_root = NameCell::Root { krate: own_prefix };
+        let own_files = NameCell::Files { krate: own_prefix };
+
+        // 1. Foreign reads stay un-projected (exact per-symbol / structural / crate-meta cells).
+        assert_eq!(project_head_interface_cell(own_prefix, foreign_mem), None);
+        assert_eq!(project_head_interface_cell(own_prefix, foreign_pointer), None);
+        assert_eq!(project_head_interface_cell(own_prefix, foreign_mod), None);
+        assert_eq!(project_head_interface_cell(own_prefix, foreign_root), None);
+        assert_eq!(project_head_interface_cell(own_prefix, foreign_files), None);
+
+        // 2. Own-crate module reads project to `ModNames`, while own crate-meta stays exact.
+        let expected_own_mod = Cell(InterfaceCell::ModNames { module: own_mod }.key());
+        assert_eq!(project_head_interface_cell(own_prefix, own_binding), Some(expected_own_mod));
+        assert_eq!(project_head_interface_cell(own_prefix, NameCell::Module { module: own_mod }), Some(expected_own_mod));
+        assert_eq!(project_head_interface_cell(own_prefix, own_textual), Some(expected_own_mod));
+        assert_eq!(project_head_interface_cell(own_prefix, own_root), None);
+        assert_eq!(project_head_interface_cell(own_prefix, own_files), None);
+
+        // 3. Simulate `bstd`: `pub mod pointer;` -> `pub use blaze_data::pointer;` (removes `pointer.rs`).
+        //    Moved cells on `bstd`: `Binding(bstd_root, pointer)`, `Files(bstd)`, `ModExports(bstd_root)`,
+        //    and `CrateMeta(bstd)` (because `CrateMeta` hashes `Files`).
+        let moved_on_pointer_reexport = [
+            Cell(foreign_pointer.key()),
+            Cell(foreign_files.key()),
+            Cell(InterfaceCell::ModExports { module: bstd_root }.key()),
+            Cell(InterfaceCell::CrateMeta { krate: bstd_prefix }.key()),
+        ];
+        let place_with_fix = |cell: NameCell| {
+            project_head_interface_cell(own_prefix, cell).unwrap_or_else(|| Cell(cell.key()))
+        };
+        let place_planted_coarse = |cell: NameCell| {
+            crate::engine_scope_reads::project_interface_cell(own_prefix, cell).unwrap_or_else(|| Cell(cell.key()))
+        };
+
+        // Unrelated downstream head reading `bstd::mem` and `Root(bstd)` hits ZERO moved cells.
+        assert!(!moved_on_pointer_reexport.contains(&place_with_fix(foreign_mem)));
+        assert!(!moved_on_pointer_reexport.contains(&place_with_fix(foreign_root)));
+        assert!(!moved_on_pointer_reexport.contains(&place_with_fix(foreign_mod)));
+
+        // Referencing downstream head reading `bstd::pointer` IS invalidated.
+        assert!(moved_on_pointer_reexport.contains(&place_with_fix(foreign_pointer)));
+
+        // Rule 23 planted-bug control: old `project_interface_cell` coarsened BOTH `foreign_mem`
+        // and `foreign_root` onto moved cells (`ModExports` and `CrateMeta`), cascading through
+        // every unrelated downstream head.
+        assert!(
+            moved_on_pointer_reexport.contains(&place_planted_coarse(foreign_mem)),
+            "PLANTED CONTROL: coarse `project_interface_cell` collapses `Binding(bstd_root, mem)` onto moved `ModExports`"
+        );
+        assert!(
+            moved_on_pointer_reexport.contains(&place_planted_coarse(foreign_root)),
+            "PLANTED CONTROL: coarse `project_interface_cell` collapses `Root(bstd)` onto moved `CrateMeta`"
+        );
     }
 }

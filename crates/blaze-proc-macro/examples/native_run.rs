@@ -3,7 +3,7 @@
 //!
 //! `native_run <script binary> <package A> <out A> <package B> <out B> <shelf> <sdk> <name> <version> [links]`:
 //! each package folder is a copy of the package (made by the caller), each out folder empty;
-//! `<shelf>` the unpacked pin (`<home>/.blaze/v2/toolchain/clang/<sha256>`), `<sdk>` the macOS
+//! `<shelf>` the unpacked pin (`<home>/.blaze/toolchain/clang/<sha256>`), `<sdk>` the macOS
 //! SDK folder resolved once outside. Prints the key, what the record holds, the headers read,
 //! the wall time, and whether the two records are equal.
 

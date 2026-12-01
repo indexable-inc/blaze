@@ -2637,11 +2637,37 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         m_params_start: usize,
         m_params_len: usize,
     }
+    // Precompute which blocks define any value used outside that block: threading an incoming edge
+    // past merge block `m` removes `m`'s dominance over its successors, so `m` is threadable ONLY
+    // when zero instructions in any other block reference a value defined in `m` (params, `Iconst`,
+    // `Icmp`, etc.).
+    let mut block_used_externally = filled(blocks, false, &alloc);
+    for b in 0..blocks {
+        let b32 = to_u32(b);
+        for inst in view.block(Block(b32)) {
+            each(&view, inst, |item| {
+                if let Item::Value(v) = item {
+                    let vi = to_idx(v);
+                    if vi < len {
+                        let def_b = at_u32(&inst_block, vi);
+                        if def_b != b32 {
+                            set_at(&mut block_used_externally, to_idx(def_b), true);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     let mut threadable: Vec<Option<ThreadTarget>, A> = Vec::with_capacity_in(blocks, alloc);
     for b in 0..blocks {
         let mut info = None;
         let b32 = to_u32(b);
-        if b != 0 && view.block_kind(Block(b32)) == BlockKind::Normal {
+        if b != 0
+            && cfg_analysis.is_reachable(b32)
+            && !block_used_externally.get(b).copied().unwrap_or(true)
+            && view.block_kind(Block(b32)) == BlockKind::Normal
+        {
             let range = view.block(Block(b32));
             let params = view.params(Block(b32));
             let term = range.end.saturating_sub(1);
@@ -2717,6 +2743,9 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         threaded_jumps.push(None);
     }
     for b in 0..blocks {
+        if !cfg_analysis.is_reachable(to_u32(b)) {
+            continue;
+        }
         let term = view.terminator(Block(to_u32(b)));
         if view.op(term) != Op::Jump {
             continue;
@@ -4472,5 +4501,69 @@ mod tests {
             assert!(matches!(orig, Outcome::Trapped(_)));
             assert_eq!(orig, opt);
         }
+    }
+
+    #[test]
+    fn jump_threading_skips_merge_block_whose_param_is_used_externally() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let left = b.create_block(BlockKind::Normal);
+        let right = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        let then_b = b.create_block(BlockKind::Normal);
+        let else_b = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let flag = b.param(Ty::I1);
+        let dyn_tag = b.param(Ty::I64);
+        let x = b.param(Ty::I64);
+        let c1 = b.iconst(Ty::I64, 1);
+        let c2 = b.iconst(Ty::I64, 2);
+        b.br(Flags::NONE, flag, (left, &[]), (right, &[]));
+
+        // Constant tag on `left -> merge`, dynamic tag on `right -> merge`.
+        b.begin(left);
+        b.jump((merge, &[c1, x]));
+
+        b.begin(right);
+        b.jump((merge, &[dyn_tag, c2]));
+
+        b.begin(merge);
+        let m_tag = b.param(Ty::I64);
+        let m_val = b.param(Ty::I64);
+        let is_one = b.icmp(IntCond::Eq, m_tag, c1);
+        b.br(Flags::NONE, is_one, (then_b, &[]), (else_b, &[]));
+
+        // `then_b` directly uses `merge`'s block parameter `m_val` (dominated by `merge`).
+        b.begin(then_b);
+        let shifted = b.binary(Op::Shl, Flags::NONE, m_val, c1);
+        b.ret(&[shifted]);
+
+        b.begin(else_b);
+        b.ret(&[c2]);
+
+        let func = b.finish_checked().unwrap();
+        let bce = eliminate_redundant_checks(func.view(), alloc).unwrap();
+        verify(bce.func.view()).unwrap();
+        let Outcome::Returned(orig) =
+            eval::run_in(func.view(), &[Val::Int(1), Val::Int(0), Val::Int(5)], 1_000, alloc).unwrap()
+        else {
+            panic!("expected Returned")
+        };
+        let Outcome::Returned(opt) =
+            eval::run_in(bce.func.view(), &[Val::Int(1), Val::Int(0), Val::Int(5)], 1_000, alloc).unwrap()
+        else {
+            panic!("expected Returned")
+        };
+        assert_eq!(orig.as_slice(), &[Val::Int(10)]);
+        assert_eq!(orig, opt);
     }
 }

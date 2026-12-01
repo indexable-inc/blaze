@@ -26,10 +26,10 @@ fn dev_of(path: &Path) -> Option<blaze_sys::posix::types::dev_t> {
 /// read): `<home>/.blaze/v2/toolchain`.
 pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
     let (tmp, owner_home) = (std::env::temp_dir(), with_shelf.then(|| PathBuf::from(std::env::var_os("HOME").expect("the owner's HOME, to find the toolchain's shelf"))));
-    let real = owner_home.as_ref().map(|h| h.join(".blaze/v2/toolchain"));
+    let real = owner_home.as_ref().map(|h| h.join(blaze_paths::home::TOOLCHAIN));
     let parent = match (&owner_home, &real) {
         (Some(home_root), Some(shelf)) if dev_of(shelf).is_some() && dev_of(shelf) != dev_of(&tmp) => {
-            home_root.join(".blaze/v2/test-tmp")
+            home_root.join(blaze_paths::home::ROOT).join("test-tmp")
         }
         _ => tmp,
     };
@@ -38,7 +38,7 @@ pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
     let home = base.join("home");
     std::fs::create_dir_all(&home).expect("the temporary home");
     if let Some(real) = real {
-        let shelf = home.join(".blaze/v2/toolchain");
+        let shelf = home.join(blaze_paths::home::TOOLCHAIN);
         // A work list of folders, not recursion: each folder made, its files linked.
         let mut folders = vec![(real.clone(), shelf)];
         while let Some((from, to)) = folders.pop() {

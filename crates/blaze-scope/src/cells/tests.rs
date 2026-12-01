@@ -945,7 +945,7 @@ fn a_path_into_a_dependency_reads_its_decided_names() {
     w.use_as(b, "x::m::S", "S3", V::Pub);
     let u = w.decls.get_mut(&b).and_then(|d| d.uses.last_mut()).expect("the use just written");
     u.path.kind = crate::PathKind::DollarCrate(crate::tests::crate_key(2));
-    u.path.segments.remove(0);
+    u.path.segments.remove_shift(0);
     let ok = with_dep(&w, root, dep, CellPlant::None);
     assert_eq!(named_def(outcome(&ok, root, 0), Namespace::Types), Some(s));
     assert_eq!(outcome(&ok, root, 1), Outcome::Failed(Unresolved::Private));

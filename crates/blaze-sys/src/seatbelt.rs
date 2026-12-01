@@ -46,15 +46,26 @@ mod ffi {
     use core::ffi::{c_char, c_int, c_void};
 
     unsafe extern "C" {
+        #[blaze::noalloc(trusted = "libSystem seatbelt C call")]
+        #[blaze::nopanic(trusted = "libSystem seatbelt C call")]
         pub fn sandbox_init_with_parameters(
             profile: *const c_char,
             flags: u64,
             parameters: *const *const c_char,
             error: *mut *mut c_char,
         ) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem seatbelt C call")]
+        #[blaze::nopanic(trusted = "libSystem seatbelt C call")]
         pub fn sandbox_free_error(error: *mut c_char);
+        #[blaze::noalloc(trusted = "POSIX killpg C syscall")]
+        #[blaze::nopanic(trusted = "POSIX killpg C syscall")]
         pub fn killpg(group: c_int, signal: c_int) -> c_int;
+        #[blaze::noalloc(trusted = "libproc C syscall")]
+        #[blaze::nopanic(trusted = "libproc C syscall")]
         pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem thread-local errno pointer")]
+        #[blaze::nopanic(trusted = "libSystem thread-local errno pointer")]
+        #[blaze::nonblocking(trusted = "libSystem thread-local errno pointer never blocks")]
         pub fn __error() -> *mut c_int;
     }
 }

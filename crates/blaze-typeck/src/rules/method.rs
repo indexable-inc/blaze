@@ -318,12 +318,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // another crate. Only when nothing visible applies is it E0624.
         let mut private: Vec<Cand, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut bounds: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut inh_buf: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
         // The first inherent candidate dropped only by its impl's where-clause ([`Miss`]).
         let mut first_unmet: Option<(Cand, Ty)> = None;
         for i in 0..steps.len() {
             let step = steps[i];
             if let Some(shape) = self.shape(step.ty) {
-                for it in self.reads.inherent(shape, name)? {
+                inh_buf.clear();
+                self.ty.inherent_into(shape, name, &mut self.reads, &mut inh_buf)?;
+                for it in inh_buf.as_slice() {
                     if let AssocKind::Fn { self_param } = it.kind {
                         let c = Cand { container: it.container, item: it.item, trait_: None, is_method: self_param, on: None, denied: false };
                         if inh.iter().chain(private.iter()).any(|x| x.item == c.item) {

@@ -33,6 +33,8 @@ blaze-spin.workspace = true
 # `trust::pem`: the PEM bundles of the machine's TLS roots (portable; only reading the system's
 # store is per-OS).
 blaze-base64.workspace = true
+# FSEvents cookie folder (`blaze_paths::checkout::FSEVENTS`).
+blaze-paths.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

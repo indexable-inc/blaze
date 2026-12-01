@@ -383,7 +383,7 @@ pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString
     if words.first().map(|first| first.as_str()) != Some("git") {
         return None;
     }
-    words.remove(0);
+    words.remove_shift(0);
     Some(words)
 }
 

@@ -88,11 +88,11 @@ nature and are not spent until their check cannot be allowed away.
 the attribute is deleted (extensions.md section 6). Today `blaze_mem::ProgramLifetime` is an
 `unsafe trait` asserted by hand; the derivation is not built.
 
-`blaze_mem::Ref32<T>` (`crates/blaze-mem/src/program.rs`): a `NonZeroU32` offset in 8-byte units
-into one range `ProgramArena::establish` reserves once (at most 32 GiB); `Copy`, derefs to
-`&'static T`, `Option<Ref32<T>>` is 4 bytes; exhaustion is `MemError::Exhausted`. The base is
-published once; allocation needs the handle and reading needs a `Ref32`, so the base is an
-address, not ambient authority.
+`Ref32<'id, T>` (`crates/blaze-own/src/arena_ptr.rs`, replacing the earlier `blaze_mem`
+`ProgramArena` prototype): a `NonZeroU32` offset in 8-byte units into one range `ArenaBase`
+reserves once (at most 32 GiB); `Copy`, `Option<Ref32<'_, T>>` is 4 bytes; exhaustion is an
+allocation failure. Program-lifetime `ProgramArena` / `ProgramLifetime` in `crates/blaze-mem` is
+planned on top of this representation.
 
 `Acyclic` is no attribute and no fact of this crate: the trait is derived from a type's shape
 by reflection with a blanket impl, and asserted for one type with `unsafe impl Acyclic for X {}`
@@ -122,8 +122,8 @@ walk.
 
 ## Slices
 
-Built: `Ref32`, `ProgramArena` and the `ProgramLifetime` trait (crates/blaze-mem/src/program.rs).
-Not built:
+Built: branded `Ref32` (`crates/blaze-own/src/arena_ptr.rs`).
+Not built: `ProgramArena` / `ProgramLifetime`, and:
 
 1. `Facts`, `facts_of` and `license`; `UnwindEdge` and `MergeRepeat`, Release only; keys; the
    facts record; a refinement test on a model with three planted bugs.

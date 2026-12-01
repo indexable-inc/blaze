@@ -53,31 +53,78 @@ fn there(io: &Io, path: &str) -> bool {
 
 const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by blaze: its plain store.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
 
+const WS_ROOT: &blaze_paths::ConstPath = &blaze_paths::ConstPath::new("ws");
+const WS_BLAZE: &blaze_paths::ConstPath = &WS_ROOT.join(blaze_paths::checkout::STATE);
+const WS_PROFILE: &blaze_paths::ConstPath = &WS_ROOT.join(blaze_paths::checkout::PROFILE);
+const WS_START: &blaze_paths::ConstPath = &WS_ROOT.join(blaze_paths::checkout::START);
+const WS_RECORDS: &blaze_paths::ConstPath = &WS_ROOT.join(blaze_paths::checkout::RECORDS);
+const WS_RECORDS_R1: &blaze_paths::ConstPath = &WS_RECORDS.join("r1");
+const WS_LEAVES: &blaze_paths::ConstPath = &WS_ROOT.join(blaze_paths::checkout::LEAVES);
+const WS_LEAVES_DEEP_L1: &blaze_paths::ConstPath = &WS_LEAVES.join("deep/l1");
+const WS_FSEVENTS: &blaze_paths::ConstPath = &WS_ROOT.join(blaze_paths::checkout::FSEVENTS);
+const WS_FSEVENTS_COOKIE: &blaze_paths::ConstPath = &WS_FSEVENTS.join("4242-1");
+const WS_NOTES: &blaze_paths::ConstPath = &WS_BLAZE.join("notes.md");
+
+const H_ROOT: &blaze_paths::ConstPath = &blaze_paths::ConstPath::new("h");
+const H_BLAZE: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::ROOT);
+const H_STORE: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::STORE);
+const H_STORE_TAG: &blaze_paths::ConstPath = &H_STORE.join("CACHEDIR.TAG");
+const H_STORE_HEAD: &blaze_paths::ConstPath = &H_STORE.join("head");
+const H_STORE_SEG1: &blaze_paths::ConstPath = &H_STORE.join("seg-0000000000000001");
+const H_STORE_SEG9: &blaze_paths::ConstPath = &H_STORE.join("seg-0000000000000009");
+const H_STORE_F4S2: &blaze_paths::ConstPath = &H_STORE.join("f4s2");
+const H_STORE_F4S2_HEAD: &blaze_paths::ConstPath = &H_STORE.join("f4s2/head");
+const H_STORE_NOTES: &blaze_paths::ConstPath = &H_STORE.join("notes");
+const OWN_SEG_PATH: &blaze_paths::ConstPath = &H_STORE.join("f6s3/seg-0000000000000001");
+const OWN_HEAD_PATH: &blaze_paths::ConstPath = &H_STORE.join("f6s3/head");
+const H_TOOLCHAIN: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::TOOLCHAIN);
+const H_TOOLCHAIN_RLIB: &blaze_paths::ConstPath = &H_TOOLCHAIN.join("abc/lib.rlib");
+const H_SOURCES: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::SOURCES);
+const H_SOURCES_CRATE: &blaze_paths::ConstPath = &H_SOURCES.join("x.crate");
+const H_RUN: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::RUN);
+const H_RUN_RECORDS: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::RUN_RECORDS);
+const H_RUN_RECORDS_ABC: &blaze_paths::ConstPath = &H_RUN_RECORDS.join("abc");
+const H_RUN_OTHER_X: &blaze_paths::ConstPath = &H_RUN.join("other/x");
+const H_PM: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::PROC_MACRO);
+const H_PM_EXPANSIONS: &blaze_paths::ConstPath = &H_PM.join("expansions");
+const H_PM_EXPANSIONS_E1: &blaze_paths::ConstPath = &H_PM_EXPANSIONS.join("e1");
+const H_SDK_ANSWERS: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::SDK_ANSWERS);
+const H_SDK_ANSWERS_S1: &blaze_paths::ConstPath = &H_SDK_ANSWERS.join("s1");
+const H_NATIVE_WORK: &blaze_paths::ConstPath = &H_ROOT.join(blaze_paths::home::NATIVE_WORK);
+const H_NATIVE_WORK_N1: &blaze_paths::ConstPath = &H_NATIVE_WORK.join("n1");
+const H_ROSTER_R1: &blaze_paths::ConstPath = &H_BLAZE.join("roster/r1");
+const H_TEST_TMP: &blaze_paths::ConstPath = &H_ROOT.join(crate::test_drive::TEMPS);
+const H_TEST_TMP_T1: &blaze_paths::ConstPath = &H_TEST_TMP.join("t1");
+
 /// A checkout with sources and blaze's state, and a home with a store and a toolchain shelf.
 fn usual() -> Io {
     world(&[
         ("ws/Cargo.toml", "[package]\n"),
         ("ws/src/lib.rs", "fn f() {}\n"),
-        ("ws/.blaze/v2/profile.txt", "profile\n"),
-        ("ws/.blaze/v2/records/r1", "0123456789"),
-        ("ws/.blaze/v2/leaves/deep/l1", "abc"),
-        ("h/.blaze/v2/store/CACHEDIR.TAG", TAG),
+        (WS_PROFILE.as_str(), "profile\n"),
+        (WS_RECORDS_R1.as_str(), "0123456789"),
+        (WS_LEAVES_DEEP_L1.as_str(), "abc"),
+        (H_STORE_TAG.as_str(), TAG),
         (OWN_SEG, "segment bytes"),
         (OWN_HEAD, "head"),
-        ("h/.blaze/v2/toolchain/abc/lib.rlib", "toolchain"),
-        ("h/.blaze/v2/sources/x.crate", "source"),
+        (H_TOOLCHAIN_RLIB.as_str(), "toolchain"),
+        (H_SOURCES_CRATE.as_str(), "source"),
     ])
 }
 
 /// This blaze's store files in the fixtures: under plain_place.rs `STORE_DIR` (a test below
 /// holds them there).
-const OWN_SEG: &str = "h/.blaze/v2/store/f6s3/seg-0000000000000001";
-const OWN_HEAD: &str = "h/.blaze/v2/store/f6s3/head";
+const OWN_SEG: &str = OWN_SEG_PATH.as_str();
+const OWN_HEAD: &str = OWN_HEAD_PATH.as_str();
 
 #[test]
 fn the_fixtures_name_this_blazes_store() {
-    assert!(OWN_HEAD.starts_with(&format!("h/.blaze/{}/", crate::store::plain_place::STORE_DIR)), "update OWN_SEG and OWN_HEAD to {}", crate::store::plain_place::STORE_DIR);
-    assert!(OWN_SEG.starts_with(&format!("h/.blaze/{}/", crate::store::plain_place::STORE_DIR)));
+    assert!(
+        OWN_HEAD.starts_with(&format!("h/{}/{}/", blaze_paths::home::ROOT, crate::store::plain_place::STORE_DIR)),
+        "update OWN_SEG and OWN_HEAD to {}",
+        crate::store::plain_place::STORE_DIR
+    );
+    assert!(OWN_SEG.starts_with(&format!("h/{}/{}/", blaze_paths::home::ROOT, crate::store::plain_place::STORE_DIR)));
 }
 
 /// No flag, a home holding the legacy layout and an older blaze's folder beside this one's:
@@ -87,27 +134,28 @@ fn the_fixtures_name_this_blazes_store() {
 fn clean_removes_the_other_forms_and_keeps_this_blazes_store() {
     let io = world(&[
         ("ws/src/lib.rs", "fn f() {}\n"),
-        ("h/.blaze/v2/store/CACHEDIR.TAG", TAG),
+        (H_STORE_TAG.as_str(), TAG),
         (OWN_HEAD, "head"),
-        ("h/.blaze/v2/store/head", "old head"),
-        ("h/.blaze/v2/store/seg-0000000000000009", "old segment"),
-        ("h/.blaze/v2/store/f4s2/head", "older"),
-        ("h/.blaze/v2/store/notes", "mine"),
+        (H_STORE_HEAD.as_str(), "old head"),
+        (H_STORE_SEG9.as_str(), "old segment"),
+        (H_STORE_F4S2_HEAD.as_str(), "older"),
+        (H_STORE_NOTES.as_str(), "mine"),
     ]);
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, with other forms:\n{said}");
     expect_ok(result);
     let legacy = "old head".len() + "old segment".len();
+    let home_store = blaze_paths::home::STORE;
     assert_eq!(
         said.as_str(),
         format!(
-            "removed the format 4 store's files directly in /h/.blaze/v2/store: 2 files, {legacy} bytes freed\nremoved /h/.blaze/v2/store/f4s2, a store of another blaze's forms: 1 file, 5 bytes freed\n"
+            "removed the format 4 store's files directly in /h/{home_store}: 2 files, {legacy} bytes freed\nremoved /h/{home_store}/f4s2, a store of another blaze's forms: 1 file, 5 bytes freed\n"
         )
     );
-    for gone in ["h/.blaze/v2/store/head", "h/.blaze/v2/store/seg-0000000000000009", "h/.blaze/v2/store/f4s2"] {
+    for gone in [H_STORE_HEAD.as_str(), H_STORE_SEG9.as_str(), H_STORE_F4S2.as_str()] {
         assert!(!there(&io, gone), "{gone} was kept");
     }
-    for kept in [OWN_HEAD, "h/.blaze/v2/store/CACHEDIR.TAG", "h/.blaze/v2/store/notes", "ws/src/lib.rs"] {
+    for kept in [OWN_HEAD, H_STORE_TAG.as_str(), H_STORE_NOTES.as_str(), "ws/src/lib.rs"] {
         assert!(there(&io, kept), "{kept} was removed");
     }
     let (again, said) = clean(&io, &["ws"]);
@@ -117,7 +165,7 @@ fn clean_removes_the_other_forms_and_keeps_this_blazes_store() {
 
 #[test]
 fn the_tag_blaze_writes_is_the_tag_clean_wants() {
-    assert_eq!(super::HOME_STORE, format!(".blaze/{}", crate::store::plain_place::STORE_ROOT));
+    assert_eq!(super::HOME_STORE, format!("{}/{}", blaze_paths::home::ROOT, crate::store::plain_place::STORE_ROOT));
     assert!(crate::store::plain_place::STORE_DIR.starts_with(&format!("{}/", crate::store::plain_place::STORE_ROOT)), "this blaze's store is not a folder of the root");
     assert_eq!(TAG.as_bytes(), blaze_cas::plain::CACHEDIR_SIGNATURE, "the test's copy of the tag");
     assert!(super::blazes_tag(TAG.as_bytes()));
@@ -125,7 +173,7 @@ fn the_tag_blaze_writes_is_the_tag_clean_wants() {
     assert!(!super::blazes_tag(b""));
 }
 
-/// No flag: the checkout's `.blaze/v2` goes, every source stays, the home is not touched; a
+/// No flag: the checkout's `.blaze` goes, every source stays, the home is not touched; a
 /// second clean has nothing to remove.
 #[test]
 fn clean_removes_exactly_the_checkouts_state() {
@@ -134,9 +182,9 @@ fn clean_removes_exactly_the_checkouts_state() {
     println!("blaze clean ws:\n{said}");
     expect_ok(result);
     let freed = "profile\n".len() + "0123456789".len() + "abc".len();
-    assert_eq!(said.as_str(), format!("removed ws/.blaze/v2: 3 files, {freed} bytes freed\n"));
-    assert!(!there(&io, "ws/.blaze/v2"));
-    for kept in ["ws/Cargo.toml", "ws/src/lib.rs", "ws/.blaze", "h/.blaze/v2/store/CACHEDIR.TAG", "h/.blaze/v2/toolchain/abc/lib.rlib"] {
+    assert_eq!(said.as_str(), format!("removed {}: 3 files, {freed} bytes freed\n", WS_BLAZE.as_str()));
+    assert!(!there(&io, WS_BLAZE.as_str()));
+    for kept in ["ws/Cargo.toml", "ws/src/lib.rs", H_STORE_TAG.as_str(), H_TOOLCHAIN_RLIB.as_str()] {
         assert!(there(&io, kept), "{kept} was removed");
     }
     let (again, said) = clean(&io, &["ws"]);
@@ -154,9 +202,16 @@ fn clean_store_removes_the_store_and_leaves_the_toolchain() {
     expect_ok(result);
     let checkout = "profile\n".len() + "0123456789".len() + "abc".len();
     let store = TAG.len() + "segment bytes".len() + "head".len();
-    assert_eq!(said.as_str(), format!("removed ws/.blaze/v2: 3 files, {checkout} bytes freed\nremoved /h/.blaze/v2/store: 3 files, {store} bytes freed\n"));
-    assert!(!there(&io, "h/.blaze/v2/store"));
-    for kept in ["h/.blaze/v2/toolchain/abc/lib.rlib", "h/.blaze/v2/sources/x.crate", "ws/src/lib.rs"] {
+    assert_eq!(
+        said.as_str(),
+        format!(
+            "removed {}: 3 files, {checkout} bytes freed\nremoved /h/{}: 3 files, {store} bytes freed\n",
+            WS_BLAZE.as_str(),
+            blaze_paths::home::STORE,
+        )
+    );
+    assert!(!there(&io, H_STORE.as_str()));
+    for kept in [H_TOOLCHAIN_RLIB.as_str(), H_SOURCES_CRATE.as_str(), "ws/src/lib.rs"] {
         assert!(there(&io, kept), "{kept} was removed");
     }
     let (again, said) = clean(&io, &["ws", "--store"]);
@@ -165,7 +220,7 @@ fn clean_store_removes_the_store_and_leaves_the_toolchain() {
     assert_eq!(said.as_str(), format!("{NOTHING}\n"));
 }
 
-/// A `.blaze/v2` holding a name blaze does not write is refused by that name, and nothing is
+/// A `.blaze` holding a name blaze does not write is refused by that name, and nothing is
 /// removed, not even the store asked for beside it.
 #[test]
 fn a_checkout_folder_not_blazes_is_refused_and_nothing_goes() {
@@ -173,7 +228,7 @@ fn a_checkout_folder_not_blazes_is_refused_and_nothing_goes() {
     {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let root = io.need_fs().expect("files").root();
-        root.publish(&cx, &Path::new("ws/.blaze/v2/notes.md").expect("a path"), Content::bytes(b"mine"), Durable::No).expect("write");
+        root.publish(&cx, &Path::new(WS_NOTES.as_str()).expect("a path"), Content::bytes(b"mine"), Durable::No).expect("write");
     }
     let (result, said) = clean(&io, &["ws", "--store"]);
     let refusal = match result {
@@ -181,16 +236,16 @@ fn a_checkout_folder_not_blazes_is_refused_and_nothing_goes() {
         other => panic!("not refused by name: {other:?}"),
     };
     let words = refusal.to_string();
-    println!("blaze clean ws --store, with ws/.blaze/v2/notes.md: {words}");
-    assert!(words.contains("the checkout's .blaze/v2/notes.md is not a name blaze writes under .blaze/v2"), "{words}");
+    println!("blaze clean ws --store, with {}: {words}", WS_NOTES.as_str());
+    assert!(words.contains("the checkout's .blaze/notes.md is not a name blaze writes under .blaze"), "{words}");
     assert!(words.contains("nothing was removed"), "{words}");
     assert_eq!(said, "");
-    for kept in ["ws/.blaze/v2/notes.md", "ws/.blaze/v2/profile.txt", "h/.blaze/v2/store/CACHEDIR.TAG"] {
+    for kept in [WS_NOTES.as_str(), WS_PROFILE.as_str(), H_STORE_TAG.as_str()] {
         assert!(there(&io, kept), "{kept} was removed");
     }
 }
 
-/// The home given as the checkout: its `.blaze/v2` holds the store and the shelf, never a
+/// The home given as the checkout: its `.blaze` holds the store and the shelf, never a
 /// checkout's names, so it is refused and nothing goes.
 #[test]
 fn the_home_as_a_checkout_is_refused() {
@@ -201,8 +256,8 @@ fn the_home_as_a_checkout_is_refused() {
         other => panic!("not refused by name: {other:?}"),
     };
     println!("blaze clean h: {refusal}");
-    assert!(there(&io, "h/.blaze/v2/store/CACHEDIR.TAG"));
-    assert!(there(&io, "h/.blaze/v2/toolchain/abc/lib.rlib"));
+    assert!(there(&io, H_STORE_TAG.as_str()));
+    assert!(there(&io, H_TOOLCHAIN_RLIB.as_str()));
 }
 
 /// A store folder without blaze's tag (none, or another tool's) is not blaze's store: refused,
@@ -210,9 +265,9 @@ fn the_home_as_a_checkout_is_refused() {
 #[test]
 fn a_store_without_blazes_tag_is_refused_and_nothing_goes() {
     for (tag, why) in [(None, "holds no CACHEDIR.TAG"), (Some("Signature: 8a477f597d28d172789f06886806bc55\n# another tool\n"), "holds a CACHEDIR.TAG that blaze did not write")] {
-        let mut files = vec![("ws/.blaze/v2/profile.txt", "profile\n"), ("h/.blaze/v2/store/seg-0000000000000001", "segment bytes")];
+        let mut files = vec![(WS_PROFILE.as_str(), "profile\n"), (H_STORE_SEG1.as_str(), "segment bytes")];
         if let Some(tag) = tag {
-            files.push(("h/.blaze/v2/store/CACHEDIR.TAG", tag));
+            files.push((H_STORE_TAG.as_str(), tag));
         }
         let io = world(&files);
         let (result, said) = clean(&io, &["ws", "--store"]);
@@ -222,10 +277,10 @@ fn a_store_without_blazes_tag_is_refused_and_nothing_goes() {
         };
         let words = refusal.to_string();
         println!("blaze clean ws --store, a store that {why}: {words}");
-        assert_eq!(words, format!("blaze clean --store: the home's .blaze/v2/store {why}, so it is not blaze's store; nothing was removed"));
+        assert_eq!(words, format!("blaze clean --store: the home's {} {why}, so it is not blaze's store; nothing was removed", blaze_paths::home::STORE));
         assert_eq!(said, "");
-        assert!(there(&io, "h/.blaze/v2/store/seg-0000000000000001"));
-        assert!(there(&io, "ws/.blaze/v2/profile.txt"));
+        assert!(there(&io, H_STORE_SEG1.as_str()));
+        assert!(there(&io, WS_PROFILE.as_str()));
     }
 }
 
@@ -254,18 +309,17 @@ fn clean_after_run_removes_the_starts_profile() {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let fs = io.need_fs().expect("files");
         let ws = fs.open_dir(&cx, &Path::new("ws").expect("a path")).expect("the checkout");
-        ws.make_dir(&cx, &Path::new(".blaze").expect("a path"), Durable::No).expect("a folder");
         ws.make_dir(&cx, &Path::new(super::CHECKOUT_STATE).expect("a path"), Durable::No).expect("a folder");
         ws.publish(&cx, &Path::new(crate::print::PROFILE).expect("a path"), Content::bytes(b"check profile\n"), Durable::No).expect("the check's profile");
         let phases = crate::phases::Phases::new(io.need_clock().expect("a clock"));
         crate::engine_start::write_start_profile(&cx, &ws, &phases, cx.frame()).expect("the start's profile");
     }
-    assert!(there(&io, "ws/.blaze/v2/start.txt"), "run's writer wrote no start.txt");
+    assert!(there(&io, WS_START.as_str()), "run's writer wrote no start.txt");
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, after a run:\n{said}");
     expect_ok(result);
-    assert!(said.starts_with("removed ws/.blaze/v2: 2 files, "), "{said}");
-    assert!(!there(&io, "ws/.blaze/v2"));
+    assert!(said.starts_with(&format!("removed {}: 2 files, ", WS_BLAZE.as_str())), "{said}");
+    assert!(!there(&io, WS_BLAZE.as_str()));
     assert!(there(&io, "ws/src/main.rs"));
 }
 
@@ -275,11 +329,11 @@ fn clean_after_run_removes_the_starts_profile() {
 #[test]
 fn a_home_with_no_store_is_nothing_to_remove() {
     for words in [&["ws"][..], &["ws", "--store"][..]] {
-        let io = world(&[("ws/src/lib.rs", "fn f() {}\n"), ("h/.blaze/v2/toolchain/abc/lib.rlib", "toolchain")]);
+        let io = world(&[("ws/src/lib.rs", "fn f() {}\n"), (H_TOOLCHAIN_RLIB.as_str(), "toolchain")]);
         let (result, said) = clean(&io, words);
         assert_eq!(expect_ok(result), bstd::entry::Status::OK, "{words:?}");
         assert_eq!(said.as_str(), format!("{NOTHING}\n"), "{words:?}");
-        assert!(there(&io, "h/.blaze/v2/toolchain/abc/lib.rlib"));
+        assert!(there(&io, H_TOOLCHAIN_RLIB.as_str()));
         let io = world(&[("ws/src/lib.rs", "fn f() {}\n")]);
         assert!(!there(&io, "h"), "the fixture has a home");
         let (result, said) = clean(&io, words);
@@ -292,16 +346,20 @@ fn a_home_with_no_store_is_nothing_to_remove() {
 /// checkout is still cleaned, and the root's files stay. (`--store` refuses it: the test above.)
 #[test]
 fn an_untagged_store_root_is_said_and_left_without_store() {
-    let io = world(&[("ws/.blaze/v2/profile.txt", "profile\n"), ("h/.blaze/v2/store/seg-0000000000000001", "segment bytes")]);
+    let io = world(&[(WS_PROFILE.as_str(), "profile\n"), (H_STORE_SEG1.as_str(), "segment bytes")]);
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, an untagged home store:\n{said}");
     expect_ok(result);
     assert_eq!(
-        said,
-        "removed ws/.blaze/v2: 1 file, 8 bytes freed\nthe home's .blaze/v2/store holds no CACHEDIR.TAG, so it is not shown to be blaze's store: no store in it was looked at or removed\n"
+        said.as_str(),
+        format!(
+            "removed {}: 1 file, 8 bytes freed\nthe home's {} holds no CACHEDIR.TAG, so it is not shown to be blaze's store: no store in it was looked at or removed\n",
+            WS_BLAZE.as_str(),
+            blaze_paths::home::STORE,
+        )
     );
-    assert!(there(&io, "h/.blaze/v2/store/seg-0000000000000001"));
-    assert!(!there(&io, "ws/.blaze/v2"));
+    assert!(there(&io, H_STORE_SEG1.as_str()));
+    assert!(!there(&io, WS_BLAZE.as_str()));
 }
 
 /// A checkout with no state at all, and no home store: nothing to remove, status 0.
@@ -320,38 +378,38 @@ fn nothing_there_is_nothing_to_remove() {
 fn clean_all_removes_store_and_derived_caches_and_keeps_toolchain_and_sources() {
     let io = world(&[
         ("ws/src/lib.rs", "fn f() {}\n"),
-        ("ws/.blaze/v2/profile.txt", "p"),
-        ("h/.blaze/v2/store/CACHEDIR.TAG", TAG),
+        (WS_PROFILE.as_str(), "p"),
+        (H_STORE_TAG.as_str(), TAG),
         (OWN_HEAD, "head"),
-        ("h/.blaze/v2/run/records/abc", "jit"),
-        ("h/.blaze/v2/proc-macro/expansions/e1", "exp"),
-        ("h/.blaze/v2/sdk-answers/s1", "sdk"),
-        ("h/.blaze/v2/roster/r1", "ros"),
-        ("h/.blaze/v2/native-work/n1", "nat"),
-        ("h/.blaze/v2/test/tmp/t1", "tmp"),
-        ("h/.blaze/v2/toolchain/abc/lib.rlib", "toolchain"),
-        ("h/.blaze/v2/sources/x.crate", "source"),
+        (H_RUN_RECORDS_ABC.as_str(), "jit"),
+        (H_PM_EXPANSIONS_E1.as_str(), "exp"),
+        (H_SDK_ANSWERS_S1.as_str(), "sdk"),
+        (H_ROSTER_R1.as_str(), "ros"),
+        (H_NATIVE_WORK_N1.as_str(), "nat"),
+        (H_TEST_TMP_T1.as_str(), "tmp"),
+        (H_TOOLCHAIN_RLIB.as_str(), "toolchain"),
+        (H_SOURCES_CRATE.as_str(), "source"),
     ]);
     let (result, said) = clean(&io, &["ws", "--all"]);
     expect_ok(result);
-    assert!(said.contains("removed /h/.blaze/v2/store:"), "{said}");
-    assert!(said.contains("removed /h/.blaze/v2/run/records:"), "{said}");
-    assert!(said.contains("removed /h/.blaze/v2/proc-macro/expansions:"), "{said}");
+    assert!(said.contains(&format!("removed /h/{}:", blaze_paths::home::STORE)), "{said}");
+    assert!(said.contains(&format!("removed /h/{}:", blaze_paths::home::RUN_RECORDS)), "{said}");
+    assert!(said.contains(&format!("removed /h/{}/expansions:", blaze_paths::home::PROC_MACRO)), "{said}");
     for gone in [
-        "ws/.blaze/v2",
-        "h/.blaze/v2/store",
-        "h/.blaze/v2/run/records",
-        "h/.blaze/v2/proc-macro/expansions",
-        "h/.blaze/v2/sdk-answers",
-        "h/.blaze/v2/native-work",
-        "h/.blaze/v2/test/tmp",
+        WS_BLAZE.as_str(),
+        H_STORE.as_str(),
+        H_RUN_RECORDS.as_str(),
+        H_PM_EXPANSIONS.as_str(),
+        H_SDK_ANSWERS.as_str(),
+        H_NATIVE_WORK.as_str(),
+        H_TEST_TMP.as_str(),
     ] {
         assert!(!there(&io, gone), "{gone} was not removed by --all");
     }
     for kept in [
-        "h/.blaze/v2/toolchain/abc/lib.rlib",
-        "h/.blaze/v2/sources/x.crate",
-        "h/.blaze/v2/roster/r1",
+        H_TOOLCHAIN_RLIB.as_str(),
+        H_SOURCES_CRATE.as_str(),
+        H_ROSTER_R1.as_str(),
         "ws/src/lib.rs",
     ] {
         assert!(there(&io, kept), "{kept} was removed by --all");
@@ -363,13 +421,13 @@ fn clean_all_removes_store_and_derived_caches_and_keeps_toolchain_and_sources() 
 /// refused by that name and nothing went (remove the variant and this test fails so).
 #[test]
 fn clean_after_a_watch_removes_its_cookies() {
-    let io = world(&[("ws/src/lib.rs", "fn f() {}\n"), ("ws/.blaze/v2/profile.txt", "p"), ("ws/.blaze/v2/fsevents/4242-1", "")]);
-    assert_eq!(super::CheckoutEntry::Cookies.path(), ".blaze/v2/fsevents", "blaze-core fsevents.rs `COOKIE_AREA` (private there) moved");
+    let io = world(&[("ws/src/lib.rs", "fn f() {}\n"), (WS_PROFILE.as_str(), "p"), (WS_FSEVENTS_COOKIE.as_str(), "")]);
+    assert_eq!(super::CheckoutEntry::Cookies.path(), blaze_paths::checkout::FSEVENTS, "blaze-core fsevents.rs `COOKIE_AREA` (private there) moved");
     let (result, said) = clean(&io, &["ws"]);
     println!("blaze clean ws, after a watch:\n{said}");
     expect_ok(result);
-    assert_eq!(said, "removed ws/.blaze/v2: 2 files, 1 bytes freed\n");
-    assert!(!there(&io, "ws/.blaze/v2"));
+    assert_eq!(said.as_str(), format!("removed {}: 2 files, 1 bytes freed\n", WS_BLAZE.as_str()));
+    assert!(!there(&io, WS_BLAZE.as_str()));
     assert!(there(&io, "ws/src/lib.rs"));
 }
 
@@ -383,9 +441,9 @@ fn clean_all_removes_only_the_tables_folders() {
     use crate::layout::{LAYOUT, Scope, kept_at_home, of};
     use core::fmt::Write as _;
     let alloc = blaze_own::testing::heap().alloc();
-    let planted = ["h/.blaze/v2/mine/notes", "h/.blaze/v2/run/other/x", "h/.blaze/v2/test/keep/x", "h/.blaze/v2/sdk-answers-old/x", "h/.blaze/notes.txt"];
+    let planted = ["h/.blaze/mine/notes", H_RUN_OTHER_X.as_str(), "h/.blaze/test/keep/x", "h/.blaze/sdk-answers-old/x", "h/.blaze/notes.txt"];
     let mut files = blaze_own::Vec::<(blaze_own::AString<'_>, &str), _>::new_in(alloc);
-    for (p, t) in [("ws/src/lib.rs", "fn f() {}\n"), ("h/.blaze/v2/store/CACHEDIR.TAG", TAG), (OWN_HEAD, "head")] {
+    for (p, t) in [("ws/src/lib.rs", "fn f() {}\n"), (H_STORE_TAG.as_str(), TAG), (OWN_HEAD, "head")] {
         let mut s = blaze_own::String::new_in(alloc);
         s.push_str(p);
         files.push((s, t));
@@ -420,7 +478,7 @@ fn clean_all_removes_only_the_tables_folders() {
     for path in planted {
         assert!(there(&io, path), "{path}, which no row names, was removed");
     }
-    assert!(!there(&io, "h/.blaze/v2/store"));
+    assert!(!there(&io, H_STORE.as_str()));
 }
 
 /// A row's folder that is a link (here `test/tmp`, pointing out of the home): `--all` refuses it
@@ -429,11 +487,11 @@ fn clean_all_removes_only_the_tables_folders() {
 #[test]
 fn clean_all_refuses_a_linked_folder_and_removes_nothing() {
     let io = world(&[
-        ("ws/.blaze/v2/profile.txt", "p"),
-        ("h/.blaze/v2/store/CACHEDIR.TAG", TAG),
+        (WS_PROFILE.as_str(), "p"),
+        (H_STORE_TAG.as_str(), TAG),
         (OWN_HEAD, "head"),
-        ("h/.blaze/v2/sdk-answers/s1", "sdk"),
-        ("h/.blaze/v2/run/records/abc", "jit"),
+        (H_SDK_ANSWERS_S1.as_str(), "sdk"),
+        (H_RUN_RECORDS_ABC.as_str(), "jit"),
         ("elsewhere/precious", "mine"),
     ]);
     let link = blaze_core::FileName::new(&format!("h/{}", crate::test_drive::TEMPS)).expect("a name");
@@ -447,7 +505,7 @@ fn clean_all_refuses_a_linked_folder_and_removes_nothing() {
     println!("blaze clean ws --all, test/tmp a link: {words}");
     assert!(words.contains(&format!("the home's {} is a link", crate::test_drive::TEMPS)), "{words}");
     assert_eq!(said, "", "something was said removed before the refusal");
-    for kept in ["ws/.blaze/v2/profile.txt", "h/.blaze/v2/store/CACHEDIR.TAG", OWN_HEAD, "h/.blaze/v2/sdk-answers/s1", "h/.blaze/v2/run/records/abc", "elsewhere/precious"] {
+    for kept in [WS_PROFILE.as_str(), H_STORE_TAG.as_str(), OWN_HEAD, H_SDK_ANSWERS_S1.as_str(), H_RUN_RECORDS_ABC.as_str(), "elsewhere/precious"] {
         assert!(there(&io, kept), "{kept} was removed although the clean was refused");
     }
 }
@@ -468,7 +526,7 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
         ("ws/src/lib.rs", "pub fn f() -> u8 { 1 }\n"),
         ("other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
         ("other/src/lib.rs", "pub fn g() -> u8 { 2 }\n"),
-        ("h/.blaze/v2/store/CACHEDIR.TAG", TAG),
+        (H_STORE_TAG.as_str(), TAG),
     ]);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
     let fs = io.need_fs().expect("fs");

@@ -12,7 +12,7 @@
 //! - Malformed contracts & malformed loop marks (Rule 3: never silently ignored)
 //! - `HeadRecord` (`K_FN`, version 42) encode/decode round-trip of `FnHead::cost`
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as `tests/front2_args_inline.rs`.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as `tests/front2_args_inline.rs`.
 
 #![feature(allocator_api)]
 
@@ -294,7 +294,7 @@ fn main() {}
 
 fn toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

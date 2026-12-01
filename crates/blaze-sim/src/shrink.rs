@@ -48,7 +48,10 @@ pub fn simpler(a: &[u64], b: &[u64]) -> bool {
 
 /// `values` with its trailing zeros cut.
 fn trimmed(values: &[u64]) -> &[u64] {
-    let kept = values.iter().rposition(|&value| value != 0).map_or(0, |last| last + 1);
+    let mut kept = values.len();
+    while kept > 0 && values[kept - 1] == 0 {
+        kept -= 1;
+    }
     &values[..kept]
 }
 
@@ -223,8 +226,8 @@ impl Shrinker {
 impl<A: Allocator + Clone> ShrinkerIn<A> {
     /// From the failing case's record (its values and spans), with a budget of runs, its
     /// buffers in `alloc`.
-    #[blaze::pure]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "Allocator::clone copies an allocator handle without side effects")]
+    #[blaze::nonblocking(trusted = "Allocator::clone copies an allocator handle without blocking")]
     pub fn new_in<B: Allocator>(record: &RecordIn<B>, runs: u32, alloc: A) -> ShrinkerIn<A> {
         let mut shrinker = ShrinkerIn {
             best: Vec::new_in(alloc.clone()),
@@ -408,16 +411,26 @@ impl<A: Allocator> ShrinkerIn<A> {
 
     /// Adds a fingerprint; false when it was there already.
     fn remember(&mut self, print: u128) -> bool {
-        match self.seen.binary_search(&print) {
-            Ok(_) => false,
-            Err(at) => {
-                self.seen.insert_shift(at, print);
-                true
+        let slice = self.seen.as_slice();
+        let mut lo = 0;
+        let mut hi = slice.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cur = slice[mid];
+            if cur < print {
+                lo = mid + 1;
+            } else if cur > print {
+                hi = mid;
+            } else {
+                return false;
             }
         }
+        self.seen.insert_shift(lo, print);
+        true
     }
 
     /// The record's spans as the best's, longest first, then by start.
+    #[blaze::pure(trusted = "slice::sort_unstable_by on Span with a pure comparator never blocks, suspends, or mutates ambient state")]
     fn take_spans<B: Allocator>(&mut self, record: &RecordIn<B>) {
         self.spans.clear();
         self.spans.extend_from_slice(&record.spans);
@@ -488,7 +501,14 @@ impl<A: Allocator> ShrinkerIn<A> {
             return Built::PassOver;
         }
         let end = (at + BLOCKS[size]).min(len);
-        if self.best[at..end].iter().all(|&value| value == 0) {
+        let mut all_zero = true;
+        for &value in &self.best[at..end] {
+            if value != 0 {
+                all_zero = false;
+                break;
+            }
+        }
+        if all_zero {
             self.move_on(Fate::Dropped);
             return Built::Moved;
         }

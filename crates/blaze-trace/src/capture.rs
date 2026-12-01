@@ -267,7 +267,7 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     fn exit(&self, span: &Id) {
         self.state.with(|state| {
             if let Some(at) = state.entered.iter().rposition(|it| *it == span.into_u64()) {
-                state.entered.remove(at);
+                state.entered.remove_shift(at);
             }
         });
     }

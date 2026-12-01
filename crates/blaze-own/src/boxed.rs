@@ -41,6 +41,7 @@ use crate::{
 /// `ptr` points to a live `T`. When `Layout::for_value` of it has a size, the block is one
 /// `alloc` returned for that layout; when the size is 0 nothing is allocated and `ptr` is
 /// dangling and aligned.
+#[blaze::holds]
 pub struct Box<T: ?Sized, A: Allocator> {
     ptr: NonNull<T>,
     alloc: A,
@@ -69,7 +70,7 @@ unsafe impl<T: ?Sized, A: StaticAllocator> PinSafePointer for Box<T, A> {}
 impl<T, A: Allocator> Box<T, A> {
     /// `value` in `alloc`; panics with the [`AllocFailure`] when there is no memory.
     #[inline]
-    pub fn new_in(value: T, alloc: A) -> Box<T, A> {
+    pub fn new_in(#[blaze::consumes] value: T, alloc: A) -> Box<T, A> {
         match Box::try_new_in(value, alloc) {
             Ok(b) => b,
             Err(refused) => fail(refused.why),
@@ -77,7 +78,7 @@ impl<T, A: Allocator> Box<T, A> {
     }
 
     /// `value` in `alloc`, or `value` back with the [`AllocFailure`].
-    pub fn try_new_in(value: T, alloc: A) -> Result<Box<T, A>, Refused<T>> {
+    pub fn try_new_in(#[blaze::consumes] value: T, alloc: A) -> Result<Box<T, A>, Refused<T>> {
         let layout = Layout::new::<T>();
         let ptr = if size_of::<T>() == 0 {
             NonNull::dangling()
@@ -98,7 +99,7 @@ impl<T, A: Allocator> Box<T, A> {
 
     /// `value` in `alloc`, pinned: it is never moved or its memory reused before it is dropped,
     /// which a `StaticAllocator` promises for its blocks.
-    pub fn pin_in(value: T, alloc: A) -> Pin<Box<T, A>>
+    pub fn pin_in(#[blaze::consumes] value: T, alloc: A) -> Pin<Box<T, A>>
     where
         A: StaticAllocator,
     {
@@ -106,7 +107,7 @@ impl<T, A: Allocator> Box<T, A> {
     }
 
     /// The value, moved out; the block is freed. The replacement for `*b`.
-    pub fn into_inner(b: Box<T, A>) -> T {
+    pub fn into_inner(#[blaze::consumes] b: Box<T, A>) -> T {
         let (ptr, alloc) = Box::into_non_null_with_allocator(b);
         // SAFETY: the box's live value, read out once; the box is gone.
         let value = unsafe { ptr::read(ptr.as_ptr()) };
@@ -128,7 +129,7 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     /// `ptr` points to a live `T` in a block `alloc` returned for `Layout::for_value` of it, or
     /// that layout has size 0 and `ptr` is dangling and aligned; nothing else owns the value.
     #[inline]
-    pub unsafe fn from_non_null_in(ptr: NonNull<T>, alloc: A) -> Box<T, A> {
+    pub unsafe fn from_non_null_in(#[blaze::consumes] ptr: NonNull<T>, alloc: A) -> Box<T, A> {
         Box { ptr, alloc, _owns: PhantomData }
     }
 
@@ -138,27 +139,27 @@ impl<T: ?Sized, A: Allocator> Box<T, A> {
     ///
     /// As [`Box::from_non_null_in`], and `raw` is not null.
     #[inline]
-    pub unsafe fn from_raw_in(raw: *mut T, alloc: A) -> Box<T, A> {
+    pub unsafe fn from_raw_in(#[blaze::consumes] raw: *mut T, alloc: A) -> Box<T, A> {
         // SAFETY: the caller promises `raw` is not null.
         let ptr = unsafe { NonNull::new_unchecked(raw) };
         Box { ptr, alloc, _owns: PhantomData }
     }
 
     /// The pointer and the allocator; nothing is dropped or freed.
-    pub fn into_non_null_with_allocator(b: Box<T, A>) -> (NonNull<T>, A) {
+    pub fn into_non_null_with_allocator(#[blaze::consumes] b: Box<T, A>) -> (NonNull<T>, A) {
         let b = ManuallyDrop::new(b);
         // SAFETY: `b` is never used or dropped again, so the allocator moves out once.
         let alloc = unsafe { ptr::read(&b.alloc) };
         (b.ptr, alloc)
     }
 
-    pub fn into_raw_with_allocator(b: Box<T, A>) -> (*mut T, A) {
+    pub fn into_raw_with_allocator(#[blaze::consumes] b: Box<T, A>) -> (*mut T, A) {
         let (ptr, alloc) = Box::into_non_null_with_allocator(b);
         (ptr.as_ptr(), alloc)
     }
 
     /// Pins it in place ([`Box::pin_in`]).
-    pub fn into_pin(b: Box<T, A>) -> Pin<Box<T, A>>
+    pub fn into_pin(#[blaze::consumes] b: Box<T, A>) -> Pin<Box<T, A>>
     where
         A: StaticAllocator,
     {
@@ -221,7 +222,7 @@ impl<T, A: Allocator> Box<[T], A> {
     }
 
     /// The values as a vector over the same block, its capacity their number.
-    pub fn into_vec(b: Box<[T], A>) -> Vec<T, A> {
+    pub fn into_vec(#[blaze::consumes] b: Box<[T], A>) -> Vec<T, A> {
         let (ptr, alloc) = Box::into_non_null_with_allocator(b);
         let len = ptr.len();
         // SAFETY: the block holds `len` values of `T` in the layout of `[T]` of that length,

@@ -2103,7 +2103,7 @@ pub fn make_item() {}
     }
 
     #[test]
-    #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
+    #[ignore = "needs installed pinned toolchain under $HOME/.blaze/toolchain"]
     fn blaze_engine_check_typechecks_and_borrowchecks_harness_and_pm_decls_with_real_toolchain() {
         let scratch = std::env::temp_dir().join(std::format!(
             "blaze-native-pm-harness-check-{}",
@@ -2114,12 +2114,12 @@ pub fn make_item() {}
         let home_dir = scratch.join("home");
         std::fs::create_dir_all(ws_dir.join("demo_pm/src")).expect("mkdir demo_pm");
         std::fs::create_dir_all(ws_dir.join("harness/src")).expect("mkdir harness");
-        std::fs::create_dir_all(home_dir.join(".blaze/v2")).expect("mkdir home");
+        std::fs::create_dir_all(home_dir.join(blaze_paths::home::ROOT)).expect("mkdir home");
 
         let io = bstd::test::native(&ws_dir).expect("native io");
         let real_home =
             std::env::var_os("HOME").expect("HOME must be set for installed pinned toolchain test");
-        let real_shelf = std::path::PathBuf::from(real_home).join(".blaze/v2/toolchain");
+        let real_shelf = std::path::PathBuf::from(real_home).join(blaze_paths::home::TOOLCHAIN);
         let tc_id = blaze_toolchain::PINNED;
         let tc_entry = real_shelf.join(std::format!("{tc_id}"));
         assert!(
@@ -2128,7 +2128,7 @@ pub fn make_item() {}
             tc_entry.display()
         );
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_shelf, home_dir.join(".blaze/v2/toolchain"))
+        std::os::unix::fs::symlink(&real_shelf, home_dir.join(blaze_paths::home::TOOLCHAIN))
             .expect("symlink toolchain");
 
         std::fs::write(

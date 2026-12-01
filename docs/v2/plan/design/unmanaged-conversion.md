@@ -343,7 +343,7 @@ same: 67% / 33%. Where the two differ:
      `into_boxed_slice()`, a `FrameBox<[T]>` that runs the destructors.
    - `arena.put(v)` never runs `v`'s drop; the driver writes it only where a box was already
      leaked (`Box::into_bump_ref`, e.g. `crates/blaze-cli/src/engine_native.rs:1006`, a
-     `StoredFiles`, and `crates/blaze-cli/src/wasm64_compile.rs:2860`). Owned boxes become
+     `StoredFiles`, and `crates/blaze-cli/src/native_module_compile.rs:2750`). Owned boxes become
      `FrameBox`, which drops.
    - A `FrameVec` does drop its elements (`crates/blaze-own/src/frame_vec.rs:767`).
 3. **Send/Sync.**

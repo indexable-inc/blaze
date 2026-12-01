@@ -290,46 +290,23 @@ impl ScriptRuntime {
     /// so confined native build scripts can invoke `$RUSTC` without ever touching host `rustc`
     /// (Rule 1 + Rule 9).
     pub(crate) fn stage_pinned_rustc_shim(&self, package: &str, script: &Script) -> Result<PathBuf, ScriptError> {
-        let failed = |why: String| ScriptError { package: package.to_owned(), why: ScriptWhy::Load(why) };
-        let io = |path: &Path, error: std::io::Error| failed(format!("{}: {error}", path.display()));
-        let shim_text = render_pinned_rustc_shim(script);
-        let shim_bytes = shim_text.as_bytes();
-        let hash = sha256_hex(shim_bytes);
-
         let dir = self.store.join("build-script");
-        fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-        let dir_owner = private_dir(package, &dir)?;
-        let dest = dir.join(format!("pinned-rustc-{hash}.sh"));
-
-        if let Ok(meta) = fs::metadata(&dest)
-            && meta.is_file()
-            && meta.uid() == dir_owner
-            && (meta.mode() & 0o022) == 0
-            && (meta.mode() & 0o111) == 0o111
-            && fs::read(&dest).ok().as_deref() == Some(shim_bytes)
-        {
-            return Ok(fs::canonicalize(&dest).unwrap_or(dest));
-        }
-
-        let seq = self.run_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".pinned-rustc-{hash}.{}-{seq}.tmp", std::process::id()));
-        let staged = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o755)
-                .open(&tmp)?;
-            file.write_all(shim_bytes)?;
-            drop(file);
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-            fs::rename(&tmp, &dest)?;
-            Ok(())
-        })();
-        if let Err(error) = staged {
-            let _ = fs::remove_file(&tmp);
-            return Err(io(&dest, error));
-        }
-        Ok(fs::canonicalize(&dest).unwrap_or(dest))
+        stage_pinned_rustc_shim_in(
+            &dir,
+            &script.host,
+            &script.target,
+            script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .map_err(|err| match err {
+            PinnedRustcStageError::OpenStore { dir, mode } => ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::OpenStore { dir, mode },
+            },
+            PinnedRustcStageError::Io { path, why } => ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::Load(format!("{}: {why}", path.display())),
+            },
+        })
     }
 
     /// Runs native build script `loaded` confined under `bstd::procs::hermetic` via
@@ -555,34 +532,7 @@ fn run_native_build_script(
         }
     }
     if needs_sh {
-        if Path::new("/bin/sh").exists() {
-            push_helper(&mut helper_paths, "/bin/sh".to_owned());
-            if let Ok(real_sh) = fs::canonicalize("/bin/sh")
-                && let Some(s) = real_sh.to_str()
-            {
-                push_helper(&mut helper_paths, s.to_owned());
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
-                if Path::new(shell).exists() {
-                    push_helper(&mut helper_paths, shell.to_owned());
-                }
-            }
-            if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
-                && selected.is_file()
-                && let Some(s) = selected.to_str()
-            {
-                push_helper(&mut helper_paths, s.to_owned());
-            }
-            if Path::new("/private/var/select").is_dir() {
-                let sel = "/private/var/select".to_owned();
-                if !canon_extra.contains(&sel) {
-                    canon_extra.push(sel);
-                }
-            }
-        }
+        append_posix_sh_confinement(&mut helper_paths, &mut canon_extra);
     }
     let helper_refs: Vec<&str> = helper_paths.iter().map(String::as_str).collect();
 
@@ -711,11 +661,11 @@ fn sh_single_quote(text: &str) -> String {
     out
 }
 
-/// Reconstructs deterministic `rustc --print=cfg` lines from `script.env`'s `CARGO_CFG_*`
-/// variables (or synthesizes minimal triple cfgs when `script.env` carries none).
-fn pinned_cfg_text(env: &[(String, String)], target: &str) -> String {
+/// Reconstructs deterministic `rustc --print=cfg` lines from `env`'s `CARGO_CFG_*`
+/// variables (or synthesizes minimal triple cfgs when `env` carries none).
+fn pinned_cfg_text(env: &[(&str, &str)], target: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
-    for (k, v) in env {
+    for &(k, v) in env {
         let Some(raw) = k.strip_prefix("CARGO_CFG_") else {
             continue;
         };
@@ -1116,28 +1066,145 @@ fi
 exit 0
 "#;
 
+/// Why staging the hermetic `pinned-rustc-<sha256>.sh` shim failed.
+pub(crate) enum PinnedRustcStageError {
+    /// The staging directory is writable by group or others (Rule 9 / Trust).
+    OpenStore { dir: PathBuf, mode: u32 },
+    /// An I/O error staging or canonicalizing the shim.
+    Io { path: PathBuf, why: String },
+}
+
+/// Monotonic sequence for atomic temporary files when staging `pinned-rustc-<sha256>.sh`.
+static SHIM_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stages a deterministic, zero-rustc hermetic `pinned-rustc-<sha256>.sh` shim under `dir`
+/// (mode `0o755`, content-addressed by the pinned toolchain answers) so confined native build
+/// scripts can invoke `$RUSTC` without ever touching host `rustc` (Rule 1 + Rule 9).
+pub(crate) fn stage_pinned_rustc_shim_in<'e>(
+    dir: &Path,
+    host: &str,
+    target: &str,
+    env: impl IntoIterator<Item = (&'e str, &'e str)>,
+) -> Result<PathBuf, PinnedRustcStageError> {
+    let io = |path: &Path, error: std::io::Error| PinnedRustcStageError::Io {
+        path: path.to_owned(),
+        why: error.to_string(),
+    };
+    let shim_text = render_pinned_rustc_shim_from(host, target, env);
+    let shim_bytes = shim_text.as_bytes();
+    let hash = sha256_hex(shim_bytes);
+
+    fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let dir_meta = fs::metadata(dir).map_err(|e| io(dir, e))?;
+    if dir_meta.mode() & 0o022 != 0 {
+        return Err(PinnedRustcStageError::OpenStore {
+            dir: dir.to_owned(),
+            mode: dir_meta.mode() & 0o7777,
+        });
+    }
+    let dir_owner = dir_meta.uid();
+    let dest = dir.join(format!("pinned-rustc-{hash}.sh"));
+
+    if let Ok(meta) = fs::metadata(&dest)
+        && meta.is_file()
+        && meta.uid() == dir_owner
+        && (meta.mode() & 0o022) == 0
+        && (meta.mode() & 0o111) == 0o111
+        && fs::read(&dest).ok().as_deref() == Some(shim_bytes)
+    {
+        return fs::canonicalize(&dest).map_err(|e| io(&dest, e));
+    }
+
+    let seq = SHIM_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".pinned-rustc-{hash}.{}-{seq}.tmp", std::process::id()));
+    let staged = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&tmp)?;
+        file.write_all(shim_bytes)?;
+        drop(file);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&tmp, &dest)?;
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(&dest, error));
+    }
+    fs::canonicalize(&dest).map_err(|e| io(&dest, e))
+}
+
+/// Appends the executable helper paths (and, on macOS, `/private/var/select` read folder)
+/// required by OS confinement (Seatbelt / Landlock) to run a `#!/bin/sh` script such as
+/// `pinned-rustc-<sha256>.sh`.
+pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: &mut Vec<String>) {
+    let push_unique = |list: &mut Vec<String>, path: String| {
+        if !list.iter().any(|existing| existing == &path) {
+            list.push(path);
+        }
+    };
+    if Path::new("/bin/sh").exists() {
+        push_unique(helpers, "/bin/sh".to_owned());
+        if let Ok(real_sh) = fs::canonicalize("/bin/sh")
+            && let Some(s) = real_sh.to_str()
+        {
+            push_unique(helpers, s.to_owned());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS `/bin/sh` reads `/private/var/select/sh` and execs the selected shell
+        // (`/bin/bash`, `/bin/dash`, or `/bin/zsh`) — matching `blaze-std` `process_tests.rs`.
+        for shell in ["/bin/bash", "/bin/dash", "/bin/zsh"] {
+            if Path::new(shell).exists() {
+                push_unique(helpers, shell.to_owned());
+            }
+        }
+        if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
+            && selected.is_file()
+            && let Some(s) = selected.to_str()
+        {
+            push_unique(helpers, s.to_owned());
+        }
+        if Path::new("/private/var/select").is_dir() {
+            push_unique(read_dirs, "/private/var/select".to_owned());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = read_dirs;
+    }
+}
+
 /// Renders the deterministic, zero-rustc POSIX `/bin/sh` shim answering `$RUSTC` probes from
-/// blaze's pinned toolchain facts (`blaze_build_script::probe`, `blaze_pins`, and `script.env`).
-fn render_pinned_rustc_shim(script: &Script) -> String {
+/// blaze's pinned toolchain facts (`blaze_build_script::probe`, `blaze_pins`, and `env`).
+fn render_pinned_rustc_shim_from<'e>(
+    host_given: &str,
+    target_given: &str,
+    env: impl IntoIterator<Item = (&'e str, &'e str)>,
+) -> String {
+    let env_pairs: Vec<(&'e str, &'e str)> = env.into_iter().collect();
     let host_fallback;
-    let host: &str = if !script.host.is_empty() {
-        script.host.as_str()
-    } else if let Some((_, v)) = script.env.iter().find(|(k, _)| k == "HOST") {
-        v.as_str()
+    let host: &str = if !host_given.is_empty() {
+        host_given
+    } else if let Some(&(_, v)) = env_pairs.iter().find(|&&(k, _)| k == "HOST") {
+        v
     } else {
         host_fallback = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
         host_fallback.as_str()
     };
-    let target: &str = if !script.target.is_empty() {
-        script.target.as_str()
-    } else if let Some((_, v)) = script.env.iter().find(|(k, _)| k == "TARGET") {
-        v.as_str()
+    let target: &str = if !target_given.is_empty() {
+        target_given
+    } else if let Some(&(_, v)) = env_pairs.iter().find(|&&(k, _)| k == "TARGET") {
+        v
     } else {
         host
     };
     let version_short = probe::version(false, host, Alloc::global());
     let version_verbose = probe::version(true, host, Alloc::global());
-    let cfg_text = pinned_cfg_text(&script.env, target);
+    let cfg_text = pinned_cfg_text(&env_pairs, target);
     let target_list_text = pinned_target_list_text(host, target);
 
     let mut out = String::with_capacity(
@@ -1222,7 +1289,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
 mod pinned_rustc_tests {
     use std::{
         fs,
-        os::unix::fs::PermissionsExt as _,
+        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
@@ -1409,5 +1476,122 @@ fi
             blaze_pins::RUSTC_V,
             ran.outputs.env
         );
+    }
+
+    #[test]
+    fn pinned_rustc_shim_runs_under_native_script_run_script() {
+        use blaze_build_script::{
+            Env,
+            toolchain::{CInputs, Shelf},
+        };
+        use blaze_own::{AString, AVec, String as OwnString, Vec as OwnVec};
+
+        use crate::native_script::{NativeScript, run_script};
+
+        let base = fresh_dir("native-script-rustc");
+        let store_bs = base.0.join("store/build-script");
+        let files_dir = store_bs.join("files");
+        let pkg_dir = base.0.join("pkg");
+        let out_dir = base.0.join("out");
+        let shelf_dir = base.0.join("shelf");
+        let sdk_dir = base.0.join("sdk");
+        for dir in [&files_dir, &pkg_dir, &out_dir, &shelf_dir, &sdk_dir] {
+            fs::create_dir_all(dir).expect("create test dir");
+        }
+        let canon = |p: &std::path::Path| fs::canonicalize(p).expect("canonicalize").to_str().expect("UTF-8").to_owned();
+        let files = canon(&files_dir);
+        let package = canon(&pkg_dir);
+        let out = canon(&out_dir);
+        let shelf = canon(&shelf_dir);
+        let sdk = canon(&sdk_dir);
+
+        let script_bin = base.0.join("script.bin");
+        let body = br#"#!/bin/sh
+set -eu
+case "$RUSTC" in
+    */pinned-rustc-*.sh) ;;
+    *) printf 'unexpected RUSTC=%s\n' "$RUSTC" >&2; exit 2 ;;
+esac
+v="$("$RUSTC" --version)"
+vv="$("$RUSTC" -vV)"
+cfg="$("$RUSTC" --print=cfg)"
+printf 'cargo::rustc-env=LIBC_RUSTC_V=%s\n' "$v"
+case "$vv" in
+    *"commit-hash: "*) printf 'cargo::rustc-cfg=has_vv\n' ;;
+esac
+case "$cfg" in
+    *'target_arch="aarch64"'*) printf 'cargo::rustc-cfg=has_cfg\n' ;;
+esac
+"#;
+        fs::write(&script_bin, body).expect("write script.bin");
+        fs::set_permissions(&script_bin, fs::Permissions::from_mode(0o755)).expect("chmod script.bin");
+        let program = canon(&script_bin);
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut vars: AVec<'_, (AString<'_>, AString<'_>)> = OwnVec::new_in(alloc);
+        for (k, v) in [
+            ("CARGO_CFG_TARGET_ARCH", "aarch64"),
+            ("CARGO_CFG_TARGET_OS", "macos"),
+            ("CARGO_MANIFEST_DIR", "/package"),
+            ("HOST", "aarch64-apple-darwin"),
+            ("OUT_DIR", "/target/debug/build/libc-0/out"),
+            ("RUSTC", "rustc"),
+            ("TARGET", "aarch64-apple-darwin"),
+        ] {
+            vars.push((OwnString::from_str_in(k, alloc), OwnString::from_str_in(v, alloc)));
+        }
+        vars.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        let env = Env { vars };
+        let c = CInputs {
+            shelf: Shelf { dir: &shelf, clang_major: "23" },
+            sysroot: &sdk,
+            out_dir: &out,
+            package: &package,
+            seen: blaze_expand::seen::SeenRoot::Package,
+            macos_min: "11.0",
+        };
+        let native = NativeScript {
+            key: ContentId([9; 32]),
+            program: &program,
+            c,
+            env: &env,
+            reads: &[],
+            shown: &[],
+            host_tools: &[],
+            facts: None,
+            jobs: None,
+            confined: None,
+            limits: LIMITS,
+            deadline: Duration::from_secs(30),
+            files: &files,
+        };
+        let ran = run_script(&native, alloc).expect("confined native_script::run_script must answer $RUSTC --version");
+        assert!(
+            ran.outputs.env.iter().any(|(k, v)| k.as_str() == "LIBC_RUSTC_V" && v.as_str() == blaze_pins::RUSTC_V),
+            "expected LIBC_RUSTC_V={}, got {:?}",
+            blaze_pins::RUSTC_V,
+            ran.outputs.env
+        );
+        assert!(
+            ran.outputs.cfgs.iter().any(|(k, _)| k.as_str() == "has_vv"),
+            "missing has_vv in {:?}",
+            ran.outputs.cfgs
+        );
+        assert!(
+            ran.outputs.cfgs.iter().any(|(k, _)| k.as_str() == "has_cfg"),
+            "missing has_cfg in {:?}",
+            ran.outputs.cfgs
+        );
+        let staged_shim = fs::read_dir(&store_bs)
+            .expect("read store/build-script")
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("pinned-rustc-") && n.ends_with(".sh"))
+            })
+            .expect("pinned-rustc-<sha256>.sh must be staged under <store>/build-script/");
+        assert_eq!(fs::metadata(staged_shim.path()).expect("shim meta").mode() & 0o777, 0o755);
     }
 }

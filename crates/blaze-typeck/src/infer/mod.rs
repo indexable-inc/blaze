@@ -2782,6 +2782,17 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let resolved = self.terms.cx.probe(self.bty(t));
         self.terms.cx.tys.record_defaults_tag(resolved)
     }
+
+    fn inherent_into<W: World>(
+        &mut self,
+        shape: crate::world::Shape,
+        name: Name,
+        reads: &mut Reads<'_, '_, W>,
+        out: &mut blaze_own::Vec<crate::world::AssocItem, blaze_own::Alloc<'_>>,
+    ) -> Result<(), Stop> {
+        out.extend_from_slice(self.facts.inherent(shape, name, reads)?);
+        Ok(())
+    }
 }
 
 fn mutability(m: crate::ids::Mutbl) -> blaze_ty::Mutability {

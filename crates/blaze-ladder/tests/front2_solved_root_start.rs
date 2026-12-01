@@ -22,7 +22,7 @@
 //! `linked_lang_start`, else `Entry2::Direct(rust_main)`), the first test fails with
 //! "SOLVED ROOT START: started as Some(Direct(..)) (the quiet Direct route)".
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (the third test), as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (the third test), as
 //! tests/front2_start_rule.rs. Run: `LANECHECK_WAIT=540 bash
 //! /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh blaze-ladder test '--test front2_solved_root_start'`
 //! prints "SOLVED ROOT START: front2: the program's start: a blaze-edition program exports no
@@ -123,7 +123,7 @@ fn a_rust_root_without_std_still_starts_at_main() {
 fn a_rust_root_with_std_starts_through_lang_start() {
     let text = "fn main() {}\n";
     let home = std::env::var("HOME").expect("HOME is set");
-    let place = format!("{home}/.blaze/v2/toolchain");
+    let place = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(place.clone())).unwrap_or_else(|e| panic!("the toolchain at {place}: {e}"));
     let files = [("/hello/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

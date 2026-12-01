@@ -27,6 +27,8 @@ blaze-leb128.workspace = true
 blaze-own.workspace = true
 # The rings (`blaze_trace::ring`, their one home): the emitter is their 64-byte width.
 blaze-trace.workspace = true
+# Journal socket folder name (`blaze_paths::home::names::JOURNAL`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
 # `check` and `control`: every machine's simulation and its planted-bug controls.

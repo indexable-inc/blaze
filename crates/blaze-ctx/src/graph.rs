@@ -1,10 +1,10 @@
 //! Typed repository concept graph and 1-hop neighbor expansion.
 //!
-//! Connects crates, design docs, and agent notes across five typed edge relations:
+//! Connects crates, design docs, and KB notes across five typed edge relations:
 //! - `designed_by`: `crate -> doc`
 //! - `implemented_in`: `doc -> crate`
 //! - `depends_on`: `crate -> crate`
-//! - `annoyances_for`: `note -> crate | doc`
+//! - `applies_to`: `note -> crate | doc`
 //! - `references_doc`: `doc -> doc`
 
 use blaze_own::{ABTreeMap, ABTreeSet, AString, AVec, Alloc, format_in};
@@ -20,8 +20,8 @@ pub enum EdgeKind {
     ImplementedIn,
     /// Crate depends on another workspace crate (`crate -> crate`).
     DependsOn,
-    /// Agent annoyance or howto applies to a crate or doc (`note -> crate | doc`).
-    AnnoyancesFor,
+    /// Fresh KB note applies to a crate or doc (`note -> crate | doc`).
+    AppliesTo,
     /// Document links to another document (`doc -> doc`).
     ReferencesDoc,
 }
@@ -33,7 +33,7 @@ impl EdgeKind {
             EdgeKind::DesignedBy => "designed_by",
             EdgeKind::ImplementedIn => "implemented_in",
             EdgeKind::DependsOn => "depends_on",
-            EdgeKind::AnnoyancesFor => "annoyances_for",
+            EdgeKind::AppliesTo => "applies_to",
             EdgeKind::ReferencesDoc => "references_doc",
         }
     }
@@ -44,7 +44,7 @@ impl EdgeKind {
             "designed_by" => Some(EdgeKind::DesignedBy),
             "implemented_in" => Some(EdgeKind::ImplementedIn),
             "depends_on" => Some(EdgeKind::DependsOn),
-            "annoyances_for" => Some(EdgeKind::AnnoyancesFor),
+            "applies_to" => Some(EdgeKind::AppliesTo),
             "references_doc" => Some(EdgeKind::ReferencesDoc),
             _ => None,
         }
@@ -54,7 +54,7 @@ impl EdgeKind {
     pub const fn expansion_weight(self) -> f64 {
         match self {
             EdgeKind::DesignedBy | EdgeKind::ImplementedIn => 0.65,
-            EdgeKind::AnnoyancesFor => 0.55,
+            EdgeKind::AppliesTo => 0.60,
             EdgeKind::ReferencesDoc => 0.45,
             EdgeKind::DependsOn => 0.35,
         }
@@ -160,14 +160,31 @@ pub(crate) fn build_edges<'a>(
         }
     }
 
-    // 3. AgentNote -> Crate | Doc (`annoyances_for`).
+    // 3. Fresh KB note -> Crate | Doc (`applies_to`).
+    //    Stale notes are excluded so they never pollute 1-hop graph expansion.
     for n in notes {
+        if !n.fresh {
+            continue;
+        }
         for tag in n.tags.as_slice() {
             let t = tag.as_str();
             if let Some(crate_id) = crate_ids.get(t) {
-                add(n.id.as_str(), crate_id.as_str(), EdgeKind::AnnoyancesFor);
+                add(n.id.as_str(), crate_id.as_str(), EdgeKind::AppliesTo);
             } else if let Some(doc_id) = doc_ids.get(t) {
-                add(n.id.as_str(), doc_id.as_str(), EdgeKind::AnnoyancesFor);
+                add(n.id.as_str(), doc_id.as_str(), EdgeKind::AppliesTo);
+            }
+        }
+        for path in n.paths.as_slice() {
+            let p = path.as_str();
+            if let Some(rest) = p.strip_prefix("crates/") {
+                let crate_name = rest.split('/').next().unwrap_or(rest);
+                if let Some(crate_id) = crate_ids.get(crate_name) {
+                    add(n.id.as_str(), crate_id.as_str(), EdgeKind::AppliesTo);
+                }
+            } else if p.starts_with("docs/")
+                && let Some(doc_id) = doc_ids.get(p)
+            {
+                add(n.id.as_str(), doc_id.as_str(), EdgeKind::AppliesTo);
             }
         }
     }
@@ -230,9 +247,9 @@ pub fn expand_1hop<'a>(
             consider(to, from, s, edge.kind, edge.kind.as_str());
         }
         if let Some(&s) = seed_scores.get(to) {
-            // Traverse incoming edges too (e.g. crate/doc seed pulls in `annoyances_for` notes and dependents).
+            // Traverse incoming edges too (e.g. crate/doc seed pulls in `applies_to` KB notes and dependents).
             let label = match edge.kind {
-                EdgeKind::AnnoyancesFor => "annoyance_of",
+                EdgeKind::AppliesTo => "kb_for",
                 EdgeKind::DependsOn => "depended_by",
                 EdgeKind::DesignedBy => "designs",
                 EdgeKind::ImplementedIn => "implemented_by",

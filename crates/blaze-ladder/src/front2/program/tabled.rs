@@ -306,7 +306,7 @@ mod tests {
     fn a_survey_files_an_item_with_no_row_path_and_goes_on() {
         const HELLO: &str = "fn main() {}\n";
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = crate::crates::Toolchain::open(&mut crate::crates::DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let files = [(String::from("/hello-world/src/main.rs"), String::from(HELLO))];
         let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

@@ -157,7 +157,7 @@ use blaze_answer::CellDigest;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, ABSENT, Key, Name, Tool};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Csr, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, BTreeMap, BTreeSet, Lists, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
@@ -430,11 +430,21 @@ pub struct Buffer<'a> {
     /// [`EngineError::Unplanned`]), in any order, a name any number of times: the merge sorts
     /// and dedups the phase's whole list.
     pub owed: SVec<'a, Name>,
+    /// Optional 128-bit Bloom masks for non-structural cell diffs (e.g. `ModNames`/`ModExports`
+    /// where only specific `(ns, ident)` bindings changed). When a moved cell appears here,
+    /// `Engine::merge` wakes ONLY readers whose `ModBloom` intersects the merged mask (plus
+    /// readers with no Bloom attached). Structural diffs omit the cell (or pass `u128::MAX`).
+    pub cell_masks: SVec<'a, (CellId, u128)>,
 }
 
 impl<'a> Buffer<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Buffer<'a> {
-        Buffer { done: Vec::new_in(alloc), made: Vec::new_in(alloc), owed: Vec::new_in(alloc) }
+        Buffer {
+            done: Vec::new_in(alloc),
+            made: Vec::new_in(alloc),
+            owed: Vec::new_in(alloc),
+            cell_masks: Vec::new_in(alloc),
+        }
     }
 
     /// `done` with how it stands, as its stage says: [`Stands::OwedNextRequest`] lists its name on
@@ -516,19 +526,19 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
 /// Flat Compressed Sparse Row reverse index of cell readers (`CellId -> sorted unique &[Name]`).
 ///
 /// Replaces `BTreeMap<CellId, BTreeSet<Name>>`: every cell key lives in one sorted `SVec<CellId>`
-/// and all reader names live contiguously in one zero-unsafe [`Csr<Name, SharedAlloc<'a>>`],
+/// and all reader names live contiguously in one [`Lists<Name, SharedAlloc<'a>>`],
 /// eliminating hundreds of thousands of per-cell `BTreeSet` heap allocations on cold builds while
 /// keeping `O(log C)` lookup (`get`, `range`) and two-buffer linear construction (`apply_edits`,
 /// `from_pairs`, `from_rows`).
 pub struct Readers<'a> {
     keys: SVec<'a, CellId>,
-    names: Csr<Name, SharedAlloc<'a>>,
+    names: Lists<Name, SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
 }
 
 impl<'a> Readers<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Readers<'a> {
-        Readers { keys: Vec::new_in(alloc), names: Csr::new_in(alloc), alloc }
+        Readers { keys: Vec::new_in(alloc), names: Lists::new_in(alloc), alloc }
     }
 
     #[inline]
@@ -543,23 +553,23 @@ impl<'a> Readers<'a> {
 
     #[inline]
     pub fn edges(&self) -> usize {
-        self.names.values_len()
+        self.names.items_len()
     }
 
     #[inline]
     pub fn get(&self, id: &CellId) -> Option<&[Name]> {
         let idx = self.keys.binary_search(id).ok()?;
-        self.names.row(idx)
+        self.names.get(idx)
     }
 
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&CellId, &[Name])> + '_ {
-        self.keys.iter().zip(self.names.rows())
+        self.keys.iter().zip(self.names.iter())
     }
 
     #[inline]
     pub fn values(&self) -> impl ExactSizeIterator<Item = &[Name]> + '_ {
-        self.names.rows()
+        self.names.iter()
     }
 
     pub fn range(&self, bounds: core::ops::RangeInclusive<CellId>) -> impl Iterator<Item = (&CellId, &[Name])> + '_ {
@@ -567,7 +577,7 @@ impl<'a> Readers<'a> {
         let end = self.keys.partition_point(|k| k <= bounds.end());
         let keys = self.keys.get(start..end).unwrap_or(&[]);
         keys.iter().enumerate().filter_map(move |(offset, k)| {
-            self.names.row(start.saturating_add(offset)).map(|row| (k, row))
+            self.names.get(start.saturating_add(offset)).map(|row| (k, row))
         })
     }
 
@@ -581,7 +591,7 @@ impl<'a> Readers<'a> {
         pairs.dedup();
         let distinct_cells = pairs.chunk_by(|a, b| a.0 == b.0).count();
         let mut keys = Vec::with_capacity_in(distinct_cells, alloc);
-        let mut names = Csr::with_capacity_in(distinct_cells, pairs.len(), alloc);
+        let mut names = Lists::with_capacity_in(distinct_cells, pairs.len(), alloc);
         for run in pairs.chunk_by(|a, b| a.0 == b.0) {
             if let Some(&(cell, _)) = run.first() {
                 keys.push(cell);
@@ -617,7 +627,7 @@ impl<'a> Readers<'a> {
     }
 
     /// Applies sorted membership `edits` (`true` = add, `false` = remove) to `self` in one linear
-    /// pass, allocating only two flat buffers (`keys` + `Csr`) and zero per-cell heap nodes.
+    /// pass, allocating only two flat buffers (`keys` + `Lists`) and zero per-cell heap nodes.
     pub fn apply_edits(&mut self, edits: &ReaderEdits<'_>) {
         if edits.is_empty() {
             return;
@@ -626,12 +636,12 @@ impl<'a> Readers<'a> {
         if self.is_empty() {
             // Single-pass cold construction: decode each compact edit edge once instead of three
             // times (count, `any`, `push_row`). On a cold build every edit is an addition, so
-            // pre-sizing `names`'s values to `edits.len()` avoids reallocating the 33-byte `Name`
+            // pre-sizing `names`'s items to `edits.len()` avoids reallocating the 33-byte `Name`
             // column.
             let total = edits.len();
             let est_cells = total.div_ceil(4);
             let mut keys = Vec::with_capacity_in(est_cells, alloc);
-            let mut names = Csr::with_capacity_in(est_cells, total, alloc);
+            let mut names = Lists::with_capacity_in(est_cells, total, alloc);
             let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
             for (id, delta) in edits.iter() {
                 scratch.clear();
@@ -661,9 +671,9 @@ impl<'a> Readers<'a> {
             }
         }
         let est_cells = self.keys.len().saturating_add(edit_cells);
-        let est_edges = self.names.values_len().saturating_add(added_edges);
+        let est_edges = self.names.items_len().saturating_add(added_edges);
         let mut new_keys = Vec::with_capacity_in(est_cells, alloc);
-        let mut new_names = Csr::with_capacity_in(est_cells, est_edges, alloc);
+        let mut new_names = Lists::with_capacity_in(est_cells, est_edges, alloc);
         let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
 
         let mut old_iter = self.iter().peekable();
@@ -793,7 +803,7 @@ pub struct Answer<'a> {
     pub rows: SMap<'a, Name, Row<'a>>,
     /// Each cell's digest and the request it last moved in.
     pub cells: CellTable<'a, (ContentId, Gen)>,
-    /// Each cell's readers, stored flat as sorted keys + [`Csr`] (zero per-cell B-tree nodes).
+    /// Each cell's readers, stored flat as sorted keys + [`Lists`] (zero per-cell B-tree nodes).
     pub readers: Readers<'a>,
     /// Optional 128-bit `ModBloom` filters attached to `(ModNames/ModExports cell, reader)` edges.
     pub reader_blooms: SMap<'a, (CellId, Name), crate::overlay::ModBloom>,
@@ -1430,6 +1440,12 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     /// [`Engine::readers_of`]. When `!has_prior_rows && !had_stale_cell`, every moved cell is
     /// already settled at `finish` with zero `Overlay::saw` or `owed_cells` churn.
     had_stale_cell: bool,
+    /// Stale readers intentionally skipped by Bloom-masked wake (`Buffer::cell_masks`), indexed
+    /// by reader so `take_row` clears them and `finish` settles a masked cell once every woken
+    /// stale reader has settled without underflowing `Overlay::unstale`.
+    bloom_skipped_by_reader: SMap<'a, Name, SVec<'a, CellId>>,
+    /// Count of still-untouched Bloom-skipped stale readers per moved cell.
+    bloom_skipped_count: SMap<'a, CellId, u32>,
 }
 
 impl<'a, S: Scope, L: LastAnswer> Engine<'a, S, L, Paired<'a>> {
@@ -1477,6 +1493,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             ready: false,
             has_prior_rows: had_serial,
             had_stale_cell: false,
+            bloom_skipped_by_reader: BTreeMap::new_in(alloc),
+            bloom_skipped_count: BTreeMap::new_in(alloc),
         };
         let owed_before: SVec<'a, Planned> = engine.view.owed_tasks();
         if !owed_before.is_empty() {
@@ -2357,10 +2375,26 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let mut done: SVec<'a,Done<'a>> = Vec::new_in(self.alloc);
         let mut made: SVec<'a,Made<'a>> = Vec::new_in(self.alloc);
         let mut owed: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut cell_masks: SVec<'a, (CellId, u128)> = Vec::new_in(self.alloc);
         for buffer in buffers.iter_mut() {
             done.append(&mut buffer.done);
             made.append(&mut buffer.made);
             owed.append(&mut buffer.owed);
+            cell_masks.append(&mut buffer.cell_masks);
+        }
+        if !cell_masks.is_empty() {
+            cell_masks.sort_unstable_by_key(|(id, _)| *id);
+            let mut write = 0usize;
+            for read in 0..cell_masks.len() {
+                let (id, bits) = cell_masks[read];
+                if write > 0 && cell_masks[write - 1].0 == id {
+                    cell_masks[write - 1].1 |= bits;
+                } else {
+                    cell_masks[write] = (id, bits);
+                    write += 1;
+                }
+            }
+            cell_masks.truncate(write);
         }
         done.sort_unstable_by_key(|d| d.name);
         made.sort_unstable_by_key(|m| m.planned.name);
@@ -2505,7 +2539,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.orphans.insert(name);
         }
         for (id, digest) in changes.iter() {
-            self.move_cell(*id, *digest, phase)?;
+            let mask = if cell_masks.is_empty() {
+                None
+            } else {
+                cell_masks.binary_search_by_key(id, |(c, _)| *c).ok().map(|at| cell_masks[at].1)
+            };
+            self.move_cell_masked(*id, *digest, mask, phase)?;
         }
         if !self.changed_inputs.is_empty() {
             for task in tasks.iter() {
@@ -2599,7 +2638,42 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         Ok(())
     }
 
+    fn clear_bloom_skipped_for_cell(&mut self, id: CellId) {
+        if self.bloom_skipped_count.remove(&id).is_none() {
+            return;
+        }
+        let mut empty_readers: SVec<'a, Name> = Vec::new_in(self.alloc);
+        for (&reader, cells) in self.bloom_skipped_by_reader.iter_mut() {
+            cells.retain(|&c| c != id);
+            if cells.is_empty() {
+                empty_readers.push(reader);
+            }
+        }
+        for reader in empty_readers.iter() {
+            self.bloom_skipped_by_reader.remove(reader);
+        }
+    }
+
+    fn clear_bloom_skipped_for_reader(&mut self, reader: Name) {
+        let Some(cells) = self.bloom_skipped_by_reader.remove(&reader) else {
+            return;
+        };
+        for &id in cells.iter() {
+            if let Some(count) = self.bloom_skipped_count.get_mut(&id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.bloom_skipped_count.remove(&id);
+                }
+            }
+        }
+    }
+
     fn readers_of(&mut self, id: CellId, moved_in: Option<Phase>) -> Result<(), EngineError> {
+        self.readers_of_masked(id, None, moved_in)
+    }
+
+    fn readers_of_masked(&mut self, id: CellId, mask: Option<u128>, moved_in: Option<Phase>) -> Result<(), EngineError> {
+        self.clear_bloom_skipped_for_cell(id);
         let mut readers = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
         self.readers_into(id, &mut readers)?;
         if !self.has_prior_rows && self.plant == Plant::None && readers.is_empty() {
@@ -2614,7 +2688,31 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         found.clear();
         let mut stale = 0u32;
         let mut after_merge = None;
+
+        // When a non-structural Bloom mask is supplied for `id`, filter candidate readers via
+        // `Overlay::wake_with_mask_from_readers` (which preserves `readers` order, wakes readers
+        // without a Bloom unconditionally, and applies `Plant::DropBloomBit`).
+        let effective_mask = mask.filter(|&bits| bits != u128::MAX);
+        let mut woken: SVec<'a, Name> = Vec::new_in(self.alloc);
+        if let Some(bits) = effective_mask {
+            self.view.wake_with_mask_from_readers(crate::overlay::CellDelta::masked(id, bits), &readers, &mut woken);
+        }
+        let mut woken_at = 0usize;
+        let mut skipped_stale = 0u32;
+        let alloc = self.alloc;
+
         for reader in readers.iter() {
+            let is_woken = match effective_mask {
+                Some(_) => {
+                    if woken.get(woken_at) == Some(reader) {
+                        woken_at += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => true,
+            };
             // A reader whose row saw today's digest of the cell is today's for it: the maker of
             // an inline record, or a reader merged in the same phase (invariant 4). A made row
             // is a candidate like any; the phase decides whether it is still needed (invariant 10).
@@ -2625,6 +2723,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 Some(true) => continue,
                 Some(false) => stale += 1,
                 None => {}
+            }
+            if !is_woken {
+                if saw == Some(false) {
+                    skipped_stale = skipped_stale.saturating_add(1);
+                    self.bloom_skipped_by_reader
+                        .entry(*reader)
+                        .or_insert_with(|| Vec::new_in(alloc))
+                        .push(id);
+                }
+                continue;
             }
             // The ready path's one check (ready.rs R1): a row merges once a request, so a reader
             // merged this request that saw another digest read the cell before it was final.
@@ -2642,10 +2750,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.found = found;
             return Err(EngineError::ReadAfterMerge { reader, read: id });
         }
+        if skipped_stale > 0 {
+            self.bloom_skipped_count.insert(id, skipped_stale);
+        }
         // The cell's stale count from this visit on (overlay.rs "Stale counts"): `finish` settles
-        // the cell when it is 0, asking no reader again. On a cold build (`!has_prior_rows`),
-        // only track cells that actually observed a stale reader so `Overlay::put_row` does not
-        // search a 200k-entry `stale` map on every read.
+        // the cell when it equals `bloom_skipped_count`, asking no reader again. On a cold build
+        // (`!has_prior_rows`), only track cells that actually observed a stale reader so
+        // `Overlay::put_row` does not search a 200k-entry `stale` map on every read.
         if stale > 0 {
             self.had_stale_cell = true;
             self.view.count_stale(id, stale);
@@ -2662,9 +2773,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// A cell's digest changed (or it went): recorded, owed, and its readers made candidates.
     fn move_cell(&mut self, id: CellId, digest: Option<ContentId>, phase: Option<Phase>) -> Result<(), EngineError> {
+        self.move_cell_masked(id, digest, None, phase)
+    }
+
+    /// Like [`Engine::move_cell`], with an optional 128-bit Bloom wake mask (`Buffer::cell_masks`).
+    fn move_cell_masked(&mut self, id: CellId, digest: Option<ContentId>, mask: Option<u128>, phase: Option<Phase>) -> Result<(), EngineError> {
         self.view.set_cell(id, digest);
         self.moved.insert(id, ());
-        self.readers_of(id, phase)
+        self.readers_of_masked(id, mask, phase)
     }
 
     /// Removes `name`'s row: its reads leave the reverse index and its cells move to absent. A
@@ -2675,6 +2791,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         stack.push(name);
         while let Some(name) = stack.pop() {
             let Some(row) = self.view.take_row(name)? else { continue };
+            self.clear_bloom_skipped_for_reader(name);
             self.view.set_findings(name, false);
             self.index.reserve(row.reads.len());
             for id in row.reads.iter() {
@@ -2770,6 +2887,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // Refused before anything is written: a list past the cap, or one holding a cell twice.
         let by_cell = by_cell(name, &done.reads, alloc)?;
         let mut old = self.view.take_row(name)?;
+        self.clear_bloom_skipped_for_reader(name);
         let old_reads = old.as_mut().map(|row| row.reads.as_mut_slice()).unwrap_or(&mut []);
         self.replace_reads(name, old_reads, &done.reads, &by_cell)?;
         // The defined cells: each that moved is recorded and its readers made candidates. The
@@ -2873,7 +2991,8 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let mut still_owed = 0u32;
             if self.had_stale_cell {
                 for id in self.moved.keys() {
-                    if self.view.stale_of(id).is_some_and(|count| count > 0) {
+                    let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                    if self.view.stale_of(id).is_some_and(|count| count > skipped) {
                         self.view.owe_cell(*id, self.serial);
                         still_owed = still_owed.saturating_add(1);
                     }
@@ -2890,16 +3009,15 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for id in self.moved.keys() {
                 self.view.owe_cell(*id, self.serial);
             }
-            // A cell is settled when every reader's row saw its digest: its stale count is 0. The
-            // count is exact (overlay.rs "Stale counts"): every owed cell was visited, by `new_in`
-            // (the last answer's owed cells) or by `move_cell` (this request's), a visit follows each
-            // change of the cell's digest, and every change of a reader's row since goes through
-            // `take_row` and `put_row`, which move the count; no reader is asked again here.
+            // A cell is settled when every woken stale reader's row saw its digest: its stale
+            // count equals `bloom_skipped_count[id]` (the exact count of still-untouched readers
+            // skipped by Bloom-masked wake).
             let owed = self.view.owed_cells();
             let mut settled: SVec<'a, CellId> = Vec::new_in(self.alloc);
             for id in owed.iter() {
+                let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
                 match self.view.stale_of(id) {
-                    Some(0) => settled.push(*id),
+                    Some(count) if count == skipped => settled.push(*id),
                     Some(_) => {}
                     None => return Err(EngineError::StaleCount { cell: *id }),
                 }
@@ -3159,5 +3277,112 @@ mod readers_csr_tests {
         assert!(inc_finished.answer.owed_cells.is_empty());
         assert_eq!(inc_finished.report.settle.owed, 1);
         assert_eq!(inc_finished.report.settle.settled, 1);
+    }
+
+    #[test]
+    fn buffer_cell_masks_wakes_only_intersecting_bloom_readers_and_settles_cleanly() {
+        let alloc = blaze_own::testing::heap().shared();
+        let tools = Tools([Tool(ContentId::of("bloom wake test tool", b"v1")); key::KINDS]);
+        let file = Name::new(Kind::FileItems, ContentId::of("bloom wake file", b"f0"));
+        let producer = Name::new(Kind::CrateScope, ContentId::of("bloom wake prod", b"p0"));
+        let hit_reader = Name::new(Kind::BodyCheck, ContentId::of("bloom wake hit", b"r1"));
+        let miss_reader = Name::new(Kind::BodyCheck, ContentId::of("bloom wake miss", b"r2"));
+        let key_moved_miss = Name::new(Kind::BodyCheck, ContentId::of("bloom wake key_miss", b"r3"));
+        let no_bloom_reader = Name::new(Kind::BodyCheck, ContentId::of("bloom wake none", b"r4"));
+        let mod_cell = Cell([0x22; 16]);
+        let mod_cell_id = CellId { of: producer, cell: mod_cell };
+        let d0 = ContentId::of("bloom wake digest", b"d0");
+        let d1 = ContentId::of("bloom wake digest", b"d1");
+        let d2 = ContentId::of("bloom wake digest", b"d2");
+
+        let plan_v1 = [
+            Planned { name: producer, phase: Phase::new(Stage::Names, 0), source: ContentId([1; 32]), file },
+            Planned { name: hit_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]), file },
+            Planned { name: miss_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([3; 32]), file },
+            Planned { name: key_moved_miss, phase: Phase::new(Stage::Bodies, 0), source: ContentId([4; 32]), file },
+            Planned { name: no_bloom_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([5; 32]), file },
+        ];
+        let files_v1 = [(file, &plan_v1[..])];
+        let mut e1 = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files_v1 }, Everything, Plant::None, alloc).expect("e1");
+        let mut buf = [Buffer::new_in(alloc)];
+        assert_eq!(e1.next_phase().expect("names"), Some(Phase::new(Stage::Names, 0)));
+        let tp = e1.tasks()[0];
+        let mut defs = Vec::new_in(alloc);
+        defs.push((mod_cell, d0));
+        buf[0].push(Done { name: producer, key: tp.key, out: d0, defines: defs, reads: Vec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
+        e1.merge(&mut buf).expect("merge names v1");
+
+        assert_eq!(e1.next_phase().expect("bodies"), Some(Phase::new(Stage::Bodies, 0)));
+        let body_tasks: SVec<'_, Task> = Vec::from_slice_in(e1.tasks(), alloc);
+        for task in body_tasks.iter() {
+            let mut reads = Vec::new_in(alloc);
+            reads.push((mod_cell_id, d0));
+            buf[0].push(Done { name: task.planned.name, key: task.key, out: d0, defines: Vec::new_in(alloc), reads, findings: 0, failed: false }, Stands::ByReads);
+        }
+        e1.merge(&mut buf).expect("merge bodies v1");
+        assert_eq!(e1.next_phase().expect("done v1"), None);
+        let mut fin1 = e1.finish().expect("finish v1");
+        // Attach reader blooms: hit_reader watches bit 1, miss_reader & key_moved_miss watch bit 2,
+        // no_bloom_reader has no bloom (wakes unconditionally).
+        fin1.answer.insert_reader_bloom(mod_cell_id, hit_reader, crate::overlay::ModBloom(1u128 << 1));
+        fin1.answer.insert_reader_bloom(mod_cell_id, miss_reader, crate::overlay::ModBloom(1u128 << 2));
+        fin1.answer.insert_reader_bloom(mod_cell_id, key_moved_miss, crate::overlay::ModBloom(1u128 << 2));
+
+        // Request 2: producer moves `mod_cell` with mask `1 << 1` (only bit 1 changed!), AND
+        // `key_moved_miss`'s own key moves (verifying `take_row` on a skipped reader never
+        // underflows `StaleCount`).
+        let plan_v2 = [
+            Planned { name: producer, phase: Phase::new(Stage::Names, 0), source: ContentId([11; 32]), file },
+            Planned { name: hit_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]), file },
+            Planned { name: miss_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([3; 32]), file },
+            Planned { name: key_moved_miss, phase: Phase::new(Stage::Bodies, 0), source: ContentId([44; 32]), file },
+            Planned { name: no_bloom_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([5; 32]), file },
+        ];
+        let files_v2 = [(file, &plan_v2[..])];
+        let mut e2 = Engine::new_in(tools, fin1.answer, &Edit { files: &files_v2 }, Everything, Plant::None, alloc).expect("e2");
+        assert_eq!(e2.next_phase().expect("names v2"), Some(Phase::new(Stage::Names, 0)));
+        let tp2 = e2.tasks()[0];
+        let mut defs2 = Vec::new_in(alloc);
+        defs2.push((mod_cell, d1));
+        buf[0].push(Done { name: producer, key: tp2.key, out: d1, defines: defs2, reads: Vec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
+        buf[0].cell_masks.push((mod_cell_id, 1u128 << 1));
+        e2.merge(&mut buf).expect("merge names v2");
+
+        assert_eq!(e2.next_phase().expect("bodies v2"), Some(Phase::new(Stage::Bodies, 0)));
+        let woken_v2: SVec<'_, Name> = Vec::from_iter_in(e2.tasks().iter().map(|t| t.planned.name), alloc);
+        assert!(woken_v2.contains(&hit_reader), "intersecting bloom reader must wake");
+        assert!(woken_v2.contains(&no_bloom_reader), "reader without bloom must wake");
+        assert!(woken_v2.contains(&key_moved_miss), "key-moved reader must run");
+        assert!(!woken_v2.contains(&miss_reader), "disjoint bloom reader must be skipped");
+        let tasks_v2: SVec<'_, Task> = Vec::from_slice_in(e2.tasks(), alloc);
+        for task in tasks_v2.iter() {
+            let mut reads = Vec::new_in(alloc);
+            reads.push((mod_cell_id, d1));
+            buf[0].push(Done { name: task.planned.name, key: task.key, out: d1, defines: Vec::new_in(alloc), reads, findings: 0, failed: false }, Stands::ByReads);
+        }
+        e2.merge(&mut buf).expect("merge bodies v2");
+        assert_eq!(e2.next_phase().expect("done v2"), None);
+        let fin2 = e2.finish().expect("finish v2 settles masked cell cleanly");
+        assert!(fin2.answer.owed_cells.is_empty(), "masked cell must settle with 0 owed cells");
+
+        // Request 3: unmasked structural edit wakes the previously skipped `miss_reader`!
+        let plan_v3 = [
+            Planned { name: producer, phase: Phase::new(Stage::Names, 0), source: ContentId([22; 32]), file },
+            Planned { name: hit_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]), file },
+            Planned { name: miss_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([3; 32]), file },
+            Planned { name: key_moved_miss, phase: Phase::new(Stage::Bodies, 0), source: ContentId([44; 32]), file },
+            Planned { name: no_bloom_reader, phase: Phase::new(Stage::Bodies, 0), source: ContentId([5; 32]), file },
+        ];
+        let files_v3 = [(file, &plan_v3[..])];
+        let mut e3 = Engine::new_in(tools, fin2.answer, &Edit { files: &files_v3 }, Everything, Plant::None, alloc).expect("e3");
+        assert_eq!(e3.next_phase().expect("names v3"), Some(Phase::new(Stage::Names, 0)));
+        let tp3 = e3.tasks()[0];
+        let mut defs3 = Vec::new_in(alloc);
+        defs3.push((mod_cell, d2));
+        buf[0].push(Done { name: producer, key: tp3.key, out: d2, defines: defs3, reads: Vec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
+        e3.merge(&mut buf).expect("merge names v3");
+        assert_eq!(e3.next_phase().expect("bodies v3"), Some(Phase::new(Stage::Bodies, 0)));
+        let woken_v3: SVec<'_, Name> = Vec::from_iter_in(e3.tasks().iter().map(|t| t.planned.name), alloc);
+        assert!(woken_v3.contains(&miss_reader), "unmasked structural diff must wake previously skipped reader");
     }
 }

@@ -37,7 +37,7 @@
 //! `missing_method: diagnostics [.. UnresolvedPath ..]`, `PROBE local_macro_param: ..`.
 //! Control: without the wiring's trim, `made::inner`, `outer` and `outer_const` say
 //! `diagnostics [.. UnresolvedPath ..]` (or `made::inner` is not found from the root).
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_selfpaths.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_selfpaths.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -124,7 +124,7 @@ const FREE: [(&[&str], Option<bool>, &str); 8] = [
 fn e0425_value_paths() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/vals/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

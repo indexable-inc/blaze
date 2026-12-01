@@ -73,7 +73,7 @@
 //! `bool: Clone, then impl bool, over that reader: texts opened <n> (crates <n>); impls filed from rows <n>, from header text <n>`
 //! `bool: Clone with the rows off: texts opened <n> (crates <n>); impls filed from header text <n>`
 //! `row misses: header unread <n>, trait unread <n>, self type other <n>, self path not plain <n>, trait path not plain <n>, trait not resolved <n>`
-//! It needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs.
+//! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs.
 
 #![feature(allocator_api)]
 
@@ -507,7 +507,7 @@ fn reader(keys: &'static [CrateItemKey], crate_names: &'static [&'static str], k
 #[test]
 fn records_answer_what_the_solved_names_answer() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

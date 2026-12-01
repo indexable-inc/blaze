@@ -1,7 +1,7 @@
 //! `dyn` and `Fn(A) -> B` in front2's type builder (front2/types.rs, dyn_ty.rs), and dyn
 //! compatibility handed to the checker (E0038 from `blaze_typeck::dyn_compat`). Each fn's head
 //! is made by the store; its first input is the type under test. Needs the installed toolchain
-//! under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -41,7 +41,7 @@ fn rpit() -> impl Two { loop {} }
 #[test]
 fn dyn_types_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/dyns/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
@@ -223,7 +223,7 @@ fn f(x: core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = u8> +
 #[test]
 fn typed_receivers_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/rcvs/src/main.rs".to_string(), RECEIVERS.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
@@ -1455,7 +1455,7 @@ pub extern \"C\" fn main() -> i32 {
             main_key = Some(checker_of(key));
         }));
         let main = main_key.expect("main fn");
-        let nr1 = NamesRecords { records: rec1, frame: &frame1, lang_crates: &lang_crates, body_sources: None };
+        let nr1 = NamesRecords { records: rec1, frame: &frame1, lang_crates: &lang_crates, body_sources: None, impl_shelf: None };
         let mut maker1 = Maker::new(nr1, Some(main), &builder, alloc);
         let (_, counts1) = walk_records(main, &StrictBodyIds, &mut store, &builder, &producer, &mut maker1, alloc)
             .unwrap_or_else(|e| panic!("first lazy walk refused: {e}"));
@@ -1465,7 +1465,7 @@ pub extern \"C\" fn main() -> i32 {
         let log2 = frame2.alloc(Log::new(&crate_names, alloc));
         let load2 = frame2.alloc(SingleCrate { names: names_bytes, items: items_bytes, text });
         let rec2 = frame2.alloc(Records::new(&keys_slice, load2, log2, &frame2, alloc));
-        let nr2 = NamesRecords { records: rec2, frame: &frame2, lang_crates: &lang_crates, body_sources: None };
+        let nr2 = NamesRecords { records: rec2, frame: &frame2, lang_crates: &lang_crates, body_sources: None, impl_shelf: None };
         let mut maker2 = Maker::new(nr2, Some(main), &builder, alloc);
         let (_, counts2) = walk_records(main, &StrictBodyIds, &mut store, &builder, &producer, &mut maker2, alloc)
             .unwrap_or_else(|e| panic!("second lazy walk refused: {e}"));
@@ -1590,7 +1590,7 @@ fn main() {
         use blaze_ladder::run::build_stubbed;
 
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone()))
             .unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let new = NewFront {

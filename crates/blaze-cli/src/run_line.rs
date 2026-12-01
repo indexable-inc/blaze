@@ -63,6 +63,12 @@ const LAUNCH_PKG_BYTES: usize = 128;
 const LAUNCH_CMD_BYTES: usize = 1024;
 /// Stack buffer for a persistent Cargo-style status line batch (`Checking`, or `Finished` + `Running`).
 const STATUS_BYTES: usize = 2048;
+/// Default interval between periodic plain-text `blaze build` progress lines off-TTY.
+const DEFAULT_PLAIN_BUILD_EVERY: Duration = Duration::from_secs(5);
+/// Minimum stage duration (ms) before emitting a plain-text `blaze build: finished <stage>` line.
+const SLOW_STAGE_MS: u64 = 2_000;
+/// Stack buffer for one zero-ANSI plain-text `blaze build` progress line.
+const PLAIN_BUILD_LINE_BYTES: usize = 256;
 
 /// Why the live line failed: said when the command ends (the run itself went on).
 #[derive(Debug)]
@@ -99,6 +105,7 @@ pub(crate) struct LineOpts {
     pub caps: Caps,
     pub terminal: Terminal,
     pub command: Command,
+    pub view: View,
 }
 
 impl LineOpts {
@@ -108,29 +115,29 @@ impl LineOpts {
     /// `env_var`, the first one read), never read as unset (rule 3).
     pub(crate) fn from_env(env: Option<&Env>, err: &Out, color: Choice, command: Command, view: View, status_every: bool) -> Result<LineOpts, crate::CliError> {
         // blaze-screen names the variables it reads as it reads them (`var` answers an
-        // `Option`), so a refused read is kept here and returned once the line is made.
-        let refused: core::cell::Cell<Option<crate::CliError>> = core::cell::Cell::new(None);
+        // `Option`), so the first refused variable name is kept here and re-queried once the line
+        // is made (`env_var` is pure over `env` and `name`).
+        let refused: core::cell::RefCell<Option<String>> = core::cell::RefCell::new(None);
         let var = |name: &str| -> Option<String> {
             match crate::env_var(env, name) {
                 Ok(value) => value.map(String::from),
-                // The first refusal is kept; a later one ends by name (`Ignore::AfterFirstRefusal`).
+                // The first refused name is kept; `env_var` is re-run on it below to return its
+                // exact `CliError`, while errors inside the `Fn` closure end by name.
                 Err(error) => {
-                    match refused.take() {
-                        None => refused.set(Some(error)),
-                        Some(first) => {
-                            bstd::error::ignored(error, Ignore::AfterFirstRefusal);
-                            refused.set(Some(first));
-                        }
+                    let mut slot = refused.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(String::from(name));
                     }
+                    bstd::error::ignored(error, Ignore::AfterFirstRefusal);
                     None
                 }
             }
         };
         let line = Self::new(&var, err, color, command, view, status_every);
-        match refused.into_inner() {
-            Some(error) => Err(error),
-            None => Ok(line),
+        if let Some(name) = refused.into_inner() {
+            let _ = crate::env_var(env, &name)?;
         }
+        Ok(line)
     }
 
     /// From the command's variables (`var`, read through `Env` by the caller), whether
@@ -151,7 +158,7 @@ impl LineOpts {
             ..Config::DEFAULT
         };
         let terminal = terminal::detect(&config, var, on_terminal, Some(cols));
-        LineOpts { live, caps: Caps { live, cols, rows, unicode: blaze_screen::unicode(var) }, terminal, command }
+        LineOpts { live, caps: Caps { live, cols, rows, unicode: blaze_screen::unicode(var) }, terminal, command, view }
     }
 }
 
@@ -576,6 +583,193 @@ impl Watch for ProgressSink<'_, '_> {
     }
 }
 
+/// Mutable state behind [`PlainBuildSink`]'s single lock: tracks active stage timing, periodic
+/// progress cadence, and the first write failure.
+struct PlainBuildState {
+    stage: Option<&'static str>,
+    stage_started_ms: u64,
+    last_emit_ms: Option<u64>,
+    failed: Option<RunLineError>,
+}
+
+/// Zero-ANSI, thread-safe periodic and slow-stage progress sink for non-TTY `blaze build`
+/// (piped/CI/agent stderr or explicit `--status-every`). Emits clean `blaze build:` lines every
+/// `every_ms` during active stages and `blaze build: finished <stage> in <X.Xs>` whenever a stage
+/// exceeds [`SLOW_STAGE_MS`], staying completely silent on fast builds.
+pub(crate) struct PlainBuildSink<'l, 'a> {
+    spawner: &'l CxSpawn,
+    err: &'a Out,
+    clock: &'a Clock,
+    began: Instant,
+    every_ms: u64,
+    state: Lock<PlainBuildState>,
+}
+
+const _: () = {
+    const fn assert_sync<T: Sync>() {}
+    assert_sync::<PlainBuildSink<'static, 'static>>();
+};
+
+impl<'l, 'a> PlainBuildSink<'l, 'a> {
+    fn new(spawner: &'l CxSpawn, err: &'a Out, clock: &'a Clock, every_ms: u64) -> Self {
+        Self {
+            spawner,
+            err,
+            clock,
+            began: clock.now(),
+            every_ms: every_ms.max(1),
+            state: Lock::new(
+                "run.line.plain_build",
+                PlainBuildState { stage: None, stage_started_ms: 0, last_emit_ms: None, failed: None },
+            ),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        let since = self.clock.now().since(self.began).unwrap_or(Duration::ZERO);
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn write_line(&self, failed: &mut Option<RunLineError>, args: fmt::Arguments<'_>) {
+        if failed.is_some() {
+            return;
+        }
+        let mut buf = LineBuf::<PLAIN_BUILD_LINE_BYTES>::new();
+        if fmt::write(&mut buf, args).is_err() || buf.write_str("\n").is_err() {
+            *failed = Some(RunLineError::Encode);
+            return;
+        }
+        let wcx = match self.spawner.cx(Duration::MAX, TICKER_SCRATCH) {
+            Ok(cx) => cx,
+            Err(why) => {
+                *failed = Some(RunLineError::Context(why));
+                return;
+            }
+        };
+        if let Err(why) = self.err.write_all(&wcx, buf.as_bytes()).and_then(|()| self.err.flush(&wcx)) {
+            *failed = Some(RunLineError::Out(why));
+        }
+    }
+
+    fn maybe_finish_stage(&self, state: &mut PlainBuildState, now_ms: u64) {
+        let Some(prev) = state.stage else {
+            return;
+        };
+        let stage_ms = now_ms.saturating_sub(state.stage_started_ms);
+        if stage_ms >= SLOW_STAGE_MS {
+            let tenths = stage_ms.saturating_add(50) / 100;
+            self.write_line(
+                &mut state.failed,
+                format_args!("blaze build: finished {prev} in {}.{}s", tenths / 10, tenths % 10),
+            );
+        }
+    }
+
+    fn transition_stage(&self, state: &mut PlainBuildState, next: &'static str, now_ms: u64) {
+        if state.stage == Some(next) {
+            return;
+        }
+        self.maybe_finish_stage(state, now_ms);
+        state.stage = Some(next);
+        state.stage_started_ms = now_ms;
+        state.last_emit_ms = Some(now_ms);
+    }
+
+    fn finish(&self) -> Result<(), RunLineError> {
+        let now_ms = self.now_ms();
+        let mut state = self.state.lock();
+        self.maybe_finish_stage(&mut state, now_ms);
+        state.stage = None;
+        state.failed.take().map_or(Ok(()), Err)
+    }
+}
+
+impl Watch for PlainBuildSink<'_, '_> {
+    fn see(&self, step: Step<'_>) {
+        let now_ms = self.now_ms();
+        let mut state = self.state.lock();
+        match step {
+            Step::Began(stage) => {
+                self.transition_stage(&mut state, stage.word(), now_ms);
+            }
+            Step::Activity(act) => {
+                self.transition_stage(&mut state, act.verb, now_ms);
+                let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
+                if since_emit >= self.every_ms {
+                    state.last_emit_ms = Some(now_ms);
+                    let elapsed_s = now_ms / 1_000;
+                    let workers = act.active.max(1);
+                    match act.progress {
+                        Some((done, total)) => self.write_line(
+                            &mut state.failed,
+                            format_args!("blaze build: {} {done}/{total} ({elapsed_s}s, {workers} workers)", act.verb),
+                        ),
+                        None => self.write_line(
+                            &mut state.failed,
+                            format_args!("blaze build: {} ({elapsed_s}s, {workers} workers)", act.verb),
+                        ),
+                    }
+                }
+            }
+            Step::Progress { stage, done, total, .. } => {
+                self.transition_stage(&mut state, stage, now_ms);
+                let since_emit = now_ms.saturating_sub(state.last_emit_ms.unwrap_or(state.stage_started_ms));
+                if since_emit >= self.every_ms {
+                    state.last_emit_ms = Some(now_ms);
+                    let elapsed_s = now_ms / 1_000;
+                    self.write_line(
+                        &mut state.failed,
+                        format_args!("blaze build: {stage} {done}/{total} ({elapsed_s}s, 1 workers)"),
+                    );
+                }
+            }
+            Step::Says => {
+                self.maybe_finish_stage(&mut state, now_ms);
+                state.stage = None;
+            }
+            Step::Target(_)
+            | Step::Placed { .. }
+            | Step::Resolving { .. }
+            | Step::Answered(_)
+            | Step::Started
+            | Step::Waits
+            | Step::Answers
+            | Step::ProgressCap(_) => {}
+        }
+    }
+
+    fn paths(&self) -> bool {
+        true
+    }
+}
+
+/// `blaze build` progress wrapper: uses the live inline TUI on interactive TTYs (`opts.live`),
+/// [`PlainBuildSink`] when `!opts.live && !quiet && matches!(opts.view, View::Person)` (so piped,
+/// CI, agent, and `--status-every` builds never go silent), and [`Unwatched`] otherwise.
+pub(crate) fn watched_build<R>(
+    cx: &Cx,
+    err: &Out,
+    clock: &Clock,
+    opts: LineOpts,
+    every: Option<Duration>,
+    quiet: bool,
+    work: impl FnOnce(&dyn Watch, &(dyn Watch + Sync)) -> R,
+) -> Result<R, RunLineError> {
+    if opts.live {
+        return watched(cx, err, clock, opts, work);
+    }
+    if !quiet && matches!(opts.view, View::Person) {
+        let spawner = cx.spawner();
+        let every_ms = u64::try_from(every.unwrap_or(DEFAULT_PLAIN_BUILD_EVERY).as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let sink = PlainBuildSink::new(&spawner, err, clock, every_ms);
+        let got = work(&sink, &sink);
+        return sink.finish().map(|()| got);
+    }
+    Ok(work(&Unwatched, &ProgressSink::NONE))
+}
+
 /// `work` run with the live inline TUI sink when `opts` says the error stream is a live terminal,
 /// else with [`Unwatched`]: the inline TUI is erased and its thread joined before this returns, on
 /// every path. `Err` only when the line itself failed (the work's value is then dropped: the
@@ -857,5 +1051,80 @@ mod tests {
             .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
             .expect("sim host");
         assert_eq!(stderr, "    Checking broken\n");
+    }
+
+    #[test]
+    fn plain_build_sink_emits_zero_ansi_periodic_and_slow_stage_lines_off_tty() {
+        let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(60), 1 << 20).expect("cx");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
+        let opts = LineOpts::new(&|_| None, &err, Choice::Auto, Command::Build, View::Person, false);
+        assert!(!opts.live);
+
+        let got = watched_build(&cx, &err, &clock, opts, Some(Duration::from_secs(5)), false, |watch, bg| {
+            assert!(bg.paths(), "PlainBuildSink must opt into progress events");
+            watch.see(Step::Began(blaze_screen::Stage::Checking));
+            clock.sleep(&cx, Duration::from_secs(3)).expect("sleep 3s");
+            let items = [blaze_screen::ActiveItemRef { label: "app", elapsed_ms: 0 }];
+            let groups = [blaze_screen::ActiveGroupRef {
+                kind: blaze_screen::WorkKind::Blaze,
+                items: &items,
+                extra: 0,
+            }];
+            bg.see(Step::Activity(blaze_screen::Activity {
+                verb: "compiling",
+                progress: Some((0, 100)),
+                active: 4,
+                hint: Some("lowering"),
+                groups: &groups,
+            }));
+            clock.sleep(&cx, Duration::from_secs(5)).expect("sleep 5s");
+            bg.see(Step::Activity(blaze_screen::Activity {
+                verb: "compiling",
+                progress: Some((40, 100)),
+                active: 4,
+                hint: Some("lowering"),
+                groups: &groups,
+            }));
+            clock.sleep(&cx, Duration::from_secs(3)).expect("sleep 3s");
+            watch.see(Step::Says);
+            99u32
+        })
+        .expect("watched_build ok");
+        assert_eq!(got, 99);
+
+        let stderr = io
+            .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
+            .expect("sim host");
+        assert!(!stderr.contains('\x1b'), "PlainBuildSink must emit zero ANSI escapes: {stderr:?}");
+        assert!(stderr.contains("blaze build: finished checking in 3.0s\n"), "missing checking finish: {stderr:?}");
+        assert!(
+            stderr.contains("blaze build: compiling 40/100 (8s, 4 workers)\n"),
+            "missing periodic compiling line: {stderr:?}"
+        );
+        assert!(stderr.contains("blaze build: finished compiling in 8.0s\n"), "missing compiling finish: {stderr:?}");
+
+        // Fast build, quiet, and machine views stay silent off-TTY.
+        for (view, quiet, sleep_ms) in [
+            (View::Person, false, 500u64),
+            (View::Person, true, 6_000u64),
+            (View::Json, false, 6_000u64),
+            (View::Agent, false, 6_000u64),
+        ] {
+            let quiet_io = Io::simulated(SimWorld::new(42, Limits::USUAL));
+            let qcx = quiet_io.cx(Duration::from_secs(60), 1 << 20).expect("cx");
+            let qerr = quiet_io.need_err().expect("err");
+            let qclock = quiet_io.need_clock().expect("clock");
+            let qopts = LineOpts::new(&|_| None, &qerr, Choice::Auto, Command::Build, view, false);
+            watched_build(&qcx, &qerr, &qclock, qopts, Some(Duration::from_secs(5)), quiet, |watch, _bg| {
+                watch.see(Step::Began(blaze_screen::Stage::Checking));
+                qclock.sleep(&qcx, Duration::from_millis(sleep_ms)).expect("sleep");
+                watch.see(Step::Says);
+            })
+            .expect("watched_build quiet ok");
+            let len = quiet_io.script(|host| host.err.len()).expect("sim host");
+            assert_eq!(len, 0, "expected 0 stderr bytes for view={view:?} quiet={quiet} sleep_ms={sleep_ms}");
+        }
     }
 }

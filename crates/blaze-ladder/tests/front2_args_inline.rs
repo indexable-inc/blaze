@@ -10,7 +10,7 @@
 //!   struct: a literal anywhere else (a), a binding of its type that is no parameter (b), a
 //!   parameter of it passed on whole (c), a body whose result is it.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_project.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_project.rs.
 
 #![feature(allocator_api)]
 
@@ -60,7 +60,7 @@ const RESULT: &str = "this body's result";
 
 fn toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

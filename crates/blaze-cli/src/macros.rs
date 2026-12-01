@@ -48,7 +48,7 @@ const RULE: &str = "macros.rs";
 /// units' source, so in the dependency graph's source and in each `MacroModule` part's: a part's
 /// key covers which modules exist, and a module the store lacks is a filed failure, asked again
 /// when the listing moves and never before.
-pub(crate) const MODULE_LISTING: &str = "v2/proc-macro/modules";
+pub(crate) const MODULE_LISTING: &str = "proc-macro/modules";
 
 /// One resolved proc-macro crate identity plus the frozen dependency-probe identity digest
 /// folded into it (when its host-unit closure runs dependency build scripts), so on-miss
@@ -392,7 +392,7 @@ pub(crate) fn run<'b>(
     let Some(home) = place.home else {
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under the home, and HOME is not set"));
     };
-    let modules = std::path::Path::new(home).join(".blaze/v2");
+    let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
     if crates.is_none() {
         let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
             let mut wants = blaze_own::Vec::with_capacity_in(1, held);

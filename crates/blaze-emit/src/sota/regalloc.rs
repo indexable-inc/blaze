@@ -6981,6 +6981,230 @@ mod tests {
     }
 
     #[test]
+    fn remat_global_indirect_callee_call_and_invoke() {
+        let alloc = test_alloc();
+
+        // 1. Cold `Op::CallIndirect` whose callee is an `Op::FuncAddr` defined in entry:
+        //    regalloc assigns `AllocLoc::RematGlobal`, and `isel` must rematerialize it into `X17`.
+        {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let cold_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+            let cold_ref = b.reference(RefKind::Func, 0);
+
+            let entry = b.create_block(BlockKind::Normal);
+            let cold_blk = b.create_block(BlockKind::Normal);
+            let ok_ret = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let flag = b.param(Ty::I64);
+            let c0 = b.iconst(Ty::I64, 0);
+            let cold_fn = b.func_addr(cold_ref);
+            let is_zero = b.icmp(IntCond::Eq, flag, c0);
+            b.br(Flags::NONE, is_zero, (cold_blk, &[]), (ok_ret, &[flag]));
+
+            b.begin(cold_blk);
+            b.call_indirect(Flags::NONE, cold_fn, cold_sig, &[flag]);
+            b.unreachable();
+
+            b.begin(ok_ret);
+            let r = b.param(Ty::I64);
+            b.ret(&[r]);
+
+            let func = b.finish_checked().expect("cold CallIndirect FuncAddr LIR builds");
+            let view = func.view();
+            let n_inst = view.len();
+            let mut skip: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            let mut tail: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            for _ in 0..n_inst {
+                skip.push(false);
+                tail.push(false);
+            }
+            let ra = allocate(&view, &skip, &tail, 32, crate::Os::MacOs, alloc)
+                .expect("regalloc succeeds for cold CallIndirect FuncAddr");
+            assert_eq!(
+                ra.loc_of[cold_fn.index()],
+                AllocLoc::RematGlobal(u32_of(cold_fn.index())),
+                "cold-only FuncAddr callee must be assigned AllocLoc::RematGlobal"
+            );
+
+            let emitted = super::super::isel::emit_sota_a64(
+                view,
+                &ExtFuncNames,
+                super::super::CallMode::DirectBl,
+                Machine::LSE,
+                true,
+                alloc,
+            )
+            .expect("emit_sota_a64 succeeds for cold CallIndirect with RematGlobal callee");
+            assert!(
+                emitted
+                    .relocs
+                    .iter()
+                    .any(|r| r.kind == blaze_tier::RelocKind::GotPage21),
+                "rematerialized indirect callee must emit GOT relocation into X17"
+            );
+        }
+
+        // 2. Cold `Op::InvokeIndirect` whose callee is an `Op::FuncAddr` defined in entry:
+        //    both normal (`unreachable`) and cleanup (`resume`) exits are cold, so `FuncAddr`
+        //    gets `AllocLoc::RematGlobal` and `isel` emits `adrp/ldr x17` + `blr x17` + unwind row.
+        {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let cold_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+            let cold_ref = b.reference(RefKind::Func, 0);
+
+            let entry = b.create_block(BlockKind::Normal);
+            let cold_blk = b.create_block(BlockKind::Normal);
+            let cold_normal = b.create_block(BlockKind::Normal);
+            let pad = b.create_block(BlockKind::Cleanup);
+            let ok_ret = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let flag = b.param(Ty::I64);
+            let c0 = b.iconst(Ty::I64, 0);
+            let cold_fn = b.func_addr(cold_ref);
+            let is_zero = b.icmp(IntCond::Eq, flag, c0);
+            b.br(Flags::NONE, is_zero, (cold_blk, &[]), (ok_ret, &[flag]));
+
+            b.begin(cold_blk);
+            b.invoke_indirect(Flags::NONE, cold_fn, cold_sig, &[flag], cold_normal, pad);
+
+            b.begin(cold_normal);
+            b.unreachable();
+
+            b.begin(pad);
+            let exc = b.param(Ty::PTR);
+            b.resume(exc);
+
+            b.begin(ok_ret);
+            let r = b.param(Ty::I64);
+            b.ret(&[r]);
+
+            let func = b.finish_checked().expect("cold InvokeIndirect FuncAddr LIR builds");
+            let view = func.view();
+            let n_inst = view.len();
+            let mut skip: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            let mut tail: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+            for _ in 0..n_inst {
+                skip.push(false);
+                tail.push(false);
+            }
+            let ra = allocate(&view, &skip, &tail, 32, crate::Os::MacOs, alloc)
+                .expect("regalloc succeeds for cold InvokeIndirect FuncAddr");
+            assert_eq!(
+                ra.loc_of[cold_fn.index()],
+                AllocLoc::RematGlobal(u32_of(cold_fn.index())),
+                "cold-only InvokeIndirect FuncAddr callee must be assigned AllocLoc::RematGlobal"
+            );
+
+            let emitted = super::super::isel::emit_sota_a64(
+                view,
+                &ExtFuncNames,
+                super::super::CallMode::DirectBl,
+                Machine::LSE,
+                true,
+                alloc,
+            )
+            .expect("emit_sota_a64 succeeds for cold InvokeIndirect with RematGlobal callee");
+            assert!(
+                emitted
+                    .relocs
+                    .iter()
+                    .any(|r| r.kind == blaze_tier::RelocKind::GotPage21),
+                "rematerialized InvokeIndirect callee must emit GOT relocation into X17"
+            );
+            assert!(
+                !emitted.unwind.is_empty(),
+                "cold InvokeIndirect must still emit unwind metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn remat_global_sret_and_dead_cmpxchg_ptr() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        let sret_param = Param { kind: blaze_lir::func::ParamKind::Sret, ..Param::of(Ty::PTR) };
+        let sret_sig = b.sig(Conv::C, Variadic::No, &[sret_param, Param::of(Ty::I64)], &[]);
+        let callee_ref = b.reference(RefKind::Func, 0);
+        let sret_ref = b.reference(RefKind::Func, 1);
+        let sret_data = b.data(&[0u8; 32], 8, &[]);
+        let cas_data = b.data(&[0u8; 8], 8, &[]);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let cold_blk = b.create_block(BlockKind::Normal);
+        let ok_ret = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let flag = b.param(Ty::I64);
+        let c0 = b.iconst(Ty::I64, 0);
+        let c1 = b.iconst(Ty::I64, 1);
+        let c2 = b.iconst(Ty::I64, 2);
+        let sret_buf = b.data_addr(sret_data);
+        let cas_buf = b.data_addr(cas_data);
+        let res = b.call(Flags::NONE, callee_ref, callee_sig, &[flag]);
+        let is_zero = b.icmp(IntCond::Eq, res, c0);
+        b.br(Flags::NONE, is_zero, (cold_blk, &[]), (ok_ret, &[res]));
+
+        b.begin(cold_blk);
+        let cas_flags = Flags::NONE
+            .with_ordering(blaze_lir::Ordering::SeqCst)
+            .with_failure(blaze_lir::Ordering::Relaxed);
+        let _ = b.cmpxchg(cas_flags, cas_buf, c1, c2, MemAttrs::aligned(3));
+        b.call(Flags::NONE, sret_ref, sret_sig, &[sret_buf, flag]);
+        b.unreachable();
+
+        b.begin(ok_ret);
+        let r = b.param(Ty::I64);
+        b.ret(&[r]);
+
+        let func = b.finish_checked().expect("cold sret + dead cmpxchg LIR builds");
+        let view = func.view();
+        let n_inst = view.len();
+        let mut skip: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+        let mut tail: Vec<bool, Alloc<'static>> = Vec::with_capacity_in(n_inst, alloc);
+        for _ in 0..n_inst {
+            skip.push(false);
+            tail.push(false);
+        }
+        let ra = allocate(&view, &skip, &tail, 32, crate::Os::MacOs, alloc)
+            .expect("regalloc succeeds for cold sret + dead cmpxchg");
+        assert_eq!(
+            ra.loc_of[sret_buf.index()],
+            AllocLoc::RematGlobal(u32_of(sret_buf.index())),
+            "cold-only sret DataAddr must be assigned AllocLoc::RematGlobal"
+        );
+        assert_eq!(
+            ra.loc_of[cas_buf.index()],
+            AllocLoc::RematGlobal(u32_of(cas_buf.index())),
+            "cold-only cmpxchg ptr DataAddr must be assigned AllocLoc::RematGlobal"
+        );
+        assert_eq!(ra.loc_of[c1.index()], AllocLoc::RematConst(1));
+        assert_eq!(ra.loc_of[c2.index()], AllocLoc::RematConst(2));
+
+        let emitted = super::super::isel::emit_sota_a64(
+            view,
+            &ExtFuncNames,
+            super::super::CallMode::DirectBl,
+            Machine::LSE,
+            true,
+            alloc,
+        )
+        .expect("emit_sota_a64 succeeds for RematGlobal sret + dead cmpxchg with RematConst args");
+        assert!(
+            emitted.relocs.iter().any(|r| r.target == blaze_code::record::OWN_RELRO),
+            "rematerialized cold sret and cmpxchg DataAddrs must emit OWN_RELRO relocations"
+        );
+    }
+
+    #[test]
     fn linear_scan_rpo_protects_call_crossing_loop_values() {
         let alloc = test_alloc();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);

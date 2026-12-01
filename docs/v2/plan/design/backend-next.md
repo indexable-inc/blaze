@@ -2,6 +2,9 @@
 status: plan
 summary: Code generation on the item layer (D97, amended by D98 and D100, built straight at the end state by D99; the fast tier as the real lowest tier by D195) and the one lowering (D119). One `Tier` seam with three tiers tested equal; the fast tier as a template composer with registers; the optimizing tier as LLVM over an offer set blaze chooses; heat by sampling; loops tier up above their frame; one typed body that the check, the evaluator and the builder all read. What is built, what is built but not wired, and what is not built.
 date: 2026-11-15
+phase: partial
+built: [crates/blaze-tier, crates/blaze-emit, crates/blaze-rung-tiers, crates/blaze-lir/src/eval.rs, crates/blaze-run/src/offer.rs, crates/blaze-launch-rt/src/sample.rs, crates/blaze-lir/src/loop_entry.rs, crates/blaze-code/src/unwind.rs, crates/blaze-body, crates/blaze-body-lower, crates/blaze-body-flow, crates/blaze-body-drops, crates/blaze-body-eval, crates/blaze-body-build]
+switches: [crates/blaze-build/src/walk.rs -> crates/blaze-body-build, crates/blaze-build/src/walk.rs -> crates/blaze-body-drops, crates/blaze-build/src/walk.rs -> crates/blaze-body-lower, crates/blaze-consteval/src/machine -> crates/blaze-body-eval, crates/blaze-flow-lower -> crates/blaze-body-flow, crates/blaze-flow-lower -> crates/blaze-body-lower]
 ---
 # Backend: code generation and the one lowering
 
@@ -25,9 +28,10 @@ date: 2026-11-15
   `crates/blaze-emit/src/sota/` ([sota-a64-architecture.md](sota-a64-architecture.md)).
 - Not built: compact unwind encodings (`crates/blaze-code/src/unwind.rs` writes DWARF from
   platform-neutral rows; a compact writer would make its word from the same rows).
-- The one lowering (D119): pieces P1 to P6 are built as crates (`blaze-body`, `blaze-body-lower`,
-  `blaze-body-flow`, `blaze-body-drops`, `blaze-body-eval`, `blaze-body-build`). P7, the switch,
-  is not done: blaze-flow-lower, blaze-build's walk and blaze-consteval's compiler still live.
+- The one lowering (D119): pieces P1 to P6 are built as crates (`crates/blaze-body`,
+  `crates/blaze-body-lower`, `crates/blaze-body-flow`, `crates/blaze-body-drops`,
+  `crates/blaze-body-eval`, `crates/blaze-body-build`). P7, the switch, is not done:
+  blaze-flow-lower, blaze-build's walk and blaze-consteval's compiler still live.
 
 ## End state: code generation on the item layer (D97, D98, D99, D100)
 

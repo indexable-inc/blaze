@@ -96,9 +96,9 @@ pub struct Row {
 }
 
 impl Row {
-    /// The path beneath the home's `.blaze/v2` (or the checkout's), as `clean` names a kept one.
+    /// The path beneath the home's `.blaze` (or the checkout's), as `clean` names a kept one.
     pub fn short(&self) -> &'static str {
-        self.path.strip_prefix(".blaze/v2/").unwrap_or(self.path)
+        self.path.strip_prefix(".blaze/").unwrap_or(self.path)
     }
 }
 
@@ -119,54 +119,59 @@ pub const CHECKOUT: Row = Row {
 /// The home's store root: `blaze clean --store`'s one folder (clean.rs `store`).
 pub const STORE: Row = home(crate::clean::HOME_STORE, "the store root: this blaze's store and other forms' (store/plain_place.rs)", true, Scope::Store);
 
+const RUNS_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("runs");
+const PM_MODULES_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::PROC_MACRO.join("modules");
+const PM_COMPILED_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::PROC_MACRO.join("compiled");
+const PM_EXPANSIONS_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::PROC_MACRO.join("expansions");
+const BS_COMPILED_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::BUILD_SCRIPT.join("compiled");
+const BS_RECORDS_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::BUILD_SCRIPT.join("records");
+const BS_FILES_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::BUILD_SCRIPT.join("files");
+const ROSTER_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("roster");
+const DAEMON_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("daemon");
+const SHARED_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("shared");
+const OWN_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("own");
+
 /// THE TABLE. A row's path is its writer's constant where the writer names it whole, else the
 /// writer's parts joined (the test below holds each equal to its writer's).
 pub const LAYOUT: [Row; 23] = [
     CHECKOUT,
-    Row {
-        place: Place::Checkout,
-        path: crate::sweep::HOME_IGNORE,
-        shape: Shape::File,
-        holds: "`*`, keeping blaze's folder out of the checkout's git status (print.rs `ensure_checkout_ignore`)",
-        rebuildable: true,
-        scope: Scope::Kept(Why::Ignore),
-    },
     STORE,
+    home(blaze_paths::home::BINS, "immutable CAS blaze binary snapshots with atomic current/previous symlinks (bin_shelf.rs)", true, Scope::Kept(Why::Bootstrap)),
     home(crate::toolchain::SHELF, "the toolchain shelf: the pinned std records and clang (toolchain.rs; blaze-proc-macro native_setting.rs `SHELF_DIR`)", true, Scope::Kept(Why::Fetched)),
     home(crate::fetch::SOURCES, "the locked dependency sources, one record a unit (fetch.rs)", true, Scope::Kept(Why::Fetched)),
     home(crate::remote_checkout::REMOTE_CHECKOUTS, "content-addressed remote GitHub checkouts, `<40-hex-sha>` (remote_checkout.rs)", true, Scope::Kept(Why::Fetched)),
     home(crate::sdk::ANSWERS, "xcrun's answers, one file a key (sdk.rs)", true, Scope::All),
     home(crate::run_parent::RECORDS, "the code records a run's launcher reads, and its native libraries (run_parent.rs `RecordsDir`)", true, Scope::All),
-    home(".blaze/v2/runs", "each run's telemetry and its viewer's files (own_process.rs, blaze-launch-rt viewer.rs)", false, Scope::Kept(Why::History)),
+    home(RUNS_PATH.as_str(), "each run's telemetry and its viewer's files (own_process.rs, blaze-launch-rt viewer.rs)", false, Scope::Kept(Why::History)),
     home(crate::test_drive::TEMPS, "each `blaze test` command's test folders, `<pid>-<ns>/<suite>`, which it leaves behind (layout.rs)", true, Scope::All),
     home(blaze_proc_macro::native_setting::NATIVE_WORK_DIR, "native unit runs' work folders, `<command>/{pkg,out,deps}/<key>`, never removed by a run (layout.rs)", true, Scope::All),
-    home(".blaze/v2/proc-macro/modules", "proc macros' native shared-library modules (macros.rs `MODULE_LISTING`)", false, Scope::Kept(Why::Bootstrap)),
-    home(".blaze/v2/proc-macro/compiled", "compiled proc-macro module artifacts (blaze-proc-macro module.rs `COMPILED_DIR`)", true, Scope::All),
-    home(".blaze/v2/proc-macro/expansions", "proc-macro expansion records (proc_runner.rs `EXPANSIONS`)", true, Scope::All),
-    home(".blaze/v2/build-script/modules", "build scripts' native host binaries (scripts.rs `MODULE_LISTING`)", false, Scope::Kept(Why::Bootstrap)),
-    home(".blaze/v2/build-script/compiled", "compiled build-script module artifacts (blaze-proc-macro script.rs)", true, Scope::All),
-    home(".blaze/v2/build-script/records", "build-script run records (blaze-proc-macro record.rs)", true, Scope::All),
-    home(".blaze/v2/build-script/files", "build scripts' output files (blaze-build-script outputs.rs `FILE_AREA`)", true, Scope::All),
-    home(".blaze/v2/roster", "the binaries that ran in the store's window (roster.rs)", false, Scope::Kept(Why::Collector)),
+    home(PM_MODULES_PATH.as_str(), "proc macros' native shared-library modules (macros.rs `MODULE_LISTING`)", false, Scope::Kept(Why::Bootstrap)),
+    home(PM_COMPILED_PATH.as_str(), "compiled proc-macro module artifacts (blaze-proc-macro module.rs `COMPILED_DIR`)", true, Scope::All),
+    home(PM_EXPANSIONS_PATH.as_str(), "proc-macro expansion records (proc_runner.rs `EXPANSIONS`)", true, Scope::All),
+    home(blaze_paths::home::BUILD_SCRIPT_MODULES, "build scripts' native host binaries (scripts.rs `MODULE_LISTING`)", false, Scope::Kept(Why::Bootstrap)),
+    home(BS_COMPILED_PATH.as_str(), "compiled build-script module artifacts (blaze-proc-macro script.rs)", true, Scope::All),
+    home(BS_RECORDS_PATH.as_str(), "build-script run records (blaze-proc-macro record.rs)", true, Scope::All),
+    home(BS_FILES_PATH.as_str(), "build scripts' output files (blaze-build-script outputs.rs `FILE_AREA`)", true, Scope::All),
+    home(ROSTER_PATH.as_str(), "the binaries that ran in the store's window (roster.rs)", false, Scope::Kept(Why::Collector)),
     home(
-        ".blaze/v2/journal",
+        blaze_paths::home::JOURNAL,
         "the journal helpers' sockets, `<16 hex>.sock`, in a folder made the user's alone (mode 0700; blaze-watch helper.rs `SOCKET_FOLDER`)",
         true,
         Scope::Kept(Why::LiveHelper),
     ),
     home(
-        ".blaze/v2/daemon",
+        DAEMON_PATH.as_str(),
         "an old home's resident daemon sockets (retired; removed by `blaze clean --all`)",
         true,
         Scope::All,
     ),
-    home(".blaze/v2/shared", "an old home's store (store.rs `OLD_HOME`): reported, never read", true, Scope::All),
-    home(".blaze/v2/own", "an old home's store (store.rs `OLD_HOME`): reported, never read", true, Scope::All),
+    home(SHARED_PATH.as_str(), "an old home's store (store.rs `OLD_HOME`): reported, never read", true, Scope::All),
+    home(OWN_PATH.as_str(), "an old home's store (store.rs `OLD_HOME`): reported, never read", true, Scope::All),
 ];
 
 // The table's promises, checked when it compiles (rule 76): `--all` removes only rebuildable
 // home folders; [`CHECKOUT`] and [`STORE`] are the one row of their scope; every path is
-// beneath blaze's folder.
+// `.blaze` or beneath `.blaze/`.
 const _: () = {
     let (mut checkouts, mut stores, mut i) = (0, 0, 0);
     while i < LAYOUT.len() {
@@ -181,7 +186,9 @@ const _: () = {
             stores += 1;
         }
         let path = row.path.as_bytes();
-        assert!(path.len() > 7 && path[0] == b'.' && path[1] == b'b' && path[6] == b'/', "a row's path is beneath `.blaze/`");
+        let is_root = path.len() == 6 && path[0] == b'.' && path[1] == b'b' && path[2] == b'l' && path[3] == b'a' && path[4] == b'z' && path[5] == b'e';
+        let under_root = path.len() > 7 && path[0] == b'.' && path[1] == b'b' && path[6] == b'/';
+        assert!(is_root || under_root, "a row's path is `.blaze` or beneath `.blaze/`");
         i += 1;
     }
     assert!(checkouts == 1 && stores == 1, "one row of the checkout's scope, one of the store's");
@@ -247,9 +254,8 @@ mod tests {
         }
         let clang = row_of(Place::Home, blaze_proc_macro::native_setting::SHELF_DIR).expect("the shelf's clang");
         assert_eq!(clang.path, crate::toolchain::SHELF, "the clang shelf is not beneath the toolchain shelf");
-        for path in [crate::clean::CHECKOUT_STATE, crate::sweep::HOME_IGNORE] {
-            assert_eq!(row_of(Place::Checkout, path).map(|row| row.path), Some(path), "the checkout's {path} is written and in no row");
-        }
+        assert_eq!(row_of(Place::Checkout, crate::clean::CHECKOUT_STATE).map(|row| row.path), Some(crate::clean::CHECKOUT_STATE));
+        assert_eq!(row_of(Place::Checkout, crate::sweep::HOME_IGNORE).map(|row| row.scope), Some(Scope::Checkout));
         for entry in crate::clean::CheckoutEntry::ALL {
             assert_eq!(row_of(Place::Checkout, entry.path()).map(|row| row.scope), Some(Scope::Checkout), "{entry:?} is not beneath the checkout's state");
         }
@@ -268,20 +274,22 @@ mod tests {
         }
     }
 
-    /// A home written by a previous layout (with or without `.blaze/v2/daemon`) still has every
-    /// pre-existing row accounted for, and `.blaze/v2/daemon` is cleaned by `--all`.
+    /// A home written by a previous layout (with or without `.blaze/daemon`) still has every
+    /// pre-existing row accounted for, and `.blaze/daemon` is cleaned by `--all`.
     #[test]
     fn previous_layout_without_daemon_folder_is_handled() {
         let blaze = crate::store::HOME_FOLDER;
-        let daemon = row_of(Place::Home, &std::format!("{blaze}/v2/daemon/0123456789abcdef.sock")).expect("the retired daemon's socket row");
+        let daemon = row_of(Place::Home, &std::format!("{blaze}/daemon/0123456789abcdef.sock")).expect("the retired daemon's socket row");
         assert_eq!(daemon.scope, Scope::All);
+        let journal_sock = std::format!("{}/0123456789abcdef.sock", blaze_paths::home::JOURNAL);
         for prev in [
-            ".blaze/v2/journal/0123456789abcdef.sock",
-            ".blaze/v2/shared",
-            ".blaze/v2/own",
-            ".blaze/v2/roster",
+            journal_sock.as_str(),
+            SHARED_PATH.as_str(),
+            OWN_PATH.as_str(),
+            ROSTER_PATH.as_str(),
+            blaze_paths::home::BINS,
         ] {
-            assert!(row_of(Place::Home, prev).is_some(), "previous layout path {prev} must stay recognized");
+            assert!(row_of(Place::Home, prev).is_some(), "layout path {prev} must stay recognized");
         }
     }
 }

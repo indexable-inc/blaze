@@ -1678,7 +1678,7 @@ impl<'f> Sources<'f> {
             if files.contains_key(slot) && row.flags & (ABSENT | BOTH | AT_MOD_RS) != 0 {
                 return Err(print::placement_unobserved(slot));
             }
-            if row.flags & (ABSENT | BOTH) != 0 {
+            if row.flags & (ABSENT | BOTH | crate::sweep::ROOT_MARKS) != 0 {
                 continue;
             }
             let physical = (row.flags & AT_MOD_RS != 0).then(|| crate::sweep::real_path(slot, row.flags, self.frame));
@@ -2113,7 +2113,7 @@ impl print::RenderOutput for Capture<'_, '_, '_, '_> {
 type Texts<'f> = blaze_own::BTreeMap<&'f str, Option<ContentId>, &'f Frame>;
 
 fn texts_of<'f>(rows: &crate::sweep::Rows<'_>, frame: &'f Frame) -> Result<Texts<'f>, CliError> {
-    use crate::sweep::{ABSENT, BOTH, LeafKind};
+    use crate::sweep::{ABSENT, BOTH, LeafKind, ROOT_MARKS};
     let mut texts: Texts<'f> = blaze_own::BTreeMap::new_in(frame);
     let mut seen = blaze_own::BTreeSet::new_in(frame);
     for row in rows.rows.iter().rev() {
@@ -2128,7 +2128,7 @@ fn texts_of<'f>(rows: &crate::sweep::Rows<'_>, frame: &'f Frame) -> Result<Texts
         if seen.len() > MOST_BLOCKS {
             return Err(CliError::Text { what: "too many file slots for the rendered answer's text digests" });
         }
-        if row.flags & (ABSENT | BOTH) != 0 {
+        if row.flags & (ABSENT | BOTH | ROOT_MARKS) != 0 {
             continue;
         }
         let physical = crate::sweep::real_path(slot, row.flags, frame);
@@ -2449,7 +2449,7 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
                 *at = ids.len();
                 for &(id, _) in ids_of(self.ids, row) {
                     let (full, _) = id.parts();
-                    let shortest = crate::fix::Id::of_parts(full, crate::fix::SHORT as u8).ok_or(CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
+                    let shortest = crate::fix::Id::of_parts(full, crate::fix::SHORT as u8).ok_or_else(|| CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
                     ids.push(stand_in(shortest));
                 }
             }
@@ -2546,7 +2546,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
         let previous = if !fresh && shown.ready_to_replay() && let Some(keys) = local.root(name.as_str())? {
             let bytes = <[u8; 32]>::try_from(keys.bytes).map_err(|_| CliError::Text { what: "a rendered answer root must name exactly one record" })?;
             let key = Key(ContentId(bytes));
-            let held = local.get(key)?.ok_or(CliError::Draw(print::DrawError::MissingRender(key)))?;
+            let held = local.get(key)?.ok_or_else(|| CliError::Draw(print::DrawError::MissingRender(key)))?;
             Some(Rendered::open(held.bytes).map_err(malformed)?)
         } else {
             None
@@ -2558,7 +2558,10 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
     /// A miss (including a caller requiring the listing) writes no byte.
     pub(crate) fn certified(&self, cx: &Cx, lines: Key, shown: &mut print::Shown<'f>, frame: &'f Frame, out: &Out) -> Result<Option<Tally>, CliError> {
         let hit = self.previous.filter(|old| shown.ready_to_replay() && old.matches(lines, shown.presentation(&self.tools)));
-        hit.map(|old| old.replay(shown, frame, |bytes| Ok(out.write_all(cx, bytes)?))).transpose()
+        match hit {
+            Some(old) => Ok(Some(old.replay(shown, frame, |bytes| Ok(out.write_all(cx, bytes)?))?)),
+            None => Ok(None),
+        }
     }
 
     /// Entry point for the existing page-form certificate. A matching stream never
@@ -2960,10 +2963,22 @@ mod section_tests {
         // A newer row of the same slot supersedes the older: b.rs is `two`.
         rows.push(crate::sweep::LeafKind::Slot, 0, "b.rs", None, two);
         rows.push(crate::sweep::LeafKind::Slot, crate::sweep::ABSENT, "c.rs", None, ContentId([0; 32]));
+        let gate_id = crate::units::root_marks_gate_id(A_RS.as_bytes());
+        // `ROOT_MARKS` stores `root_marks_gate_id`, not a `FILE_DOMAIN` digest: it must never
+        // collide with a `LeafKind::Slot` digest for `src/lib.rs` (in either push order), nor
+        // fabricate a `FILE_DOMAIN` digest on its own.
+        rows.push(crate::sweep::LeafKind::Manifest, crate::sweep::ROOT_MARKS, "src/lib.rs", None, gate_id);
+        rows.push(crate::sweep::LeafKind::Slot, 0, "src/lib.rs", None, one);
+        rows.push(crate::sweep::LeafKind::Slot, 0, "rev/lib.rs", None, two);
+        rows.push(crate::sweep::LeafKind::Manifest, crate::sweep::ROOT_MARKS, "rev/lib.rs", None, gate_id);
+        rows.push(crate::sweep::LeafKind::Manifest, crate::sweep::ROOT_MARKS, "only_marks.rs", None, gate_id);
         let texts = texts_of(&rows, frame).unwrap();
         assert_eq!(texts.get("a.rs").copied(), Some(None), "two kinds of row, two digests: uncertain");
         assert_eq!(texts.get("b.rs").copied(), Some(Some(two)), "the newest row of a slot is its state");
         assert_eq!(texts.get("c.rs").copied(), None, "an absent slot gives no digest");
+        assert_eq!(texts.get("src/lib.rs").copied(), Some(Some(one)), "ROOT_MARKS manifest row before slot does not clobber FILE_DOMAIN digest");
+        assert_eq!(texts.get("rev/lib.rs").copied(), Some(Some(two)), "ROOT_MARKS manifest row after slot does not clobber FILE_DOMAIN digest");
+        assert_eq!(texts.get("only_marks.rs").copied(), None, "ROOT_MARKS row alone yields no FILE_DOMAIN digest");
     }
 
     /// An older form's view (BER1) is refused as a stand-in, reported and rebuilt (rule 26).

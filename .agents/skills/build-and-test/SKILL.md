@@ -9,17 +9,25 @@ description: "How blaze is built, checked, tested and measured, and how a lane r
 
 ## blaze-builds-blaze (rule 2)
 
-Use `blaze` (`blaze check`, `blaze test crates/<crate>`, `blaze run`, `blaze build`) for blaze's own
-crates and for every Blaze app, demo, example, proof and Blaze-edition (`edition = "blaze-2026.11"`)
-program: never `cargo` or `rustc` to build, check or test any of them. Never write Rust-side bridge
-macros (e.g. `reflect_struct!`) or manual `#[derive]` workarounds just so code compiles under
-`rustc`: use Blaze's real language features (auto-`Copy` all-`pub` structs, `inline for` comptime
-reflection, structural records/unions), and when `blaze` hits a bug or missing piece on its own
-crates or on a demo, fix it in `blaze` immediately (`own-the-language`). Scope `blaze test` by crate
-directory (`blaze test crates/<crate> -- <filter>`), never `-p <pkg>`. Every claim about what blaze
-compiles or runs is measured with a release `blaze`. Where the tree's own tooling still runs cargo
-(the smoke and its release build, `just lint`'s build of `scripts`, the site's wasm renderer), that
-command is a gap to close, never a route to copy. Never sccache.
+Use `blaze` (`blaze check`, `blaze test`, `blaze run`, `blaze build`) for blaze's own crates and
+every Blaze app, demo, example, proof and Blaze-edition (`edition = "blaze-2026.11"`) program: never
+`cargo` or `rustc`. **Always dogfood `--jit` for `blaze` itself and all iteration**: every developer
+install of `blaze` ships the JIT runtime (`blaze-launcher` + store), so building and running `blaze`
+itself via `blaze build --jit -p blaze-cli --bin blaze` and running target-scoped tests/scripts in
+`--jit` (`blaze test -p <pkg> --lib`, `--test <name>`, `--bin <name> -- <filter>`) keeps the
+edit-run loop in seconds (skipping unchecked sibling integration tests) and dogfoods the JIT
+directly. When upgrading `blaze` itself across a bootstrap boundary, build `--jit` first and warm it
+once so `HomeCodeStore` caches called functions and records a real `BPG1` PGO profile; then use that
+warmed Stage-3 `--jit` binary (with PGO-gated Tiered AOT) if cutting a standalone export binary.
+**`--aot` stays supported as an explicit standalone export path** (`blaze build --aot`) for shipping
+self-contained binaries, NOT the inner loop for developing or running `blaze`. **Permanently retire
+stale Stage-0 binaries**: promote every verified binary into the immutable CAS shelf
+(`~/.blaze/bins/<hash>/` + atomic `current`/`previous` via `bin_shelf`) and run off `current` so old
+slow bootstraps are gone for good. Keep leaf-crate edits (`blaze-own`, `blaze-std`) tested before
+iterating on `blaze-cli` so you do not invalidate the whole workspace on every edit. Never write
+Rust-side bridge macros (e.g. `reflect_struct!`) or manual `#[derive]` workarounds for `rustc`: use
+Blaze's real language features and fix missing pieces in `blaze` immediately (`own-the-language`).
+Never sccache.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 
@@ -126,17 +134,18 @@ See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
 
 Spawn tasks as subagents by default so the coordinator stays free for incoming tasks. An agent costs
 its whole context, and its report loses detail both ways, so the coordinator does tiny
-reads/deletions itself and never starts a fleet just to summarise. Work that splits into
-independent, large pieces is fanned out in parallel as write-only subagents (`sota-first`,
+reads/deletions itself and never starts a fleet just to summarise. Sketch the blueprint, then
+immediately fan out independent large pieces in parallel as write-only subagents (`sota-first`,
 `fan-out-write-only`): one lane per piece on strictly disjoint files in one directory
-(`one-directory-for-lanes`), writing the entire ideal end-state in one sweep with zero intermediate
-per-lane builds, checks, tests, or profiles — then the coordinator builds and tests everything all
-at once at the end and cleans up. There is no cap on the number of lanes: what limits them is
-disjoint files. A lane that finds itself appending to a list every other lane appends to has found a
-duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
-of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
-full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
-or "when a lane frees up", and nothing it needs is missing, start it instead.
+(`one-directory-for-lanes`, no worktrees, no stopping between plan and code), writing the entire
+ideal end-state in one sweep with zero intermediate per-lane builds, checks, tests, or profiles —
+then the coordinator builds and tests everything all at once at the end and cleans up. There is no
+cap on the number of lanes: what limits them is disjoint files. A lane that finds itself appending
+to a list every other lane appends to has found a duplicated fact: say so, and the list becomes one
+declaration. Do not give one lane a numbered list of pieces that do not depend on each other, and do
+not stage intermediate piecemeal waves when the full ideal end-state can be written in one parallel
+sweep. When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is
+missing, start it instead.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -190,13 +199,15 @@ every crate of std, check every item), then fix what it lists.
 
 ## sharpen-your-tools (rule 88)
 
-Whenever you are iterating on performance, codegen, debugging, or a multi-wave fix and feel blind or
-slow — stripped binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing
-diff/regression harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit
-local Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the
-box, write clean textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast
-single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
-itself on iteration two and compounds across every agent that touches the tree.
+Reach for `blaze query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`,
+`blaze codemod`, and `blaze prof` before grepping or paging large files. Whenever you are iterating
+on performance, codegen, debugging, or a multi-wave fix and still feel blind or slow — stripped
+binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing diff/regression
+harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit local Mach-O/ELF
+`N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean
+textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast single-function
+harnesses before grinding through blind iterations. Sharpening the tool pays for itself on iteration
+two and compounds across every agent that touches the tree.
 
 ## alarm-on-any-compile-failure (rule 90)
 

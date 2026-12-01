@@ -14,6 +14,7 @@ use core::fmt;
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_core::Driver;
+use blaze_hash::ByHash;
 use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_lir::body::BodyId;
@@ -29,6 +30,14 @@ const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 1";
 /// `export_lto::STATIC_STRAIGHT_LINE_WEIGHT` = 10 so executed functions rank above unexecuted
 /// cold code while preserving loop-nest dominance).
 const JIT_EXECUTED_BODY_WEIGHT: u64 = 100;
+
+/// Weight awarded to each function promoted to SOTA (or observed hot) during one JIT run so
+/// cross-run PGO prioritizes hot functions for speculative compile and proactive SOTA promotion.
+pub(crate) const JIT_HOT_BODY_WEIGHT: u64 = 1000;
+
+/// Minimum decayed `BPG1` body weight for proactive startup Tier-1 SOTA promotion without
+/// waiting for `TIER_UP_CALL_THRESHOLD` runtime calls.
+pub(crate) const PGO_SOTA_PROMOTE_THRESHOLD: u64 = 400;
 
 /// Cross-run exponential decay (`7/8`, matching `blaze_ladder::run::make_one::export_lto`).
 const PGO_DECAY_NUM: u64 = 7;
@@ -82,9 +91,28 @@ pub(crate) fn merge_jit_symbols<'a>(
     executed_symbols: &[[u8; 32]],
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, PgoRecordError> {
-    let mut bodies = Vec::with_capacity_in(executed_symbols.len(), alloc);
+    merge_jit_weighted(existing_bpg1, executed_symbols, &[], alloc)
+}
+
+/// Sans-IO weighted merge of executed cold symbols (`JIT_EXECUTED_BODY_WEIGHT`) and hot/SOTA-
+/// promoted symbols (`JIT_HOT_BODY_WEIGHT`) onto an optional prior `BPG1` record using `7/8`
+/// exponential decay, returning canonical sealed `BPG1` bytes.
+pub(crate) fn merge_jit_weighted<'a>(
+    existing_bpg1: Option<&[u8]>,
+    executed_symbols: &[[u8; 32]],
+    hot_symbols: &[[u8; 32]],
+    alloc: Alloc<'a>,
+) -> Result<Vec<u8, Alloc<'a>>, PgoRecordError> {
+    let mut weights: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
     for &sym in executed_symbols {
-        bodies.push(BodyWeight { body: BodyId(sym), weight: JIT_EXECUTED_BODY_WEIGHT });
+        weights.insert(sym, JIT_EXECUTED_BODY_WEIGHT);
+    }
+    for &sym in hot_symbols {
+        weights.insert(sym, JIT_HOT_BODY_WEIGHT);
+    }
+    let mut bodies = Vec::with_capacity_in(weights.len(), alloc);
+    for (&sym, &weight) in weights.iter() {
+        bodies.push(BodyWeight { body: BodyId(sym), weight });
     }
     let fresh = PgoSiteTable::new_in(&[], bodies.as_slice(), 1, alloc);
     let merged = match existing_bpg1 {
@@ -97,19 +125,50 @@ pub(crate) fn merge_jit_symbols<'a>(
     Ok(merged.encode(alloc))
 }
 
+/// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
+/// speculative scheduling and proactive SOTA promotion (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
+pub(crate) fn hot_symbols_in<'a>(
+    bpg1_bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<ByHash<[u8; 32], u64, Alloc<'a>>, PgoRecordError> {
+    let table = PgoSiteTable::decode(bpg1_bytes, alloc)?;
+    let mut map: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    for entry in table.body_entries() {
+        if entry.weight > 0 {
+            map.insert(entry.body.0, entry.weight);
+        }
+    }
+    Ok(map)
+}
+
 /// Records executed function symbols from a finished JIT run into the program's persisted `BPG1`
 /// CAS profile, returning `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
+#[allow(dead_code, reason = "retained for unit tests; own_process calls record_jit_pgo_weighted")]
 pub(crate) fn record_jit_pgo<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr_key: &CasKey,
     executed_symbols: &[[u8; 32]],
     alloc: Alloc<'_>,
 ) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
-    if executed_symbols.is_empty() {
+    record_jit_pgo_weighted(lent, ptr_key, executed_symbols, &[], alloc)
+}
+
+/// Records executed (`JIT_EXECUTED_BODY_WEIGHT`) and hot/SOTA-promoted (`JIT_HOT_BODY_WEIGHT`)
+/// symbols from a finished JIT run into the program's persisted `BPG1` CAS profile, returning
+/// `Some((ptr_key, rec_key))` so the caller roots both under `keep_program`.
+pub(crate) fn record_jit_pgo_weighted<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+    executed_symbols: &[[u8; 32]],
+    hot_symbols: &[[u8; 32]],
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, CasKey)>, PgoStoreError> {
+    if executed_symbols.is_empty() && hot_symbols.is_empty() {
         return Ok(None);
     }
     let existing = load_pgo(lent, ptr_key)?.map(|(_, bytes)| bytes);
-    let encoded = merge_jit_symbols(existing, executed_symbols, alloc).map_err(PgoStoreError::Decode)?;
+    let encoded =
+        merge_jit_weighted(existing, executed_symbols, hot_symbols, alloc).map_err(PgoStoreError::Decode)?;
     let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
     let tag = ReservedTag::Drive.tag();
     // A failed read of the pointer is the store's error, not "points elsewhere". A pointer whose
@@ -170,5 +229,52 @@ mod tests {
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xFF;
         assert!(merge_jit_symbols(Some(corrupt.as_slice()), &[sym_a], alloc).is_err());
+    }
+
+    #[test]
+    fn weighted_pgo_ranks_hot_above_promote_threshold_and_decays_cleanly() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = Sim::new(77, Faults::default());
+        let mut cfg = config(
+            FileName::new("store").expect("dir"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 2 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let lent = open(sim, cfg, alloc).expect("open store");
+
+        let shape = ContentId::of("pgo weighted shape", b"weighted");
+        let ptr = pgo_ptr_key(shape);
+        let cold_sym = [0x11; 32];
+        let hot_sym = [0x22; 32];
+
+        // Record cold_sym executed (100) and hot_sym promoted (1000, deduplicated even when in both).
+        let (_, rec1) = record_jit_pgo_weighted(&lent, &ptr, &[cold_sym, hot_sym], &[hot_sym], alloc)
+            .expect("write weighted")
+            .expect("some");
+        let (loaded_rec, bytes1) = load_pgo(&lent, &ptr).expect("load").expect("present");
+        assert_eq!(loaded_rec, rec1);
+
+        let weights = hot_symbols_in(bytes1, alloc).expect("hot_symbols_in");
+        assert_eq!(weights.get(&cold_sym).copied(), Some(JIT_EXECUTED_BODY_WEIGHT));
+        assert_eq!(weights.get(&hot_sym).copied(), Some(JIT_HOT_BODY_WEIGHT));
+        assert!(weights.get(&hot_sym).copied().unwrap_or(0) >= PGO_SOTA_PROMOTE_THRESHOLD);
+        assert!(weights.get(&cold_sym).copied().unwrap_or(0) < PGO_SOTA_PROMOTE_THRESHOLD);
+
+        // Second run executes only cold_sym: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400).
+        let _ = record_jit_pgo_weighted(&lent, &ptr, &[cold_sym], &[], alloc).expect("write 2");
+        let (_, bytes2) = load_pgo(&lent, &ptr).expect("load 2").expect("present");
+        let weights2 = hot_symbols_in(bytes2, alloc).expect("hot_symbols_in 2");
+        assert_eq!(weights2.get(&hot_sym).copied(), Some(875));
+        assert_eq!(weights2.get(&cold_sym).copied(), Some(187));
+
+        // Corrupt bytes refused by `hot_symbols_in`.
+        assert!(hot_symbols_in(&bytes2[..bytes2.len() - 1], alloc).is_err());
     }
 }

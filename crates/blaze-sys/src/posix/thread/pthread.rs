@@ -132,12 +132,17 @@ unsafe extern "C" {
     /// `pthread_self` (pthread.h): the calling thread. Cannot fail.
     ///
     /// replaces libc::pthread_self
+    #[blaze::noalloc(trusted = "POSIX pthread_self C query")]
+    #[blaze::nopanic(trusted = "POSIX pthread_self C query")]
+    #[blaze::nonblocking(trusted = "POSIX pthread_self never blocks")]
     pub safe fn pthread_self() -> pthread_t;
 
     /// `pthread_kill` (signal.h): `signal` sent to `thread` of this process; the error's number
     /// returned (0 for none). Linux's kernel form is `crate::linux::signal::tgkill`.
     ///
     /// replaces libc::pthread_kill
+    #[blaze::noalloc(trusted = "POSIX pthread_kill C syscall")]
+    #[blaze::nopanic(trusted = "POSIX pthread_kill C syscall")]
     pub fn pthread_kill(thread: pthread_t, signal: c_int) -> c_int;
 
     /// `pthread_sigmask` (signal.h): the calling thread's signal mask changed by `how`
@@ -146,95 +151,132 @@ unsafe extern "C" {
     /// [`crate::linux::rt_sigprocmask`].
     ///
     /// replaces libc::pthread_sigmask
+    #[blaze::noalloc(trusted = "POSIX pthread_sigmask C syscall")]
+    #[blaze::nopanic(trusted = "POSIX pthread_sigmask C syscall")]
     pub fn pthread_sigmask(how: c_int, set: *const sigset_t, old: *mut sigset_t) -> c_int;
 
     /// `pthread_key_create` (pthread.h): a new key written to `key`, its value null in every
     /// thread; the error's number returned (`EAGAIN` when the process has no key left).
     ///
     /// replaces libc::pthread_key_create
+    #[blaze::noalloc(trusted = "POSIX pthread_key_create C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_key_create C call")]
     pub fn pthread_key_create(key: *mut pthread_key_t, destructor: pthread_key_destructor) -> c_int;
 
     /// `pthread_key_delete` (pthread.h): `key` given back; no destructor runs.
     ///
     /// replaces libc::pthread_key_delete
+    #[blaze::noalloc(trusted = "POSIX pthread_key_delete C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_key_delete C call")]
     pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
 
     /// `pthread_getspecific` (pthread.h): the calling thread's value under `key` (null where
     /// none was set).
     ///
     /// replaces libc::pthread_getspecific
+    #[blaze::noalloc(trusted = "POSIX pthread_getspecific C query")]
+    #[blaze::nopanic(trusted = "POSIX pthread_getspecific C query")]
+    #[blaze::nonblocking(trusted = "POSIX pthread_getspecific never blocks")]
     pub fn pthread_getspecific(key: pthread_key_t) -> *mut c_void;
 
     /// `pthread_setspecific` (pthread.h): the calling thread's value under `key` set.
     ///
     /// replaces libc::pthread_setspecific
+    #[blaze::noalloc(trusted = "POSIX pthread_setspecific C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_setspecific C call")]
     pub fn pthread_setspecific(key: pthread_key_t, value: *const c_void) -> c_int;
 
     /// `pthread_mutex_lock` (pthread.h).
     ///
     /// replaces libc::pthread_mutex_lock
+    #[blaze::noalloc(trusted = "POSIX pthread_mutex_lock C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_mutex_lock C call")]
     pub fn pthread_mutex_lock(mutex: *mut pthread_mutex_t) -> c_int;
 
     /// `pthread_mutex_unlock` (pthread.h).
     ///
     /// replaces libc::pthread_mutex_unlock
+    #[blaze::noalloc(trusted = "POSIX pthread_mutex_unlock C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_mutex_unlock C call")]
     pub fn pthread_mutex_unlock(mutex: *mut pthread_mutex_t) -> c_int;
 
     /// `pthread_cond_signal` (pthread.h): one waiter of `cond` woken.
     ///
     /// replaces libc::pthread_cond_signal
+    #[blaze::noalloc(trusted = "POSIX pthread_cond_signal C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_cond_signal C call")]
     pub fn pthread_cond_signal(cond: *mut pthread_cond_t) -> c_int;
 
     /// `pthread_cond_wait` (pthread.h): `mutex` (held) released while the thread waits on
     /// `cond`, and held again before it returns. A wake may be spurious.
     ///
     /// replaces libc::pthread_cond_wait
+    #[blaze::noalloc(trusted = "POSIX pthread_cond_wait C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_cond_wait C call")]
     pub fn pthread_cond_wait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t) -> c_int;
 
     /// `pthread_attr_getstack` (pthread.h): the lowest address and the size of the stack an
     /// attribute names.
     ///
     /// replaces libc::pthread_attr_getstack
+    #[blaze::noalloc(trusted = "POSIX pthread_attr_getstack C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_attr_getstack C call")]
     pub fn pthread_attr_getstack(attr: *const pthread_attr_t, low: *mut *mut c_void, size: *mut size_t) -> c_int;
 
     /// `pthread_getname_np` (pthread.h, macOS 10.6): `thread`'s name, NUL-terminated, into
     /// `name` of `len` bytes (`ERANGE` where it does not fit).
     ///
     /// replaces libc::pthread_getname_np
+    #[blaze::noalloc(trusted = "POSIX pthread_getname_np C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_getname_np C call")]
     pub fn pthread_getname_np(thread: pthread_t, name: *mut c_char, len: size_t) -> c_int;
 
     /// `pthread_get_stackaddr_np` (pthread.h, macOS): the top of `thread`'s stack (it grows
     /// down from it).
     ///
     /// replaces libc::pthread_get_stackaddr_np
+    #[blaze::noalloc(trusted = "macOS pthread_get_stackaddr_np C query")]
+    #[blaze::nopanic(trusted = "macOS pthread_get_stackaddr_np C query")]
     pub fn pthread_get_stackaddr_np(thread: pthread_t) -> *mut c_void;
 
     /// `pthread_get_stacksize_np` (pthread.h, macOS): its stack's size in bytes.
     ///
     /// replaces libc::pthread_get_stacksize_np
+    #[blaze::noalloc(trusted = "macOS pthread_get_stacksize_np C query")]
+    #[blaze::nopanic(trusted = "macOS pthread_get_stacksize_np C query")]
     pub fn pthread_get_stacksize_np(thread: pthread_t) -> size_t;
 
     /// `pthread_threadid_np` (pthread.h, macOS 10.6): the system-wide 64-bit id of `thread`
     /// (null: the calling thread) into `id`.
     ///
     /// replaces libc::pthread_threadid_np
+    #[blaze::noalloc(trusted = "macOS pthread_threadid_np C query")]
+    #[blaze::nopanic(trusted = "macOS pthread_threadid_np C query")]
+    #[blaze::nonblocking(trusted = "macOS pthread_threadid_np never blocks")]
     pub fn pthread_threadid_np(thread: pthread_t, id: *mut u64) -> c_int;
 
     /// `pthread_mach_thread_np` (pthread.h, macOS): `thread`'s Mach port in this task.
     ///
     /// replaces libc::pthread_mach_thread_np
+    #[blaze::noalloc(trusted = "macOS pthread_mach_thread_np C query")]
+    #[blaze::nopanic(trusted = "macOS pthread_mach_thread_np C query")]
+    #[blaze::nonblocking(trusted = "macOS pthread_mach_thread_np never blocks")]
     pub fn pthread_mach_thread_np(thread: pthread_t) -> super::mach::mach_port_t;
 
     /// `pthread_from_mach_thread_np` (pthread.h, macOS): the pthread of a Mach thread port of
     /// this task; null for a thread pthreads did not make.
     ///
     /// replaces libc::pthread_from_mach_thread_np
+    #[blaze::noalloc(trusted = "macOS pthread_from_mach_thread_np C query")]
+    #[blaze::nopanic(trusted = "macOS pthread_from_mach_thread_np C query")]
     pub fn pthread_from_mach_thread_np(port: super::mach::mach_port_t) -> pthread_t;
 
     /// `pthread_get_qos_class_np` (pthread/qos.h, macOS 10.10): `thread`'s QoS class (a
     /// `qos_class_t`, an `unsigned int`) and its relative priority.
     ///
     /// replaces libc::pthread_get_qos_class_np
+    #[blaze::noalloc(trusted = "macOS pthread_get_qos_class_np C query")]
+    #[blaze::nopanic(trusted = "macOS pthread_get_qos_class_np C query")]
     pub fn pthread_get_qos_class_np(thread: pthread_t, class: *mut c_uint, relative: *mut c_int) -> c_int;
 }
 
@@ -408,6 +450,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
 /// replaces libc::gettid (Linux) and libc::pthread_threadid_np (macOS), the typed form
 #[blaze::noalloc]
 #[blaze::nopanic]
+#[blaze::nonblocking]
 pub fn thread_id() -> u64 {
     #[cfg(target_os = "macos")]
     {

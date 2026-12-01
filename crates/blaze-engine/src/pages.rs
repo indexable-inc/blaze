@@ -1391,6 +1391,41 @@ pub fn encode_compact<'a>(
     encode_compact_inner(kept, tasks, last, None, PagesPlant::None, alloc)
 }
 
+/// [`encode_compact`] with caller-supplied parallel executors for the 8 independent
+/// [`PartitionJob`]s and the independent [`WholePageJob`]s, matching [`encode_par`] while keeping
+/// output byte-for-byte identical to serial [`encode_compact`] (Rule 25).
+pub fn encode_compact_par<'k, 'm, 't, 'a, FP, F>(
+    kept: &'k Kept<'m>,
+    tasks: &'k mut TaskTable<'t>,
+    last: Option<&Root<'_>>,
+    alloc: SharedAlloc<'a>,
+    run_parts: FP,
+    run_pages: F,
+) -> Result<EncodedPar<'a>, PagesError>
+where
+    FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
+    F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
+{
+    if kept.answer.work().is_some() {
+        return Err(PagesError::Base { serial: kept.answer.serial });
+    }
+    intern_kept_names(kept, tasks, alloc)?;
+    let (chunk_keys, chunk_puts) = tasks.encode_dirty(alloc);
+    Ok(encode_inner(
+        kept,
+        last,
+        None,
+        PAGE_FLAG_COMPACT,
+        Some(&*tasks),
+        chunk_keys,
+        chunk_puts,
+        PagesPlant::None,
+        alloc,
+        run_parts,
+        run_pages,
+    ))
+}
+
 /// [`encode_compact`] at an explicit `bits` count (clamped to `1..=MOST_BITS`), for testing
 /// compact flat and 2-level radix roots at arbitrary paging depths.
 pub fn encode_compact_at_bits<'a>(
@@ -1417,6 +1452,9 @@ fn encode_compact_inner<'a>(
     plant: PagesPlant,
     alloc: SharedAlloc<'a>,
 ) -> Result<Encoded<'a>, PagesError> {
+    if kept.answer.work().is_some() {
+        return Err(PagesError::Base { serial: kept.answer.serial });
+    }
     intern_kept_names(kept, tasks, alloc)?;
     let (chunk_keys, chunk_puts) = tasks.encode_dirty(alloc);
     let encoded = encode_inner(
@@ -1530,6 +1568,11 @@ where
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
     let answer = &kept.answer;
+    assert!(
+        answer.work().is_none(),
+        "whole-answer BEP7 encoder called on a delta Answer (serial {:?}); use encode_changes_compact or encode_changes_radix",
+        answer.serial,
+    );
     let compact = (page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
     let files_kept = plant != PagesPlant::FilesDropped;
     debug_assert!(

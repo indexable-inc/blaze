@@ -116,6 +116,30 @@ fn decode_image_payload<'a, 's, 'w>(
         .map_err(|_| NativeError::Damaged { key, why: "its BZR1 native image envelope did not decode" })
 }
 
+/// Validates a stored `BNL2` native image payload header without decompressing its `BZR1` body,
+/// returning its declared uncompressed byte length (used when a caller only needs `image.key`).
+fn check_image_payload_header<'w>(key: Key, payload: &[u8]) -> Result<usize, NativeError<'w>> {
+    if crate::store::record_codec::is_envelope(payload) {
+        let Some(head) = payload.get(..crate::store::record_codec::HEADER_LEN) else {
+            return Err(NativeError::Damaged { key, why: "its BZR1 native image envelope header is truncated" });
+        };
+        if head[4] != crate::store::record_codec::VERSION
+            || (head[5] != 0 && head[5] != 1)
+            || head[6] != 0
+            || head[7] != 0
+        {
+            return Err(NativeError::Damaged { key, why: "its BZR1 native image envelope header is malformed" });
+        }
+        let raw_len = usize::try_from(u32::from_le_bytes([head[8], head[9], head[10], head[11]])).unwrap_or(usize::MAX);
+        if raw_len == 0 || raw_len > NATIVE_IMAGE_MAX_BYTES {
+            return Err(NativeError::Damaged { key, why: "its BZR1 native image declares an invalid uncompressed length" });
+        }
+        Ok(raw_len)
+    } else {
+        Ok(payload.len())
+    }
+}
+
 /// What the image needs beyond the check's records, handed down from the command's edge (R1 puts
 /// it in `Standing::native`).
 pub(crate) struct NativeAsk<'r> {
@@ -594,35 +618,37 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
     } else {
         NativeLoadMode::Lazy
     };
-    // Each word's Rust function: the export of that name among the crates' tables.
-    let erased = blaze_own::Erased::new(scratch);
-    let alloc = erased.handle();
-    // Every crate's exports, each by its platform spelling (the names table's), read once.
-    let mut exports: Vec<(AVec<'_, u8>, blaze_id::ItemKey), &Frame> = Vec::new_in(scratch);
-    for c in crates.iter() {
-        let links = match native_links::open_table(c.table, alloc) {
-            Ok(Table::Links(links)) => links,
-            Ok(Table::Refused(words)) => return Err(NativeError::TableRefused { package: held(c.package, ask), words: held(words, ask) }),
-            Err(why) => return Err(NativeError::TableForm { package: held(c.package, ask), why }),
-        };
-        for export in links.exports.iter() {
-            let mangled = blaze_native::resolve::mangle(platform, export.name, alloc).map_err(|why| refused(bstd::mem::format_in!(scratch, "the export `{}`: {why:?}", export.name).as_str()))?;
-            exports.push((mangled, export.item));
-        }
-    }
     let mut words: Vec<blaze_launch::wire::run::Symbol, &'w Frame> = Vec::with_capacity_in(names.len(), ask.words);
     let mut items: Vec<blaze_id::ItemKey, &'w Frame> = Vec::with_capacity_in(names.len(), ask.words);
-    for i in 0..names.len() {
-        let Some(name) = names.get(i) else { return Err(refused("a word's name is past its table")) };
-        let found = exports.iter().find(|(spelled, _)| spelled.as_slice() == name).map(|(_, item)| *item);
-        let Some(item) = found else {
-            return Err(refused(bstd::mem::format_in!(scratch, "word {i} `{}` is no crate's export", core::str::from_utf8(name).unwrap_or("(not UTF-8)")).as_str()));
-        };
-        let checker = blaze_ladder::front2::keys::checker_of(item);
-        let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
-            .map_err(|why| refused(bstd::mem::format_in!(scratch, "word {i}'s symbol: {why:?}").as_str()))?;
-        words.push(blaze_launch::wire::run::Symbol(symbol.0));
-        items.push(item);
+    if !names.is_empty() {
+        // Each word's Rust function: the export of that name among the crates' tables.
+        let erased = blaze_own::Erased::new(scratch);
+        let alloc = erased.handle();
+        // Every crate's exports, each by its platform spelling (the names table's), read once.
+        let mut exports: Vec<(AVec<'_, u8>, blaze_id::ItemKey), &Frame> = Vec::new_in(scratch);
+        for c in crates.iter() {
+            let links = match native_links::open_table(c.table, alloc) {
+                Ok(Table::Links(links)) => links,
+                Ok(Table::Refused(words)) => return Err(NativeError::TableRefused { package: held(c.package, ask), words: held(words, ask) }),
+                Err(why) => return Err(NativeError::TableForm { package: held(c.package, ask), why }),
+            };
+            for export in links.exports.iter() {
+                let mangled = blaze_native::resolve::mangle(platform, export.name, alloc).map_err(|why| refused(bstd::mem::format_in!(scratch, "the export `{}`: {why:?}", export.name).as_str()))?;
+                exports.push((mangled, export.item));
+            }
+        }
+        for i in 0..names.len() {
+            let Some(name) = names.get(i) else { return Err(refused("a word's name is past its table")) };
+            let found = exports.iter().find(|(spelled, _)| spelled.as_slice() == name).map(|(_, item)| *item);
+            let Some(item) = found else {
+                return Err(refused(bstd::mem::format_in!(scratch, "word {i} `{}` is no crate's export", core::str::from_utf8(name).unwrap_or("(not UTF-8)")).as_str()));
+            };
+            let checker = blaze_ladder::front2::keys::checker_of(item);
+            let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
+                .map_err(|why| refused(bstd::mem::format_in!(scratch, "word {i}'s symbol: {why:?}").as_str()))?;
+            words.push(blaze_launch::wire::run::Symbol(symbol.0));
+            items.push(item);
+        }
     }
     // The file the child opens, under the command's own home (a folder only its user writes).
     let Some(home) = ask.home else { return Err(refused("HOME is not set, so the records folder has no place")) };
@@ -967,18 +993,30 @@ pub(crate) fn image_for<'r>(
     closure: &[CrateAt],
     watch: &dyn blaze_screen::Watch,
 ) -> Result<ProgramImage<'r>, NativeError<'r>> {
+    image_for_mode(cx, standing, closure, watch, true)
+}
+
+/// [`image_for`] with explicit control over whether [`NativeSend`] is constructed (`need_send`):
+/// when `need_send` is `false` (callers that only need `image.key`, e.g. `build_jit_program`),
+/// CAS hits validate the envelope header without decompressing the dylib or running `send_of`.
+/// When `need_send` is `true`, the image payload is decoded at most once and reused directly.
+pub(crate) fn image_for_mode<'r>(
+    cx: &Cx,
+    standing: &mut Standing<'r, '_>,
+    closure: &[CrateAt],
+    watch: &dyn blaze_screen::Watch,
+    need_send: bool,
+) -> Result<ProgramImage<'r>, NativeError<'r>> {
     let cx = cx.span("native: the program's image by key");
     let scratch = Frame::with_reserve(NATIVE_FRAME, bstd::mem::Tag::Other).map_err(|_| NativeError::Frame)?;
     let prepared = prepare_crates(&cx, standing, closure, watch, &scratch)?;
     let ask = &standing.native;
     let store: &mut dyn Store<'_> = &mut *standing.store;
-    let image = image_in(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, prepared.sdk, ask, &scratch)?;
-    // Read back in place (found or just put: the store lends its own puts), for its start.
-    let gone = || NativeError::Send { words: "the image's record does not read back from the store just after `image_in`" };
-    let bytes = OnStore(store).get(&cx, image.key).map_err(NativeError::Store)?.ok_or_else(gone)?;
-    let Ok(Stored::Whole(view)) = blaze_drive::record::open(bytes) else { return Err(NativeError::Damaged { key: image.key, why: "it does not open as the whole record `image_in` checked" }) };
-    let decoded = decode_image_payload(image.key, view.payload, &scratch)?;
-    let send = send_of(&cx, image.key, decoded.as_slice(), &prepared.crates, prepared.platform, ask, &scratch)?;
+    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, prepared.sdk, ask, need_send, need_send, &scratch)?;
+    let send = match payload {
+        Some(decoded) => send_of(&cx, image.key, decoded, &prepared.crates, prepared.platform, ask, &scratch)?,
+        None => None,
+    };
     Ok(ProgramImage { key: image.key, send })
 }
 
@@ -1130,6 +1168,21 @@ pub(crate) fn image_in<'w>(
     ask: &NativeAsk<'w>,
     scratch: &Frame,
 ) -> Result<Image, NativeError<'w>> {
+    image_in_with_payload(cx, store, crates, platform, sdk, ask, false, true, scratch).map(|(image, _)| image)
+}
+
+#[expect(clippy::too_many_arguments, reason = "each is one input of the image or of its key, named at the call")]
+fn image_in_with_payload<'s, 'w>(
+    cx: &Cx,
+    store: &mut dyn ImageStore<'_>,
+    crates: &[CrateIn<'_>],
+    platform: Platform,
+    sdk: Option<blaze_apple_sdk::Sdk<'_>>,
+    ask: &NativeAsk<'w>,
+    need_payload: bool,
+    validate_payload: bool,
+    scratch: &'s Frame,
+) -> Result<(Image, Option<&'s [u8]>), NativeError<'w>> {
     let cx = cx.span("native: find or make the image");
     if crates.is_empty() {
         return Err(NativeError::NoProgram);
@@ -1153,11 +1206,24 @@ pub(crate) fn image_in<'w>(
         if view.payload.is_empty() {
             return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
         }
-        let decoded = decode_image_payload(key, view.payload, scratch)?;
-        if decoded.as_slice().is_empty() {
-            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+        if need_payload || validate_payload {
+            let decoded = decode_image_payload(key, view.payload, scratch)?;
+            let len = decoded.as_slice().len();
+            if len == 0 {
+                return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+            }
+            let payload: Option<&'s [u8]> = if need_payload {
+                Some(match decoded {
+                    crate::store::record_codec::Decoded::Owned(buf) => &*buf.into_bump_slice(),
+                    crate::store::record_codec::Decoded::Borrowed(raw) => &*scratch.alloc_slice_copy(raw),
+                })
+            } else {
+                None
+            };
+            return Ok((Image { key, made: false, bytes: len }, payload));
         }
-        return Ok(Image { key, made: false, bytes: decoded.as_slice().len() });
+        let len = check_image_payload_header(key, view.payload)?;
+        return Ok((Image { key, made: false, bytes: len }, None));
     }
 
     // Made now: each crate's table and its script's outputs opened, in the scratch frame.
@@ -1215,7 +1281,8 @@ pub(crate) fn image_in<'w>(
     let stored_payload = encoded.as_slice();
     let head = blaze_drive::record::write_plain_head(record_name, key.0, out, &reads, stored_payload.len(), alloc);
     store.put_parts(&cx, key, &[head.as_slice(), stored_payload]).map_err(NativeError::Store)?;
-    Ok(Image { key, made: true, bytes: image.len() })
+    let payload: Option<&'s [u8]> = need_payload.then(|| &*scratch.alloc_slice_copy(image.as_slice()));
+    Ok((Image { key, made: true, bytes: image.len() }, payload))
 }
 
 /// Each library `asked` names by an SDK stub (macOS), linked as its stub states: the stub read

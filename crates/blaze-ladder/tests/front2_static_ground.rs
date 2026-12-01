@@ -24,7 +24,7 @@
 //! (to 4 with `u32`'s alignment) or refuses again; the old refusal's text ("a field type with
 //! no ground form") for `BAD` fails the third check, which wants the refusal NAMED.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_consts.rs
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_consts.rs
 //! does. NOT RUN by the writer (a write-only lane).
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -133,7 +133,7 @@ fn le(bytes: &[u8], at: usize, n: usize) -> u64 {
 #[test]
 fn static_fields_ground_through_projections() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/statics/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
@@ -266,7 +266,7 @@ pub const SUMMARY: Summary = Summary {
 };
 ";
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/icu/src/main.rs".to_string(), SRC.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

@@ -1,7 +1,7 @@
 //! blaze's own folder and cargo's tagged build folder are no part of the checkout a script is
 //! served (blaze_build_script::served). The turso case (c1851p): a script of a member read
-//! `.blaze/v2/profile.txt`, blaze rewrote it at the command's end, and the next check stopped
-//! "changed while the command ran". Rules: what blaze writes under a checkout's `.blaze/v2` is
+//! `.blaze/profile.txt`, blaze rewrote it at the command's end, and the next check stopped
+//! "changed while the command ran". Rules: what blaze writes under a checkout's `.blaze` is
 //! blaze's state, never a package's input (blaze-cli clean.rs `CheckoutEntry`); a cargo build
 //! folder is the one whose `CACHEDIR.TAG` begins "Signature: 8a477f597d28d172789f06886806bc55"
 //! (the Cache Directory Tagging spec), and a `target` without it is a package's folder (rule 4).
@@ -33,7 +33,7 @@ fn checkout(name: &str, blazes: bool) -> PathBuf {
     put(&dir, ".blazer/kept.txt", b"another name\n");
     if blazes {
         put(&dir, ".blaze/.gitignore", b"*\n");
-        put(&dir, ".blaze/v2/profile.txt", b"profile 1\n");
+        put(&dir, blaze_paths::checkout::PROFILE, b"profile 1\n");
         put(&dir, "target/CACHEDIR.TAG", TAG);
         put(&dir, "target/debug/build/a-0/output", b"cargo's\n");
     }
@@ -70,19 +70,20 @@ fn a_script_is_never_served_blazes_folder_or_cargos_tagged_outputs() {
     let root = answer(&ours, TreeRead::Listing, "");
     assert!(root.is_some(), "the root is a folder");
     assert_eq!(root, answer(&theirs, TreeRead::Listing, ""), "TWIN: the root's listing is the one without `.blaze` and `target`");
-    for rel in [".blaze", ".blaze/v2/profile.txt", ".blaze/.gitignore", "target", "target/CACHEDIR.TAG", "target/debug/build/a-0/output"] {
+    for rel in [blaze_paths::ROOT, blaze_paths::checkout::PROFILE, ".blaze/.gitignore", "target", "target/CACHEDIR.TAG", "target/debug/build/a-0/output"] {
         for read in [TreeRead::File, TreeRead::Listing, TreeRead::Stat] {
             assert_eq!(answer(&ours, read, rel), None, "`{rel}` is absent to a script");
         }
     }
-    symlink(with.join(".blaze"), with.join("src/via")).expect("the link is made");
-    assert_eq!(answer(&ours, TreeRead::File, "src/via/v2/profile.txt"), None, "through a link too");
+    symlink(with.join(blaze_paths::ROOT), with.join("src/via")).expect("the link is made");
+    let via_profile = format!("src/via/{}", blaze_paths::checkout::names::PROFILE);
+    assert_eq!(answer(&ours, TreeRead::File, &via_profile), None, "through a link too");
 
     let kept = answer(&ours, TreeRead::File, "src/.blaze/kept.txt");
     assert!(kept.is_some() && answer(&ours, TreeRead::File, ".blazer/kept.txt").is_some(), "CONTROL: the package's own `.blaze` names are served");
-    put(&with, ".blaze/v2/profile.txt", b"profile 2, written at the command's end\n");
+    put(&with, blaze_paths::checkout::PROFILE, b"profile 2, written at the command's end\n");
     assert_eq!(answer(&ours, TreeRead::Listing, ""), root, "a rewritten profile moves no answer");
-    assert_eq!(answer(&ours, TreeRead::File, ".blaze/v2/profile.txt"), None);
+    assert_eq!(answer(&ours, TreeRead::File, blaze_paths::checkout::PROFILE), None);
     put(&with, "src/.blaze/kept.txt", b"edited\n");
     assert_ne!(answer(&ours, TreeRead::File, "src/.blaze/kept.txt"), kept, "CONTROL: an edit of a served file moves its answer");
 

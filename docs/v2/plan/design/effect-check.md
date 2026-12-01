@@ -2,7 +2,9 @@
 status: plan
 summary: The effect check on the item layer. A fifth effect word, `state`, is decided by one primitive (a shared pointer made mutable: `UnsafeCell::get`'s body), plus mutable or interior-mutable statics, thread-locals and integer-made pointers. A reach walk over blaze-body records which parameter's memory each mutation lands in. Summaries are computed bottom-up over the call graph's strongly connected components and keyed per instance (`EffectSummary`, tag 29). `pure` is the row `panic, alloc, diverge`. Three checks: a declared `expect(..)` is exact, the legacy marks are bounds, and a closure passed to a `#[blaze::pure] F` parameter is checked at the call. This is what replaces bstd Memo's `Immutable`.
 date: 2026-11-27
-unbuilt: crates/blaze-effects (written, not compiled), FnHead::effects and head record 47 (written, not compiled), the `blaze check` hook (crates/blaze-ladder/src/front2/check.rs), the `BodyFacts` and `EffectFacts` adapters over the checked record, the in-signature grammar (needs blaze-solve FnPtrHeader widened), the type-parameter attribute column
+phase: partial
+built: [crates/blaze-effects, crates/blaze-ty, crates/blaze-ladder/src/front2/check.rs, crates/blaze-surface/src/tool_attrs.rs]
+switches: [crates/blaze-std/src/sync/memo.rs -> crates/blaze-effects]
 ---
 # The effect check
 
@@ -17,6 +19,18 @@ be a function of its key. The owner's word (2026-11-27 15:01) is that purity is 
 function type, assertable of a `Fn` the way `alloc` is. The interim auto trait `Immutable`
 refuses `&mut` and every `UnsafeCell` by type, so it refuses `&Records` and needs a hatch. It
 also misses a `static` atomic.
+
+## Today
+
+- **Built:** `crates/blaze-effects` (`scan.rs`, `marks.rs`, `solve.rs`), `crates/blaze-ty`
+  `FnHeader` 5-word effect bits, `FnHead::effects` head record encoding (version 47), and
+  attribute registration in `crates/blaze-surface/src/tool_attrs.rs` (kept `Unchecked` until
+  the hook lands).
+- **Not built:** the `blaze check` hook in `crates/blaze-ladder/src/front2/check.rs`, the
+  `BodyFacts` and `EffectFacts` adapters over checked records, the in-signature effect-row
+  grammar (waiting on widening `blaze-solve` `FnPtrHeader`), and the type-parameter attribute
+  column (`#[blaze::pure] F`). The active switch in `tools/switches.txt` replaces `Immutable` /
+  `AssumedPure` in `crates/blaze-std/src/sync/memo.rs` with `crates/blaze-effects`.
 
 ## The fifth word
 

@@ -23,7 +23,7 @@ use blaze_own::{Soa, Vec, soa};
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, copy_remapped, each, filled, for_each_operand_use, for_each_use},
+    dce::{Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_operand_use, for_each_use},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -1065,6 +1065,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     func.block_kinds.clear();
 
     let mut stats = SchedStats::default();
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -1076,7 +1077,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         let mut blk_uses_ready = false;
 
         for inst in range.start..params_end {
-            let mapped = copy_remapped(&view, inst, func_inst.val_maps(), None, &mut func);
+            let mapped = copy_remapped_with_fixups(&view, inst, func_inst.val_maps(), None, &mut func, &mut fixups);
             set_at(func_inst.val_maps_mut(), inst, mapped);
         }
 
@@ -1085,7 +1086,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         let mut block_reordered = false;
         while cur < term {
             if !is_schedulable_pure(view.op(cur), Flags(at_u8(view.flags, cur))) {
-                let mapped = copy_remapped(&view, cur, func_inst.val_maps(), None, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, cur, func_inst.val_maps(), None, &mut func, &mut fixups);
                 set_at(func_inst.val_maps_mut(), cur, mapped);
                 cur += 1;
                 continue;
@@ -1100,7 +1101,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // blocks; 512 covers large unrolled/SWAR hot bodies like `decode_exec_leaf_single`).
             if seg_len < 4 || seg_len > 512 {
                 for inst in seg_start..seg_end {
-                    let mapped = copy_remapped(&view, inst, func_inst.val_maps(), None, &mut func);
+                    let mapped = copy_remapped_with_fixups(&view, inst, func_inst.val_maps(), None, &mut func, &mut fixups);
                     set_at(func_inst.val_maps_mut(), inst, mapped);
                 }
                 continue;
@@ -1802,7 +1803,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                 } else if matches!(view.op(orig), Op::Select | Op::Icmp | Op::Fcmp) {
                     active_cmp_family = None;
                 }
-                let mapped = copy_remapped(&view, orig, func_inst.val_maps(), None, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, orig, func_inst.val_maps(), None, &mut func, &mut fixups);
                 set_at(func_inst.val_maps_mut(), orig, mapped);
 
                 // Update `region_live`, `rem_non_exit_uses`, and `seg_rem_uses` for the scheduled
@@ -1868,10 +1869,11 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         if block_reordered {
             stats.blocks_scheduled += 1;
         }
-        let mapped = copy_remapped(&view, term, func_inst.val_maps(), None, &mut func);
+        let mapped = copy_remapped_with_fixups(&view, term, func_inst.val_maps(), None, &mut func, &mut fixups);
         set_at(func_inst.val_maps_mut(), term, mapped);
     }
 
+    apply_val_fixups(&mut func, func_inst.val_maps(), &fixups, "unmapped operand in schedule_dag")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(SchedOutput { func, stats })
 }

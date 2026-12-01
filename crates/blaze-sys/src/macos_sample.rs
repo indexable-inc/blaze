@@ -50,14 +50,32 @@ const MACH_PORT_RIGHT_SEND: u32 = 0;
 
 unsafe extern "C" {
     static mach_task_self_: u32;
+    #[blaze::noalloc(trusted = "libSystem C query")]
+    #[blaze::nopanic(trusted = "libSystem C query")]
     fn pthread_self() -> *mut c_void;
+    #[blaze::noalloc(trusted = "libSystem C query")]
+    #[blaze::nopanic(trusted = "libSystem C query")]
     fn pthread_mach_thread_np(thread: *mut c_void) -> u32;
+    #[blaze::noalloc(trusted = "libSystem C query")]
+    #[blaze::nopanic(trusted = "libSystem C query")]
     fn pthread_get_stackaddr_np(thread: *mut c_void) -> *mut c_void;
+    #[blaze::noalloc(trusted = "libSystem C query")]
+    #[blaze::nopanic(trusted = "libSystem C query")]
     fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
+    #[blaze::noalloc(trusted = "Mach C syscall")]
+    #[blaze::nopanic(trusted = "Mach C syscall")]
     fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: i32) -> i32;
+    #[blaze::noalloc(trusted = "Mach C syscall")]
+    #[blaze::nopanic(trusted = "Mach C syscall")]
     fn thread_suspend(target: u32) -> i32;
+    #[blaze::noalloc(trusted = "Mach C syscall")]
+    #[blaze::nopanic(trusted = "Mach C syscall")]
     fn thread_resume(target: u32) -> i32;
+    #[blaze::noalloc(trusted = "Mach C syscall")]
+    #[blaze::nopanic(trusted = "Mach C syscall")]
     fn thread_get_state(target: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
+    #[blaze::noalloc(trusted = "libSystem dyld query")]
+    #[blaze::nopanic(trusted = "libSystem dyld query")]
     fn _dyld_get_image_vmaddr_slide(image: u32) -> isize;
 }
 

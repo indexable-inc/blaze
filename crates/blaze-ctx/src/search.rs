@@ -6,7 +6,7 @@ use core::fmt;
 use blaze_own::{ABTreeMap, ABTreeSet, AString, AVec, Alloc, format_in};
 
 use crate::embed::EmbedError;
-use crate::format::{OutputFormat, render_value, search_result_to_value};
+use crate::format::{OutputFormat, hits_to_value, kb_notes_to_value, render_value, search_result_to_value};
 use crate::graph::{EdgeKind, expand_1hop};
 use crate::math::{ln_f64, round3};
 use crate::tree::{AgentNoteNode, CrateNode, CrateStatus, CtxIndex, DocNode, DocStatus, NoteKind, format_slice_ptr};
@@ -15,6 +15,14 @@ use crate::tree::{AgentNoteNode, CrateNode, CrateStatus, CtxIndex, DocNode, DocS
 pub const DEFAULT_BUDGET_TOKENS: usize = 2000;
 /// Default maximum number of ranked hits considered before budget packing.
 pub const DEFAULT_MAX_HITS: usize = 24;
+/// Maximum fresh KB entries attached to an `area` report.
+pub const AREA_KB_MAX_ENTRIES: usize = 5;
+/// Maximum rendered `blaze-tab` tokens budgeted for the `area` KB section.
+pub const AREA_KB_BUDGET_TOKENS: usize = 350;
+/// Maximum KB entries surfaced in a `query` result.
+pub const QUERY_KB_MAX_ENTRIES: usize = 5;
+/// Percentage of `budget_tokens` reserved for KB entries in `query`.
+pub const QUERY_KB_BUDGET_PCT: usize = 20;
 
 /// BM25 tuning constants (standard Robertson/Okapi values).
 const BM25_K1: f64 = 1.2;
@@ -41,6 +49,8 @@ pub struct QueryOpts<'q> {
     pub budget_tokens: usize,
     pub max_hits: usize,
     pub expand_hops: bool,
+    /// When `false` (default), stale KB entries are excluded (`0.0` weight).
+    pub include_stale: bool,
     /// Optional dense embedding vector for hybrid retrieval.
     /// When `Some`, the index MUST hold matching-dimension embeddings or [`SearchError`] is returned.
     pub dense: Option<&'q [f32]>,
@@ -55,10 +65,18 @@ impl<'q> QueryOpts<'q> {
             budget_tokens,
             max_hits: DEFAULT_MAX_HITS,
             expand_hops: true,
+            include_stale: false,
             dense: None,
             weights: None,
         }
     }
+}
+
+/// Options controlling an [`area_report`] lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AreaOpts {
+    /// When `false` (default), stale KB entries are omitted and counted in `kb_stale_omitted`.
+    pub include_stale: bool,
 }
 
 /// Typed search errors (Rule 3: no silent fallback on dense query mismatch).
@@ -88,8 +106,11 @@ impl core::error::Error for SearchError {}
 pub enum NodeKind {
     Crate,
     Doc,
+    Invariant,
+    Gotcha,
     Howto,
-    Annoyance,
+    DeadEnd,
+    Baseline,
 }
 
 impl NodeKind {
@@ -97,9 +118,16 @@ impl NodeKind {
         match self {
             NodeKind::Crate => "crate",
             NodeKind::Doc => "doc",
+            NodeKind::Invariant => "invariant",
+            NodeKind::Gotcha => "gotcha",
             NodeKind::Howto => "howto",
-            NodeKind::Annoyance => "annoyance",
+            NodeKind::DeadEnd => "dead_end",
+            NodeKind::Baseline => "baseline",
         }
+    }
+
+    pub const fn is_kb(self) -> bool {
+        !matches!(self, NodeKind::Crate | NodeKind::Doc)
     }
 }
 
@@ -133,6 +161,7 @@ pub struct SearchResult<'a> {
     pub used_tokens: usize,
     pub total_candidates: usize,
     pub omitted: usize,
+    pub kb_stale_omitted: u32,
     pub hits: AVec<'a, SearchHit<'a>>,
     pub sections: AVec<'a, SectionHit<'a>>,
 }
@@ -194,7 +223,8 @@ pub struct AreaReport<'a> {
     pub dependents: AVec<'a, AString<'a>>,
     pub exports: AVec<'a, AreaExport<'a>>,
     pub design_docs: AVec<'a, AreaDoc<'a>>,
-    pub notes: AVec<'a, AreaNote<'a>>,
+    pub kb: AVec<'a, AreaNote<'a>>,
+    pub kb_stale_omitted: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -310,17 +340,20 @@ impl<'idx> NodeRef<'idx> {
             NodeRef::Crate(_) => NodeKind::Crate,
             NodeRef::Doc(_) => NodeKind::Doc,
             NodeRef::Note(n) => match n.kind {
+                NoteKind::Invariant => NodeKind::Invariant,
+                NoteKind::Gotcha => NodeKind::Gotcha,
                 NoteKind::Howto => NodeKind::Howto,
-                NoteKind::Annoyance => NodeKind::Annoyance,
+                NoteKind::DeadEnd => NodeKind::DeadEnd,
+                NoteKind::Baseline => NodeKind::Baseline,
             },
         }
     }
 
-    fn status(&self) -> &'idx str {
+    fn status_in<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
         match self {
-            NodeRef::Crate(c) => c.status.as_str(),
-            NodeRef::Doc(d) => d.status.as_str(),
-            NodeRef::Note(n) => n.state.as_deref().unwrap_or(n.kind.as_str()),
+            NodeRef::Crate(c) => AString::from_str_in(c.status.as_str(), alloc),
+            NodeRef::Doc(d) => d.effective_status(alloc),
+            NodeRef::Note(n) => AString::from_str_in(if n.fresh { "fresh" } else { "stale" }, alloc),
         }
     }
 
@@ -344,11 +377,11 @@ impl<'idx> NodeRef<'idx> {
         match self {
             NodeRef::Crate(c) => format_slice_ptr(c.entry_file.as_str(), 1, c.entry_lines, alloc),
             NodeRef::Doc(d) => format_slice_ptr(d.path.as_str(), 1, d.line_count, alloc),
-            NodeRef::Note(n) => format_slice_ptr(n.path.as_str(), 1, n.line_count, alloc),
+            NodeRef::Note(n) => n.ptr(alloc),
         }
     }
 
-    fn freshness_multiplier(&self) -> f64 {
+    fn freshness_multiplier(&self, include_stale: bool) -> f64 {
         match self {
             NodeRef::Crate(c) => match c.status {
                 CrateStatus::Live => 1.05,
@@ -362,10 +395,18 @@ impl<'idx> NodeRef<'idx> {
                 DocStatus::Record => 0.85,
                 DocStatus::Superseded => 0.55,
             },
-            NodeRef::Note(n) => match n.state.as_deref() {
-                Some("open" | "current") => 1.02,
-                _ => 0.96,
-            },
+            NodeRef::Note(n) => {
+                if !n.fresh {
+                    return if include_stale { 0.70 } else { 0.0 };
+                }
+                match n.kind {
+                    NoteKind::DeadEnd => 1.08,
+                    NoteKind::Gotcha => 1.05,
+                    NoteKind::Invariant => 1.03,
+                    NoteKind::Howto => 1.01,
+                    NoteKind::Baseline => 0.96,
+                }
+            }
         }
     }
 }
@@ -461,6 +502,12 @@ fn prepare_corpus<'a, 'idx>(index: &'idx CtxIndex<'idx>, alloc: Alloc<'a>) -> AV
         for t in n.tags.as_slice() {
             add_weighted_tokens(t.as_str(), 2.0, &mut tf, &mut wlen, Some(&mut tris), alloc);
         }
+        for p in n.paths.as_slice() {
+            add_weighted_tokens(p.as_str(), 2.2, &mut tf, &mut wlen, Some(&mut tris), alloc);
+        }
+        for sym in n.symbols.as_slice() {
+            add_weighted_tokens(sym.as_str(), 2.5, &mut tf, &mut wlen, Some(&mut tris), alloc);
+        }
         add_weighted_tokens(n.detail.as_str(), 1.0, &mut tf, &mut wlen, None, alloc);
         corpus.push(PreparedDoc { node: NodeRef::Note(n), tf, weighted_len: wlen, trigrams: tris });
     }
@@ -523,6 +570,7 @@ pub fn search<'a>(
             used_tokens: 0,
             total_candidates: 0,
             omitted: 0,
+            kb_stale_omitted: 0,
             hits: AVec::new_in(alloc),
             sections: AVec::new_in(alloc),
         });
@@ -567,6 +615,10 @@ pub fn search<'a>(
     let mut id_to_idx: ABTreeMap<'a, AString<'a>, usize> = ABTreeMap::new_in(alloc);
     let mut scored: AVec<'a, ScoredCand<'a>> = AVec::new_in(alloc);
     let mut section_hits: AVec<'a, SectionHit<'a>> = AVec::new_in(alloc);
+    let mut stale_counted: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
+    let mut kb_stale_omitted = 0u32;
+
+    let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
 
     for (idx, doc) in corpus.as_slice().iter().enumerate() {
         let node_id = doc.node.id();
@@ -614,14 +666,22 @@ pub fn search<'a>(
         // matches are not drowned out by a single-word filename match).
         let exact_boost = if query_mentions_node_exact(opts.query, &doc.node) { 0.16 } else { 0.0 };
 
-        let combined = (weights.bm25 * (0.60 * bm25_norm + 0.40 * term_cov)
+        let raw_score = weights.bm25 * (0.60 * bm25_norm + 0.40 * term_cov)
             + weights.trigram * tri_sim
             + weights.dense * dense_sim
-            + exact_boost)
-            * doc.node.freshness_multiplier();
+            + exact_boost;
+
+        let mult = doc.node.freshness_multiplier(opts.include_stale);
+        if mult == 0.0 {
+            if raw_score >= threshold && stale_counted.insert(AString::from_str_in(node_id, alloc)) {
+                kb_stale_omitted = kb_stale_omitted.saturating_add(1);
+            }
+            continue;
+        }
+
+        let combined = raw_score * mult;
 
         // Filter noise (require meaningful lexical or dense match).
-        let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
         if combined < threshold {
             continue;
         }
@@ -649,7 +709,7 @@ pub fn search<'a>(
                     }
                     section_hits.push(SectionHit {
                         doc_path: AString::from_str_in(d.path.as_str(), alloc),
-                        doc_status: AString::from_str_in(d.status.as_str(), alloc),
+                        doc_status: d.effective_status(alloc),
                         heading: AString::from_str_in(h.title.as_str(), alloc),
                         ptr,
                         score: round3(hs * combined),
@@ -673,15 +733,31 @@ pub fn search<'a>(
             .then_with(|| corpus[a.corpus_idx].node.id().cmp(corpus[b.corpus_idx].node.id()))
     });
 
-    // 4. 1-hop graph expansion from top seeds.
+    // 4. 1-hop graph expansion from top seeds (including top crate/doc seeds for `AppliesTo` KB surfacing).
     if opts.expand_hops && !scored.is_empty() {
-        let seed_limit = scored.len().min(6);
-        let mut seeds: AVec<'a, (&str, f64)> = AVec::with_capacity_in(seed_limit, alloc);
-        for c in scored.as_slice().iter().take(seed_limit) {
-            seeds.push((corpus[c.corpus_idx].node.id(), c.score));
+        let mut seeds: AVec<'a, (&str, f64)> = AVec::new_in(alloc);
+        let mut seed_ids: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
+        for c in scored.as_slice().iter().take(6) {
+            let sid = corpus[c.corpus_idx].node.id();
+            if seed_ids.insert(AString::from_str_in(sid, alloc)) {
+                seeds.push((sid, c.score));
+            }
+        }
+        let mut primary_seed_count = 0usize;
+        for c in scored.as_slice() {
+            if !corpus[c.corpus_idx].node.kind().is_kb() {
+                primary_seed_count += 1;
+                let sid = corpus[c.corpus_idx].node.id();
+                if seed_ids.insert(AString::from_str_in(sid, alloc)) {
+                    seeds.push((sid, c.score));
+                }
+                if primary_seed_count >= 6 {
+                    break;
+                }
+            }
         }
 
-        let neighbors = expand_1hop(index.edges.as_slice(), seeds.as_slice(), 10, alloc);
+        let neighbors = expand_1hop(index.edges.as_slice(), seeds.as_slice(), 16, alloc);
 
         // Track already-scored IDs so we annotate or append neighbors cleanly.
         let mut present: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
@@ -694,7 +770,11 @@ pub fn search<'a>(
                 continue;
             }
             if let Some(&cidx) = id_to_idx.get(nb.node_id.as_str()) {
-                let adj = nb.score * corpus[cidx].node.freshness_multiplier();
+                let mult = corpus[cidx].node.freshness_multiplier(opts.include_stale);
+                if mult == 0.0 {
+                    continue;
+                }
+                let adj = nb.score * mult;
                 let ptr = corpus[cidx].node.default_ptr(alloc);
                 scored.push(ScoredCand {
                     corpus_idx: cidx,
@@ -707,6 +787,49 @@ pub fn search<'a>(
             }
         }
 
+        // Account for stale KB entries that apply to top crate/doc seeds:
+        // count them in `kb_stale_omitted` when `include_stale == false`, or surface them when `true`.
+        for n in index.notes.as_slice() {
+            if n.fresh {
+                continue;
+            }
+            let mut best_seed: Option<(&str, f64)> = None;
+            for &(sid, sscore) in seeds.as_slice() {
+                let matches = if let Some(cname) = sid.strip_prefix("crate:") {
+                    note_matches_crate_name(n, cname)
+                } else if let Some(dpath) = sid.strip_prefix("doc:") {
+                    note_matches_doc_path(n, dpath)
+                } else {
+                    false
+                };
+                if matches && best_seed.is_none_or(|(_, prev)| sscore > prev) {
+                    best_seed = Some((sid, sscore));
+                }
+            }
+            if let Some((sid, sscore)) = best_seed {
+                if !opts.include_stale {
+                    if stale_counted.insert(AString::from_str_in(n.id.as_str(), alloc)) {
+                        kb_stale_omitted = kb_stale_omitted.saturating_add(1);
+                    }
+                } else if !present.contains(n.id.as_str())
+                    && let Some(&cidx) = id_to_idx.get(n.id.as_str())
+                {
+                    let adj = sscore
+                        * EdgeKind::AppliesTo.expansion_weight()
+                        * corpus[cidx].node.freshness_multiplier(true);
+                    let ptr = n.ptr(alloc);
+                    scored.push(ScoredCand {
+                        corpus_idx: cidx,
+                        score: adj,
+                        match_source: "graph-1hop",
+                        best_ptr: ptr,
+                        via: Some(format_in!(alloc, "kb_for({sid})")),
+                    });
+                    present.insert(AString::from_str_in(n.id.as_str(), alloc));
+                }
+            }
+        }
+
         scored.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -716,8 +839,44 @@ pub fn search<'a>(
 
     let total_candidates = scored.len();
     let cap = opts.max_hits.max(1);
-    if scored.len() > cap {
-        scored.truncate(cap);
+
+    // Partition into primary (crate/doc) and KB candidates so fresh KB entries get a reserved
+    // budget slice (up to 20% of `budget_tokens`, max 5 entries) without crowding out primary hits.
+    let mut primary_cands: AVec<'a, ScoredCand<'a>> = AVec::new_in(alloc);
+    let mut kb_cands: AVec<'a, ScoredCand<'a>> = AVec::new_in(alloc);
+    for cand in scored {
+        if corpus[cand.corpus_idx].node.kind().is_kb() {
+            kb_cands.push(cand);
+        } else {
+            primary_cands.push(cand);
+        }
+    }
+
+    primary_cands.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| corpus[a.corpus_idx].node.id().cmp(corpus[b.corpus_idx].node.id()))
+    });
+    if primary_cands.len() > cap {
+        primary_cands.truncate(cap);
+    }
+
+    kb_cands.sort_by(|a, b| {
+        let (af, ap) = match corpus[a.corpus_idx].node {
+            NodeRef::Note(n) => (n.fresh, n.kind.kb_priority()),
+            _ => (true, 4),
+        };
+        let (bf, bp) = match corpus[b.corpus_idx].node {
+            NodeRef::Note(n) => (n.fresh, n.kind.kb_priority()),
+            _ => (true, 4),
+        };
+        bf.cmp(&af)
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| ap.cmp(&bp))
+            .then_with(|| corpus[a.corpus_idx].node.id().cmp(corpus[b.corpus_idx].node.id()))
+    });
+    if kb_cands.len() > QUERY_KB_MAX_ENTRIES {
+        kb_cands.truncate(QUERY_KB_MAX_ENTRIES);
     }
 
     section_hits.sort_by(|a, b| {
@@ -729,15 +888,32 @@ pub fn search<'a>(
         section_hits.truncate(12);
     }
 
-    // 5. Build SearchHit list and pack strictly inside `opts.budget_tokens`.
-    let mut all_hits: AVec<'a, SearchHit<'a>> = AVec::with_capacity_in(scored.len(), alloc);
-    for (rank_idx, cand) in scored.into_iter().enumerate() {
+    // 5. Build SearchHit lists and pack strictly inside `opts.budget_tokens`.
+    let mut primary_hits: AVec<'a, SearchHit<'a>> = AVec::with_capacity_in(primary_cands.len(), alloc);
+    for cand in primary_cands {
         let node = &corpus[cand.corpus_idx].node;
-        all_hits.push(SearchHit {
-            rank: (rank_idx + 1) as u32,
+        primary_hits.push(SearchHit {
+            rank: 0,
             kind: node.kind(),
             id: AString::from_str_in(node.id(), alloc),
-            status: AString::from_str_in(node.status(), alloc),
+            status: node.status_in(alloc),
+            domain: AString::from_str_in(node.domain(), alloc),
+            score: round3(cand.score),
+            match_source: AString::from_str_in(cand.match_source, alloc),
+            ptr: cand.best_ptr,
+            summary: AString::from_str_in(node.summary(), alloc),
+            via: cand.via,
+        });
+    }
+
+    let mut kb_hits: AVec<'a, SearchHit<'a>> = AVec::with_capacity_in(kb_cands.len(), alloc);
+    for cand in kb_cands {
+        let node = &corpus[cand.corpus_idx].node;
+        kb_hits.push(SearchHit {
+            rank: 0,
+            kind: node.kind(),
+            id: AString::from_str_in(node.id(), alloc),
+            status: node.status_in(alloc),
             domain: AString::from_str_in(node.domain(), alloc),
             score: round3(cand.score),
             match_source: AString::from_str_in(cand.match_source, alloc),
@@ -751,7 +927,9 @@ pub fn search<'a>(
         opts.query,
         opts.budget_tokens,
         total_candidates,
-        all_hits,
+        kb_stale_omitted,
+        primary_hits,
+        kb_hits,
         section_hits,
         alloc,
     ))
@@ -811,28 +989,72 @@ fn query_mentions_node_exact(query: &str, node: &NodeRef<'_>) -> bool {
     })
 }
 
-/// Greedily packs hits and sections so the rendered `blaze-tab` output fits inside `budget_tokens`.
+fn note_matches_crate_name(n: &AgentNoteNode<'_>, crate_name: &str) -> bool {
+    if n.tags.as_slice().iter().any(|t| t.as_str() == crate_name) {
+        return true;
+    }
+    for p in n.paths.as_slice() {
+        if let Some(rest) = p.as_str().strip_prefix("crates/") {
+            let head = rest.split('/').next().unwrap_or(rest);
+            if head == crate_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn note_matches_doc_path(n: &AgentNoteNode<'_>, doc_path: &str) -> bool {
+    n.tags.as_slice().iter().any(|t| t.as_str() == doc_path)
+        || n.paths.as_slice().iter().any(|p| p.as_str() == doc_path)
+}
+
+/// Greedily packs primary hits, reserved KB hits (up to 20% of `budget_tokens`, max 5 entries),
+/// and sections so the rendered `blaze-tab` output fits inside `budget_tokens`.
 fn pack_to_budget<'a>(
     query: &str,
     budget_tokens: usize,
     total_candidates: usize,
-    all_hits: AVec<'a, SearchHit<'a>>,
+    kb_stale_omitted: u32,
+    primary_hits: AVec<'a, SearchHit<'a>>,
+    kb_hits: AVec<'a, SearchHit<'a>>,
     all_sections: AVec<'a, SectionHit<'a>>,
     alloc: Alloc<'a>,
 ) -> SearchResult<'a> {
     let budget = budget_tokens.max(64);
-    let mut kept_hits = all_hits;
+    let kb_budget = (budget * QUERY_KB_BUDGET_PCT) / 100;
+    let mut kept_primary = primary_hits;
+    let mut kept_kb = kb_hits;
     let mut kept_sections = all_sections;
 
+    // Enforce the 20% KB budget reservation cap (allowing 1 KB hit if no primary hits matched).
+    while !kept_kb.is_empty() && !(kept_primary.is_empty() && kept_kb.len() == 1) {
+        let kb_val = hits_to_value(kept_kb.as_slice(), alloc);
+        let rendered_kb = render_value(&kb_val, OutputFormat::Tab, alloc).unwrap_or_else(|_| AString::new_in(alloc));
+        let raw_tokens = estimate_tokens(rendered_kb.as_str());
+        let marginal_tokens = if kept_primary.is_empty() {
+            raw_tokens
+        } else {
+            raw_tokens.saturating_sub(14)
+        };
+        if marginal_tokens <= kb_budget {
+            break;
+        }
+        kept_kb.pop();
+    }
+
     loop {
+        let merged = merge_ranked_hits(kept_primary.as_slice(), kept_kb.as_slice(), alloc);
+        let omitted = total_candidates.saturating_sub(merged.len());
         let probe = SearchResult {
             query: AString::from_str_in(query, alloc),
             budget_tokens: budget,
             used_tokens: 0,
             total_candidates,
-            omitted: total_candidates.saturating_sub(kept_hits.len()),
-            hits: clone_hits(&kept_hits, alloc),
-            sections: clone_sections(&kept_sections, alloc),
+            omitted,
+            kb_stale_omitted,
+            hits: clone_hits(merged.as_slice(), alloc),
+            sections: clone_sections(kept_sections.as_slice(), alloc),
         };
         let val = search_result_to_value(&probe, alloc);
         let rendered = render_value(&val, OutputFormat::Tab, alloc).unwrap_or_else(|_| AString::new_in(alloc));
@@ -844,22 +1066,27 @@ fn pack_to_budget<'a>(
                 budget_tokens: budget,
                 used_tokens: tokens,
                 total_candidates,
-                omitted: total_candidates.saturating_sub(kept_hits.len()),
-                hits: kept_hits,
+                omitted,
+                kb_stale_omitted,
+                hits: merged,
                 sections: kept_sections,
             };
         }
 
-        // Trim sections first once we have more than 4, then alternate trimming sections and lowest-ranked hits.
+        // Trim sections first once we have more than 4, then excess primary hits (protecting
+        // reserved KB entries), then remaining sections, then KB hits only if still over budget.
         if kept_sections.len() > 4 {
             kept_sections.pop();
-        } else if kept_hits.len() > 1 {
-            kept_hits.pop();
+        } else if kept_primary.len() > 1 {
+            kept_primary.pop();
         } else if !kept_sections.is_empty() {
             kept_sections.pop();
+        } else if !kept_kb.is_empty() && (kept_kb.len() > 1 || !kept_primary.is_empty()) {
+            kept_kb.pop();
         } else {
             // Even a single hit exceeded a tiny budget: truncate its summary so we still stay within budget.
-            if let Some(first) = kept_hits.first_mut()
+            let sole = kept_primary.first_mut().or_else(|| kept_kb.first_mut());
+            if let Some(first) = sole
                 && first.summary.len() > 40
             {
                 let cut = floor_char_boundary(first.summary.as_str(), first.summary.len() / 2);
@@ -871,13 +1098,34 @@ fn pack_to_budget<'a>(
                     budget_tokens: budget,
                     used_tokens: tokens,
                     total_candidates,
-                    omitted: total_candidates.saturating_sub(kept_hits.len()),
-                    hits: kept_hits,
+                    omitted,
+                    kb_stale_omitted,
+                    hits: merged,
                     sections: kept_sections,
                 };
             }
         }
     }
+}
+
+fn merge_ranked_hits<'a>(
+    primary: &[SearchHit<'_>],
+    kb: &[SearchHit<'_>],
+    alloc: Alloc<'a>,
+) -> AVec<'a, SearchHit<'a>> {
+    let mut out = AVec::with_capacity_in(primary.len() + kb.len(), alloc);
+    for h in primary.iter().chain(kb.iter()) {
+        out.push(clone_hit(h, alloc));
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+    for (i, h) in out.as_mut_slice().iter_mut().enumerate() {
+        h.rank = (i + 1) as u32;
+    }
+    out
 }
 
 fn floor_char_boundary(s: &str, max_len: usize) -> usize {
@@ -888,21 +1136,25 @@ fn floor_char_boundary(s: &str, max_len: usize) -> usize {
     idx
 }
 
+fn clone_hit<'a>(h: &SearchHit<'_>, alloc: Alloc<'a>) -> SearchHit<'a> {
+    SearchHit {
+        rank: h.rank,
+        kind: h.kind,
+        id: AString::from_str_in(h.id.as_str(), alloc),
+        status: AString::from_str_in(h.status.as_str(), alloc),
+        domain: AString::from_str_in(h.domain.as_str(), alloc),
+        score: h.score,
+        match_source: AString::from_str_in(h.match_source.as_str(), alloc),
+        ptr: AString::from_str_in(h.ptr.as_str(), alloc),
+        summary: AString::from_str_in(h.summary.as_str(), alloc),
+        via: h.via.as_ref().map(|v| AString::from_str_in(v.as_str(), alloc)),
+    }
+}
+
 fn clone_hits<'a>(src: &[SearchHit<'_>], alloc: Alloc<'a>) -> AVec<'a, SearchHit<'a>> {
     let mut out = AVec::with_capacity_in(src.len(), alloc);
     for h in src {
-        out.push(SearchHit {
-            rank: h.rank,
-            kind: h.kind,
-            id: AString::from_str_in(h.id.as_str(), alloc),
-            status: AString::from_str_in(h.status.as_str(), alloc),
-            domain: AString::from_str_in(h.domain.as_str(), alloc),
-            score: h.score,
-            match_source: AString::from_str_in(h.match_source.as_str(), alloc),
-            ptr: AString::from_str_in(h.ptr.as_str(), alloc),
-            summary: AString::from_str_in(h.summary.as_str(), alloc),
-            via: h.via.as_ref().map(|v| AString::from_str_in(v.as_str(), alloc)),
-        });
+        out.push(clone_hit(h, alloc));
     }
     out
 }
@@ -954,7 +1206,7 @@ pub fn doc_outline<'a>(index: &CtxIndex<'_>, doc_path: &str, alloc: Alloc<'a>) -
 
     Some(OutlineReport {
         path: AString::from_str_in(doc.path.as_str(), alloc),
-        status: AString::from_str_in(doc.status.as_str(), alloc),
+        status: doc.effective_status(alloc),
         date: doc.date.as_ref().map(|s| AString::from_str_in(s.as_str(), alloc)),
         title: AString::from_str_in(doc.title.as_str(), alloc),
         summary: AString::from_str_in(doc.summary.as_str(), alloc),
@@ -964,8 +1216,9 @@ pub fn doc_outline<'a>(index: &CtxIndex<'_>, doc_path: &str, alloc: Alloc<'a>) -
 }
 
 /// Builds a focused subsystem card (`blaze-ctx area <crate-or-topic>`) combining the crate node,
-/// dependencies, reverse dependents, top exports, linked design docs, and related agent notes.
-pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> AreaReport<'a> {
+/// dependencies, reverse dependents, top exports, linked design docs, and a budgeted KB section
+/// (top 5 fresh entries, <= 350 tokens, priority `DeadEnd > Gotcha > Invariant > Howto`).
+pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc: Alloc<'a>) -> AreaReport<'a> {
     let clean = target.trim().trim_start_matches("crates/").trim_end_matches('/');
 
     let crate_match = index
@@ -985,10 +1238,8 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
     let mut dependents = AVec::new_in(alloc);
     let mut exports = AVec::new_in(alloc);
     let mut design_docs = AVec::new_in(alloc);
-    let mut notes = AVec::new_in(alloc);
 
     let mut seen_docs: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-    let mut seen_notes: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
 
     if let Some(c) = crate_match {
         for d in c.deps.as_slice() {
@@ -1003,6 +1254,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
         }
 
         // Traverse graph edges connected to this crate.
+        let mut graph_kb_ids: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
         for edge in index.edges.as_slice() {
             if edge.kind == EdgeKind::DependsOn && edge.to.as_str() == c.id.as_str() {
                 if let Some(dep_name) = edge.from.as_str().strip_prefix("crate:") {
@@ -1013,47 +1265,55 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
                     && seen_docs.insert(AString::from_str_in(d.path.as_str(), alloc))
                 {
                     design_docs.push(AreaDoc {
-                        status: AString::from_str_in(d.status.as_str(), alloc),
+                        status: d.effective_status(alloc),
                         path: AString::from_str_in(d.path.as_str(), alloc),
                         title: AString::from_str_in(d.title.as_str(), alloc),
                         ptr: format_slice_ptr(d.path.as_str(), 1, d.line_count, alloc),
                         relation: AString::from_str_in("designed_by", alloc),
                     });
                 }
-            } else if edge.kind == EdgeKind::AnnoyancesFor && edge.to.as_str() == c.id.as_str() {
-                if let Some(n) = index.notes.as_slice().iter().find(|n| n.id.as_str() == edge.from.as_str())
-                    && seen_notes.insert(AString::from_str_in(n.path.as_str(), alloc))
-                {
-                    notes.push(AreaNote {
-                        kind: AString::from_str_in(n.kind.as_str(), alloc),
-                        note_id: AString::from_str_in(n.note_id.as_str(), alloc),
-                        state: AString::from_str_in(n.state.as_deref().unwrap_or("-"), alloc),
-                        ptr: format_slice_ptr(n.path.as_str(), 1, n.line_count, alloc),
-                        summary: AString::from_str_in(n.summary.as_str(), alloc),
-                    });
-                }
+            } else if edge.kind == EdgeKind::AppliesTo && edge.to.as_str() == c.id.as_str() {
+                graph_kb_ids.insert(AString::from_str_in(edge.from.as_str(), alloc));
             }
         }
         dependents.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
-        // Also pull notes mentioning the crate name in area/summary if not already linked.
-        for n in index.notes.as_slice() {
-            if seen_notes.len() >= 15 {
-                break;
-            }
-            if !seen_notes.contains(n.path.as_str())
-                && (contains_ci(n.area.as_str(), c.name.as_str()) || contains_ci(n.summary.as_str(), c.name.as_str()))
-            {
-                seen_notes.insert(AString::from_str_in(n.path.as_str(), alloc));
-                notes.push(AreaNote {
-                    kind: AString::from_str_in(n.kind.as_str(), alloc),
-                    note_id: AString::from_str_in(n.note_id.as_str(), alloc),
-                    state: AString::from_str_in(n.state.as_deref().unwrap_or("-"), alloc),
-                    ptr: format_slice_ptr(n.path.as_str(), 1, n.line_count, alloc),
-                    summary: AString::from_str_in(n.summary.as_str(), alloc),
+        // Collect candidate KB notes: exact path/crate matches first (tier 0), indirect mentions second (tier 1).
+        let mut kb_cands: AVec<'a, (u8, usize)> = AVec::new_in(alloc);
+        let mut kb_stale_omitted = 0u32;
+        for (idx, n) in index.notes.as_slice().iter().enumerate() {
+            let exact = note_matches_crate_name(n, c.name.as_str())
+                || n.paths.as_slice().iter().any(|p| {
+                    p.as_str() == c.path.as_str()
+                        || p.as_str()
+                            .strip_prefix(c.path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
                 });
+            let indirect = !exact
+                && (graph_kb_ids.contains(n.id.as_str())
+                    || contains_ci(n.area.as_str(), c.name.as_str())
+                    || contains_ci(n.summary.as_str(), c.name.as_str())
+                    || n.symbols
+                        .as_slice()
+                        .iter()
+                        .any(|sym| c.exports.as_slice().iter().any(|ex| ex.name.as_str() == sym.as_str())));
+
+            let tier = if exact {
+                0u8
+            } else if indirect {
+                1u8
+            } else {
+                continue;
+            };
+
+            if !n.fresh && !opts.include_stale {
+                kb_stale_omitted = kb_stale_omitted.saturating_add(1);
+                continue;
             }
+            kb_cands.push((tier, idx));
         }
+
+        let kb = pack_area_kb(index.notes.as_slice(), kb_cands, alloc);
 
         return AreaReport {
             target: AString::from_str_in(target, alloc),
@@ -1067,11 +1327,12 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
             dependents,
             exports,
             design_docs,
-            notes,
+            kb,
+            kb_stale_omitted,
         };
     }
 
-    // Topic / domain fallback: gather matching docs and agent notes for the topic string.
+    // Topic / domain fallback: gather matching docs and budgeted KB notes for the topic string.
     let domain = crate::tree::classify_domain(clean);
     for d in index.docs.as_slice() {
         if contains_ci(d.path.as_str(), clean)
@@ -1080,7 +1341,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
         {
             if design_docs.len() < 12 {
                 design_docs.push(AreaDoc {
-                    status: AString::from_str_in(d.status.as_str(), alloc),
+                    status: d.effective_status(alloc),
                     path: AString::from_str_in(d.path.as_str(), alloc),
                     title: AString::from_str_in(d.title.as_str(), alloc),
                     ptr: format_slice_ptr(d.path.as_str(), 1, d.line_count, alloc),
@@ -1089,22 +1350,30 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
             }
         }
     }
-    for n in index.notes.as_slice() {
-        if contains_ci(n.area.as_str(), clean)
-            || contains_ci(n.summary.as_str(), clean)
-            || n.domain.as_str().eq_ignore_ascii_case(clean)
-        {
-            if notes.len() < 12 {
-                notes.push(AreaNote {
-                    kind: AString::from_str_in(n.kind.as_str(), alloc),
-                    note_id: AString::from_str_in(n.note_id.as_str(), alloc),
-                    state: AString::from_str_in(n.state.as_deref().unwrap_or("-"), alloc),
-                    ptr: format_slice_ptr(n.path.as_str(), 1, n.line_count, alloc),
-                    summary: AString::from_str_in(n.summary.as_str(), alloc),
-                });
-            }
+
+    let mut kb_cands: AVec<'a, (u8, usize)> = AVec::new_in(alloc);
+    let mut kb_stale_omitted = 0u32;
+    for (idx, n) in index.notes.as_slice().iter().enumerate() {
+        let exact = n.tags.as_slice().iter().any(|t| t.as_str().eq_ignore_ascii_case(clean))
+            || n.paths.as_slice().iter().any(|p| p.as_str().eq_ignore_ascii_case(clean))
+            || n.domain.as_str().eq_ignore_ascii_case(clean);
+        let indirect = !exact
+            && (contains_ci(n.area.as_str(), clean) || contains_ci(n.summary.as_str(), clean));
+        let tier = if exact {
+            0u8
+        } else if indirect {
+            1u8
+        } else {
+            continue;
+        };
+        if !n.fresh && !opts.include_stale {
+            kb_stale_omitted = kb_stale_omitted.saturating_add(1);
+            continue;
         }
+        kb_cands.push((tier, idx));
     }
+
+    let kb = pack_area_kb(index.notes.as_slice(), kb_cands, alloc);
 
     AreaReport {
         target: AString::from_str_in(target, alloc),
@@ -1118,8 +1387,48 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, alloc: Alloc<'a>) -> 
         dependents,
         exports,
         design_docs,
-        notes,
+        kb,
+        kb_stale_omitted,
     }
+}
+
+/// Orders KB candidates by `(match_tier, !fresh, kb_priority, note_id)` and packs up to
+/// [`AREA_KB_MAX_ENTRIES`] entries within [`AREA_KB_BUDGET_TOKENS`] rendered `blaze-tab` tokens.
+fn pack_area_kb<'a>(
+    notes: &[AgentNoteNode<'_>],
+    mut cands: AVec<'a, (u8, usize)>,
+    alloc: Alloc<'a>,
+) -> AVec<'a, AreaNote<'a>> {
+    cands.sort_by(|&(ta, ia), &(tb, ib)| {
+        let na = &notes[ia];
+        let nb = &notes[ib];
+        ta.cmp(&tb)
+            .then_with(|| nb.fresh.cmp(&na.fresh))
+            .then_with(|| na.kind.kb_priority().cmp(&nb.kind.kb_priority()))
+            .then_with(|| na.note_id.as_str().cmp(nb.note_id.as_str()))
+    });
+
+    let mut kb = AVec::new_in(alloc);
+    for (_, idx) in cands {
+        if kb.len() >= AREA_KB_MAX_ENTRIES {
+            break;
+        }
+        let n = &notes[idx];
+        kb.push(AreaNote {
+            kind: AString::from_str_in(n.kind.as_str(), alloc),
+            note_id: AString::from_str_in(n.note_id.as_str(), alloc),
+            state: AString::from_str_in(if n.fresh { "fresh" } else { "stale" }, alloc),
+            ptr: n.ptr(alloc),
+            summary: AString::from_str_in(n.summary.as_str(), alloc),
+        });
+        let val = kb_notes_to_value(kb.as_slice(), alloc);
+        let rendered = render_value(&val, OutputFormat::Tab, alloc).unwrap_or_else(|_| AString::new_in(alloc));
+        if estimate_tokens(rendered.as_str()) > AREA_KB_BUDGET_TOKENS {
+            kb.pop();
+            break;
+        }
+    }
+    kb
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {

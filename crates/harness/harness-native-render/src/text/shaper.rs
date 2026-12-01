@@ -345,7 +345,7 @@ const CUT_LINES: usize = 64;
 
 /// Before each unit and after the last, whether a line may break there: UAX #14 as ICU4X has it, with LB20a, which
 /// ICU4X does not apply: a word-initial hyphen keeps to its word (`a -b`). Where CoreText breaks against UAX #14 (after
-/// a space before `)`, `/`, `.` or a word joiner; after a `”` that follows a space) this does not (docs/text-layout.md,
+/// a space before `)`, `/`, `.` or a word joiner; after a `”` that follows a space) this does not (den:docs/text-layout.md,
 /// "Where den's typesetter differs from CoreText"). Code breaks only after white space, as an editor wraps it:
 /// UAX #14 parts `|>` after its `|`, and CoreText puts a `{` after a space on the next line; a token wider than the
 /// line is cut at a grapheme.

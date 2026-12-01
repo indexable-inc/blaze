@@ -36,7 +36,7 @@
 use blaze_body::body::{ItemKey, PTy};
 use blaze_body::{
     BinOp, Block, BlockKind, Callee, CastKind, ConstKind, Edge, Local, Operand, Place, Proj, Span, StmtKind,
-    Value, Verified,
+    UnOp, Value, Verified,
 };
 use blaze_int::Cast;
 use blaze_own::{AVec, Alloc, Vec};
@@ -162,6 +162,9 @@ pub struct Scan<'a, I> {
     pub calls: AVec<'a, Call<I>>,
     pub subs: AVec<'a, Sub>,
     pub bound_args: AVec<'a, BoundArg<I>>,
+    /// Effect words exempted by a `trusted = "<reason>"` mark on this body's item; masked out of
+    /// its settled summary in [`crate::solve::Solver`].
+    pub trusted: EffectSet,
 }
 
 impl<I: Copy> Scan<'_, I> {
@@ -450,7 +453,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                     push_once(into, Fact::Region { root: Root::Global, mode: Mode::Shared, how: How::Exact });
                 }
             }
-            Value::Aggregate { operands, .. } => {
+            Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
                 for op in self.body.ops(operands) {
                     have!(self.operand_facts(op, into));
                 }
@@ -465,7 +468,8 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
             | Value::Len(_)
             | Value::Discriminant(_)
             | Value::SizeOf(_)
-            | Value::AlignOf(_) => {}
+            | Value::AlignOf(_)
+            | Value::OffsetOf { .. } => {}
         }
         Ok(Answer::Have(()))
     }
@@ -662,85 +666,96 @@ pub fn scan<'a, F: EffectFacts>(body: Verified<'_>, facts: &F, alloc: Alloc<'a>)
     let mut calls = Vec::new_in(alloc);
     let mut subs = Vec::new_in(alloc);
     let mut bound_args = Vec::new_in(alloc);
+    let ssa = build_ssa_consts(body, alloc);
+    let reachable = have!(compute_reachable(body, facts, &ssa, alloc));
 
-    for s in 0..body.stmts() {
-        let row = body.stmt(blaze_body::Stmt(s));
-        let at = row.span;
-        match row.kind {
-            StmtKind::Assign { value, .. } => have!(value_events(&w, value, at, &mut out)),
-            StmtKind::Call { callee, args, .. } | StmtKind::TailCall { callee, args } => {
-                let callee = body.callee(callee);
-                for op in body.ops(args) {
-                    have!(operand_events(&w, op, at, &mut out));
-                }
-                let target = match callee {
-                    Callee::Value(op) => {
+    for b in 0..body.blocks() {
+        if !reachable[idx(b)] {
+            continue;
+        }
+        let range = body.block(Block(b)).stmts;
+        for s in range.start..range.end {
+            let row = body.stmt(blaze_body::Stmt(s));
+            let at = row.span;
+            match row.kind {
+                StmtKind::Assign { value, .. } => have!(value_events(&w, value, at, &mut out)),
+                StmtKind::Call { callee, args, .. } | StmtKind::TailCall { callee, args } => {
+                    let callee = body.callee(callee);
+                    for op in body.ops(args) {
                         have!(operand_events(&w, op, at, &mut out));
-                        ask!(facts.callable(have!(w.operand_ty(op))))
                     }
-                    _ => ask!(facts.callee(callee)),
-                };
-                let mut arg_subs: AVec<'a, Sub> = Vec::new_in(alloc);
-                for (op, arg) in body.ops(args).zip(0u32..) {
-                    have!(arg_subs_of(&w, op, arg, &mut arg_subs));
-                    if !matches!(callee, Callee::Value(_)) {
-                        if let Some(bound) = ask!(facts.bound(callee, arg)) {
-                            let value = ask!(facts.callable(have!(w.operand_ty(op))));
-                            bound_args.push(BoundArg { at, arg, bound, value });
+                    let target = match callee {
+                        Callee::Value(op) => {
+                            have!(operand_events(&w, op, at, &mut out));
+                            ask!(facts.callable(have!(w.operand_ty(op))))
+                        }
+                        _ => ask!(facts.callee(callee)),
+                    };
+                    let mut arg_subs: AVec<'a, Sub> = Vec::new_in(alloc);
+                    for (op, arg) in body.ops(args).zip(0u32..) {
+                        have!(arg_subs_of(&w, op, arg, &mut arg_subs));
+                        if !matches!(callee, Callee::Value(_)) {
+                            if let Some(bound) = ask!(facts.bound(callee, arg)) {
+                                let value = ask!(facts.callable(have!(w.operand_ty(op))));
+                                bound_args.push(BoundArg { at, arg, bound, value });
+                            }
                         }
                     }
-                }
-                record_target(target, at, arg_subs, &mut out, &mut calls, &mut subs)?;
-            }
-            StmtKind::Drop { place, .. } => {
-                let ty = have!(w.walk(place)).ty();
-                if let Some(target) = ask!(facts.drop_glue(ty)) {
-                    // The glue takes `&mut place`: its reach is the place's memory, exclusively.
-                    let mut f = Vec::new_in(alloc);
-                    have!(w.address_of(place, &mut f));
-                    let mut arg_subs = Vec::new_in(alloc);
-                    subs_from_facts(&w, &f, 0, Some(Mode::Excl), &mut arg_subs);
                     record_target(target, at, arg_subs, &mut out, &mut calls, &mut subs)?;
                 }
-            }
-            StmtKind::Assert { cond, expected, .. } => {
-                let holds = match cond {
-                    Operand::Const(c) => match body.konst(c).kind {
-                        ConstKind::Scalar { bits } => (bits != 0) == expected,
-                        _ => false,
-                    },
-                    Operand::Copy(_) | Operand::Move(_) => false,
-                };
-                if !holds {
-                    out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Assert) });
+                StmtKind::Drop { place, .. } => {
+                    let ty = have!(w.walk(place)).ty();
+                    if let Some(target) = ask!(facts.drop_glue(ty)) {
+                        // The glue takes `&mut place`: its reach is the place's memory, exclusively.
+                        let mut f = Vec::new_in(alloc);
+                        have!(w.address_of(place, &mut f));
+                        let mut arg_subs = Vec::new_in(alloc);
+                        subs_from_facts(&w, &f, 0, Some(Mode::Excl), &mut arg_subs);
+                        record_target(target, at, arg_subs, &mut out, &mut calls, &mut subs)?;
+                    }
                 }
+                StmtKind::Assert { cond, expected, .. } => {
+                    let holds = have!(eval_const_bool(body, facts, &ssa, cond, 0)).is_some_and(|v| v == expected);
+                    if !holds {
+                        out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Assert) });
+                    }
+                }
+                StmtKind::Switch { on, .. } => have!(operand_events(&w, on, at, &mut out)),
+                StmtKind::Terminate => out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) }),
+                StmtKind::InlineAsm { .. } => {
+                    let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
+                    out.word(EffectSet::ALL, w);
+                }
+                StmtKind::StorageLive(_)
+                | StmtKind::StorageDead(_)
+                | StmtKind::Activate(_)
+                | StmtKind::FakeRead(_)
+                | StmtKind::SetDiscriminant { .. }
+                | StmtKind::Deinit(_)
+                | StmtKind::Goto(_)
+                | StmtKind::Suspend { .. }
+                | StmtKind::Cancelled
+                | StmtKind::Return
+                | StmtKind::Unreachable
+                | StmtKind::Resume => {}
             }
-            StmtKind::Switch { on, .. } => have!(operand_events(&w, on, at, &mut out)),
-            StmtKind::Terminate => out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) }),
-            StmtKind::InlineAsm { .. } => {
-                let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
-                out.word(EffectSet::ALL, w);
-            }
-            StmtKind::StorageLive(_)
-            | StmtKind::StorageDead(_)
-            | StmtKind::Activate(_)
-            | StmtKind::FakeRead(_)
-            | StmtKind::SetDiscriminant { .. }
-            | StmtKind::Deinit(_)
-            | StmtKind::Goto(_)
-            | StmtKind::Suspend { .. }
-            | StmtKind::Cancelled
-            | StmtKind::Return
-            | StmtKind::Unreachable
-            | StmtKind::Resume => {}
         }
     }
 
-    if let Some(at) = first_cycle(body, alloc) {
+    if let Some(at) = first_cycle(body, &reachable, alloc) {
         out.word(EffectSet::DIVERGE, Witness { at, cause: Cause::Op(Op::Loop) });
     }
 
-    Ok(Answer::Have(Scan { row: out.row, witness: out.witness, via: out.via, hops, calls, subs, bound_args }))
+    Ok(Answer::Have(Scan {
+        row: out.row,
+        witness: out.witness,
+        via: out.via,
+        hops,
+        calls,
+        subs,
+        bound_args,
+        trusted: EffectSet::PURE,
+    }))
 }
 
 /// Writes a call's target: a summary to substitute, or a row, or every word.
@@ -840,7 +855,7 @@ fn value_events<F: EffectFacts>(w: &Walker<'_, '_, '_, F>, value: Value, at: Spa
             have!(operand_events(w, lhs, at, out));
             have!(operand_events(w, rhs, at, out));
         }
-        Value::Aggregate { operands, .. } => {
+        Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
             for op in w.body.ops(operands) {
                 have!(operand_events(w, op, at, out));
             }
@@ -884,14 +899,63 @@ fn value_events<F: EffectFacts>(w: &Walker<'_, '_, '_, F>, value: Value, at: Spa
         | Value::Len(_)
         | Value::Discriminant(_)
         | Value::SizeOf(_)
-        | Value::AlignOf(_) => {}
+        | Value::AlignOf(_)
+        | Value::OffsetOf { .. } => {}
     }
     Ok(Answer::Have(()))
 }
 
+/// Computes blocks reachable from `Block(0)`, pruning statically dead arms of `StmtKind::Switch`
+/// whose discriminant folds to a compile-time constant (`debug_assert!(CONST_TRUE)`,
+/// `if EMULATE_ATOMIC_BOOL`, `if cfg!(feature = ...)`).
+fn compute_reachable<'a, F: EffectFacts>(
+    body: Verified<'_>,
+    facts: &F,
+    ssa: &[Option<Option<Value>>],
+    alloc: Alloc<'a>,
+) -> Got<AVec<'a, bool>, F> {
+    let blocks = idx(body.blocks());
+    let mut reachable: AVec<'a, bool> = Vec::with_capacity_in(blocks, alloc);
+    reachable.resize(blocks, false);
+    if blocks == 0 {
+        return Ok(Answer::Have(reachable));
+    }
+    let mut work: AVec<'a, u32> = Vec::new_in(alloc);
+    reachable[0] = true;
+    work.push(0);
+    while let Some(b) = work.pop() {
+        let term = body.stmt(body.terminator(Block(b))).kind;
+        if let StmtKind::Switch { on, cases, otherwise } = term
+            && let Some(val) = have!(eval_const_scalar(body, facts, ssa, on, 0))
+        {
+            let mut chosen = otherwise;
+            for (case_val, target) in body.cases(cases) {
+                if case_val == val {
+                    chosen = target;
+                    break;
+                }
+            }
+            let to = chosen.0;
+            if !reachable[idx(to)] {
+                reachable[idx(to)] = true;
+                work.push(to);
+            }
+            continue;
+        }
+        body.for_each_edge(&term, |to, _edge| {
+            let n = to.0;
+            if !reachable[idx(n)] {
+                reachable[idx(n)] = true;
+                work.push(n);
+            }
+        });
+    }
+    Ok(Answer::Have(reachable))
+}
+
 /// The span of a block on a cycle of the control-flow graph (normal edges, ordinary blocks),
 /// if there is one: the first statement of the block a back edge returns to.
-fn first_cycle(body: Verified<'_>, alloc: Alloc<'_>) -> Option<Span> {
+fn first_cycle(body: Verified<'_>, reachable: &[bool], alloc: Alloc<'_>) -> Option<Span> {
     // Iterative depth-first search: 0 unseen, 1 on the path, 2 done.
     let blocks = idx(body.blocks());
     let mut color: AVec<'_, u8> = Vec::new_in(alloc);
@@ -902,10 +966,10 @@ fn first_cycle(body: Verified<'_>, alloc: Alloc<'_>) -> Option<Span> {
     for b in 0..body.blocks() {
         let mut next = Vec::new_in(alloc);
         let row = body.block(Block(b));
-        if row.kind == BlockKind::Normal {
+        if reachable[idx(b)] && row.kind == BlockKind::Normal {
             let term = body.stmt(body.terminator(Block(b))).kind;
             body.for_each_edge(&term, |to, edge| {
-                if edge == Edge::Normal && body.block(to).kind == BlockKind::Normal {
+                if edge == Edge::Normal && reachable[idx(to.0)] && body.block(to).kind == BlockKind::Normal {
                     next.push(to.0);
                 }
             });
@@ -914,7 +978,7 @@ fn first_cycle(body: Verified<'_>, alloc: Alloc<'_>) -> Option<Span> {
     }
     let mut stack: AVec<'_, (u32, usize)> = Vec::new_in(alloc);
     for start in 0..body.blocks() {
-        if color[idx(start)] != 0 {
+        if !reachable[idx(start)] || color[idx(start)] != 0 {
             continue;
         }
         color[idx(start)] = 1;
@@ -946,4 +1010,301 @@ fn first_cycle(body: Verified<'_>, alloc: Alloc<'_>) -> Option<Span> {
         }
     }
     None
+}
+
+/// Maximum recursion depth when folding single-assignment constant assert conditions (rule 18).
+const MAX_CONST_ASSERT_DEPTH: usize = 8;
+
+/// Single-assignment value map for constant-assert folding: `Some(Some(val))` means the local is
+/// assigned whole exactly once, is not a parameter, and never has its address taken; `Some(None)`
+/// means it was assigned more than once or had its address taken (never folded).
+fn build_ssa_consts<'a>(body: Verified<'_>, alloc: Alloc<'a>) -> AVec<'a, Option<Option<Value>>> {
+    let locals = idx(body.locals());
+    let mut defs: AVec<'a, Option<Option<Value>>> = Vec::with_capacity_in(locals, alloc);
+    defs.resize(locals, None);
+    // Parameters are caller-provided, never constant.
+    for j in 0..body.args() {
+        if let Some(slot) = defs.get_mut(idx(j + 1)) {
+            *slot = Some(None);
+        }
+    }
+    let invalidate = |defs: &mut AVec<'a, Option<Option<Value>>>, p: Place| {
+        let l = body.place(p).local.0;
+        if let Some(slot) = defs.get_mut(idx(l)) {
+            *slot = Some(None);
+        }
+    };
+    for s in 0..body.stmts() {
+        match body.stmt(blaze_body::Stmt(s)).kind {
+            StmtKind::Assign { dest, value } => {
+                let prow = body.place(dest);
+                if prow.parent.is_some() {
+                    invalidate(&mut defs, dest);
+                } else if let Some(slot) = defs.get_mut(idx(prow.local.0)) {
+                    match *slot {
+                        None => *slot = Some(Some(value)),
+                        Some(_) => *slot = Some(None),
+                    }
+                }
+                match value {
+                    Value::Borrow { place, .. } | Value::RawAddr { place, .. } => invalidate(&mut defs, place),
+                    _ => {}
+                }
+            }
+            StmtKind::Call { dest: Some(p), .. }
+            | StmtKind::Do { dest: p, .. }
+            | StmtKind::SetDiscriminant { place: p, .. } => invalidate(&mut defs, p),
+            StmtKind::InlineAsm { operands, .. } => {
+                for op in body.ops(operands) {
+                    if let Operand::Copy(p) | Operand::Move(p) = op {
+                        invalidate(&mut defs, p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    defs
+}
+
+fn operand_local_ty(body: Verified<'_>, op: Operand) -> Option<PTy> {
+    match op {
+        Operand::Const(c) => Some(body.konst(c).ty),
+        Operand::Copy(p) | Operand::Move(p) => {
+            let row = body.place(p);
+            if row.parent.is_none() {
+                Some(body.local(row.local).ty)
+            } else if let Some(Proj::Field { ty, .. }) = row.proj {
+                Some(ty)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn eval_const_bool<F: EffectFacts>(
+    body: Verified<'_>,
+    facts: &F,
+    ssa: &[Option<Option<Value>>],
+    op: Operand,
+    depth: usize,
+) -> Got<Option<bool>, F> {
+    Ok(Answer::Have(have!(eval_const_scalar(body, facts, ssa, op, depth)).map(|bits| bits != 0)))
+}
+
+fn eval_const_scalar<F: EffectFacts>(
+    body: Verified<'_>,
+    facts: &F,
+    ssa: &[Option<Option<Value>>],
+    op: Operand,
+    depth: usize,
+) -> Got<Option<u128>, F> {
+    if depth >= MAX_CONST_ASSERT_DEPTH {
+        return Ok(Answer::Have(None));
+    }
+    match op {
+        Operand::Const(c) => match body.konst(c).kind {
+            ConstKind::Scalar { bits } => Ok(Answer::Have(Some(bits))),
+            ConstKind::Item { key, .. } => Ok(Answer::Have(ask!(facts.const_item_scalar(key)))),
+            ConstKind::Param(ix) => Ok(Answer::Have(facts.const_param_scalar(ix))),
+            _ => Ok(Answer::Have(None)),
+        },
+        Operand::Copy(p) | Operand::Move(p) => {
+            let row = body.place(p);
+            if let (Some(parent), Some(Proj::Field { index: 1, .. })) = (row.parent, row.proj) {
+                let prow = body.place(parent);
+                if prow.parent.is_none()
+                    && let Some(Some(Value::CheckedBinary { op: bop, lhs, rhs })) = ssa.get(idx(prow.local.0)).copied().flatten()
+                {
+                    return Ok(Answer::Have(
+                        have!(eval_checked_overflow(body, facts, ssa, bop, lhs, rhs, depth + 1)).map(u128::from),
+                    ));
+                }
+                return Ok(Answer::Have(None));
+            }
+            if row.parent.is_some() {
+                return Ok(Answer::Have(None));
+            }
+            let Some(val) = ssa.get(idx(row.local.0)).copied().flatten().flatten() else {
+                return Ok(Answer::Have(None));
+            };
+            match val {
+                Value::Use(inner) => eval_const_scalar(body, facts, ssa, inner, depth + 1),
+                Value::SizeOf(ty) => Ok(Answer::Have(facts.type_size(ty).map(u128::from))),
+                Value::Unary { op: UnOp::Not, operand } => {
+                    let Some(v) = have!(eval_const_scalar(body, facts, ssa, operand, depth + 1)) else {
+                        return Ok(Answer::Have(None));
+                    };
+                    let out = if let Some((_, bits)) = operand_local_ty(body, operand).and_then(|t| facts.int_width(t)) {
+                        let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                        (!v) & mask
+                    } else {
+                        u128::from(v == 0)
+                    };
+                    Ok(Answer::Have(Some(out)))
+                }
+                Value::Cast { kind: CastKind::IntToInt, operand, ty } => {
+                    let Some(mut v) = have!(eval_const_scalar(body, facts, ssa, operand, depth + 1)) else {
+                        return Ok(Answer::Have(None));
+                    };
+                    if let Some((true, src_bits)) = operand_local_ty(body, operand).and_then(|t| facts.int_width(t)) {
+                        v = sign_extend(v, src_bits) as u128;
+                    }
+                    let Some((_, dst_bits)) = facts.int_width(ty) else {
+                        return Ok(Answer::Have(None));
+                    };
+                    let mask = if dst_bits >= 128 { u128::MAX } else { (1u128 << dst_bits) - 1 };
+                    Ok(Answer::Have(Some(v & mask)))
+                }
+                Value::Binary { op: bop, lhs, rhs } => {
+                    let l = have!(eval_const_scalar(body, facts, ssa, lhs, depth + 1));
+                    let r = have!(eval_const_scalar(body, facts, ssa, rhs, depth + 1));
+                    let res = match bop {
+                        BinOp::BitAnd => {
+                            if l == Some(0) || r == Some(0) {
+                                Some(0)
+                            } else {
+                                l.zip(r).map(|(a, b)| a & b)
+                            }
+                        }
+                        BinOp::BitOr => l.zip(r).map(|(a, b)| a | b),
+                        BinOp::BitXor => l.zip(r).map(|(a, b)| a ^ b),
+                        BinOp::Eq => l.zip(r).map(|(a, b)| u128::from(a == b)),
+                        BinOp::Ne => l.zip(r).map(|(a, b)| u128::from(a != b)),
+                        BinOp::Lt => l.zip(r).and_then(|(a, b)| {
+                            let (signed, bits) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t))?;
+                            Some(u128::from(cmp_ints(a, b, signed, bits).is_lt()))
+                        }),
+                        BinOp::Le => l.zip(r).and_then(|(a, b)| {
+                            let (signed, bits) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t))?;
+                            Some(u128::from(cmp_ints(a, b, signed, bits).is_le()))
+                        }),
+                        BinOp::Gt => l.zip(r).and_then(|(a, b)| {
+                            let (signed, bits) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t))?;
+                            Some(u128::from(cmp_ints(a, b, signed, bits).is_gt()))
+                        }),
+                        BinOp::Ge => l.zip(r).and_then(|(a, b)| {
+                            let (signed, bits) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t))?;
+                            Some(u128::from(cmp_ints(a, b, signed, bits).is_ge()))
+                        }),
+                        BinOp::Add | BinOp::Sub | BinOp::Mul => l.zip(r).and_then(|(a, b)| {
+                            let (_, bits) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t))?;
+                            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                            let v = match bop {
+                                BinOp::Add => a.wrapping_add(b),
+                                BinOp::Sub => a.wrapping_sub(b),
+                                BinOp::Mul => a.wrapping_mul(b),
+                                _ => return None,
+                            };
+                            Some(v & mask)
+                        }),
+                        BinOp::Div | BinOp::Rem => l.zip(r).and_then(|(a, b)| {
+                            let (signed, bits) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t))?;
+                            let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                            if signed {
+                                let sa = sign_extend(a, bits);
+                                let sb = sign_extend(b, bits);
+                                let out = if matches!(bop, BinOp::Div) { sa.checked_div(sb)? } else { sa.checked_rem(sb)? };
+                                Some((out as u128) & mask)
+                            } else {
+                                let ua = a & mask;
+                                let ub = b & mask;
+                                if ub == 0 {
+                                    return None;
+                                }
+                                Some(if matches!(bop, BinOp::Div) { ua / ub } else { ua % ub })
+                            }
+                        }),
+                        _ => None,
+                    };
+                    Ok(Answer::Have(res))
+                }
+                _ => Ok(Answer::Have(None)),
+            }
+        }
+    }
+}
+
+fn sign_extend(bits_val: u128, width: u32) -> i128 {
+    if width >= 128 {
+        bits_val as i128
+    } else {
+        let shift = 128 - width;
+        ((bits_val << shift) as i128) >> shift
+    }
+}
+
+fn cmp_ints(a: u128, b: u128, signed: bool, width: u32) -> core::cmp::Ordering {
+    if signed {
+        sign_extend(a, width).cmp(&sign_extend(b, width))
+    } else {
+        let mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+        (a & mask).cmp(&(b & mask))
+    }
+}
+
+fn eval_checked_overflow<F: EffectFacts>(
+    body: Verified<'_>,
+    facts: &F,
+    ssa: &[Option<Option<Value>>],
+    bop: BinOp,
+    lhs: Operand,
+    rhs: Operand,
+    depth: usize,
+) -> Got<Option<bool>, F> {
+    let Some((signed, bits)) = operand_local_ty(body, lhs).and_then(|t| facts.int_width(t)) else {
+        return Ok(Answer::Have(None));
+    };
+    match bop {
+        BinOp::Shl | BinOp::Shr => {
+            // Shift overflow depends ONLY on the shift amount `rhs`, not on `lhs`.
+            let Some(r) = have!(eval_const_scalar(body, facts, ssa, rhs, depth)) else {
+                return Ok(Answer::Have(None));
+            };
+            if let Some((rhs_signed, rhs_bits)) = operand_local_ty(body, rhs).and_then(|t| facts.int_width(t))
+                && rhs_signed
+                && sign_extend(r, rhs_bits) < 0
+            {
+                return Ok(Answer::Have(Some(true)));
+            }
+            Ok(Answer::Have(Some(r >= u128::from(bits))))
+        }
+        BinOp::Add | BinOp::Sub | BinOp::Mul => {
+            let Some(l) = have!(eval_const_scalar(body, facts, ssa, lhs, depth)) else {
+                return Ok(Answer::Have(None));
+            };
+            let Some(r) = have!(eval_const_scalar(body, facts, ssa, rhs, depth)) else {
+                return Ok(Answer::Have(None));
+            };
+            if signed {
+                let sa = sign_extend(l, bits);
+                let sb = sign_extend(r, bits);
+                let (min, max) = if bits >= 128 {
+                    (i128::MIN, i128::MAX)
+                } else {
+                    (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+                };
+                let res = match bop {
+                    BinOp::Add => sa.checked_add(sb),
+                    BinOp::Sub => sa.checked_sub(sb),
+                    BinOp::Mul => sa.checked_mul(sb),
+                    _ => return Ok(Answer::Have(None)),
+                };
+                Ok(Answer::Have(Some(res.is_none_or(|v| v < min || v > max))))
+            } else {
+                let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+                let a = l & mask;
+                let b = r & mask;
+                let overflow = match bop {
+                    BinOp::Add => a.checked_add(b).is_none_or(|v| v > mask),
+                    BinOp::Sub => a < b,
+                    BinOp::Mul => a.checked_mul(b).is_none_or(|v| v > mask),
+                    _ => return Ok(Answer::Have(None)),
+                };
+                Ok(Answer::Have(Some(overflow)))
+            }
+        }
+        _ => Ok(Answer::Have(None)),
+    }
 }

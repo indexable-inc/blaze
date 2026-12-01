@@ -2553,7 +2553,9 @@ impl Held {
             if self.at.contains_key(&key) {
                 continue;
             }
-            self.batch.put_known(entry, other.batch.payload(entry)).expect("it fit before");
+            if let Err(err) = self.batch.put_known(entry, other.batch.payload(entry)) {
+                panic!("it fit before: {err:?}");
+            }
             self.at.insert(key, self.batch.entries.len() - 1);
         }
     }
@@ -8620,7 +8622,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 if held.at.contains_key(&key) {
                     continue;
                 }
-                held.batch.put_known(entry, old.batch.payload(entry)).expect("it fit before");
+                if let Err(err) = held.batch.put_known(entry, old.batch.payload(entry)) {
+                    panic!("it fit before: {err:?}");
+                }
                 held.at.insert(key, held.batch.entries.len() - 1);
             }
         }
@@ -9057,14 +9061,8 @@ impl<A: Allocator + Clone> Plain<A> {
         self.complete_with_par(completion, now_ns, &[], &[], par, effects);
     }
 
-    /// [`Plain::complete`] with the external commit `batches` and `records` kept alive by the
+    /// [`Plain::complete_par`] with the external commit `batches` and `records` kept alive by the
     /// driver across a streamed commit ([`Plain::commit_records`]).
-    #[allow(dead_code, reason = "serial wrapper over complete_with_par")]
-    pub(super) fn complete_with(&mut self, completion: Completion, now_ns: u64, batches: &[&Batch], records: &[LentRecord<'_>], effects: &mut EffectList) {
-        self.complete_with_par(completion, now_ns, batches, records, &Serial, effects);
-    }
-
-    /// Parallel twin of [`Plain::complete_with`]: verifies large earlier-boot segments through `par`.
     pub(super) fn complete_with_par<P: Par>(
         &mut self,
         completion: Completion,

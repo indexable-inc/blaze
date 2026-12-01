@@ -1573,6 +1573,10 @@ impl<'a: 'n, 'n> StoreTexts<'n> for &'a crate::job_texts::JobTexts<'n> {
     }
 }
 
+/// Rule 18 cap on cached `CurrentFile` outlines per [`StoreLoad`] under `CratesFrom::Opened`
+/// (prevents re-lexing & re-outlining large `core`/`alloc`/dep source files on every lookup).
+const MOST_OPENED_FILE_ITEMS: usize = 4096;
+
 /// front2's [`Load`] over crates read from the store: `crates`' crate `i` is the reader's crate
 /// `i` (the program's own at 0, as `Records::new`'s keys), `texts` the world's trees.
 pub(crate) struct StoreLoad<'n> {
@@ -1592,6 +1596,9 @@ pub(crate) struct StoreLoad<'n> {
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
     expansion_cache: Option<&'n SharedExpansionCache>,
     outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
+    /// Bounded per-loader cache of outlined `CurrentFile` views for `CratesFrom::Opened` (e.g.
+    /// `blaze run`), keyed by `(krate, file_index, edition_byte)`.
+    opened_file_items: RefCell<blaze_hash::HashMap<(usize, u32, u8), CurrentFile<'n>, Alloc<'n>>>,
     /// Each (crate, call) whose expansion was asked and none was served, with why when its
     /// directory names one ([`ExpansionRecordsError::Missing`]: the store lacks its record; a
     /// damaged row); `None`: the crate made no text for the call.
@@ -1676,7 +1683,22 @@ impl<'n> StoreLoad<'n> {
             }
             CratesFrom::Opened(list) => CratesFrom::Opened(list),
         };
-        StoreLoad { crates, refused: core::cell::Cell::new(None), packages, texts, digests, cx, snapshot, expansion_keys, expansion_cache: None, outlines, unserved: RefCell::new(AVec::new_in(alloc)), alloc, bump }
+        StoreLoad {
+            crates,
+            refused: core::cell::Cell::new(None),
+            packages,
+            texts,
+            digests,
+            cx,
+            snapshot,
+            expansion_keys,
+            expansion_cache: None,
+            outlines,
+            opened_file_items: RefCell::new(blaze_hash::HashMap::new_in(alloc)),
+            unserved: RefCell::new(AVec::new_in(alloc)),
+            alloc,
+            bump,
+        }
     }
 
     /// Attaches a stage-wide bounded [`SharedExpansionCache`] so compressed expansion records are
@@ -1751,12 +1773,12 @@ impl<'n> StoreLoad<'n> {
         let Some(records) = self.records_of(krate) else { return Ok(None) };
         let Some(entry) = records.expansions.entry(call).map_err(ExpansionReadError::Record)? else { return Ok(None) };
         let key = Key(entry.record);
-        let snapshot = self.snapshot.ok_or(ExpansionReadError::NoSnapshot { call, key })?;
+        let snapshot = self.snapshot.ok_or_else(|| ExpansionReadError::NoSnapshot { call, key })?;
         if let Some(keys) = self.expansion_keys {
             let _ = keys.pin().insert(key);
         }
         let bytes = snapshot.expansion_get(key).map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
-            .ok_or(ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
+            .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
         let record = if let Some(cache) = self.expansion_cache
             && is_compressed_expansion(bytes)
             && let Some(cached) = cache.get_or_decompress(key, bytes, self.cx).map_err(ExpansionReadError::Record)?
@@ -1819,7 +1841,19 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                     }
                 }
             }
-            return CurrentFile::from_text(index, text, edition, bump).map(Some);
+            let cache_key = (krate, index, edition.byte());
+            if let Some(&cached) = self.opened_file_items.borrow().get(&cache_key)
+                && cached.text.as_ptr() == text.as_ptr()
+                && cached.text.len() == text.len()
+            {
+                return Ok(Some(cached));
+            }
+            let built = CurrentFile::from_text(index, text, edition, self.bump)?;
+            let mut cache = self.opened_file_items.borrow_mut();
+            if cache.len() < MOST_OPENED_FILE_ITEMS {
+                cache.insert(cache_key, built);
+            }
+            return Ok(Some(built));
         };
         // A physical x/mod.rs can be a literal file or the module slot x.rs. Ignore DATA_FILE
         // outlines (e.g. `include_str!("../src/foo/mod.rs")`) when looking up a Rust module's

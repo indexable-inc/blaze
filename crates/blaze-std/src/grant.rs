@@ -185,16 +185,16 @@ pub struct Param {
 
 /// Byte equality, in a const fn.
 pub(crate) const fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
     }
-    let mut at = 0;
-    while at < a.len() {
-        if a[at] != b[at] {
+    while let (Some((&x, ra)), Some((&y, rb))) = (a.split_first(), b.split_first()) {
+        if x != y {
             return false;
         }
-        at += 1;
+        a = ra;
+        b = rb;
     }
     true
 }

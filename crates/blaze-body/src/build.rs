@@ -848,7 +848,7 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
         self.origin_in_range(origin);
         let row = PairWords { a: local.0, b: origin.0 };
         if let Err(at) = self.body.local_origins.binary_search(&row) {
-            self.body.local_origins.insert(at, row);
+            self.body.local_origins.insert_shift(at, row);
         }
     }
 

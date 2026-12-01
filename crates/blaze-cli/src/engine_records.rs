@@ -319,7 +319,7 @@ impl<'r> EngineRecords<'r> {
         let bytes = snap
             .get(input.at)
             .map_err(|why| LoadError::Store(crate::CliError::Store(crate::store::StoreFailure::Place(crate::store::plain_place::PlaceError::Snapshot(why)))))?
-            .ok_or(LoadError::NotInStore { name: input.name, at: input.at })?;
+            .ok_or_else(|| LoadError::NotInStore { name: input.name, at: input.at })?;
         let record = Aligned16::new(bytes).map_err(|why| ReadError::NotInPlace { name: input.name, why: blaze_cas::plain::NotInPlace::Misaligned(why) })?;
         let (payload, parts) = payload_of(input.name, record)?;
         let offset = parts.exports.as_ptr().addr().saturating_sub(bytes.as_ptr().addr());

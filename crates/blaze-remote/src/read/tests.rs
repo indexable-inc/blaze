@@ -160,7 +160,7 @@ fn run<'a>(tape: &Tape, reader: &mut Reader<'_>, world: &World<'_>, keys: &[Cont
                 Object::Head | Object::Prefix => 1,
                 Object::Manifest(_) => 2,
                 Object::Summary(_) => 3,
-                Object::Index(_) => 4,
+                Object::Index(_) | Object::PackIndex(_) => 4,
                 Object::Segment(_) | Object::SegmentWire(_) => 5,
             };
             if let Mood::Hostile(target) = mood

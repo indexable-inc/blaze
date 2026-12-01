@@ -26,7 +26,7 @@
 //! seen from: program first: g clean, from_prim clean
 //! seen from: planted, program first: from_prim refused with E0282 (the control)
 //! ```
-//! It needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! It needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -115,7 +115,7 @@ fn a_body_sees_its_crates_impls_whichever_is_checked_first() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/probe/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("2024 is an edition");

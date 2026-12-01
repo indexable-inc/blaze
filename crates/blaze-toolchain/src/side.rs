@@ -151,7 +151,7 @@ pub fn cut_triples<'t, 'a>(
             return Err(CutRefused::NotRecorded { side, triple });
         }
         if let Err(at) = out.binary_search(&triple) {
-            out.insert(at, triple);
+            out.insert_shift(at, triple);
         }
     }
     Ok(out)

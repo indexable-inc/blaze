@@ -70,6 +70,29 @@ const MAX_LOOP_HEADERS: usize = 256;
 /// Hash domain for deterministic export PGO profile digests (`blaze_export::Profile::digest`).
 const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 
+/// Tiering policy for standalone `--aot` / `--release` export codegen and ThinLTO.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AotTierPolicy {
+    /// Default `--aot`: `EmitProfile::Fast` for cold ~95%, full ThinLTO + Zero-ABI +
+    /// `EmitProfile::Sota` only for PGO-hot symbols (or static hot loops when no PGO exists).
+    PgoGated {
+        /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
+        /// to promote to Sota (default: `100`, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        min_pgo_weight: u64,
+        /// When `pgo_bytes.is_none()`, promote functions containing loops (`loop_heat.max_depth > 0`)
+        /// or `#[inline(always)]` to Sota so zero-PGO `--aot` still optimizes hot loops.
+        promote_static_loops_without_pgo: bool,
+    },
+    /// `--opt-all`: run Sota on every non-cold, non-noreturn function.
+    OptAll,
+}
+
+impl AotTierPolicy {
+    pub const fn pgo_gated_default() -> Self {
+        Self::PgoGated { min_pgo_weight: 100, promote_static_loops_without_pgo: true }
+    }
+}
+
 /// Configuration for [`optimize_export_all_par_cached`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLtoOpts<'b> {
@@ -89,6 +112,9 @@ pub struct ExportLtoOpts<'b> {
     /// Optional persisted `BPG1` PGO binary record merged with static cold-start estimates
     /// via exponential decay before LTO inlining and hot-function layout ranking.
     pub pgo_bytes: Option<&'b [u8]>,
+    /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
+    /// `EmitProfile::Sota` per body (default: [`AotTierPolicy::pgo_gated_default`]).
+    pub tier_policy: AotTierPolicy,
 }
 
 impl ExportLtoOpts<'static> {
@@ -113,6 +139,7 @@ impl ExportLtoOpts<'static> {
                 allow_loops: true,
             },
             pgo_bytes: None,
+            tier_policy: AotTierPolicy::pgo_gated_default(),
         }
     }
 }
@@ -152,6 +179,9 @@ pub enum ExportLtoError {
     /// A post-LTO emitted body or vtable referenced a target neither in `Walk` nor in any LTO
     /// origin's declared tables (Rule 3: export never leaves a hole).
     MissingDeclared { from: [u8; 32], target: CodeTarget },
+    /// A walked instance row lacked its pre-LTO `BLZLIR02` payload in both the store and
+    /// [`ExportLtoCache::unkeyed_lir`] (Rule 3: export LTO never silently re-lowers on a miss).
+    MissingBuiltLir { symbol: [u8; 32] },
 }
 
 impl fmt::Display for ExportLtoError {
@@ -220,6 +250,11 @@ impl fmt::Display for ExportLtoError {
                 target.space,
                 target.symbol
             ),
+            ExportLtoError::MissingBuiltLir { symbol } => write!(
+                f,
+                "export LTO: missing pre-LTO BLZLIR02 payload for {} — export_walk did not persist it (export_lto.rs)",
+                Hex(symbol)
+            ),
         }
     }
 }
@@ -267,6 +302,11 @@ pub trait ExportLtoCache {
     /// `machine` (covering body inputs, `content_key`, `machine`, `blaze_lir::persist::SCHEMA`,
     /// and producer identity). Returns `None` if this row cannot be keyed safely.
     fn lir_key(&self, _row: usize, _machine: Machine) -> Option<[u8; 32]> {
+        None
+    }
+    /// Returns walk-captured `BLZLIR02` bytes for an unkeyed row (`lir_key(...) == None`),
+    /// avoiding any fallback re-lowering during export LTO (Rule 3).
+    fn unkeyed_lir(&self, _row: usize) -> Option<&[u8]> {
         None
     }
     /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter

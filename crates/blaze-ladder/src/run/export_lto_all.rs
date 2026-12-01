@@ -45,9 +45,9 @@ use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet};
 use blaze_typeck::ItemKey;
 
 use super::{
-    BodyHeat, BuiltCallee, BuiltForeignStatic, BuiltLir, ByteReader, DeclaredRow, ExportLtoCache,
-    ExportLtoError, ExportLtoOpts, ExportLtoTimes, HotCandidate, HotTier, LtoBodyOut, Maker,
-    ParLtoErr, RecordsProgram, SymIndexMap, Typing,
+    AotTierPolicy, BodyHeat, BuiltCallee, BuiltForeignStatic, BuiltLir, ByteReader, DeclaredRow,
+    ExportLtoCache, ExportLtoError, ExportLtoOpts, ExportLtoTimes, HotCandidate, HotTier,
+    LoopHeat, LtoBodyOut, Maker, ParLtoErr, RecordsProgram, SymIndexMap, Typing,
     compute_loop_heat, decode_built_lir, encode_built_lir, find_body_idx,
     has_normal_return, is_zero_call_leaf, lower_ieee_libm_calls, push_len, push_u32, push_u64,
     push_u128, push_vtable_datum, put_at, should_expand_non_seed, should_keep_non_seed,
@@ -63,9 +63,9 @@ use crate::symbols::{static_symbol, tls_symbol};
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";
 /// Hash domain for deterministic bottom-up Tarjan SCC LTO keys (Rule 21, Rule 25).
-/// Bumped to v3 to fold per-member Zero-ABI boundary inputs (`is_root`, `has_external_ref`)
-/// alongside SCC-local CHA/vtable devirt and `plan_module_abi` emission.
-const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 3";
+/// Bumped to v4 to fold `opts.tier_policy` (`PgoGated` vs `OptAll`) and
+/// `opts.pgo_bytes.is_some()` so tiered Fast/Sota AOT records never collide.
+const EXPORT_LTO_SCC_KEY_DOMAIN: &str = "blaze v2 export lto scc 4";
 /// Hash domain for deriving one SCC member's `BLZOLT01` store key from its SCC key.
 const EXPORT_LTO_MEMBER_KEY_DOMAIN: &str = "blaze v2 export lto member 1";
 /// Hash domain for deriving a distinct `BLZOLT01` store key when an LIR-only row is force-emitted
@@ -95,9 +95,10 @@ const HEAT_FLAG_HAS_INLINE_BODY: u8 = 1 << 4;
 
 /// Demand-driven batch `BuiltLir` builder seam for whole-program export LTO (Rule 14, Rule 78).
 ///
-/// Implementations may lower missing rows sequentially (via [`MakerLirBuilder`]) or in parallel
-/// across epoch-resetting worker threads (`CliExportLirBuilder`), returning results in exact
-/// `rows` order (Rule 25).
+/// Unit tests and direct callers may lower missing rows sequentially via [`MakerLirBuilder`];
+/// production CLI export (`NoFallbackLirBuilder`) fails with [`ExportLtoError::MissingBuiltLir`]
+/// because `export_walk` persists every keyed `BLZLIR02` atomically before its `BLZLRS01` stub
+/// and supplies unkeyed rows via [`ExportLtoCache::unkeyed_lir`] (Rule 3).
 pub trait ExportLirBuilder {
     fn build_lir_batch(
         &mut self,
@@ -915,6 +916,17 @@ fn hash_policy_and_opts(
     h.update(&p.max_depth.to_le_bytes());
     h.update(&p.max_growth.to_le_bytes());
     h.update(&[u8::from(p.allow_external_refs), u8::from(p.allow_loops)]);
+    match opts.tier_policy {
+        AotTierPolicy::PgoGated { min_pgo_weight, promote_static_loops_without_pgo } => {
+            h.update(&[0u8]);
+            h.update(&min_pgo_weight.to_le_bytes());
+            h.update(&[u8::from(promote_static_loops_without_pgo)]);
+        }
+        AotTierPolicy::OptAll => {
+            h.update(&[1u8]);
+        }
+    }
+    h.update(&[u8::from(opts.pgo_bytes.is_some())]);
     match bound_routines {
         Some(bound) => {
             h.update(&[1]);
@@ -1307,11 +1319,215 @@ impl BatchOrigin {
     }
 }
 
+/// Classifies whether a single function body qualifies for full ThinLTO + Zero-ABI +
+/// `EmitProfile::Sota` (`true`) or takes the fast cold-tier path (`EmitProfile::Fast`, `false`).
+///
+/// Pure and deterministic (Rule 21, Rule 25): depends only on `view`'s attributes/loops,
+/// `policy`, and the body's own persisted PGO weight (`persisted_pgo_weight`).
+fn classify_body_hot_sota(
+    view: blaze_lir::View<'_>,
+    policy: AotTierPolicy,
+    persisted_pgo_weight: Option<u64>,
+    loop_heat: LoopHeat,
+) -> bool {
+    let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
+    let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
+    if is_cold || is_noreturn {
+        return false;
+    }
+    match policy {
+        AotTierPolicy::OptAll => true,
+        AotTierPolicy::PgoGated { min_pgo_weight, promote_static_loops_without_pgo } => {
+            if let Some(pgo_w) = persisted_pgo_weight {
+                pgo_w >= min_pgo_weight
+            } else if promote_static_loops_without_pgo {
+                loop_heat.max_depth > 0 || FnAttrs(view.head.attrs).inline() == Inline::Always
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Classifies every body in the current wavefront batch for SOTA vs Fast-tier codegen,
+/// returning `(batch_hot, pre_loop_heats)` in exact `0..bn` order (Rule 21, Rule 25).
+///
+/// When `persisted_pgo` is `Some(_)`, also promotes 1-hop direct callees within the same SCC
+/// of any PGO-hot body (strictly SCC-local so `compute_scc_lto_keys` covers every input).
+#[expect(clippy::too_many_arguments, reason = "pre-batch tiered hot/cold classification over mod_bodies, origins, SCC table, policy, persisted PGO, runner, and allocators")]
+fn classify_batch_hot_sota<'a, R: LtoRunner>(
+    mod_bodies: &[ModuleBody<SharedAlloc<'static>>],
+    batch_origins: &[BatchOrigin],
+    batch_by_sym: &SymIndexMap,
+    node_sccs: &[u32],
+    policy: AotTierPolicy,
+    persisted_pgo: Option<&PgoSiteTable<SharedAlloc<'static>>>,
+    shared: SharedAlloc<'static>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(AVec<'a, bool>, AVec<'a, Option<LoopHeat>>), ExportLtoError> {
+    let bn = mod_bodies.len().min(batch_origins.len());
+    let mut batch_hot: AVec<'a, bool> = Vec::with_capacity_in(bn, alloc);
+    let mut pre_loop_heats: AVec<'a, Option<LoopHeat>> = Vec::with_capacity_in(bn, alloc);
+    if bn == 0 {
+        return Ok((batch_hot, pre_loop_heats));
+    }
+
+    let need_static_loops = matches!(
+        policy,
+        AotTierPolicy::PgoGated { promote_static_loops_without_pgo: true, .. }
+    ) && persisted_pgo.is_none();
+
+    if need_static_loops {
+        let per_body = runner
+            .par_map(bn, shared, |b_idx, scratch| {
+                let Some(mb) = mod_bodies.get(b_idx) else {
+                    return (false, None);
+                };
+                let view = mb.func.view();
+                let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
+                let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
+                if is_cold || is_noreturn {
+                    return (false, Some(LoopHeat { max_depth: 0, loop_blocks: 0 }));
+                }
+                if FnAttrs(view.head.attrs).inline() == Inline::Always {
+                    return (true, None);
+                }
+                let lh = compute_loop_heat(view, scratch);
+                let hot = classify_body_hot_sota(view, policy, None, lh);
+                (hot, Some(lh))
+            })
+            .map_err(ExportLtoError::Optimize)?;
+        for (hot, lh) in per_body {
+            batch_hot.push(hot);
+            pre_loop_heats.push(lh);
+        }
+        return Ok((batch_hot, pre_loop_heats));
+    }
+
+    let zero_heat = LoopHeat { max_depth: 0, loop_blocks: 0 };
+    for b_idx in 0..bn {
+        let hot = match (mod_bodies.get(b_idx), batch_origins.get(b_idx)) {
+            (Some(mb), Some(orig)) => {
+                let pgo_w = persisted_pgo.map(|pgo| pgo.body_weight(BodyId(orig.symbol.0)));
+                classify_body_hot_sota(mb.func.view(), policy, pgo_w, zero_heat)
+            }
+            _ => false,
+        };
+        batch_hot.push(hot);
+        pre_loop_heats.push(None);
+    }
+
+    // When persisted PGO is present under `PgoGated`, also promote 1-hop direct callees
+    // within the SAME SCC of a PGO-hot body (deterministic set-union; all same-SCC PGO
+    // weights are already folded into `scc_digest` by `compute_scc_lto_keys`, Rule 21).
+    if matches!(policy, AotTierPolicy::PgoGated { .. }) && persisted_pgo.is_some() {
+        let mut promoted: AVec<'a, bool> = Vec::with_capacity_in(bn, alloc);
+        promoted.resize(bn, false);
+        for b_idx in 0..bn {
+            if !batch_hot.get(b_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(orig) = batch_origins.get(b_idx) else {
+                continue;
+            };
+            let my_scc = node_sccs.get(orig.node_idx).copied();
+            for callee in orig.funcs.iter() {
+                if let BuiltCallee::Symbol(csym) = *callee
+                    && let Some(c_bidx) = find_body_idx(batch_by_sym, csym.0)
+                    && !batch_hot.get(c_bidx).copied().unwrap_or(false)
+                    && let Some(c_orig) = batch_origins.get(c_bidx)
+                    && node_sccs.get(c_orig.node_idx).copied() == my_scc
+                    && let Some(c_mb) = mod_bodies.get(c_bidx)
+                {
+                    let attrs = c_mb.func.view().head.attrs;
+                    if (attrs & (FnAttrs::COLD | FnAttrs::NORETURN)) == 0
+                        && let Some(slot) = promoted.get_mut(c_bidx)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        for (dst, &p) in batch_hot.iter_mut().zip(promoted.iter()) {
+            if p {
+                *dst = true;
+            }
+        }
+    }
+
+    Ok((batch_hot, pre_loop_heats))
+}
+
+/// One post-B4 batch body: either ThinLTO-optimized (`Hot`) or passed through untouched without
+/// `simplify_body`/inlining (`ColdFast`, zero extra allocation).
+enum BatchLtoBody {
+    Hot(OptimizedBody<SharedAlloc<'static>>),
+    ColdFast(blaze_lir::Func<SharedAlloc<'static>>),
+}
+
+impl BatchLtoBody {
+    #[inline]
+    fn view(&self) -> blaze_lir::View<'_> {
+        match self {
+            BatchLtoBody::Hot(opt) => opt.func.view(),
+            BatchLtoBody::ColdFast(func) => func.view(),
+        }
+    }
+
+    #[inline]
+    fn imported_refs(&self) -> &[blaze_lir::inline::ImportedRef] {
+        match self {
+            BatchLtoBody::Hot(opt) => opt.imported_refs.as_slice(),
+            BatchLtoBody::ColdFast(_) => &[],
+        }
+    }
+
+    #[inline]
+    fn inlined_count(&self) -> usize {
+        match self {
+            BatchLtoBody::Hot(opt) => opt.read.len(),
+            BatchLtoBody::ColdFast(_) => 0,
+        }
+    }
+}
+
+trait HasLirView {
+    fn lir_view(&self) -> blaze_lir::View<'_>;
+
+    #[inline]
+    fn is_hot_tier(&self) -> bool {
+        true
+    }
+}
+
+impl HasLirView for OptimizedBody<SharedAlloc<'static>> {
+    #[inline]
+    fn lir_view(&self) -> blaze_lir::View<'_> {
+        self.func.view()
+    }
+}
+
+impl HasLirView for BatchLtoBody {
+    #[inline]
+    fn lir_view(&self) -> blaze_lir::View<'_> {
+        self.view()
+    }
+
+    #[inline]
+    fn is_hot_tier(&self) -> bool {
+        matches!(self, BatchLtoBody::Hot(_))
+    }
+}
+
 /// `Bodies + Sync` overlay combining the current wavefront batch's pre-LTO ref tables with the
 /// already-optimized self-contained lower-SCC `InlineBody` frontier.
 struct LtoFrontierBodies<'b> {
     batch_origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
+    /// `Some(&func)` for cold batch bodies bypassed around `lto_optimize_module_par`, so any
+    /// same-SCC hot caller can still read (and inline) them without seeing `empty_func`.
+    cold_batch_funcs: &'b [Option<blaze_lir::Func<SharedAlloc<'static>>>],
     frontier: &'b Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     empty_func: &'b blaze_lir::Func<SharedAlloc<'static>>,
 }
@@ -1328,7 +1544,10 @@ impl Bodies for LtoFrontierBodies<'_> {
             let BuiltCallee::Symbol(callee_sym) = *caller.funcs.get(place)? else {
                 return None;
             };
-            if find_body_idx(self.batch_by_sym, callee_sym.0).is_some() {
+            if let Some(callee_bidx) = find_body_idx(self.batch_by_sym, callee_sym.0) {
+                if let Some(Some(cold_func)) = self.cold_batch_funcs.get(callee_bidx) {
+                    return Some((BodyId(callee_sym.0), cold_func.view()));
+                }
                 // `ParModuleBodies` / `ModuleBodies` / `SccLocalBodies` override this view with
                 // `module[idx].func.view()`, and `build_module_call_graph` only checks `id_to_index`.
                 return Some((BodyId(callee_sym.0), self.empty_func.view()));
@@ -1409,6 +1628,11 @@ impl Bodies for LtoFrontierBodies<'_> {
     }
 
     fn body(&self, id: BodyId) -> Option<blaze_lir::View<'_>> {
+        if let Some(b_idx) = find_body_idx(self.batch_by_sym, id.0)
+            && let Some(Some(cold_func)) = self.cold_batch_funcs.get(b_idx)
+        {
+            return Some(cold_func.view());
+        }
         self.frontier.get(&id.0).map(|ib| ib.func.view())
     }
 }
@@ -1423,7 +1647,7 @@ enum RefOriginSource<'b> {
 fn resolve_batch_or_frontier_ref<'b>(
     start_idx: usize,
     start_ref: RefId,
-    lto_bodies: &[OptimizedBody<SharedAlloc<'static>>],
+    lto_bodies: &[BatchLtoBody],
     batch_origins: &'b [BatchOrigin],
     batch_by_sym: &SymIndexMap,
     frontier: &'b Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
@@ -1446,8 +1670,9 @@ fn resolve_batch_or_frontier_ref<'b>(
         let Some(opt) = lto_bodies.get(cur_idx) else {
             return Err(ParLtoErr::BadRef { symbol: start_sym, what: "LTO body index", ref_id: cur_ref.0 });
         };
-        if let Ok(pos) = opt.imported_refs.binary_search_by_key(&cur_ref, |r| r.caller_ref)
-            && let Some(imp) = opt.imported_refs.get(pos)
+        let imp_refs = opt.imported_refs();
+        if let Ok(pos) = imp_refs.binary_search_by_key(&cur_ref, |r| r.caller_ref)
+            && let Some(imp) = imp_refs.get(pos)
         {
             if let Some(next_idx) = find_body_idx(batch_by_sym, imp.source_body.0) {
                 cur_batch = Some(next_idx);
@@ -1706,13 +1931,14 @@ fn find_callee_decl<'a>(
 ///
 /// Returns any newly referenced lower-SCC symbols so the caller can load their `InlineBody`s into
 /// `frontier` before `lto_optimize_module_par` inlines the devirtualized calls!
-#[expect(clippy::too_many_arguments, reason = "SCC-pure devirt over walk, mod_bodies, batch_origins, SCC map, frontier, and allocators")]
+#[expect(clippy::too_many_arguments, reason = "SCC-pure devirt over walk, mod_bodies, batch_origins, SCC map, hot mask, frontier, and allocators")]
 fn devirt_batch_cha_and_vtable<'a>(
     walk: &Walk<'_>,
     mod_bodies: &mut [ModuleBody<SharedAlloc<'static>>],
     batch_origins: &mut [BatchOrigin],
     batch_by_sym: &SymIndexMap,
     node_scc: &[u32],
+    batch_hot: &[bool],
     frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
@@ -1723,9 +1949,12 @@ fn devirt_batch_cha_and_vtable<'a>(
         return Ok(new_lower_seeds);
     }
 
-    // Fast path: skip all work when no body in this batch has a non-cold `Op::CallIndirect`.
+    // Fast path: skip all work when no hot body in this batch has a non-cold `Op::CallIndirect`.
     let mut any_indirect = false;
     for b_idx in 0..bn {
+        if !batch_hot.get(b_idx).copied().unwrap_or(false) {
+            continue;
+        }
         if let Some(mb) = mod_bodies.get(b_idx) {
             let v = mb.func.view();
             if (0..v.len()).any(|i| {
@@ -1756,6 +1985,9 @@ fn devirt_batch_cha_and_vtable<'a>(
     let mut addr_taken_by_sig: AVec<'a, (u64, Symbol)> = Vec::new_in(alloc);
 
     for b_idx in 0..bn {
+        if !batch_hot.get(b_idx).copied().unwrap_or(false) {
+            continue;
+        }
         let has_indirect = mod_bodies.get(b_idx).is_some_and(|mb| {
             let v = mb.func.view();
             (0..v.len()).any(|i| {
@@ -2186,7 +2418,7 @@ fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
 /// eligibility verification prior to parallel emission.
 struct BatchAbiNames<'b> {
     b_idx: usize,
-    lto_slice: &'b [OptimizedBody<SharedAlloc<'static>>],
+    lto_slice: &'b [BatchLtoBody],
     origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
     frontier: &'b Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
@@ -2203,7 +2435,7 @@ impl<'b> Names for BatchAbiNames<'b> {
             Outside::TlsDesc => return Some(Named::Symbol(crate::symbols::tls_desc_symbol())),
         };
         let opt = self.lto_slice.get(self.b_idx)?;
-        let ref_idx = opt.func.view().refs.iter().position(|r| {
+        let ref_idx = opt.view().refs.iter().position(|r| {
             RefKind::from_word(r.kind) == Some(want_kind) && r.place == want_place
         })?;
         let ref_id = RefId(u32::try_from(ref_idx).ok()?);
@@ -2286,20 +2518,22 @@ struct BatchFnAbiDecision {
 /// - strictly SCC-closed, `misel`-verified `InternalFast` flags for wide-argument (`> 8` GPR or
 ///   `> 8` FP) helpers whose every caller in the entire program lives in the same SCC and passes
 ///   `can_use_internal_fast_a64(..., Caller)`.
-#[expect(clippy::too_many_arguments, reason = "Zero-ABI module planning over post-LTO batch, walk, external-ref proof, frontier, and machine")]
+#[expect(clippy::too_many_arguments, reason = "Zero-ABI module planning over post-LTO batch, walk, external-ref proof, hot mask, frontier, and machine")]
 fn plan_batch_zero_abi<'a>(
     walk: &Walk<'_>,
-    lto_slice: &[OptimizedBody<SharedAlloc<'static>>],
+    lto_slice: &[BatchLtoBody],
     origins_slice: &[BatchOrigin],
     batch_by_sym: &SymIndexMap,
     frontier: &Map<[u8; 32], InlineBody, FixedState, SharedAlloc<'static>>,
     node_flags: &[NodeFlags],
+    batch_hot: &[bool],
     machine: Machine,
     alloc: Alloc<'a>,
 ) -> AVec<'a, BatchFnAbiDecision> {
     let bn = lto_slice.len().min(origins_slice.len());
     let mut decisions: AVec<'a, BatchFnAbiDecision> = Vec::with_capacity_in(bn, alloc);
-    if bn == 0 || machine.arch != Arch::Arm64 {
+    let any_hot = batch_hot.iter().take(bn).any(|&h| h);
+    if bn == 0 || !any_hot || machine.arch != Arch::Arm64 {
         for _ in 0..bn {
             decisions.push(BatchFnAbiDecision {
                 scratch_order: None,
@@ -2343,7 +2577,7 @@ fn plan_batch_zero_abi<'a>(
     for b_idx in 0..bn {
         let Some(opt) = lto_slice.get(b_idx) else { continue };
         let Some(orig) = origins_slice.get(b_idx) else { continue };
-        let view = opt.func.view();
+        let view = opt.view();
 
         for (_, vt_bytes) in orig.vtable_data.iter() {
             if let Ok(dv) = DatumView::read(vt_bytes.as_slice()) {
@@ -2408,13 +2642,19 @@ fn plan_batch_zero_abi<'a>(
     for b_idx in 0..bn {
         let Some(opt) = lto_slice.get(b_idx) else { break };
         let Some(orig) = origins_slice.get(b_idx) else { break };
-        let view = opt.func.view();
+        let view = opt.view();
+        let is_hot_sota = batch_hot.get(b_idx).copied().unwrap_or(false);
         let is_root = walk.declarer(orig.row).is_none();
-        let is_exported = is_root || orig.force_emitted;
+        // Cold bodies stay on standard C/Rust AAPCS64 ABI (`is_exported = true`), zero custom ABI mismatch.
+        let is_exported = is_root || orig.force_emitted || !is_hot_sota;
         let is_addr_taken = address_taken.get(b_idx).copied().unwrap_or(false);
         let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
         let callees = direct_callees.get(b_idx).map_or(EMPTY_CALLEES, Vec::as_slice);
-        let (gpr_pressure, fp_pressure) = estimate_caller_live_pressure(view);
+        let (gpr_pressure, fp_pressure) = if is_hot_sota {
+            estimate_caller_live_pressure(view)
+        } else {
+            (RegSet::EMPTY, RegSet::EMPTY)
+        };
         abi_inputs.push(AbiFnInput {
             view,
             is_exported,
@@ -2427,9 +2667,18 @@ fn plan_batch_zero_abi<'a>(
     }
     let abi_plan = plan_module_abi(abi_inputs.as_slice(), ZeroAbiOpts::arm64_export(), alloc);
 
-    // 3. Confirm `InternalFast` ONLY for strictly SCC-closed wide-arg helpers whose callee and
-    //    every intra-SCC caller pass `can_use_internal_fast_a64` (zero ABI mismatch!).
+    // 3. Confirm `InternalFast` ONLY for strictly SCC-closed wide-arg hot helpers whose callee and
+    //    every intra-SCC hot caller pass `can_use_internal_fast_a64` (zero ABI mismatch!).
     for b_idx in 0..bn {
+        let is_hot_sota = batch_hot.get(b_idx).copied().unwrap_or(false);
+        if !is_hot_sota {
+            decisions.push(BatchFnAbiDecision {
+                scratch_order: None,
+                preserve_all_cold: false,
+                internal_fast: false,
+            });
+            continue;
+        }
         let Some(plan) = abi_plan.plans.get(b_idx) else {
             decisions.push(BatchFnAbiDecision {
                 scratch_order: None,
@@ -2472,7 +2721,7 @@ fn plan_batch_zero_abi<'a>(
             && !is_addr_taken
             && !callers.is_empty()
             && matches!(plan.conv, CallConvKind::InternalFast | CallConvKind::PinnedScc)
-            && has_wide_abi_args(opt.func.view())
+            && has_wide_abi_args(opt.view())
         {
             let callee_names = BatchAbiNames {
                 b_idx,
@@ -2482,12 +2731,15 @@ fn plan_batch_zero_abi<'a>(
                 frontier,
             };
             if can_use_internal_fast_a64(
-                opt.func.view(),
+                opt.view(),
                 &callee_names,
                 machine,
                 InternalFastRole::Callee,
             ) {
                 let all_callers_ok = callers.iter().all(|&caller_b| {
+                    if !batch_hot.get(caller_b).copied().unwrap_or(false) {
+                        return false;
+                    }
                     let Some(caller_opt) = lto_slice.get(caller_b) else {
                         return false;
                     };
@@ -2499,7 +2751,7 @@ fn plan_batch_zero_abi<'a>(
                         frontier,
                     };
                     can_use_internal_fast_a64(
-                        caller_opt.func.view(),
+                        caller_opt.view(),
                         &caller_names,
                         machine,
                         InternalFastRole::Caller,
@@ -2674,10 +2926,11 @@ fn lpt_sort_missed_sccs<A: core::alloc::Allocator>(
 }
 
 /// Builds a deterministic LPT dispatch permutation of `0..lto_bodies.len()` for parallel SOTA
-/// machine-code emission: descending by post-LTO `(insts, blocks)` so the largest post-inline
-/// functions always start at `t = 0`, breaking ties by `(node_idx, b_idx)` ascending (Rule 25).
-fn lpt_emit_order<'a>(
-    lto_bodies: &[OptimizedBody<SharedAlloc<'static>>],
+/// machine-code emission: hot SOTA bodies first, then descending by post-LTO `(insts, blocks)` so
+/// the largest post-inline functions always start at `t = 0`, breaking ties by `(node_idx, b_idx)`
+/// ascending (Rule 25).
+fn lpt_emit_order<'a, T: HasLirView>(
+    lto_bodies: &[T],
     origins: &[BatchOrigin],
     alloc: Alloc<'a>,
 ) -> AVec<'a, usize> {
@@ -2687,14 +2940,20 @@ fn lpt_emit_order<'a>(
         order.push(b_idx);
     }
     order.sort_unstable_by(|&a, &b| {
-        let va = lto_bodies.get(a).map(|opt| {
-            let v = opt.func.view();
-            (v.len(), v.blocks())
-        }).unwrap_or((0, 0));
-        let vb = lto_bodies.get(b).map(|opt| {
-            let v = opt.func.view();
-            (v.len(), v.blocks())
-        }).unwrap_or((0, 0));
+        let va = lto_bodies
+            .get(a)
+            .map(|opt| {
+                let v = opt.lir_view();
+                (opt.is_hot_tier(), v.len(), v.blocks())
+            })
+            .unwrap_or((false, 0, 0));
+        let vb = lto_bodies
+            .get(b)
+            .map(|opt| {
+                let v = opt.lir_view();
+                (opt.is_hot_tier(), v.len(), v.blocks())
+            })
+            .unwrap_or((false, 0, 0));
         let na = origins.get(a).map_or(usize::MAX, |o| o.node_idx);
         let nb = origins.get(b).map_or(usize::MAX, |o| o.node_idx);
         vb.cmp(&va).then_with(|| na.cmp(&nb)).then_with(|| a.cmp(&b))
@@ -3336,6 +3595,12 @@ where
                             loaded = Some(res?);
                         }
                     }
+                } else if let Some(bytes) = cache.unkeyed_lir(row) {
+                    let sym_key = nodes.symbols().get(u).map_or([0u8; 32], |s| s.0);
+                    let decoded = decode_built_lir(bytes, shared)
+                        .map_err(|error| ExportLtoError::CorruptBuiltLir { key: sym_key, error })?;
+                    times.lir_hits = times.lir_hits.saturating_add(1);
+                    loaded = Some(decoded);
                 }
                 if loaded.is_some() {
                     fetched.push(loaded);
@@ -3399,7 +3664,6 @@ where
                 Vec::with_capacity_in(b_total, shared);
             let mut batch_by_sym: SymIndexMap =
                 Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(b_total) });
-            let mut lower_callee_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
 
             for &(_, _, _, span_start, span_len) in scc_lpt_spans.iter() {
                 for pos in span_start..span_start.saturating_add(span_len) {
@@ -3458,12 +3722,6 @@ where
                         Vec::with_capacity_in(built.func.refs.len(), shared);
                     orig_refs.extend_from_slice(built.func.refs.as_slice());
 
-                    for callee in built.funcs.iter() {
-                        if let BuiltCallee::Symbol(csym) = *callee {
-                            lower_callee_seeds.push(csym);
-                        }
-                    }
-
                     let b_idx = batch_origins.len();
                     batch_by_sym.insert(sym.0, b_idx);
                     mod_bodies.push(ModuleBody { id: BodyId(sym.0), func: built.func });
@@ -3495,79 +3753,186 @@ where
                 continue;
             }
 
-            // B3. Ensure lower-SCC `InlineBody`s needed by this batch are loaded in `frontier`.
-            ensure_frontier_inline_bodies(
-                lower_callee_seeds.as_slice(),
-                u32::from(opts.policy.max_depth),
-                &node_by_sym,
-                nodes.flags(),
-                node_lto_keys.as_slice(),
-                &mut frontier,
-                &mut frontier_bytes,
-                cache,
+            // B3. Pre-batch hot classification (`AotTierPolicy`) + batch PGO table, then load
+            //     lower-SCC `InlineBody`s into `frontier` ONLY when at least one SCC in this batch
+            //     is hot (cold ~95% batches skip frontier reloads, devirt, ThinLTO, and Zero-ABI).
+            let t_pgo = cache.now_ns();
+            let (batch_hot, pre_loop_heats) = classify_batch_hot_sota(
+                mod_bodies.as_slice(),
+                batch_origins.as_slice(),
+                &batch_by_sym,
+                nodes.sccs(),
+                opts.tier_policy,
+                persisted_pgo.as_ref(),
                 shared,
                 alloc,
+                runner,
             )?;
-
-            // B4. Build batch PGO table, run SCC-pure CHA/vtable/PGO devirtualization, load any
-            //     newly exposed lower-SCC callees into `frontier`, and run parallel bottom-up SCC
-            //     ThinLTO over the batch so devirtualized `dyn Trait` calls inline and vectorize!
-            let t_pgo = cache.now_ns();
+            let bn = batch_origins.len();
+            let hot_count = batch_hot.iter().filter(|&&h| h).count();
             let batch_pgo = build_batch_pgo_par(mod_bodies.as_slice(), persisted_pgo.as_ref(), shared, runner)?;
             times.pgo_ns = times.pgo_ns.saturating_add(cache.now_ns().saturating_sub(t_pgo));
 
+            if hot_count > 0 {
+                let mut hot_sccs: Set<u32, FixedState, Alloc<'a>> =
+                    Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(hot_count) });
+                for (b_idx, &is_hot) in batch_hot.iter().enumerate() {
+                    if is_hot
+                        && let Some(orig) = batch_origins.get(b_idx)
+                        && let Some(&scc_id) = nodes.sccs().get(orig.node_idx)
+                    {
+                        hot_sccs.insert(scc_id);
+                    }
+                }
+                let mut lower_callee_seeds: AVec<'a, Symbol> = Vec::new_in(alloc);
+                for orig in batch_origins.iter() {
+                    if nodes.sccs().get(orig.node_idx).is_some_and(|s| hot_sccs.contains(s)) {
+                        for callee in orig.funcs.iter() {
+                            if let BuiltCallee::Symbol(csym) = *callee {
+                                lower_callee_seeds.push(csym);
+                            }
+                        }
+                    }
+                }
+                if !lower_callee_seeds.is_empty() {
+                    ensure_frontier_inline_bodies(
+                        lower_callee_seeds.as_slice(),
+                        u32::from(opts.policy.max_depth),
+                        &node_by_sym,
+                        nodes.flags(),
+                        node_lto_keys.as_slice(),
+                        &mut frontier,
+                        &mut frontier_bytes,
+                        cache,
+                        shared,
+                        alloc,
+                    )?;
+                }
+            }
+
+            // B4. Run SCC-pure CHA/vtable/PGO devirtualization + parallel bottom-up SCC ThinLTO
+            //     ONLY on hot bodies; cold bodies pass straight through untouched while small
+            //     inlinable cold bodies remain available in `frontier` for higher-SCC hot callers.
             let t_inline = cache.now_ns();
-            let devirt_lower_seeds = devirt_batch_cha_and_vtable(
-                walk,
-                mod_bodies.as_mut_slice(),
-                batch_origins.as_mut_slice(),
-                &batch_by_sym,
-                nodes.sccs(),
-                &frontier,
-                shared,
-                alloc,
-            )?;
-            if !devirt_lower_seeds.is_empty() {
-                ensure_frontier_inline_bodies(
-                    devirt_lower_seeds.as_slice(),
-                    u32::from(opts.policy.max_depth),
-                    &node_by_sym,
-                    nodes.flags(),
-                    node_lto_keys.as_slice(),
-                    &mut frontier,
-                    &mut frontier_bytes,
-                    cache,
+            let lto_bodies: Vec<BatchLtoBody, SharedAlloc<'static>> = if hot_count == 0 {
+                let mut out = Vec::with_capacity_in(bn, shared);
+                for mb in mod_bodies {
+                    out.push(BatchLtoBody::ColdFast(mb.func));
+                }
+                out
+            } else {
+                let devirt_lower_seeds = devirt_batch_cha_and_vtable(
+                    walk,
+                    mod_bodies.as_mut_slice(),
+                    batch_origins.as_mut_slice(),
+                    &batch_by_sym,
+                    nodes.sccs(),
+                    batch_hot.as_slice(),
+                    &frontier,
                     shared,
                     alloc,
                 )?;
-            }
-            let bodies_overlay = LtoFrontierBodies {
-                batch_origins: batch_origins.as_slice(),
-                batch_by_sym: &batch_by_sym,
-                frontier: &frontier,
-                empty_func: &empty_func,
+                if !devirt_lower_seeds.is_empty() {
+                    ensure_frontier_inline_bodies(
+                        devirt_lower_seeds.as_slice(),
+                        u32::from(opts.policy.max_depth),
+                        &node_by_sym,
+                        nodes.flags(),
+                        node_lto_keys.as_slice(),
+                        &mut frontier,
+                        &mut frontier_bytes,
+                        cache,
+                        shared,
+                        alloc,
+                    )?;
+                }
+                if hot_count == bn {
+                    let bodies_overlay = LtoFrontierBodies {
+                        batch_origins: batch_origins.as_slice(),
+                        batch_by_sym: &batch_by_sym,
+                        cold_batch_funcs: &[],
+                        frontier: &frontier,
+                        empty_func: &empty_func,
+                    };
+                    let lto = lto_optimize_module_par(
+                        mod_bodies,
+                        &bodies_overlay,
+                        &batch_pgo,
+                        opts.policy,
+                        shared,
+                        runner,
+                    )
+                    .map_err(ExportLtoError::Optimize)?;
+                    let mut out = Vec::with_capacity_in(lto.bodies.len(), shared);
+                    for opt in lto.bodies {
+                        out.push(BatchLtoBody::Hot(opt));
+                    }
+                    out
+                } else {
+                    let mut hot_mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
+                        Vec::with_capacity_in(hot_count, shared);
+                    let mut cold_batch_funcs: Vec<
+                        Option<blaze_lir::Func<SharedAlloc<'static>>>,
+                        SharedAlloc<'static>,
+                    > = Vec::with_capacity_in(bn, shared);
+                    for (b_idx, mb) in mod_bodies.into_iter().enumerate() {
+                        if batch_hot.get(b_idx).copied().unwrap_or(false) {
+                            hot_mod_bodies.push(mb);
+                            cold_batch_funcs.push(None);
+                        } else {
+                            cold_batch_funcs.push(Some(mb.func));
+                        }
+                    }
+                    let lto = {
+                        let bodies_overlay = LtoFrontierBodies {
+                            batch_origins: batch_origins.as_slice(),
+                            batch_by_sym: &batch_by_sym,
+                            cold_batch_funcs: cold_batch_funcs.as_slice(),
+                            frontier: &frontier,
+                            empty_func: &empty_func,
+                        };
+                        lto_optimize_module_par(
+                            hot_mod_bodies,
+                            &bodies_overlay,
+                            &batch_pgo,
+                            opts.policy,
+                            shared,
+                            runner,
+                        )
+                        .map_err(ExportLtoError::Optimize)?
+                    };
+                    let mut hot_iter = lto.bodies.into_iter();
+                    let mut out = Vec::with_capacity_in(bn, shared);
+                    for (b_idx, cold_opt) in cold_batch_funcs.into_iter().enumerate() {
+                        if let Some(cold_func) = cold_opt {
+                            out.push(BatchLtoBody::ColdFast(cold_func));
+                        } else if let Some(opt) = hot_iter.next() {
+                            out.push(BatchLtoBody::Hot(opt));
+                        } else {
+                            return Err(ExportLtoError::BadRef {
+                                symbol: batch_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
+                                what: "missing hot LTO body after mixed-batch merge",
+                                ref_id: u32::try_from(b_idx).unwrap_or(u32::MAX),
+                            });
+                        }
+                    }
+                    out
+                }
             };
-            let lto = lto_optimize_module_par(
-                mod_bodies,
-                &bodies_overlay,
-                &batch_pgo,
-                opts.policy,
-                shared,
-                runner,
-            )
-            .map_err(ExportLtoError::Optimize)?;
             times.inline_ns = times.inline_ns.saturating_add(cache.now_ns().saturating_sub(t_inline));
 
             // B5. Plan Zero-ABI (`ScratchOrder`, `ColdPreserveAll`, SCC-closed `InternalFast`) via
-            //     `plan_module_abi`, then parallel flatten imports + verify + host-ISA SOTA emit
-            //     with bottom-up IPRA + self-contained `InlineBody` & `BLZOLT01` assembly!
+            //     `plan_module_abi` for hot bodies (cold bodies stay standard AAPCS64), then
+            //     parallel flatten imports + verify + host-ISA SOTA/Fast emit with bottom-up IPRA
+            //     + self-contained `InlineBody` & `BLZOLT01` assembly!
             let t_emit = cache.now_ns();
             let bound_routines = lir_builder
                 .prepare_routines()
                 .map_err(|error| ExportLtoError::Record { symbol: [0u8; 32], error })?;
-            let bn = batch_origins.len();
             let origins_slice = batch_origins.as_slice();
-            let lto_slice = lto.bodies.as_slice();
+            let lto_slice = lto_bodies.as_slice();
+            let batch_hot_slice = batch_hot.as_slice();
+            let pre_loop_heats_slice = pre_loop_heats.as_slice();
             let batch_by_sym_ref = &batch_by_sym;
             let frontier_ref = &frontier;
             let batch_pgo_ref = &batch_pgo;
@@ -3581,6 +3946,7 @@ where
                 batch_by_sym_ref,
                 frontier_ref,
                 nodes.flags(),
+                batch_hot_slice,
                 machine,
                 alloc,
             );
@@ -3650,7 +4016,7 @@ where
                     let my_scc = node_scc_slice.get(orig.node_idx).copied().unwrap_or(u32::MAX);
 
                     let mut funcs_owned: Vec<BuiltCallee, SharedAlloc<'static>> =
-                        Vec::with_capacity_in(orig.funcs.len() + opt.imported_refs.len(), shared);
+                        Vec::with_capacity_in(orig.funcs.len() + opt.imported_refs().len(), shared);
                     funcs_owned.extend_from_slice(orig.funcs.as_slice());
                     let mut c_text: Vec<u8, SharedAlloc<'static>> =
                         Vec::with_capacity_in(orig.c_text.len(), shared);
@@ -3699,7 +4065,7 @@ where
                         Ok((start, len))
                     };
 
-                    for imp in opt.imported_refs.iter() {
+                    for imp in opt.imported_refs().iter() {
                         let Some(kind) = RefKind::from_word(imp.rec.kind) else {
                             return Err(ParLtoErr::BadRef {
                                 symbol: orig.symbol.0,
@@ -3888,7 +4254,7 @@ where
                         });
                     }
 
-                    let routines = if func_needs_soft_float(&opt.func.view()) {
+                    let routines = if func_needs_soft_float(&opt.view()) {
                         match bound_routines {
                             Some(bound) => bound
                                 .bind_in(&mut funcs_ref)
@@ -3899,7 +4265,7 @@ where
                         Routines::NONE
                     };
 
-                    let verified = verify(opt.func.view())
+                    let verified = verify(opt.view())
                         .map_err(|error| ParLtoErr::Verify { symbol: orig.symbol.0, error })?;
                     let view = verified.view();
                     let post_unreachables = view
@@ -3908,7 +4274,7 @@ where
                         .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
                         .count();
                     let traps: &[blaze_code::record::TrapSource] =
-                        if opt.read.is_empty() && orig.orig_unreachables == post_unreachables {
+                        if opt.inlined_count() == 0 && orig.orig_unreachables == post_unreachables {
                             orig.traps.as_slice()
                         } else {
                             &[]
@@ -3916,18 +4282,21 @@ where
 
                     let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
                     let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
+                    let is_hot_sota = batch_hot_slice.get(b_idx).copied().unwrap_or(false);
                     let loop_heat = if is_cold || is_noreturn {
-                        super::LoopHeat { max_depth: 0, loop_blocks: 0 }
+                        LoopHeat { max_depth: 0, loop_blocks: 0 }
+                    } else if !is_hot_sota
+                        && let Some(Some(cached_lh)) = pre_loop_heats_slice.get(b_idx).copied()
+                    {
+                        cached_lh
                     } else {
                         compute_loop_heat(view, fn_alloc)
                     };
-                    // In `--release` AOT export, every non-cold, non-noreturn function (including
-                    // straight-line helpers/closures called inside outer loops, e.g.
-                    // `core::str::pattern::simd_contains`'s closure) compiles with full
-                    // `EmitProfile::Sota` (SROA + GVN + regalloc + mopt + msched); mega-functions
-                    // (> 4096 blocks / > 65536 insts) stay linear via `is_mega_fn` in `blaze-emit`.
-                    // Ext-TSP 16KB hot-page layout ranking stays driven by `BodyHeat` below.
-                    let is_hot = !is_cold && !is_noreturn;
+                    // Tiered AOT emit gate (`AotTierPolicy`): `PgoGated` emits cold ~95% bodies
+                    // with `EmitProfile::Fast` (`is_hot: false`) and reserves full
+                    // `EmitProfile::Sota` (`is_hot: true`) for PGO-hot / static-loop bodies;
+                    // `OptAll` (`--opt-all`) emits every non-cold, non-noreturn body with Sota.
+                    let is_hot = is_hot_sota;
                     let pgo_w = batch_pgo_ref.body_weight(BodyId(orig.symbol.0));
                     let heat = if is_cold || is_noreturn {
                         BodyHeat {
@@ -4005,9 +4374,10 @@ where
                         hot_callees.dedup();
                     }
 
-                    // Bottom-up IPRA: gather finalized `CallClobbers` strictly from lower SCCs.
+                    // Bottom-up IPRA: gather finalized `CallClobbers` strictly from lower SCCs
+                    // for hot SOTA bodies (cold Fast-tier bodies use sound C-ABI upper bound).
                     let mut callee_clobbers_buf: AVec<'_, (u32, CallClobbers)> = Vec::new_in(fn_alloc);
-                    if is_arm64 {
+                    if is_arm64 && is_hot {
                         for (place, callee) in funcs_ref.iter().enumerate() {
                             if let &Callee::Symbol(csym) = callee
                                 && let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
@@ -4026,7 +4396,7 @@ where
                         internal_fast: false,
                     });
                     let mut internal_fast_callees_buf: AVec<'_, u32> = Vec::new_in(fn_alloc);
-                    if is_arm64 {
+                    if is_arm64 && is_hot {
                         for (place, callee) in funcs_ref.iter().enumerate() {
                             if let &Callee::Symbol(csym) = callee
                                 && let Some(c_bidx) = find_body_idx(batch_by_sym_ref, csym.0)
@@ -4223,7 +4593,7 @@ where
                         is_toolchain: orig.is_toolchain,
                         force_emitted: orig.force_emitted,
                         lto_key: orig.lto_key,
-                        inlined_bodies: opt.read.len(),
+                        inlined_bodies: opt.inlined_count(),
                         clobbers,
                         heat,
                         pgo_body_weight: pgo_w,
@@ -5066,6 +5436,8 @@ mod tests {
         };
         let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
         opts.machine = arm64_machine();
+        // Exercise full cross-crate ThinLTO inlining on straight-line bodies without persisted PGO.
+        opts.tier_policy = AotTierPolicy::OptAll;
 
         // 1. Cold run: all 4 rows optimize; non-workspace `lib_outer` inlines `lib_leaf`!
         let mut mb1 = MockBuilder {
@@ -5449,7 +5821,7 @@ mod tests {
             let mut v = b.param(blaze_lir::Ty::I64);
             let one = b.iconst(blaze_lir::Ty::I64, 1);
             for k in 0..adds {
-                let shifted = b.binary(Op::ShrU, blaze_lir::Flags::NONE, v, one);
+                let shifted = b.binary(Op::Lshr, blaze_lir::Flags::NONE, v, one);
                 let c = b.iconst(blaze_lir::Ty::I64, u128::try_from(k + 3).unwrap());
                 let mixed = b.binary(Op::Add, blaze_lir::Flags::NONE, shifted, c);
                 v = b.binary(Op::Xor, blaze_lir::Flags::NONE, v, mixed);
@@ -5594,7 +5966,9 @@ mod tests {
         opts.machine = arm64_machine();
         let mut b_seq = ChainBuilder { add_counts, build_chain: &build_chain_func };
         let mut b_rev = ChainBuilder { add_counts, build_chain: &build_chain_func };
-        let no_cache = super::super::NoExportLtoCache;
+        struct NoExportLtoCache;
+        impl ExportLtoCache for NoExportLtoCache {}
+        let no_cache = NoExportLtoCache;
 
         let out_seq = optimize_export_all_par_with_calls(
             &walk,
@@ -5642,6 +6016,493 @@ mod tests {
                 }
                 _ => panic!("expected Inline results with NoExportLtoCache"),
             }
+        }
+    }
+
+    #[test]
+    fn tier_policy_isolates_scc_cache_keys_rule_21() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let syms = [Symbol([0x11; 32]), Symbol([0x22; 32])];
+        let adj_offsets = [0u32, 1, 1];
+        let adj = [1u32];
+        let sccs = tarjan_sccs(2, &adj_offsets, &adj, alloc);
+        let mut node_scc = [0u32; 2];
+        for scc_idx in 0..sccs.len() {
+            for &n in sccs.component(scc_idx) {
+                node_scc[n as usize] = scc_idx as u32;
+            }
+        }
+        let mut nodes = NodeTable::with_capacity_in(2, alloc);
+        for i in 0..2 {
+            let mut flags = NodeFlags::EMPTY;
+            flags.set(NodeFlags::WORKSPACE);
+            flags.set(NodeFlags::EXTERNAL_REF);
+            nodes.push(NodeRow {
+                symbol: syms[i],
+                lir_key: Some([0xA0 + i as u8; 32]),
+                clobbers: CallClobbers::C_ABI_ARM64,
+                scc: node_scc[i],
+                remaining_callers: 0,
+                flags,
+            });
+        }
+        let prod = Some([0x33; 32]);
+        let mut opts_pgo_gated =
+            ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        opts_pgo_gated.machine = arm64_machine();
+        assert_eq!(opts_pgo_gated.tier_policy, AotTierPolicy::pgo_gated_default());
+
+        let mut opts_opt_all = opts_pgo_gated;
+        opts_opt_all.tier_policy = AotTierPolicy::OptAll;
+
+        let mut opts_higher_thresh = opts_pgo_gated;
+        opts_higher_thresh.tier_policy = AotTierPolicy::PgoGated {
+            min_pgo_weight: 250,
+            promote_static_loops_without_pgo: true,
+        };
+
+        let mut opts_no_static_loops = opts_pgo_gated;
+        opts_no_static_loops.tier_policy = AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_static_loops_without_pgo: false,
+        };
+
+        let dummy_pgo = [1u8];
+        let mut opts_with_pgo_flag = opts_pgo_gated;
+        opts_with_pgo_flag.pgo_bytes = Some(&dummy_pgo);
+
+        let k_gated = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_pgo_gated, None, None, alloc);
+        let k_opt_all = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_opt_all, None, None, alloc);
+        let k_thresh = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_higher_thresh, None, None, alloc);
+        let k_no_loops = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_no_static_loops, None, None, alloc);
+        let k_pgo_flag = compute_scc_lto_keys(&nodes, &adj_offsets, &adj, &sccs, prod, &opts_with_pgo_flag, None, None, alloc);
+
+        for idx in 0..2 {
+            assert_ne!(k_gated[idx], k_opt_all[idx], "PgoGated and OptAll must produce distinct SCC keys (Rule 21)");
+            assert_ne!(k_gated[idx], k_thresh[idx], "min_pgo_weight change must invalidate SCC key");
+            assert_ne!(k_gated[idx], k_no_loops[idx], "promote_static_loops_without_pgo change must invalidate SCC key");
+            assert_ne!(k_gated[idx], k_pgo_flag[idx], "pgo_bytes presence bit must isolate SCC key");
+            assert_ne!(k_opt_all[idx], k_thresh[idx]);
+        }
+    }
+
+    #[test]
+    fn pgo_gated_classifies_cold_vs_hot_and_skips_cold_inlining_while_inlining_into_hot() {
+        use blaze_lir::lto::SequentialLtoRunner;
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let build_straight_fn = |attrs: FnAttrs| -> blaze_lir::Func<SharedAlloc<'static>> {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            b.set_attrs(attrs);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let k = b.iconst(Ty::I64, 7);
+            let y = b.binary(Op::Add, Flags::NONE, x, k);
+            b.ret(&[y]);
+            b.finish_checked().expect("valid straight-line fn")
+        };
+
+        let build_loop_caller_fn = |callee_sym: Symbol, callee_item: ItemKey, callee_name: &[u8]| -> (BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>) {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let fref = b.reference(RefKind::Func, 0);
+
+            let entry = b.create_block(BlockKind::Normal);
+            let header = b.create_block(BlockKind::Normal);
+            let body = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+
+            b.begin(entry);
+            let n = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            b.jump((header, &[zero, zero]));
+
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let acc = b.param(Ty::I64);
+            let cond = b.icmp(blaze_lir::IntCond::Ult, i, n);
+            b.br(Flags::NONE, cond, (body, &[]), (exit, &[acc]));
+
+            b.begin(body);
+            let step = b.call(Flags::NONE, fref, sig, &[acc]);
+            let one = b.iconst(Ty::I64, 1);
+            let next_i = b.binary(Op::Add, Flags::NONE, i, one);
+            b.jump((header, &[next_i, step]));
+
+            b.begin(exit);
+            let res = b.param(Ty::I64);
+            b.ret(&[res]);
+
+            let func = b.finish_checked().expect("valid loop caller");
+            let mut funcs = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(callee_sym));
+            let mut cname = Vec::new_in(shared);
+            cname.extend_from_slice(callee_name);
+            let mut decl = Vec::new_in(shared);
+            decl.push((callee_item, cname));
+            (
+                BuiltLir {
+                    func,
+                    funcs,
+                    statics: Vec::new_in(shared),
+                    c_statics: Vec::new_in(shared),
+                    vtables: Vec::new_in(shared),
+                    vtable_data: Vec::new_in(shared),
+                    tls: Vec::new_in(shared),
+                    traps: Vec::new_in(shared),
+                    c_text: Vec::new_in(shared),
+                },
+                decl,
+            )
+        };
+
+        let build_straight_caller_fn = |callee_sym: Symbol, callee_item: ItemKey, callee_name: &[u8]| -> (BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>) {
+            let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let fref = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.call(Flags::NONE, fref, sig, &[x]);
+            b.ret(&[y]);
+            let func = b.finish_checked().expect("valid straight caller");
+            let mut funcs = Vec::new_in(shared);
+            funcs.push(BuiltCallee::Symbol(callee_sym));
+            let mut cname = Vec::new_in(shared);
+            cname.extend_from_slice(callee_name);
+            let mut decl = Vec::new_in(shared);
+            decl.push((callee_item, cname));
+            (
+                BuiltLir {
+                    func,
+                    funcs,
+                    statics: Vec::new_in(shared),
+                    c_statics: Vec::new_in(shared),
+                    vtables: Vec::new_in(shared),
+                    vtable_data: Vec::new_in(shared),
+                    tls: Vec::new_in(shared),
+                    traps: Vec::new_in(shared),
+                    c_text: Vec::new_in(shared),
+                },
+                decl,
+            )
+        };
+
+        // 1. Direct unit checks on `classify_body_hot_sota`.
+        let normal_fn = build_straight_fn(FnAttrs(0));
+        let always_fn = build_straight_fn(FnAttrs(0).with_inline(Inline::Always));
+        let cold_fn = build_straight_fn(FnAttrs(FnAttrs::COLD));
+        let noreturn_fn = build_straight_fn(FnAttrs(FnAttrs::NORETURN));
+        let no_loop = LoopHeat { max_depth: 0, loop_blocks: 0 };
+        let with_loop = LoopHeat { max_depth: 1, loop_blocks: 2 };
+        let default_gated = AotTierPolicy::pgo_gated_default();
+        let no_static_gated = AotTierPolicy::PgoGated {
+            min_pgo_weight: 100,
+            promote_static_loops_without_pgo: false,
+        };
+
+        // Without PGO: straight-line is cold (`false`), loop or `#[inline(always)]` is hot (`true`).
+        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, None, no_loop));
+        assert!(classify_body_hot_sota(normal_fn.view(), default_gated, None, with_loop));
+        assert!(classify_body_hot_sota(always_fn.view(), default_gated, None, no_loop));
+        assert!(!classify_body_hot_sota(normal_fn.view(), no_static_gated, None, with_loop));
+
+        // With PGO: only `pgo_w >= min_pgo_weight` promotes (even unexecuted loop stays cold).
+        assert!(classify_body_hot_sota(normal_fn.view(), default_gated, Some(100), no_loop));
+        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, Some(99), no_loop));
+        assert!(!classify_body_hot_sota(normal_fn.view(), default_gated, Some(0), with_loop));
+
+        // `#[cold]` and `#[noreturn]` always stay `false` even with PGO or `OptAll`.
+        assert!(!classify_body_hot_sota(cold_fn.view(), default_gated, Some(1000), with_loop));
+        assert!(!classify_body_hot_sota(noreturn_fn.view(), default_gated, Some(1000), with_loop));
+        assert!(!classify_body_hot_sota(cold_fn.view(), AotTierPolicy::OptAll, Some(1000), with_loop));
+        assert!(classify_body_hot_sota(normal_fn.view(), AotTierPolicy::OptAll, None, no_loop));
+
+        // 2. End-to-end check through `optimize_export_all_par_with_calls`:
+        //    - With PGO: `hot_caller` (PGO weight 100) inlines cold `small_leaf` via `frontier`,
+        //      while unprofiled `cold_caller` skips ThinLTO (`inlined_bodies == 0`) and still emits.
+        //    - Without PGO: `loop_caller` (`max_depth > 0`) promotes statically and inlines
+        //      `small_leaf`, while straight-line `cold_caller` skips ThinLTO (`inlined_bodies == 0`).
+        let mut walk = Walk::new_in(alloc);
+        let r_hot = walk.root::<()>((ItemKey(600), b"hot_caller"), 16).unwrap();
+        let r_cold = walk.root::<()>((ItemKey(601), b"cold_caller"), 16).unwrap();
+        let r_loop = walk.root::<()>((ItemKey(602), b"loop_caller"), 16).unwrap();
+        let r_leaf = walk.root::<()>((ItemKey(603), b"small_leaf"), 16).unwrap();
+        let rows = [r_hot, r_cold, r_loop, r_leaf];
+        let sym_hot = walk.symbol(r_hot);
+        let sym_leaf = walk.symbol(r_leaf);
+
+        struct TierBuilder<'a> {
+            sym_leaf: Symbol,
+            build_straight_caller: &'a dyn Fn(Symbol, ItemKey, &[u8]) -> (BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>),
+            build_loop_caller: &'a dyn Fn(Symbol, ItemKey, &[u8]) -> (BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>),
+            build_leaf: &'a dyn Fn(FnAttrs) -> blaze_lir::Func<SharedAlloc<'static>>,
+        }
+        impl ExportLirBuilder for TierBuilder<'_> {
+            fn build_lir_batch(
+                &mut self,
+                rows: &[usize],
+                _machine: Machine,
+                shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>, ExportLtoError> {
+                let mut out = Vec::with_capacity_in(rows.len(), shared);
+                for &r in rows {
+                    let pair = match r {
+                        0 | 1 => (self.build_straight_caller)(self.sym_leaf, ItemKey(603), b"small_leaf"),
+                        2 => (self.build_loop_caller)(self.sym_leaf, ItemKey(603), b"small_leaf"),
+                        _ => (
+                            BuiltLir {
+                                func: (self.build_leaf)(FnAttrs(0)),
+                                funcs: Vec::new_in(shared),
+                                statics: Vec::new_in(shared),
+                                c_statics: Vec::new_in(shared),
+                                vtables: Vec::new_in(shared),
+                                vtable_data: Vec::new_in(shared),
+                                tls: Vec::new_in(shared),
+                                traps: Vec::new_in(shared),
+                                c_text: Vec::new_in(shared),
+                            },
+                            Vec::new_in(shared),
+                        ),
+                    };
+                    out.push(pair);
+                }
+                Ok(out)
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> {
+                Ok(None)
+            }
+        }
+
+        let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut AVec<'_, u32>| {
+            if (row == r_hot || row == r_cold || row == r_loop)
+                && let Some(&idx) = node_by_sym.get(&sym_leaf.0)
+                && let Ok(u) = u32::try_from(idx)
+            {
+                out.push(u);
+            }
+        };
+        let row_inlined = |results: &[LtoRowResult], target_row: usize| -> Option<usize> {
+            results.iter().find_map(|r| match r {
+                LtoRowResult::Cached { row, inlined_bodies, .. } if *row == target_row => Some(*inlined_bodies),
+                LtoRowResult::Inline(b) if b.row == target_row => Some(b.inlined_bodies),
+                _ => None,
+            })
+        };
+
+        // Case A: PGO present (`hot_caller` weight = 100; `cold_caller`, `loop_caller`, `small_leaf` unprofiled).
+        let pgo_table = PgoSiteTable::new_in(&[], &[BodyWeight { body: BodyId(sym_hot.0), weight: 100 }], 1, shared);
+        let pgo_bytes = pgo_table.encode(shared);
+        let mut opts_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        opts_pgo.machine = arm64_machine();
+        opts_pgo.pgo_bytes = Some(pgo_bytes.as_slice());
+
+        let mut builder_a = TierBuilder {
+            sym_leaf,
+            build_straight_caller: &build_straight_caller_fn,
+            build_loop_caller: &build_loop_caller_fn,
+            build_leaf: &build_straight_fn,
+        };
+        struct NoExportLtoCache;
+        impl ExportLtoCache for NoExportLtoCache {}
+        let no_cache = NoExportLtoCache;
+        let out_pgo = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |_| true,
+            |_| false,
+            |_| true,
+            direct_calls,
+            &mut builder_a,
+            opts_pgo,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &no_cache,
+        )
+        .expect("PgoGated with PGO must succeed");
+        assert_eq!(out_pgo.optimized_bodies, 4);
+        assert!(
+            row_inlined(out_pgo.rows.as_slice(), r_hot).unwrap_or(0) >= 1,
+            "PGO-hot caller must inline cold small_leaf via frontier"
+        );
+        assert_eq!(
+            row_inlined(out_pgo.rows.as_slice(), r_cold),
+            Some(0),
+            "unprofiled straight-line cold caller must bypass ThinLTO inlining"
+        );
+        assert_eq!(
+            row_inlined(out_pgo.rows.as_slice(), r_loop),
+            Some(0),
+            "unprofiled loop caller must stay cold when persisted PGO is present"
+        );
+
+        // Case B: Zero-PGO (`pgo_bytes: None`): `loop_caller` promotes statically and inlines `small_leaf`,
+        // while straight-line `hot_caller` and `cold_caller` stay on the cold Fast path.
+        let mut opts_no_pgo = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        opts_no_pgo.machine = arm64_machine();
+        let mut builder_b = TierBuilder {
+            sym_leaf,
+            build_straight_caller: &build_straight_caller_fn,
+            build_loop_caller: &build_loop_caller_fn,
+            build_leaf: &build_straight_fn,
+        };
+        let out_no_pgo = optimize_export_all_par_with_calls(
+            &walk,
+            &rows,
+            |_| true,
+            |_| false,
+            |_| true,
+            direct_calls,
+            &mut builder_b,
+            opts_no_pgo,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &no_cache,
+        )
+        .expect("PgoGated without PGO must succeed");
+        assert_eq!(out_no_pgo.optimized_bodies, 4);
+        assert!(
+            row_inlined(out_no_pgo.rows.as_slice(), r_loop).unwrap_or(0) >= 1,
+            "zero-PGO loop caller must statically promote to Sota and inline small_leaf"
+        );
+        assert_eq!(
+            row_inlined(out_no_pgo.rows.as_slice(), r_cold),
+            Some(0),
+            "zero-PGO straight-line caller must stay on cold Fast path"
+        );
+        assert_eq!(
+            row_inlined(out_no_pgo.rows.as_slice(), r_hot),
+            Some(0),
+            "zero-PGO straight-line caller without PGO must stay on cold Fast path"
+        );
+    }
+
+    #[test]
+    fn unkeyed_lir_hits_cache_and_missing_built_lir_fails_without_fallback() {
+        use blaze_lir::lto::SequentialLtoRunner;
+
+        let shared = blaze_own::testing::heap().shared();
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mut walk = Walk::new_in(alloc);
+        let r0 = walk.root::<()>((ItemKey(700), b"unkeyed_fn"), 16).unwrap();
+        let r1 = walk.root::<()>((ItemKey(701), b"missing_fn"), 16).unwrap();
+        let sym0 = walk.symbol(r0);
+        let sym1 = walk.symbol(r1);
+
+        // Build a valid encoded `BLZLIR02` payload for `r0`.
+        let mut b: Builder<SharedAlloc<'static>, Full> = Builder::new_in(64, shared);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        b.ret(&[x]);
+        let func = b.finish_checked().expect("valid func");
+        let built = BuiltLir {
+            func,
+            funcs: Vec::new_in(shared),
+            statics: Vec::new_in(shared),
+            c_statics: Vec::new_in(shared),
+            vtables: Vec::new_in(shared),
+            vtable_data: Vec::new_in(shared),
+            tls: Vec::new_in(shared),
+            traps: Vec::new_in(shared),
+            c_text: Vec::new_in(shared),
+        };
+        let encoded_r0 = encode_built_lir(&built, &[], shared).expect("encode BLZLIR02");
+
+        struct NoFallbackTestBuilder<'w> {
+            walk: &'w Walk<'w>,
+            calls: usize,
+        }
+        impl ExportLirBuilder for NoFallbackTestBuilder<'_> {
+            fn build_lir_batch(
+                &mut self,
+                rows: &[usize],
+                _machine: Machine,
+                _shared: SharedAlloc<'static>,
+                _alloc: Alloc<'_>,
+            ) -> Result<
+                Vec<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), SharedAlloc<'static>>,
+                ExportLtoError,
+            > {
+                self.calls += 1;
+                let symbol = rows.first().map_or([0u8; 32], |&r| self.walk.symbol(r).0);
+                Err(ExportLtoError::MissingBuiltLir { symbol })
+            }
+            fn prepare_routines(&self) -> Result<Option<BoundRef<'_>>, CodeRecordError> {
+                Ok(None)
+            }
+        }
+
+        struct UnkeyedOnlyCache<'a> {
+            row0_lir: &'a [u8],
+        }
+        impl ExportLtoCache for UnkeyedOnlyCache<'_> {
+            fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
+                if row == 0 { Some(self.row0_lir) } else { None }
+            }
+        }
+
+        let mut opts = ExportLtoOpts::for_export(blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs });
+        opts.machine = arm64_machine();
+        let cache = UnkeyedOnlyCache { row0_lir: encoded_r0.as_slice() };
+
+        // 1. Unkeyed row served via `ExportLtoCache::unkeyed_lir` succeeds with 0 builder calls.
+        let mut builder_ok = NoFallbackTestBuilder { walk: &walk, calls: 0 };
+        let ok_out = optimize_export_all_par_with_calls(
+            &walk,
+            &[r0],
+            |_| true,
+            |_| false,
+            |_| true,
+            |_, _, out| out.clear(),
+            &mut builder_ok,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &cache,
+        )
+        .expect("unkeyed_lir hit must succeed without calling ExportLirBuilder");
+        assert_eq!(builder_ok.calls, 0);
+        assert_eq!(ok_out.optimized_bodies, 1);
+        assert_eq!(ok_out.times.lir_hits, 1);
+        assert_eq!(ok_out.times.lir_misses, 0);
+        assert!(matches!(ok_out.rows.first(), Some(LtoRowResult::Inline(b)) if b.symbol == sym0));
+
+        // 2. Missing `BLZLIR02` triggers `NoFallbackTestBuilder` -> `ExportLtoError::MissingBuiltLir` (Rule 3).
+        let mut builder_miss = NoFallbackTestBuilder { walk: &walk, calls: 0 };
+        let miss_res = optimize_export_all_par_with_calls(
+            &walk,
+            &[r1],
+            |_| true,
+            |_| false,
+            |_| true,
+            |_, _, out| out.clear(),
+            &mut builder_miss,
+            opts,
+            shared,
+            alloc,
+            &SequentialLtoRunner,
+            &cache,
+        );
+        assert_eq!(builder_miss.calls, 1);
+        match miss_res {
+            Err(ExportLtoError::MissingBuiltLir { symbol }) => assert_eq!(symbol, sym1.0),
+            Ok(_) => panic!("expected MissingBuiltLir error, got Ok"),
+            Err(other) => panic!("expected MissingBuiltLir, got {other}"),
         }
     }
 }

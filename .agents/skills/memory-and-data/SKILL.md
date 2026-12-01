@@ -9,8 +9,10 @@ description: "How blaze holds memory and keeps what it computes: no allocation w
 
 ## bump-allocate (rule 11)
 
-EVERY crate in blaze MUST be `#![no_std]` on `bstd` and `blaze-own` (`AVec`, `AString`,
-`blaze_hash::{HashMap, HashSet}`, each made with its allocator named as `options-struct` says), with
+EVERY crate in blaze (compiler, runtime, tooling, shell, UI, config, parsers — not only compiler
+internals) MUST be `#![no_std]` on `bstd` and `blaze-own` (`AVec`, `AString`, `blaze_hash::{HashMap,
+HashSet}`, each made with its allocator named as `options-struct` says, passing
+`BrandedAlloc`/`DropWith` and keeping `Alloc` out of `sans_io` structs), with
 `#![deny(blaze::std_use)]`, `#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every
 library core; only the thinnest OS/GPU host driver boundary touches OS APIs, and even there
 collections still prefer `bstd`/`blaze-own`. First, don't allocate where a borrow, a fixed buffer or

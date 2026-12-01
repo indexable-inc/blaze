@@ -16,7 +16,7 @@
 //! so); a rule that ignored `#![no_std]` fails the second; one that never asked the shim
 //! fails the third.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (the second and third), as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (the second and third), as
 //! tests/rust_start.rs. Run: `LANECHECK_WAIT=540 bash
 //! /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh blaze-ladder test '--test front2_start_rule'`
 //! prints "test blaze-ladder: exit 0; 3 passed, 0 failed".
@@ -37,7 +37,7 @@ fn toolchain(shelf: bool) -> Toolchain {
         return Toolchain::none(blaze_own::Alloc::global());
     }
     let home = std::env::var("HOME").expect("HOME is set");
-    let place = format!("{home}/.blaze/v2/toolchain");
+    let place = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(place.clone())).unwrap_or_else(|e| panic!("the toolchain at {place}: {e}"))
 }
 

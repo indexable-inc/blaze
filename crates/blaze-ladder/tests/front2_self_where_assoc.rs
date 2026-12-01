@@ -7,7 +7,7 @@
 //! Self: TryInto<T> { .. } }`, whose head was refused "`Self::Error` names no associated type of
 //! the trait or its supertraits" (5 fns of tempo's census 7). Two distinct traits declaring the
 //! name are ambiguous (rustc's E0221). Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_bounds.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_bounds.rs does.
 //!
 //! What it prints when right:
 //! `try_conv: signature made; no_where: refused: ..names no associated type..; two: refused: AssocAmbiguous(..); use_try: checked clean`
@@ -49,7 +49,7 @@ trait Two: HasX {
 fn self_assoc_through_where_clauses_on_self() {
     let alloc = Alloc::global();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/swa/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

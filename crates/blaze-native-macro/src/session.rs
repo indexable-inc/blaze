@@ -2,7 +2,7 @@
 //! ([`NativeMacroSession`]) and O(log N) loaded module dispatch table ([`NativeModuleTable`]).
 //!
 //! Every owning type stores **zero allocators** (branded [`UnmanagedVec`] + [`Brand`]) and
-//! implements [`DropWith`] over `&BrandedAlloc<'id, A>` with panic-safe [`DropGuard`] teardown.
+//! implements [`DropWith`] over `&BrandedAlloc<'id, A>` with panic-safe [`LinearGuard`] teardown.
 //!
 //! Every host read callback (`ReadInputTokens`, `ReadEnvVar`, `ReadFile`, `StatPath`) is captured
 //! into a canonical sorted read-list (`TracedRead`) hashed into [`ExpansionSeal`] so cache keys
@@ -13,17 +13,17 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_blake3::Hasher;
 use blaze_id::ContentId;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 
 use crate::abi::{HostOpKind, NativeModuleImage};
 use crate::tier::NativeModuleKey;
 use crate::unmanaged::{
-    ct_eq_32, drop_vec_with, insert_shift, remove_shift, try_clone_slice, try_push_linear,
+    ct_eq_32, drop_vec_with, insert_shift, remove_shift, sort_unstable_by_linear, swap_at,
+    try_clone_slice, try_push_linear,
 };
 
 const DOMAIN_EXPANSION_SEAL: &str = "blaze v2 native macro seal 1";
@@ -641,8 +641,10 @@ impl<'id> NativeMacroSession<'id> {
                 limit: self.limits.max_traced_reads,
             });
         }
-        let key_buf =
-            try_clone_slice(key, alloc).map_err(|_: AllocFailure| SessionError::AllocFailure)?;
+        let key_buf = match try_clone_slice(key, alloc) {
+            Ok(buf) => buf,
+            Err(_) => return Err(SessionError::AllocFailure),
+        };
         let record = TracedRead { kind, key: key_buf, answer_digest, present };
         try_push_linear(&mut self.traced_reads, record, alloc)
             .map_err(|_: AllocFailure| SessionError::AllocFailure)
@@ -737,7 +739,7 @@ impl<'id> NativeMacroSession<'id> {
             return Err(SessionError::OutputLimitExceeded { limit: self.limits.max_output_bytes });
         }
         self.output_tokens
-            .try_extend_from_slice(chunk, alloc)
+            .try_extend_from_slice(alloc, chunk)
             .map_err(|_: AllocFailure| SessionError::AllocFailure)
     }
 
@@ -757,8 +759,10 @@ impl<'id> NativeMacroSession<'id> {
                 limit: self.limits.max_diagnostics,
             });
         }
-        let msg_buf =
-            try_clone_slice(message, alloc).map_err(|_: AllocFailure| SessionError::AllocFailure)?;
+        let msg_buf = match try_clone_slice(message, alloc) {
+            Ok(buf) => buf,
+            Err(_) => return Err(SessionError::AllocFailure),
+        };
         let record = DiagRecord { severity, span_start, span_end, message: msg_buf };
         try_push_linear(&mut self.diagnostics, record, alloc)
             .map_err(|_: AllocFailure| SessionError::AllocFailure)
@@ -783,8 +787,10 @@ impl<'id> NativeMacroSession<'id> {
         hasher.update(content);
         let content_digest = ContentId(hasher.finalize());
 
-        let path_buf = try_clone_slice(rel_path, alloc)
-            .map_err(|_: AllocFailure| SessionError::AllocFailure)?;
+        let path_buf = match try_clone_slice(rel_path, alloc) {
+            Ok(buf) => buf,
+            Err(_) => return Err(SessionError::AllocFailure),
+        };
         let record = OutDirWrite { rel_path: path_buf, content_digest, byte_len };
         try_push_linear(&mut self.out_writes, record, alloc)
             .map_err(|_: AllocFailure| SessionError::AllocFailure)?;
@@ -804,8 +810,10 @@ impl<'id> NativeMacroSession<'id> {
                 limit: self.limits.max_directives,
             });
         }
-        let line_buf = try_clone_slice(directive, alloc)
-            .map_err(|_: AllocFailure| SessionError::AllocFailure)?;
+        let line_buf = match try_clone_slice(directive, alloc) {
+            Ok(buf) => buf,
+            Err(_) => return Err(SessionError::AllocFailure),
+        };
         let record = CargoDirective { line: line_buf };
         try_push_linear(&mut self.cargo_directives, record, alloc)
             .map_err(|_: AllocFailure| SessionError::AllocFailure)
@@ -895,9 +903,7 @@ impl<'id> NativeMacroSession<'id> {
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), SessionError> {
-        self.traced_reads
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| a.cmp_canonical(b));
+        sort_unstable_by_linear(&mut self.traced_reads, |a, b| a.cmp_canonical(b));
 
         // First pass: detect conflicting answers for identical `(kind, key)`.
         let len = self.traced_reads.len();
@@ -931,7 +937,7 @@ impl<'id> NativeMacroSession<'id> {
             };
             if !is_dup {
                 if write != read && write < len && read < len {
-                    self.traced_reads.as_mut_slice().swap(write, read);
+                    swap_at(&mut self.traced_reads, write, read);
                 }
                 write += 1;
             }
@@ -966,11 +972,11 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for NativeMacroSe
             cargo_directives,
         } = self;
 
-        // Nested DropGuards ensure every buffer is freed even if an earlier teardown unwinds.
-        let _g_dirs = DropGuard::new(cargo_directives, |v| drop_vec_with(v, alloc));
-        let _g_writes = DropGuard::new(out_writes, |v| drop_vec_with(v, alloc));
-        let _g_diags = DropGuard::new(diagnostics, |v| drop_vec_with(v, alloc));
-        let _g_out = DropGuard::new(output_tokens, |v| v.free(alloc));
+        // Nested LinearGuards ensure every buffer is freed even if an earlier teardown unwinds.
+        let _g_dirs = LinearGuard::new(cargo_directives, |v| drop_vec_with(v, alloc));
+        let _g_writes = LinearGuard::new(out_writes, |v| drop_vec_with(v, alloc));
+        let _g_diags = LinearGuard::new(diagnostics, |v| drop_vec_with(v, alloc));
+        let _g_out = LinearGuard::new(output_tokens, |v| v.free(alloc));
         drop_vec_with(traced_reads, alloc);
     }
 }

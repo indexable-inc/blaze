@@ -155,11 +155,15 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     #[inline]
-    pub const fn as_mut_ptr(&mut self) -> *mut T {
+    pub const fn as_mut_ptr(#[blaze::consumes] &mut self) -> *mut T {
         self.buf.ptr()
     }
 
     #[inline]
+    #[blaze::pure(trusted = "core::slice::raw::from_raw_parts constructs a shared slice without mutating state")]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: the first `len` slots hold values (the invariant); the pointer is aligned and
         // non-null even when nothing is allocated.
@@ -167,9 +171,36 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 
     #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
+    pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
         // SAFETY: as `as_slice`, and `&mut self` is the only access.
         unsafe { slice::from_raw_parts_mut(self.buf.ptr(), self.len) }
+    }
+
+    /// Mutable reference to the first element, or `None` if empty (preserves linear elements).
+    #[inline]
+    pub fn first_mut(#[blaze::consumes] &mut self) -> Option<&mut T> {
+        self.as_mut_slice().first_mut()
+    }
+
+    /// Mutable reference to the last element, or `None` if empty (preserves linear elements).
+    #[inline]
+    pub fn last_mut(#[blaze::consumes] &mut self) -> Option<&mut T> {
+        self.as_mut_slice().last_mut()
+    }
+
+    /// Mutable reference to an element or subslice (preserves linear elements).
+    #[inline]
+    pub fn get_mut<I: SliceIndex<[T]>>(
+        #[blaze::consumes] &mut self,
+        index: I,
+    ) -> Option<&mut I::Output> {
+        self.as_mut_slice().get_mut(index)
+    }
+
+    /// Reverses the order of elements in place without dropping any element.
+    #[inline]
+    pub fn reverse(#[blaze::consumes] &mut self) {
+        self.as_mut_slice().reverse();
     }
 
     /// Sets the length.
@@ -202,42 +233,42 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// Room for at least `additional` more values, growing by at least twice its capacity.
     #[inline]
-    pub fn reserve(&mut self, additional: usize) {
+    pub fn reserve(#[blaze::consumes] &mut self, additional: usize) {
         self.buf.reserve(self.len, additional);
     }
 
-    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+    pub fn try_reserve(#[blaze::consumes] &mut self, additional: usize) -> Result<(), AllocFailure> {
         self.buf.try_reserve(self.len, additional)
     }
 
     /// Room for exactly `additional` more values (the allocator may give more).
-    pub fn reserve_exact(&mut self, additional: usize) {
+    pub fn reserve_exact(#[blaze::consumes] &mut self, additional: usize) {
         if let Err(failure) = self.buf.try_reserve_exact(self.len, additional) {
             fail(failure);
         }
     }
 
-    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocFailure> {
+    pub fn try_reserve_exact(#[blaze::consumes] &mut self, additional: usize) -> Result<(), AllocFailure> {
         self.buf.try_reserve_exact(self.len, additional)
     }
 
     /// Gives back the room past its length.
-    pub fn shrink_to_fit(&mut self) {
+    pub fn shrink_to_fit(#[blaze::consumes] &mut self) {
         self.buf.shrink_to(self.len);
     }
 
-    pub fn try_shrink_to_fit(&mut self) -> Result<(), AllocFailure> {
+    pub fn try_shrink_to_fit(#[blaze::consumes] &mut self) -> Result<(), AllocFailure> {
         self.buf.try_shrink_to(self.len)
     }
 
     /// Gives back the room past `min_capacity` or its length, whichever is more.
-    pub fn shrink_to(&mut self, min_capacity: usize) {
+    pub fn shrink_to(#[blaze::consumes] &mut self, min_capacity: usize) {
         self.buf.shrink_to(min_capacity.max(self.len));
     }
 
     #[blaze::cost(amortized O(1))]
     #[inline]
-    pub fn push(&mut self, value: T) {
+    pub fn push(#[blaze::consumes] &mut self, #[blaze::consumes] value: T) {
         if self.len == self.buf.capacity() {
             self.buf.reserve(self.len, 1);
         }
@@ -248,7 +279,7 @@ impl<T, A: Allocator> Vec<T, A> {
 
     /// Pushes `value`, or gives it back with the [`AllocFailure`] when there is no room.
     #[blaze::cost(amortized O(1))]
-    pub fn try_push(&mut self, value: T) -> Result<(), Refused<T>> {
+    pub fn try_push(#[blaze::consumes] &mut self, #[blaze::consumes] value: T) -> Result<(), Refused<T>> {
         if let Err(why) = self.buf.try_reserve(self.len, 1) {
             return Err(Refused { value, why });
         }
@@ -260,7 +291,7 @@ impl<T, A: Allocator> Vec<T, A> {
 
     #[blaze::cost(O(1))]
     #[inline]
-    pub fn pop(&mut self) -> Option<T> {
+    pub fn pop(#[blaze::consumes] &mut self) -> Option<T> {
         if self.len == 0 {
             return None;
         }
@@ -276,7 +307,7 @@ impl<T, A: Allocator> Vec<T, A> {
     ///
     /// When `index > len()`, or there is no memory.
     #[track_caller]
-    pub fn insert_shift(&mut self, index: usize, value: T) {
+    pub fn insert_shift(#[blaze::consumes] &mut self, index: usize, #[blaze::consumes] value: T) {
         let len = self.len;
         if index > len {
             out_of_bounds("Vec::insert_shift", index, len);
@@ -302,7 +333,7 @@ impl<T, A: Allocator> Vec<T, A> {
     ///
     /// When `index >= len()`.
     #[track_caller]
-    pub fn remove_shift(&mut self, index: usize) -> T {
+    pub fn remove_shift(#[blaze::consumes] &mut self, index: usize) -> T {
         let len = self.len;
         if index >= len {
             out_of_bounds("Vec::remove_shift", index, len);
@@ -325,7 +356,7 @@ impl<T, A: Allocator> Vec<T, A> {
     ///
     /// When `index >= len()`.
     #[track_caller]
-    pub fn remove_swap(&mut self, index: usize) -> T {
+    pub fn remove_swap(#[blaze::consumes] &mut self, index: usize) -> T {
         let len = self.len;
         if index >= len {
             out_of_bounds("Vec::remove_swap", index, len);
@@ -679,7 +710,15 @@ impl<T, A: Allocator> Vec<T, A> {
         while at.read < len {
             // SAFETY: slot `read < len` holds a value not yet moved or dropped.
             let value = unsafe { &mut *base.add(at.read) };
-            if !keep(&mut *value) {
+            if keep(&mut *value) {
+                if at.read != at.write {
+                    // SAFETY: `write < read`; slot `write` was emptied (its value moved down or
+                    // dropped) and slot `read` holds a value.
+                    unsafe { ptr::copy_nonoverlapping(base.add(at.read), base.add(at.write), 1) };
+                }
+                at.read += 1;
+                at.write += 1;
+            } else {
                 // Counted as gone before its drop, so a panic there does not drop it again.
                 at.read += 1;
                 #[cfg(test)]
@@ -688,15 +727,7 @@ impl<T, A: Allocator> Vec<T, A> {
                 }
                 // SAFETY: the value is no longer counted by `Compact` and is dropped once.
                 unsafe { ptr::drop_in_place(value) };
-                continue;
             }
-            if at.read != at.write {
-                // SAFETY: `write < read`; slot `write` was emptied (its value moved down or
-                // dropped) and slot `read` holds a value.
-                unsafe { ptr::copy_nonoverlapping(base.add(at.read), base.add(at.write), 1) };
-            }
-            at.read += 1;
-            at.write += 1;
         }
     }
 
@@ -910,6 +941,8 @@ impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
     type Output = I::Output;
 
     #[inline]
+    #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+    #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
     fn index(&self, index: I) -> &I::Output {
         Index::index(self.as_slice(), index)
     }
@@ -917,6 +950,8 @@ impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
 
 impl<T, I: SliceIndex<[T]>, A: Allocator> IndexMut<I> for Vec<T, A> {
     #[inline]
+    #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+    #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
     fn index_mut(&mut self, index: I) -> &mut I::Output {
         IndexMut::index_mut(self.as_mut_slice(), index)
     }
@@ -950,72 +985,6 @@ impl<T, A: Allocator> Vec<T, A> {
             Ok(copy) => copy,
             Err(failure) => fail(failure),
         }
-    }
-}
-
-/// The old names, whose cost the name did not say: each forwards to the name that says it, and
-/// goes when its callers have moved (docs/v2/plan/design/std.md, "What std makes easy to get
-/// slow").
-impl<T, A: Allocator> Vec<T, A> {
-    #[deprecated(note = "linear: use `insert_shift`, which says so")]
-    #[track_caller]
-    #[inline]
-    pub fn insert(&mut self, index: usize, value: T) {
-        self.insert_shift(index, value);
-    }
-
-    #[deprecated(note = "linear: use `remove_shift`, or `remove_swap` when order does not matter")]
-    #[track_caller]
-    #[inline]
-    pub fn remove(&mut self, index: usize) -> T {
-        self.remove_shift(index)
-    }
-
-    #[deprecated(note = "renamed `remove_swap`, beside `remove_shift`")]
-    #[track_caller]
-    #[inline]
-    pub fn swap_remove(&mut self, index: usize) -> T {
-        self.remove_swap(index)
-    }
-
-    #[deprecated(note = "linear in the tail: use `insert_slice_shift`")]
-    #[track_caller]
-    #[inline]
-    pub fn insert_many(&mut self, index: usize, values: &[T])
-    where
-        T: Clone,
-    {
-        self.insert_slice_shift(index, values);
-    }
-
-    #[deprecated(note = "linear in the tail: use `try_insert_slice_shift`")]
-    #[track_caller]
-    #[inline]
-    pub fn try_insert_many(&mut self, index: usize, values: &[T]) -> Result<(), AllocFailure>
-    where
-        T: Clone,
-    {
-        self.try_insert_slice_shift(index, values)
-    }
-
-    #[deprecated(note = "a linear scan: use `scan_for(needle).is_some()`")]
-    #[blaze::cost(O(n), space = O(1))]
-    #[inline]
-    pub fn contains(&self, needle: &T) -> bool
-    where
-        T: PartialEq,
-    {
-        self.scan_for(needle).is_some()
-    }
-
-    #[deprecated(note = "a linear scan: use `scan_for`")]
-    #[blaze::cost(O(n), space = O(1))]
-    #[inline]
-    pub fn position(&self, needle: &T) -> Option<usize>
-    where
-        T: PartialEq,
-    {
-        self.scan_for(needle)
     }
 }
 

@@ -170,7 +170,7 @@ pub struct CState<'a> {
     pub entries: AVec<'a, (AString<'a>, Snap)>,
 }
 
-/// The home's file area, under `<home>/.blaze/v2`: each stored file at `<this>/<sha256 hex>`,
+/// The home's file area, under `<home>/.blaze`: each stored file at `<this>/<sha256 hex>`,
 /// placed once by whoever ran the script and read by every command that opens its record.
 pub const FILE_AREA: &str = "build-script/files";
 
@@ -418,7 +418,7 @@ impl<'a> Outputs<'a> {
         if let Err(at) = self.c_bytes.binary_search_by(|(held, _)| held.cmp(&digest)) {
             let mut owned = Vec::with_capacity_in(bytes.len(), alloc);
             owned.extend_from_slice(bytes);
-            self.c_bytes.insert(at, (digest, owned));
+            self.c_bytes.insert_shift(at, (digest, owned));
         }
     }
 
@@ -479,7 +479,7 @@ impl<'a> Outputs<'a> {
         };
         let mut owned = Vec::with_capacity_in(bytes.len(), alloc);
         owned.extend_from_slice(bytes);
-        self.files.insert(at, OutFile { name: own(name, alloc), bytes: owned });
+        self.files.insert_shift(at, OutFile { name: own(name, alloc), bytes: owned });
         Ok(())
     }
 
@@ -491,7 +491,7 @@ impl<'a> Outputs<'a> {
             Ok(_) => return Err(FileError::Twice),
             Err(at) => at,
         };
-        self.stored.insert(at, StoredFile { name: own(name, alloc), len, mode, sha256 });
+        self.stored.insert_shift(at, StoredFile { name: own(name, alloc), len, mode, sha256 });
         Ok(())
     }
 

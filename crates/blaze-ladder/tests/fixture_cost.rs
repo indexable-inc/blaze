@@ -77,7 +77,11 @@ fn a_second_world_in_one_process_parses_no_toolchain_source() {
     assert_eq!(second.toolchain_files_read, 0, "the second construction read {} toolchain source files", second.toolchain_files_read);
     assert_eq!(first.world, second.world, "one program over one shelf is one world");
     assert_eq!(first.store, second.store);
-    assert!(second.store.starts_with(toolchain_store::store_base().expect("the test store's place")));
+    let base = match toolchain_store::store_base() {
+        Ok(base) => base,
+        Err(e) => panic!("the test store's place: {e}"),
+    };
+    assert!(second.store.starts_with(base));
 
     let some = Paths { names: second.records }.path(second.root, false, &["Option", "Some"], Ns::Value);
     assert!(some.is_ok(), "`Option::Some` from the program's root over the store's records: {some:?}");
@@ -155,13 +159,23 @@ fn a_changed_key_makes_the_world_again() {
     let tc: &'static Toolchain = Box::leak(Box::new(Toolchain::open(&mut DirShelf::new(shelf_dir())).expect("the toolchain shelf")));
     let inputs: &'static Inputs<'static> = Box::leak(Box::new(Inputs::new(user(), tc).expect("the program's crates")));
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
-    let toolchain = toolchain_only(crates).expect("the toolchain's crates");
-    let row = names_row(alloc).expect("the names producer row");
+    let toolchain = match toolchain_only(crates) {
+        Ok(tc) => tc,
+        Err(e) => panic!("the toolchain's crates: {e}"),
+    };
+    let row = match names_row(alloc) {
+        Ok(row) => row,
+        Err(e) => panic!("the names producer row: {e}"),
+    };
 
     let key = world_key(PINNED, &row, toolchain);
     assert_eq!(key, world_key(PINNED, &row, toolchain), "one set of inputs, two keys: the key holds something not of its inputs");
     assert_eq!(key, made.world, "the harness keys the world as `world_key` does");
-    assert!(is_made(key, alloc).expect("the store under the real key"), "the world just made is not found under its key");
+    let found = match is_made(key, alloc) {
+        Ok(found) => found,
+        Err(e) => panic!("the store under the real key: {e}"),
+    };
+    assert!(found, "the world just made is not found under its key");
 
     // One atom more in core's cfg: an input of every record of core and of all above it.
     let core = toolchain.iter().position(|c| c.name == "core").expect("the toolchain holds core");
@@ -185,7 +199,11 @@ fn a_changed_key_makes_the_world_again() {
     moved[core].cfg = Vec::leak(cfg);
     let other = world_key(PINNED, &row, &moved);
     assert_ne!(key, other, "a toolchain crate's cfg moved and the world's key did not");
-    assert!(!is_made(other, alloc).expect("the store under the moved key"), "a world is found under a key no construction made");
+    let other_found = match is_made(other, alloc) {
+        Ok(found) => found,
+        Err(e) => panic!("the store under the moved key: {e}"),
+    };
+    assert!(!other_found, "a world is found under a key no construction made");
 
     // The producer row is in the key too: another row is another key.
     let mut row_moved = row;

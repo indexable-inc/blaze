@@ -32,7 +32,7 @@
 //! Without the fix ORDER A's `uses` line holds "closure #0 of" and "no clean check".
 //!
 //! Needs wiring/blaze-typeck/opaque-auto-1.md and wiring/blaze-ladder/opaque-auto-2.md applied
-//! (the hidden-type leak), and the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! (the hidden-type leak), and the installed toolchain under `$HOME/.blaze/toolchain`.
 //! NEVER COMPILED by its writer (a write-only lane).
 
 #![feature(allocator_api)]
@@ -53,7 +53,7 @@ fn main() {}
 /// path), each with its verdict shown: `clean`, or its diagnostics' codes, gaps and refusal.
 fn check_in_order(order: &[&str]) -> Vec<(String, String)> {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), PROGRAM.to_string())];
     let edition = edition::PackageEdition::of_manifest(RUST_EDITION).expect("a known edition");

@@ -2190,7 +2190,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Inserts a `#[macro_use]` entry into `self.macro_use` in canonical expanded source order.
     fn insert_macro_use(&mut self, slot: MacroUseSlot<'a, N>) {
         let at = self.macro_use.partition_point(|existing| existing.cmp_order(&slot) != core::cmp::Ordering::Greater);
-        self.macro_use.insert(at, slot);
+        self.macro_use.insert_shift(at, slot);
         self.outer.macro_use = true;
     }
 
@@ -5075,7 +5075,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     fn record_extra(&mut self, from: Node, on: Node) {
         let list = self.extra.entry(from).or_insert_with(|| AVec::new_in(self.alloc));
         if let Err(at) = list.binary_search(&on) {
-            list.insert(at, on);
+            list.insert_shift(at, on);
             match on {
                 Node::Cell(d) => {
                     if let Ok(ix) = usize::try_from(d)
@@ -6121,15 +6121,15 @@ mod textual_transparency_tests {
         let heap = blaze_own::testing::heap();
         let mut w = World::new();
         let root = w.root(1, Edition::E2021);
-        let defs = w.module(root, "defs", V::Pub);
-        let m1 = w.rules(defs, "m1");
-        let m2 = w.rules(defs, "m2");
-        let mod_a = w.module(root, "a", V::Pub);
-        let mod_b = w.module(root, "b", V::Pub);
-        w.use_one(mod_a, PathKind::Crate, &["defs", "m1"], V::Priv);
+        let defs = w.module_with(root, "defs", V::Pub, false, false);
+        let m1 = w.item(defs, "m1", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let m2 = w.item(defs, "m2", Namespace::Macros, crate::DefKind::Macro(crate::MacroShapes::FN_LIKE), V::Pub);
+        let mod_a = w.module_with(root, "a", V::Pub, false, false);
+        let mod_b = w.module_with(root, "b", V::Pub, false, false);
+        w.use_(mod_a, "crate::defs::m1", V::Priv);
         let call_a = w.call(mod_a, "m1", CallShape::FnLike);
         let fn_a = w.fun(call_a, "from_a", V::Pub);
-        w.use_one(mod_b, PathKind::Crate, &["defs", "m2"], V::Priv);
+        w.use_(mod_b, "crate::defs::m2", V::Priv);
         let call_b = w.call(mod_b, "m2", CallShape::FnLike);
         let fn_b = w.fun(call_b, "from_b", V::Pub);
 

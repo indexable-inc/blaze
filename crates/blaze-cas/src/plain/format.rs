@@ -676,7 +676,6 @@ impl BufferedSubtreeHasher {
 /// `[header | sorted (payload, pad) | entries | footer_head]` in `O(log N)` via
 /// `entries.partition_point`, hashes all stripes in parallel through `par.map_range`, and folds
 /// the subtree chaining values into the exact bit-for-bit same [`Sealed`] digest (Rule 25).
-#[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
 pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
     namespace: Namespace,
     entries: &[Entry],

@@ -825,7 +825,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
     // task that failed on its own a failure, counted apart from the code's errors.
     let kind = match lint {
         Some(_) => None,
-        None => Some(words::wording(l.area, l.rule).map(|row| row.kind).ok_or(CliError::Text { what: "a finding's rule has no row in blaze_report::frame::words::WORDINGS (print.rs `finding_about`, D164)" })?),
+        None => Some(words::wording(l.area, l.rule).map(|row| row.kind).ok_or_else(|| CliError::Text { what: "a finding's rule has no row in blaze_report::frame::words::WORDINGS (print.rs `finding_about`, D164)" })?),
     };
     let policy = words::Policy { borrows_are_errors: crate::body_types::BORROWS_ARE_ERRORS };
     let unchecked = kind == Some(words::Kind::Unchecked);

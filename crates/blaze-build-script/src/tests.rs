@@ -493,8 +493,10 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     assert_eq!(wasm.get("CARGO_MAKEFLAGS"), None);
     assert_eq!(wasm.vars.len(), keyed.vars.len() + 1);
 
-    let fifo = "/h/.blaze/v2/native-work/blaze/jobs/4242";
-    assert_eq!(makeflags(fifo, alloc).as_str(), "-j --jobserver-fds=fifo:/h/.blaze/v2/native-work/blaze/jobs/4242 --jobserver-auth=fifo:/h/.blaze/v2/native-work/blaze/jobs/4242");
+    let fifo_owned = std::format!("/h/{}/blaze/jobs/4242", blaze_paths::home::NATIVE_WORK);
+    let fifo = fifo_owned.as_str();
+    let want_flags = std::format!("-j --jobserver-fds=fifo:{fifo} --jobserver-auth=fifo:{fifo}");
+    assert_eq!(makeflags(fifo, alloc).as_str(), want_flags.as_str());
     let shared = |n: u32| Jobs::Shared { workers: core::num::NonZeroU32::new(n).expect("a count"), fifo };
     let native = keyed.for_run(shared(12), alloc);
     assert_eq!(native.get("NUM_JOBS"), Some("12"));

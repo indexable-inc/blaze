@@ -2,6 +2,9 @@
 status: plan
 summary: "The end state the audits of 2026-11-20 agree on, as three switches to complete and the layers each deletes: regions inside types with one call rule (D156), one driver whose tasks are kinds (D157), names at module grain under one crate key with cfg read (D158). Also what a request plans and what is lazy (under D157), and how compile-time code runs: blaze's own wasm64 modules under Wasmtime, native tools in the micro-VM (D175). The order, the oracles and the rule that a piece is not done while the old path exists."
 date: 2026-11-20
+phase: partial
+built: [crates/blaze-borrow, crates/blaze-engine/src/kinds.rs, crates/blaze-answer, crates/blaze-scope/src/cells, crates/blaze-macro-run]
+switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds.rs, crates/blaze-drive/src/answers.rs -> crates/blaze-answer, crates/blaze-engine/src/pages.rs -> crates/blaze-answer, crates/blaze-scope/src/resolve.rs -> crates/blaze-scope/src/cells, crates/blaze-proc-macro/src/server.rs -> crates/blaze-macro-run/src/server.rs]
 ---
 # The end state: the switches to complete (D156 to D159)
 
@@ -12,6 +15,17 @@ shape with compensation layered on it. Four finer-grain names designs sit unswit
 14,000 lines); the engine's generic driver is called by its simulation alone; a lifetime column
 was laid beside erased types (D148) and three more layers then rebuilt what the erasure lost.
 So nothing here is a new design. Each part is a switch to complete and a list of what it deletes.
+
+## Today
+
+- **Built:** the new contract crates and modules exist on disk: `crates/blaze-borrow` (D156
+  regions/instantiate/relate), `crates/blaze-engine/src/kinds.rs` and `crates/blaze-answer`
+  (D157 `TaskKind` driver and stored answers), `crates/blaze-scope/src/cells` (D158 module-grain
+  name cells), and `crates/blaze-macro-run` (D175 proc-macro session server).
+- **Not built:** finishing the live switches tracked in `tools/switches.txt` and deleting the
+  old paths (`crates/blaze-cli/src/engine_check.rs`'s seven-way `checking`, `pages.rs` /
+  `answers.rs`, `CrateScope` in `crates/blaze-scope/src/resolve.rs`, and the old server in
+  `crates/blaze-proc-macro/src/server.rs`), plus aspect-grained item digests.
 
 ## The rules of this work
 

@@ -23,6 +23,7 @@ blaze-cbor.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
+blaze-sha256.workspace = true
 # The CLI driver (src/bin) is a bstd program; bstd does not depend on blaze-ctx.
 blaze-std.workspace = true
 blaze-tab.workspace = true

@@ -1,4 +1,4 @@
-//! harness-native-api: what den-native's host and its hot-swappable modules share (docs/hot-reload.md, Native modules).
+//! harness-native-api: what den-native's host and its hot-swappable modules share (den:docs/hot-reload.md, Native modules).
 //!
 //! The components a module's systems read and write live here, not in the host, and are listed once in [`API_LAYOUTS`]
 //! (hyperion's `api_layouts!`): a module image embeds its copy of that table in its manifest, and the host refuses an image whose

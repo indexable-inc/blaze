@@ -1397,17 +1397,23 @@ impl<'a> Answers<'a> {
         self.rows.is_empty()
     }
 
-    fn get(&self, question: &[u8]) -> Option<ContentId> {
+    pub fn get(&self, question: &[u8]) -> Option<ContentId> {
         self.rows.get(question).copied()
     }
 
-    fn keep(&mut self, question: &[u8], answer: ContentId) {
+    pub fn keep(&mut self, question: &[u8], answer: ContentId) {
         if !self.rows.contains_key(question) {
             let mut q = blaze_own::Vec::with_capacity_in(question.len(), self.alloc);
             q.extend_from_slice(question);
             self.rows.insert(q, answer);
         }
     }
+}
+
+/// Checks a stored read-list row's kind byte and 8-byte scalar prefix without decoding its
+/// instance name, returning its [`ReadKind`].
+pub fn valid_question_head(bytes: &[u8]) -> Result<ReadKind, ReadsError> {
+    question_head(bytes).map(|(kind, _, _)| kind)
 }
 
 /// A stored row's question read back: its kind, its scalar (a variant, a name, an expression),
@@ -1464,8 +1470,10 @@ pub fn verify_today(
     let recorded = Recorded::new(world, &log);
     let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(scratch);
     let mut out = Verified { verdict: Verdict::Holds, asked: 0, known: 0 };
-    // This entry's rows answered the same today, kept in `known` once every row held.
+    // This entry's rows answered the same today: all rows (`held`) and the subset whose kinds
+    // never return a default when unmade (`held_safe`, kept even when another row hits `Needs`).
     let mut held: AVec<'_, (&[u8], ContentId)> = blaze_own::Vec::new_in(scratch);
+    let mut held_safe: AVec<'_, (&[u8], ContentId)> = blaze_own::Vec::new_in(scratch);
     for row in entry.reads() {
         let (question, answer) = row.map_err(|_| ReadsError::Question)?;
         let (kind, extra, name) = question_head(question)?;
@@ -1628,6 +1636,16 @@ pub fn verify_today(
         };
         if today == answer {
             held.push((question, today));
+            match kind {
+                ReadKind::Adt
+                | ReadKind::Const
+                | ReadKind::ConstBlock
+                | ReadKind::Promoted
+                | ReadKind::Laid
+                | ReadKind::CoroutineState
+                | ReadKind::CoroutineNiche => {}
+                _ => held_safe.push((question, today)),
+            }
         } else {
             stale(item, &mut out);
             if !each {
@@ -1635,10 +1653,22 @@ pub fn verify_today(
             }
         }
     }
-    if out.verdict == Verdict::Holds {
-        for &(question, answer) in held.iter() {
-            known.keep(question, answer);
+    match out.verdict {
+        Verdict::Holds => {
+            for &(question, answer) in held.iter() {
+                known.keep(question, answer);
+            }
         }
+        // When a round stops on `Verdict::Needs` (an unmade ADT/head on another row), keep
+        // already-verified answers whose kinds return `Stop::Unmade` instead of a default when
+        // unmade (D194), so subsequent `verify_rows` rounds skip re-solving `TrackCaller`,
+        // `Resolve`, `Normalize`, `DropImpl`, etc. in O(1) instead of repeating trait selection.
+        Verdict::Needs { .. } => {
+            for &(question, answer) in held_safe.iter() {
+                known.keep(question, answer);
+            }
+        }
+        Verdict::Stale { .. } => {}
     }
     Ok(out)
 }

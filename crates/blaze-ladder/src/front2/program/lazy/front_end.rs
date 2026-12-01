@@ -381,6 +381,29 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 return Err(ResolveError::Missing(tc::Question::Attrs(item)));
             }
         }
+        // O(1) non-trait fast-path: `resolve_instance` returns `Ok((item, args))` whenever
+        // `assoc_parent_once(item)` returns `Ok(None)` (free fn, closure, ctor, anon) or when
+        // `item` is an impl member whose fn row is already loaded (`trait_def_once(impl)` is
+        // `Ok(None)`). Returning directly avoids building `ctor_world` / `BodyWorld` / `Reads`.
+        match self.front.keys.origin(item) {
+            Some(crate::front2::keys::Origin::Member { container, kind, .. }) => match kind {
+                crate::front2::keys::MemberKind::Ctor | crate::front2::keys::MemberKind::Anon => {
+                    return Ok((item, args));
+                }
+                crate::front2::keys::MemberKind::Fn
+                    if self.store.impls.contains_key(container) && self.store.fns.contains_key(&item) =>
+                {
+                    return Ok((item, args));
+                }
+                crate::front2::keys::MemberKind::Const | crate::front2::keys::MemberKind::Type
+                    if self.store.impls.contains_key(container) =>
+                {
+                    return Ok((item, args));
+                }
+                _ => {}
+            },
+            _ => return Ok((item, args)),
+        }
         let r = self.in_world(i, |w| resolve_instance(w, item, args, ground, alloc))??;
         Ok((r.item, r.args))
     }
@@ -1010,6 +1033,12 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                             self.prepare_local(k, &[owner]);
                             let _ = self.locate(k);
                         }
+                        if !self.store.fns.contains_key(&k)
+                            && !self.store.fn_gaps.contains_key(&k)
+                            && let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k)
+                        {
+                            let _ = self.make_want(want, k, "const_at (prechecked const head)");
+                        }
                     }
                     tc::Def::Static(k, _) => {
                         if !self.store.statics.contains_key(&k) {
@@ -1025,18 +1054,31 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 }
             }
             for d in checked.pat_defs.column::<1>() {
-                if let tc::Def::Const(k) = *d
-                    && self.front.keys.origin(k).is_none()
-                    && self.front.keys.library_in(self.front.names, k).is_none()
-                {
-                    self.prepare_local(k, &[owner]);
-                    let _ = self.locate(k);
+                if let tc::Def::Const(k) = *d {
+                    if self.front.keys.origin(k).is_none()
+                        && self.front.keys.library_in(self.front.names, k).is_none()
+                    {
+                        self.prepare_local(k, &[owner]);
+                        let _ = self.locate(k);
+                    }
+                    if !self.store.fns.contains_key(&k)
+                        && !self.store.fn_gaps.contains_key(&k)
+                        && let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k)
+                    {
+                        let _ = self.make_want(want, k, "const_at (prechecked pat const head)");
+                    }
                 }
             }
             for &k in checked.default_fields.column::<2>() {
                 if self.front.keys.origin(k).is_none() && self.front.keys.library_in(self.front.names, k).is_none() {
                     self.prepare_local(k, &[owner]);
                     let _ = self.locate(k);
+                }
+                if !self.store.fns.contains_key(&k)
+                    && !self.store.fn_gaps.contains_key(&k)
+                    && let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k)
+                {
+                    let _ = self.make_want(want, k, "const_at (prechecked default field const head)");
                 }
             }
         }
@@ -1107,6 +1149,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         self.shared.borrow().clone()
+    }
+
+    fn set_clock(&mut self, clock: blaze_core::wait::Monotonic) {
+        LazyProgram::set_clock(self, clock);
+    }
+
+    fn take_check_timings(&mut self) -> crate::seam::CheckTimings {
+        LazyProgram::take_check_timings(self)
     }
 
     fn key_origin(

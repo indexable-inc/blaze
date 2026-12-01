@@ -495,7 +495,7 @@ impl<A: Allocator + Clone> Viewer<A> {
                 if self.pages[at].state == PageState::Streaming {
                     self.last_stream_close = now;
                 }
-                self.pages.swap_remove(at);
+                self.pages.remove_swap(at);
                 Ok(())
             }
             Event::Local { conn, uid, ask, now } => self.local(conn, uid, ask, now, random, out),
@@ -585,7 +585,7 @@ impl<A: Allocator + Clone> Viewer<A> {
                 row += 1;
                 continue;
             }
-            self.runs.swap_remove(row);
+            self.runs.remove_swap(row);
             out.effects.push(Effect::Unlink { run: name, why: None });
             self.push_item(&PageItem::Gone { name })?;
         }

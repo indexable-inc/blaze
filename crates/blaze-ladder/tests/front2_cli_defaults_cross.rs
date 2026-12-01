@@ -32,7 +32,7 @@
 //! which bodies fail names the form at fault. If the CONTROL fails too, the cause is `Box`
 //! (the one form the earlier probes left out: `cli: Box::new(cli)`, tempo's exact field).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_panics.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_panics.rs.
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_ladder::crates::{DirShelf, Inputs, Texts, Toolchain, UserCrate};
@@ -232,7 +232,7 @@ fn outcomes<'n>(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &str) -
 #[test]
 fn cross_crate_value_path_args_are_inferred_not_defaulted() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let total = CLEAN.len() + MISMATCH.len();

@@ -135,9 +135,17 @@ pub(crate) mod ffi {
     }
 
     unsafe extern "C" {
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn __ulock_wait2(operation: u32, address: *mut c_void, value: u64, timeout_ns: u64, value2: u64) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn __ulock_wait(operation: u32, address: *mut c_void, value: u64, timeout_us: u32) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn __ulock_wake(operation: u32, address: *mut c_void, wake_value: u64) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn kevent_qos(
             kq: c_int,
             changes: *const KeventQos,
@@ -148,6 +156,8 @@ pub(crate) mod ffi {
             data_available: *mut usize,
             flags: c_uint,
         ) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn kevent_id(
             id: u64,
             changes: *const KeventQos,
@@ -158,23 +168,64 @@ pub(crate) mod ffi {
             data_available: *mut usize,
             flags: c_uint,
         ) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn memorystatus_control(command: u32, pid: i32, flags: u32, buffer: *mut c_void, size: usize) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C lock")]
+        #[blaze::nopanic(trusted = "libSystem C lock")]
         pub(crate) fn os_unfair_lock_lock_with_options(lock: *mut u32, options: u32);
+        #[blaze::noalloc(trusted = "libSystem C lock")]
+        #[blaze::nopanic(trusted = "libSystem C lock")]
         pub(crate) fn os_unfair_lock_lock(lock: *mut u32);
+        #[blaze::noalloc(trusted = "libSystem C trylock")]
+        #[blaze::nopanic(trusted = "libSystem C trylock")]
+        #[blaze::nonblocking(trusted = "libSystem C trylock never blocks")]
         pub(crate) fn os_unfair_lock_trylock(lock: *mut u32) -> bool;
+        #[blaze::noalloc(trusted = "libSystem C unlock")]
+        #[blaze::nopanic(trusted = "libSystem C unlock")]
+        #[blaze::nonblocking(trusted = "libSystem C unlock never blocks")]
         pub(crate) fn os_unfair_lock_unlock(lock: *mut u32);
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn clonefile(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn fclonefileat(from: c_int, to_dir: c_int, to: *const c_char, flags: u32) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn ioctl(fd: c_int, request: core::ffi::c_ulong, ...) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem commpage clock read")]
+        #[blaze::nopanic(trusted = "libSystem commpage clock read")]
+        #[blaze::nonblocking(trusted = "libSystem commpage clock read never blocks")]
         pub(crate) fn mach_absolute_time() -> u64;
+        #[blaze::noalloc(trusted = "libSystem commpage clock read")]
+        #[blaze::nopanic(trusted = "libSystem commpage clock read")]
+        #[blaze::nonblocking(trusted = "libSystem commpage clock read never blocks")]
         pub(crate) fn mach_continuous_time() -> u64;
+        #[blaze::noalloc(trusted = "libSystem C syscall")]
+        #[blaze::nopanic(trusted = "libSystem C syscall")]
         pub(crate) fn getentropy(into: *mut c_void, len: usize) -> c_int;
+        #[blaze::noalloc(trusted = "libSystem thread-local errno pointer")]
+        #[blaze::nopanic(trusted = "libSystem thread-local errno pointer")]
+        #[blaze::nonblocking(trusted = "libSystem thread-local errno pointer never blocks")]
         pub(crate) fn __error() -> *mut c_int;
+        #[blaze::noalloc(trusted = "libSystem C dyld lookup")]
+        #[blaze::nopanic(trusted = "libSystem C dyld lookup")]
         pub(crate) fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        #[blaze::noalloc(trusted = "libSystem C dyld lookup")]
+        #[blaze::nopanic(trusted = "libSystem C dyld lookup")]
         pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 }
@@ -283,16 +334,18 @@ pub mod cold {
 
     macro_rules! cold {
         ($(
-            $(#[doc = $doc:literal])*
+            $(#[$meta:meta])*
             fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;
         )*) => {
             $(
-                $(#[doc = $doc])*
+                $(#[$meta])*
                 ///
                 /// # Safety
                 ///
                 /// The C call's own contract, as its header states it.
                 #[unsafe(no_mangle)]
+                #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+                #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
                 pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                     static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
                     let found = resolve(&SLOT, name(concat!(stringify!($name), "\0")));
@@ -315,6 +368,8 @@ pub mod cold {
     ///
     /// The C call's own contract.
     #[unsafe(no_mangle)]
+    #[blaze::noalloc(trusted = "libSystem openat does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem openat is verified present and never Rust-panics")]
     pub unsafe extern "C" fn openat(dir: c_int, path: *const c_char, flags: c_int, mut rest: ...) -> c_int {
         /// `O_CREAT` (fcntl.h).
         const O_CREAT: c_int = 0x200;
@@ -339,6 +394,8 @@ pub mod cold {
     ///
     /// The C call's own contract.
     #[unsafe(no_mangle)]
+    #[blaze::noalloc(trusted = "libSystem ioctl does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem ioctl is verified present and never Rust-panics")]
     pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, mut rest: ...) -> c_int {
         /// `IOC_DIRMASK` and `IOC_VOID` (sys/ioccom.h).
         const IOC_DIRMASK: c_ulong = 0xe000_0000;
@@ -383,6 +440,7 @@ pub mod cold {
         /// unistd.h.
         fn ftruncate(fd: c_int, len: i64) -> c_int;
         /// unistd.h.
+        #[blaze::nonblocking(trusted = "getpid is a non-blocking process id query")]
         fn getpid() -> i32;
         /// unistd.h: whether a descriptor is a terminal.
         fn isatty(fd: c_int) -> c_int;
@@ -607,7 +665,8 @@ pub fn timebase() -> (u32, u32) {
     let mut info = [0u32; 2];
     // SAFETY: `mach_timebase_info` writes one `mach_timebase_info_data_t` (two `uint32_t`s).
     unsafe { cold::mach_timebase_info(info.as_mut_ptr().cast()) };
-    (info[0], info[1])
+    let [numer, denom] = info;
+    (numer, denom)
 }
 
 /// `struct timeval` on 64-bit macOS: a `time_t` and an `int` of microseconds, padded to 16.

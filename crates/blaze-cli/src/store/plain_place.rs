@@ -47,7 +47,7 @@ pub(crate) mod forms;
 /// holds blaze's cache directory tag, the store of each form a blaze on this machine made
 /// ([`STORE_DIR`]), and, from format 4 and before, that store's files directly (the legacy
 /// layout, [`forms`]).
-pub(crate) const STORE_ROOT: &str = "v2/store";
+pub(crate) const STORE_ROOT: &str = blaze_paths::home::names::STORE;
 
 /// THE PLACE OF THIS BLAZE'S STORE (D160): `v2/store/<forms>`, the forms every blaze must agree
 /// on to read it, named by blaze-cas alone ([`PlaceName::THIS`], `f5s3` today: the store's

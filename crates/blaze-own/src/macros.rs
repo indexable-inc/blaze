@@ -74,12 +74,68 @@ macro_rules! enum_from {
         )+
     };
     (
-        <$($gen:tt)+> $name:ty $(where $($wc:tt)+)? {
+        <$lt:lifetime> $name:ident<$ga:lifetime> {
             $($variant:ident($ty:ty)),+ $(,)?
         }
     ) => {
         $(
-            impl<$($gen)+> ::core::convert::From<$ty> for $name $(where $($wc)+)? {
+            impl<$lt> ::core::convert::From<$ty> for $name<$ga> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$t:ident> $name:ident<$gt:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$t> ::core::convert::From<$ty> for $name<$gt> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$lt:lifetime, $t:ident> $name:ident<$ga:lifetime, $gt:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$lt, $t> ::core::convert::From<$ty> for $name<$ga, $gt> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$lt:lifetime, $t:ident : $tb:path> $name:ident<$ga:lifetime, $gt:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$lt, $t: $tb> ::core::convert::From<$ty> for $name<$ga, $gt> {
+                #[inline]
+                fn from(v: $ty) -> Self {
+                    Self::$variant(v)
+                }
+            }
+        )+
+    };
+    (
+        <$t1:ident, $t2:ident> $name:ident<$g1:ident, $g2:ident> {
+            $($variant:ident($ty:ty)),+ $(,)?
+        }
+    ) => {
+        $(
+            impl<$t1, $t2> ::core::convert::From<$ty> for $name<$g1, $g2> {
                 #[inline]
                 fn from(v: $ty) -> Self {
                     Self::$variant(v)
@@ -105,11 +161,14 @@ mod enum_from_tests {
     enum_from!(Simple { A(Alpha), B(Beta) });
 
     #[derive(Debug, PartialEq, Eq)]
+    struct Wrap<T>(T);
+
+    #[derive(Debug, PartialEq, Eq)]
     enum Generic<'a, T> {
         Text(&'a str),
-        Owned(T),
+        Owned(Wrap<T>),
     }
-    enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(T) });
+    enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(Wrap<T>) });
 
     #[test]
     fn enum_from_generates_concrete_and_generic_impls() {
@@ -120,8 +179,8 @@ mod enum_from_tests {
         assert_ne!(a, Simple::Unit);
 
         let t: Generic<'_, u64> = "hi".into();
-        let o: Generic<'_, u64> = 42u64.into();
+        let o: Generic<'_, u64> = Wrap(42u64).into();
         assert_eq!(t, Generic::Text("hi"));
-        assert_eq!(o, Generic::Owned(42));
+        assert_eq!(o, Generic::Owned(Wrap(42)));
     }
 }

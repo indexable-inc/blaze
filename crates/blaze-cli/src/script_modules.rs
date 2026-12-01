@@ -184,7 +184,7 @@ pub(crate) fn run<'b>(
     let Some(home) = home else {
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set"));
     };
-    let store = std::path::Path::new(home).join(".blaze/v2");
+    let store = std::path::Path::new(home).join(blaze_paths::home::ROOT);
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
     let found = blaze_proc_macro::script_unit::module_of_native_files(&store, package, version, features, host, files);

@@ -85,16 +85,22 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
     }
     fn name_in(&self, module: ItemKey, ns: Namespace, name: &'a str) -> DepAnswer {
         let mut scratch = self.through.take().unwrap_or_else(|| blaze_surface::ThroughScratch::new_in(self.alloc));
-        let found = self.built.lookup_in(module, ns, name, &mut scratch);
+        let tracked = self.built.lookup_tracked_in(module, ns, name, &mut scratch);
         self.through.set(Some(scratch));
+        let found = tracked.binding();
         // Every read of another crate is a question of this crate's read list (crate::asked):
-        // the name's whole answer there (its own binding or its globs'), as `Kind::Lookup`.
+        // direct binding hits record per-symbol `Kind::Name` (leaving `Kind::Lookup` strictly for
+        // glob-walked or absent lookups so unrelated `pub use` edits in a dependency never widen
+        // explicit imports to structural module reads).
         #[cfg(test)]
         let noted = !forgets(found);
         #[cfg(not(test))]
         let noted = true;
         if noted && self.asks {
-            self.built.ask(|| crate::asked::Question::lookup(module, ns, name, found, self.alloc));
+            match tracked {
+                crate::resolve::DepLookup::Direct(b) => self.built.ask(|| crate::asked::Question::direct_name(module, ns, name, b)),
+                crate::resolve::DepLookup::Walked(found) => self.built.ask(|| crate::asked::Question::lookup(module, ns, name, found, self.alloc)),
+            }
         }
         match found {
             None => DepAnswer::NotFound,

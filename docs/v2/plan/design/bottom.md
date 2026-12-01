@@ -2,6 +2,8 @@
 status: plan
 summary: "The item layer and the commands above it, rebuilt from scratch, one consolidated spec: goal order, principles, keys and records, files, the name rules R1 to R11, expansion, signatures and bodies, commands, code rules, Relax, the ladder and floors. Pull at item grain; names, the driver and the store are as decided in end-state.md (D157 to D161), linked from sections 6, 9 and 10. run, test, check and build run code records in the program's own process. Zero third-party crates, no std or alloc in blaze's own code, with dated exceptions."
 date: 2026-11-15
+phase: partial
+built: [crates/blaze-file-items, crates/blaze-surface, crates/blaze-scope, crates/blaze-typeck, crates/blaze-solve, crates/blaze-engine, crates/blaze-drive, crates/blaze-cas, crates/blaze-run]
 ---
 # The bottom layer, from scratch
 
@@ -18,6 +20,19 @@ questions about a few hundred of them. That layer was deleted on 2026-11-15 (#21
 Each decision is stated once, in its final form; detail lives in
 [run.md](run.md), [typeck.md](typeck.md), [end-state.md](end-state.md),
 [std.md](std.md#two-builders), and [third-party.md](../third-party.md).
+
+## Today
+
+- **Built:** the item-layer crates live and serve `check`, `build`, `run`, and `test`:
+  `crates/blaze-file-items` (outlining and token keys), `crates/blaze-surface` (record formats
+  and `Items`/`Source` traits), `crates/blaze-scope` (name resolution and module cells),
+  `crates/blaze-typeck` and `crates/blaze-solve` (per-body type checking and trait solving),
+  `crates/blaze-engine` and `crates/blaze-drive` (task driver and keys), `crates/blaze-cas`
+  (content-addressed plain store), and `crates/blaze-run` (in-process run/test machines).
+- **Not built:** finishing the three live switches tracked in [end-state.md](end-state.md)
+  (in-node regions D156, single ready-set `TaskKind` driver D157, and module-cell names D158),
+  aspect-grained item digests, and retiring remaining third-party/std exceptions listed in
+  `tools/ratchets/`.
 
 ## 1. Goal order
 

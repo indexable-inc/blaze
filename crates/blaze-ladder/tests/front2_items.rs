@@ -1,7 +1,7 @@
 //! Item heads through front2 (front2/heads.rs, types.rs's argument and length lowering,
 //! world_items.rs): each fixture is a small crate whose fns are lowered and checked one by one
 //! over one store; every fn of a fixture must check clean, or the test prints each fn's outcome.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_main.rs does.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_main.rs does.
 
 #![feature(allocator_api)]
 
@@ -22,7 +22,7 @@ const EDITION: &str = "blaze-2026.11";
 
 fn open_toolchain() -> Toolchain {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"))
 }
 

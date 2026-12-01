@@ -480,7 +480,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn take_alt_moved(&mut self, first: PatId) -> bool {
         match self.moves.alt_owned.iter().position(|&q| q == first) {
             Some(i) => {
-                self.moves.alt_owned.swap_remove(i);
+                self.moves.alt_owned.remove_swap(i);
                 true
             }
             None => false,

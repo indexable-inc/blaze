@@ -401,7 +401,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
 
     #[inline(never)]
     fn exec_close(&mut self, req: Close<'io>) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let Close { file } = req;
+        let file = req.into_file();
         Ok(self.files.remove(file, self.task).map(|_| ()).map_err(FsError::StaleHandle))
     }
 
@@ -410,7 +410,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &'s mut self,
         req: Read<'io>,
     ) -> Result<Result<&'s [u8], FsError>, DriverHandlerError> {
-        let Read { file, at, len } = req;
+        let (file, at, len) = req.into_parts();
         if len.0 > LENT_READ_MAX.0 {
             return Ok(Err(FsError::LimitExceeded {
                 requested: u64::from(len.0),
@@ -454,7 +454,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let pre_sized = !buf.is_empty();
         let want = if pre_sized { buf.len() } else { buf.capacity() };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Read { file: path.share(), at: at.0, len: want, tag })? {
+        let done = match self.run_effect(Effect::Read { file: path.share(), at: at.0, len: want, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Read(bytes) => {
                 let n = bytes.len().min(want);
                 let src = bytes.get(..n).unwrap_or(&[]);
@@ -506,7 +513,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         } else {
             Effect::WriteAt { file: path.share(), at: at.0, bytes: payload, tag }
         };
-        match self.run_effect(effect)? {
+        let done = match self.run_effect(effect) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Appended | Done::Written => Ok(Ok(buf)),
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
             other => Ok(Err(BufError {
@@ -533,7 +547,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Err(e) => return Ok(Err((file, FsError::StaleHandle(e)))),
         };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Sync { file: path.share(), tag })? {
+        let done = match self.run_effect(Effect::Sync { file: path.share(), tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match done {
             Done::Synced => {
                 let id = file.into_id();
                 let flushed = File::<Flushed>::from_id(id);
@@ -564,7 +585,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let full_path = Self::resolve_path(&base, &path);
         // Explicitly check existence so absent is NEVER misread as empty!
         let stat_tag = self.alloc_tag();
-        match self.run_effect(Effect::Stat { file: full_path.share(), tag: stat_tag })? {
+        let stat_done = match self.run_effect(Effect::Stat { file: full_path.share(), tag: stat_tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match stat_done {
             Done::Stat(None) => {
                 return Ok(Err(BufError { buf, error: FsError::NotFound { path: full_path } }));
             }
@@ -589,7 +617,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             }
         }
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::ReadAll { file: full_path.share(), tag })? {
+        let read_done = match self.run_effect(Effect::ReadAll { file: full_path.share(), tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match read_done {
             Done::Read(bytes) => {
                 let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if byte_len > max.0 {
@@ -671,7 +706,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: SyncDir<'io>,
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let SyncDir { dir } = req;
+        let dir = req.into_dir();
         let dir_name = match self.dirs.get(dir.id()) {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
@@ -796,7 +831,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: Truncate<'io>,
     ) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let Truncate { file, len } = req;
+        let (file, len) = req.into_parts();
         let path = match self.files.get(file) {
             Ok(entry) if entry.writable => entry.path.share(),
             Ok(entry) => {
@@ -854,7 +889,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
 
     #[inline(never)]
     fn exec_unlock(&mut self, req: Unlock<'io>) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let Unlock { lock } = req;
+        let lock = req.into_lock();
         let entry = match self.locks.remove(lock, self.task) {
             Ok(e) => e,
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
@@ -907,7 +942,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let tag = self.alloc_tag();
         let mut payload = DriverVec::default();
         payload.extend_from_slice(buf.as_slice());
-        match self.run_effect(Effect::Write { file: full_path.share(), bytes: payload, tag })? {
+        let done = match self.run_effect(Effect::Write { file: full_path.share(), bytes: payload, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Written => Ok(Ok(buf)),
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) })),
             other => Ok(Err(BufError {
@@ -962,7 +1004,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: Accept<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DriverHandlerError> {
-        let Accept { listener } = req;
+        let listener = req.into_listener();
         let (listen_tag, addr) = match self.listeners.get(listener) {
             Ok(entry) => (entry.tag, share_address(&entry.addr)),
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -1033,7 +1075,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let mut payload = core::mem::take(&mut self.net_buf);
         payload.clear();
         payload.extend_from_slice(buf.as_slice());
-        match self.run_effect(Effect::Send { conn: raw_conn, bytes: payload, tag })? {
+        let done = match self.run_effect(Effect::Send { conn: raw_conn, bytes: payload, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Sent(returned) => {
                 self.net_buf = returned;
                 Ok(Ok(buf))
@@ -1069,7 +1118,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let tag = self.alloc_tag();
         let mut into = core::mem::take(&mut self.net_buf);
         into.clear();
-        match self.run_effect(Effect::Recv { conn: raw_conn, most, into, tag })? {
+        let done = match self.run_effect(Effect::Recv { conn: raw_conn, most, into, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Read(bytes) => {
                 let n = bytes.len().min(want);
                 let src = bytes.get(..n).unwrap_or(&[]);
@@ -1103,7 +1159,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: CloseConn<'io>,
     ) -> Result<Result<(), NetError>, DriverHandlerError> {
-        let CloseConn { conn } = req;
+        let conn = req.into_conn();
         let raw_conn = match self.conns.remove(conn, self.task) {
             Ok(c) => c,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -1124,7 +1180,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         &mut self,
         req: Unlisten<'io>,
     ) -> Result<Result<(), NetError>, DriverHandlerError> {
-        let Unlisten { listener } = req;
+        let listener = req.into_listener();
         let entry = match self.listeners.remove(listener, self.task) {
             Ok(e) => e,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -1134,7 +1190,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
 
     #[inline(never)]
     fn exec_sleep(&mut self, req: Sleep) -> Result<(), DriverHandlerError> {
-        let Sleep { after } = req;
+        let after = req.into_after();
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Timer { after, tag })? {
             Done::Fired => Ok(()),
@@ -1160,7 +1216,14 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             }));
         }
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Random { len: want, tag })? {
+        let done = match self.run_effect(Effect::Random { len: want, tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
             Done::Random(bytes) => {
                 let n = bytes.len().min(want);
                 let src = bytes.get(..n).unwrap_or(&[]);
@@ -1199,9 +1262,23 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         DriverHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_write_from(first)? {
+        let write_ans = match self.exec_write_from(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let Flush { file } = second;
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match write_ans {
             Ok(buf) => {
-                let flushed = self.exec_flush(second)?;
+                let flushed = match self.exec_flush(second) {
+                    Ok(ans) => ans,
+                    Err(e) => {
+                        buf.release();
+                        return Err(e);
+                    }
+                };
                 Ok(ChainOutcome::Both(Ok(buf), flushed))
             }
             Err(buf_err) => {
@@ -1226,13 +1303,26 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         DriverHandlerError,
     > {
         let (first, second) = req.split();
-        match self.exec_flush(first)? {
-            Ok(flushed) => {
-                let synced = self.exec_sync_dir(second)?;
-                Ok(ChainOutcome::Both(Ok(flushed), synced))
+        let flush_ans = match self.exec_flush(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let _ = second.into_dir();
+                return Err(e);
+            }
+        };
+        match flush_ans {
+            Ok((flushed, proof)) => {
+                let synced = match self.exec_sync_dir(second) {
+                    Ok(ans) => ans,
+                    Err(e) => {
+                        let _ = self.files.remove(flushed.into_id(), self.task);
+                        return Err(e);
+                    }
+                };
+                Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
             }
             Err(err) => {
-                let SyncDir { dir: _ } = second;
+                let _ = second.into_dir();
                 Ok(ChainOutcome::FirstOnly(Err(err)))
             }
         }
@@ -1244,13 +1334,20 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         req: Chain<RenameFlushed<'io>, SyncDir<'io>>,
     ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, DriverHandlerError> {
         let (first, second) = req.split();
-        match self.exec_rename_flushed(first)? {
+        let rename_ans = match self.exec_rename_flushed(first) {
+            Ok(ans) => ans,
+            Err(e) => {
+                let _ = second.into_dir();
+                return Err(e);
+            }
+        };
+        match rename_ans {
             Ok(()) => {
                 let synced = self.exec_sync_dir(second)?;
                 Ok(ChainOutcome::Both(Ok(()), synced))
             }
             Err(err) => {
-                let SyncDir { dir: _ } = second;
+                let _ = second.into_dir();
                 Ok(ChainOutcome::FirstOnly(Err(err)))
             }
         }

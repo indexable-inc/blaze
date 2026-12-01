@@ -69,7 +69,7 @@ fn a_variant_ctor_has_a_row_path() {
 fn a_variant_is_shown_by_its_path() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), AN_ENUM.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

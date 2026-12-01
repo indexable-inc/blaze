@@ -152,6 +152,14 @@ impl LexicalRegion<'_> {
         Bump::of(&self.erased)
     }
 
+    /// One-word branded [`blaze_own::Arena`] handle bound to this lexical region, for
+    /// allocator-free containers (`FrameVec`, `FrameString`, `FrameMap`, `Arena::put`) with
+    /// in-place `ExtendTop` growth through the underlying [`Frame`].
+    #[inline]
+    pub fn arena(&self) -> blaze_own::Arena<'_> {
+        self.erased.frame.arena()
+    }
+
     /// Shared view of the underlying [`Frame`].
     #[inline]
     pub fn frame(&self) -> &Frame {
@@ -576,6 +584,28 @@ mod tests {
             });
         }));
         assert!(top_unwound.is_err());
+        assert_eq!(frame.used(), 0);
+        assert_eq!(frame.committed(), 0);
+    }
+
+    #[test]
+    fn arena_handle_supports_frame_vec_and_frame_string_with_rollback() {
+        let Ok(mut frame) = Frame::with_reserve(8 << 20, Tag::Other) else {
+            panic!("failed to reserve test frame");
+        };
+
+        let total = region!(frame, 0 => r {
+            let arena = r.arena();
+            let mut v = blaze_own::FrameVec::<u64>::new();
+            for i in 0..64u64 {
+                v.push(&arena, i);
+            }
+            let mut s = blaze_own::FrameString::from_str_in(&arena, "region:");
+            s.push_str(&arena, "arena");
+            assert_eq!(s.into_str(), "region:arena");
+            v.iter().copied().sum::<u64>()
+        });
+        assert_eq!(total, (0..64u64).sum::<u64>());
         assert_eq!(frame.used(), 0);
         assert_eq!(frame.committed(), 0);
     }

@@ -240,7 +240,7 @@ pub(crate) fn prepare<'f>(
     let id = ContentId::of(SCRIPT_PATH_DOMAIN, key_str.as_bytes());
     let mut hex = OwnString::with_capacity_in(16, frame);
     blaze_hex::encode_append(&id.0[..8], &mut hex);
-    let rel_ws = bstd::mem::format_in!(frame, "v2/scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
+    let rel_ws = bstd::mem::format_in!(frame, "scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
     let manifest_rel = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel_ws.as_str());
     let main_rel = bstd::mem::format_in!(frame, "{}/src/main.rs", rel_ws.as_str());
 

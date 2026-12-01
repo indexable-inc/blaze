@@ -68,7 +68,7 @@ fn every_rung_through_front2() {
         let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
         let edition = edition_of(&dir);
         // A blaze edition builds against the real libraries: the toolchain's shelf.
-        let shelf = edition.starts_with("blaze-").then(|| format!("{}/.blaze/v2/toolchain", std::env::var("HOME").expect("HOME")));
+        let shelf = edition.starts_with("blaze-").then(|| format!("{}/{}", std::env::var("HOME").expect("HOME"), blaze_paths::home::TOOLCHAIN));
         let new = NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) };
         let mut failed = None;
         let (status, out) = capture(|| match run(&views, "src/main.rs", None, new, blaze_own::testing::heap().shared()) {

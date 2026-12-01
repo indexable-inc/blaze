@@ -7,7 +7,7 @@
 //! the value moves neither: the read is BY VALUE (the record holds the value, not `N`'s text),
 //! so an edit of `N` that keeps its value leaves every head reading it standing. The control: a
 //! source with no evaluator refuses the same head by name (`ConstRefused::NoEvaluator`).
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (real core, alloc, std).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (real core, alloc, std).
 
 #![feature(allocator_api)]
 
@@ -27,7 +27,7 @@ use blaze_surface::{Namespace, PathKind};
 fn frozen_a(text: &str, evaluate: bool) -> Result<(ContentId, u128), String> {
     let alloc = Alloc::global();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/consts/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

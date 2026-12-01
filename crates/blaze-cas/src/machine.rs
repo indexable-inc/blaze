@@ -22,8 +22,8 @@ use core::fmt;
 use blaze_core::FileName;
 use blaze_core::handle::{Dir, File, ReadWrite, Unflushed};
 use blaze_core::request::{
-    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, OpenOpts, RenameFlushedOpts,
-    RenameUnsyncedOpts, WriteFromOpts,
+    ByteOffset, DmaBuf, FlushedProof, FsAnswer, FsError, FsRequest, LockOutcome, OpenOpts,
+    RenameFlushedOpts, RenameUnsyncedOpts, WriteFromOpts,
 };
 use blaze_machine::{
     CancelAction, CancelReason, EdgeKind, GraphEdge, HandleOp, HandleSlot, Machine, MachineGraph,
@@ -136,6 +136,58 @@ enum State<'io, 'a> {
     RemovingOnCancel {
         reason: CancelReason,
     },
+    ClosingUnexpected {
+        extra: Option<FsRequest<'io, 'a>>,
+        message: &'static str,
+    },
+}
+
+/// Intentionally abandons a linear [`File`] handle without issuing [`FsRequest::Close`] ONLY under
+/// the [`CasPublishPlant::SkipCloseOnError`] DST planted-bug seam, so `DriverHandler::finish_task`
+/// proves it catches leaked handles (rules 43 & 53).
+#[blaze::consumes]
+#[inline]
+fn abandon_file_for_planted_bug(_file: File<'_, Unflushed>) {}
+
+fn cleanup_unexpected_answer<'io, 'a>(answer: FsAnswer<'io, 'a, '_>) -> Option<FsRequest<'io, 'a>> {
+    match answer {
+        FsAnswer::OpenedWrite(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::OpenedRead(Ok(file)) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Ok((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Flushed(Err((file, _))) => Some(FsRequest::Close(file.close())),
+        FsAnswer::Locked(Ok(LockOutcome::Acquired(lock))) => Some(FsRequest::Unlock(lock.unlock())),
+        FsAnswer::ReadInto(Ok(filled)) | FsAnswer::ReadAll(Ok(filled)) => {
+            filled.buf.release();
+            None
+        }
+        FsAnswer::ReadInto(Err(be))
+        | FsAnswer::ReadAll(Err(be))
+        | FsAnswer::Written(Err(be))
+        | FsAnswer::WrittenDurable(Err(be)) => {
+            be.buf.release();
+            None
+        }
+        FsAnswer::Written(Ok(buf)) | FsAnswer::WrittenDurable(Ok(buf)) => {
+            buf.release();
+            None
+        }
+        FsAnswer::OpenedWrite(Err(_))
+        | FsAnswer::OpenedRead(Err(_))
+        | FsAnswer::Closed(_)
+        | FsAnswer::Read(_)
+        | FsAnswer::Renamed(_)
+        | FsAnswer::SyncedDir(_)
+        | FsAnswer::Stat(_)
+        | FsAnswer::Listed(_)
+        | FsAnswer::Removed(_)
+        | FsAnswer::MadeDir(_)
+        | FsAnswer::RemovedDir(_)
+        | FsAnswer::Truncated(_)
+        | FsAnswer::Locked(Ok(LockOutcome::Contended))
+        | FsAnswer::Locked(Err(_))
+        | FsAnswer::Unlocked(_)
+        | FsAnswer::CopiedData(_) => None,
+    }
 }
 
 /// Explicit typestate sans-IO machine publishing one content-addressed CAS record durably over
@@ -217,16 +269,41 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                     "CasRecordPublishMachine::start called on Opening state",
                 ))
             }
-            State::Writing { .. }
-            | State::Flushing { .. }
+            State::Writing { file, .. } => Turn::Ask {
+                request: FsRequest::Close(file.close()),
+                next: Self {
+                    dir,
+                    key,
+                    bytes,
+                    state: State::ClosingUnexpected {
+                        extra: None,
+                        message: "CasRecordPublishMachine::start called on non-Init state",
+                    },
+                    plant,
+                },
+            },
+            State::ClosingUnexpected { extra: Some(req), message } => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    key,
+                    bytes,
+                    state: State::ClosingUnexpected { extra: None, message },
+                    plant,
+                },
+            },
+            State::Flushing { .. }
             | State::ClosingBeforeRename { .. }
             | State::ClosingOnError { .. }
             | State::Renaming { .. }
             | State::SyncingDir
             | State::ClosingOnCancel { .. }
-            | State::RemovingOnCancel { .. } => Turn::Fail(CasPublishError::UnexpectedState(
-                "CasRecordPublishMachine::start called on non-Init state",
-            )),
+            | State::RemovingOnCancel { .. }
+            | State::ClosingUnexpected { extra: None, .. } => {
+                Turn::Fail(CasPublishError::UnexpectedState(
+                    "CasRecordPublishMachine::start called on non-Init state",
+                ))
+            }
         }
     }
 
@@ -290,7 +367,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             (State::Writing { file, .. }, FsAnswer::Written(Err(buf_err))) => {
                 buf_err.buf.release();
                 if plant.has(CasPublishPlant::SkipCloseOnError) {
-                    drop(file);
+                    abandon_file_for_planted_bug(file);
                     Turn::Fail(CasPublishError::Fs(buf_err.error))
                 } else {
                     Turn::Ask {
@@ -324,7 +401,7 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             }
             (State::Flushing { .. }, FsAnswer::Flushed(Err((file, err)))) => {
                 if plant.has(CasPublishPlant::SkipCloseOnError) {
-                    drop(file);
+                    abandon_file_for_planted_bug(file);
                     Turn::Fail(CasPublishError::Fs(err))
                 } else {
                     Turn::Ask {
@@ -398,15 +475,65 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
             (State::RemovingOnCancel { reason }, FsAnswer::Removed(_)) => {
                 Turn::Fail(CasPublishError::Cancelled(reason))
             }
-            (State::Init { record_buf, .. } | State::Opening { record_buf, .. }, _) => {
-                record_buf.release();
-                Turn::Fail(CasPublishError::UnexpectedState(
-                    "FsAnswer did not match active waiting state",
-                ))
+            (
+                State::ClosingUnexpected { extra: Some(req), message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Ask {
+                request: req,
+                next: Self {
+                    dir,
+                    key,
+                    bytes,
+                    state: State::ClosingUnexpected { extra: None, message },
+                    plant,
+                },
+            },
+            (
+                State::ClosingUnexpected { extra: None, message },
+                FsAnswer::Closed(_) | FsAnswer::Unlocked(_),
+            ) => Turn::Fail(CasPublishError::UnexpectedState(message)),
+            (state, answer) => {
+                const MSG: &str = "FsAnswer did not match active waiting state";
+                let first = match state {
+                    State::Init { record_buf, .. } | State::Opening { record_buf, .. } => {
+                        record_buf.release();
+                        None
+                    }
+                    State::Writing { file, .. } => Some(FsRequest::Close(file.close())),
+                    State::ClosingUnexpected { extra, .. } => extra,
+                    State::Flushing { .. }
+                    | State::ClosingBeforeRename { .. }
+                    | State::ClosingOnError { .. }
+                    | State::Renaming { .. }
+                    | State::SyncingDir
+                    | State::ClosingOnCancel { .. }
+                    | State::RemovingOnCancel { .. } => None,
+                };
+                let second = cleanup_unexpected_answer(answer);
+                match (first, second) {
+                    (Some(req), extra) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            key,
+                            bytes,
+                            state: State::ClosingUnexpected { extra, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, Some(req)) => Turn::Ask {
+                        request: req,
+                        next: Self {
+                            dir,
+                            key,
+                            bytes,
+                            state: State::ClosingUnexpected { extra: None, message: MSG },
+                            plant,
+                        },
+                    },
+                    (None, None) => Turn::Fail(CasPublishError::UnexpectedState(MSG)),
+                }
             }
-            _ => Turn::Fail(CasPublishError::UnexpectedState(
-                "FsAnswer did not match active waiting state",
-            )),
         }
     }
 
@@ -454,12 +581,25 @@ impl<'io, 'a, P: Planted<CasPublishPlant>> Machine<()> for CasRecordPublishMachi
                 record_buf.release();
                 CancelAction::Abandon
             }
+            State::ClosingUnexpected { extra: Some(req), message } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: req,
+                    next: Self {
+                        dir,
+                        key,
+                        bytes,
+                        state: State::ClosingUnexpected { extra: None, message },
+                        plant,
+                    },
+                })
+            }
             State::Flushing { .. }
             | State::ClosingOnError { .. }
             | State::Renaming { .. }
             | State::SyncingDir
             | State::ClosingOnCancel { .. }
-            | State::RemovingOnCancel { .. } => CancelAction::Abandon,
+            | State::RemovingOnCancel { .. }
+            | State::ClosingUnexpected { extra: None, .. } => CancelAction::Abandon,
         }
     }
 }

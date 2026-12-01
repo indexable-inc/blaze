@@ -247,21 +247,21 @@ const fn log2_q16_clamped(n: usize) -> u128 {
         return 1u128 << 16;
     }
     let n_u128 = n as u128;
-    let int_part = n.ilog2() as u128;
+    let int_part = (usize::BITS.wrapping_sub(1).wrapping_sub(n.leading_zeros())) as u128;
     // Normalize mantissa into [2^60, 2^61), representing [1.0, 2.0) in Q60.
     // Since m < 2^61, m * m < 2^122 < 2^128 so squaring never overflows u128.
     let mut m: u128 = if int_part <= 60 {
-        n_u128 << (60 - int_part)
+        n_u128.wrapping_shl(60u32.wrapping_sub(int_part as u32))
     } else {
-        n_u128 >> (int_part - 60)
+        n_u128.wrapping_shr((int_part as u32).wrapping_sub(60))
     };
     let mut frac: u128 = 0;
     let mut bit: u32 = 16;
     while bit > 0 {
-        bit -= 1;
-        m = (m * m) >> 60;
+        bit = bit.wrapping_sub(1);
+        m = m.wrapping_mul(m) >> 60;
         if m >= (1u128 << 61) {
-            frac |= 1u128 << bit;
+            frac |= 1u128.wrapping_shl(bit);
             m >>= 1;
         }
     }
@@ -279,14 +279,14 @@ const fn mul_wide_u128(a: u128, b: u128) -> (u128, u128) {
     let b_lo = b as u64 as u128;
     let b_hi = b >> 64;
 
-    let p0 = a_lo * b_lo;
-    let p1 = a_lo * b_hi;
-    let p2 = a_hi * b_lo;
-    let p3 = a_hi * b_hi;
+    let p0 = a_lo.wrapping_mul(b_lo);
+    let p1 = a_lo.wrapping_mul(b_hi);
+    let p2 = a_hi.wrapping_mul(b_lo);
+    let p3 = a_hi.wrapping_mul(b_hi);
 
-    let mid = (p0 >> 64) + (p1 as u64 as u128) + (p2 as u64 as u128);
+    let mid = (p0 >> 64).wrapping_add(p1 as u64 as u128).wrapping_add(p2 as u64 as u128);
     let lo = (p0 as u64 as u128) | (mid << 64);
-    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+    let hi = p3.wrapping_add(p1 >> 64).wrapping_add(p2 >> 64).wrapping_add(mid >> 64);
     (hi, lo)
 }
 
@@ -302,13 +302,13 @@ const fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize)
         ScalingBound::OLogN => (log2_q16_clamped(n_large), log2_q16_clamped(n_small)),
         ScalingBound::ON => (n_large as u128, n_small as u128),
         ScalingBound::ONLogN => (
-            (n_large as u128) * log2_q16_clamped(n_large),
-            (n_small as u128) * log2_q16_clamped(n_small),
+            (n_large as u128).wrapping_mul(log2_q16_clamped(n_large)),
+            (n_small as u128).wrapping_mul(log2_q16_clamped(n_small)),
         ),
         ScalingBound::ON2 => {
             let s = n_small as u128;
             let l = n_large as u128;
-            (l * l, s * s)
+            (l.wrapping_mul(l), s.wrapping_mul(s))
         }
     }
 }
@@ -319,17 +319,35 @@ const fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize)
 #[blaze::noalloc]
 #[blaze::nonblocking]
 const fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
-    let scale = 100u128 + slack_pct as u128;
+    if den == 0 {
+        return u64::MAX;
+    }
+    let scale = 100u128.wrapping_add(slack_pct as u128);
     let ratio = match num.checked_mul(scale) {
-        Some(prod) => prod / den,
+        Some(prod) => match prod.checked_div(den) {
+            Some(v) => v,
+            None => return u64::MAX,
+        },
         None => {
             // Avoid overflow when `num` is near u128::MAX (e.g. ON2 on huge usize).
-            let q = num / den;
-            let r = num % den;
+            let q = match num.checked_div(den) {
+                Some(v) => v,
+                None => return u64::MAX,
+            };
+            let r = match num.checked_rem(den) {
+                Some(v) => v,
+                None => 0,
+            };
             let main = q.saturating_mul(scale);
             let rem_part = match r.checked_mul(scale) {
-                Some(p) => p / den,
-                None => (r / den).saturating_mul(scale),
+                Some(p) => match p.checked_div(den) {
+                    Some(v) => v,
+                    None => 0,
+                },
+                None => match r.checked_div(den) {
+                    Some(v) => v.saturating_mul(scale),
+                    None => 0,
+                },
             };
             main.saturating_add(rem_part)
         }

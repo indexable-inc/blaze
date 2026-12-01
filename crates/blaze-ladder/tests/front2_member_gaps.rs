@@ -11,7 +11,7 @@
 //! world_items.rs `Gap::FnHead`).
 //!
 //! Rule 23, the cause removed: with `BAD = 4` all three members are heads and no gap is filed.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (real core, alloc, std).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (real core, alloc, std).
 
 #![feature(allocator_api)]
 
@@ -38,7 +38,7 @@ struct Members {
 fn members_of(text: &str) -> Members {
     let alloc = Alloc::global();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/gaps/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

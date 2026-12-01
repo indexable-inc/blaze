@@ -523,7 +523,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
     let cargo_dir = base.join("cargo");
     let outside = base.join("outside");
     let checkout = base.join("work");
-    std::fs::create_dir_all(home_dir.join(".blaze/v2/sources")).expect("sources");
+    std::fs::create_dir_all(home_dir.join(blaze_paths::home::SOURCES)).expect("sources");
     std::fs::create_dir_all(cargo_dir.join("git/db")).expect("git/db");
     std::fs::create_dir_all(outside.join("objects/pack")).expect("outside");
     std::fs::create_dir_all(&checkout).expect("checkout");

@@ -167,9 +167,9 @@ where
         let mut state = init()?;
         return work(cx, 0..len, &mut state);
     }
+    let mut state = init()?;
     let scope = cx.scope();
     scope.narrow_workers(workers, Class::Foreground);
-    let mut state = init()?;
     let ctx = RangeCtx { cx, scope: &scope, workers, span, frame_bytes, grain, init: &init, leaf: &work };
     let res = range_d10(&ctx, 0..len, &mut state);
     drop(state);
@@ -283,7 +283,7 @@ fn mut_d10<T: Send, S, E: From<TaskError> + Send, I: Fn() -> Result<S, E> + Sync
 pub fn for_each_mut<T, E, F>(
     cx: &Cx,
     workers: NonZeroU32,
-    items: &mut [T],
+    #[blaze::consumes] items: &mut [T],
     grain: usize,
     span: &'static str,
     frame_bytes: usize,
@@ -311,7 +311,7 @@ where
 pub fn for_each_mut_with<T, S, E, I, F>(
     cx: &Cx,
     workers: NonZeroU32,
-    items: &mut [T],
+    #[blaze::consumes] items: &mut [T],
     grain: usize,
     span: &'static str,
     frame_bytes: usize,
@@ -332,9 +332,9 @@ where
         let mut state = init()?;
         return work(cx, 0, items, &mut state);
     }
+    let mut state = init()?;
     let scope = cx.scope();
     scope.narrow_workers(workers, Class::Foreground);
-    let mut state = init()?;
     let ctx = MutCtx { cx, scope: &scope, workers, span, frame_bytes, grain, init: &init, leaf: &work };
     let res = mut_d10(&ctx, 0, items, &mut state);
     drop(state);

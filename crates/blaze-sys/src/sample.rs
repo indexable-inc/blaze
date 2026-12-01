@@ -114,7 +114,12 @@ pub struct Walked {
 #[inline]
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub fn walk(fp: u64, stack: Stack, read: impl FnMut(u64) -> u64, plant: SamplePlant) -> Walked {
+pub fn walk<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
+    fp: u64,
+    stack: Stack,
+    read: R,
+    plant: SamplePlant,
+) -> Walked {
     let mut frames = [0u64; FRAMES];
     let (depth, stop) = walk_with(fp, stack, read, plant, FRAMES, |at, ret| {
         if let Some(slot) = frames.get_mut(at) {
@@ -133,13 +138,16 @@ pub fn walk(fp: u64, stack: Stack, read: impl FnMut(u64) -> u64, plant: SamplePl
 #[inline]
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub fn walk_with(
+pub fn walk_with<
+    #[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64,
+    #[blaze::noalloc] #[blaze::nopanic] P: FnMut(usize, u64),
+>(
     fp: u64,
     stack: Stack,
-    mut read: impl FnMut(u64) -> u64,
+    mut read: R,
     plant: SamplePlant,
     room: usize,
-    mut put: impl FnMut(usize, u64),
+    mut put: P,
 ) -> (usize, Stop) {
     let mut depth = 0usize;
     let mut at = fp;
@@ -155,7 +163,7 @@ pub fn walk_with(
         if !stack.holds_record(at) && plant != SamplePlant::WalkUnbounded {
             break Stop::Bounds;
         }
-        if at % ALIGN != 0 {
+        if (at & (ALIGN - 1)) != 0 {
             break Stop::Unaligned;
         }
         let next = read(at);
@@ -164,7 +172,7 @@ pub fn walk_with(
             break Stop::Ended;
         }
         put(depth, ret);
-        depth += 1;
+        depth = depth.wrapping_add(1);
         if next != 0 && next <= at {
             break Stop::NotAbove;
         }
@@ -213,7 +221,7 @@ impl Sample {
     #[blaze::nopanic]
     pub fn frames(&self) -> &[u64] {
         let depth = (self.depth as usize).min(FRAMES);
-        &self.frames[..depth]
+        self.frames.get(..depth).unwrap_or(&self.frames)
     }
 }
 
@@ -240,40 +248,48 @@ impl Ring {
     #[blaze::nopanic]
     pub fn offer(&mut self, sample: Sample) {
         let index = self.seen;
-        self.seen += 1;
-        self.stops[sample.stop.code()] += 1;
-        if index % self.stride != 0 {
+        self.seen = self.seen.wrapping_add(1);
+        if let Some(count) = self.stops.get_mut(sample.stop.code()) {
+            *count = count.wrapping_add(1);
+        }
+        if index.checked_rem(self.stride) != Some(0) {
             return;
         }
         if self.len >= RING {
             self.halve();
-            if index % self.stride != 0 {
+            if index.checked_rem(self.stride) != Some(0) {
                 return;
             }
         }
-        self.samples[self.len] = sample;
-        self.len += 1;
+        if let Some(slot) = self.samples.get_mut(self.len) {
+            *slot = sample;
+            self.len = self.len.wrapping_add(1);
+        }
     }
 
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn halve(&mut self) {
-        let mut kept = 0;
-        let mut at = 0;
+        let mut kept = 0usize;
+        let mut at = 0usize;
         while at < self.len {
-            self.samples[kept] = self.samples[at];
-            kept += 1;
-            at += 2;
+            if let Some(&src) = self.samples.get(at)
+                && let Some(dst) = self.samples.get_mut(kept)
+            {
+                *dst = src;
+            }
+            kept = kept.wrapping_add(1);
+            at = at.wrapping_add(2);
         }
         self.len = kept;
-        self.stride *= 2;
+        self.stride = self.stride.saturating_mul(2);
     }
 
     #[inline]
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn parked_tick(&mut self) {
-        self.parked += 1;
+        self.parked = self.parked.wrapping_add(1);
     }
 
     pub fn samples(&self) -> &[Sample] {
@@ -306,14 +322,14 @@ impl Ring {
 #[inline]
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub fn take(
+pub fn take<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> u64>(
     ring: &mut Ring,
     parked: bool,
     regs: Regs,
     top: u64,
     span: u64,
     tick: u64,
-    read: impl FnMut(u64) -> u64,
+    read: R,
     plant: SamplePlant,
 ) {
     if parked && plant != SamplePlant::ParkedSampled {
@@ -455,7 +471,7 @@ impl Slot {
     #[inline]
     #[blaze::noalloc]
     #[blaze::nopanic]
-    pub fn write(&self, f: impl FnOnce(&mut Ring, Marks)) -> bool {
+    pub fn write<#[blaze::noalloc] #[blaze::nopanic] F: FnOnce(&mut Ring, Marks)>(&self, f: F) -> bool {
         if self.writing.swap(true, Ordering::SeqCst) {
             return false;
         }
@@ -481,7 +497,7 @@ impl Slot {
         self.closed.store(true, Ordering::SeqCst);
         let mut n = 0u32;
         while self.writing.load(Ordering::SeqCst) {
-            n += 1;
+            n = n.saturating_add(1);
             if n >= loads {
                 return Err(StillWriting);
             }

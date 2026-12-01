@@ -45,7 +45,7 @@ use bstd::args::Args;
 use bstd::clock::{Clock, Instant};
 use bstd::cx::Cx;
 use bstd::entry::Status;
-use bstd::fs::{Changes, Cursor, Dir, Fs, FsError, HeldChanges, HomeError, JournalError, Lost, PrivateError, ReadWrite, Stamp};
+use bstd::fs::{Changes, Cursor, Dir, Fs, FsError, HeldChanges, HomeError, JournalError, Lost, PrivateError, ReadOnly, ReadWrite, Stamp};
 use bstd::host::{BuildId, build_id_in};
 use bstd::Stopped;
 use bstd::local::Local;
@@ -186,7 +186,8 @@ fn serve(
     // The folder is checked (made, or found the user's alone) before anything is bound in it;
     // the socket is bound through blaze's folder in the home, beneath it.
     let _folder = home.make_private(&cx, folder).map_err(HelperError::Folder)?;
-    let mut held = root.hold_changes(&cx.until(clock.after(START_WAIT))).map_err(HelperError::Stream)?;
+    let root_ro = root.read_only();
+    let mut held = root_ro.hold_changes(&cx.until(clock.after(START_WAIT))).map_err(HelperError::Stream)?;
     let tables = Frame::new(Tag::Other).map_err(HelperError::Memory)?;
     let mut conns = Frame::new(Tag::Other).map_err(HelperError::Memory)?;
     let mut core = Helper::new_in(since::Config::new(), me.version, me.checkout, instance, nanos(clock, born), &tables).map_err(HelperError::Core)?;
@@ -336,7 +337,7 @@ impl fmt::Display for Said {
 
 /// The driver's state beside the core: the stream and the clock.
 struct Driver<'h, 'd> {
-    held: &'h mut HeldChanges<'d, ReadWrite>,
+    held: &'h mut HeldChanges<'d, ReadOnly>,
     clock: &'h Clock,
     born: Instant,
     asks: u64,

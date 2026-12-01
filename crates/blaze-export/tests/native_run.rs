@@ -23,7 +23,7 @@
 //!   `rust_panics` reaches its `brk` (SIGTRAP): anything but 42.
 //!
 //! Ignored: they need the pinned C toolchain unpacked on the shelf
-//! (`$HOME/.blaze/v2/toolchain/clang/<sha256>`, the digest from
+//! (`$HOME/.blaze/toolchain/clang/<sha256>`, the digest from
 //! `blaze_pins::CLANG_JSON`) and run the exported files. The integrator runs them by
 //! name on an arm64 Mac: `cargo test -p blaze-export --test native_run -- --ignored --nocapture`.
 //!
@@ -154,16 +154,17 @@ fn wait(mut child: Child, what: &str, deadline: Duration) -> ExitStatus {
     }
 }
 
-/// The pinned clang++ on blaze's shelf: `$HOME/.blaze/v2/toolchain/clang/<sha256 hex>/bin/clang++`.
+/// The pinned clang++ on blaze's shelf: `$HOME/.blaze/toolchain/clang/<sha256 hex>/bin/clang++`.
 fn clangxx() -> PathBuf {
     let pin = clang_pin(PIN, HOST).unwrap_or_else(|e| panic!("{e}"));
     let hex = blaze_hex::Hex(&pin.sha256).to_string();
     let home = std::env::var_os("HOME").expect("HOME names the home the shelf is under");
-    let path = Path::new(&home).join(".blaze/v2/toolchain/clang").join(hex).join("bin/clang++");
+    let path = Path::new(&home).join(blaze_paths::home::TOOLCHAIN).join("clang").join(hex).join("bin/clang++");
     assert!(
         path.is_file(),
-        "{}: the pinned C toolchain is not unpacked on the shelf (D69: `cargo run -p blaze-proc-macro --example clang_shelf -- $HOME/.blaze/v2/toolchain/clang`, then unpack)",
-        path.display()
+        "{}: the pinned C toolchain is not unpacked on the shelf (D69: `cargo run -p blaze-proc-macro --example clang_shelf -- $HOME/{}/clang`, then unpack)",
+        path.display(),
+        blaze_paths::home::TOOLCHAIN,
     );
     path
 }

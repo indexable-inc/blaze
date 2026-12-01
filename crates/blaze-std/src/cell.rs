@@ -55,10 +55,6 @@ pub struct Token<K> {
 
 impl Token<()> {
     /// Calls `f` with the one token of a fresh kind, and returns what it returns.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn scope<R>(f: impl for<'id> FnOnce(Token<Brand<'id>>) -> R) -> R {
         f(Token { kind: PhantomData })
     }

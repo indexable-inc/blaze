@@ -43,6 +43,7 @@ pub mod events;
 pub mod first_call;
 pub mod head;
 pub mod heat;
+pub mod jit_sched;
 pub mod judge;
 pub mod parent;
 pub mod plan;

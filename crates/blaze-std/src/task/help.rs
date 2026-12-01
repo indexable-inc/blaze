@@ -534,7 +534,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, '_, T, A, F> {
     /// Hands on task `index`'s outcome: it ended.
     fn deliver(&mut self, index: u32) {
         let scope = self.scope.live.cx.name();
-        let Some(Entry { index, task }) = self.open.get_mut(index as usize).and_then(Option::take) else {
+        let Some(Entry { index, task }) = self.open.get_mut(index as usize).and_then(blaze_own::take_option) else {
             panic!("bstd::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
         };
         let Task { name, held, unfinished, .. } = task;
@@ -659,7 +659,7 @@ mod tests {
             let mut at = 0;
             while at < self.open.len() {
                 if self.ran[self.open[at] as usize] {
-                    let index = self.open.swap_remove(at);
+                    let index = self.open.remove_swap(at);
                     self.delivered.push(index);
                     delivered += 1;
                 } else {
@@ -784,7 +784,7 @@ mod model {
             let mut at = 0;
             while at < self.open.len() {
                 if self.world.claims[self.open[at] as usize].done() {
-                    let index = self.open.swap_remove(at);
+                    let index = self.open.remove_swap(at);
                     assert!(self.world.claims[index as usize].done(), "a result was delivered before its task ended");
                     self.delivered.push(index);
                     delivered += 1;

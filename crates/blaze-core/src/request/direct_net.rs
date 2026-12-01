@@ -773,7 +773,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         &mut self,
         req: Accept<'io>,
     ) -> Result<Result<ConnHandle<'io>, NetError>, DirectNetHandlerError> {
-        let Accept { listener } = req;
+        let listener = req.into_listener();
         let token = match self.listeners.get(listener) {
             Ok(&tok) => tok,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -892,7 +892,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         &mut self,
         req: CloseConn<'io>,
     ) -> Result<Result<(), NetError>, DirectNetHandlerError> {
-        let CloseConn { conn } = req;
+        let conn = req.into_conn();
         let token = match self.conns.remove(conn, self.task) {
             Ok(tok) => tok,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),
@@ -905,7 +905,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         &mut self,
         req: Unlisten<'io>,
     ) -> Result<Result<(), NetError>, DirectNetHandlerError> {
-        let Unlisten { listener } = req;
+        let listener = req.into_listener();
         let token = match self.listeners.remove(listener, self.task) {
             Ok(tok) => tok,
             Err(e) => return Ok(Err(NetError::StaleHandle(e))),

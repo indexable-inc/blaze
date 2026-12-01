@@ -412,16 +412,16 @@ fn vec_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> 
                 2 => same("pop", ours.pop().map(|t| t.value).into_iter(), model.pop().into_iter())?,
                 3 => {
                     let at = tape.index(len + 1, "at");
-                    ours.insert(at, Token::new(v));
+                    ours.insert_shift(at, Token::new(v));
                     model.insert(at, v);
                 }
                 4 if len > 0 => {
                     let at = tape.index(len, "at");
-                    same("remove", [ours.remove(at).value].into_iter(), [model.remove(at)].into_iter())?;
+                    same("remove", [ours.remove_shift(at).value].into_iter(), [model.remove(at)].into_iter())?;
                 }
                 5 if len > 0 => {
                     let at = tape.index(len, "at");
-                    let (o, m) = (ours.swap_remove(at).value, model.swap_remove(at));
+                    let (o, m) = (ours.remove_swap(at).value, model.swap_remove(at));
                     same("swap_remove", [o].into_iter(), [m].into_iter())?;
                 }
                 6 => {
@@ -1377,12 +1377,12 @@ fn deque_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke
                 5 => same("pop_front", ours.pop_front().map(|t| t.value).into_iter(), model.pop_front().into_iter())?,
                 6 => {
                     let at = tape.index(len + 1, "at");
-                    ours.insert(at, Token::new(v));
+                    ours.insert_shift(at, Token::new(v));
                     model.insert(at, v);
                 }
                 7 => {
                     let at = tape.index(len + 1, "at");
-                    same("remove", ours.remove(at).map(|t| t.value).into_iter(), model.remove(at).into_iter())?;
+                    same("remove", ours.remove_shift(at).map(|t| t.value).into_iter(), model.remove(at).into_iter())?;
                 }
                 8 => {
                     let to = tape.index(len + 1, "len");
@@ -1848,12 +1848,12 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
             match tape.below(12, "op") {
                 8 => {
                     let at = tape.index(len + 1, "at");
-                    ours.insert(at, row(id, tag));
+                    ours.insert_shift(at, row(id, tag));
                     model.insert(at, model_row(id, tag));
                 }
                 9 if len > 0 => {
                     let at = tape.index(len, "at");
-                    let r = ours.remove(at);
+                    let r = ours.remove_shift(at);
                     same("remove", [(r.id, r.token.value, r.tag, r.wide)].into_iter(), [model.remove(at)].into_iter())?;
                 }
                 10 => {
@@ -1874,7 +1874,7 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
                 }
                 4 if len > 0 => {
                     let at = tape.index(len, "at");
-                    let r = ours.swap_remove(at);
+                    let r = ours.remove_swap(at);
                     same("swap_remove", [(r.id, r.token.value, r.tag, r.wide)].into_iter(), [model.swap_remove(at)].into_iter())?;
                 }
                 5 if len > 0 => {
@@ -2060,9 +2060,9 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
         for _ in 0..5 {
             rows.push(Nothing { a: (), b: [] });
         }
-        rows.insert(2, Nothing { a: (), b: [] });
-        let _ = rows.remove(0);
-        let _ = rows.swap_remove(1);
+        rows.insert_shift(2, Nothing { a: (), b: [] });
+        let _ = rows.remove_shift(0);
+        let _ = rows.remove_swap(1);
         rows.retain(|_| true);
         let _ = rows.pop();
         let copy = rows.clone();
@@ -2084,13 +2084,13 @@ fn soa_debug_and_insert_remove() -> Result<(), Broke> {
         let mut pairs = Pairs::new_in(&alloc);
         pairs.push(Pair { big: 1, small: 10 });
         pairs.push(Pair { big: 3, small: 30 });
-        pairs.insert(1, Pair { big: 2, small: 20 });
-        pairs.insert(3, Pair { big: 4, small: 40 });
+        pairs.insert_shift(1, Pair { big: 2, small: 20 });
+        pairs.insert_shift(3, Pair { big: 4, small: 40 });
         let text = format!("{pairs:?}");
         if text != "[(1, 10), (2, 20), (3, 30), (4, 40)]" {
             return Err(Broke::Oracle(format!("Debug of a vector of pairs: {text}")));
         }
-        let gone = pairs.remove(0);
+        let gone = pairs.remove_shift(0);
         same("after remove", pairs.bigs().iter().copied(), [2, 3, 4].into_iter())?;
         // The row derives what its attributes say.
         same("the removed row", [gone].into_iter(), [Pair { big: 1, small: 10 }].into_iter())?;
@@ -2449,16 +2449,16 @@ fn fixed_vec_refuses_past_its_capacity_and_drops_once() -> Result<(), Broke> {
             Err(Full { value, cap: 4 }) if value.value == 9 => {}
             other => return Err(Broke::Oracle(format!("a push past 4 gave {other:?}"))),
         }
-        if v.insert(0, Token::new(8)).map_err(|full| full.value.value) != Err(8) {
+        if v.insert_shift(0, Token::new(8)).map_err(|full| full.value.value) != Err(8) {
             return Err(Broke::Oracle(String::from("an insert into a full vector was taken")));
         }
-        let removed = v.remove(1);
-        let swapped = v.swap_remove(0);
+        let removed = v.remove_shift(1);
+        let swapped = v.remove_swap(0);
         if removed.value != 1 || swapped.value != 0 || v.iter().map(|t| t.value).collect::<StdVec<_>>() != [3, 2] {
             return Err(Broke::Oracle(String::from("remove and swap_remove moved the wrong values")));
         }
         drop((removed, swapped));
-        if v.insert(1, Token::new(7)).is_err() || v.insert(3, Token::new(6)).is_err() {
+        if v.insert_shift(1, Token::new(7)).is_err() || v.insert_shift(3, Token::new(6)).is_err() {
             return Err(Broke::Oracle(String::from("an insert with room was refused")));
         }
         v.retain(|t| t.value % 2 == 0);

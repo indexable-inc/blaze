@@ -2,6 +2,8 @@
 status: plan
 summary: "Unified PL end state for sans-IO and effects in blaze: one-shot lexical algebraic effects and linear typestate at the surface, compiling to one zero-alloc, zero-Pin sans-IO Machine ABI (`Waiting` + `Ask<R, W>`, `Race`, `Batch`, `Call`, `TaskFrame`, `Handler`/`Script`), generational branded handles (`#[blaze::handle]` vs `#[blaze::capability]`), owned zero-copy DMA buffers, and staged waves across compiler, blaze-machine, blaze-core, and bstd."
 date: 2026-11-27
+phase: partial
+built: [crates/blaze-machine, crates/blaze-core/src/handle.rs, crates/blaze-core/src/request.rs, crates/blaze-lir/src/coroutine.rs, crates/blaze-lir/src/coroutine_machine.rs]
 ---
 # One-shot lexical algebraic effects and the sans-IO machine ABI
 
@@ -36,6 +38,16 @@ compilation target (the runtime ABI) of one-shot lexical algebraic effects**:
 Every tradeoff below is weighed for a model writing and reading the code, hardware-floor execution
 (`io_uring`, Apple Silicon, zero global heap), deterministic simulation (`blaze-sim` / `Sim`), and
 formal verification (Lean Interaction Trees + transition-system refinement).
+
+## Today
+
+- **Built:** the `#![no_std]` sans-IO machine ABI crate (`crates/blaze-machine`), generational
+  branded handles and zero-alloc typed requests (`crates/blaze-core/src/handle.rs`,
+  `crates/blaze-core/src/request.rs`), and the LIR coroutine/machine lowering
+  (`crates/blaze-lir/src/coroutine.rs`, `crates/blaze-lir/src/coroutine_machine.rs`).
+- **Not built:** full migration of blocking `bstd` IO callers (`blaze-cli`, `bgit`, `blaze-fetch`,
+  `scripts`) onto the machine ABI and end-to-end surface lexical effect checking across workspace
+  crates.
 
 ## 1. The machine ABI (`crates/blaze-machine`, `#![no_std]`, zero global heap)
 

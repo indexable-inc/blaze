@@ -1135,12 +1135,14 @@ impl fmt::Display for PublishError {
     }
 }
 
-/// The keys of the expansion records the `CrateScope` record `bytes` (under `record`) owns,
-/// pushed onto `out`: its expansions directory's record keys, one per call (repeats and all:
-/// an index sorts and dedups them). The same keys engine_store.rs `put_all` filed beside it
-/// (names.rs `encode_expansions_section`: `extras.records` are the directory's distinct
-/// records), read from the record itself, so they are a function of its bytes alone.
-fn expansion_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], out: &mut Vec<blaze_cas::Key, A>) -> Result<(), PublishError> {
+/// The keys of every extra CAS record the `CrateScope` record `bytes` (under `record`) owns,
+/// pushed onto `out`: its macro expansions directory's record keys (one per call; repeats and all,
+/// since an index sorts and dedups them) plus any D189 sidecar keys embedded in its listed header
+/// (`HeldBodiesRecord`, `TreeRecord`, `MacroEffect`-enriched `ItemsRecord`). The exact same set
+/// `engine_store.rs` `put_all` filed beside `record` from `made.extras.records` (`names.rs`
+/// `encode_expansions_section` + `engine_names.rs` `d189_extras`), read strictly from the record's
+/// own content-addressed bytes so they are a pure function of it (rule 21).
+fn scope_owned_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], out: &mut Vec<blaze_cas::Key, A>) -> Result<(), PublishError> {
     let refused = |why| PublishError::ScopeRecord { record, why };
     let view = match blaze_drive::record::open(bytes) {
         Ok(blaze_drive::record::Stored::Whole(view)) => view,
@@ -1149,10 +1151,18 @@ fn expansion_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], out
     };
     let parts = crate::names::sections::sections(view.payload).map_err(|why| refused(ScopeRecordWhy::Sections(why)))?;
     let directory = blaze_scope::expansion_records::Directory::open(parts.expansions).map_err(|why| refused(ScopeRecordWhy::Directory(why)))?;
-    out.reserve(directory.len());
+    let d189 = crate::engine_body_plan::d189_parts_of(view.name, &view);
+    out.reserve(directory.len().saturating_add(if d189.is_some() { 3 } else { 0 }));
     for i in 0..directory.len() {
         let entry = directory.entry_at(i).map_err(|why| refused(ScopeRecordWhy::Directory(why)))?;
         out.push(blaze_cas::Key(entry.record));
+    }
+    if let Some(d189) = d189 {
+        out.push(blaze_cas::Key(d189.held_bodies.0));
+        out.push(blaze_cas::Key(d189.tree_record.0));
+        if let Some(effect_items) = d189.effect_items {
+            out.push(blaze_cas::Key(effect_items.0));
+        }
     }
     Ok(())
 }
@@ -1175,19 +1185,21 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
         if scopes.is_empty() && let [only] = records {
             return self.lent.index_beside(blaze_cas::Key(owner.0), &[blaze_cas::Key(only.0)]).map_err(PublishError::Cas);
         }
-        // CAS reach follows one index level. Include each expansion's key and its owner's
-        // side index so a later carried names row can be indexed again after compaction.
+        // CAS reach follows one index level. Include every extra record each `CrateScope` owns
+        // (macro expansions + D189 sidecars) and its owner's side index so a later carried names
+        // row can be indexed again after compaction.
         //
         // The index is filed under the page's key alone (blaze-cas `beside_key`), so what it holds must
-        // be a function of the page (rule 21). The expansion keys are therefore read from each
-        // names record's own expansions directory (a function of the record's bytes, which its
-        // key covers), never from whether the index beside it happens to be held right now: a
-        // names record carried while that index was swept, or written by a command that filed
-        // none, once made this page's index without them, and the next command that held the
-        // index made it with them, under the same key (the store's two-values stop, rule 21).
-        // The index beside the names record is filed again from the same keys: equal bytes to
-        // `put_all`'s, so a put of what is held is no new value. Use `with_bytes` rather than
-        // `get` so the record read never pins the shared arena across commit.
+        // be a function of the page (rule 21). The owned keys are therefore read from each names
+        // record's own bytes (its expansions directory + listed D189 sidecar parts, which its key
+        // covers), never from whether the index beside it happens to be held right now: a names
+        // record carried while that index was swept, or written by a command that filed none, once
+        // made this page's index without them, and the next command that held the index made it
+        // with them, under the same key (the store's two-values stop, rule 21).
+        // The index beside the names record is filed again from the exact same keys `put_all`
+        // filed (`made.extras.records`): equal bytes, so a put of what is held is no new value.
+        // Use `with_bytes` rather than `get` so the record read never pins the shared arena across
+        // commit.
         cas_buf.clear();
         cas_buf.reserve(records.len());
         cas_buf.extend(records.iter().map(|key| blaze_cas::Key(key.0)));
@@ -1195,13 +1207,14 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
             let owned_from = cas_buf.len();
             let read = self
                 .lent
-                .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| expansion_keys_into(record, bytes, cas_buf))
+                .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| scope_owned_keys_into(record, bytes, cas_buf))
                 .map_err(PublishError::Cas)?;
             match read {
                 Some(read) => read?,
                 None => return Err(PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing }),
             }
-            // `put_all` files an index beside a names record only for a nonempty expansion set.
+            // `put_all` files an index beside a names record only for a nonempty extras set
+            // (expansions or D189 sidecars).
             if cas_buf.len() > owned_from {
                 let index = self.lent.index_beside(blaze_cas::Key(record.0), &cas_buf[owned_from..]).map_err(PublishError::Cas)?;
                 cas_buf.push(index);
@@ -1544,5 +1557,180 @@ impl LastAnswer for PagesAnswer<'_, '_> {
 
     fn touched(&self) -> Touched {
         self.counters.get()
+    }
+}
+
+#[cfg(test)]
+mod d189_sidecar_reach_tests {
+    use super::*;
+
+    use blaze_cas::plain::Settings;
+    use blaze_drive::{Kind, Locate, Part};
+    use blaze_scope::expansion_records::{DIRECTORY_FORM, DIRECTORY_ROW};
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::TASK_FRAME;
+    use bstd::test::BUDGET;
+
+    fn test_key(tag: u8) -> Key {
+        Key(ContentId::of("engine-answer-rows d189 reach test", &[tag]))
+    }
+
+    fn listed_scope_record<'a>(
+        krate: Name,
+        expansions: &[Key],
+        d189: Option<(Key, Key, Key)>,
+        alloc: Alloc<'a>,
+    ) -> Vec<u8, Alloc<'a>> {
+        let count = u32::try_from(expansions.len()).expect("u32 expansion count");
+        let mut directory = Vec::new_in(alloc);
+        directory.extend_from_slice(&count.to_le_bytes());
+        directory.extend_from_slice(&DIRECTORY_FORM.to_le_bytes());
+        directory.extend_from_slice(&count.to_le_bytes());
+        directory.extend_from_slice(&0u32.to_le_bytes());
+        for key in expansions {
+            directory.extend_from_slice(&key.0.0);
+        }
+        for i in 0..count {
+            let mut row = [0u8; DIRECTORY_ROW];
+            row[..32].copy_from_slice(&[u8::try_from(i + 1).expect("small call index"); 32]);
+            row[32..36].copy_from_slice(&i.to_le_bytes());
+            directory.extend_from_slice(&row);
+        }
+        let empty: &[u8] = &[];
+        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty]);
+        let mut parts = Vec::new_in(alloc);
+        // Include a `Name::links_of` part (NOT a CAS extra record) to prove `scope_owned_keys_into`
+        // only extracts the three D189 sidecar CAS keys and never mistakes link digests for extras.
+        parts.push(Part {
+            name: Name::links_of(krate),
+            locate: Locate::Source(ContentId::of("engine-answer-rows links digest", b"links")),
+            place: 0,
+        });
+        if let Some((hb, tree, fx)) = d189 {
+            parts.push(Part { name: crate::engine_names::held_bodies_part_name(krate), locate: Locate::Source(hb.0), place: 1 });
+            parts.push(Part { name: crate::engine_names::tree_record_part_name(krate), locate: Locate::Source(tree.0), place: 0 });
+            parts.push(Part { name: crate::engine_names::effect_items_part_name(krate), locate: Locate::Source(fx.0), place: 0 });
+        }
+        let listed = blaze_drive::record::Listed { parts: parts.as_slice(), paths: &[], findings: &[] };
+        let head = blaze_drive::record::write_listed_head(krate, krate.subject, ContentId::default(), &[], &listed, payload.len(), alloc);
+        let mut record = Vec::with_capacity_in(head.len() + payload.len(), alloc);
+        record.extend_from_slice(&head);
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    fn beside_of<'a, D: Driver>(
+        lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+        owner: Key,
+        alloc: Alloc<'a>,
+    ) -> Vec<Key, Alloc<'a>> {
+        let index = blaze_cas::plain::beside_key(blaze_cas::Key(owner.0));
+        let held = lent.get(&index).expect("index lookup").expect("beside index held");
+        assert!(blaze_keyed::kind::ReservedTag::Index.is(held.tag), "record beside is an Index");
+        assert_eq!(held.bytes.len() % 32, 0);
+        let mut out = Vec::with_capacity_in(held.bytes.len() / 32, alloc);
+        for chunk in held.bytes.chunks_exact(32) {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(chunk);
+            out.push(Key(ContentId(id)));
+        }
+        out
+    }
+
+    /// Guards the Rule-21 invariant between `engine_store::put_all` and `StoreSink::index_rows_into`
+    /// for `CrateScope` records carrying D189 sidecars (`HeldBodiesRecord`, `TreeRecord`,
+    /// `MacroEffect`-enriched `ItemsRecord`): both must file the exact same sorted key set beside
+    /// `names_record` (expansions + 3 D189 sidecars, excluding `Name::links_of`), both when
+    /// macro expansions are present and when there are zero macro expansions.
+    #[test]
+    fn scope_index_rows_includes_d189_sidecars_matching_put_all_without_two_values() {
+        let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home
+            .open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 91 }, alloc)
+            .expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("command store");
+        let toolchain = blaze_toolchain::ToolchainId([1; 32]);
+
+        // Case 1: CrateScope with both macro expansions AND 3 D189 sidecars (the exact 3x32B diff case).
+        let krate_a = Name::new(Kind::CrateScope, ContentId([0x11; 32]));
+        let page_a = test_key(1);
+        let scope_a = test_key(2);
+        let exp_1 = test_key(3);
+        let exp_2 = test_key(4);
+        let hb_a = test_key(5);
+        let tree_a = test_key(6);
+        let fx_a = test_key(7);
+        let bytes_a = listed_scope_record(krate_a, &[exp_1, exp_2], Some((hb_a, tree_a, fx_a)), alloc);
+        for (k, b) in [
+            (page_a, b"page_a".as_slice()),
+            (scope_a, bytes_a.as_slice()),
+            (exp_1, b"exp1"),
+            (exp_2, b"exp2"),
+            (hb_a, b"hb_a"),
+            (tree_a, b"tree_a"),
+            (fx_a, b"fx_a"),
+        ] {
+            store.put(&cx, k, b).expect("put a");
+        }
+        // Commit `beside_key(scope_a)` exactly as `engine_store::put_all` does from `made.extras.records`.
+        let mut expected_scope_a = Vec::from_iter_in([exp_1, exp_2, hb_a, tree_a, fx_a], alloc);
+        expected_scope_a.sort_unstable();
+        store.index_beside(&cx, scope_a, expected_scope_a.as_slice()).expect("put_all beside a");
+
+        // Case 2: CrateScope with 0 macro expansions and 3 D189 sidecars.
+        let krate_b = Name::new(Kind::CrateScope, ContentId([0x22; 32]));
+        let page_b = test_key(11);
+        let scope_b = test_key(12);
+        let hb_b = test_key(15);
+        let tree_b = test_key(16);
+        let fx_b = test_key(17);
+        let bytes_b = listed_scope_record(krate_b, &[], Some((hb_b, tree_b, fx_b)), alloc);
+        for (k, b) in [
+            (page_b, b"page_b".as_slice()),
+            (scope_b, bytes_b.as_slice()),
+            (hb_b, b"hb_b"),
+            (tree_b, b"tree_b"),
+            (fx_b, b"fx_b"),
+        ] {
+            store.put(&cx, k, b).expect("put b");
+        }
+        let mut expected_scope_b = Vec::from_iter_in([hb_b, tree_b, fx_b], alloc);
+        expected_scope_b.sort_unstable();
+        store.index_beside(&cx, scope_b, expected_scope_b.as_slice()).expect("put_all beside b");
+
+        lent.commit().expect("commit put_all records and beside indexes");
+
+        // Now `StoreSink::index_rows_into` re-indexes both pages against the committed store:
+        // before the fix, Case 1 crashed with Rule-21 `TwoValues` (missing the 3 D189 keys) and
+        // Case 2 omitted the 3 D189 sidecars and `beside_key(scope_b)` from `beside_key(page_b)`.
+        let mut sink = StoreSink { cx: &cx, store: &mut store, lent: &lent, toolchain };
+        let mut cas_buf = Vec::new_in(alloc);
+        sink.index_rows_into(page_a, &[page_a, scope_a], &[(krate_a, scope_a)], &mut cas_buf)
+            .expect("index_rows_into on page_a must match committed put_all beside index");
+        sink.index_rows_into(page_b, &[page_b, scope_b], &[(krate_b, scope_b)], &mut cas_buf)
+            .expect("index_rows_into on page_b must include 3 D189 sidecars even with 0 expansions");
+        drop(sink);
+        lent.commit().expect("commit page reach indexes");
+
+        let scope_a_beside = Key(blaze_cas::plain::beside_key(blaze_cas::Key(scope_a.0)).0);
+        let mut expected_page_a = Vec::from_iter_in([page_a, scope_a, scope_a_beside, exp_1, exp_2, hb_a, tree_a, fx_a], alloc);
+        expected_page_a.sort_unstable();
+        assert_eq!(beside_of(&lent, scope_a, alloc), expected_scope_a);
+        assert_eq!(beside_of(&lent, page_a, alloc), expected_page_a);
+
+        let scope_b_beside = Key(blaze_cas::plain::beside_key(blaze_cas::Key(scope_b.0)).0);
+        let mut expected_page_b = Vec::from_iter_in([page_b, scope_b, scope_b_beside, hb_b, tree_b, fx_b], alloc);
+        expected_page_b.sort_unstable();
+        assert_eq!(beside_of(&lent, scope_b, alloc), expected_scope_b);
+        assert_eq!(beside_of(&lent, page_b, alloc), expected_page_b);
     }
 }

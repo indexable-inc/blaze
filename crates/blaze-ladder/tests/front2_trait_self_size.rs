@@ -25,7 +25,7 @@
 //!   Loose::loose_meta: clean (refused with Unsatisfied)
 //! Before the change: `Out::put_spec: diagnostics [(NoMethod, ..` and
 //! `Out::meta_self: diagnostics [(Unsatisfied, ..`.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_own_trait.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_own_trait.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -76,7 +76,7 @@ const MEMBERS: [(&str, &str, Option<&str>, &str); 4] = [
 #[test]
 fn a_traits_self_is_meta_sized_unless_stated() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/selfsize/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

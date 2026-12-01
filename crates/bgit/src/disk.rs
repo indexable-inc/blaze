@@ -15,9 +15,11 @@ use blaze_git::{
     ErrorKind, GitError, GitFile,
     commit_graph::CommitGraph,
     infect::{InfectBuilder, InfectStats},
+    merkle::{B3Id, DualId, DualObjectStore, encode_b3_tree},
     objects::TreeIter,
     pack_write::{
-        PackWriteOpts, WrittenPackEntry, assemble_pack_from_chunks, encode_pack_chunk,
+        DualUnpackStats, PackWriteOpts, WrittenPackEntry, assemble_pack_from_chunks,
+        encode_pack_chunk, export_pack_from_dual_store, unpack_pack_into_dual_store,
         write_pack_from_store, write_pack_index_v2,
     },
     refs::parse_gitdir_file,
@@ -29,7 +31,13 @@ use blaze_git::{
     storage::{
         MemStore, ObjectStore, RefEntry, RefStore, RefTarget, RefUpdate, RefUpdateStatus,
     },
+    wal::{
+        DualIndex, SlabV2Reader, VerifiedDualIndex, WAL_COMPACT_MAX_BYTES,
+        WAL_COMPACT_MAX_RECORDS, WAL_HEADER_LEN, WalEntry, WalReader, WorkspaceSuperblock,
+        append_wal_record, compact_wal_to_slab_v2, write_wal_header,
+    },
 };
+use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, store as git_store};
 use blaze_own::{AVec, Alloc, Erased, String as OwnString, Vec as OwnVec};
 
@@ -1877,6 +1885,557 @@ pub(crate) fn open_or_infect<'a>(repo_root: &Path, alloc: Alloc<'a>) -> io::Resu
         io::ErrorKind::NotFound,
         format!("no .bgit or .git repository at {}", repo_root.display()),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Virtual-First `BGIT0002` Dual-Hash VFS Store (`BGOB` v2 + `BGIX` v2 + `BGWL` v1 + `BGWS` v1)
+// ---------------------------------------------------------------------------
+
+/// Resolves the Virtual-First `.bgit` database directory containing `vfs.bgws`, walking upward
+/// from `start` if needed (recognizes both standalone `<repo>.bgit/` and co-located `<dir>/.bgit/`).
+pub(crate) fn locate_vfs_bgit_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = fs::canonicalize(start).ok().unwrap_or_else(|| start.to_path_buf());
+    for _ in 0..64 {
+        if cur.join("vfs.bgws").is_file() {
+            return Some(cur);
+        }
+        let nested = cur.join(".bgit");
+        if nested.join("vfs.bgws").is_file() {
+            return Some(nested);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// Persistent Virtual-First `.bgit` (`BGIT0002`) dual-hash CAS + atomic `BGWS` v1 workspace store.
+///
+/// - Reads zero-copy from read-only mmap'd `BGOB` v2 slabs + `BGIX` v2 dual-key index and the
+///   committed `BGWL` v1 WAL prefix (`..wal_valid_len`).
+/// - Appends new objects in O(1) directly to `objects/wal.bgwl` (zero `index.bgix` rewrite per
+///   edit), syncs WAL before atomically flipping `vfs.bgws`, and auto-compacts when WAL exceeds
+///   16 MiB or 4,096 records.
+pub(crate) struct BgitVfsDiskStore<'a> {
+    pub(crate) bgit_dir: PathBuf,
+    alloc: Alloc<'a>,
+    slabs: Vec<(u16, Mapping)>,
+    index: Option<(Mapping, VerifiedDualIndex)>,
+    wal_buf: AVec<'a, u8>,
+    wal_by_b3: Map<B3Id, WalEntry, BuildKeyHasher, Alloc<'a>>,
+    wal_by_sha1: Map<Oid, B3Id, BuildKeyHasher, Alloc<'a>>,
+    wal_record_count: u32,
+    wal_dirty: bool,
+    pub(crate) superblock: WorkspaceSuperblock<'a>,
+    refs_store: MemStore<'a>,
+    refs_dirty: bool,
+    compression: SlabCompression,
+}
+
+impl<'a> BgitVfsDiskStore<'a> {
+    /// Initializes a brand-new Virtual-First `BGIT0002` VFS database at `target` (either a
+    /// standalone `<name>.bgit` directory or `<target>/.bgit`).
+    pub(crate) fn init(target: &Path, alloc: Alloc<'a>) -> io::Result<BgitVfsDiskStore<'a>> {
+        let bgit_dir = if target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".bgit" || n.ends_with(".bgit"))
+        {
+            target.to_path_buf()
+        } else {
+            target.join(".bgit")
+        };
+        fs::create_dir_all(bgit_dir.join("objects"))?;
+        fs::create_dir_all(bgit_dir.join("workspaces"))?;
+        write_file_atomic(&bgit_dir.join("VERSION"), b"BGIT0002\n")?;
+
+        let mut wal_buf = OwnVec::new_in(alloc);
+        write_wal_header(0, &mut wal_buf);
+
+        let mut refs_store = MemStore::new(alloc);
+        refs_store
+            .write_head(&RefTarget::Symbolic(OwnString::from_str_in("refs/heads/main", alloc)))
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+
+        let superblock = WorkspaceSuperblock::empty("refs/heads/main", WAL_HEADER_LEN as u64, alloc);
+        let mut store = BgitVfsDiskStore {
+            bgit_dir,
+            alloc,
+            slabs: Vec::new(),
+            index: None,
+            wal_buf,
+            wal_by_b3: Map::new(MapOpts {
+                hasher: BuildKeyHasher::default(),
+                alloc,
+                capacity: Some(64),
+            }),
+            wal_by_sha1: Map::new(MapOpts {
+                hasher: BuildKeyHasher::default(),
+                alloc,
+                capacity: Some(64),
+            }),
+            wal_record_count: 0,
+            wal_dirty: true,
+            superblock,
+            refs_store,
+            refs_dirty: true,
+            compression: SlabCompression::AutoZstd,
+        };
+
+        // Seed canonical empty B3Tree into WAL so empty roots always resolve.
+        let mut empty_tree_bytes = OwnVec::new_in(alloc);
+        let empty_id = encode_b3_tree(&[], alloc, &mut empty_tree_bytes)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        store
+            .write_raw_dual(empty_id, ObjectKind::Tree, &empty_tree_bytes)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        store.sync_and_commit_superblock()?;
+        Ok(store)
+    }
+
+    /// Opens an existing Virtual-First `BGIT0002` VFS database, verifying `vfs.bgws` CRC-32 and
+    /// recovering the exact committed `wal.bgwl[..wal_valid_len]` prefix (ignoring any torn tail!).
+    pub(crate) fn open(start: &Path, alloc: Alloc<'a>) -> io::Result<BgitVfsDiskStore<'a>> {
+        let bgit_dir = locate_vfs_bgit_dir(start).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no Virtual-First .bgit VFS database found at {} (run `bgit vfs init` or `bgit vfs import`)",
+                    start.display()
+                ),
+            )
+        })?;
+
+        let ws_path = bgit_dir.join("vfs.bgws");
+        let ws_bytes = fs::read(&ws_path).map_err(fs_err(FsOp::ReadStateFile, &ws_path))?;
+        let superblock = WorkspaceSuperblock::decode(&ws_bytes, alloc).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("vfs.bgws corrupt: {e}"))
+        })?;
+
+        let obj_dir = bgit_dir.join("objects");
+        let mut slabs: Vec<(u16, Mapping)> = Vec::new();
+        if obj_dir.is_dir() {
+            let mut slab_files: Vec<(u16, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&obj_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if let Some(stem) = name_str.strip_prefix("slab-").and_then(|s| s.strip_suffix(".bgob"))
+                    && let Ok(id) = stem.parse::<u16>()
+                {
+                    slab_files.push((id, entry.path()));
+                }
+            }
+            slab_files.sort_by_key(|(id, _)| *id);
+            for (id, path) in slab_files {
+                let mapped = map_readonly(&path)?;
+                let _ = SlabV2Reader::parse(mapped.bytes())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?;
+                slabs.push((id, mapped));
+            }
+        }
+
+        let idx_path = obj_dir.join("index.bgix");
+        let index = if idx_path.is_file() {
+            let mapped = map_readonly(&idx_path)?;
+            let proof = DualIndex::parse_header_fast(mapped.bytes(), 4_000_000)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index.bgix: {e}")))?
+                .proof();
+            Some((mapped, proof))
+        } else {
+            None
+        };
+
+        let wal_path = obj_dir.join("wal.bgwl");
+        let raw_wal = fs::read(&wal_path).map_err(fs_err(FsOp::ReadStateFile, &wal_path))?;
+        let wal_reader = WalReader::parse(&raw_wal, superblock.wal_valid_len).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl recovery failed: {e}"))
+        })?;
+        let mut wal_entries = OwnVec::new_in(alloc);
+        wal_reader.scan_records(&mut wal_entries).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("wal.bgwl CRC/record error: {e}"))
+        })?;
+
+        let mut wal_buf = OwnVec::with_capacity_in(wal_reader.committed_bytes().len(), alloc);
+        wal_buf.extend_from_slice(wal_reader.committed_bytes());
+        let mut wal_by_b3 = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc,
+            capacity: Some(wal_entries.len().max(16)),
+        });
+        let mut wal_by_sha1 = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc,
+            capacity: Some(wal_entries.len().max(16)),
+        });
+        let wal_record_count = wal_entries.len() as u32;
+        for e in wal_entries {
+            wal_by_b3.insert(e.id.b3, e);
+            wal_by_sha1.insert(e.id.sha1, e.id.b3);
+        }
+
+        let mut refs_store = MemStore::new(alloc);
+        let rt_path = bgit_dir.join("refs.bgref");
+        if rt_path.is_file() {
+            let rt_bytes = fs::read(&rt_path)?;
+            let decoded = decode_reftable(&rt_bytes, 1_000_000, alloc)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("refs.bgref: {e}")))?;
+            if let Some(h) = decoded.head {
+                refs_store
+                    .write_head(&h)
+                    .map_err(|e| io::Error::other(format!("{e}")))?;
+            }
+            for r in decoded.refs {
+                refs_store
+                    .set_ref(r.name.as_str(), r.target)
+                    .map_err(|e| io::Error::other(format!("{e}")))?;
+            }
+        }
+
+        Ok(BgitVfsDiskStore {
+            bgit_dir,
+            alloc,
+            slabs,
+            index,
+            wal_buf,
+            wal_by_b3,
+            wal_by_sha1,
+            wal_record_count,
+            wal_dirty: raw_wal.len() as u64 != superblock.wal_valid_len,
+            superblock,
+            refs_store,
+            refs_dirty: false,
+            compression: SlabCompression::AutoZstd,
+        })
+    }
+
+    #[inline]
+    fn verified_dual_index(&self) -> Option<DualIndex<'_>> {
+        let (m, proof) = self.index.as_ref()?;
+        DualIndex::from_verified(m.bytes(), *proof).ok()
+    }
+
+    fn find_v2_slab_bytes(&self, slab_id: u16) -> Option<&[u8]> {
+        self.slabs.iter().find(|(id, _)| *id == slab_id).map(|(_, m)| m.bytes())
+    }
+
+    /// Strict crash-safe durability protocol:
+    /// 1. Write & `sync_all` `objects/wal.bgwl` BEFORE flipping `vfs.bgws`.
+    /// 2. Atomically persist `vfs.bgws` (`temp + sync_all + rename`).
+    /// 3. Atomically persist `refs.bgref` if refs changed.
+    /// 4. Auto-compact WAL into `BGOB` v2 + `BGIX` v2 if WAL exceeds its bounded cap.
+    pub(crate) fn sync_and_commit_superblock(&mut self) -> io::Result<()> {
+        if self.wal_dirty {
+            let wal_path = self.bgit_dir.join("objects").join("wal.bgwl");
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&wal_path)
+                .map_err(fs_err(FsOp::WriteStateFile, &wal_path))?;
+            f.write_all(self.wal_buf.as_slice())
+                .map_err(fs_err(FsOp::WriteStateFile, &wal_path))?;
+            f.sync_all().map_err(fs_err(FsOp::SyncTemp, &wal_path))?;
+            self.wal_dirty = false;
+        }
+
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        self.superblock.wal_valid_len = self.wal_buf.len() as u64;
+        let mut ws_enc = OwnVec::new_in(self.alloc);
+        self.superblock
+            .encode(&mut ws_enc)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        write_file_atomic(&self.bgit_dir.join("vfs.bgws"), ws_enc.as_slice())?;
+
+        if self.refs_dirty {
+            let head = self
+                .refs_store
+                .read_head(self.alloc)
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+            let mut refs = OwnVec::new_in(self.alloc);
+            self.refs_store
+                .list_refs("", self.alloc, &mut refs)
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+            let mut rt_out = OwnVec::new_in(self.alloc);
+            encode_reftable(head.as_ref(), &refs, self.alloc, &mut rt_out)
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+            write_file_atomic(&self.bgit_dir.join("refs.bgref"), rt_out.as_slice())?;
+            self.refs_dirty = false;
+        }
+
+        if self.wal_buf.len() as u64 >= WAL_COMPACT_MAX_BYTES
+            || self.wal_record_count >= WAL_COMPACT_MAX_RECORDS
+        {
+            let _ = self.compact()?;
+        }
+        Ok(())
+    }
+
+    /// Compacts committed `objects/wal.bgwl` records into a new immutable `BGOB` v2 slab +
+    /// merged `BGIX` v2 dual-key index + fresh empty `wal.bgwl`, updating `vfs.bgws` atomically.
+    pub(crate) fn compact(&mut self) -> io::Result<(u32, u32)> {
+        if self.wal_record_count == 0 && !self.wal_dirty {
+            let total = self.verified_dual_index().map_or(0, |i| i.len());
+            return Ok((0, total));
+        }
+        let next_slab_id = self.slabs.last().map_or(0, |(id, _)| id.saturating_add(1));
+        let existing_idx = self.verified_dual_index();
+        let wal_reader = WalReader::parse(self.wal_buf.as_slice(), self.wal_buf.len() as u64)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
+        let compacted = compact_wal_to_slab_v2(existing_idx, wal_reader, next_slab_id, self.alloc)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+
+        let obj_dir = self.bgit_dir.join("objects");
+        if compacted.objects_compacted > 0 {
+            let slab_path = obj_dir.join(format!("slab-{next_slab_id:04}.bgob"));
+            write_file_atomic(&slab_path, compacted.slab_bytes.as_slice())?;
+            let mapped_slab = map_readonly(&slab_path)?;
+            self.slabs.push((next_slab_id, mapped_slab));
+        }
+
+        let idx_path = obj_dir.join("index.bgix");
+        write_file_atomic(&idx_path, compacted.index_bytes.as_slice())?;
+        let mapped_idx = map_readonly(&idx_path)?;
+        let proof = DualIndex::parse_header_fast(mapped_idx.bytes(), 4_000_000)
+            .map_err(|e| io::Error::other(format!("{e}")))?
+            .proof();
+        self.index = Some((mapped_idx, proof));
+
+        write_file_atomic(&obj_dir.join("wal.bgwl"), compacted.fresh_wal_bytes.as_slice())?;
+        self.wal_buf = compacted.fresh_wal_bytes;
+        self.wal_by_b3.clear();
+        self.wal_by_sha1.clear();
+        self.wal_record_count = 0;
+        self.wal_dirty = false;
+
+        self.superblock.wal_valid_len = WAL_HEADER_LEN as u64;
+        self.superblock.generation = self.superblock.generation.saturating_add(1);
+        let mut ws_enc = OwnVec::new_in(self.alloc);
+        self.superblock
+            .encode(&mut ws_enc)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        write_file_atomic(&self.bgit_dir.join("vfs.bgws"), ws_enc.as_slice())?;
+
+        Ok((compacted.objects_compacted, compacted.total_indexed))
+    }
+
+    /// Updates a direct ref (e.g. `refs/heads/main`) and optionally `HEAD` in the VFS reftable.
+    pub(crate) fn set_branch_ref(&mut self, full_ref: &str, commit_sha1: Oid, set_head: bool) -> io::Result<()> {
+        self.refs_store
+            .set_ref(full_ref, RefTarget::Direct(commit_sha1))
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        if set_head {
+            self.refs_store
+                .write_head(&RefTarget::Symbolic(OwnString::from_str_in(full_ref, self.alloc)))
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+        }
+        self.refs_dirty = true;
+        Ok(())
+    }
+
+    pub(crate) fn resolve_ref_sha1(&self, name: &str) -> io::Result<Option<Oid>> {
+        self.refs_store
+            .resolve_ref(name)
+            .map_err(|e| io::Error::other(format!("{e}")))
+    }
+
+    pub(crate) fn list_refs(&self, prefix: &str) -> io::Result<AVec<'a, RefEntry<'a>>> {
+        let mut out = OwnVec::new_in(self.alloc);
+        self.refs_store
+            .list_refs(prefix, self.alloc, &mut out)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        Ok(out)
+    }
+
+    pub(crate) fn tx_superblock_path(&self) -> PathBuf {
+        self.bgit_dir.join("workspaces").join("tx.bgws")
+    }
+
+    pub(crate) fn read_tx_superblock(&self) -> io::Result<Option<WorkspaceSuperblock<'a>>> {
+        let p = self.tx_superblock_path();
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&p).map_err(fs_err(FsOp::ReadStateFile, &p))?;
+        let ws = WorkspaceSuperblock::decode(&bytes, self.alloc).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("tx.bgws corrupt: {e}"))
+        })?;
+        Ok(Some(ws))
+    }
+
+    /// Syncs WAL first and atomically writes `workspaces/tx.bgws` (leaving main `vfs.bgws` untouched!).
+    pub(crate) fn save_tx_superblock(&mut self, tx_ws: &mut WorkspaceSuperblock<'a>) -> io::Result<()> {
+        if self.wal_dirty {
+            let wal_path = self.bgit_dir.join("objects").join("wal.bgwl");
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&wal_path)
+                .map_err(fs_err(FsOp::WriteStateFile, &wal_path))?;
+            f.write_all(self.wal_buf.as_slice())
+                .map_err(fs_err(FsOp::WriteStateFile, &wal_path))?;
+            f.sync_all().map_err(fs_err(FsOp::SyncTemp, &wal_path))?;
+            self.wal_dirty = false;
+        }
+        // Keep main superblock's wal_valid_len in sync so WAL objects written by the tx remain durable.
+        self.superblock.wal_valid_len = self.wal_buf.len() as u64;
+        let mut main_enc = OwnVec::new_in(self.alloc);
+        self.superblock
+            .encode(&mut main_enc)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        write_file_atomic(&self.bgit_dir.join("vfs.bgws"), main_enc.as_slice())?;
+
+        tx_ws.wal_valid_len = self.wal_buf.len() as u64;
+        let mut tx_enc = OwnVec::new_in(self.alloc);
+        tx_ws
+            .encode(&mut tx_enc)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        write_file_atomic(&self.tx_superblock_path(), tx_enc.as_slice())?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_tx_superblock(&self) -> io::Result<()> {
+        remove_file_if_present(&self.tx_superblock_path(), FsOp::RemoveFile)
+    }
+
+    /// 2-pass streaming Git PACK v2/v3 ingest directly into this dual-hash VFS store.
+    pub(crate) fn import_pack_bytes(&mut self, pack: &[u8]) -> io::Result<DualUnpackStats> {
+        let local_limits = PackLimits {
+            most_objects: 16_000_000,
+            most_object: 1 << 30,
+            most_total: 64 << 30,
+            most_depth: 4096,
+            most_cache: 128 << 20,
+        };
+        unpack_pack_into_dual_store(pack, self, local_limits, self.alloc)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))
+    }
+
+    /// Zero-rehash Git PACK v2 export directly from this dual-hash VFS store.
+    pub(crate) fn export_pack_bytes(&self, oids: &[Oid]) -> io::Result<Vec<u8>> {
+        let mut out = OwnVec::new_in(self.alloc);
+        let _ = export_pack_from_dual_store(self, oids, PackWriteOpts::FAST, self.alloc, &mut out)
+            .map_err(|e| io::Error::other(format!("{e}")))?;
+        Ok(out.as_slice().to_vec())
+    }
+}
+
+impl<'a> DualObjectStore<'a> for BgitVfsDiskStore<'a> {
+    fn has_b3(&self, id: &B3Id) -> bool {
+        self.wal_by_b3.contains_key(id)
+            || self.verified_dual_index().is_some_and(|idx| idx.lookup_b3(id).is_some())
+    }
+
+    fn has_sha1(&self, oid: &Oid) -> bool {
+        self.wal_by_sha1.contains_key(oid)
+            || self.verified_dual_index().is_some_and(|idx| idx.lookup_sha1(oid).is_some())
+    }
+
+    fn b3_to_sha1(&self, id: &B3Id) -> Option<Oid> {
+        if let Some(e) = self.wal_by_b3.get(id) {
+            return Some(e.id.sha1);
+        }
+        self.verified_dual_index()
+            .and_then(|idx| idx.lookup_b3(id))
+            .map(|r| r.id.sha1)
+    }
+
+    fn sha1_to_b3(&self, oid: &Oid) -> Option<B3Id> {
+        if let Some(&b3) = self.wal_by_sha1.get(oid) {
+            return Some(b3);
+        }
+        self.verified_dual_index()
+            .and_then(|idx| idx.lookup_sha1(oid))
+            .map(|r| r.id.b3)
+    }
+
+    fn read_b3<'s>(
+        &'s self,
+        id: &B3Id,
+        out: &mut AVec<'a, u8>,
+    ) -> Result<Option<(ObjectKind, SlabPayload<'s>)>, GitError> {
+        if let Some(e) = self.wal_by_b3.get(id) {
+            let wal = WalReader::parse(self.wal_buf.as_slice(), self.wal_buf.len() as u64)?;
+            let rec = wal.read_at(e.offset, 512 << 20, self.alloc, out)?;
+            return Ok(Some((rec.kind, rec.payload)));
+        }
+        if let Some(row) = self.verified_dual_index().and_then(|idx| idx.lookup_b3(id)) {
+            let Some(slab_bytes) = self.find_v2_slab_bytes(row.slab_id) else {
+                return Err(GitError {
+                    file: GitFile::Slab,
+                    at: row.offset,
+                    kind: ErrorKind::Missing,
+                });
+            };
+            let reader = SlabV2Reader::parse(slab_bytes)?;
+            let rec = reader.read_at(row.offset, 512 << 20, self.alloc, out)?;
+            return Ok(Some((rec.kind, rec.payload)));
+        }
+        Ok(None)
+    }
+
+    fn blob_len_b3(&self, id: &B3Id) -> Option<u64> {
+        if let Some(e) = self.wal_by_b3.get(id) {
+            return Some(u64::from(e.raw_len));
+        }
+        self.verified_dual_index()
+            .and_then(|idx| idx.lookup_b3(id))
+            .map(|r| u64::from(r.raw_len))
+    }
+
+    fn write_raw_dual(
+        &mut self,
+        id: DualId,
+        kind: ObjectKind,
+        canonical_body: &[u8],
+    ) -> Result<(), GitError> {
+        if self.has_b3(&id.b3) {
+            return Ok(());
+        }
+        let rec = append_wal_record(
+            id,
+            kind,
+            canonical_body,
+            self.compression,
+            self.alloc,
+            &mut self.wal_buf,
+        )?;
+        let entry = WalEntry {
+            id,
+            kind,
+            offset: rec.offset,
+            raw_len: rec.raw_len,
+            record_len: rec.padded_len,
+        };
+        self.wal_by_b3.insert(id.b3, entry);
+        self.wal_by_sha1.insert(id.sha1, id.b3);
+        self.wal_record_count = self.wal_record_count.saturating_add(1);
+        self.wal_dirty = true;
+        Ok(())
+    }
+
+    fn list_dual_ids(&self, out: &mut AVec<'a, DualId>) -> Result<(), GitError> {
+        if let Some(idx) = self.verified_dual_index() {
+            for i in 0..idx.len() {
+                out.push(idx.row(i).id);
+            }
+        }
+        for e in self.wal_by_b3.values() {
+            out.push(e.id);
+        }
+        out.sort_unstable();
+        let mut w = 0usize;
+        for r in 0..out.len() {
+            if w == 0 || out[r] != out[w - 1] {
+                out[w] = out[r];
+                w += 1;
+            }
+        }
+        out.truncate(w);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

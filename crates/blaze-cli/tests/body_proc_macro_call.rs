@@ -115,7 +115,7 @@ fn a_body_call_of_a_fn_like_proc_macro_goes_to_the_runner() {
     assert!(!said.contains(NO_DEFINITION), "the body call was looked up as a source definition (NoDefinition):\n{said}");
     assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed to expand in body position:\n{said}");
     assert!(!said.contains("error[types]"), "type checking failed after expanding `mac::same!(1 + 2)`:\n{said}");
-    let modules_dir = user_home.join(".blaze/v2/proc-macro/modules");
+    let modules_dir = user_home.join(blaze_paths::home::PROC_MACRO).join("modules");
     let published: Vec<_> = std::fs::read_dir(&modules_dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", modules_dir.display()))
         .filter_map(Result::ok)

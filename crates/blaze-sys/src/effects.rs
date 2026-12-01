@@ -416,7 +416,7 @@ pub const fn denied_linux_syscalls_with(
 ) -> DeniedSyscalls {
     let eff = apply_plant(allowed, plant);
     let mut nrs = [0u32; MAX_CLASSIFIED_SYSCALLS];
-    let mut len = 0;
+    let mut len: usize = 0;
     {
         let mut rest = LINUX_SYSCALL_TABLE;
         let mut dst = nrs.as_mut_slice();
@@ -424,7 +424,7 @@ pub const fn denied_linux_syscalls_with(
             if !spec.domain.is_subset_of(eff) {
                 if let Some((slot, next_dst)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
                     *slot = spec.nr(arch);
-                    len += 1;
+                    len = len.wrapping_add(1);
                     dst = next_dst;
                 }
             }
@@ -598,7 +598,7 @@ pub const fn compile_seccomp_bpf_with(
 ) -> BpfProgram {
     let denied = denied_linux_syscalls_with(allowed, arch, plant);
     let mut insns = [BpfInsn { code: 0, jt: 0, jf: 0, k: 0 }; MAX_BPF_INSNS];
-    let mut len = 0;
+    let mut len: usize = 0;
 
     {
         let mut dst = insns.as_mut_slice();
@@ -606,38 +606,38 @@ pub const fn compile_seccomp_bpf_with(
         // 1. Validate `seccomp_data.arch` (offset 4); kill on architecture mismatch.
         if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
             *slot = BpfInsn { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_ARCH_OFFSET };
-            len += 1;
+            len = len.wrapping_add(1);
             dst = next;
         }
         if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
             *slot = BpfInsn { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: audit_arch(arch) };
-            len += 1;
+            len = len.wrapping_add(1);
             dst = next;
         }
         if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
             *slot = BpfInsn { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS };
-            len += 1;
+            len = len.wrapping_add(1);
             dst = next;
         }
 
         // 2. Load `seccomp_data.nr` (offset 0).
         if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
             *slot = BpfInsn { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_NR_OFFSET };
-            len += 1;
+            len = len.wrapping_add(1);
             dst = next;
         }
 
         // 3. Reject every denied syscall number with `SECCOMP_RET_ERRNO | EPERM`.
-        let mut i = 0;
+        let mut i: usize = 0;
         let mut denied_rest = denied.nrs.as_slice();
-        while i < denied.len && len + 2 < MAX_BPF_INSNS {
+        while i < denied.len && len.saturating_add(2) < MAX_BPF_INSNS {
             let Some((&nr, tail)) = denied_rest.split_first() else {
                 break;
             };
             denied_rest = tail;
             if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
                 *slot = BpfInsn { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: nr };
-                len += 1;
+                len = len.wrapping_add(1);
                 dst = next;
             }
             if let Some((slot, next)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
@@ -647,20 +647,34 @@ pub const fn compile_seccomp_bpf_with(
                     jf: 0,
                     k: SECCOMP_RET_ERRNO | SECCOMP_EPERM,
                 };
-                len += 1;
+                len = len.wrapping_add(1);
                 dst = next;
             }
-            i += 1;
+            i = i.wrapping_add(1);
         }
 
         // 4. Default allow.
         if let Some((slot, _)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
             *slot = BpfInsn { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
-            len += 1;
+            len = len.wrapping_add(1);
         }
     }
 
     BpfProgram { insns, len }
+}
+
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn insn_at(mut insns: &[BpfInsn], mut index: usize) -> Option<BpfInsn> {
+    while let Some((&head, tail)) = insns.split_first() {
+        if index == 0 {
+            return Some(head);
+        }
+        index = index.wrapping_sub(1);
+        insns = tail;
+    }
+    None
 }
 
 #[inline]
@@ -706,11 +720,10 @@ pub const fn eval_seccomp_bpf(prog: &BpfProgram, arch_word: u32, nr: u32) -> Bpf
         if pc >= len {
             return BpfVerdict::InvalidProgram;
         }
-        let (_, tail) = prog.insns.split_at(pc);
-        let Some((&insn, _)) = tail.split_first() else {
+        let Some(insn) = insn_at(&prog.insns, pc) else {
             return BpfVerdict::InvalidProgram;
         };
-        steps += 1;
+        steps = steps.wrapping_add(1);
 
         match insn.code {
             BPF_LD_W_ABS => {
@@ -719,7 +732,7 @@ pub const fn eval_seccomp_bpf(prog: &BpfProgram, arch_word: u32, nr: u32) -> Bpf
                     SECCOMP_DATA_ARCH_OFFSET => acc = arch_word,
                     _ => return BpfVerdict::InvalidProgram,
                 }
-                pc += 1;
+                pc = pc.wrapping_add(1);
             }
             BPF_JMP_JA => {
                 let Some(base) = pc.checked_add(1) else {

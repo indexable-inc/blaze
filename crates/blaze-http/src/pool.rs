@@ -43,7 +43,7 @@ impl<'a> Pool<'a> {
     /// The connection to `origin` idle the shortest, taken out.
     pub(crate) fn take(&mut self, origin: &Origin<'a>) -> Option<ConnId> {
         let at = self.idle.iter().rposition(|it| it.origin == *origin)?;
-        self.idle.remove(at).map(|it| it.conn)
+        self.idle.remove_shift(at).map(|it| it.conn)
     }
 
     /// Keeps `conn`, idle from `now`: the connection that goes for it (the one idle longest,

@@ -89,7 +89,7 @@ impl Streams {
     }
 
     /// Streams whose peer is `handler`: each send is answered by what it adds.
-    #[blaze::pure]
+    #[blaze::pure(trusted = "Arc::new allocates a fresh Arc for the handler and never mutates ambient state")]
     #[blaze::nonblocking]
     pub fn handler(
         handler: impl Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static,

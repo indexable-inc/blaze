@@ -249,7 +249,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     assert_eq!(stats.status, plain.status, "--stats: the status is the plain check's:\n{}", stats.all());
     assert_eq!(stats.closing(), plain.closing(), "--stats: the closing line is the plain check's:\n{}", stats.all());
     let line = stats.err.lines().find(|line| line.starts_with("blaze: ")).unwrap_or_else(|| panic!("--stats: no stats line on stderr:\n{}", stats.all()));
-    assert!(line.contains("task(s) entered") && line.contains("certificate stood") && line.ends_with(".blaze/v2/profile.txt"), "--stats: the line counts the check, whose certificate stood: {line}");
+    assert!(line.contains("task(s) entered") && line.contains("certificate stood") && line.ends_with(blaze_paths::checkout::PROFILE), "--stats: the line counts the check, whose certificate stood: {line}");
     assert!(line.starts_with("blaze: 0 of "), "--stats: nothing was entered over a standing certificate: {line}");
     assert!(!plain.err.lines().any(|line| line.starts_with("blaze: ")), "--stats CONTROL: the plain check printed a stats line:\n{}", plain.all());
 

@@ -35,7 +35,9 @@ const DOC: &str = r#"homes: one concept, one home (AGENTS.md rules 24 whole-port
                               the base has, and the rows whose new path the base already had are
                               no more than the base's rows
               homes-check     tools/homes.txt: one row a concept, sorted, its crate's directory
-                              holding a Cargo.toml; the list must exist
+                              holding a Cargo.toml; the list must exist; also refuses legacy v2
+                              path literals and scattered raw `.blaze/...` path literals in Rust
+                              code under crates/ and scripts/ outside crates/blaze-paths/src/lib.rs
     root      the checkout (".")
     base      the commit the change is against, or null (switches-check only)
 
@@ -722,6 +724,322 @@ fn home_problems(rows: &[Row], exists: &dyn Fn(&str) -> bool) -> Vec<NoCrate> {
     rows.iter().filter(|it| !exists(&it.fields[1])).map(|it| NoCrate { line: it.line, concept: it.fields[0].clone(), dir: it.fields[1].clone() }).collect()
 }
 
+/// The one canonical home of `.blaze/` checkout and home-shelf paths (`tools/homes.txt`, rule 30).
+const BLAZE_PATHS_HOME: &str = "crates/blaze-paths/src/lib.rs";
+/// Rule documentation database prose (`scripts/src/bin/rules.rs`).
+const RULES_BIN: &str = "scripts/src/bin/rules.rs";
+/// Maximum directory depth walked when scanning Rust sources under `crates/` and `scripts/` (rule 18).
+const MAX_SCAN_DEPTH: usize = 32;
+
+/// Canonical subpaths under `.blaze/` whose one home is `crates/blaze-paths` (`blaze_paths`).
+const CANONICAL_BLAZE_SUBPATHS: &[&str] = &[
+    blaze_paths::checkout::names::AT,
+    blaze_paths::checkout::names::ANSWER,
+    blaze_paths::checkout::names::FSEVENTS,
+    blaze_paths::checkout::names::LAST,
+    blaze_paths::checkout::names::LEAVES,
+    blaze_paths::checkout::names::PACKS,
+    blaze_paths::checkout::names::PROFILE,
+    blaze_paths::checkout::names::RECORDS,
+    blaze_paths::checkout::names::START,
+    blaze_paths::home::names::BINS,
+    blaze_paths::home::names::BUILD_SCRIPT,
+    blaze_paths::home::names::C_CACHE,
+    blaze_paths::home::names::JOURNAL,
+    blaze_paths::home::names::NATIVE_SYSROOT,
+    blaze_paths::home::names::NATIVE_WORK,
+    blaze_paths::home::names::PROC_MACRO,
+    blaze_paths::home::names::REMOTE_CHECKOUTS,
+    blaze_paths::home::names::RUN,
+    blaze_paths::home::names::SDK_ANSWERS,
+    blaze_paths::home::names::SOURCES,
+    blaze_paths::home::names::STORE,
+    blaze_paths::home::names::TOOLCHAIN,
+];
+
+/// Placeholders preceding `.blaze/...` in help/usage prose (not runtime path literals).
+const PROSE_PREFIXES: &[&str] = &[
+    "<home>/",
+    "<HOME>/",
+    "<cwd>/",
+    "<checkout>/",
+    "<root>/",
+    "$HOME/",
+    "$BLAZE_HOME/",
+    "<the command's home>/",
+];
+
+/// A forbidden raw `.blaze/` path literal found in a Rust string literal under `crates/` or `scripts/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathLiteralProblem {
+    /// A legacy `/v2` path literal under `.blaze/` (removed in whole-port to `.blaze`).
+    LegacyV2 { file: String, line: usize },
+    /// A raw `.blaze/<canonical>` path literal outside `crates/blaze-paths/src/lib.rs`.
+    Scattered { file: String, line: usize, segment: String },
+}
+
+impl fmt::Display for PathLiteralProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PathLiteralProblem::LegacyV2 { file, line } => write!(
+                f,
+                "{file}:{line}: legacy `{}/v2` path literal in Rust source; remove `/v2` and import from `blaze_paths` ({BLAZE_PATHS_HOME}, {RULE})",
+                blaze_paths::ROOT,
+            ),
+            PathLiteralProblem::Scattered { file, line, segment } => write!(
+                f,
+                "{file}:{line}: raw `{}/{segment}` path literal outside `{BLAZE_PATHS_HOME}`; import from `blaze_paths` (AGENTS.md rules 30 and 73)",
+                blaze_paths::ROOT,
+            ),
+        }
+    }
+}
+
+/// Visits every Rust string literal `(start_line_1_based, raw_content)` in `text`, skipping
+/// line comments (`//`, `///`, `//!`), nested block comments (`/* ... */`), char literals
+/// (`'"'`, `'\\'`, ...), and lifetimes (`'a`).
+fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Line comment (`//`, `///`, `//!`).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment (`/* ... /* ... */ ... */`).
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Character literal vs lifetime: skip char literals so `'"'` and `'\''` never open a string.
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                // Skip both `\` and the escaped byte (`'\''`, `'\\'`, `'\"'`, `'\n'`, `'\x7f'`, `'\u{..}'`).
+                let mut j = i + 3;
+                while j < len && j < i + 16 && bytes[j] != b'\n' {
+                    if bytes[j] == b'\'' {
+                        i = j + 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                if i < j {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(rest) = text.get(i + 1..) {
+                let mut chars = rest.chars();
+                if let Some(ch) = chars.next() {
+                    if ch != '\'' && ch != '\n' && chars.next() == Some('\'') {
+                        i += 1 + ch.len_utf8() + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Raw string literal: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        let raw_r_pos = if b == b'r' {
+            Some(i)
+        } else if (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r') {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = r_pos + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    let hashes = j - (r_pos + 1);
+                    let start_line = line;
+                    let content_start = j + 1;
+                    i = content_start;
+                    let mut end = len;
+                    while i < len {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                            i += 1;
+                            continue;
+                        }
+                        if bytes[i] == b'"'
+                            && i + 1 + hashes <= len
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&h| h == b'#')
+                        {
+                            end = i;
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    visit(start_line, &text[content_start..end]);
+                    continue;
+                }
+            }
+        }
+        // Normal / byte / C string literal (`"..."`, `b"..."`, `c"..."`).
+        if b == b'"' {
+            let start_line = line;
+            let content_start = i + 1;
+            i = content_start;
+            let mut end = len;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        line += 1;
+                    }
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    end = i;
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            visit(start_line, &text[content_start..end]);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Scans one Rust source file `text` (at repo-relative path `rel_path`) for legacy v2 path
+/// literals and scattered raw canonical `.blaze/<subpath>` literals outside `crates/blaze-paths`.
+fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLiteralProblem> {
+    let root_slash = format!("{}/", blaze_paths::ROOT);
+    let mut out = Vec::new();
+    visit_rust_string_literals(text, |start_line, lit| {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lit[search_from..].find(&root_slash) {
+            let at = search_from + rel_idx;
+            search_from = at + root_slash.len();
+            if at > 0 {
+                let prev = lit.as_bytes()[at - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' {
+                    continue;
+                }
+            }
+            let after = &lit[at + root_slash.len()..];
+            let seg_end = after
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '/' | '"' | '\'' | '`' | ',' | ')' | '}' | ']' | ':' | ';' | '>' | ' ' | '\t' | '\n' | '\r'
+                    )
+                })
+                .unwrap_or(after.len());
+            let seg = &after[..seg_end];
+            let line = start_line + lit[..at].bytes().filter(|&b| b == b'\n').count();
+            if seg == "v2" {
+                out.push(PathLiteralProblem::LegacyV2 { file: rel_path.to_owned(), line });
+                continue;
+            }
+            if rel_path == BLAZE_PATHS_HOME || rel_path == RULES_BIN {
+                continue;
+            }
+            if !CANONICAL_BLAZE_SUBPATHS.contains(&seg) {
+                continue;
+            }
+            // Skip inline backtick code spans (e.g. `` `.blaze/profile.txt` `` in prose) and
+            // help/usage placeholder strings (`<home>/.blaze/...`, `$HOME/.blaze/...`).
+            let line_start = lit[..at].rfind('\n').map_or(0, |pos| pos + 1);
+            let before_on_line = &lit[line_start..at];
+            let in_backticks = before_on_line.bytes().filter(|&b| b == b'`').count() % 2 == 1;
+            let has_prose_prefix = PROSE_PREFIXES.iter().any(|prefix| before_on_line.ends_with(prefix));
+            if in_backticks || has_prose_prefix {
+                continue;
+            }
+            out.push(PathLiteralProblem::Scattered {
+                file: rel_path.to_owned(),
+                line,
+                segment: seg.to_owned(),
+            });
+        }
+    });
+    out
+}
+
+/// Walks `.rs` files under `crates/` and `scripts/` (up to [`MAX_SCAN_DEPTH`]) in sorted path order
+/// and reports every [`PathLiteralProblem`].
+fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadError> {
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    for top in ["scripts", "crates"] {
+        if root.join(top).is_dir() {
+            stack.push((top.to_owned(), 0));
+        }
+    }
+    let mut files: Vec<String> = Vec::new();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_SCAN_DEPTH {
+            continue;
+        }
+        let unreadable = |e: std::io::Error| ReadError::Unreadable { path: dir.clone(), why: e.to_string() };
+        let mut entries: Vec<(String, bool, bool)> = Vec::new();
+        for entry in std::fs::read_dir(root.join(&dir)).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), "target" | ".git") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let rel = format!("{dir}/{name}");
+            entries.push((rel, ft.is_dir(), ft.is_file() && name.ends_with(".rs")));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, is_dir, is_rs) in entries {
+            if is_dir {
+                stack.push((rel, depth + 1));
+            } else if is_rs {
+                files.push(rel);
+            }
+        }
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for rel in files {
+        let Some(text) = read_file(root, &rel)? else { continue };
+        out.extend(path_literal_problems_in_source(&rel, &text));
+    }
+    Ok(out)
+}
+
 fn homes(root: &Path) {
     let text = match read_file(root, HOMES) {
         Ok(Some(text)) => text,
@@ -732,7 +1050,9 @@ fn homes(root: &Path) {
     let exists = |dir: &str| root.join(dir).join("Cargo.toml").is_file();
     let mut said: Vec<String> = list_problems.iter().map(ToString::to_string).collect();
     said.extend(home_problems(&rows, &exists).iter().map(ToString::to_string));
-    report("homes", &said, &format!("{} concepts, each with one home", rows.len()));
+    let path_problems = path_literal_problems(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    said.extend(path_problems.iter().map(ToString::to_string));
+    report("homes", &said, &format!("{} concepts, each with one home; zero legacy v2 or scattered `.blaze/` literals", rows.len()));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -899,6 +1219,83 @@ fn selftest() {
     expect(matches!(list.as_slice(), [ListProblem::NotARow { line: 1, .. }]), &format!("a row with no item: {list:?}"));
 
     expect(join("crates/a", "../../vendor/v").as_deref() == Some("vendor/v") && join("crates", "../..").is_none(), "a path joined, one leaving the root");
+
+    // blaze_paths DRY gate: ignores comments/docstrings/char literals/prose/non-canonical fixtures,
+    // refuses legacy v2 literals everywhere, and refuses scattered canonical literals outside
+    // crates/blaze-paths/src/lib.rs.
+    let v2_seg = format!("{}/v2", blaze_paths::ROOT);
+    let profile_path = blaze_paths::checkout::PROFILE;
+    let toolchain_path = blaze_paths::home::TOOLCHAIN;
+    let clean_src = format!(
+        "//! doc comment mentioning `{v2_seg}/profile.txt` and \"{profile_path}\"\n\
+         /// another doc comment `{toolchain_path}`\n\
+         // line comment \"{v2_seg}/store\"\n\
+         /* nested /* \"{v2_seg}/at\" */ comment \"{profile_path}\" */\n\
+         const Q: char = '\"';\n\
+         const SQ: char = '\\'';\n\
+         const OK_IGNORE: &str = \"{}/.gitignore\";\n\
+         const OK_FIXTURE: &str = \"src/{}/kept.txt\";\n\
+         const OK_PROSE: &str = \"see `{profile_path}` or <home>/{toolchain_path}\";\n",
+        blaze_paths::ROOT,
+        blaze_paths::ROOT,
+    );
+    let clean_found = path_literal_problems_in_source("crates/a/src/lib.rs", &clean_src);
+    expect(clean_found.is_empty(), &format!("comments, char literals, and prose have zero false positives: {clean_found:?}"));
+
+    let bad_v2 = format!(
+        "const A: &str = \"{v2_seg}/store\";\n\
+         const B: &str = r#\"/h/{v2_seg}/toolchain\"#;\n\
+         const C: &[u8] = b\"{v2_seg}\";\n"
+    );
+    let v2_found = path_literal_problems_in_source("crates/a/src/lib.rs", &bad_v2);
+    expect(
+        v2_found
+            == [
+                PathLiteralProblem::LegacyV2 { file: "crates/a/src/lib.rs".to_owned(), line: 1 },
+                PathLiteralProblem::LegacyV2 { file: "crates/a/src/lib.rs".to_owned(), line: 2 },
+                PathLiteralProblem::LegacyV2 { file: "crates/a/src/lib.rs".to_owned(), line: 3 },
+            ],
+        &format!("legacy v2 literals refused across normal, raw, and byte strings: {v2_found:?}"),
+    );
+
+    let scattered = format!(
+        "const P: &str = \"{profile_path}\";\n\
+         fn f(home: &str) -> String {{ format!(\"{{home}}/{toolchain_path}\") }}\n"
+    );
+    let scattered_found = path_literal_problems_in_source("crates/a/src/lib.rs", &scattered);
+    expect(
+        scattered_found
+            == [
+                PathLiteralProblem::Scattered {
+                    file: "crates/a/src/lib.rs".to_owned(),
+                    line: 1,
+                    segment: blaze_paths::checkout::names::PROFILE.to_owned(),
+                },
+                PathLiteralProblem::Scattered {
+                    file: "crates/a/src/lib.rs".to_owned(),
+                    line: 2,
+                    segment: blaze_paths::home::names::TOOLCHAIN.to_owned(),
+                },
+            ],
+        &format!("scattered canonical `.blaze/` literals refused: {scattered_found:?}"),
+    );
+    expect(
+        path_literal_problems_in_source(BLAZE_PATHS_HOME, &scattered).is_empty(),
+        "crates/blaze-paths/src/lib.rs is allowed to define canonical paths",
+    );
+    expect(
+        path_literal_problems_in_source(BLAZE_PATHS_HOME, &bad_v2).len() == 3,
+        "legacy v2 is still refused even in crates/blaze-paths/src/lib.rs",
+    );
+    put("crates/a/src/bad.rs", &scattered);
+    let walked = path_literal_problems(tmp.path()).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    let want_walked = PathLiteralProblem::Scattered {
+        file: "crates/a/src/bad.rs".to_owned(),
+        line: 1,
+        segment: blaze_paths::checkout::names::PROFILE.to_owned(),
+    };
+    expect(walked.len() == 2 && walked[0] == want_walked, &format!("tree walk catches violations: {walked:?}"));
+
     println!("{SCRIPT} selftest: ok");
 }
 

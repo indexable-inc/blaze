@@ -1383,13 +1383,13 @@ impl<K, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     /// The first entry, taken out.
-    pub fn pop_first(&mut self) -> Option<(K, V)> {
+    pub fn pop_first(#[blaze::consumes] &mut self) -> Option<(K, V)> {
         let gap = self.root_ref()?.first_gap();
         Some(self.remove_at(At { node: gap.leaf, height: 0, idx: 0 }))
     }
 
     /// The last entry, taken out.
-    pub fn pop_last(&mut self) -> Option<(K, V)> {
+    pub fn pop_last(#[blaze::consumes] &mut self) -> Option<(K, V)> {
         let gap = self.root_ref()?.last_gap();
         Some(self.remove_at(At { node: gap.leaf, height: 0, idx: gap.idx - 1 }))
     }
@@ -1691,7 +1691,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
     }
 
     /// The entry for `key`, there or not.
-    pub fn entry(&mut self, key: K) -> Entry<'_, K, V, A> {
+    pub fn entry(#[blaze::consumes] &mut self, key: K) -> Entry<'_, K, V, A> {
         let Some(root) = self.root_ref() else {
             return Entry::Vacant(VacantEntry { key, gap: None, map: self });
         };
@@ -1703,7 +1703,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// Puts `value` under `key`, giving back the value it replaced (the key already there is
     /// kept); or, when a node could not be had, the pair, with the map as it was.
-    pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>> {
+    pub fn try_insert(#[blaze::consumes] &mut self, key: K, #[blaze::consumes] value: V) -> Result<Option<V>, Refused<(K, V)>> {
         match self.entry(key) {
             Entry::Occupied(mut there) => Ok(Some(there.insert(value))),
             Entry::Vacant(free) => free.try_insert(value).map(|_| None),
@@ -1712,21 +1712,21 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// [`BTreeMap::try_insert`], panicking with the [`AllocFailure`].
     #[track_caller]
-    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(#[blaze::consumes] &mut self, key: K, #[blaze::consumes] value: V) -> Option<V> {
         match self.try_insert(key, value) {
             Ok(old) => old,
             Err(refused) => fail(refused.why),
         }
     }
 
-    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    pub fn remove<Q: Ord + ?Sized>(#[blaze::consumes] &mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
     {
         self.remove_entry(key).map(|(_, value)| value)
     }
 
-    pub fn remove_entry<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
+    pub fn remove_entry<Q: Ord + ?Sized>(#[blaze::consumes] &mut self, key: &Q) -> Option<(K, V)>
     where
         K: Borrow<Q>,
     {
@@ -2205,7 +2205,7 @@ impl<'a, K: Ord, V, A: Allocator> VacantEntry<'a, K, V, A> {
 
     /// Puts `value` in under the key: a borrow of it, or the pair back when a node could not be
     /// had, with the map as it was.
-    pub fn try_insert(self, value: V) -> Result<&'a mut V, Refused<(K, V)>> {
+    pub fn try_insert(#[blaze::consumes] self, #[blaze::consumes] value: V) -> Result<&'a mut V, Refused<(K, V)>> {
         let VacantEntry { key, gap, map } = self;
         let (node, idx) = match gap {
             None => map.try_insert_first(key, value)?,
@@ -2216,7 +2216,7 @@ impl<'a, K: Ord, V, A: Allocator> VacantEntry<'a, K, V, A> {
 
     /// [`VacantEntry::try_insert`], panicking with the [`AllocFailure`].
     #[track_caller]
-    pub fn insert(self, value: V) -> &'a mut V {
+    pub fn insert(#[blaze::consumes] self, #[blaze::consumes] value: V) -> &'a mut V {
         match self.try_insert(value) {
             Ok(value) => value,
             Err(refused) => fail(refused.why),

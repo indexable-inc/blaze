@@ -167,7 +167,7 @@ pub(crate) const LIMIT_KINDS: u64 = 16;
 pub(crate) fn limit_of_kind(kind: u64, smallest: u128, shipped: u128) -> Option<u128> {
     match kind {
         0..=6 => Some(smallest),
-        7..=10 => Some((smallest + 1).min(shipped)),
+        7..=10 => Some(smallest.saturating_add(1).min(shipped)),
         11..=12 => Some(smallest.saturating_add(2).min(shipped)),
         13 => None,
         _ => Some(shipped),

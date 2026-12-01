@@ -161,7 +161,7 @@ pub(crate) fn run(
     mode: Mode,
 ) -> Result<Status, CliError> {
     let target = match mode {
-        Mode::Dry => args.get(2).filter(|word| !word.starts_with("--")).ok_or(CliError::Usage("blaze engine-dry <file>: a source file's path in the checkout, as its crate names it"))?,
+        Mode::Dry => args.get(2).filter(|word| !word.starts_with("--")).ok_or_else(|| CliError::Usage("blaze engine-dry <file>: a source file's path in the checkout, as its crate names it"))?,
         Mode::Keys => "",
     };
     let flags = crate::flags(args)?;

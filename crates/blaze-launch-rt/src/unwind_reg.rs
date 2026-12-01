@@ -194,14 +194,14 @@ pub fn insert<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, span: Span) -
     if spans.len() == spans.capacity() {
         return Err(RegError::Full { cap: spans.capacity() });
     }
-    spans.insert(at, span);
+    spans.insert_shift(at, span);
     Ok(())
 }
 
 /// Takes the span starting at `code_lo` out of `spans`.
 pub fn remove<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, code_lo: u64) -> Result<Span, RegError> {
     match spans.binary_search_by_key(&code_lo, |span| span.code_lo) {
-        Ok(at) => Ok(spans.remove(at)),
+        Ok(at) => Ok(spans.remove_shift(at)),
         Err(_) => Err(RegError::NotRegistered { code_lo }),
     }
 }

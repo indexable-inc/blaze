@@ -443,7 +443,16 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
         StoredBase::ScopedNarrow => return refuse(PhasesWhy::OtherCheckout),
     }
-    if !root.owed_tasks.is_empty() || !root.owed_cells.is_empty() {
+    // Leaf check tasks (`BodyCheck` / `Lint`) define no cells read by other tasks: an unrelated
+    // owed leaf task outside the edited files/entering closure does not block `Ready` (checked in
+    // `wake`), while any owed cell or non-leaf owed task (Units/Graph/Fetch/Script/Names/Heads)
+    // still refuses up front.
+    let blocking_owed = !root.owed_cells.is_empty()
+        || root
+            .owed_tasks
+            .keys()
+            .any(|name| !matches!(name.kind, blaze_drive::Kind::BodyCheck | blaze_drive::Kind::Lint));
+    if blocking_owed {
         return refuse(PhasesWhy::Owed { tasks: root.owed_tasks.len(), cells: root.owed_cells.len() });
     }
     let changed = facts.changed;
@@ -661,6 +670,18 @@ pub(crate) fn row_for<'a>(stored: &Stored<'a>, name: Name) -> Result<Option<blaz
 /// outline defines now, both sorted by cell. Appended to `into` sorted by cell id (one definer),
 /// so [`forward`] can binary-search them.
 pub(crate) fn moved_cells(file: Name, stored: impl Iterator<Item = (Cell, ContentId)>, today: &[(Cell, ContentId)], into: &mut SVec<'_, Moved>) {
+    moved_cells_masked(file, stored, today, &[], into);
+}
+
+/// Like [`moved_cells`], attaching an optional 128-bit Bloom wake mask from sorted `masks`
+/// (`(Cell, u128)`) to each moved cell whose diff is non-structural (Goldilocks 3-grain wake).
+pub(crate) fn moved_cells_masked(
+    file: Name,
+    stored: impl Iterator<Item = (Cell, ContentId)>,
+    today: &[(Cell, ContentId)],
+    masks: &[(Cell, u128)],
+    into: &mut SVec<'_, Moved>,
+) {
     let mut stored = stored.peekable();
     let mut today = today.iter().copied().peekable();
     loop {
@@ -685,7 +706,12 @@ pub(crate) fn moved_cells(file: Name, stored: impl Iterator<Item = (Cell, Conten
             }
         };
         if was != now {
-            into.push(Moved { id: CellId { of: file, cell }, was, now, mask: None });
+            let mask = if masks.is_empty() {
+                None
+            } else {
+                masks.binary_search_by_key(&cell, |&(c, _)| c).ok().map(|at| masks[at].1)
+            };
+            into.push(Moved { id: CellId { of: file, cell }, was, now, mask });
         }
     }
 }
@@ -894,6 +920,18 @@ pub(crate) fn wake<'a>(
     names.extend(entering.iter().map(|(name, _)| *name));
     names.sort_unstable();
     names.dedup();
+    if !stored.root.owed_tasks.is_empty()
+        && stored.root.owed_tasks.iter().any(|(&owed_name, planned)| {
+            files.iter().any(|&(file, _)| file == planned.file)
+                || names.binary_search(&owed_name).is_ok()
+        })
+    {
+        return Err(EngineCheckError::ReadyRefused(ReadyRefused::Root(PhasesWhy::Owed {
+            tasks: stored.root.owed_tasks.len(),
+            cells: stored.root.owed_cells.len(),
+        }))
+        .into());
+    }
     Ok((names, woke))
 }
 

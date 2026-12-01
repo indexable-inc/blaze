@@ -2036,6 +2036,42 @@ impl<'a> Walk<'a> {
         })
     }
 
+    /// Steps a `How::Waiting` row whose content key `key` was already verified for today's run
+    /// (e.g. a placed `TodayGroup` or boot-image overlay row, Rule 74 `verify-once`): reads ONLY
+    /// the entry's declared edges from `Walk::found(store, key)` and expands them into `self` with
+    /// **zero** key recomputation and **zero** `Make::verify` calls.
+    pub fn step_placed<E>(
+        &mut self,
+        row: usize,
+        key: CodeKey,
+        store: &dyn CodeStore,
+        form: &dyn Form,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<Stepped, WalkError<E>> {
+        match self.rows.how().get(row).copied() {
+            Some(How::Done(stepped)) => return Ok(stepped),
+            Some(How::Making) => {
+                let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+                return Err(WalkError::Making { tabled });
+            }
+            Some(How::Waiting) | None => {}
+        }
+        let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
+        let (under, bytes) = Walk::found(store, key)
+            .map_err(WalkError::Store)?
+            .ok_or(WalkError::Store(StoreError::Failed {
+                key,
+                what: "a placed row's verified content key has no entry in the store",
+            }))?;
+        scratch.declared.clear();
+        form.declared(bytes, &mut scratch.declared)
+            .map_err(|why| WalkError::Entry { tabled, found: true, why })?;
+        let stepped = Stepped::Found(under);
+        self.reach_declared(row, stepped, most, &scratch.declared)?;
+        Ok(stepped)
+    }
+
     /// Incremental [`Walk::begin`] accelerated by a [`WalkEdgeCache`]: when row `row` is keyed,
     /// its store pointer resolves to a content digest `under`, and `edge_cache` holds
     /// `(symbol, under.0.0)`, expands row `row`'s reachability frontier in `O(deg)` directly from
@@ -3607,7 +3643,7 @@ mod tests {
         vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
         vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
 
-        let log = ReadLog::new(ReadPlant::None);
+        let log = ReadLog::new(ReadPlant::None, alloc);
         log.ask_foreign_fn(ItemKey(0x99), Some("puts"));
         log.ask_foreign_static(ItemKey(0x88), None);
         let mut ground = PortableTys::new_in(alloc);

@@ -349,7 +349,7 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
                     if !live.is_empty() {
                         let idx = (tape.below(live.len() as u64, "complete_idx") as usize)
                             .min(live.len() - 1);
-                        let ticket = live.swap_remove(idx);
+                        let ticket = live.remove_swap(idx);
                         frame.complete_dma(ticket);
                     }
                 }

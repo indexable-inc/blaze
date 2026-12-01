@@ -65,6 +65,7 @@ pub mod append;
 pub mod arena;
 pub mod blocks;
 pub mod bound;
+pub mod chunk_bump;
 pub mod chunks;
 pub mod column;
 pub mod counted;
@@ -76,9 +77,6 @@ pub mod huge;
 pub mod lexical_region;
 mod os;
 pub mod pool;
-// A 32-bit offset of 8-byte units reaches 32 GiB: only where an address is 64 bits.
-#[cfg(target_pointer_width = "64")]
-pub mod program;
 pub mod racy;
 pub mod region;
 pub mod region_vec;
@@ -102,6 +100,7 @@ pub use append::AppendVec;
 pub use arena::{Arena, ArenaLocal};
 pub use blocks::Kept;
 pub use bound::{Child, ChildOpts, Lease, Share, SharedChild};
+pub use chunk_bump::ChunkBump;
 pub use column::{Block, Column};
 pub use error::{HugetlbStep, MemError, OsError, SettingText, SysCode};
 pub use frame::{Frame, Marker};
@@ -109,8 +108,6 @@ pub use root::SharedBump;
 pub use host::HostMemory;
 pub use handle::{Handle, Slab};
 pub use pool::{Cache, Pool, Pooled, Shared};
-#[cfg(target_pointer_width = "64")]
-pub use program::{ProgramArena, ProgramError, ProgramLifetime, Ref32};
 pub use region::Region;
 pub use region_vec::RegionVec;
 pub use revision::{Built, Revisions};

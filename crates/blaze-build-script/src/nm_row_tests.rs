@@ -14,7 +14,9 @@ use crate::toolchain::{SHELF_MEMBERS, clang_major, shelf_missing};
 use blaze_pins::CLANG_JSON as PIN;
 
 const MAC: &str = "aarch64-apple-darwin";
-const SHELF: &str = "/h/.blaze/v2/toolchain/clang/5d3179db";
+fn test_shelf() -> std::string::String {
+    std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN)
+}
 
 /// The shelf's member list holds `bin/llvm-nm` beside `bin/llvm-ar`, and its `bin/clang-<major>`
 /// agrees with the pin's `version`. Prints "shelf members: bin/llvm-nm beside bin/llvm-ar".
@@ -42,44 +44,48 @@ fn a_shelf_without_llvm_nm_is_refused_by_name() {
 
 /// The checked-in table's nm row: the shelf's `bin/llvm-nm`, named by `NM`, granted to
 /// tikv-jemalloc-sys alone, starting nothing under OUT_DIR; no row anywhere grants the machine's
-/// `/usr/bin/nm` shim. Prints "nm row: /h/.blaze/v2/toolchain/clang/5d3179db/bin/llvm-nm as NM
+/// `/usr/bin/nm` shim. Prints "nm row: /h/.blaze/toolchain/clang/5d3179db/bin/llvm-nm as NM
 /// for tikv-jemalloc-sys".
 #[test]
 fn the_nm_row_is_the_shelf_llvm_nm() {
     let alloc = blaze_own::testing::heap().alloc();
+    let shelf = test_shelf();
+    let want_nm = std::format!("{shelf}/bin/llvm-nm");
     let mac = host_tools(PIN, MAC, alloc).expect("the macOS row");
     let nm = *mac.iter().find(|t| t.name == "nm").expect("nm's row");
     assert_eq!((nm.place, nm.path, nm.env), (Place::Shelf, "bin/llvm-nm", Some("NM")));
     assert!(!nm.runs_out_dir);
     assert_eq!(nm.needed_by, "tikv-jemalloc-sys");
     assert_eq!(nm.run_paths().count(), 0);
-    let program = nm.program_in(SHELF, alloc);
-    assert_eq!(program.as_str(), "/h/.blaze/v2/toolchain/clang/5d3179db/bin/llvm-nm");
+    let program = nm.program_in(&shelf, alloc);
+    assert_eq!(program.as_str(), want_nm.as_str());
     for tool in mac.iter() {
-        for program in tool.programs_in(SHELF, alloc) {
+        for program in tool.programs_in(&shelf, alloc) {
             assert!(program.as_str() != "/usr/bin/nm" && !program.as_str().ends_with("/xcrun"), "{}: {}", tool.name, program.as_str());
         }
     }
     // Machine rows are named by `PATH`, as before, and keep their real paths.
     let sh = *mac.iter().find(|t| t.name == "sh").expect("sh's row");
     assert_eq!((sh.place, sh.env), (Place::Machine, None));
-    assert_eq!(sh.program_in(SHELF, alloc).as_str(), "/bin/sh");
+    assert_eq!(sh.program_in(&shelf, alloc).as_str(), "/bin/sh");
     println!("nm row: {} as NM for {}", program.as_str(), nm.needed_by);
 }
 
 /// The script's environment holds `NM=<shelf>/bin/llvm-nm` for tikv-jemalloc-sys (from the
 /// row's `env`), and nothing for sha3-asm; the shelf's folder is not put on `PATH` (a row named
-/// by a variable is found by it). Prints "script env: NM=/h/.blaze/v2/toolchain/clang/5d3179db/bin/llvm-nm".
+/// by a variable is found by it). Prints "script env: NM=/h/.blaze/toolchain/clang/5d3179db/bin/llvm-nm".
 #[test]
 fn the_script_env_has_nm_from_the_table() {
     let alloc = blaze_own::testing::heap().alloc();
+    let shelf = test_shelf();
+    let want_nm = std::format!("{shelf}/bin/llvm-nm");
     let mac = host_tools(PIN, MAC, alloc).expect("the macOS row");
     let jemalloc = granted(&mac, "tikv-jemalloc-sys", alloc);
-    let env = tool_env(&jemalloc, SHELF, alloc);
+    let env = tool_env(&jemalloc, &shelf, alloc);
     let pairs: std::vec::Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    assert_eq!(pairs, [("NM", "/h/.blaze/v2/toolchain/clang/5d3179db/bin/llvm-nm")]);
+    assert_eq!(pairs, [("NM", want_nm.as_str())]);
     let sha3 = granted(&mac, "sha3-asm", alloc);
-    assert_eq!(tool_env(&sha3, SHELF, alloc).len(), 0);
+    assert_eq!(tool_env(&sha3, &shelf, alloc).len(), 0);
     let folders = path_folders(&jemalloc, alloc);
     assert_eq!(&folders[..], ["/Applications/Xcode.app/Contents/Developer/usr/bin", "/bin", "/usr/bin"]);
     assert!(!folders.iter().any(|f| f.contains("toolchain") || *f == "bin"), "{:?}", &folders[..]);

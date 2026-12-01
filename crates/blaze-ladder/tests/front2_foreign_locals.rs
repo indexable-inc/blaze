@@ -1,5 +1,5 @@
 //! An `extern` block declared inside a body, through the real front end with the installed
-//! toolchain (`$HOME/.blaze/v2/toolchain`, as tests/front2_locals.rs): the fns and statics the
+//! toolchain (`$HOME/.blaze/toolchain`, as tests/front2_locals.rs): the fns and statics the
 //! block declares are names of the block it is written in, typed by their declarations.
 //!
 //! The Reference (the pinned nightly's copy, share/doc/rust/html/reference, read 2026-11-16):
@@ -104,7 +104,7 @@ const LIBRARY: &[(&str, &[&str])] = &[("core", &["panicking", "panic_fmt"])];
 #[test]
 fn an_extern_block_in_a_body_declares_its_fns_and_statics() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/exts/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

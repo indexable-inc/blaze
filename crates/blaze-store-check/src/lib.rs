@@ -64,8 +64,7 @@ pub struct Setting {
 /// The object form: `rate` required, `seed` optional, any other field refused.
 impl<A: core::alloc::Allocator + Clone> FromValue<A> for Setting {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Setting, ShapeError<A>> {
-        c.deny_unknown(&["rate", "seed"])?;
-        Ok(Setting { rate: c.req("rate")?, seed: c.opt("seed")?.unwrap_or(0) })
+        c.fields(|f| Ok(Setting { rate: f.take("rate")?, seed: f.take_opt("seed")?.unwrap_or(0) }))
     }
 }
 

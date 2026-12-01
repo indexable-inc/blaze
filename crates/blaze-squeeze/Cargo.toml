@@ -31,6 +31,7 @@ blaze-parquet.workspace = true
 blaze-file-items.workspace = true
 blaze-surface.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

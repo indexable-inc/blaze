@@ -606,6 +606,16 @@ impl Bodies for Callees<'_> {
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
         self.callee(from, reference).map(|(id, _)| Target::Func(id))
     }
+
+    fn body(&self, id: BodyId) -> Option<View<'_>> {
+        if id == PURE {
+            Some(self.pure)
+        } else if id == LOG {
+            Some(self.log)
+        } else {
+            None
+        }
+    }
 }
 
 /// The argument vectors a harness runs every [`pass_input`] on: zero, one, small counts, a
@@ -674,12 +684,23 @@ blaze_sim::points! {
         DynamicOffset,
         /// An `i128` value.
         Wide,
+        /// Non-entry blocks permuted out of RPO so dominating defs sit at higher block indices.
+        NonRpoLayout,
+        /// A narrow-integer (`i1`/`i8`/`i16`) bitwise or additive reduction in a diamond or loop.
+        NarrowBitwiseReduction,
+        /// A `switch` or compare chain on a narrow (`i1`/`i8`/`i16`) scrutinee.
+        NarrowSwitch,
+        /// A dense `switch` with 4 to 8 cases.
+        DenseSwitch8,
+        /// An indirect call (`func_addr` + `call_indirect`) to the pure callee.
+        IndirectCall,
     }
 }
 
-/// Integer types of the straight-line operations (`i1` comes from comparisons). `i64` twice:
-/// the loops' and the result's type, which most values should meet.
-const PASS_INTS: [Ty; 6] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I64, Ty::I128];
+/// Integer types of the straight-line operations (including `i1` so strength reduction, constant
+/// masking, and narrow bitwise folds are directly exercised). `i64` twice: the loops' and the
+/// result's type, which most values should meet.
+const PASS_INTS: [Ty; 7] = [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I64, Ty::I128];
 
 /// The alignment an access of `size` bytes into `mem` claims: its size, at most 8 (`alias` and
 /// the dynamic offsets are 8-aligned only).
@@ -800,7 +821,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             7 => u128::from(bits + 1),
             _ => self.tape.u128("constant") & mask,
         };
-        self.b.iconst(ty, value)
+        self.b.iconst(ty, value & mask)
     }
 
     /// A value of `ty` from the pool, or a new constant.
@@ -893,7 +914,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 let ty = self.int_ty("binary type");
                 let op = *self.tape.one_of(&PASS_BINARY, "binary");
                 let a = self.of(ty);
-                let mut b = self.of(ty);
+                let mut b = if self.tape.below(8, "self-operand") == 0 { a } else { self.of(ty) };
                 let divides = matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem);
                 if divides && self.tape.below(8, "a zero divisor may stay") != 7 {
                     let one = self.b.iconst(ty, 1);
@@ -943,7 +964,8 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.keep(v);
             }
             5 | 6 => {
-                let ty = self.int_ty("load type");
+                let raw_ty = self.int_ty("load type");
+                let ty = if raw_ty == Ty::I1 { Ty::I8 } else { raw_ty };
                 let size = ty.bits(64) / 8;
                 let (ptr, offset) = self.address(size);
                 let v = self.b.load(ty, Flags::NONE, ptr, offset, mem_align(size));
@@ -951,7 +973,8 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.mix(v);
             }
             7 | 8 => {
-                let ty = self.int_ty("store type");
+                let raw_ty = self.int_ty("store type");
+                let ty = if raw_ty == Ty::I1 { Ty::I8 } else { raw_ty };
                 let size = ty.bits(64) / 8;
                 let v = match self.tape.coin("store the running result") {
                     true if ty == Ty::I64 => self.acc,
@@ -1022,6 +1045,41 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         };
         let triangle = self.tape.coin("a triangle");
         self.tape.reach(if triangle { Shape::Triangle } else { Shape::Diamond });
+        if self.tape.below(3, "narrow bitwise reduction diamond") == 0 {
+            self.tape.reach(Shape::NarrowBitwiseReduction);
+            let rty = *self.tape.one_of(&[Ty::I1, Ty::I8, Ty::I16], "narrow reduction type");
+            let rop = *self.tape.one_of(&[Op::And, Op::Or, Op::Xor, Op::Add], "narrow reduction op");
+            let acc0_n = self.of(rty);
+            let then = self.b.create_block(BlockKind::Normal);
+            let join = self.b.create_block(BlockKind::Normal);
+            let mark = self.pool.len();
+            if triangle {
+                self.b.br(Flags::NONE, c, (then, &[]), (join, &[acc0_n]));
+                self.b.begin(then);
+                let rhs = self.of(rty);
+                let upd = self.b.binary(rop, Flags::NONE, acc0_n, rhs);
+                self.b.jump((join, &[upd]));
+                self.pool.truncate(mark);
+            } else {
+                let other = self.b.create_block(BlockKind::Normal);
+                self.b.br(Flags::NONE, c, (then, &[]), (other, &[]));
+                self.b.begin(then);
+                let rhs1 = self.of(rty);
+                let upd1 = self.b.binary(rop, Flags::NONE, acc0_n, rhs1);
+                self.b.jump((join, &[upd1]));
+                self.pool.truncate(mark);
+                self.b.begin(other);
+                let rhs2 = self.of(rty);
+                let upd2 = self.b.binary(rop, Flags::NONE, acc0_n, rhs2);
+                self.b.jump((join, &[upd2]));
+                self.pool.truncate(mark);
+            }
+            self.b.begin(join);
+            let joined = self.b.param(rty);
+            self.keep(joined);
+            self.mix(joined);
+            return;
+        }
         // One value made before the branch passed by every edge into the join: a parameter
         // that is a copy.
         let shared = match self.tape.below(4, "one value on every edge") {
@@ -1105,6 +1163,13 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         if carried {
             self.tape.reach(Shape::Carried);
         }
+        let narrow_carried = carried && self.tape.coin("narrow carried reduction");
+        let cty = if narrow_carried {
+            self.tape.reach(Shape::NarrowBitwiseReduction);
+            *self.tape.one_of(&[Ty::I1, Ty::I8, Ty::I16], "narrow carried type")
+        } else {
+            Ty::I64
+        };
         let header = self.b.create_block(BlockKind::Normal);
         let body = self.b.create_block(BlockKind::Normal);
         let exit = self.b.create_block(BlockKind::Normal);
@@ -1112,7 +1177,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         let join = self.b.create_block(BlockKind::Normal);
         let (mark, bounds_mark) = (self.pool.len(), self.bounds.len());
         let zero = self.b.iconst(Ty::I64, 0);
-        let c0 = self.of(Ty::I64);
+        let c0 = self.of(cty);
         match carried {
             true => self.b.jump((header, &[zero, self.acc, c0])),
             false => self.b.jump((header, &[zero, self.acc])),
@@ -1121,7 +1186,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         self.b.begin(header);
         let i = self.b.param(Ty::I64);
         let a = self.b.param(Ty::I64);
-        let c = carried.then(|| self.b.param(Ty::I64));
+        let c = carried.then(|| self.b.param(cty));
         self.keep(i);
         self.keep(a);
         let keep = self.b.icmp(IntCond::Ult, i, bound);
@@ -1142,7 +1207,12 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.tape.reach(Shape::InvariantCarried);
                 Some(c)
             }
-            Some(c) => Some(self.b.binary(Op::Xor, Flags::NONE, c, self.acc)),
+            Some(c) if cty == Ty::I64 => Some(self.b.binary(Op::Xor, Flags::NONE, c, self.acc)),
+            Some(c) => {
+                let rop = *self.tape.one_of(&[Op::And, Op::Or, Op::Xor, Op::Add], "narrow carried op");
+                let rhs = self.b.convert(Op::Trunc, Flags::NONE, cty, self.acc);
+                Some(self.b.binary(rop, Flags::NONE, c, rhs))
+            }
             None => None,
         };
         let one = self.b.iconst(Ty::I64, 1);
@@ -1199,7 +1269,8 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             1 => {
                 let mut r = self.b.binary(Op::Xor, Flags::NONE, a, i);
                 if let Some(c) = c {
-                    r = self.b.binary(Op::Add, Flags::NONE, r, c);
+                    let cw = self.widen(c);
+                    r = self.b.binary(Op::Add, Flags::NONE, r, cw);
                 }
                 self.b.jump((join, &[r]));
             }
@@ -1298,31 +1369,54 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         }
     }
 
-    /// Dispatch on `s & 3` into two to four arms and a default, joining in `join(acc)`: a
-    /// `switch`, or a chain of `br (s == k)` (what a `match` lowers to before a pass makes it
-    /// a switch, and what an interpreter's dispatch looks like).
+    /// Dispatch on `s` (`i1`, `i8`, `i16`, or `i64`) into two to eight arms and a default, joining
+    /// in `join(acc)` (or a narrow join param): a `switch`, or a chain of `br (s == k)` (what a
+    /// `match` lowers to before a pass makes it a switch, and what an interpreter's dispatch looks
+    /// like).
     fn dispatch(&mut self, depth: u32) {
-        let s0 = self.of(Ty::I64);
-        let three = self.b.iconst(Ty::I64, 3);
-        let s = self.b.binary(Op::And, Flags::NONE, s0, three);
-        let arms = self.tape.int_in(2usize..=4, "arms");
+        let narrow = self.tape.coin("narrow switch scrutinee");
+        let sty = if narrow {
+            self.tape.reach(Shape::NarrowSwitch);
+            *self.tape.one_of(&[Ty::I1, Ty::I8, Ty::I16], "narrow switch type")
+        } else {
+            Ty::I64
+        };
+        let s = if sty == Ty::I1 {
+            self.of(Ty::I1)
+        } else {
+            let s0 = self.of(sty);
+            let seven = self.b.iconst(sty, 7);
+            self.b.binary(Op::And, Flags::NONE, s0, seven)
+        };
+        let arms = if sty == Ty::I1 { 2 } else { self.tape.int_in(2usize..=8, "arms") };
         let chain = self.tape.coin("a compare chain");
         self.tape.reach(if chain { Shape::CompareChain } else { Shape::Switch });
-        let mut blocks: [Block; 4] = [Block(0); 4];
+        if !chain && arms >= 4 {
+            self.tape.reach(Shape::DenseSwitch8);
+        }
+        let mut blocks: [Block; 8] = [Block(0); 8];
         for slot in blocks.iter_mut().take(arms) {
             *slot = self.b.create_block(BlockKind::Normal);
         }
         let default = self.b.create_block(BlockKind::Normal);
         let join = self.b.create_block(BlockKind::Normal);
+        let narrow_join = narrow && self.tape.coin("narrow switch join");
+        let (jty, base_j) = if narrow_join {
+            let jt = *self.tape.one_of(&[Ty::I1, Ty::I8, Ty::I16], "narrow switch join type");
+            let bj = self.of(jt);
+            (jt, bj)
+        } else {
+            (Ty::I64, self.acc)
+        };
         let (mark, acc0) = (self.pool.len(), self.acc);
         match chain {
             false => {
-                let cases: [(u128, (Block, &[Value])); 4] = core::array::from_fn(|k| (k as u128, (blocks[k], &[][..])));
+                let cases: [(u128, (Block, &[Value])); 8] = core::array::from_fn(|k| (k as u128, (blocks[k], &[][..])));
                 self.b.switch(s, (default, &[]), &cases[..arms]);
             }
             true => {
                 for (k, &arm) in blocks.iter().take(arms).enumerate() {
-                    let kv = self.b.iconst(Ty::I64, k as u128);
+                    let kv = self.b.iconst(sty, k as u128);
                     let hit = self.b.icmp(IntCond::Eq, s, kv);
                     let next = match k + 1 == arms {
                         true => default,
@@ -1335,36 +1429,62 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 }
             }
         }
-        for (k, &arm) in blocks.iter().take(arms).enumerate() {
-            self.b.begin(arm);
-            let kv = self.b.iconst(Ty::I64, 0x10 + k as u128);
-            let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::Mul, Op::Sub], "arm op");
-            self.acc = self.b.binary(op, Flags::NONE, self.acc, kv);
-            if self.tape.coin("a nested region in the arm") {
-                self.region(depth);
+        if narrow_join {
+            let jmask = if jty == Ty::I1 { 1u128 } else { (1u128 << jty.bits(64)) - 1 };
+            for (k, &arm) in blocks.iter().take(arms).enumerate() {
+                self.b.begin(arm);
+                let kv = self.b.iconst(jty, (0x10 + k as u128) & jmask);
+                let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::And, Op::Or], "narrow arm op");
+                let v = self.b.binary(op, Flags::NONE, base_j, kv);
+                self.b.jump((join, &[v]));
+                self.pool.truncate(mark);
             }
-            self.b.jump((join, &[self.acc]));
-            self.pool.truncate(mark);
-            self.acc = acc0;
+            self.b.begin(default);
+            self.b.jump((join, &[base_j]));
+            self.b.begin(join);
+            let joined = self.b.param(jty);
+            self.keep(joined);
+            self.mix(joined);
+        } else {
+            for (k, &arm) in blocks.iter().take(arms).enumerate() {
+                self.b.begin(arm);
+                let kv = self.b.iconst(Ty::I64, 0x10 + k as u128);
+                let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::Mul, Op::Sub], "arm op");
+                self.acc = self.b.binary(op, Flags::NONE, self.acc, kv);
+                if self.tape.coin("a nested region in the arm") {
+                    self.region(depth);
+                }
+                self.b.jump((join, &[self.acc]));
+                self.pool.truncate(mark);
+                self.acc = acc0;
+            }
+            self.b.begin(default);
+            self.b.jump((join, &[acc0]));
+            self.b.begin(join);
+            self.acc = self.b.param(Ty::I64);
         }
-        self.b.begin(default);
-        self.b.jump((join, &[acc0]));
-        self.b.begin(join);
-        self.acc = self.b.param(Ty::I64);
     }
 
-    /// A call of the pure callee, of the impure one (into the trace, or into `mem`, which
-    /// then aliases every access), or both.
+    /// A call of the pure callee (direct or indirect), of the impure one (into the trace, or into
+    /// `mem`, which then aliases every access), or both.
     fn calls(&mut self) {
-        let which = self.tape.below(3, "calls: pure, impure, both");
-        if which != 1 {
+        let which = self.tape.below(4, "calls: pure, indirect, impure, both");
+        if which == 0 || which == 3 {
             self.tape.reach(Shape::PureCall);
             let (x, y) = (self.of(Ty::I64), self.of(Ty::I64));
             let r = self.b.call(Flags::NONE, PURE_REF, self.pure_sig, &[x, y]);
             self.keep(r);
             self.mix(r);
         }
-        if which != 0 {
+        if which == 1 || (which == 3 && self.tape.coin("also indirect call")) {
+            self.tape.reach(Shape::IndirectCall);
+            let (x, y) = (self.of(Ty::I64), self.of(Ty::I64));
+            let fp = self.b.func_addr(PURE_REF);
+            let r = self.b.call_indirect(Flags::NONE, fp, self.pure_sig, &[x, y]);
+            self.keep(r);
+            self.mix(r);
+        }
+        if which == 2 || which == 3 {
             let into = match self.tape.coin("log into the memory") {
                 false => {
                     self.tape.reach(Shape::ImpureCall);
@@ -1399,6 +1519,61 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     }
 }
 
+/// Reorders blocks `1..blocks` of `func` according to `order` (a permutation of `0..blocks` with
+/// `order[0] == 0`), keeping SSA dominance and semantics identical while placing dominating defs
+/// at higher block indices than their uses.
+fn permute_non_entry_blocks<A: Allocator + Copy>(
+    func: Func<A>,
+    order: &[u32],
+    alloc: A,
+) -> Result<Func<A>, BuildError> {
+    let view = func.view();
+    let blocks = view.blocks();
+    let len = view.len();
+    debug_assert_eq!(order.len(), blocks);
+    debug_assert_eq!(order.first().copied(), Some(0));
+
+    let mut blk_map = crate::simplify::dce::filled(blocks, 0u32, &alloc);
+    for (new_idx, &old_blk) in order.iter().enumerate() {
+        blk_map[old_blk as usize] = new_idx as u32;
+    }
+
+    let mut out = view.to_func_in(alloc);
+    out.ops.clear();
+    out.flags.clear();
+    out.tys.clear();
+    out.data.clear();
+    out.extra.clear();
+    out.attrs.clear();
+    out.locs.clear();
+    out.block_starts.clear();
+    out.block_kinds.clear();
+
+    let mut val_map = crate::simplify::dce::filled(len, crate::simplify::dce::NONE, &alloc);
+    let mut fixups: Vec<crate::simplify::dce::ValFixup, A> = Vec::new_in(alloc);
+
+    for &old_blk in order {
+        out.block_starts.push(out.ops.len() as u32);
+        out.block_kinds.push(view.block_kinds[old_blk as usize]);
+        for inst in view.block(Block(old_blk)) {
+            let mapped = crate::simplify::dce::copy_remapped_with_fixups(
+                &view,
+                inst,
+                &val_map,
+                Some(&blk_map),
+                &mut out,
+                &mut fixups,
+            );
+            val_map[inst] = mapped;
+        }
+    }
+    if crate::simplify::dce::apply_val_fixups(&mut out, &val_map, &fixups, "permute_non_entry_blocks").is_err() {
+        unreachable!("every block of `view` was emitted in `permute_non_entry_blocks`");
+    }
+    crate::verify::verify_in(out.view(), alloc).map_err(BuildError::Verify)?;
+    Ok(out)
+}
+
 /// One generated function `f(n: i64, x: i64, y: i32) -> i64` and its callees (module docs).
 /// The entry block fills `mem`, `arr` and `trace`; the return block mixes every word of them
 /// into the result, so the memory image and the impure callee's trace are part of what `f`
@@ -1420,8 +1595,6 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
     b.begin(entry);
     let (n, x, y) = (b.param(Ty::I64), b.param(Ty::I64), b.param(Ty::I32));
     let (mem, arr, trace) = (b.slot_addr(mem_slot), b.slot_addr(arr_slot), b.slot_addr(trace_slot));
-    let eight = b.iconst(Ty::I64, 8);
-    let alias = b.ptr_add(Flags::NONE, mem, eight);
     for k in 0..MEM_BYTES / 8 {
         let word = b.iconst(Ty::I64, 0x0101_0101_0101_0101 * u128::from(k));
         b.store(Flags::NONE, word, mem, 8 * k as i32, MemAttrs::aligned(3));
@@ -1432,6 +1605,16 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
     }
     let zero = b.iconst(Ty::I64, 0);
     b.store(Flags::NONE, zero, trace, 0, MemAttrs::aligned(3));
+    let non_rpo = tape.coin("non-rpo block layout");
+    if non_rpo {
+        // Put derived setup values (`alias`, `bounds`, `seed`, narrow seeds) into `Block(1)` so
+        // permuting blocks `1..blocks` moves dominating defs to higher indices than their uses.
+        let setup = b.create_block(BlockKind::Normal);
+        b.jump((setup, &[]));
+        b.begin(setup);
+    }
+    let eight = b.iconst(Ty::I64, 8);
+    let alias = b.ptr_add(Flags::NONE, mem, eight);
     let mut bounds: Vec<Value, A> = Vec::with_capacity_in(8, alloc);
     for _ in 0..tape.int_in(1usize..=2, "bounds of n") {
         let c = b.iconst(Ty::I64, u128::from(tape.int_in(0..=MOST_TRIPS, "a bound's cap")));
@@ -1439,7 +1622,21 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
     }
     bounds.push(b.iconst(Ty::I64, u128::from(tape.int_in(0..=MOST_TRIPS, "a constant bound"))));
     let mut pool: Vec<(Value, Ty), A> = Vec::with_capacity_in(64, alloc);
-    pool.extend([(n, Ty::I64), (x, Ty::I64), (y, Ty::I32)]);
+    let x1 = b.convert(Op::Trunc, Flags::NONE, Ty::I1, x);
+    let x8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, x);
+    let x16 = b.convert(Op::Trunc, Flags::NONE, Ty::I16, x);
+    let y1 = b.convert(Op::Trunc, Flags::NONE, Ty::I1, y);
+    let y8 = b.convert(Op::Trunc, Flags::NONE, Ty::I8, y);
+    pool.extend([
+        (n, Ty::I64),
+        (x, Ty::I64),
+        (y, Ty::I32),
+        (x1, Ty::I1),
+        (x8, Ty::I8),
+        (x16, Ty::I16),
+        (y1, Ty::I1),
+        (y8, Ty::I8),
+    ]);
     let seed = b.iconst(Ty::I64, u128::from(tape.int_in(0u64..=255, "seed")));
     let mut g = Structured {
         tape,
@@ -1478,5 +1675,28 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
         g.b.call(Flags::NONE, LOG_REF, g.log_sig, &[g.trace, idx]);
         g.b.trap(2);
     }
-    Ok(PassInput { func: g.b.finish_checked()?, pure: pure_callee(alloc)?, log: log_callee(alloc)? })
+    let func = g.b.finish_checked()?;
+    let func = if non_rpo && func.view().blocks() >= 3 {
+        let n = func.view().blocks();
+        let mut order: Vec<u32, A> = Vec::with_capacity_in(n, alloc);
+        for blk in 0..n {
+            order.push(blk as u32);
+        }
+        if tape.coin("full reverse non-entry blocks") {
+            order[1..n].reverse();
+        } else {
+            for i in (2..n).rev() {
+                let j = 1 + (tape.below(i as u64, "shuffle block") as usize);
+                order.swap(i, j);
+            }
+            if order[1..n].iter().enumerate().all(|(k, &blk)| blk as usize == k + 1) {
+                order.swap(1, n - 1);
+            }
+        }
+        tape.reach(Shape::NonRpoLayout);
+        permute_non_entry_blocks(func, &order, alloc)?
+    } else {
+        func
+    };
+    Ok(PassInput { func, pure: pure_callee(alloc)?, log: log_callee(alloc)? })
 }

@@ -11,7 +11,7 @@
 //! A text is shaped once ([`Shaped`]: a typesetter for each run of paragraphs and each hard paragraph's glyphs, none of
 //! which depends on the width, and only the pieces an edit touched shaped again) and broken at every width it is shown at
 //! ([`Layout::wrap`]): the typesetter still picks each break, and a line is cut from its paragraph's glyphs wherever the
-//! typesetter has shown it sets the line exactly so (docs/text-layout.md).
+//! typesetter has shown it sets the line exactly so (den:docs/text-layout.md).
 use crate::atlas::Packer;
 use crate::math::{Katex, PathSeg};
 use font::{Font, FontSource};

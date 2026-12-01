@@ -110,8 +110,8 @@ impl<'a> Requirements<'a> {
             Ok(_) => return,
             Err(i) => lo + i,
         };
-        self.closures.insert(at, closure);
-        self.needs.insert(at, r);
+        self.closures.insert_shift(at, closure);
+        self.needs.insert_shift(at, r);
     }
 
     /// Closure `closure`'s requirements, in order.

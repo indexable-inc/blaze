@@ -39,7 +39,7 @@ use blaze_own::{SharedAlloc, Vec as OwnVec};
 
 use super::Fault;
 
-/// Subdirectory under `<home>/.blaze/v2` holding immutable write-once ELF inode records.
+/// Subdirectory under `<home>/.blaze` holding immutable write-once ELF inode records.
 pub const ELF_INODE_RECORD_SUBDIR: &str = "build-script/records/elf-inodes-v1";
 
 /// Maximum serialized ELF inode record size accepted on read or write (64 KiB).

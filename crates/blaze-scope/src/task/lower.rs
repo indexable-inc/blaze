@@ -3023,8 +3023,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let mut k = 0;
         while k < attrs.others.len() {
             if tool_segment(attrs.others[k]).is_some_and(|t| self.tools.contains(&t)) {
-                attrs.others.remove(k);
-                attrs.derives_before.remove(k);
+                attrs.others.remove_shift(k);
+                attrs.derives_before.remove_shift(k);
             } else {
                 k += 1;
             }

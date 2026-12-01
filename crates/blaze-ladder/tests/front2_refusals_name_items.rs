@@ -1,7 +1,7 @@
 //! A refusal names its item by its PATH (rule 19), never by a key's short form, which is its
 //! CRATE's part (blaze-id lib.rs `impl Display for ItemKey`: the first 12 hex digits, bytes
 //! 0..6, are the crate prefix) or a checker key's 38-digit `Debug`. Two fixtures over the
-//! installed toolchain under `$HOME/.blaze/v2/toolchain`, built like
+//! installed toolchain under `$HOME/.blaze/toolchain`, built like
 //! tests/front2_unread_impl_path.rs:
 //!
 //! - `a_nested_item_is_shown_by_its_path`: `outer::inner::deep`, by its library key and by its
@@ -58,7 +58,7 @@ fn main() {}
 fn a_nested_item_is_shown_by_its_path() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), NESTED.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -85,7 +85,7 @@ fn a_nested_item_is_shown_by_its_path() {
 fn a_needed_head_names_its_item_and_the_header_that_needed_it() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), NEEDED.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

@@ -487,10 +487,10 @@ fn with_cookie<R>(dir: &mut PathBuf, tag: Tag, f: impl FnOnce(&Path) -> R) -> R 
 static WATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Where under a driver's root every watch's cookies are: [`cookies`].
-const COOKIE_AREA: &str = ".blaze/v2/fsevents";
+const COOKIE_AREA: &str = blaze_paths::checkout::FSEVENTS;
 
 /// The cookie area under `root` and a directory of cookies for one watch in it, made empty,
-/// both with their symlinks resolved: `<root>/.blaze/v2/fsevents/<pid>-<n>`.
+/// both with their symlinks resolved: `<root>/.blaze/fsevents/<pid>-<n>`.
 ///
 /// Under the root, never the temporary directory: a journal's stream names its cookies beside
 /// its watched folder, and fseventsd answers a stream started `sinceWhen` a place from the

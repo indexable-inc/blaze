@@ -702,8 +702,10 @@ mod tests {
     /// Prints: `test oscall::tests::a_workspace_binary_is_traced_and_another_program_is_not ... ok`
     #[test]
     fn a_workspace_binary_is_traced_and_another_program_is_not() {
-        let stub = "/work/shop/.blaze/v2/bin/shop-server";
-        let bins: [&str; 2] = ["/work/shop/.blaze/v2/bin/shop-cli", stub];
+        let stub_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-server", blaze_paths::home::BINS);
+        let cli_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-cli", blaze_paths::home::BINS);
+        let stub = stub_owned.as_str();
+        let bins: [&str; 2] = [cli_owned.as_str(), stub];
         let ours = Op::Spawn { program: stub };
         assert_eq!(key_with(&ours, &bins), (Kind::Spawn, Site::WorkspaceBinary, stub));
         assert_eq!(rule(Kind::Spawn, Site::WorkspaceBinary), Some(Rule::Traced));
@@ -729,7 +731,8 @@ mod tests {
     /// Prints: `test oscall::tests::monotonic_and_cpu_clocks_keep_a_test ... ok`
     #[test]
     fn monotonic_and_cpu_clocks_keep_a_test() {
-        let bins: [&str; 1] = ["/work/shop/.blaze/v2/bin/shop-server"];
+        let bin_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-server", blaze_paths::home::BINS);
+        let bins: [&str; 1] = [bin_owned.as_str()];
         for clock in [Clock::Monotonic, Clock::Cpu] {
             assert_eq!(classify(&Op::Clock(clock)), Class::Own, "{clock:?}");
             assert_eq!(classify_with(&Op::Clock(clock), &bins), Class::Own, "{clock:?}");
@@ -770,7 +773,8 @@ mod tests {
         use crate::child::read_name;
         use crate::result::Refusal;
 
-        let bins = [("/wt/.blaze/v2/bin/helper", "helper")];
+        let helper_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/wt/{}/helper", blaze_paths::home::BINS);
+        let bins = [(helper_owned.as_str(), "helper")];
         assert_eq!(
             classify_checkout_op(&Op::Open { at: Where::Root("tests/fixture.txt"), access: Access::Read }, &bins),
             CheckoutClass::Ask(ReadSpec { kind: ReadKind::FileBytes, name: "tests/fixture.txt" }),
@@ -803,7 +807,7 @@ mod tests {
             CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: "helper" }),
         );
         assert_eq!(
-            classify_checkout_op(&Op::Spawn { program: "/wt/.blaze/v2/bin/helper" }, &bins),
+            classify_checkout_op(&Op::Spawn { program: helper_owned.as_str() }, &bins),
             CheckoutClass::Ask(ReadSpec { kind: ReadKind::WorkspaceBin, name: "helper" }),
         );
         assert_eq!(classify_checkout_op(&Op::Clock(Clock::Monotonic), &bins), CheckoutClass::Own);

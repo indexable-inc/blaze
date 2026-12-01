@@ -345,7 +345,7 @@ them reaches.
 | `.push(x)` / `.try_push(x)` | 29,419 / 819 | `.push(&arena, x)` / `.try_push(&arena, x)` (refusal `Refused<T>`, `.why` the failure) | MECHANICAL |
 | `.extend(it)` / `.extend_from_slice(s)` | 1,893 / 5,802 | `.extend(&arena, it)` / `.extend_from_slice(&arena, s)` | MECHANICAL |
 | `.insert(i, x)` (vec, map, set) | 3,084 | `.insert(&arena, ..)` | MECHANICAL |
-| `.reserve(n)` / `.try_reserve[_exact](n)` | 241 / 395 | `(&arena, n)` | MECHANICAL |
+| `.reserve(n)` / `.try_reserve(n)` / `.try_reserve_exact(n)` | 241 / 395 | `(&arena, n)` | MECHANICAL |
 | `.resize(n, v)` / `.append(&mut o)` / `.split_off(i)` | 772 / 117 / 42 | the arena first | MECHANICAL |
 | `.push_str(s)` | 2,665 | `.push_str(&arena, s)` | MECHANICAL |
 | `.push_back` / `.push_front` | 269 | the arena first (`FrameDeque`) | MECHANICAL |

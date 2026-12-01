@@ -2200,7 +2200,7 @@ impl BucketIndex {
     /// Records an unread candidate whose header failed.
     pub fn fail(&mut self, k: LibKey, why: Box<str>) {
         if let Err(at) = self.failed.binary_search_by_key(&k, |f| f.0) {
-            self.failed.insert(at, (k, why));
+            self.failed.insert_shift(at, (k, why));
         }
     }
 

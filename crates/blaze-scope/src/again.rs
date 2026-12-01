@@ -123,7 +123,7 @@ impl<'a, N: Name> Touched<'a, N> {
                     }
                     if let Some(n) = bound(u) {
                         if let Err(at) = t.names.binary_search(&n) {
-                            t.names.insert(at, n);
+                            t.names.insert_shift(at, n);
                             moved = true;
                         }
                     }

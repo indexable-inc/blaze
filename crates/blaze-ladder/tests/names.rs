@@ -1,7 +1,7 @@
 //! The owner's hello world, as written, resolves its names to bstd's and core's items through
 //! `blaze_scope::resolve::resolve_crates`, with the toolchain's crates read from the installed,
 //! pinned packs (src/crates.rs). The fixture is his four-line manifest's edition and his
-//! `main.rs`, inline. It needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, and
+//! `main.rs`, inline. It needs the installed toolchain under `$HOME/.blaze/toolchain`, and
 //! stops naming it when it is not there.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -22,7 +22,7 @@ const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
 #[test]
 fn his_main_names_bstds_and_cores_items() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

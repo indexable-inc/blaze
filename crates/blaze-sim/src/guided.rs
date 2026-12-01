@@ -184,14 +184,14 @@ struct Layout {
 
 impl Layout {
     fn of(config: &GuidedConfig) -> Result<Layout, GuidedError> {
-        for (bound, value) in [
-            ("corpus_tapes", config.corpus_tapes),
-            ("tape_choices", config.tape_choices),
-            ("coverage_words", config.coverage_words),
-        ] {
-            if value == 0 {
-                return Err(GuidedError::Zero { bound });
-            }
+        if config.corpus_tapes == 0 {
+            return Err(GuidedError::Zero { bound: "corpus_tapes" });
+        }
+        if config.tape_choices == 0 {
+            return Err(GuidedError::Zero { bound: "tape_choices" });
+        }
+        if config.coverage_words == 0 {
+            return Err(GuidedError::Zero { bound: "coverage_words" });
         }
         let too_large = GuidedError::TooLarge {
             tapes: config.corpus_tapes,
@@ -477,7 +477,7 @@ impl<'m> Guided<'m> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn most_runs(&self) -> u64 {
-        u64::from(self.config.cases) + u64::from(self.config.shrink_runs) + 1
+        u64::from(self.config.cases).wrapping_add(u64::from(self.config.shrink_runs)).wrapping_add(1)
     }
 
     /// Tapes the corpus holds now.
@@ -492,7 +492,6 @@ impl<'m> Guided<'m> {
     /// The case to run next, or the verdict once the phase is done. Called again before `ran`,
     /// it proposes the same case.
     #[blaze::pure]
-    #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Next<'_> {
         match self.stage {
@@ -761,11 +760,13 @@ impl<'m> Guided<'m> {
     /// `record`'s choices into the slot at `base`: trailing calm choices dropped, then cut to
     /// `tape_choices`.
     fn write_tape(&mut self, base: usize, record: &Record) {
-        let drawn =
-            record.choices.iter().rposition(|choice| choice.value != 0).map_or(0, |last| last + 1);
+        let mut drawn = record.choices.len();
+        while drawn > 0 && record.choices[drawn - 1].value == 0 {
+            drawn -= 1;
+        }
         let len = drawn.min(words(self.config.tape_choices));
         self.memory[base] = count_of(len);
-        for (choice, drawn) in record.choices[..len].iter().enumerate() {
+        for (choice, drawn) in record.choices.as_slice()[..len].iter().enumerate() {
             self.memory[base + 1 + 2 * choice] = drawn.value;
             self.memory[base + 2 + 2 * choice] = drawn.most;
         }

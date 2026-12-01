@@ -69,6 +69,9 @@ pub(crate) mod published;
 /// A fresh home takes a published set whole, once, before the command's first phase (D138).
 pub(crate) mod take;
 
+/// Cross-worktree singleflight for remote/pack fetches (`fetch.<scope_hex16>.lock`).
+pub(crate) mod singleflight;
+
 /// `blaze store publish <folder> --signer <key file>`: a trusted builder's (D136).
 pub(crate) mod publish_command;
 
@@ -116,6 +119,12 @@ pub trait Store<'m> {
     /// Non-lending existence check (uncommitted puts or committed segments).
     fn contains(&mut self, cx: &Cx, key: Key) -> Result<bool, CliError> {
         Ok(self.get(cx, key)?.is_some())
+    }
+    /// Batched remote prefetch: fetches any keys in `keys` absent locally from the configured
+    /// origin in chunks up to `Limits::PUBLISHED.keys_most` (4096) instead of 1 GET per key,
+    /// verifying and storing each found record locally. Returns the number of records fetched.
+    fn prefetch(&mut self, _cx: &Cx, _keys: &[Key]) -> Result<u32, CliError> {
+        Ok(0)
     }
     /// Number of commits completed through this store so far (used to drop stale snapshots).
     fn commits(&self) -> u32 {
@@ -410,10 +419,10 @@ pub struct StoreKept {
 }
 
 /// blaze's folder in the user's home, made by the first file made in it.
-pub(crate) const HOME_FOLDER: &str = ".blaze";
+pub(crate) const HOME_FOLDER: &str = blaze_paths::ROOT;
 
 /// The stand-in's folders under blaze's folder in the home: an old home when either is there.
-pub(crate) const OLD_HOME: [&str; 2] = ["v2/shared", "v2/own"];
+pub(crate) const OLD_HOME: [&str; 2] = ["shared", "own"];
 /// The stand-in's forms under a checkout: its packs folder and its `last` pointer file (the
 /// last answer and leaf table are now a root of the one store, drive.md).
 /// Named from clean.rs's one list of a checkout's entries, so `blaze clean` removes them.
@@ -1378,6 +1387,71 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
         Ok(found)
     }
 
+    /// Batched remote prefetch: filters out already-local keys, deduplicates, chunks into
+    /// batches of up to `Limits::PUBLISHED.keys_most` (4096), fetches each chunk in a single
+    /// `blaze_remote::read::fetch` call, verifies and stores each found record locally, and
+    /// updates remote counters and rollback floor. Returns the number of newly fetched records.
+    pub fn prefetch_remote(&mut self, cx: &Cx, keys: &[Key]) -> Result<u32, CliError> {
+        if self.remote.is_none() || keys.is_empty() {
+            return Ok(0);
+        }
+        let _cx = cx.span("store: batched remote prefetch");
+        let alloc = *self.place.lent().alloc();
+        let mut missing: std::vec::Vec<ContentId, StoreAlloc> = std::vec::Vec::with_capacity_in(keys.len(), alloc);
+        for &key in keys {
+            if !self.place.contains(key)? {
+                missing.push(key.0);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        missing.sort_unstable();
+        missing.dedup();
+
+        let chunk_cap = usize::try_from(Limits::PUBLISHED.keys_most).unwrap_or(4096).max(1);
+        let mut fetched_total: u32 = 0;
+
+        for chunk in missing.chunks(chunk_cap) {
+            let Some(remote) = &mut self.remote else { break };
+            let began = remote.now_ns();
+            let clock = remote.clock.clone();
+            let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+            let fetched = match &remote.named.at {
+                OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, chunk, remote.alloc),
+                OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, chunk, remote.alloc),
+            };
+            fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
+
+            let mut any_found = false;
+            for (idx, &id) in chunk.iter().enumerate() {
+                match remote.reader.answer(idx) {
+                    Answer::Found { tag, .. } => {
+                        let bytes = remote.reader.found(idx).unwrap_or(&[]);
+                        self.place.put_record(Key(id), false, tag, bytes)?;
+                        remote.kept += 1;
+                        remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                        fetched_total = fetched_total.saturating_add(1);
+                        any_found = true;
+                    }
+                    Answer::Absent | Answer::Pending => {}
+                    Answer::Unfetched(why) => {
+                        remote.say(cx, Key(id), &why)?;
+                    }
+                }
+            }
+            if any_found
+                && let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
+                && head.generation > set.seen
+            {
+                published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
+                remote.floored = true;
+            }
+            remote.spent_ns += remote.now_ns().saturating_sub(began);
+        }
+        Ok(fetched_total)
+    }
+
     /// A `Send + Sync` read-only snapshot of the records committed now (blaze-cas
     /// plain/snapshot.rs), its list of segments in `alloc`: the engine's phase loop takes one
     /// after [`CommandStore::commit_puts`], hands `&Snapshot` to the stage's pool workers (who
@@ -1465,7 +1539,7 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
 impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     fn commit_for_body_reads(&mut self) -> Result<SharedSnapshot, CliError> {
         self.commit_puts()?;
-        self.snapshot()?.ok_or(CliError::Text { what: "the committed body round has no store snapshot" })
+        self.snapshot()?.ok_or_else(|| CliError::Text { what: "the committed body round has no store snapshot" })
     }
 
     fn snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
@@ -1534,6 +1608,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
             return Ok(true);
         }
         self.fetch_remote(cx, key, None)
+    }
+
+    fn prefetch(&mut self, cx: &Cx, keys: &[Key]) -> Result<u32, CliError> {
+        self.prefetch_remote(cx, keys)
     }
 
     fn commits(&self) -> u32 {
@@ -1723,9 +1801,9 @@ impl NamedOrigin {
         match (folder, key) {
             (None, None) => Ok(None),
             (Some(folder), Some(key)) => {
-                let key = PublicKey::from_hex(key).ok_or(CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?;
+                let key = PublicKey::from_hex(key).ok_or_else(|| CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?;
                 let at = if folder.starts_with("https://") || folder.starts_with("http://") {
-                    let net = net.ok_or(CliError::Usage("--origin http(s)://: this host offers no network"))?;
+                    let net = net.ok_or_else(|| CliError::Usage("--origin http(s)://: this host offers no network"))?;
                     OriginAt::Http(HttpAt::of(folder, net, heap)?)
                 } else {
                     OriginAt::Folder(fs.open_dir(cx, &Path::new(folder)?)?)
@@ -1755,11 +1833,11 @@ impl NamedOrigin {
         heap: &'static blaze_own::Heap,
     ) -> Result<NamedOrigin, CliError> {
         let named = match key {
-            Some(key) => Some(PublicKey::from_hex(key).ok_or(CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?),
+            Some(key) => Some(PublicKey::from_hex(key).ok_or_else(|| CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?),
             None => None,
         };
         let at = if origin.starts_with("https://") || origin.starts_with("http://") {
-            let net = net.ok_or(CliError::Usage("--origin http(s)://: this host offers no network"))?;
+            let net = net.ok_or_else(|| CliError::Usage("--origin http(s)://: this host offers no network"))?;
             let [public, toolchain, target] = set.dir();
             // Each part a checked set name (`[0-9a-z._-]`): nothing joined here leaves the base.
             let joined = bstd::mem::format_in!(cx.frame(), "{}/{}/{}/{}", origin.trim_end_matches('/'), public, toolchain, target);
@@ -1847,7 +1925,7 @@ impl HttpAt {
         let trimmed = base.trim_end_matches('/');
         let is_https = trimmed.starts_with("https://");
         let parsed = Url::parse(trimmed).map_err(|_| CliError::Usage("--origin http(s)://: not a URL"))?;
-        let origin = parsed.origin().ok_or(CliError::Usage("--origin http(s)://: the URL names no host"))?;
+        let origin = parsed.origin().ok_or_else(|| CliError::Usage("--origin http(s)://: the URL names no host"))?;
         // clone: the origin's address, a refcount.
         let net = net.connect_only(&Addr::Tcp(origin.at().clone()));
         #[cfg(not(feature = "fetch"))]
@@ -2465,5 +2543,71 @@ mod after_answer_commit_tests {
         let got = snap.expansion_get(k).expect("expansion_get").expect("present");
         assert_eq!(got, b"payload");
         assert_eq!(snap.expansion_demands(), 1);
+    }
+
+    #[test]
+    fn prefetch_remote_batches_missing_keys_and_skips_local_hits() {
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+
+        // 1. Seed a trusted publisher home and publish 8 records into a folder origin.
+        let tc = blaze_toolchain::ToolchainId([0x77; 32]);
+        let ci_home = Home::of(&cx, &fs, Some("/ci")).expect("ci home");
+        let ci_settings = Settings { trusted_writer: true, ..Settings::default() };
+        let ci_lent = ci_home.open_store(&ci_settings, Facts { boot: Some(1), nonce: 9301 }, heap.alloc()).expect("ci store");
+        let mut ci_place = PlainPlace::new(&ci_lent, true);
+        let mut keys = std::vec::Vec::new();
+        let mut made = std::vec::Vec::new();
+        for i in 0u32..8 {
+            let k = Key(ContentId::of("prefetch test key", &i.to_le_bytes()));
+            let payload = format!("record-payload-{i:04}");
+            ci_place.put_record(k, true, blaze_keyed::kind::ReservedTag::Drive.tag(), payload.as_bytes()).expect("ci put");
+            keys.push((k, payload));
+            made.push(blaze_cas::Key(k.0));
+        }
+        made.sort_unstable();
+        roots::keep_toolchain(&ci_lent, tc, &made, &[]).expect("keep_toolchain");
+        ci_place.commit().expect("ci commit");
+
+        let signer = blaze_remote::Signer::from_seed(&[0x42u8; 32]);
+        let root_path = Path::new("origin").expect("origin path");
+        let origin_root = fs.root().make_dir_synced(&cx, &root_path).expect("origin dir");
+        let mut walked = std::vec::Vec::new_in(*ci_lent.alloc());
+        published::walk_toolchain(&ci_lent, tc, &mut walked).expect("walk_toolchain");
+        let hex = tc.hex();
+        let set = blaze_remote::published::set::set_name(&hex);
+        let dir = published::folder::set_dir(&cx, &origin_root, &set).expect("set_dir");
+        let plan = published::folder::plan(&cx, &dir, &set, &walked, &signer, heap.alloc()).expect("plan");
+        published::folder::write(&cx, &dir, &plan, published::folder::Order::HeadLast, usize::MAX).expect("write");
+
+        // 2. Open a fresh developer home with 1 key already local and 7 remote-only.
+        let dev_home = Home::of(&cx, &fs, Some("/dev")).expect("dev home");
+        let dev_lent = dev_home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9302 }, heap.alloc()).expect("dev store");
+        let pub_hex = signer.public().to_string();
+        let origin = NamedOrigin::published(&cx, &fs, None, "origin", Some(pub_hex.as_str()), set, &dev_lent, heap).expect("published origin");
+        let mut store = CommandStore::new(&cx, &dev_lent, false, 0, Some(&origin), clock, &err, heap.alloc()).expect("dev cmd store");
+        store.put_local(&cx, keys[0].0, keys[0].1.as_bytes()).expect("pre-seed local key 0");
+
+        // 3. Prefetch all 8 keys (including duplicates) in ONE batched call!
+        let mut ask: std::vec::Vec<Key> = keys.iter().map(|(k, _)| *k).collect();
+        ask.push(keys[1].0);
+        ask.push(keys[2].0);
+        let fetched = store.prefetch(&cx, &ask).expect("prefetch");
+        assert_eq!(fetched, 7, "only the 7 missing keys fetched; local key 0 and duplicates skipped");
+        let report_after = store.remote.as_ref().expect("remote").reader.report();
+        assert_eq!(report_after.keys, 7, "reader asked for exact 7 deduplicated missing keys");
+        assert_eq!(report_after.found, 7, "all 7 fetched in batched read");
+
+        // 4. Subsequent Store::get for every key is a local hit (0 additional remote asks).
+        let asks_before_gets = report_after.asks;
+        for (k, expected) in &keys {
+            let held = store.get(&cx, *k).expect("get").expect("present locally");
+            assert_eq!(held.bytes, expected.as_bytes());
+        }
+        assert_eq!(store.remote.as_ref().expect("remote").reader.report().asks, asks_before_gets, "0 extra remote asks after prefetch");
     }
 }

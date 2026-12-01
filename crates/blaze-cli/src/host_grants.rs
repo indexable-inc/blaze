@@ -82,7 +82,6 @@ fn is_bstd_hosted_whole_grant(raw: &str) -> bool {
 /// capability `--grant` shorthand additively (skipping pure `bstd` hosted `<param>=whole` pairs),
 /// folds in `--allow-unsafe`, and returns `(spec, any_specified)` where `any_specified` is `true`
 /// iff at least one `--grants` policy or capability `--grant` shorthand was provided.
-#[allow(dead_code, reason = "called by parallel feature lanes wiring __BLAZE_GRANTS")]
 pub(crate) fn build_grant_spec<'a>(
     flags: &crate::Flags<'_>,
     alloc: blaze_own::Alloc<'a>,

@@ -22,7 +22,7 @@
 //!   "ctor rows absent: struct P and variant E::A answered as ctors"
 //!   "gap: Missing(Origin): it has no library item, no member origin and no signature row"
 //!   "intrinsic with a body: ok"
-//! Needs `$HOME/.blaze/v2/toolchain`. NEVER RUN by its writer.
+//! Needs `$HOME/.blaze/toolchain`. NEVER RUN by its writer.
 
 use blaze_consteval::{Fact, FnKind};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain};
@@ -50,7 +50,7 @@ fn note(s: &str) {
 
 fn shelf() -> String {
     let home = std::env::var("HOME").expect("HOME is set");
-    format!("{home}/.blaze/v2/toolchain")
+    format!("{home}/{}", blaze_paths::home::TOOLCHAIN)
 }
 
 /// The real command's front over one `src/main.rs`: `Ok(())` or the refusal, on one line.

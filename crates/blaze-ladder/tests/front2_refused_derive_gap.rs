@@ -22,7 +22,7 @@
 //!   shape and the body answers a diagnostic E0277 ("diags [\"E0277 at ..\"]"), the wrong
 //!   answer; the site's assertions fail on it.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as
 //! tests/front2_refusals_name_items.rs.
 //!
 //! Prints `refused derive: <case>: <outcome>`.
@@ -63,7 +63,7 @@ fn main() {}
 fn check_ask(text: &'static str) -> String {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");

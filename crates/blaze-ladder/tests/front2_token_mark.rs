@@ -21,7 +21,7 @@
 //!
 //! What it prints when it passes: `test token_mark_paths ... ok`; in its notes `by_macro:
 //! clean`, `by_rules_then_macro: clean`, `control: diagnostics [.. UnresolvedPath ..]`.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as
 //! tests/front2_e0425_values.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -64,7 +64,7 @@ const FREE: [(&[&str], bool, &str); 3] = [
 fn token_mark_paths() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/marks/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

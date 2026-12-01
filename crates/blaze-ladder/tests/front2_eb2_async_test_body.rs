@@ -52,7 +52,7 @@ fn main() {}
 fn exact_pattern_infers_the_async_test_conversion_target() {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME is set");
-    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let toolchain = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
     let root = "/eb2/src/main.rs";
     let files = [(root.to_string(), SOURCE.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

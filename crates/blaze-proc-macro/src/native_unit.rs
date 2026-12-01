@@ -79,7 +79,7 @@ pub fn placed_in_store(
 /// resolved paths).
 #[derive(Clone, Copy, Debug)]
 pub struct NativeSetting<'s> {
-    /// The unpacked pin, `<home>/.blaze/v2/toolchain/clang/<sha256 hex>`: its name is the
+    /// The unpacked pin, `<home>/.blaze/toolchain/clang/<sha256 hex>`: its name is the
     /// compiler's digest in the key.
     pub shelf: &'s str,
     /// The macOS SDK folder, resolved once by the command.

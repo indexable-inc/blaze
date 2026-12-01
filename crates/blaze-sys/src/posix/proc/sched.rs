@@ -40,15 +40,21 @@ unsafe extern "C" {
     /// `int getpriority(int which, id_t who)` (sys/resource.h): the nice value, -20 to 19.
     /// -1 is a value too: clear `errno` first to tell it from an error.
     /// replaces libc::getpriority
+    #[blaze::noalloc(trusted = "POSIX getpriority C syscall")]
+    #[blaze::nopanic(trusted = "POSIX getpriority C syscall")]
     pub fn getpriority(which: priority_which_t, who: id_t) -> c_int;
 
     /// `int setpriority(int which, id_t who, int prio)` (sys/resource.h): the nice value set.
     /// replaces libc::setpriority
+    #[blaze::noalloc(trusted = "POSIX setpriority C syscall")]
+    #[blaze::nopanic(trusted = "POSIX setpriority C syscall")]
     pub fn setpriority(which: priority_which_t, who: id_t, prio: c_int) -> c_int;
 
     /// `int getloadavg(double loadavg[], int nelem)` (stdlib.h): up to `nelem` (3) load
     /// averages written; how many, or -1.
     /// replaces libc::getloadavg
+    #[blaze::noalloc(trusted = "POSIX getloadavg C syscall")]
+    #[blaze::nopanic(trusted = "POSIX getloadavg C syscall")]
     pub fn getloadavg(loadavg: *mut f64, nelem: c_int) -> c_int;
 }
 

@@ -41,7 +41,7 @@ pub mod typed;
 /// The per-fn seam rules both programs answer by (rule 30), `Front2Program`'s calls included.
 pub(in crate::front2::program) mod seam_rules;
 pub use seam_rules::{PositionSource, body_place};
-pub use shared::{SharedLazyFront, SharedLazyFrontStats};
+pub use shared::{BackingHeadsHandle, FrozenHeadSource, SharedLazyFront, SharedLazyFrontStats};
 
 use super::*;
 
@@ -422,7 +422,7 @@ pub(super) fn try_import_cell_from_shared<'n, S: NamesSource<'n>>(
     import_cache: &crate::front2::tables::head::FrozenImportCache<'n>,
     scratch: Alloc<'static>,
 ) -> bool {
-    use crate::front2::tables::head::{FrozenHead, cell_of, file_frozen_cached, want_bytes};
+    use crate::front2::tables::head::{FrozenHead, cell_of, file_frozen_cached};
     if store.made(need) {
         return true;
     }
@@ -435,8 +435,7 @@ pub(super) fn try_import_cell_from_shared<'n, S: NamesSource<'n>>(
     if store.made(cell) {
         return store.made(need);
     }
-    let key = want_bytes(cell);
-    let Some(bytes) = shared.get_head(&key) else {
+    let Some(bytes) = shared.get_head_want(cell) else {
         return false;
     };
     let Ok(frozen) = FrozenHead::read(bytes.as_slice()) else {
@@ -615,13 +614,24 @@ impl<'n, S: NamesSource<'n>> LazySeed<'n, S> {
         if store.made(cell) {
             return Ok(());
         }
-        let shared = self.shared_handle();
-        if let Some(ref shared) = shared
-            && try_import_cell_from_shared(self.names, shared, store, keys, cell, &state.import_cache, scratch)
-        {
-            return Ok(());
-        }
         let key = want_bytes(cell);
+        let shared = self.shared_handle();
+        let _head_guard = if let Some(ref shared) = shared {
+            match shared.claim_head_guard_for(cell, &key) {
+                shared::HeadGuardOutcome::Hit(bytes) => {
+                    if let Ok(frozen) = crate::front2::tables::head::FrozenHead::read(bytes.as_slice())
+                        && crate::front2::tables::head::file_frozen_cached(self.names, cell, frozen, store, keys, &state.import_cache, scratch).is_ok()
+                    {
+                        return Ok(());
+                    }
+                    None
+                }
+                shared::HeadGuardOutcome::Claimed(guard) => Some(guard),
+                shared::HeadGuardOutcome::TimedOut => None,
+            }
+        } else {
+            None
+        };
         if state.failed.contains(&key) {
             return Err(());
         }
@@ -855,6 +865,10 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     shared: &'n SharedFrontSlot,
     /// Reusable import cache for [`shared::SharedLazyFront`] frozen-head imports in `make_want`.
     shared_import_cache: RefCell<Option<crate::front2::tables::head::FrozenImportCache<'n>>>,
+    /// Optional monotonic clock attached via [`Self::set_clock`] for per-subphase `check_one` telemetry.
+    clock: Option<blaze_core::wait::Monotonic>,
+    /// Per-subphase timings recorded by the most recent `check_one_key_by` call.
+    last_check_timings: crate::seam::CheckTimings,
     counts: LazyCounts,
     alloc: Alloc<'n>,
 }
@@ -995,6 +1009,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             seed,
             shared: shared_slot,
             shared_import_cache: RefCell::new(None),
+            clock: None,
+            last_check_timings: crate::seam::CheckTimings::default(),
             counts: LazyCounts::default(),
             alloc,
         })
@@ -1045,6 +1061,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// made: for the tests (front2_lazy_data.rs).
     pub fn data_counts(&self) -> (usize, usize) {
         (self.statics.kinds.len(), self.objects.len())
+    }
+
+    /// Attaches a monotonic clock for per-subphase `check_one` timing telemetry.
+    pub fn set_clock(&mut self, clock: blaze_core::wait::Monotonic) {
+        self.clock = Some(clock);
+    }
+
+    /// Drains the subphase timings recorded by the most recent `check_one` call.
+    pub fn take_check_timings(&mut self) -> crate::seam::CheckTimings {
+        core::mem::take(&mut self.last_check_timings)
     }
 
     /// What the program did so far.

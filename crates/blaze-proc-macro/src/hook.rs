@@ -140,7 +140,7 @@ struct MacroCrate {
     /// `name version`.
     label: String,
     module: Result<ModuleRecord, ModuleError>,
-    /// Module store root (`<home>/.blaze/v2`) for late-published modules compiled on demand by a
+    /// Module store root (`<home>/.blaze`) for late-published modules compiled on demand by a
     /// `MacroModule` task after `ProcRunner` was initialized.
     module_store: Option<std::path::PathBuf>,
     /// Populated once when an initially-`Missing` module is published to `module_store` later in

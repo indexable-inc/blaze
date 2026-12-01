@@ -345,9 +345,13 @@ enum ValueRoot<'w, 'a> {
 
 /// `name` in `ns` of a dependency's `module`, its answer noted.
 fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'a>) -> Option<Binding> {
-    let found = built.lookup(module, ns, name, alloc);
-    built.ask(|| Question::lookup(module, ns, name, found, alloc));
-    found
+    let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
+    let tracked = built.lookup_tracked_in(module, ns, name, &mut scratch);
+    match tracked {
+        crate::resolve::DepLookup::Direct(b) => built.ask(|| Question::direct_name(module, ns, name, b)),
+        crate::resolve::DepLookup::Walked(found) => built.ask(|| Question::lookup(module, ns, name, found, alloc)),
+    }
+    tracked.binding()
 }
 
 impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {

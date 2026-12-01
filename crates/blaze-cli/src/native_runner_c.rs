@@ -560,13 +560,19 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let mut on = OnCStore { store, cx: &cx, failed: None };
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
+    let OnCStore { store, cx: _, failed } = on;
     let run = match ran_tasks {
-        Ok(run) => run,
+        Ok(run) => {
+            if let Some(store_err) = failed {
+                bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+            }
+            run
+        }
         Err(error) => {
-            let words = match on.failed.take() {
-                Some(store) => {
-                    let words = kept(scratch, format_args!("{error}: {store}"));
-                    bstd::error::ignored(store, Ignore::SaidInWords);
+            let words = match failed {
+                Some(store_err) => {
+                    let words = kept(scratch, format_args!("{error}: {store_err}"));
+                    bstd::error::ignored(store_err, Ignore::SaidInWords);
                     words
                 }
                 None => kept(scratch, format_args!("{error}")),
@@ -584,7 +590,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     body.extend_from_slice(&encoded);
     let mut bytes = Vec::new_in(alloc);
     c_tasks_built::encode_built(&body, &mut bytes);
-    on.store.put(&cx, Key(key), &bytes).map_err(|e| {
+    store.put(&cx, Key(key), &bytes).map_err(|e| {
         let words = kept(scratch, format_args!("the store: {e}"));
         bstd::error::ignored(e, Ignore::BuiltInWords);
         CTaskWhy::Built { words }

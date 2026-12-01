@@ -86,7 +86,7 @@ const HOST: &str = "aarch64-apple-darwin";
 /// `-fuse-ld=lld`: the release's `ld64.lld`) against the SDK; the machine's `cc` and `ld` are
 /// never asked.
 struct Native {
-    /// `<home>/.blaze/v2/toolchain/clang/<sha256>`: the unpacked pin.
+    /// `<home>/.blaze/toolchain/clang/<sha256>`: the unpacked pin.
     clang: PathBuf,
     /// The macOS SDK folder, resolved once by the caller (`xcrun --show-sdk-path`).
     sdk: PathBuf,

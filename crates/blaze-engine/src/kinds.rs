@@ -289,7 +289,7 @@ impl<'a> Needs<'a> {
             Ok(_) => Ok(()),
             Err(_) if self.cells.len() >= NEEDS_CAP => Err(NeedsFull),
             Err(at) => {
-                self.cells.insert(at, cell);
+                self.cells.insert_shift(at, cell);
                 Ok(())
             }
         }

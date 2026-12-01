@@ -94,9 +94,11 @@ pub struct OwnedRecorderOpts<'a> {
 }
 
 /// One owner's reads: distinct, in the order first offered; sorted when asked
-/// ([`OwnedRecorder::reads_of`]).
+/// ([`OwnedRecorder::reads_of`]). Also accumulates per-module 128-bit `ModBloom` masks on
+/// [`ReadSink::binding`] so heads/signatures can attach exact reader blooms.
 struct Slot<'a> {
     reads: AVec<'a, TableRead>,
+    mod_blooms: AVec<'a, (ItemKey, u128)>,
     full: bool,
 }
 
@@ -123,6 +125,8 @@ pub struct OwnedRecorder<'a> {
     binding_keys: RefCell<BindingKeys<'a>>,
     /// Reusable scratch buffer for sorting one owner's reads in [`OwnedRecorder::reads_of`].
     sort_buf: RefCell<AVec<'a, TableRead>>,
+    /// Reusable scratch buffer for delivering one owner's blooms in [`OwnedRecorder::mod_blooms_of`].
+    bloom_buf: RefCell<AVec<'a, (ItemKey, u128)>>,
 }
 
 impl<'a> OwnedRecorder<'a> {
@@ -139,6 +143,7 @@ impl<'a> OwnedRecorder<'a> {
             broken: Cell::new(None),
             binding_keys: RefCell::new(BindingKeys::new_in(o.alloc)),
             sort_buf: RefCell::new(AVec::new_in(o.alloc)),
+            bloom_buf: RefCell::new(AVec::new_in(o.alloc)),
         }
     }
 
@@ -199,6 +204,37 @@ impl<'a> OwnedRecorder<'a> {
         Ok(())
     }
 
+    /// Cell `cell`'s accumulated per-module 128-bit `ModBloom` masks (from [`ReadSink::binding`]),
+    /// sorted by module [`ItemKey`], delivered to `each`; none for an owner never entered.
+    pub fn mod_blooms_of(&self, cell: Want, each: &mut dyn FnMut(ItemKey, u128)) -> Result<(), OwnedError> {
+        if let Some(why) = self.broken.get() {
+            return Err(why);
+        }
+        let Some(at) = self.by_owner.borrow().get(&want_bytes(cell)).copied() else { return Ok(()) };
+        let mut buf = core::mem::replace(&mut *self.bloom_buf.borrow_mut(), AVec::new_in(self.alloc));
+        {
+            let slots = self.slots.borrow();
+            let Some(slot) = slots.get(at as usize) else {
+                *self.bloom_buf.borrow_mut() = buf;
+                return Ok(());
+            };
+            if slot.full {
+                *self.bloom_buf.borrow_mut() = buf;
+                return Err(OwnedError::Reads(ReadsFull { most: MOST_READS }));
+            }
+            buf.clear();
+            buf.extend_from_slice(&slot.mod_blooms);
+        }
+        for &(module, bits) in buf.iter() {
+            each(module, bits);
+        }
+        buf.clear();
+        if buf.capacity() <= 1024 {
+            *self.bloom_buf.borrow_mut() = buf;
+        }
+        Ok(())
+    }
+
     /// The slot of `cell`, made on its first entry.
     fn slot(&self, cell: Want) -> Option<u32> {
         let key = want_bytes(cell);
@@ -211,7 +247,7 @@ impl<'a> OwnedRecorder<'a> {
             return None;
         }
         let at = u32::try_from(slots.len()).ok()?;
-        slots.push(Slot { reads: AVec::new_in(self.alloc), full: false });
+        slots.push(Slot { reads: AVec::new_in(self.alloc), mod_blooms: AVec::new_in(self.alloc), full: false });
         self.by_owner.borrow_mut().insert(key, at);
         Some(at)
     }
@@ -251,8 +287,8 @@ impl ReadOwners for OwnedRecorder<'_> {
     }
 }
 
-impl ReadSink for OwnedRecorder<'_> {
-    fn read(&self, read: TableRead) {
+impl OwnedRecorder<'_> {
+    fn record_read(&self, read: TableRead, bloom: Option<(ItemKey, u128)>) {
         self.offered.set(self.offered.get().saturating_add(1));
         if self.broken.get().is_some() {
             return;
@@ -262,27 +298,51 @@ impl ReadSink for OwnedRecorder<'_> {
             return;
         };
         let one = (owner, read);
-        if self.last.get() == Some(one) {
-            return;
-        }
-        self.last.set(Some(one));
-        let mut seen = self.seen.borrow_mut();
-        let mut slots = self.slots.borrow_mut();
-        let slot = &mut slots[owner as usize];
-        if slot.reads.len() == MOST_READS {
-            if !seen.contains(&one) {
-                slot.full = true;
+        if self.last.get() != Some(one) {
+            self.last.set(Some(one));
+            let mut seen = self.seen.borrow_mut();
+            let mut slots = self.slots.borrow_mut();
+            let slot = &mut slots[owner as usize];
+            if slot.reads.len() == MOST_READS {
+                if !seen.contains(&one) {
+                    slot.full = true;
+                }
+                return;
             }
-            return;
+            if seen.insert(one) {
+                slot.reads.push(read);
+            }
+            if let Some((module, bits)) = bloom {
+                match slot.mod_blooms.binary_search_by_key(&module, |&(m, _)| m) {
+                    Ok(at) => slot.mod_blooms[at].1 |= bits,
+                    Err(at) => slot.mod_blooms.insert_shift(at, (module, bits)),
+                }
+            }
+        } else if let Some((module, bits)) = bloom {
+            let mut slots = self.slots.borrow_mut();
+            if let Some(slot) = slots.get_mut(owner as usize) {
+                match slot.mod_blooms.binary_search_by_key(&module, |&(m, _)| m) {
+                    Ok(at) => slot.mod_blooms[at].1 |= bits,
+                    Err(at) => slot.mod_blooms.insert_shift(at, (module, bits)),
+                }
+            }
         }
-        if seen.insert(one) {
-            slot.reads.push(read);
-        }
+    }
+}
+
+impl ReadSink for OwnedRecorder<'_> {
+    fn read(&self, read: TableRead) {
+        let bloom = match read {
+            TableRead::Names(NameCell::Module { module } | NameCell::Binding { module, .. }) => Some((module, u128::MAX)),
+            _ => None,
+        };
+        self.record_read(read, bloom);
     }
 
     fn binding(&self, module: ItemKey, ns: Namespace, name: &str) {
         let key = self.binding_keys.borrow_mut().key(module, ns, name).key;
-        self.read(TableRead::Names(NameCell::Binding { module, name: key }));
+        let bits = blaze_scope::names_cells::name_bloom_bits(ns, name);
+        self.record_read(TableRead::Names(NameCell::Binding { module, name: key }), Some((module, bits)));
     }
 }
 
@@ -312,5 +372,66 @@ impl ReadOwners for BothOwners<'_, '_> {
     fn leave(&self) {
         self.names.leave();
         self.evals.leave();
+    }
+}
+
+#[cfg(test)]
+mod mod_bloom_tests {
+    use super::*;
+    use blaze_id::ContentId;
+    use blaze_scope::names_cells::name_bloom_bits;
+
+    fn key(id: u8) -> ItemKey {
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x11;
+        bytes[16] = id;
+        ItemKey(ContentId(bytes))
+    }
+
+    #[test]
+    fn owned_recorder_accumulates_isolated_per_owner_mod_blooms() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let rec = OwnedRecorder::new(OwnedRecorderOpts { alloc, owning: Owning::Each });
+        let outer = Want::Fn(key(1));
+        let inner = Want::Adt(key(2));
+        let m1 = key(10);
+        let m2 = key(20);
+
+        rec.enter(outer);
+        rec.binding(m2, Namespace::Types, "Foo");
+        rec.enter(inner);
+        rec.binding(m1, Namespace::Values, "bar");
+        rec.binding(m1, Namespace::Types, "Baz");
+        rec.leave();
+        rec.binding(m1, Namespace::Types, "OuterOnly");
+        rec.leave();
+
+        let mut outer_blooms = AVec::new_in(alloc);
+        rec.mod_blooms_of(outer, &mut |m, b| outer_blooms.push((m, b))).expect("outer blooms");
+        assert_eq!(outer_blooms.len(), 2);
+        assert_eq!(outer_blooms[0], (m1, name_bloom_bits(Namespace::Types, "OuterOnly")));
+        assert_eq!(outer_blooms[1], (m2, name_bloom_bits(Namespace::Types, "Foo")));
+
+        let mut inner_blooms = AVec::new_in(alloc);
+        rec.mod_blooms_of(inner, &mut |m, b| inner_blooms.push((m, b))).expect("inner blooms");
+        assert_eq!(inner_blooms.len(), 1);
+        assert_eq!(
+            inner_blooms[0],
+            (m1, name_bloom_bits(Namespace::Values, "bar") | name_bloom_bits(Namespace::Types, "Baz"))
+        );
+
+        // Planted control: `Owning::Outermost` collapses inner blooms onto `outer`.
+        let planted = OwnedRecorder::new(OwnedRecorderOpts { alloc, owning: Owning::Outermost });
+        planted.enter(outer);
+        planted.enter(inner);
+        planted.binding(m1, Namespace::Values, "bar");
+        planted.leave();
+        planted.leave();
+        let mut p_outer = AVec::new_in(alloc);
+        let mut p_inner = AVec::new_in(alloc);
+        planted.mod_blooms_of(outer, &mut |m, b| p_outer.push((m, b))).expect("planted outer");
+        planted.mod_blooms_of(inner, &mut |m, b| p_inner.push((m, b))).expect("planted inner");
+        assert_eq!(p_outer.as_slice(), &[(m1, name_bloom_bits(Namespace::Values, "bar"))]);
+        assert!(p_inner.is_empty());
     }
 }

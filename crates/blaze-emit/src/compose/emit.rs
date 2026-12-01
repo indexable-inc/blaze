@@ -2610,7 +2610,7 @@ impl<'v, 'r, 'a> Composer<'v, 'r, 'a> {
             });
             match ready {
                 Some(i) => {
-                    let m = self.moves.remove(i);
+                    let m = self.moves.remove_shift(i);
                     self.one_move(m.src, m.dst, m.class)?;
                 }
                 None => {

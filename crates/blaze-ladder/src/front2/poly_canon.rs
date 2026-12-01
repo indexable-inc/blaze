@@ -573,6 +573,10 @@ pub struct ArgInfo {
     /// Layout + ABI fingerprint if the type is sized and has a pure Rust ABI; `None` if unsized,
     /// const, or non-canonicalizable.
     pub layout: Option<LayoutShape>,
+    /// `true` iff this type's Rust-ABI pass is `Pass::Scalar { ty: LirTy::PTR, .. }` (as opposed
+    /// to `LirTy::I64`), used by [`canonicalize_instance_key`] to prove exact LIR `Ty` signature
+    /// equality (`lir_signature_invariant`) for AOT/LTO builds without `PTR` vs `I64` mismatches.
+    pub lir_ptr_scalar: bool,
 }
 
 impl ArgInfo {
@@ -581,28 +585,55 @@ impl ArgInfo {
     pub fn from_layout(ty: PTy, layout: &Layout, needs_drop: bool, ground: PTys<'_>) -> ArgInfo {
         let is_foreign = matches!(ground.node(ty), Ok(PNode::Foreign(_)));
         let thin_pointee = layout.tail == Tail::Sized || is_foreign;
-        let shape = LayoutShape::from_layout(layout, ground);
-        ArgInfo { ty, kind: ParamKind::Type, thin_pointee, needs_drop, layout: shape }
+        let pass = if layout.tail == Tail::Sized { layout.rust_pass(ground).ok() } else { None };
+        let lir_ptr_scalar = matches!(pass, Some(Pass::Scalar { ty: LirTy::PTR, .. }));
+        let shape = pass.and_then(AbiClass::from_pass).map(|abi| LayoutShape {
+            size: layout.size,
+            align: layout.align_bytes(),
+            abi,
+            niche: layout.niche.map(NicheShape::from_niche),
+            uninhabited: layout.uninhabited,
+        });
+        ArgInfo { ty, kind: ParamKind::Type, thin_pointee, needs_drop, layout: shape, lir_ptr_scalar }
     }
 
     /// Builds [`ArgInfo`] for a `PNode::Foreign` extern type (thin pointer, no size, no drop).
     pub const fn foreign(ty: PTy) -> ArgInfo {
-        ArgInfo { ty, kind: ParamKind::Type, thin_pointee: true, needs_drop: false, layout: None }
+        ArgInfo { ty, kind: ParamKind::Type, thin_pointee: true, needs_drop: false, layout: None, lir_ptr_scalar: false }
     }
 
     /// Builds [`ArgInfo`] for an unsized DST (`str`, `[T]`, `dyn Tr`, DST struct).
     pub const fn unsized_ty(ty: PTy, needs_drop: bool) -> ArgInfo {
-        ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop, layout: None }
+        ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop, layout: None, lir_ptr_scalar: false }
     }
 
     /// Builds [`ArgInfo`] for a const generic argument (`PNode::ConstValue`).
     pub const fn const_arg(ty: PTy) -> ArgInfo {
-        ArgInfo { ty, kind: ParamKind::Const, thin_pointee: false, needs_drop: false, layout: None }
+        ArgInfo { ty, kind: ParamKind::Const, thin_pointee: false, needs_drop: false, layout: None, lir_ptr_scalar: false }
     }
 
     /// Builds [`ArgInfo`] for a sized type with known [`LayoutShape`] and `needs_drop`.
+    ///
+    /// Defaults `lir_ptr_scalar` to `true` for `LayoutShape::NON_NULL_PTR` (`&T`/`NonNull<T>`) and
+    /// `false` otherwise (`u64`/`i64`/etc.). Use [`Self::with_lir_ptr_scalar`] when modeling
+    /// nullable pointer scalars (`*const T`, `Option<&T>`) or non-pointer non-null scalars
+    /// (`NonZero<u64>`).
     pub const fn sized(ty: PTy, shape: LayoutShape, needs_drop: bool) -> ArgInfo {
-        ArgInfo { ty, kind: ParamKind::Type, thin_pointee: true, needs_drop, layout: Some(shape) }
+        let lir_ptr_scalar = shape.abi as u8 == AbiClass::Int64 as u8
+            && matches!(
+                shape.niche,
+                Some(n) if n.offset == 0 && n.scalar_bytes == 8 && n.valid_start == 1 && n.valid_end == u64::MAX as u128
+            );
+        ArgInfo { ty, kind: ParamKind::Type, thin_pointee: true, needs_drop, layout: Some(shape), lir_ptr_scalar }
+    }
+
+    /// Overrides [`Self::lir_ptr_scalar`] explicitly (e.g. `*const T` / `Option<&T>` with
+    /// `LayoutShape::INT64` and `lir_ptr_scalar = true`, or `NonZero<u64>` with
+    /// `LayoutShape::NON_NULL_PTR` and `lir_ptr_scalar = false`).
+    #[inline]
+    pub const fn with_lir_ptr_scalar(mut self, lir_ptr_scalar: bool) -> ArgInfo {
+        self.lir_ptr_scalar = lir_ptr_scalar;
+        self
     }
 
     /// Lifts a [`CanonTy`] back into an [`ArgInfo`] (using `placeholder_ty` for non-concrete
@@ -610,18 +641,33 @@ impl ArgInfo {
     /// `canonicalize_args(u, lift(canonicalize_args(u, args))) == canonicalize_args(u, args)`.
     pub const fn from_canon(ct: CanonTy, placeholder_ty: PTy) -> ArgInfo {
         match ct {
-            CanonTy::Unused => {
-                ArgInfo { ty: placeholder_ty, kind: ParamKind::Type, thin_pointee: true, needs_drop: false, layout: Some(LayoutShape::UNIT) }
-            }
-            CanonTy::OpaqueThin => {
-                ArgInfo { ty: placeholder_ty, kind: ParamKind::Type, thin_pointee: true, needs_drop: false, layout: None }
-            }
-            CanonTy::Layout(shape) => {
-                ArgInfo { ty: placeholder_ty, kind: ParamKind::Type, thin_pointee: true, needs_drop: false, layout: Some(shape) }
-            }
+            CanonTy::Unused => ArgInfo {
+                ty: placeholder_ty,
+                kind: ParamKind::Type,
+                thin_pointee: true,
+                needs_drop: false,
+                layout: Some(LayoutShape::UNIT),
+                lir_ptr_scalar: false,
+            },
+            CanonTy::OpaqueThin => ArgInfo {
+                ty: placeholder_ty,
+                kind: ParamKind::Type,
+                thin_pointee: true,
+                needs_drop: false,
+                layout: None,
+                lir_ptr_scalar: false,
+            },
+            CanonTy::Layout(shape) => Self::sized(placeholder_ty, shape, false),
             CanonTy::Concrete(ty) => {
                 // Concrete stays concrete on re-canonicalization: mark non-thin, needs_drop, no layout.
-                ArgInfo { ty, kind: ParamKind::Type, thin_pointee: false, needs_drop: true, layout: None }
+                ArgInfo {
+                    ty,
+                    kind: ParamKind::Type,
+                    thin_pointee: false,
+                    needs_drop: true,
+                    layout: None,
+                    lir_ptr_scalar: false,
+                }
             }
         }
     }
@@ -2795,8 +2841,10 @@ pub fn canonical_representative_pty(
                     Ok(Some(ground.intern(PNode::Ptr(Mutbl::Not, slice)).map_err(full)?))
                 }
                 (AbiClass::WideSlice, 16, 8, Some(n)) if n == NicheShape::NON_NULL_PTR => {
-                    let u8_ty = ground.intern(PNode::Uint(UintTy::U8)).map_err(full)?;
-                    let slice = ground.intern(PNode::Slice(u8_ty)).map_err(full)?;
+                    // Use `&[()]` (not `&[u8]`) so `ptr_facts_for_rust_ty` emits only `NONNULL`,
+                    // never asserting `NOALIAS | READONLY` on `&mut [T]` or `&[UnsafeCell<T>]`.
+                    let unit = ground.intern(PNode::Tuple(List::EMPTY)).map_err(full)?;
+                    let slice = ground.intern(PNode::Slice(unit)).map_err(full)?;
                     Ok(Some(ground.intern(PNode::Ref(Mutbl::Not, slice)).map_err(full)?))
                 }
                 (AbiClass::Indirect, size, align, None) if matches!(align, 1 | 2 | 4 | 8 | 16) && size % align == 0 => {
@@ -2888,8 +2936,14 @@ pub struct CanonicalInstance<'a> {
     pub rep_list: List,
     /// `true` iff at least one parameter collapsed to `Unused`, `OpaqueThin`, or `Layout`.
     pub is_canonicalized: bool,
-    /// `true` iff every canonicalized parameter is `Unused` or `OpaqueThin` (guaranteeing exact
-    /// LIR `Ty` signature equality without `LirTy::PTR` vs `LirTy::I64` coercion for LTO inlining).
+    /// `true` iff every canonicalized parameter preserves exact LIR `Ty` signatures between the
+    /// concrete instantiation and its canonical representative (no `LirTy::PTR` <-> `LirTy::I64`
+    /// mismatch for AOT/LTO inlining and verification).
+    ///
+    /// Always `true` for `Unused`, `OpaqueThin`, and all `Layout` shapes except `AbiClass::Int64`
+    /// arguments whose Rust-ABI scalar `LirTy` (`PTR` vs `I64`) differs from their canonical
+    /// representative (`u64` = `LirTy::I64` for `niche: None`; `&()` = `LirTy::PTR` for
+    /// `niche: Some(NON_NULL_PTR)`).
     pub lir_signature_invariant: bool,
     /// `true` iff `rep_list` strictly differs from the original concrete `args`.
     pub rep_changed: bool,
@@ -2927,8 +2981,13 @@ pub fn canonicalize_instance_key<'a>(
             Some(rep) => {
                 if ct.is_canonicalized() {
                     is_canonicalized = true;
-                    if !matches!(ct, CanonTy::Unused | CanonTy::OpaqueThin) {
-                        lir_signature_invariant = false;
+                    if let CanonTy::Layout(shape) = ct
+                        && shape.abi == AbiClass::Int64
+                    {
+                        let rep_is_ptr = shape.niche == Some(NicheShape::NON_NULL_PTR);
+                        if orig.lir_ptr_scalar != rep_is_ptr {
+                            lir_signature_invariant = false;
+                        }
                     }
                 }
                 if rep != orig.ty {
@@ -3009,6 +3068,930 @@ pub fn poly_body_text_digest(
     }
     h.update(&tokens.to_le_bytes());
     Ok(h.finish())
+}
+
+/// Maximum non-trivia tokens scanned by [`analyze_witness_free_text`] (Rule 18).
+pub const MAX_WITNESS_FREE_TOKENS: usize = 4_096;
+
+/// Pure, sans-IO, worker-order-independent witness-free polymorphization analysis (`Unused` and
+/// `OpaquePtr` only — NEVER `LayoutOnly`) derived strictly from a generic function's immutable
+/// resolved signature (`FnSig`), declared [`Abi`], and item source text (`text`).
+///
+/// Guarantees:
+/// - Zero body typechecking (`check_one` / `try_ensure`), zero ADT head queries beyond the fixed
+///   `LangItem::PhantomData`, 100% deterministic across parallel workers (Rule 25).
+/// - Strictly sound whitelist (Rule 4): any parameter that could be observed by value, deref,
+///   auto-deref coercion, trait dispatch, method call, pointer arithmetic, drop glue, macro,
+///   closure, `const { .. }`, `inline for`, `asm!`, or reflection stays `CanonLevel::Concrete`.
+/// - Every canonicalizable parameter is guaranteed `lir_signature_invariant` (`Unused` -> `()`,
+///   `OpaquePtr` -> `Foreign(OPAQUE_THIN_FOREIGN_KEY)` for thin pointees).
+pub fn analyze_witness_free_text<'a>(
+    sig: &blaze_typeck::FnSig<'_>,
+    abi: blaze_build::Abi,
+    is_impl_method: bool,
+    text: &str,
+    phantom_data: Option<ItemKey>,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, ParamUse>, PolyError> {
+    use parser::{Edition, LexedStr, SyntaxKind};
+
+    let param_count_u32 = sig.parent_count.saturating_add(sig.own_count);
+    if param_count_u32 == 0 {
+        return Ok(Vec::new_in(alloc));
+    }
+    if param_count_u32 > MAX_GENERIC_PARAMS {
+        return Err(PolyError::TooManyParams { count: param_count_u32 });
+    }
+    let param_count = param_count_u32 as usize;
+    let parent_count = sig.parent_count as usize;
+    let own_count = sig.own_count as usize;
+
+    let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
+    let fill_concrete = |u: &mut AVec<'a, ParamUse>, flag: ParamUse| {
+        u.clear();
+        for _ in 0..param_count {
+            u.push(flag);
+        }
+    };
+
+    if abi != blaze_build::Abi::Rust || sig.c_variadic || !sig.legacy_const_generics.is_empty() {
+        fill_concrete(&mut usage, ParamUse::NON_RUST_ABI);
+        return Ok(usage);
+    }
+    if text.is_empty() || own_count == 0 {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+
+    for i in 0..param_count {
+        // Parent generic parameter names live on the enclosing `impl<...>` header, not in the
+        // method's `item_text`, so keep parent params conservatively concrete.
+        let init = if i < parent_count { ParamUse::UNANALYZED_CALLEE } else { ParamUse::NONE };
+        usage.push(init);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SigInputKind {
+        Other,
+        ThinPtr { param: usize, is_raw: bool },
+        Phantom { param: usize },
+    }
+
+    // 1. Walk resolved `FnSig` inputs and output strictly without reading any worker-loaded ADTs.
+    let mut input_kinds: AVec<'_, SigInputKind> = Vec::with_capacity_in(sig.inputs.len(), scratch);
+    for &in_ty in sig.inputs {
+        let kind = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
+            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+                PNode::Param(p) if (p as usize) < param_count => {
+                    SigInputKind::ThinPtr { param: p as usize, is_raw: false }
+                }
+                _ => SigInputKind::Other,
+            },
+            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+                PNode::Param(p) if (p as usize) < param_count => {
+                    SigInputKind::ThinPtr { param: p as usize, is_raw: true }
+                }
+                _ => SigInputKind::Other,
+            },
+            PNode::Adt(k, l) if phantom_data == Some(k) => {
+                let args = sig.types.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                if args.len() == 1
+                    && let PNode::Param(p) = sig.types.node(args[0]).map_err(|_| PolyError::Ty(TyError::NotInRecord(args[0])))?
+                    && (p as usize) < param_count
+                {
+                    SigInputKind::Phantom { param: p as usize }
+                } else {
+                    SigInputKind::Other
+                }
+            }
+            _ => SigInputKind::Other,
+        };
+        input_kinds.push(kind);
+        witness_free_walk_sig_ty(in_ty, sig.types, phantom_data, true, &mut usage, scratch)?;
+    }
+
+    let output_thin_ptr: Option<(usize, bool)> =
+        match sig.types.node(sig.output).map_err(|_| PolyError::Ty(TyError::NotInRecord(sig.output)))? {
+            PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+                PNode::Param(p) if (p as usize) < param_count => Some((p as usize, false)),
+                _ => None,
+            },
+            PNode::Ptr(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
+                PNode::Param(p) if (p as usize) < param_count => Some((p as usize, true)),
+                _ => None,
+            },
+            _ => None,
+        };
+    // Walk `sig.output` with `allow_phantom = false`: returning `PhantomData<T>` can unify a
+    // callee's generic type parameter with `T` via return-type inference without naming `T`.
+    witness_free_walk_sig_ty(sig.output, sig.types, phantom_data, false, &mut usage, scratch)?;
+
+    if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
+        return Ok(usage);
+    }
+
+    // 2. Lex immutable item text into bounded non-trivia tokens (Rule 18).
+    let lexed = LexedStr::new(Edition::Edition2024, text);
+    let mut toks: AVec<'_, (&str, SyntaxKind)> = Vec::new_in(scratch);
+    for i in 0..lexed.len() {
+        let kind = lexed.kind(i);
+        if !kind.is_trivia() {
+            if toks.len() >= MAX_WITNESS_FREE_TOKENS {
+                fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+                return Ok(usage);
+            }
+            toks.push((lexed.text(i), kind));
+        }
+    }
+    if toks.len() < 4 || toks.last().map(|(t, _)| *t) != Some("}") {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+
+    // 3. Parse function header (`#[attr]* qualifiers fn name <own_generics>? (params) ... { body }`).
+    let mut pos: usize = 0;
+    // Skip outer attributes `#[...]`.
+    while pos + 1 < toks.len() && toks[pos].0 == "#" && toks[pos + 1].0 == "[" {
+        let Some(end) = skip_balanced_delim(toks.as_slice(), pos + 1, "[", "]") else {
+            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+            return Ok(usage);
+        };
+        pos = end + 1;
+    }
+    // Scan fn qualifiers up to `fn`.
+    while pos < toks.len() && toks[pos].0 != "fn" {
+        match toks[pos].0 {
+            "pub" => {
+                pos += 1;
+                if pos < toks.len() && toks[pos].0 == "(" {
+                    let Some(end) = skip_balanced_delim(toks.as_slice(), pos, "(", ")") else {
+                        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+                        return Ok(usage);
+                    };
+                    pos = end + 1;
+                }
+            }
+            "default" | "const" | "unsafe" => pos += 1,
+            "extern" => {
+                pos += 1;
+                if pos < toks.len() && toks[pos].1 == SyntaxKind::STRING {
+                    pos += 1;
+                }
+            }
+            _ => {
+                // Reject `async`, `gen`, or unrecognized qualifiers conservatively.
+                fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+                return Ok(usage);
+            }
+        }
+    }
+    if pos + 2 >= toks.len() || toks[pos].0 != "fn" || toks[pos + 1].1 != SyntaxKind::IDENT {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+    pos += 2; // past `fn <name>`
+
+    // Extract own generic parameter names from `<...>`.
+    let mut own_names: AVec<'_, Option<&str>> = Vec::with_capacity_in(own_count, scratch);
+    if pos < toks.len() && toks[pos].0 == "<" {
+        let Some(gen_end) = parse_own_generic_names(toks.as_slice(), pos, &mut own_names) else {
+            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+            return Ok(usage);
+        };
+        pos = gen_end + 1;
+    }
+    if own_names.len() != own_count {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+    for (idx, name_opt) in own_names.iter().enumerate() {
+        if name_opt.is_none() {
+            usage[parent_count + idx] |= ParamUse::CONST_PARAM;
+        }
+    }
+
+    // Parse parameter list `(...)` aligned with `sig.inputs`.
+    if pos >= toks.len() || toks[pos].0 != "(" {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+    let Some(params_end) = skip_balanced_delim(toks.as_slice(), pos, "(", ")") else {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    };
+
+    let mut param_pats: AVec<'_, WitnessParamPat<'_>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
+    if !extract_param_patterns(&toks[pos + 1..params_end], &mut param_pats) || param_pats.len() != sig.inputs.len() {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+    for (k, &in_kind) in input_kinds.iter().enumerate() {
+        if matches!(param_pats[k], WitnessParamPat::Complex) {
+            match in_kind {
+                SigInputKind::ThinPtr { param, .. } | SigInputKind::Phantom { param } => {
+                    usage[param] |= ParamUse::UNANALYZED_CALLEE;
+                }
+                SigInputKind::Other => {}
+            }
+        }
+    }
+
+    // Find the body `{ ... }` by matching backwards from the final `}` token, and reject any `{`
+    // in return type / `where` clause (e.g. `where const { ... }` or const-generic blocks).
+    let body_end = toks.len() - 1;
+    let Some(body_start) = find_matching_open_brace(toks.as_slice(), body_end) else {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    };
+    if body_start <= params_end || toks[params_end + 1..body_start].iter().any(|(t, _)| *t == "{") {
+        fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+        return Ok(usage);
+    }
+    let body = &toks[body_start + 1..body_end];
+
+    // 4. Whole-body conservative disqualifiers (macros, const blocks, closures, nested items, etc.).
+    for (idx, &(t, _)) in body.iter().enumerate() {
+        if t == "!" && body.get(idx + 1).is_some_and(|(n, _)| matches!(*n, "(" | "[" | "{")) {
+            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+            return Ok(usage);
+        }
+        if t == "const" && body.get(idx + 1).is_some_and(|(n, _)| *n == "{") {
+            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+            return Ok(usage);
+        }
+        if t == "|"
+            || (is_impl_method && t == "Self")
+            || matches!(
+                t,
+                "asm"
+                    | "global_asm"
+                    | "inline"
+                    | "dyn"
+                    | "impl"
+                    | "trait"
+                    | "struct"
+                    | "enum"
+                    | "union"
+                    | "fn"
+                    | "type"
+                    | "static"
+                    | "mod"
+                    | "use"
+                    | "macro_rules"
+                    | "async"
+                    | "await"
+                    | "do"
+                    | "defer"
+                    | "yield"
+                    | "offset_of"
+                    | "format_args"
+                    | "move"
+            )
+        {
+            fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
+            return Ok(usage);
+        }
+    }
+
+    // 5a. First pass: verify every type parameter identifier `T_name` in `body` (before checking
+    // value-param cast chains so a disqualified `U` is already `Concrete`).
+    for p in parent_count..param_count {
+        let level = usage[p].level();
+        if level == CanonLevel::Concrete {
+            continue;
+        }
+        let Some(t_name) = own_names[p - parent_count] else {
+            usage[p] |= ParamUse::CONST_PARAM;
+            continue;
+        };
+        // Reject if any value parameter shadows `t_name`.
+        if param_pats.iter().any(|pat| matches!(pat, WitnessParamPat::Ident(n) if *n == t_name)) {
+            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+            continue;
+        }
+        let mut ok = true;
+        for (j, &(tok, _)) in body.iter().enumerate() {
+            if tok != t_name {
+                continue;
+            }
+            if level == CanonLevel::Unused {
+                ok = false;
+                break;
+            }
+            // `OpaquePtr`: `T_name` may ONLY appear in `as * const T_name` / `as * mut T_name`
+            // (never followed by `:` or `<`), either continuing into an `as` chain or directly
+            // returned to `output_thin_ptr == Some((p, true))` or ignored via `let _ = ... ;`.
+            let preceded_by_as_ptr = j >= 3
+                && body[j - 3].0 == "as"
+                && body[j - 2].0 == "*"
+                && matches!(body[j - 1].0, "const" | "mut");
+            if !preceded_by_as_ptr {
+                ok = false;
+                break;
+            }
+            let next_tok = body.get(j + 1).map(|(t, _)| *t);
+            if matches!(next_tok, Some(":" | "<")) {
+                ok = false;
+                break;
+            }
+            let valid_after = match next_tok {
+                Some("as") => true,
+                None => output_thin_ptr == Some((p, true)),
+                Some(";") => {
+                    (body.first().map(|(t, _)| *t) == Some("return")
+                        && j + 2 == body.len()
+                        && output_thin_ptr == Some((p, true)))
+                        || is_let_discard_prefix(body, j)
+                }
+                _ => false,
+            };
+            if !valid_after {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+        }
+    }
+
+    // 5b. Second pass: verify every value parameter bound to each remaining candidate `p`.
+    for p in parent_count..param_count {
+        let level = usage[p].level();
+        if level == CanonLevel::Concrete {
+            continue;
+        }
+        let mut ok = true;
+        for (k, &in_kind) in input_kinds.iter().enumerate() {
+            let (bound_p, is_phantom, is_raw) = match in_kind {
+                SigInputKind::ThinPtr { param, is_raw } => (param, false, is_raw),
+                SigInputKind::Phantom { param } => (param, true, false),
+                SigInputKind::Other => continue,
+            };
+            if bound_p != p {
+                continue;
+            }
+            let pname = match param_pats[k] {
+                WitnessParamPat::Wildcard => continue,
+                WitnessParamPat::Ident(n) => n,
+                WitnessParamPat::Complex => {
+                    ok = false;
+                    break;
+                }
+            };
+            for (idx, &(tok, _)) in body.iter().enumerate() {
+                if tok != pname {
+                    continue;
+                }
+                // Field access (`x.p`) or path segment (`foo::p`) is not the variable `pname`.
+                if idx > 0
+                    && (body[idx - 1].0 == "."
+                        || (idx >= 2 && body[idx - 2].0 == ":" && body[idx - 1].0 == ":"))
+                {
+                    continue;
+                }
+                if idx > 0
+                    && matches!(
+                        body[idx - 1].0,
+                        "*" | "&" | "mut" | "ref" | "!" | "-" | "let" | "const" | "static" | "fn" | "as"
+                    )
+                {
+                    ok = false;
+                    break;
+                }
+                // Pattern 1: `let _ = pname ;` (or at end of body).
+                if is_let_discard_var(body, idx) {
+                    continue;
+                }
+                if is_phantom || level == CanonLevel::Unused {
+                    ok = false;
+                    break;
+                }
+                // Pattern 2: direct return of `pname` matching `sig.output` (`&P` / `*const P`).
+                if output_thin_ptr.is_some_and(|(out_p, _)| out_p == p)
+                    && is_direct_return_var(body, idx)
+                {
+                    continue;
+                }
+                // Pattern 3: `pname as ...` pointer-cast chain erasing `T` or returning `*const Q`.
+                if is_safe_ptr_cast_chain(
+                    body,
+                    idx,
+                    is_raw,
+                    parent_count,
+                    own_names.as_slice(),
+                    usage.as_slice(),
+                    output_thin_ptr,
+                ) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            usage[p] |= ParamUse::UNANALYZED_CALLEE;
+        }
+    }
+
+    // Invariant check: witness-free analysis never emits `LayoutOnly`.
+    for u in usage.iter_mut() {
+        if u.level() == CanonLevel::LayoutOnly {
+            *u |= ParamUse::UNANALYZED_CALLEE;
+        }
+    }
+    Ok(usage)
+}
+
+fn witness_free_walk_sig_ty(
+    root: PTy,
+    tys: PTys<'_>,
+    phantom_data: Option<ItemKey>,
+    allow_phantom: bool,
+    usage: &mut [ParamUse],
+    scratch: Alloc<'_>,
+) -> Result<(), PolyError> {
+    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::with_capacity_in(16, scratch);
+    stack.push((root, WalkCtx::ByValue));
+    let mut visited: usize = 0;
+    while let Some((ty, ctx)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_TYPE_WALK_NODES {
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
+        }
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+        match node {
+            PNode::Bool
+            | PNode::Char
+            | PNode::Int(_)
+            | PNode::Uint(_)
+            | PNode::Float(_)
+            | PNode::Str
+            | PNode::Never
+            | PNode::Foreign(_)
+            | PNode::ExAuto(_)
+            | PNode::Infer
+            | PNode::Error => {}
+            PNode::Param(i) => {
+                let idx = i as usize;
+                if idx >= usage.len() {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: usage.len() as u32 });
+                }
+                let flag = match ctx {
+                    WalkCtx::Phantom => ParamUse::PHANTOM,
+                    WalkCtx::BehindThinPtr => ParamUse::OPAQUE_PTR,
+                    WalkCtx::ByValue | WalkCtx::Concrete => ParamUse::UNANALYZED_CALLEE,
+                };
+                usage[idx] |= flag;
+            }
+            PNode::ConstParam(i) => {
+                let idx = i as usize;
+                if idx >= usage.len() {
+                    return Err(PolyError::ParamOutOfRange { index: i, param_count: usage.len() as u32 });
+                }
+                usage[idx] |= ParamUse::CONST_PARAM;
+            }
+            PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+                let next_ctx = if ctx == WalkCtx::Phantom {
+                    WalkCtx::Phantom
+                } else if ctx == WalkCtx::ByValue
+                    && matches!(tys.node(inner), Ok(PNode::Param(_)))
+                {
+                    WalkCtx::BehindThinPtr
+                } else {
+                    WalkCtx::Concrete
+                };
+                stack.push((inner, next_ctx));
+            }
+            PNode::Adt(k, l) => {
+                let args = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let next_ctx = if ctx == WalkCtx::Phantom || (allow_phantom && ctx == WalkCtx::ByValue && phantom_data == Some(k)) {
+                    WalkCtx::Phantom
+                } else {
+                    WalkCtx::Concrete
+                };
+                for &arg in args {
+                    stack.push((arg, next_ctx));
+                }
+            }
+            PNode::Tuple(l)
+            | PNode::Record(_, l)
+            | PNode::Union(l)
+            | PNode::FnPtr(l, _)
+            | PNode::FnDef(_, l)
+            | PNode::Alias { args: l, .. }
+            | PNode::Opaque(_, l)
+            | PNode::Dynamic(l)
+            | PNode::ExTrait(_, l)
+            | PNode::Closure { args: l, .. }
+            | PNode::Coroutine { args: l, .. } => {
+                let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                for &child in items {
+                    stack.push((child, next_ctx));
+                }
+            }
+            PNode::Array(elem, len) => {
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                stack.push((elem, next_ctx));
+                stack.push((len, next_ctx));
+            }
+            PNode::Slice(elem) => {
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                stack.push((elem, next_ctx));
+            }
+            PNode::Pat(base, ranges) => {
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                stack.push((base, next_ctx));
+                let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
+                for &r in items {
+                    stack.push((r, next_ctx));
+                }
+            }
+            PNode::ConstValue { ty: cty, .. } => {
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                stack.push((cty, next_ctx));
+            }
+            PNode::ExProj { args, term, .. } => {
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
+                for &child in items {
+                    stack.push((child, next_ctx));
+                }
+                stack.push((term, next_ctx));
+            }
+            PNode::Future(_, a, b) => {
+                let next_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
+                stack.push((a, next_ctx));
+                stack.push((b, next_ctx));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn skip_balanced_delim(
+    toks: &[(&str, parser::SyntaxKind)],
+    start: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    if toks.get(start).map(|(t, _)| *t) != Some(open) {
+        return None;
+    }
+    let mut depth: usize = 0;
+    for (i, &(t, _)) in toks.iter().enumerate().skip(start) {
+        if t == open {
+            depth += 1;
+        } else if t == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_open_brace(toks: &[(&str, parser::SyntaxKind)], close_idx: usize) -> Option<usize> {
+    if toks.get(close_idx).map(|(t, _)| *t) != Some("}") {
+        return None;
+    }
+    let mut depth: usize = 0;
+    for i in (0..=close_idx).rev() {
+        match toks[i].0 {
+            "}" => depth += 1,
+            "{" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_own_generic_names<'t>(
+    toks: &[(&'t str, parser::SyntaxKind)],
+    open_angle: usize,
+    out: &mut AVec<'_, Option<&'t str>>,
+) -> Option<usize> {
+    use parser::SyntaxKind;
+
+    if toks.get(open_angle).map(|(t, _)| *t) != Some("<") {
+        return None;
+    }
+    let mut angle_depth: usize = 1;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut at_param_start = true;
+    let mut i = open_angle + 1;
+    while i < toks.len() {
+        let (t, kind) = toks[i];
+        if angle_depth == 1 && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if t == ">" && !matches!(toks[i - 1].0, "-" | "=") {
+                return Some(i);
+            }
+            if t == "," {
+                at_param_start = true;
+                i += 1;
+                continue;
+            }
+            if at_param_start {
+                if t == "#" && toks.get(i + 1).map(|(n, _)| *n) == Some("[") {
+                    let end = skip_balanced_delim(toks, i + 1, "[", "]")?;
+                    i = end + 1;
+                    continue;
+                }
+                at_param_start = false;
+                if kind == SyntaxKind::LIFETIME_IDENT {
+                    i += 1;
+                    continue;
+                } else if t == "const" {
+                    out.push(None);
+                    i += 1;
+                    continue;
+                } else if kind == SyntaxKind::IDENT {
+                    out.push(Some(t));
+                    i += 1;
+                    continue;
+                } else {
+                    return None;
+                }
+            }
+        }
+        match t {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.checked_sub(1)?,
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = bracket_depth.checked_sub(1)?,
+            "{" => brace_depth += 1,
+            "}" => brace_depth = brace_depth.checked_sub(1)?,
+            "<" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => angle_depth += 1,
+            ">" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0
+                && !matches!(toks[i - 1].0, "-" | "=") =>
+            {
+                angle_depth = angle_depth.checked_sub(1)?;
+                if angle_depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum WitnessParamPat<'t> {
+    Wildcard,
+    Ident(&'t str),
+    Complex,
+}
+
+fn extract_param_patterns<'t>(
+    params: &[(&'t str, parser::SyntaxKind)],
+    out: &mut AVec<'_, WitnessParamPat<'t>>,
+) -> bool {
+    let mut start: usize = 0;
+    let mut paren: usize = 0;
+    let mut bracket: usize = 0;
+    let mut brace: usize = 0;
+    let mut angle: usize = 0;
+    let mut i: usize = 0;
+    while i <= params.len() {
+        let at_end = i == params.len();
+        let is_comma = !at_end
+            && paren == 0
+            && bracket == 0
+            && brace == 0
+            && angle == 0
+            && params[i].0 == ",";
+        if at_end || is_comma {
+            let slice = &params[start..i];
+            if !slice.is_empty() {
+                out.push(classify_param_slice(slice));
+            }
+            start = i + 1;
+            i += 1;
+            continue;
+        }
+        let t = params[i].0;
+        match t {
+            "(" => paren += 1,
+            ")" => {
+                let Some(next) = paren.checked_sub(1) else { return false };
+                paren = next;
+            }
+            "[" => bracket += 1,
+            "]" => {
+                let Some(next) = bracket.checked_sub(1) else { return false };
+                bracket = next;
+            }
+            "{" => brace += 1,
+            "}" => {
+                let Some(next) = brace.checked_sub(1) else { return false };
+                brace = next;
+            }
+            "<" if paren == 0 && bracket == 0 && brace == 0 => angle += 1,
+            ">" if paren == 0 && bracket == 0 && brace == 0 && (i == 0 || !matches!(params[i - 1].0, "-" | "=")) => {
+                angle = angle.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    paren == 0 && bracket == 0 && brace == 0
+}
+
+fn classify_param_slice<'t>(slice: &[(&'t str, parser::SyntaxKind)]) -> WitnessParamPat<'t> {
+    let mut k = 0usize;
+    while k + 1 < slice.len() && slice[k].0 == "#" && slice[k + 1].0 == "[" {
+        let Some(end) = skip_balanced_delim(slice, k + 1, "[", "]") else {
+            return WitnessParamPat::Complex;
+        };
+        k = end + 1;
+    }
+    if slice.get(k).map(|(t, _)| *t) == Some("mut") {
+        k += 1;
+    }
+    let Some(&(tok, kind)) = slice.get(k) else {
+        return WitnessParamPat::Complex;
+    };
+    if slice.get(k + 1).map(|(t, _)| *t) != Some(":") {
+        return WitnessParamPat::Complex;
+    }
+    if tok == "_" {
+        WitnessParamPat::Wildcard
+    } else if kind == parser::SyntaxKind::IDENT {
+        WitnessParamPat::Ident(tok)
+    } else {
+        WitnessParamPat::Complex
+    }
+}
+
+fn is_let_discard_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool {
+    idx >= 3
+        && body[idx - 3].0 == "let"
+        && body[idx - 2].0 == "_"
+        && body[idx - 1].0 == "="
+        && matches!(body.get(idx + 1).map(|(t, _)| *t), None | Some(";"))
+}
+
+fn is_let_discard_prefix(body: &[(&str, parser::SyntaxKind)], end_idx: usize) -> bool {
+    let mut k = end_idx;
+    while k > 0 {
+        if matches!(body[k].0, ";" | "{" | "}" | "(" | ")" | "[" | "]" | ",") {
+            return false;
+        }
+        if k >= 3 && body[k - 3].0 == "let" && body[k - 2].0 == "_" && body[k - 1].0 == "=" {
+            return true;
+        }
+        k -= 1;
+    }
+    false
+}
+
+fn is_direct_return_var(body: &[(&str, parser::SyntaxKind)], idx: usize) -> bool {
+    // 1. Sole tail expression `{ p }`.
+    if body.len() == 1 && idx == 0 {
+        return true;
+    }
+    // 2. `{ return p }` or `{ return p ; }`.
+    if idx == 1
+        && body[0].0 == "return"
+        && (body.len() == 2 || (body.len() == 3 && body[2].0 == ";"))
+    {
+        return true;
+    }
+    // 3. `{ if <cond> { a } else { b } }` where `idx` is the sole token in the `then` or `else` block.
+    if body.first().map(|(t, _)| *t) == Some("if")
+        && idx >= 2
+        && body.get(idx - 1).map(|(t, _)| *t) == Some("{")
+        && body.get(idx + 1).map(|(t, _)| *t) == Some("}")
+    {
+        // Confirm top-level `if <cond> { x } else { y }` spans the entire body cleanly.
+        let then_open = body.iter().position(|(t, _)| *t == "{");
+        if let Some(to) = then_open
+            && to + 7 == body.len()
+            && body[to + 2].0 == "}"
+            && body[to + 3].0 == "else"
+            && body[to + 4].0 == "{"
+            && body[to + 6].0 == "}"
+            && (idx == to + 1 || idx == to + 5)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_ptr_cast_chain(
+    body: &[(&str, parser::SyntaxKind)],
+    var_idx: usize,
+    start_is_raw: bool,
+    parent_count: usize,
+    own_names: &[Option<&str>],
+    usage: &[ParamUse],
+    output_thin_ptr: Option<(usize, bool)>,
+) -> bool {
+    let mut pos = var_idx;
+    let mut is_raw = start_is_raw;
+    let mut target_param: Option<usize> = None;
+    let mut saw_any_as = false;
+
+    while body.get(pos + 1).map(|(t, _)| *t) == Some("as") {
+        saw_any_as = true;
+        let Some(&(next, _)) = body.get(pos + 2) else {
+            return false;
+        };
+        if matches!(next, "usize" | "isize") {
+            if !is_raw {
+                return false;
+            }
+            // Cast to integer address completely erases `T`!
+            return true;
+        }
+        if next != "*" {
+            return false;
+        }
+        let Some(&(qual, _)) = body.get(pos + 3) else {
+            return false;
+        };
+        if !matches!(qual, "const" | "mut") {
+            return false;
+        }
+        let Some(&(pt, _)) = body.get(pos + 4) else {
+            return false;
+        };
+        if pt == "(" && body.get(pos + 5).map(|(t, _)| *t) == Some(")") {
+            // `*const ()` / `*mut ()`: completely erases `T`!
+            return true;
+        }
+        if matches!(
+            pt,
+            "u8" | "i8"
+                | "u16"
+                | "i16"
+                | "u32"
+                | "i32"
+                | "u64"
+                | "i64"
+                | "usize"
+                | "isize"
+                | "bool"
+                | "char"
+                | "f32"
+                | "f64"
+        ) {
+            // Concrete primitive raw pointer: completely erases `T`!
+            return true;
+        }
+        // Check if `pt` is a non-Concrete candidate own type param of this function.
+        let found_param = own_names
+            .iter()
+            .enumerate()
+            .find_map(|(idx, n)| (*n == Some(pt)).then_some(parent_count + idx));
+        let Some(qp) = found_param else {
+            return false;
+        };
+        if usage[qp].level() == CanonLevel::Concrete {
+            return false;
+        }
+        if matches!(body.get(pos + 5).map(|(t, _)| *t), Some(":" | "<")) {
+            return false;
+        }
+        pos += 4;
+        is_raw = true;
+        target_param = Some(qp);
+    }
+
+    if !saw_any_as {
+        return false;
+    }
+    // Cast chain ended at `*const Q` / `*mut Q`: only sound when directly returned to matching
+    // raw-pointer return type `output_thin_ptr == Some((Q, true))` or discarded via `let _ = ...;`.
+    let Some(qp) = target_param else {
+        return false;
+    };
+    match body.get(pos + 1).map(|(t, _)| *t) {
+        None => output_thin_ptr == Some((qp, true)),
+        Some(";") => {
+            (body.first().map(|(t, _)| *t) == Some("return")
+                && pos + 2 == body.len()
+                && output_thin_ptr == Some((qp, true)))
+                || is_let_discard_prefix(body, pos)
+        }
+        _ => false,
+    }
 }
 
 /// Appends a deterministic, table-index-independent structural pre-order encoding of `roots` in
@@ -6271,5 +7254,384 @@ mod tests {
             k_tid_u8.symbol, planted_refl_u8.symbol,
             "real REFLECTION guard MUST produce a strictly different key from the planted-bug key"
         );
+    }
+
+    #[test]
+    fn lir_signature_invariant_allows_matching_layouts_and_blocks_ptr_i64_mismatch() {
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        let mut g = PortableTys::new_in(alloc);
+        let g_u64 = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let g_i64 = g.intern(PNode::Int(IntTy::I64)).unwrap();
+        let g_adt_a = g.intern(PNode::Adt(ItemKey(0xAA11), List::EMPTY)).unwrap();
+        let g_adt_b = g.intern(PNode::Adt(ItemKey(0xAA12), List::EMPTY)).unwrap();
+        let g_ref_a = g.intern(PNode::Ref(Mutbl::Not, g_adt_a)).unwrap();
+        let g_ref_b = g.intern(PNode::Ref(Mutbl::Not, g_adt_b)).unwrap();
+        let g_ptr_a = g.intern(PNode::Ptr(Mutbl::Not, g_adt_a)).unwrap();
+        let g_nz_u64 = g.intern(PNode::Adt(ItemKey(0xAA13), List::EMPTY)).unwrap();
+        let g_zst_a = g.intern(PNode::Adt(ItemKey(0xAA14), List::EMPTY)).unwrap();
+        let g_zst_b = g.intern(PNode::Adt(ItemKey(0xAA15), List::EMPTY)).unwrap();
+
+        let fn_id = ItemKey(0xF00D_0100);
+        let layout_usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
+
+        // 1. Plain 16B Indirect structs (`Pass::Ref` -> `[u64; 2]` `Pass::Ref`): LIR-invariant!
+        let k_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_adt_a, LayoutShape::plain(16, 8, AbiClass::Indirect), false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        let k_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_adt_b, LayoutShape::plain(16, 8, AbiClass::Indirect), false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(k_a.is_canonicalized && k_a.lir_signature_invariant);
+        assert_eq!(k_a.symbol, k_b.symbol);
+
+        // 2. Non-null references (`LirTy::PTR` -> `&()` `LirTy::PTR`): LIR-invariant!
+        let k_ref_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ref_a, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        let k_ref_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ref_b, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(k_ref_a.is_canonicalized && k_ref_a.lir_signature_invariant);
+        assert_eq!(k_ref_a.symbol, k_ref_b.symbol);
+
+        // 3. Plain 64-bit integer scalars (`u64` / `i64`, `LirTy::I64` -> `u64` `LirTy::I64`): LIR-invariant!
+        let k_u64 = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_u64, LayoutShape::INT64, false).with_lir_ptr_scalar(false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        let k_i64 = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_i64, LayoutShape::INT64, false).with_lir_ptr_scalar(false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(k_u64.is_canonicalized && k_u64.lir_signature_invariant);
+        assert!(k_i64.is_canonicalized && k_i64.lir_signature_invariant);
+        assert_eq!(k_u64.symbol, k_i64.symbol);
+
+        // 4. ZST structs (`Pass::Ignore` -> `()` `Pass::Ignore`): LIR-invariant!
+        let k_zst_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_zst_a, LayoutShape::UNIT, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        let k_zst_b = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_zst_b, LayoutShape::UNIT, false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(k_zst_a.is_canonicalized && k_zst_a.lir_signature_invariant);
+        assert_eq!(k_zst_a.symbol, k_zst_b.symbol);
+
+        // 5. Nullable raw pointer `*const A` (`LirTy::PTR` -> rep `u64` `LirTy::I64`):
+        //    shares machine-code key in JIT, MUST flag `lir_signature_invariant == false` for AOT!
+        let k_ptr_a = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_ptr_a, LayoutShape::INT64, false).with_lir_ptr_scalar(true)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(k_ptr_a.is_canonicalized);
+        assert!(
+            !k_ptr_a.lir_signature_invariant,
+            "*const A (LirTy::PTR) -> u64 (LirTy::I64) MUST NOT claim lir_signature_invariant"
+        );
+
+        // 6. `NonZero<u64>` (`LirTy::I64` with NON_NULL_PTR niche -> rep `&()` `LirTy::PTR`):
+        //    MUST flag `lir_signature_invariant == false` for AOT!
+        let k_nz_u64 = canonicalize_instance_key(
+            fn_id,
+            &layout_usage,
+            &[ArgInfo::sized(g_nz_u64, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(false)],
+            &mut g,
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert!(k_nz_u64.is_canonicalized);
+        assert!(
+            !k_nz_u64.lir_signature_invariant,
+            "NonZero<u64> (LirTy::I64) -> &() (LirTy::PTR) MUST NOT claim lir_signature_invariant"
+        );
+    }
+
+    #[test]
+    fn witness_free_text_analysis_soundness_and_adversarial_controls() {
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        let phantom_k = ItemKey(0xFACE_0001);
+        let mut t = PortableTys::new_in(alloc);
+        let p0 = t.intern(PNode::Param(0)).unwrap();
+        let p1 = t.intern(PNode::Param(1)).unwrap();
+        let ref_p0 = t.intern(PNode::Ref(Mutbl::Not, p0)).unwrap();
+        let ref_p1 = t.intern(PNode::Ref(Mutbl::Not, p1)).unwrap();
+        let ptr_p0 = t.intern(PNode::Ptr(Mutbl::Not, p0)).unwrap();
+        let ptr_p1 = t.intern(PNode::Ptr(Mutbl::Not, p1)).unwrap();
+        let u64_ty = t.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let usize_ty = t.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let u8_ty = t.intern(PNode::Uint(UintTy::U8)).unwrap();
+        let ref_u8 = t.intern(PNode::Ref(Mutbl::Not, u8_ty)).unwrap();
+        let bool_ty = t.intern(PNode::Bool).unwrap();
+        let p0_list = t.intern_list(&[p0]).unwrap();
+        let phantom_p0 = t.intern(PNode::Adt(phantom_k, p0_list)).unwrap();
+
+        let t_view = t.view();
+        fn mk_sig<'a>(
+            types: PTys<'a>,
+            parent_count: u32,
+            own_count: u32,
+            inputs: &'a [PTy],
+            output: PTy,
+        ) -> blaze_typeck::FnSig<'a> {
+            blaze_typeck::FnSig {
+                types,
+                parent_count,
+                own_count,
+                declared_count: own_count,
+                self_param: false,
+                inputs,
+                output,
+                header: blaze_typeck::FnPtrHeader::RUST,
+                c_variadic: false,
+                legacy_const_generics: &[],
+            }
+        }
+
+        // Positive cases: Unused and OpaquePtr.
+        use blaze_build::Abi;
+        let in_tag = [u64_ty];
+        let s_tag = mk_sig(t_view, 0, 1, &in_tag, u64_ty);
+        let u_tag = analyze_witness_free_text(
+            &s_tag,
+            Abi::Rust,
+            false,
+            "fn tag<T>(x: u64) -> u64 { x + 1 }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_tag[0].level(), CanonLevel::Unused);
+
+        let in_mark = [phantom_p0, u64_ty];
+        let s_mark = mk_sig(t_view, 0, 1, &in_mark, u64_ty);
+        let u_mark = analyze_witness_free_text(
+            &s_mark,
+            Abi::Rust,
+            false,
+            "fn mark<T>(_: PhantomData<T>, x: u64) -> u64 { x + 1 }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_mark[0].level(), CanonLevel::Unused);
+
+        let in_ptr_addr = [ref_p0];
+        let s_ptr_addr = mk_sig(t_view, 0, 1, &in_ptr_addr, usize_ty);
+        let u_ptr_addr = analyze_witness_free_text(
+            &s_ptr_addr,
+            Abi::Rust,
+            false,
+            "#[inline(never)]\nfn ptr_addr<T>(p: &T) -> usize { p as *const T as usize }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_ptr_addr[0].level(), CanonLevel::OpaquePtr);
+
+        let in_raw = [ptr_p0];
+        let s_raw = mk_sig(t_view, 0, 1, &in_raw, usize_ty);
+        let u_raw = analyze_witness_free_text(
+            &s_raw,
+            Abi::Rust,
+            false,
+            "fn raw_addr<T>(p: *const T) -> usize { p as usize }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_raw[0].level(), CanonLevel::OpaquePtr);
+
+        let in_cast = [ptr_p0];
+        let s_cast = mk_sig(t_view, 0, 2, &in_cast, ptr_p1);
+        let u_cast = analyze_witness_free_text(
+            &s_cast,
+            Abi::Rust,
+            false,
+            "fn cast<T, U>(p: *const T) -> *const U { p as *const U }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_cast[0].level(), CanonLevel::OpaquePtr);
+        assert_eq!(u_cast[1].level(), CanonLevel::OpaquePtr);
+
+        let in_id_ref = [ref_p0];
+        let s_id_ref = mk_sig(t_view, 0, 1, &in_id_ref, ref_p0);
+        let u_id_ref = analyze_witness_free_text(
+            &s_id_ref,
+            Abi::Rust,
+            false,
+            "fn id_ref<T>(p: &T) -> &T { p }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_id_ref[0].level(), CanonLevel::OpaquePtr);
+
+        let in_select = [bool_ty, ref_p0, ref_p0];
+        let s_select = mk_sig(t_view, 0, 1, &in_select, ref_p0);
+        let u_select = analyze_witness_free_text(
+            &s_select,
+            Abi::Rust,
+            false,
+            "fn select_ref<T>(c: bool, a: &T, b: &T) -> &T { if c { a } else { b } }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_select[0].level(), CanonLevel::OpaquePtr);
+
+        let in_pair = [ref_p0, ref_p1];
+        let s_pair = mk_sig(t_view, 0, 2, &in_pair, usize_ty);
+        let u_pair = analyze_witness_free_text(
+            &s_pair,
+            Abi::Rust,
+            false,
+            "fn pair_first<T, U>(a: &T, _b: &U) -> usize { ptr_addr(a) }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_pair[0].level(), CanonLevel::Concrete, "a passed to unknown callee stays Concrete");
+        assert_eq!(u_pair[1].level(), CanonLevel::OpaquePtr, "unused _b: &U is OpaquePtr");
+
+        // Adversarial controls (MUST ALL stay Concrete!).
+        let bad_ref_cases = [
+            "fn f<T>(_: &T) -> usize { const { type_name::<T>() }; 0 }",
+            "fn f<T>(_: &T) -> usize { size_of::<T>() }",
+            "fn f<T: Tag>(p: &T) -> usize { p.tag() }",
+            "fn f<T>(p: &T) -> usize { helper(p) }",
+            "fn f<T>(p: &T) -> usize { secret_macro!(p) }",
+            "fn f<T>(p: &T) -> usize { let q = p; q as *const T as usize }",
+            "fn f<T>(&x: &T) -> usize { x as usize }",
+            "fn f<T>(p: &T) -> usize { p as *const T == infer_call() }",
+            "fn f<T>(p: &T) -> usize { let c = || p.tag(); c() }",
+        ];
+        for src in bad_ref_cases {
+            let u = analyze_witness_free_text(&s_ptr_addr, Abi::Rust, false, src, Some(phantom_k), alloc, alloc).unwrap();
+            assert_eq!(u[0].level(), CanonLevel::Concrete, "adversarial case MUST stay Concrete: {src}");
+        }
+
+        // Deref coercion `&T -> &u8` MUST stay Concrete!
+        let in_deref = [ref_p0];
+        let s_deref_coerce = mk_sig(t_view, 0, 1, &in_deref, ref_u8);
+        let u_deref = analyze_witness_free_text(
+            &s_deref_coerce,
+            Abi::Rust,
+            false,
+            "fn deref_coerce<T: Deref<Target = u8>>(p: &T) -> &u8 { p }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_deref[0].level(), CanonLevel::Concrete, "auto-deref coercion must stay Concrete");
+
+        // Sneaky PhantomData<T> passed to generic helper MUST stay Concrete!
+        let u_sneaky_phantom = analyze_witness_free_text(
+            &s_mark,
+            Abi::Rust,
+            false,
+            "fn sneaky<T>(p: PhantomData<T>, x: u64) -> u64 { reflect(p); x }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_sneaky_phantom[0].level(), CanonLevel::Concrete, "PhantomData param passed to callee must stay Concrete");
+
+        // Pointer arithmetic `p.add(1)` MUST stay Concrete!
+        let u_ptr_add = analyze_witness_free_text(
+            &s_raw,
+            Abi::Rust,
+            false,
+            "fn add_one<T>(p: *const T) -> usize { unsafe { p.add(1) as usize } }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_ptr_add[0].level(), CanonLevel::Concrete, "pointer arithmetic must stay Concrete");
+
+        // `T` used by value in signature MUST stay Concrete in witness-free mode (never LayoutOnly)!
+        let in_byval = [p0];
+        let s_byval = mk_sig(t_view, 0, 1, &in_byval, p0);
+        let u_byval = analyze_witness_free_text(
+            &s_byval,
+            Abi::Rust,
+            false,
+            "fn id<T>(x: T) -> T { x }",
+            Some(phantom_k),
+            alloc,
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(u_byval[0].level(), CanonLevel::Concrete, "by-value param is not witness-free");
     }
 }

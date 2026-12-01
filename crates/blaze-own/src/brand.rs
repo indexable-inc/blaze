@@ -6,7 +6,8 @@
 use core::{
     alloc::{Allocator, Layout},
     any::type_name,
-    mem::{DropGuard, size_of},
+    mem::{DropGuard, ManuallyDrop, size_of},
+    ops::{Deref, DerefMut},
     ptr::{self, NonNull},
 };
 
@@ -151,9 +152,89 @@ impl<T: DropWith<C>, U: DropWith<C>, C: Copy> DropWith<C> for (T, U) {
     fn drop_with(self, cx: C) {
         let (first, second) = self;
         // Run `second.drop_with(cx)` even if `first.drop_with(cx)` unwinds.
-        let _guard = DropGuard::new(second, move |s| s.drop_with(cx));
+        let _guard = LinearGuard::new(second, move |s| s.drop_with(cx));
         first.drop_with(cx);
     }
+}
+
+/// Scoped teardown guard for `#[blaze::linear]` values (counterpart to [`core::mem::DropGuard`]).
+///
+/// [`LinearGuard::new`] takes ownership of `value` (`#[blaze::consumes]`) and pairs it with a
+/// teardown closure `f: FnOnce(T)`. Either [`LinearGuard::dismiss`] returns `value` by value
+/// (restoring its linear obligation in the caller) and drops `f` without calling it, or dropping
+/// the guard invokes `f(value)` so `value` is explicitly consumed on early return or unwind.
+pub struct LinearGuard<T, F: FnOnce(T)> {
+    value: ManuallyDrop<T>,
+    f: ManuallyDrop<F>,
+}
+
+impl<T, F: FnOnce(T)> LinearGuard<T, F> {
+    /// Guards `value` with teardown closure `f`, which runs if the guard drops without being
+    /// dismissed.
+    #[inline]
+    pub fn new(#[blaze::consumes] value: T, f: F) -> Self {
+        Self { value: ManuallyDrop::new(value), f: ManuallyDrop::new(f) }
+    }
+
+    /// Consumes the guard without running its teardown closure, returning the guarded value.
+    #[inline]
+    pub fn dismiss(#[blaze::consumes] guard: Self) -> T {
+        let mut guard = ManuallyDrop::new(guard);
+        // SAFETY: `guard` is wrapped in `ManuallyDrop` so `Drop::drop` will not run; `value` is
+        // taken out once and `f` is dropped once.
+        let value = unsafe { ManuallyDrop::take(&mut guard.value) };
+        // SAFETY: `f` has not been dropped or taken and `guard` will not drop again.
+        unsafe { ManuallyDrop::drop(&mut guard.f) };
+        value
+    }
+}
+
+impl<T, F: FnOnce(T)> Deref for LinearGuard<T, F> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T, F: FnOnce(T)> DerefMut for LinearGuard<T, F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for LinearGuard<T, F> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `Drop::drop` runs at most once (and never after `dismiss`), so `value` and `f`
+        // are each taken out once.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        let f = unsafe { ManuallyDrop::take(&mut self.f) };
+        f(value);
+    }
+}
+
+/// Linear-preserving counterpart to [`core::mem::replace`]: moves `src` into `dest` and returns
+/// the previous value by value without dropping either.
+#[inline]
+pub fn replace_linear<T>(#[blaze::consumes] dest: &mut T, #[blaze::consumes] src: T) -> T {
+    core::mem::replace(dest, src)
+}
+
+/// Linear-preserving counterpart to [`core::mem::swap`]: exchanges `*a` and `*b` in place without
+/// dropping either value.
+#[inline]
+pub fn swap_linear<T>(#[blaze::consumes] a: &mut T, #[blaze::consumes] b: &mut T) {
+    core::mem::swap(a, b);
+}
+
+/// Linear-preserving counterpart to [`Option::take`]: replaces `*slot` with `None` and returns the
+/// previous value by value without dropping it.
+#[inline]
+pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
+    slot.take()
 }
 
 /// A bump arena borrowed for `'a`, as a value: one word, `Copy`. What a function takes to build

@@ -7,7 +7,7 @@
 //! size_of::<<$variant>::Counter>() { .. } } }` in `impl<R: Rounds, V: Variant> Backend<R, V>`'s
 //! `write_par_ks_blocks` (tempo t1500: 5 tests NOT RUN, "a qualified path with no trait
 //! (`<T>::X`)", expanded type `<V >:: Counter`). Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain`, as tests/front2_self_where_assoc.rs does.
+//! `$HOME/.blaze/toolchain`, as tests/front2_self_where_assoc.rs does.
 //!
 //! What it prints when right:
 //! `keep: signature made; missing: refused: AssocNotFound..; two: refused: AssocAmbiguous..;
@@ -53,7 +53,7 @@ fn concrete() -> <Legacy>::Counter { 0 }
 fn qualified_path_with_no_trait_is_type_relative() {
     let alloc = Alloc::global();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/qnt/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

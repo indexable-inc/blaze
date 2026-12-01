@@ -1466,11 +1466,11 @@ impl<'a> OpenedHeldBodies<'a> {
         let hb_raw = snapshot
             .get(parts.held_bodies)
             .map_err(|error| HeldBodiesLoadError::Snapshot { key: parts.held_bodies, error })?
-            .ok_or(HeldBodiesLoadError::MissingHeldBodies(parts.held_bodies))?;
+            .ok_or_else(|| HeldBodiesLoadError::MissingHeldBodies(parts.held_bodies))?;
         let tree_raw = snapshot
             .get(parts.tree_record)
             .map_err(|error| HeldBodiesLoadError::Snapshot { key: parts.tree_record, error })?
-            .ok_or(HeldBodiesLoadError::MissingTreeRecord(parts.tree_record))?;
+            .ok_or_else(|| HeldBodiesLoadError::MissingTreeRecord(parts.tree_record))?;
         let hb_aligned = if hb_raw.as_ptr().align_offset(16) == 0 {
             hb_raw
         } else {

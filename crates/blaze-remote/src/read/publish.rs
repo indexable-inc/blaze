@@ -12,6 +12,7 @@ use blaze_keyed::store::{ENTRY, StoreError};
 use blaze_own::{Alloc, Vec};
 
 use super::form::{self, Head, Object, PAGE_ENTRIES_MOST, REMOTE_ENTRY, Row};
+use crate::pack::{PackEncodeError, PackRecord, PackSegment, encode_pack_index};
 use crate::trust::Signer;
 use crate::wire_segment::{self, WireSegmentError};
 
@@ -24,6 +25,8 @@ pub enum PublishError {
     Entry { segment: ContentId, index: u32, what: &'static str },
     /// Encoding the `BZS1` wire segment failed.
     Wire { segment: ContentId, error: WireSegmentError },
+    /// Encoding the `BZPK` v1 pack index failed.
+    Pack(PackEncodeError),
     TooMany { segments: u64 },
     /// The prefix would be past what any reader takes (`form::PREFIX_MOST`).
     PrefixTooLarge { len: u64 },
@@ -45,6 +48,7 @@ impl core::fmt::Display for PublishError {
             PublishError::Namespace { segment, found, wanted } => write!(f, "segment {}: of namespace {:#x}, not {:#x}", hex(segment), found.0, wanted.0),
             PublishError::Entry { segment, index, what } => write!(f, "segment {}, entry {index}: {what}", hex(segment)),
             PublishError::Wire { segment, error } => write!(f, "segment {} wire encode: {error}", hex(segment)),
+            PublishError::Pack(error) => write!(f, "pack index encode: {error}"),
             PublishError::TooMany { segments } => write!(f, "{segments} segments, past the {} a manifest names", form::ROWS_MOST),
             PublishError::PrefixTooLarge { len } => write!(f, "a prefix of {len} bytes, past the {} a reader takes", form::PREFIX_MOST),
         }
@@ -166,4 +170,77 @@ pub fn publish_bound<'a>(
     out.push(Sealed { object: Object::Head, bytes });
     out.push(Sealed { object: Object::Prefix, bytes: prefix });
     Ok(out)
+}
+
+/// Seals a `BZPK` v1 pack index object (`Object::PackIndex`) over already-sealed `Object::Segment`
+/// and `Object::SegmentWire` pairs belonging to `namespace` and `closure_id`.
+pub fn seal_pack_index<'a>(
+    namespace: Namespace,
+    closure_id: ContentId,
+    sealed_objects: &[Sealed<'_>],
+    alloc: Alloc<'a>,
+) -> Result<Sealed<'a>, PublishError> {
+    let mut pack_segs: Vec<PackSegment, Alloc<'_>> = Vec::new_in(alloc);
+    let mut pack_recs: Vec<PackRecord, Alloc<'_>> = Vec::new_in(alloc);
+    for sealed in sealed_objects {
+        let Object::Segment(seg_digest) = sealed.object else { continue };
+        let bytes = sealed.bytes.as_slice();
+        let described = check_segment(bytes)?;
+        if described.namespace != namespace {
+            return Err(PublishError::Namespace {
+                segment: described.digest,
+                found: described.namespace,
+                wanted: namespace,
+            });
+        }
+        if pack_segs.iter().any(|s| s.segment == described.digest) {
+            continue;
+        }
+        let wire_len = sealed_objects
+            .iter()
+            .find(|s| s.object == Object::SegmentWire(seg_digest))
+            .map_or(0u64, |s| s.bytes.len() as u64);
+        let seg_idx = u16::try_from(pack_segs.len()).map_err(|_| PublishError::TooMany {
+            segments: pack_segs.len() as u64,
+        })?;
+        pack_segs.push(PackSegment {
+            segment: described.digest,
+            raw_len: bytes.len() as u64,
+            wire_len,
+            index_at: described.index_at,
+            count: described.count,
+        });
+        let count = described.count as usize;
+        let run = &bytes[described.index_at as usize..described.index_at as usize + count * ENTRY];
+        for i in 0..count {
+            let raw = &run[i * ENTRY..(i + 1) * ENTRY];
+            let entry = Entry::decode(raw).map_err(|what| PublishError::Entry {
+                segment: described.digest,
+                index: i as u32,
+                what,
+            })?;
+            let payload = &bytes[entry.at as usize..entry.at as usize + entry.len as usize];
+            pack_recs.push(PackRecord {
+                key: entry.key,
+                value_digest: crate::segment::value_digest(entry.tag, payload),
+                offset: entry.at,
+                len: entry.len,
+                seg_idx,
+                tag: entry.tag,
+            });
+        }
+    }
+    let mut out_bytes = Vec::new_in(alloc);
+    let digest = encode_pack_index(
+        namespace,
+        closure_id,
+        pack_segs.as_slice(),
+        pack_recs.as_slice(),
+        &mut out_bytes,
+    )
+    .map_err(PublishError::Pack)?;
+    Ok(Sealed {
+        object: Object::PackIndex(digest),
+        bytes: out_bytes,
+    })
 }

@@ -353,7 +353,8 @@ fn without_the_library_the_c_name_is_refused_by_name() {
 fn a_dlopen_refusal_names_the_unbound_symbol() {
     let unresolved = |said: &str| native_lib::open_refused(LIBRARY, said);
     let want = NativeError::Unresolved { record: LIBRARY, symbol: CName::new("_missing_fn") };
-    assert_eq!(unresolved("dlopen(/h/.blaze/v2/run/records/5c5c, 0x0006): symbol not found in flat namespace '_missing_fn'"), want);
+    let msg = format!("dlopen(/h/{}/5c5c, 0x0006): symbol not found in flat namespace '_missing_fn'", blaze_paths::home::RUN_RECORDS);
+    assert_eq!(unresolved(&msg), want);
     assert_eq!(unresolved("dlopen(/h/r/5c5c, 0x0006): Symbol not found: _missing_fn\n  Referenced from: /h/r/5c5c"), want);
     let linux = NativeError::Unresolved { record: LIBRARY, symbol: CName::new("missing_fn") };
     assert_eq!(unresolved("/h/r/5c5c: undefined symbol: missing_fn"), linux);
@@ -362,7 +363,7 @@ fn a_dlopen_refusal_names_the_unbound_symbol() {
         NativeError::Refused { record: LIBRARY, said: native_lib::Said::new("tried: '/h/r/5c5c' (not a mach-o file)") }
     );
     // dyld's real refusal is longer than a C name's 96 bytes: its cause is printed whole.
-    let path = "/Users/someone/.blaze/v2/run/records/80b46309f3e6d1c2a4b5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b";
+    let path = format!("/Users/someone/{}/80b46309f3e6d1c2a4b5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b", blaze_paths::home::RUN_RECORDS);
     let long = format!("dlopen({path}, 0x0006): tried: '{path}' (missing code signature in <454250A3-0000-0000-0000-000000000000> '{path}')");
     let shown = format!("{}", native_lib::open_refused(LIBRARY, &long));
     assert!(shown.contains("missing code signature"), "the refusal's cause is cut: {shown}");

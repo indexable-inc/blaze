@@ -2,7 +2,10 @@
 status: plan
 summary: "How crates/blaze-ladder (166k lines, one 127-module strongly connected group) is split: its module dependency picture, the target crates (blaze-symbols, blaze-poly-canon, blaze-body-checker, blaze-code-builder new; blaze-facts, blaze-borrow, blaze-export, blaze-lir, blaze-native, blaze-rungs joined), each seam, the waves with disjoint files, the fixture move to blaze-rungs, what the open switches delete, and when the crate disappears."
 date: 2026-11-27
+phase: partial
+built: [crates/blaze-ladder, crates/blaze-rungs, crates/blaze-borrow, crates/blaze-facts, crates/blaze-export, crates/blaze-lir, crates/blaze-native]
 unbuilt: [crates/blaze-symbols, crates/blaze-poly-canon, crates/blaze-body-checker, crates/blaze-code-builder, crates/blaze-facts/src/front_end.rs, crates/blaze-rungs/rungs]
+switches: [crates/blaze-ladder/src/front2/program/tabled.rs -> crates/blaze-ladder/src/front2/program/lazy, crates/blaze-ladder/src/place.rs -> crates/blaze-run]
 ---
 # The blaze-ladder split
 
@@ -11,6 +14,11 @@ Read-only analysis; V = verified by reading or counting, I = inferred.
 Paths are relative to the repository root (counted on branch dedup-1127, 2026-11-27); `$L` = `crates/blaze-ladder/src`.
 
 **Headline.** 127 of the 165 modules (135,750 of 166,624 lines) form one strongly connected group, so almost nothing is a free file move. The one cheap, decisive cut is checker (`front2/`) versus builder (`run/` and the code records), which the manifest's own producer rows already name. The upward edges across it are few and listed in section 1.3.
+
+## Today
+
+- **Built:** the existing join-target crates (`crates/blaze-rungs`, `crates/blaze-borrow`, `crates/blaze-facts`, `crates/blaze-export`, `crates/blaze-lir`, `crates/blaze-native`) live alongside `crates/blaze-ladder`.
+- **Not built:** extracting the four new target crates (`crates/blaze-symbols`, `crates/blaze-poly-canon`, `crates/blaze-body-checker`, `crates/blaze-code-builder`), adding `crates/blaze-facts/src/front_end.rs`, moving ladder fixtures to `crates/blaze-rungs/rungs`, and closing the two open `tools/switches.txt` deletions (`tabled.rs` and `place.rs`).
 
 ## 1. Dependency picture
 

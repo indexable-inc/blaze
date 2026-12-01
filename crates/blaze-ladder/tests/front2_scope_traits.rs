@@ -44,7 +44,7 @@
 //! A goal whose self type is not yet known reads no impl at all here: it is ambiguous before
 //! any impl is read (blaze-solve term.rs `shape_of_kind`), and a parameter's goal reads only the
 //! trait's blanket impls (buckets.rs `fits`), so no row asks for "both".
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_params.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_params.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -106,7 +106,7 @@ const NO_HEAD: [(&str, &str, &str); 1] = [("r_goal", "const argument of a refere
 #[test]
 fn scope_traits_and_buckets_read_only_what_may_answer() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/cen/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

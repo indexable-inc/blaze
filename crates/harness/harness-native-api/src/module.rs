@@ -1,4 +1,4 @@
-//! The module ABI: what a den-native module cdylib exports and the host calls (docs/hot-reload.md, Native modules).
+//! The module ABI: what a den-native module cdylib exports and the host calls (den:docs/hot-reload.md, Native modules).
 //!
 //! [`module!`](crate::module!) exports, under names suffixed with the module's name (so any number of modules also link into
 //! the host as rlibs, its built-in copies):

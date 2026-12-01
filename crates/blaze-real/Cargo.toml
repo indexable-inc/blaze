@@ -61,6 +61,8 @@ blaze-ladder.workspace = true
 blaze-mem.workspace = true
 # examples/names_load: a source record's file name, its key's digits.
 blaze-hex.workspace = true
+# examples/names_load: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

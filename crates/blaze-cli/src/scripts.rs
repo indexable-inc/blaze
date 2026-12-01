@@ -148,10 +148,10 @@ pub(crate) fn file_area(home: Option<&str>, outputs: &OutputsRef<'_>) -> blaze_w
 /// builder (`toolrun.sh proc_macro_modules`, build-script mode). Its listing is a
 /// `HomeListing` row read with the layout (main.rs), so it is in the units' source, the
 /// graph's source and every `Script` part's: a module that comes or goes asks again.
-pub(crate) const MODULE_LISTING: &str = "v2/build-script/modules";
+pub(crate) const MODULE_LISTING: &str = "build-script/modules";
 
-/// The store `script_unit::Setting::store` names: `<home>/.blaze/v2` (its `build-script/`).
-pub(crate) const STORE_UNDER_HOME: &str = ".blaze/v2";
+/// The store `script_unit::Setting::store` names: `<home>/.blaze` (its `build-script/`).
+pub(crate) const STORE_UNDER_HOME: &str = blaze_paths::home::ROOT;
 
 /// What every command asks of a script today: `check`'s placement and C mode (C requests kept,
 /// nothing compiled; `NATIVE_EVERY_MODE` native). `run` and `build` take the same records

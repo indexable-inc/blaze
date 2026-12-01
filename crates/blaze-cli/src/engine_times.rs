@@ -798,7 +798,7 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
         if starts {
             on.push(at);
         } else if let Some(found) = on.iter().position(|one| *one == at) {
-            on.swap_remove(found);
+            on.remove_swap(found);
         }
     }
     if window.end > prev {

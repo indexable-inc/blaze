@@ -3084,6 +3084,7 @@ fn push_const_inst<A: Allocator + Copy>(
     loc: u32,
 ) -> u32 {
     let bits = ty.bits(ptr_bits);
+    let value = super::dce::mask_for_ty(ty, ptr_bits, value);
     let idx = func.ops.len() as u32;
     if bits <= 32 {
         func.ops.push(Op::Iconst as u8);
@@ -4867,8 +4868,14 @@ pub fn materialize_strength_reduction<A: Allocator + Copy>(
                                 }
                             }
                             Op::Add if raw_a == raw_b => {
-                                let one = push_const_inst(&mut func, ty, ptr_bits, 1, loc);
-                                replaced = Some(push_binary_inst(&mut func, Op::Shl, ty, a, one, loc));
+                                if bits == 1 {
+                                    // On `Ty::I1`, `x + x == (x + x) & 1 == 0`, whereas `shl(x, 1)` masks
+                                    // the shift amount modulo `bits` (`1 % 1 == 0`) and returns `x`.
+                                    replaced = Some(push_const_inst(&mut func, ty, ptr_bits, 0, loc));
+                                } else {
+                                    let one = push_const_inst(&mut func, ty, ptr_bits, 1, loc);
+                                    replaced = Some(push_binary_inst(&mut func, Op::Shl, ty, a, one, loc));
+                                }
                             }
                             Op::Add => {
                                 // Reassociate `(x + c1) + c2 -> x + (c1 + c2)`.

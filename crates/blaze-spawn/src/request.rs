@@ -167,7 +167,7 @@ impl core::error::Error for RequestError<'_> {}
 fn sort_once<T, K: Ord + ?Sized>(items: &mut AVec<'_, T>, key: impl Fn(&T) -> &K) -> Option<T> {
     items.sort_unstable_by(|a, b| key(a).cmp(key(b)));
     let twice = items.windows(2).position(|pair| key(&pair[0]) == key(&pair[1]))?;
-    Some(items.remove(twice + 1))
+    Some(items.remove_shift(twice + 1))
 }
 
 /// Whether `items` is strictly increasing by `key` (so sorted, and each key once).
@@ -204,7 +204,7 @@ impl<'a> SpawnRequest<'a> {
                         return Err(RequestError::FixedEnv { name });
                     }
                 }
-                Err(at) => env.insert(at, (AString::from_str_in(name, alloc), AString::from_str_in(value, alloc))),
+                Err(at) => env.insert_shift(at, (AString::from_str_in(name, alloc), AString::from_str_in(value, alloc))),
             }
         }
         if let Some(tool) = sort_once(&mut tools, |tool| tool.name.as_str()) {

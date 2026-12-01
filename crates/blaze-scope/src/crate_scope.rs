@@ -264,6 +264,20 @@ pub struct CrateScope<'a> {
     pub(crate) asked: AVec<'a, Question<'a>>,
 }
 
+impl CrateScope<'_> {
+    /// Summarizes every question this solve asked of dependency records into per-`(crate_prefix,
+    /// module)` [`crate::asked::DepModuleRead`] entries with 128-bit Bloom masks.
+    pub fn dep_module_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepModuleRead> {
+        crate::asked::summarize_dep_reads(&self.asked, alloc)
+    }
+
+    /// Summarizes every question this solve asked of dependency records into exact per-symbol,
+    /// per-module, per-macro, and crate-facts [`crate::asked::DepExportRead`] entries.
+    pub fn dep_export_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepExportRead> {
+        crate::asked::summarize_export_reads(&self.asked, alloc)
+    }
+}
+
 /// The crates `deps`' records reach that none of `deps` is, sorted and without repeats: what
 /// [`resolve_crate`] would answer [`CrateScopeError::Need`] for, read from the records' heads
 /// in place before any record is checked, so a caller asks for them all before its first call
@@ -1052,7 +1066,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     woken.notify_all();
                     return;
                 };
-                let at = q.ready.swap_remove(i);
+                let at = q.ready.remove_swap(i);
                 q.in_flight += 1;
                 at
             };

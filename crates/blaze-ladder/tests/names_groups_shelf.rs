@@ -8,7 +8,7 @@
 //! `GROUPS <crate>: <modules> modules, <groups> groups, largest <n> members (<path>), <bytes>
 //! bytes (<per> per group), <reads> reads`, then the solve's seconds with and without the pass.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as
 //! tests/front2_tables_core.rs.
 
 #![feature(allocator_api)]
@@ -44,7 +44,7 @@ const MAIN: &str = "fn main() {
 #[ignore = "three solves of the shelf; asked by name"]
 fn the_shelf_s_crates_are_written_per_group() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

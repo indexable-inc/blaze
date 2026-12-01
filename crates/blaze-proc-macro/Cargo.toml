@@ -77,6 +77,8 @@ blaze-fetch.workspace = true
 blaze-roots.workspace = true
 # `jobserver.rs`, `fact_pins.rs`: the fifo and the pins' files, by system call.
 libc.workspace = true
+# Canonical `.blaze/` home and checkout paths (`blaze_paths`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`: a test's root allocator (D102).

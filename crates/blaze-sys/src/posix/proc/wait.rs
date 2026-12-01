@@ -114,6 +114,8 @@ unsafe extern "C" {
     /// (`pid` > 0 one child, -1 any), its status written to `status` (may be null); 0 with
     /// `WNOHANG` where none has ended; -1 and `errno`.
     /// replaces libc::waitpid
+    #[blaze::noalloc(trusted = "POSIX waitpid C syscall")]
+    #[blaze::nopanic(trusted = "POSIX waitpid C syscall")]
     pub fn waitpid(pid: pid_t, status: *mut c_int, options: c_int) -> pid_t;
 }
 

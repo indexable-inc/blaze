@@ -1694,8 +1694,15 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let selected: &'c dyn Selected = self.selected;
         let key = Keyer::new(&*self, AskAt::Kids(s));
         // The keyer's fault, then the fact's error, then its need: each passed up; `None` is a
-        // true absence (no RPITIT opaque, no impl selected for its trait here).
-        let asked = key.checked(selected.rpitit_target(op_key, &key))?;
+        // true absence (no RPITIT opaque, no impl selected for its trait here). On a keyer fault,
+        // consume any held `Answer` via `outranked_by` rather than dropping a linear `Needed`.
+        let asked = selected.rpitit_target(op_key, &key);
+        if let Some(fault) = key.fault.get() {
+            return Err(match asked {
+                Ok(answer) => answer.outranked_by(fault),
+                Err(_) => fault,
+            });
+        }
         let Some(target) = asked?? else {
             return Ok(RpititStep::None);
         };

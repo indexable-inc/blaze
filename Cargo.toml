@@ -536,6 +536,7 @@ blaze-html = { path = "crates/blaze-html" }
 # blaze's sans-IO HTTP/1.1 and HTTP/3 cores and their drivers on blaze-core's effects.
 blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-ids = { path = "crates/blaze-ids" }
+blaze-paths = { path = "crates/blaze-paths" } # Single home for `.blaze/` home-shelf & checkout paths (rule 30).
 # An item's portable identity: its key, the `Portable` bound and the tables that outlive a snapshot (docs/v2/plan/design/bottom.md, section 3 "Identity and keys").
 blaze-id = { path = "crates/blaze-id" }
 blaze-impls = { path = "crates/blaze-impls" } # The impl index, lang items and crate graph records (docs/v2/plan/design/bottom.md).
@@ -558,6 +559,7 @@ blaze-consteval = { path = "crates/blaze-consteval" } # The constant evaluator (
 blaze-effects = { path = "crates/blaze-effects" } # The effect summary per item and its check (effect-check.md).
 blaze-emit = { path = "crates/blaze-emit" } # The baseline tier: LIR to AArch64 machine code.
 blaze-tier = { path = "crates/blaze-tier" } # Piece 0 of the tiers (backend-next.md D99): the seam, the record rows, the template table's form, register descriptions, samples, keys.
+blaze-llvm = { path = "crates/blaze-llvm" } # One-way LIR -> LLVM IR -> native obj -> CodeRecord optimizing tier via confined blaze-opt helper.
 blaze-ladder = { path = "crates/blaze-ladder" } # The `blaze run` walking skeleton's straight line.
 blaze-world = { path = "crates/blaze-world" } # One world for run and check: the unit graph made into the names library's inputs.
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
@@ -614,6 +616,8 @@ blaze-sqlite = { path = "crates/blaze-sqlite" }
 blaze-pg = { path = "crates/blaze-pg" }
 # C SQLite itself, built from the amalgamation; blaze-sqlite is its only user and takes nothing of rusqlite.
 libsqlite3-sys = { version = "0.39.1", features = ["bundled"] }
+# Explicit queryable schema state roots, schema diff/auto-migration, VfsTxGate, and quiescent ReloadHost.
+blaze-state = { path = "crates/blaze-state" }
 # bstd, blaze's own standard library (docs/v2/plan/design/std.md).
 blaze-std = { path = "crates/blaze-std" }
 blaze-store-check = { path = "crates/blaze-store-check" }
@@ -657,6 +661,8 @@ blaze-arrow-ipc = { path = "crates/blaze-arrow-ipc" }
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-cbor = { path = "crates/blaze-cbor" } # Deterministic CBOR (RFC 8949 4.2.1): the one home; blaze-watch takes it from here.
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
+blaze-codemod = { path = "crates/blaze-codemod" }
+blaze-ws-query = { path = "crates/blaze-ws-query" }
 blaze-ctx = { path = "crates/blaze-ctx" } # Hierarchical 3-level repo context engine and hybrid search emitting compact blaze-tab over BLAKE3/CBOR.
 # Compile-time code on blaze's own execution path (D175): grants, the protocol's two machines, the equality harness.
 blaze-comptime = { path = "crates/blaze-comptime" }

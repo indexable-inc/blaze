@@ -2,7 +2,7 @@
 //! ([`refused`]) so bstd's `host!` runs it as the crate compiles ([`check_literal`]).
 
 use core::cmp::Ordering;
-use core::fmt::{self, Write as _};
+use core::fmt;
 use core::net::SocketAddr;
 
 use blaze_own::FixedString;
@@ -47,11 +47,38 @@ pub struct HostPortError {
     pub why: HostPortWhy,
 }
 
-/// `args` as an error's given text, cut where it stops fitting.
-fn given_of(args: fmt::Arguments<'_>) -> FixedString<GIVEN_MOST> {
+/// `raw` as an error's given text, cut where it stops fitting.
+fn given_str(raw: &str) -> FixedString<GIVEN_MOST> {
     let mut given = FixedString::new();
     // A cut is kept and marked (`is_refused`), and shown as cut by `HostPortError`'s Display.
-    let _ = given.write_fmt(args);
+    let _ = given.try_push_str(raw);
+    given
+}
+
+/// `host:port` as an error's given text, cut where it stops fitting.
+fn given_host_port(host: &str, port: u16) -> FixedString<GIVEN_MOST> {
+    let mut given = FixedString::new();
+    if given.try_push_str(host).is_err() || given.try_push_str(":").is_err() {
+        return given;
+    }
+    let mut digits = [0u8; 5];
+    let mut n = port;
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        if let Some(slot) = digits.as_mut_slice().get_mut(at) {
+            *slot = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Some(slice) = digits.as_slice().get(at..)
+        && let Ok(text) = core::str::from_utf8(slice)
+    {
+        let _ = given.try_push_str(text);
+    }
     given
 }
 
@@ -200,7 +227,7 @@ const fn port_of(digits: &[u8]) -> Result<u16, HostPortWhy> {
 }
 
 /// Why `raw` (`host:port`) is none, if it is not: [`HostPort::parse`]'s rule, as a `const fn`.
-#[blaze::pure]
+#[blaze::pure(trusted = "slice::split_at returns sub-slices without mutating state")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn refused(raw: &str) -> Option<HostPortWhy> {
@@ -244,7 +271,7 @@ impl HostPort {
             None => None,
         };
         if let Some(why) = why {
-            return Err(HostPortError { given: given_of(format_args!("{host}:{port}")), why });
+            return Err(HostPortError { given: given_host_port(host, port), why });
         }
         Ok(HostPort { host: inline_host(host), port })
     }
@@ -253,7 +280,7 @@ impl HostPort {
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn parse(raw: &str) -> Result<HostPort, HostPortError> {
-        let refuse = |why| HostPortError { given: given_of(format_args!("{raw}")), why };
+        let refuse = |why| HostPortError { given: given_str(raw), why };
         if let Some(why) = refused(raw) {
             return Err(refuse(why));
         }
@@ -279,8 +306,8 @@ impl HostPort {
 
     /// The socket address it names when its host is an IP address; `None` for a DNS name,
     /// which needs a lookup.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "core::net::IpAddr::from_str parses into a stack [u16; 8] and never allocates")]
+    #[blaze::nonblocking(trusted = "core::net::IpAddr::from_str and ASCII bracket stripping never block")]
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         let host = self.host();
         let host = host.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(host);

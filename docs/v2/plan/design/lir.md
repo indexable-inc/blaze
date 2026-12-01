@@ -26,10 +26,10 @@ Its readers:
 
 - `crates/blaze-emit`: the baseline tier, one LIR function to AArch64 machine code in one
   forward pass ([backend-next.md](backend-next.md)).
-- `crates/blaze-export/src/lir_wasm64.rs` and `wasm64.rs`: LIR to wasm64 (`memory64`) modules.
-  blaze compiles proc-macro crates and pure-Rust build scripts itself to these and runs them
-  in-process under Wasmtime, sandboxed. Native tools and C-linking build scripts go to the
-  hypervisor micro-VM sandbox instead.
+- `crates/blaze-export/src/native_dylib.rs` and `crates/blaze-export/src/native_so.rs` (driven by
+  `crates/blaze-cli/src/native_module_compile.rs`): LIR to native host proc-macro libraries and
+  build-script binaries (superseding the earlier `lir_wasm64` / `wasm64` emitter). Native tools
+  and C-linking build scripts go to the hypervisor micro-VM sandbox instead.
 - Cranelift is in blaze only as Wasmtime's compiler (`vendor/cranelift-codegen`, pinned for
   Wasmtime alone).
 

@@ -115,7 +115,8 @@ const STEPS_FIXED: usize = 256;
 /// The domain of a test output's digest.
 const OUTPUT_DOMAIN: &str = "blaze test output 1";
 /// Beneath `<HOME>`: the parent of each command's suite and row folders (layout.rs's row).
-pub(crate) const TEMPS: &str = ".blaze/v2/test/tmp";
+const TEMPS_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::ROOT.join("test/tmp");
+pub(crate) const TEMPS: &str = TEMPS_PATH.as_str();
 
 /// Why test_drive.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -750,8 +751,8 @@ pub(crate) trait Filed {
     fn postings(&mut self, suite: SuiteId, bytes: &[u8]) -> Result<(), DriveError>;
 }
 
-fn asked<'s>(unit: TestUnit<'s>, row: blaze_scope::tests_record::TestRow<'s>, builder: &Builder, args: &[&str]) -> blaze_run::plan::Asked<'s> {
-    let test = crate::test_cache::test_id(unit, row, builder, args);
+fn asked<'s>(unit: TestUnit<'s>, row: blaze_scope::tests_record::TestRow<'s>, builder: &Builder, grants_digest: [u8; 32], args: &[&str]) -> blaze_run::plan::Asked<'s> {
+    let test = crate::test_cache::test_id(unit, row, builder, grants_digest, args);
     asked_with_id(row, test)
 }
 
@@ -766,7 +767,7 @@ fn asked_with_id<'s>(row: blaze_scope::tests_record::TestRow<'s>, test: TestId) 
 }
 
 fn record_row<'s>(tests: TestRows<'s>, at: usize) -> Result<blaze_scope::tests_record::TestRow<'s>, DriveError> {
-    tests.row(at).map_err(DriveError::Record)?.ok_or(DriveError::Record(TestsRecordError::Row { row: at, what: "no row inside the count" }))
+    tests.row(at).map_err(DriveError::Record)?.ok_or_else(|| DriveError::Record(TestsRecordError::Row { row: at, what: "no row inside the count" }))
 }
 
 /// Why a row cannot be entered, asked before its run.
@@ -1220,21 +1221,21 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
     /// [`run_dirty`] says. A later one (the pool asked on after it stopped) is ignored by name
     /// ([`Ignore::SecondStop`]), never written over the first.
     fn keep_stop(&mut self, row: Option<u32>, error: OneError) {
-        let later = match row {
-            Some(row) => match core::mem::replace(&mut self.failed, Some((row, error))) {
-                None => None,
-                Some(first) => match core::mem::replace(&mut self.failed, Some(first)) {
-                    Some((_, later)) => Some(later),
-                    None => None,
-                },
-            },
-            None => match core::mem::replace(&mut self.failed_unowned, Some(error)) {
-                None => None,
-                Some(first) => core::mem::replace(&mut self.failed_unowned, Some(first)),
-            },
-        };
-        if let Some(later) = later {
-            bstd::error::ignored(later, Ignore::SecondStop);
+        match row {
+            Some(row) => {
+                if self.failed.is_none() {
+                    self.failed = Some((row, error));
+                } else {
+                    bstd::error::ignored(error, Ignore::SecondStop);
+                }
+            }
+            None => {
+                if self.failed_unowned.is_none() {
+                    self.failed_unowned = Some(error);
+                } else {
+                    bstd::error::ignored(error, Ignore::SecondStop);
+                }
+            }
         }
     }
 
@@ -1503,7 +1504,7 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
 
 fn key_of(tests: &TestRows<'_>, row: u32) -> Result<LibKey, OneError> {
     let found = tests.row(row as usize).map_err(OneError::Record)?;
-    found.map(|row| row.key).ok_or(OneError::NoRow { row })
+    found.map(|row| row.key).ok_or_else(|| OneError::NoRow { row })
 }
 
 /// The last segment `blaze_sim::kind_test!` gives a process test's path (blaze-sim kind.rs
@@ -1522,7 +1523,7 @@ const PROCESS_LEAF: &str = "kind_process";
 #[cfg(target_os = "macos")]
 fn confines_itself(tests: &TestRows<'_>, row: u32) -> Result<bool, OneError> {
     let found = tests.row(row as usize).map_err(OneError::Record)?;
-    let found = found.ok_or(OneError::NoRow { row })?;
+    let found = found.ok_or_else(|| OneError::NoRow { row })?;
     Ok(found.path.rsplit("::").next() == Some(PROCESS_LEAF))
 }
 
@@ -3080,6 +3081,8 @@ pub(crate) struct SuiteSide<'s> {
     pub make_watch: blaze_ladder::run::make_one::MakeWatch<'static>,
     /// The suite's lowered heads, constants and member indexes, one for all its workers.
     pub front: &'s SuiteFront,
+    /// Pre-built impl tables paged on demand from check's stored `CrateImpls` rows.
+    pub impl_shelf: Option<&'s dyn blaze_ladder::front2::buckets::ShelfSource>,
 }
 
 /// One suite's [`SharedLazyFront`], shared by every code worker's makers of that suite (the
@@ -3094,11 +3097,19 @@ pub(crate) struct SuiteSide<'s> {
 pub(crate) struct SuiteFront {
     live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
     alloc: SharedAlloc<'static>,
+    backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
 }
 
 impl SuiteFront {
-    pub(crate) fn new(alloc: SharedAlloc<'static>) -> SuiteFront {
-        SuiteFront { live: blaze_core::lock::Lock::new("blaze test: a suite's shared lazy front", None), alloc }
+    pub(crate) fn new(
+        alloc: SharedAlloc<'static>,
+        backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+    ) -> SuiteFront {
+        SuiteFront {
+            live: blaze_core::lock::Lock::new("blaze test: a suite's shared lazy front", None),
+            alloc,
+            backing_heads,
+        }
     }
 
     /// The suite's front: the live one, or a new one stored for the next worker to find. The
@@ -3107,7 +3118,10 @@ impl SuiteFront {
         if let Some(live) = self.live.lock().as_ref().and_then(std::sync::Weak::upgrade) {
             return live;
         }
-        let made: SharedLazyFrontHandle = std::sync::Arc::new_in(SharedLazyFront::new_in(self.alloc), self.alloc);
+        let made: SharedLazyFrontHandle = std::sync::Arc::new_in(
+            SharedLazyFront::new_in(self.alloc).with_backing_heads(self.backing_heads.clone()),
+            self.alloc,
+        );
         let mut live = self.live.lock();
         // Another worker of the suite made one meanwhile: that one is the suite's.
         if let Some(raced) = live.as_ref().and_then(std::sync::Weak::upgrade) {
@@ -3157,11 +3171,11 @@ const NO_SUITE: &str = "the make names a suite this command does not have (test_
 /// in the worker's own frame (its trees, environments and records' memo its own), and each
 /// (suite, entry, start)'s maker over them, made as the asking test's serial step would make it
 /// (`TestFront::maker`: the same entry, start, typing and builder).
-pub(crate) struct SuiteMakers<'w> {
+pub(crate) struct SuiteMakers<'w, 't> {
     cx: &'w Cx,
     root: &'w Dir<ReadWrite>,
     sides: &'w [Option<SuiteSide<'w>>],
-    typed: crate::engine_body_record::SyncTypedFrom<'w>,
+    typed: crate::engine_body_record::SyncTypedFrom<'t>,
     procs: crate::job_texts::Procs<'w>,
     frame: &'w Frame,
     tables: Alloc<'static>,
@@ -3175,18 +3189,18 @@ pub(crate) struct SuiteMakers<'w> {
     reached: &'w Cell<usize>,
 }
 
-impl<'w> SuiteMakers<'w> {
+impl<'w, 't> SuiteMakers<'w, 't> {
     #[expect(clippy::too_many_arguments, reason = "a worker's makers take the shared suite sides, typed lookup, procs, frame and its level count")]
     pub(crate) fn new(
         cx: &'w Cx,
         root: &'w Dir<ReadWrite>,
         sides: &'w [Option<SuiteSide<'w>>],
-        typed: crate::engine_body_record::SyncTypedFrom<'w>,
+        typed: crate::engine_body_record::SyncTypedFrom<'t>,
         procs: crate::job_texts::Procs<'w>,
         frame: &'w Frame,
         reached: &'w Cell<usize>,
         heap: &'static blaze_own::Heap,
-    ) -> SuiteMakers<'w> {
+    ) -> SuiteMakers<'w, 't> {
         let mut names = Vec::with_capacity_in(sides.len(), heap.alloc());
         names.resize(sides.len(), None);
         SuiteMakers {
@@ -3208,7 +3222,7 @@ impl<'w> SuiteMakers<'w> {
     }
 }
 
-impl KeptMakers for SuiteMakers<'_> {
+impl<'w, 't: 'w> KeptMakers for SuiteMakers<'w, 't> {
     fn make(&mut self, job: &Job<'static>, entry: &mut AVec<'_, u8>) -> Result<(), Unmade> {
         let at = usize::try_from(job.suite.0).map_err(|_| refused(job, NO_SUITE))?;
         let side = self.sides.get(at).and_then(|side| *side).ok_or_else(|| refused(job, NO_SUITE))?;
@@ -3219,7 +3233,7 @@ impl KeptMakers for SuiteMakers<'_> {
                 // Its own count of the trees it opened: the command's closing line counts the
                 // command thread's (run_names.rs `NamesRead`), a worker's are its own.
                 let seen: &crate::body_types::TreesSeen = frame.alloc(crate::body_types::TreesSeen::default());
-                let names = crate::run_names::names_in(self.cx, self.root, side.crates, self.procs, seen, frame).map_err(|_| refused(job, NO_NAMES))?;
+                let names = crate::run_names::names_in(self.cx, self.root, side.crates, self.procs, seen, side.impl_shelf, frame).map_err(|_| refused(job, NO_NAMES))?;
                 if let Some(slot) = self.names.get_mut(at) {
                     *slot = Some(names);
                 }
@@ -3277,11 +3291,11 @@ impl KeptMakers for SuiteMakers<'_> {
     }
 }
 
-struct SuiteMakersFactory<'w, 'p> {
+struct SuiteMakersFactory<'w, 't, 'p> {
     cx: &'w Cx,
     root: &'w Dir<ReadWrite>,
     sides: &'w [Option<SuiteSide<'w>>],
-    typed: crate::engine_body_record::SyncTypedFrom<'w>,
+    typed: crate::engine_body_record::SyncTypedFrom<'t>,
     procs: ProcsSide<'p>,
     by_need: WorkerProcs<'w, 'p>,
     /// The worker's [`FRAME_LEVELS`] said so far: the factory outlives each epoch's makers.
@@ -3289,12 +3303,12 @@ struct SuiteMakersFactory<'w, 'p> {
     heap: &'static blaze_own::Heap,
 }
 
-impl<'w, 'p: 'w> MakerFactory for SuiteMakersFactory<'w, 'p> {
-    type Makers<'f> = SuiteMakers<'f>
+impl<'w, 't: 'w, 'p: 'w> MakerFactory for SuiteMakersFactory<'w, 't, 'p> {
+    type Makers<'f> = SuiteMakers<'f, 't>
     where
         Self: 'f;
 
-    fn build<'f>(&'f self, frame: &'f Frame) -> SuiteMakers<'f> {
+    fn build<'f>(&'f self, frame: &'f Frame) -> SuiteMakers<'f, 't> {
         let procs = match self.procs {
             ProcsSide::None => crate::job_texts::Procs::None,
             ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
@@ -3746,7 +3760,7 @@ fn stop_child<C: RunChild>(run: C) -> Result<Stopped<C::Left>, ProcError> {
 /// Stops `run` after its test failed in blaze with `error`, and gives `error` back to be
 /// returned: a refused stop is ignored by name ([`Ignore::StopAfterFailure`]), never returned
 /// in the failure's place (`stop_child(run)?; return Err(error)` dropped `error`).
-fn stop_after<C: RunChild, E>(run: C, error: E) -> E {
+fn stop_after<C: RunChild, #[blaze::linear] E>(run: C, error: E) -> E {
     if let Err(why) = stop_child(run) {
         bstd::error::ignored(why, Ignore::StopAfterFailure);
     }
@@ -4015,8 +4029,8 @@ impl<'c> Launched<'c, '_, '_> {
         let mut parked_guard = ParkedGuard { cache: self.suite_cache, parked: None };
         // Its code came: the inbox kept from the waiting frame on is served again, unread.
         let mut again = false;
-        let stdout = given.stdout.ok_or(OneError::MissingPipe { stream: "stdout" })?;
-        let stderr_pipe = given.stderr.ok_or(OneError::MissingPipe { stream: "stderr" })?;
+        let stdout = given.stdout.ok_or_else(|| OneError::MissingPipe { stream: "stdout" })?;
+        let stderr_pipe = given.stderr.ok_or_else(|| OneError::MissingPipe { stream: "stderr" })?;
         let mut pipes = [Some(stdout), Some(stderr_pipe)];
         let mut relay = Relay::new(GRACE);
         let mut inbox = blaze_own::Vec::new_in(alloc);
@@ -4579,7 +4593,7 @@ impl<'c> Launched<'c, '_, '_> {
     {
         let cx = self.cx;
         let row_idx = usize::try_from(row).unwrap_or(usize::MAX);
-        let path = self.tests.row(row_idx).map_err(OneError::Record)?.ok_or(OneError::NoRow { row })?.path;
+        let path = self.tests.row(row_idx).map_err(OneError::Record)?.ok_or_else(|| OneError::NoRow { row })?.path;
         let err = self.err;
         let diagnostic = OneError::Diagnostic;
         let child_error = |error| OneError::Loop(RunLoopError::Child(error));
@@ -5121,9 +5135,9 @@ struct Selected<'r, T> {
 impl Refuse for Selected<'_, Option<EntryCheck<'_, '_, '_>>> {
     fn refusal(&mut self, flat: u32) -> Result<Option<&str>, OneError> {
         let flat_idx = usize::try_from(flat).map_err(|_| OneError::NoRow { row: flat })?;
-        let loc = self.rows.get(flat_idx).ok_or(OneError::NoRow { row: flat })?;
+        let loc = self.rows.get(flat_idx).ok_or_else(|| OneError::NoRow { row: flat })?;
         let suite_idx = usize::try_from(loc.suite.0).map_err(|_| OneError::NoRow { row: flat })?;
-        let check = self.suites.get_mut(suite_idx).and_then(|suite| suite.as_mut()).ok_or(OneError::NoRow { row: flat })?;
+        let check = self.suites.get_mut(suite_idx).and_then(|suite| suite.as_mut()).ok_or_else(|| OneError::NoRow { row: flat })?;
         check.refusal(loc.row)
     }
 }
@@ -5131,9 +5145,9 @@ impl Refuse for Selected<'_, Option<EntryCheck<'_, '_, '_>>> {
 impl RunOne for Selected<'_, Option<Launched<'_, '_, '_>>> {
     async fn run(&self, flat: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
         let flat_idx = usize::try_from(flat).map_err(|_| OneError::NoRow { row: flat })?;
-        let loc = self.rows.get(flat_idx).ok_or(OneError::NoRow { row: flat })?;
+        let loc = self.rows.get(flat_idx).ok_or_else(|| OneError::NoRow { row: flat })?;
         let suite_idx = usize::try_from(loc.suite.0).map_err(|_| OneError::NoRow { row: flat })?;
-        let launched = self.suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(OneError::NoRow { row: flat })?;
+        let launched = self.suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or_else(|| OneError::NoRow { row: flat })?;
         launched.run(loc.row, budget, output, signals).await
     }
 
@@ -5168,6 +5182,8 @@ pub(crate) struct SuiteSpec<'s> {
     pub unit: TestUnit<'s>,
     pub builder: Builder,
     pub digests: crate::test_cache::SuiteDigests,
+    /// Digest of `--grant`/`--grants` (`test_cache::grants_digest`), hashed into `suite_id` and `test_id` (Rule 21).
+    pub grants_digest: [u8; 32],
 }
 
 /// Outcome of the pure `TestCache` + `TestLoop` planning pass ([`prepare_suites`]).
@@ -5192,12 +5208,24 @@ pub(crate) struct DirtySuites<'a, 'm, D: blaze_core::Driver> {
     most: usize,
     alloc: Alloc<'a>,
     grants_wire: Option<&'a str>,
+    backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
 }
 
 impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
     /// Attaches an encoded `__BLAZE_GRANTS` wire string to forward into every spawned test process.
     pub(crate) fn with_grants_wire(mut self, grants_wire: Option<&'a str>) -> Self {
         self.grants_wire = grants_wire;
+        self
+    }
+
+    /// Attaches check's standing frozen `BZFZ` dependency head store so every suite's
+    /// [`SharedLazyFront`] and workspace binary server serves pre-frozen dependency heads directly
+    /// from CAS without re-lowering `core`/`alloc`/`std`/dep signatures.
+    pub(crate) fn with_backing_heads(
+        mut self,
+        backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+    ) -> Self {
+        self.backing_heads = backing_heads;
         self
     }
 
@@ -5295,7 +5323,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     config: LoopConfig<'a>,
     args: &[&str],
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
-    opts: crate::test_cache::OpenOpts<'a>,
+    opts: crate::test_cache::OpenOpts<'a, '_>,
     now: &dyn Fn() -> Nanos,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
     bump: blaze_own::Bump<'a>,
@@ -5350,13 +5378,21 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         let unit = spec.unit;
         let tests = unit.tests;
         let suite_id = SuiteId(u32::try_from(index).map_err(|_| DriveError::TooManyRows { count: specs.len() })?);
+        #[cfg(test)]
+        let effective_grants = if opts.plant == crate::test_cache::TestCachePlant::IgnoreGrantsDigest {
+            crate::test_cache::grants_digest(None)
+        } else {
+            spec.grants_digest
+        };
+        #[cfg(not(test))]
+        let effective_grants = spec.grants_digest;
         for at in 0..tests.len() {
-            let mut row = asked(unit, record_row(tests, at)?, &spec.builder, args);
+            let mut row = asked(unit, record_row(tests, at)?, &spec.builder, effective_grants, args);
             // Custom harnesses receive the raw arguments themselves.
             if tests.harnessed() && !select.lets_through(&row) {
                 filtered = filtered
                     .checked_add(1)
-                    .ok_or(DriveError::TooManyRows { count: usize::try_from(u32::MAX).unwrap_or(usize::MAX).saturating_add(1) })?;
+                    .ok_or_else(|| DriveError::TooManyRows { count: usize::try_from(u32::MAX).unwrap_or(usize::MAX).saturating_add(1) })?;
                 continue;
             }
             if specs.len() > 1 {
@@ -5474,6 +5510,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         most,
         alloc,
         grants_wire: None,
+        backing_heads: None,
     }))
 }
 
@@ -5483,7 +5520,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
     /// spawning code workers only when `CODES == Pooled` and more than one dirty test runs in
     /// parallel, then commits `TestCache`.
     #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty suites and specific runtime capabilities")]
-    pub(crate) fn run<'h>(
+    pub(crate) fn run<'h, 'id: 'h>(
         mut self,
         cx: &Cx,
         fs: &'a bstd::fs::Fs,
@@ -5495,8 +5532,8 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
         err: &bstd::out::Out,
         suites: &[Option<Suite<'_, 'h>>],
         bins: &[crate::test_bins::BinSuite<'a, 'h>],
-        ids: &RunIds<'h>,
-        typed: crate::engine_body_record::TypedFrom<'h>,
+        ids: &RunIds<'id>,
+        typed: crate::engine_body_record::TypedFrom<'id>,
         certificate: crate::start_list::Certificate,
         config: LoopConfig<'a>,
         args: &[&str],
@@ -5530,12 +5567,15 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
         } else {
             0
         };
+        let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(suites.len(), heap.alloc());
+        fronts.extend(suites.iter().map(|_| SuiteFront::new(heap.shared(), self.backing_heads.clone())));
+        let backing_heads = self.backing_heads.as_ref();
         let status = match CODES {
             Codes::Pooled if want_workers > 1 && cx.workers() > 1 => {
                 let sync_typed = typed.sync_over(*ids);
-                pooled(cx, clock, rng, suites, sync_typed, want_workers, root, procs, heap, make_watch, |relay| {
+                pooled(cx, clock, rng, suites, fronts.as_slice(), sync_typed, want_workers, root, procs, heap, make_watch, |relay| {
                     run_dirty(
-                        &sel_cx, fs, env, host, clock, err, suites, bins, ids, typed, certificate, config, args, lent,
+                        &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                         tables, watch, make_watch, frame, self.alloc, Some(relay), &mut self.machine, self.pending_runs,
                         self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
                     )
@@ -5543,7 +5583,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
             }
             Codes::Serial | Codes::Pooled => {
                 run_dirty(
-                    &sel_cx, fs, env, host, clock, err, suites, bins, ids, typed, certificate, config, args, lent,
+                    &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                     tables, watch, make_watch, frame, self.alloc, None, &mut self.machine, self.pending_runs,
                     self.steps_left, self.most, self.locations, &mut self.cache, self.grants_wire, &mut print,
                 )
@@ -5565,12 +5605,13 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
 /// first cold miss; the proc-macro runner, made by need on this thread, is relayed
 /// ([`CodePool::finished`]).
 #[expect(clippy::too_many_arguments, reason = "the command supplies the suites, the workers' inputs and the run")]
-fn pooled<'h>(
+fn pooled<'h, 'id: 'h>(
     cx: &Cx,
     clock: &bstd::clock::Clock,
     rng: &mut bstd::rng::Rng,
     suites: &[Option<Suite<'_, 'h>>],
-    typed: crate::engine_body_record::SyncTypedFrom<'h>,
+    fronts: &[SuiteFront],
+    typed: crate::engine_body_record::SyncTypedFrom<'id>,
     want_workers: usize,
     root: &Dir<ReadWrite>,
     procs: crate::job_texts::Procs<'_>,
@@ -5586,12 +5627,15 @@ fn pooled<'h>(
         return Err(DriveError::NoCodeWorkers { have });
     };
     let lanes = Lanes::new(most, heap);
-    // One shared front a suite, read and filled by all its workers ([`SuiteFront`]).
-    let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(suites.len(), heap.alloc());
-    fronts.extend(suites.iter().map(|_| SuiteFront::new(heap.shared())));
     let mut sides: AVec<'static, Option<SuiteSide<'_>>> = Vec::with_capacity_in(suites.len(), heap.alloc());
     sides.extend(suites.iter().zip(fronts.iter()).map(|(suite, front)| {
-        suite.as_ref().map(|suite| SuiteSide { crates: suite.crates, builder: suite.builder, make_watch, front })
+        suite.as_ref().map(|suite| SuiteSide {
+            crates: suite.crates,
+            builder: suite.builder,
+            make_watch,
+            front,
+            impl_shelf: suite.names.impl_shelf,
+        })
     }));
     let sides = sides.as_slice();
     let side = ProcsSide::of(procs);
@@ -5653,14 +5697,14 @@ fn load_suite_verified_once<D: blaze_core::Driver>(
     if !TestHost::THIS.has_sandbox() {
         return Ok(());
     }
-    let loc = usize::try_from(flat).ok().and_then(|i| locations.get(i)).ok_or(DriveError::One(OneError::NoRow { row: flat }))?;
+    let loc = usize::try_from(flat).ok().and_then(|i| locations.get(i)).ok_or_else(|| DriveError::One(OneError::NoRow { row: flat }))?;
     let suite_idx = usize::try_from(loc.suite.0).map_err(|_| DriveError::NoSuite { suite: loc.suite })?;
-    let done = loaded.get_mut(suite_idx).ok_or(DriveError::NoSuite { suite: loc.suite })?;
+    let done = loaded.get_mut(suite_idx).ok_or_else(|| DriveError::NoSuite { suite: loc.suite })?;
     if *done {
         return Ok(());
     }
     *done = true;
-    let Some(sc) = suite_caches.get(suite_idx).ok_or(DriveError::NoSuite { suite: loc.suite })? else { return Ok(()) };
+    let Some(sc) = suite_caches.get(suite_idx).ok_or_else(|| DriveError::NoSuite { suite: loc.suite })? else { return Ok(()) };
     let mut sc = sc.borrow_mut();
     let (closed_set, ws_set) = sc.verified_sets_mut();
     active_cache.load_verified(loc.suite, closed_set, ws_set)?;
@@ -5687,7 +5731,7 @@ fn say_stopped(
         let row_idx = usize::try_from(*row).map_err(|_| one(OneError::NoRow { row: *row }))?;
         let location = locations.get(row_idx).ok_or_else(|| one(OneError::NoRow { row: *row }))?;
         let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
-        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
+        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or_else(|| DriveError::NoSuite { suite: location.suite })?.unit;
         let tests = unit.tests;
         let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
         let path = record_row(tests, loc_row)?.path;
@@ -5702,7 +5746,7 @@ fn say_stopped(
         let row_idx = usize::try_from(turn.row).map_err(|_| one(OneError::NoRow { row: turn.row }))?;
         let location = locations.get(row_idx).ok_or_else(|| one(OneError::NoRow { row: turn.row }))?;
         let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
-        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
+        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or_else(|| DriveError::NoSuite { suite: location.suite })?.unit;
         let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
         let path = record_row(unit.tests, loc_row)?.path;
         err.line(cx, format_args!(
@@ -5743,12 +5787,21 @@ fn stopped(stop: DriveError, said: Result<bool, DriveError>, summed: Result<(), 
 /// dropped the later ones).
 fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, bin_saved: Result<(), DriveError>) -> Result<(), DriveError> {
     let mut first: Option<DriveError> = None;
-    for step in [said.map(|_| ()), summed, bin_saved] {
-        if let Err(why) = step {
-            match first {
-                None => first = Some(why),
-                Some(_) => bstd::error::ignored(why, Ignore::SecondClose),
-            }
+    if let Err(why) = said {
+        first = Some(why);
+    }
+    if let Err(why) = summed {
+        if first.is_none() {
+            first = Some(why);
+        } else {
+            bstd::error::ignored(why, Ignore::SecondClose);
+        }
+    }
+    if let Err(why) = bin_saved {
+        if first.is_none() {
+            first = Some(why);
+        } else {
+            bstd::error::ignored(why, Ignore::SecondClose);
         }
     }
     match first {
@@ -5758,29 +5811,33 @@ fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, b
 }
 
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
-fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
+fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
     cx: &Cx,
     fs: &'a bstd::fs::Fs,
     env: Option<&bstd::env::Env>,
     host: &bstd::host::Host,
     clock: &bstd::clock::Clock,
     err: &bstd::out::Out,
-    suites: &[Option<Suite<'_, 'h>>], bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &RunIds<'h>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
+    suites: &[Option<Suite<'_, 'h>>],
+    fronts: &[SuiteFront],
+    backing_heads: Option<&blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+    shared_alloc: SharedAlloc<'static>,
+    bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &RunIds<'id>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
     args: &[&str], lent: &CommandLent, tables: Alloc<'static>, watch: &dyn Watch, make_watch: blaze_ladder::run::make_one::MakeWatch<'static>, frame: &Frame,
     alloc: Alloc<'a>, relay: Option<&CodeRelay<'_>>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
     steps_left: usize, most: usize, locations: &[Location], cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     grants_wire: Option<&str>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
 ) -> Result<Status, DriveError> {
-    let env = env.ok_or(DriveError::Missing(bstd::io::Missing { capability: "env" }))?;
+    let env = env.ok_or_else(|| DriveError::Missing(bstd::io::Missing { capability: "env" }))?;
     let one = DriveError::One;
     // 1. The records folder and this command's test folder, under the command's own home
     // (rule 75: read here, at the edge). Per-suite subfolders are created lazily on first run.
     let home_name = bstd::env::VarName::new("HOME").map_err(|_| one(OneError::NoHome))?;
     let home = env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?.ok_or_else(|| one(OneError::NoHome))?;
     let home = home.trim_end_matches('/');
-    let v2 = fs.home(cx, home, &Path::new(".blaze/v2").map_err(|why| one(OneError::Path(why)))?).map_err(|why| one(OneError::Home(why)))?;
-    let test = made_or_there(cx, &v2, "test").map_err(one)?;
+    let home_blaze = fs.home(cx, home, &Path::new(blaze_paths::home::ROOT).map_err(|why| one(OneError::Path(why)))?).map_err(|why| one(OneError::Home(why)))?;
+    let test = made_or_there(cx, &home_blaze, "test").map_err(one)?;
     let temps = made_or_there(cx, &test, "tmp").map_err(one)?;
     let command = bstd::mem::format_in!(frame, "{}-{}", host.pid(), clock.now().since_start().as_nanos());
     let command_path = Path::new(command.as_str()).map_err(|why| one(OneError::Path(why)))?;
@@ -5824,6 +5881,8 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
                 typed,
                 tables,
                 make_watch,
+                backing_heads,
+                shared_alloc,
                 frame,
                 alloc,
             )
@@ -5849,10 +5908,12 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     let read_sink: RefCell<AVec<'a, (SuiteId, crate::test_cache::RecordedRead<'a>)>> = RefCell::new(Vec::new_in(alloc));
     let mut suite_caches = Vec::with_capacity_in(suites.len(), alloc);
     let mut roots_caches = Vec::with_capacity_in(suites.len(), alloc);
-    for suite in suites {
+    let share_front = relay.is_some() || backing_heads.is_some();
+    for (index, suite) in suites.iter().enumerate() {
         match suite {
             Some(suite) => {
-                let sc = suite_cache::SuiteCache::new(suite.names, suite.builder, typed, tables, make_watch);
+                let sf = share_front.then(|| fronts.get(index).map(SuiteFront::handle)).flatten();
+                let sc = suite_cache::SuiteCache::new(suite.names, suite.builder, typed, tables, make_watch, sf);
                 suite_caches.push(Some(RefCell::new(sc)));
                 roots_caches.push(Some(RefCell::new(RootsCache::new(alloc))));
             }
@@ -6070,14 +6131,16 @@ mod native_tests {
     #[test]
     fn the_native_library_is_the_one_file_mapped_executable() {
         let alloc = blaze_own::testing::heap().alloc();
-        let plain = || blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc).unwrap_or_else(|why| panic!("{why}"));
+        let tmp = std::format!("/h/{TEMPS}/1/0/3");
+        let records = std::format!("/h/{}", blaze_paths::checkout::RECORDS);
+        let plain = || blaze_run::child::seatbelt(&tmp, None, alloc).unwrap_or_else(|why| panic!("{why}"));
         let bare = plain();
-        let kept = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", None));
+        let kept = bstd::test::expect_ok(with_native(plain(), &records, None));
         assert_eq!(kept.as_str(), bare.as_str(), "no image: the test profile unchanged");
 
-        let granted = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))));
-        let line = "(allow file-map-executable (literal \"/h/.blaze/v2/records/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"))\n";
-        assert_eq!(granted.as_str().strip_prefix(bare.as_str()), Some(line), "the test profile, then the one grant");
+        let granted = bstd::test::expect_ok(with_native(plain(), &records, Some(send(HEX))));
+        let line = std::format!("(allow file-map-executable (literal \"{records}/{HEX}\"))\n");
+        assert_eq!(granted.as_str().strip_prefix(bare.as_str()), Some(line.as_str()), "the test profile, then the one grant");
         assert_eq!(granted.as_str().matches("file-map-executable").count(), 1, "one file, nothing wider");
 
         // PLANTED: a store path with a quote would end the profile's string early.
@@ -6349,11 +6412,11 @@ mod should_panic_tests {
     #[test]
     fn with_unwound_allows_exact_marker_and_rejects_unsafe_paths() {
         let alloc = blaze_own::testing::heap().alloc();
-        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
-        let marker = "/h/.blaze/v2/test/tmp/1/0/unwound-3";
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
+        let marker = "/h/.blaze/test/tmp/1/0/unwound-3";
         let profile = bstd::test::expect_ok(with_unwound(base, Some(marker)));
-        assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/v2/test/tmp/1/0/unwound-3\"))\n"));
-        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/test/tmp/1/0/unwound-3\"))\n"));
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
         match with_unwound(base, Some("/h/\"bad/unwound-3")) {
             Err(OneError::Profile { .. }) => {}
             Err(other) => panic!("a marker with a quote, refused otherwise: {other:?}"),
@@ -6591,9 +6654,10 @@ mod zero_spawn_tests {
             expose_bins: false,
         };
         let make_specs = |ids: &RunIds<'_>| {
+            let gd = crate::test_cache::grants_digest(None);
             [
-                SuiteSpec { unit: unit0, builder, digests: crate::test_cache::test_suite_digests(unit0.key, &builder, ids, tools_digest) },
-                SuiteSpec { unit: unit1, builder, digests: crate::test_cache::test_suite_digests(unit1.key, &builder, ids, tools_digest) },
+                SuiteSpec { unit: unit0, builder, digests: crate::test_cache::test_suite_digests(unit0.key, &builder, ids, tools_digest), grants_digest: gd },
+                SuiteSpec { unit: unit1, builder, digests: crate::test_cache::test_suite_digests(unit1.key, &builder, ids, tools_digest), grants_digest: gd },
             ]
         };
         let make_config = |root_byte: u8| LoopConfig {
@@ -6981,9 +7045,10 @@ mod zero_spawn_tests {
         let Some(ids) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked, blaze_own::testing::bump()) else {
             panic!("ids");
         };
+        let gd = crate::test_cache::grants_digest(None);
         let specs = [
-            SuiteSpec { unit: unit0, builder, digests: crate::test_cache::test_suite_digests(unit0.key, &builder, &ids, tools_digest) },
-            SuiteSpec { unit: unit1, builder, digests: crate::test_cache::test_suite_digests(unit1.key, &builder, &ids, tools_digest) },
+            SuiteSpec { unit: unit0, builder, digests: crate::test_cache::test_suite_digests(unit0.key, &builder, &ids, tools_digest), grants_digest: gd },
+            SuiteSpec { unit: unit1, builder, digests: crate::test_cache::test_suite_digests(unit1.key, &builder, &ids, tools_digest), grants_digest: gd },
         ];
         let name0 = instance_name_bytes(item0);
         let name1 = instance_name_bytes(item1);

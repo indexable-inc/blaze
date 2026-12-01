@@ -79,7 +79,7 @@ fn is_scheme(raw: &str) -> bool {
 
 impl Scheme {
     /// `raw`, checked and put in lower case.
-    #[blaze::pure]
+    #[blaze::pure(trusted = "alloc::sync::Arc::from(String) constructs a fresh Arc<str> without mutating ambient state")]
     #[blaze::nonblocking]
     pub fn new(raw: &str) -> Result<Scheme, UrlError> {
         if !is_scheme(raw) {
@@ -87,7 +87,14 @@ impl Scheme {
             return Err(UrlError { url: raw.to_owned(), why: UrlWhy::BadScheme });
         }
         // alloc: once per name, its text in lower case.
-        Ok(Scheme(Arc::from(raw.to_ascii_lowercase())))
+        let mut lower = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            lower.push(char::from(bytes[i].to_ascii_lowercase()));
+            i += 1;
+        }
+        Ok(Scheme(Arc::from(lower)))
     }
 
     /// `http`.
@@ -188,7 +195,7 @@ pub struct Url {
 
 impl Url {
     /// `raw`, checked: `https://api.stripe.com/v1/charges?limit=3`, `mailto:a@b.example`.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "in-memory URL string parsing and Arc<str>/String allocation never block")]
     pub fn parse(raw: &str) -> Result<Url, UrlError> {
         // alloc: an error's message.
         let refuse = |why| UrlError { url: raw.to_owned(), why };

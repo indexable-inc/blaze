@@ -142,7 +142,7 @@ impl<'a> DiskFacts<'a> {
     fn keep(&self, key: ContentId, fact: Fact) -> Result<(), u16> {
         let mut memo = self.memo.try_lock_for(LOCK_MOST).ok_or(BUSY)?;
         if let Err(at) = memo.binary_search_by(|(k, _)| k.0.cmp(&key.0)) {
-            memo.insert(at, (key, fact));
+            memo.insert_shift(at, (key, fact));
         }
         Ok(())
     }

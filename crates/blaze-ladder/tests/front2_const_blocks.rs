@@ -26,7 +26,7 @@
 //!   `dangles`, `const { let a = 5; &a }` as `&'static u32`: a finding (rustc E0597: a local
 //!   is no temporary, so not extended; the result is `'static`).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`. NOT RUN by the writer (a
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`. NOT RUN by the writer (a
 //! write-only lane, 2026-11-28).
 
 #![feature(allocator_api)]
@@ -122,7 +122,7 @@ fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
 fn inline_const_blocks_are_checked_as_their_own_bodies() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/consts/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");

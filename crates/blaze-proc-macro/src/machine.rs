@@ -89,6 +89,8 @@ pub enum Phase<'io> {
     Cancelling(ChildHandle<'io>),
     /// `WaitExitReq` is in flight (linear [`ChildHandle`] has been moved to the handler).
     Reaping,
+    /// Reaping any live [`ChildHandle`]s after an unexpected protocol mismatch before failing.
+    ReapingUnexpected { extra: Option<ChildHandle<'io>>, message: &'static str },
     /// Terminal state after completion or failure.
     Done,
 }
@@ -198,9 +200,22 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                     plant,
                 },
             },
-            Phase::Reaping | Phase::Done => Turn::Fail(BuildScriptMachineError::UnexpectedState(
-                "BuildScriptExecMachine::start called after execution already began",
-            )),
+            Phase::ReapingUnexpected { extra: Some(child), message } => Turn::Ask {
+                request: ProcsReq::WaitExit(child.wait_exit()),
+                next: Self {
+                    program,
+                    args,
+                    env,
+                    phase: Phase::ReapingUnexpected { extra: None, message },
+                    cancel_reason,
+                    plant,
+                },
+            },
+            Phase::ReapingUnexpected { extra: None, .. } | Phase::Reaping | Phase::Done => {
+                Turn::Fail(BuildScriptMachineError::UnexpectedState(
+                    "BuildScriptExecMachine::start called after execution already began",
+                ))
+            }
         }
     }
 
@@ -254,9 +269,63 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                     Turn::Fail(BuildScriptMachineError::Process(err))
                 }
             }
-            _ => Turn::Fail(BuildScriptMachineError::UnexpectedState(
-                "BuildScriptExecMachine received mismatched ProcsAns for active Phase",
-            )),
+            (Phase::ReapingUnexpected { extra: Some(child), message }, ProcsAns::Exited(_)) => {
+                Turn::Ask {
+                    request: ProcsReq::WaitExit(child.wait_exit()),
+                    next: Self {
+                        program,
+                        args,
+                        env,
+                        phase: Phase::ReapingUnexpected { extra: None, message },
+                        cancel_reason,
+                        plant,
+                    },
+                }
+            }
+            (Phase::ReapingUnexpected { extra: None, message }, ProcsAns::Exited(_)) => {
+                Turn::Fail(BuildScriptMachineError::UnexpectedState(message))
+            }
+            (phase, answer) => {
+                const MSG: &str = "BuildScriptExecMachine received mismatched ProcsAns for active Phase";
+                let first = match phase {
+                    Phase::Running(child)
+                    | Phase::Cancelling(child)
+                    | Phase::ReapingUnexpected { extra: Some(child), .. } => Some(child),
+                    Phase::Spawning
+                    | Phase::Reaping
+                    | Phase::ReapingUnexpected { extra: None, .. }
+                    | Phase::Done => None,
+                };
+                let second = match answer {
+                    ProcsAns::Spawned(Ok(child)) => Some(child),
+                    ProcsAns::Spawned(Err(_)) | ProcsAns::Exited(_) | ProcsAns::Killed(_) => None,
+                };
+                match (first, second) {
+                    (Some(child), extra) => Turn::Ask {
+                        request: ProcsReq::WaitExit(child.wait_exit()),
+                        next: Self {
+                            program,
+                            args,
+                            env,
+                            phase: Phase::ReapingUnexpected { extra, message: MSG },
+                            cancel_reason,
+                            plant,
+                        },
+                    },
+                    (None, Some(child)) => Turn::Ask {
+                        request: ProcsReq::WaitExit(child.wait_exit()),
+                        next: Self {
+                            program,
+                            args,
+                            env,
+                            phase: Phase::ReapingUnexpected { extra: None, message: MSG },
+                            cancel_reason,
+                            plant,
+                        },
+                    },
+                    (None, None) => Turn::Fail(BuildScriptMachineError::UnexpectedState(MSG)),
+                }
+            }
         }
     }
 
@@ -306,7 +375,23 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                     plant,
                 },
             }),
-            Phase::Spawning | Phase::Reaping | Phase::Done => CancelAction::Abandon,
+            Phase::ReapingUnexpected { extra: Some(child), message } => {
+                CancelAction::Cleanup(Turn::Ask {
+                    request: ProcsReq::WaitExit(child.wait_exit()),
+                    next: Self {
+                        program,
+                        args,
+                        env,
+                        phase: Phase::ReapingUnexpected { extra: None, message },
+                        cancel_reason: Some(cancel_reason.unwrap_or(stopped.reason)),
+                        plant,
+                    },
+                })
+            }
+            Phase::Spawning
+            | Phase::Reaping
+            | Phase::ReapingUnexpected { extra: None, .. }
+            | Phase::Done => CancelAction::Abandon,
         }
     }
 }

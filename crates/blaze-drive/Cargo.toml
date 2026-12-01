@@ -41,6 +41,8 @@ blaze-text.workspace = true
 blaze-hash.workspace = true
 # A pointer's 16-digit name, a key and a name through `{}`. On blaze-own alone.
 blaze-hex.workspace = true
+# Checkout-relative pointer folder (`blaze_paths::checkout::AT`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
 # `Oid`: a git unit in the Fetch task's test.

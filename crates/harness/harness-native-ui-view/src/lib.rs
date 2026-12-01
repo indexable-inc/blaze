@@ -1,4 +1,4 @@
-//! Views as entity trees (docs/ui-model.md): what a feature module writes to put something on screen, the way SwiftUI builds a
+//! Views as entity trees (den:docs/ui-model.md): what a feature module writes to put something on screen, the way SwiftUI builds a
 //! view body or HTML nests elements. A [`View`] is an entity made from a primitive prefab (`ui.Column`, `ui.Words`,
 //! `ui.Button`, ...) or a composite of them written in a scene (`prefab SessionRow : ui.Row { title : ui.Words {} ... }`);
 //! its children are views too, in order. Instancing a composite instantiates its named parts with it, so a feature sets only

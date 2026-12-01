@@ -32,7 +32,7 @@
 //! `kind_of_key` not reading `Keys::local_kind`, or world_items.rs `fn_sig`'s old arm): the
 //! panic names `caller`'s kind as `Err(NoDetail(..))` and its check as `Gap { owner: <caller>,
 //! gaps: [CtorFn(<caller>), Fill(NoDetail(..))] }`, the hello's stop in small. Needs
-//! `$HOME/.blaze/v2/toolchain`. NOT RUN by the writer (a write-only lane).
+//! `$HOME/.blaze/toolchain`. NOT RUN by the writer (a write-only lane).
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -66,7 +66,7 @@ fn main() {}
 #[test]
 fn a_body_local_fn_checks_as_a_root() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/localroot/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

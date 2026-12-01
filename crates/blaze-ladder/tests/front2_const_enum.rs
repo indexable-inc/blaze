@@ -42,7 +42,7 @@
 //! A const parameter of a struct or data enum: tests/front2_const_param_adt.rs.
 //!
 //! and the check script's line: `test blaze-ladder: exit 0; 1 passed, 0 failed`.
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_params.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_params.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -95,7 +95,7 @@ const NO_HEAD: [(&str, &str, &str); 1] = [
 #[test]
 fn enum_const_params_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/cen/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

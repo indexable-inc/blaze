@@ -756,7 +756,7 @@ impl Recorder<'_> {
                 if blooms.len() == blooms.capacity() {
                     self.allocating.set(Some("the per-module binding bloom table"));
                 }
-                blooms.insert(at, (module, bits));
+                blooms.insert_shift(at, (module, bits));
                 self.allocating.set(None);
             }
         }

@@ -2,6 +2,7 @@
 status: plan
 summary: Bootstrap blaze from a wasm seed (blaze's own source plus blaze compiled to core WebAssembly), so blaze is built only by its seed and by blaze, never rustc or cargo, and its source may use blaze-only Rust.
 date: 2026-11-02
+unbuilt: [crates/blaze-wasi]
 ---
 # Bootstrap: blaze from a wasm seed
 

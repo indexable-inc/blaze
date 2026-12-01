@@ -39,7 +39,7 @@ use crate::run_package::Located;
 
 /// Machine-wide cache of content-addressed remote repository checkouts, beneath the user's home
 /// (`<home>/.blaze/v2/remote-checkouts/<40-hex-commit-sha>`).
-pub(crate) const REMOTE_CHECKOUTS: &str = ".blaze/v2/remote-checkouts";
+pub(crate) const REMOTE_CHECKOUTS: &str = blaze_paths::home::REMOTE_CHECKOUTS;
 
 /// Sentinel file written into a staged checkout directory only after every entry in the tarball
 /// has been unpacked cleanly; its presence under `<sha>/` proves a complete, reusable checkout.
@@ -985,7 +985,7 @@ mod tests {
     fn checkout_rel_dir_formats_under_remote_checkouts() {
         let alloc = blaze_own::testing::heap().alloc();
         let rel = checkout_rel_dir(SHA_40, alloc);
-        assert_eq!(rel.as_str(), ".blaze/v2/remote-checkouts/0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(rel.as_str(), std::format!("{}/{SHA_40}", blaze_paths::home::REMOTE_CHECKOUTS));
     }
 
     #[test]
@@ -994,7 +994,7 @@ mod tests {
         let rel = stage_rel_dir(SHA_40, 4242, 7, alloc);
         assert_eq!(
             rel.as_str(),
-            ".blaze/v2/remote-checkouts/.stage-0123456789abcdef0123456789abcdef01234567-4242-7"
+            std::format!("{}/.stage-{SHA_40}-4242-7", blaze_paths::home::REMOTE_CHECKOUTS)
         );
     }
 
@@ -1060,12 +1060,13 @@ mod tests {
             .root()
             .open_read(&cx, &Path::new("missing/file.rs").expect("valid path"))
             .expect_err("missing file must error");
+        let sample_path = std::format!("{}/0123/Cargo.toml", blaze_paths::home::REMOTE_CHECKOUTS);
         let fs_err = RemoteCheckoutError::Fs {
-            path: owned_str(".blaze/v2/remote-checkouts/0123/Cargo.toml", alloc),
+            path: owned_str(sample_path.as_str(), alloc),
             error: fs_err_inner,
         };
         let s = format_owned(format_args!("{fs_err}"), alloc);
-        assert!(s.as_str().contains(".blaze/v2/remote-checkouts/0123/Cargo.toml"), "{s}");
+        assert!(s.as_str().contains(sample_path.as_str()), "{s}");
 
         let path_err = RemoteCheckoutError::Path {
             raw: owned_str("../escape", alloc),

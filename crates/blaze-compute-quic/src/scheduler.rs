@@ -21,11 +21,12 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
-use core::mem::DropGuard;
 
 use blaze_id::ContentId;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{
+    AllocFailure, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, replace_linear, swap_linear,
+};
 
 use crate::protocol::{
     Digest, HaveBlobsOffer, MAX_SLICE_TASKS, MAX_SUBTREE_BLOBS, ResponseVerifier,
@@ -162,6 +163,36 @@ pub enum ClusterEvent<'id> {
     SubmitTasks(UnmanagedVec<'id, TaskSubmission<'id>>),
     /// Delivers a decoded wire frame received over QUIC from `peer_id`.
     FrameReceived { peer_id: PeerId, frame: WireFrame<'id> },
+}
+
+impl<'id> ClusterEvent<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn step_into<V: ResponseVerifier, P: Planted<ClusterPlant>, A: Allocator>(
+        self,
+        cluster: &mut ComputeCluster<'id>,
+        now_ms: u64,
+        verifier: &V,
+        plant: P,
+        actions: &mut UnmanagedVec<'id, ClusterAction<'id>>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), AllocFailure> {
+        match self {
+            ClusterEvent::Tick => cluster.handle_tick(now_ms, actions, alloc),
+            ClusterEvent::PeerJoined(desc) => {
+                cluster.handle_peer_joined(now_ms, desc, actions, alloc)
+            }
+            ClusterEvent::PeerDisconnected { peer_id } => {
+                cluster.handle_peer_disconnected(now_ms, peer_id, actions, alloc)
+            }
+            ClusterEvent::SubmitTasks(submissions) => {
+                cluster.handle_submit_tasks(now_ms, submissions, actions, alloc)
+            }
+            ClusterEvent::FrameReceived { peer_id, frame } => {
+                cluster.handle_frame_received(now_ms, peer_id, frame, verifier, plant, actions, alloc)
+            }
+        }
+    }
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ClusterEvent<'id> {
@@ -402,8 +433,8 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for TaskSlot<'id>
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         let TaskSlot { required_blobs, completed, active_slices, .. } = self;
-        let _g_slices = DropGuard::new(active_slices, |v| v.free(cx));
-        let _g_blobs = DropGuard::new(required_blobs, |v| v.free(cx));
+        let _g_slices = LinearGuard::new(active_slices, |v| v.free(cx));
+        let _g_blobs = LinearGuard::new(required_blobs, |v| v.free(cx));
         completed.drop_with(cx);
     }
 }
@@ -412,6 +443,17 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for TaskSlot<'id>
 enum SlicePhase<'id> {
     AwaitingWantBlobs { offered_digests: UnmanagedVec<'id, Digest> },
     Running,
+}
+
+impl<'id> SlicePhase<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn into_offered(self) -> Option<UnmanagedVec<'id, Digest>> {
+        match self {
+            SlicePhase::AwaitingWantBlobs { offered_digests } => Some(offered_digests),
+            SlicePhase::Running => None,
+        }
+    }
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SlicePhase<'id> {
@@ -439,7 +481,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ActiveSlice<'
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         let ActiveSlice { task_indices, phase, .. } = self;
-        let _g_tasks = DropGuard::new(task_indices, |v| v.free(cx));
+        let _g_tasks = LinearGuard::new(task_indices, |v| v.free(cx));
         phase.drop_with(cx);
     }
 }
@@ -469,10 +511,10 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ComputeCluste
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         let ComputeCluster { peers, peer_index, tasks, task_index, slices, .. } = self;
-        let _g_slices = DropGuard::new(slices, |v| drop_vec_with(v, cx));
-        let _g_task_index = DropGuard::new(task_index, |v| v.free(cx));
-        let _g_tasks = DropGuard::new(tasks, |v| drop_vec_with(v, cx));
-        let _g_peer_index = DropGuard::new(peer_index, |v| v.free(cx));
+        let _g_slices = LinearGuard::new(slices, |v| drop_vec_with(v, cx));
+        let _g_task_index = LinearGuard::new(task_index, |v| v.free(cx));
+        let _g_tasks = LinearGuard::new(tasks, |v| drop_vec_with(v, cx));
+        let _g_peer_index = LinearGuard::new(peer_index, |v| v.free(cx));
         drop_vec_with(peers, cx);
     }
 }
@@ -588,21 +630,7 @@ impl<'id> ComputeCluster<'id> {
             return Ok(actions);
         }
 
-        let res = match event {
-            ClusterEvent::Tick => self.handle_tick(now_ms, &mut actions, alloc),
-            ClusterEvent::PeerJoined(desc) => {
-                self.handle_peer_joined(now_ms, desc, &mut actions, alloc)
-            }
-            ClusterEvent::PeerDisconnected { peer_id } => {
-                self.handle_peer_disconnected(now_ms, peer_id, &mut actions, alloc)
-            }
-            ClusterEvent::SubmitTasks(submissions) => {
-                self.handle_submit_tasks(now_ms, submissions, &mut actions, alloc)
-            }
-            ClusterEvent::FrameReceived { peer_id, frame } => {
-                self.handle_frame_received(now_ms, peer_id, frame, verifier, plant, &mut actions, alloc)
-            }
-        };
+        let res = event.step_into(self, now_ms, verifier, plant, &mut actions, alloc);
 
         if let Err(err) = res {
             drop_vec_with(actions, alloc);
@@ -715,8 +743,8 @@ impl<'id> ComputeCluster<'id> {
 
         // Reverse so `pop()` visits submissions in canonical FIFO order while DropGuard guarantees
         // remaining submissions are torn down on any early error.
-        submissions.as_mut_slice().reverse();
-        let mut sub_guard = DropGuard::new(submissions, |v| drop_vec_with(v, alloc));
+        submissions.reverse();
+        let mut sub_guard = LinearGuard::new(submissions, |v| drop_vec_with(v, alloc));
 
         while let Some(sub) = sub_guard.pop() {
             if sub.required_blobs.len() > MAX_SUBTREE_BLOBS {
@@ -736,7 +764,7 @@ impl<'id> ComputeCluster<'id> {
             }
 
             let TaskSubmission { spec, required_blobs } = sub;
-            let req_guard = DropGuard::new(required_blobs, |v| v.free(alloc));
+            let req_guard = LinearGuard::new(required_blobs, |v| v.free(alloc));
 
             let mut dedup_blobs =
                 match UnmanagedVec::try_with_capacity_in(alloc, req_guard.len()) {
@@ -836,7 +864,7 @@ impl<'id> ComputeCluster<'id> {
         // 3. Speculatively hedge stragglers past `hedge_after_ms` onto other available peers.
         let max_attempts = 1usize.saturating_add(usize::from(self.config.max_hedges_per_task));
         let mut stragglers =
-            DropGuard::new(UnmanagedVec::<usize>::new(), |v: UnmanagedVec<'id, usize>| {
+            LinearGuard::new(UnmanagedVec::<usize>::new(), |v: UnmanagedVec<'id, usize>| {
                 v.free(alloc);
             });
 
@@ -933,7 +961,7 @@ impl<'id> ComputeCluster<'id> {
         actions: &mut UnmanagedVec<'id, ClusterAction<'id>>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), AllocFailure> {
-        let reply_guard = DropGuard::new(reply, |r| r.drop_with(alloc));
+        let reply_guard = LinearGuard::new(reply, |r| r.drop_with(alloc));
 
         let Some(slice_pos) = self
             .slices
@@ -948,15 +976,7 @@ impl<'id> ComputeCluster<'id> {
             let Some(slice) = self.slices.get_mut(slice_pos) else {
                 return Ok(());
             };
-            match &mut slice.phase {
-                SlicePhase::AwaitingWantBlobs { offered_digests } => {
-                    let mut taken = UnmanagedVec::new();
-                    core::mem::swap(&mut taken, offered_digests);
-                    slice.phase = SlicePhase::Running;
-                    Some(taken)
-                }
-                SlicePhase::Running => None,
-            }
+            replace_linear(&mut slice.phase, SlicePhase::Running).into_offered()
         };
         let Some(offered_digests) = offered_opt else {
             return self.quarantine_peer(
@@ -967,11 +987,11 @@ impl<'id> ComputeCluster<'id> {
                 alloc,
             );
         };
-        let offered_guard = DropGuard::new(offered_digests, |v| v.free(alloc));
+        let offered_guard = LinearGuard::new(offered_digests, |v| v.free(alloc));
 
         // Build sorted lookup sets for validation (zero stored allocators).
         let mut offered_set =
-            DropGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
+            LinearGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
                 v.free(alloc);
             });
         for &digest in offered_guard.as_slice() {
@@ -979,7 +999,7 @@ impl<'id> ComputeCluster<'id> {
         }
 
         let mut wanted_set =
-            DropGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
+            LinearGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
                 v.free(alloc);
             });
         for &digest in reply_guard.missing_digests.as_slice() {
@@ -1099,7 +1119,7 @@ impl<'id> ComputeCluster<'id> {
         // Validate every returned task_id was requested in this slice, no requested task was
         // omitted, and no output conflicts with an already-verified completion.
         let mut expected_set =
-            DropGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
+            LinearGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
                 v.free(alloc);
             });
         if let Some(slice) = self.slices.get(slice_pos) {
@@ -1115,7 +1135,7 @@ impl<'id> ComputeCluster<'id> {
         }
 
         let mut returned_set =
-            DropGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
+            LinearGuard::new(UnmanagedVec::<Digest>::new(), |v: UnmanagedVec<'id, Digest>| {
                 v.free(alloc);
             });
         let mut quarantine_reason: Option<QuarantineReason> = None;
@@ -1185,37 +1205,30 @@ impl<'id> ComputeCluster<'id> {
 
         // Accept verified records in FIFO order and cancel redundant hedged attempts.
         let mut inner = verified.into_inner();
-        inner.records.as_mut_slice().reverse();
-        let mut rec_guard = DropGuard::new(inner.records, |v| drop_vec_with(v, alloc));
+        inner.records.reverse();
+        let mut rec_guard = LinearGuard::new(inner.records, |v| drop_vec_with(v, alloc));
 
         while let Some(record) = rec_guard.pop() {
             let Some(&task_idx) = sorted_map_get(self.task_index.as_slice(), &record.task_id) else {
                 record.drop_with(alloc);
                 continue;
             };
-            let newly_completed = self
-                .tasks
-                .get(task_idx)
-                .is_some_and(|task| task.completed.is_none());
-            if !newly_completed {
+            let Some(task) = self.tasks.get_mut(task_idx) else {
+                record.drop_with(alloc);
+                continue;
+            };
+            if task.completed.is_some() {
                 record.drop_with(alloc);
                 continue;
             }
-
             let task_id = record.task_id;
             let output_digest = record.output_digest;
-
+            task.completed = Some(record);
+            task.pending = false;
             let mut redundant_slices = UnmanagedVec::new();
-            if let Some(task) = self.tasks.get_mut(task_idx) {
-                task.completed = Some(record);
-                task.pending = false;
-                core::mem::swap(&mut redundant_slices, &mut task.active_slices);
-            } else {
-                record.drop_with(alloc);
-                continue;
-            }
+            swap_linear(&mut redundant_slices, &mut task.active_slices);
 
-            let redundant_guard = DropGuard::new(redundant_slices, |v| v.free(alloc));
+            let redundant_guard = LinearGuard::new(redundant_slices, |v| v.free(alloc));
 
             self.completed_count = self.completed_count.saturating_add(1);
             self.stats.tasks_completed = self.stats.tasks_completed.saturating_add(1);
@@ -1405,7 +1418,7 @@ impl<'id> ComputeCluster<'id> {
         }
 
         let mut pending_indices =
-            DropGuard::new(UnmanagedVec::<usize>::new(), |v: UnmanagedVec<'id, usize>| {
+            LinearGuard::new(UnmanagedVec::<usize>::new(), |v: UnmanagedVec<'id, usize>| {
                 v.free(alloc);
             });
         let mut idx = 0usize;

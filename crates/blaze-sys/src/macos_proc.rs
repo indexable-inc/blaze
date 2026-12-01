@@ -307,13 +307,21 @@ mod ffi {
     unsafe extern "C" {
         /// `<mach/mach_init.h>`: allocates a send right for the Mach host port; release with
         /// `mach_port_deallocate`.
+        #[blaze::noalloc(trusted = "Mach C syscall")]
+        #[blaze::nopanic(trusted = "Mach C syscall")]
         pub(super) fn mach_host_self() -> u32;
         /// `<mach/mach_port.h>`: releases a send right in `task`.
+        #[blaze::noalloc(trusted = "Mach C syscall")]
+        #[blaze::nopanic(trusted = "Mach C syscall")]
         pub(super) fn mach_port_deallocate(task: u32, name: u32) -> c_int;
         /// `<mach/mach_host.h>`: reads the host's VM page size in bytes.
+        #[blaze::noalloc(trusted = "Mach C syscall")]
+        #[blaze::nopanic(trusted = "Mach C syscall")]
         pub(super) fn host_page_size(host: u32, out_page_size: *mut usize) -> c_int;
         /// `<mach/mach_host.h>`: reads per-processor info (`PROCESSOR_CPU_LOAD_INFO`) into a
         /// kernel-allocated VM buffer released via `vm_deallocate`.
+        #[blaze::noalloc(trusted = "Mach C syscall")]
+        #[blaze::nopanic(trusted = "Mach C syscall")]
         pub(super) fn host_processor_info(
             host: u32,
             flavor: c_int,
@@ -322,6 +330,8 @@ mod ffi {
             out_processor_info_cnt: *mut u32,
         ) -> c_int;
         /// `<mach/mach_host.h>`: reads 64-bit host statistics (`HOST_VM_INFO64`).
+        #[blaze::noalloc(trusted = "Mach C syscall")]
+        #[blaze::nopanic(trusted = "Mach C syscall")]
         pub(super) fn host_statistics64(
             host: u32,
             flavor: c_int,
@@ -329,12 +339,20 @@ mod ffi {
             host_info_out_cnt: *mut u32,
         ) -> c_int;
         /// `<mach/vm_map.h>`: deallocates a Mach VM region in `target_task`.
+        #[blaze::noalloc(trusted = "Mach C syscall")]
+        #[blaze::nopanic(trusted = "Mach C syscall")]
         pub(super) fn vm_deallocate(target_task: u32, address: usize, size: usize) -> c_int;
         /// `<libproc.h>`: lists all active PIDs (or returns the current count when `buffer` is null).
+        #[blaze::noalloc(trusted = "libproc C syscall")]
+        #[blaze::nopanic(trusted = "libproc C syscall")]
         pub(super) fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
         /// `<libproc.h>`: resolves the executable path of `pid` into `buffer`.
+        #[blaze::noalloc(trusted = "libproc C syscall")]
+        #[blaze::nopanic(trusted = "libproc C syscall")]
         pub(super) fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
         /// `<sys/sysctl.h>`: reads or writes a MIB sysctl (`KERN_PROCARGS2`, `KERN_PROC_PID`).
+        #[blaze::noalloc(trusted = "libSystem sysctl C syscall")]
+        #[blaze::nopanic(trusted = "libSystem sysctl C syscall")]
         pub(super) fn sysctl(
             name: *mut c_int,
             namelen: u32,
@@ -395,25 +413,35 @@ fn last_errno_or(default: Errno) -> Errno {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn trim_nul(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().position(|&b| b == 0) {
-        Some(len) => bytes.get(..len).unwrap_or(bytes),
-        None => bytes,
+    let mut len = 0usize;
+    while let Some(&b) = bytes.get(len) {
+        if b == 0 {
+            break;
+        }
+        len = len.wrapping_add(1);
     }
+    bytes.get(..len).unwrap_or(bytes)
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn kinfo_bytes<const OFFSET: usize, const N: usize>(raw: &RawKinfoProc) -> Result<[u8; N], Errno> {
     const { assert!(OFFSET + N <= KINFO_PROC_SIZE) };
-    let Some(slice) = raw.0.get(OFFSET..OFFSET + N) else {
+    let Some(slice) = raw.0.get(OFFSET..OFFSET.wrapping_add(N)) else {
         return Err(Errno::Io);
     };
-    <[u8; N]>::try_from(slice).map_err(|_| Errno::Io)
+    let mut out = [0u8; N];
+    let mut i = 0usize;
+    while let (Some(dst), Some(&src)) = (out.get_mut(i), slice.get(i)) {
+        *dst = src;
+        i = i.wrapping_add(1);
+    }
+    Ok(out)
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn sysctl_pod<T: Copy + Default>(name: &CStr) -> Result<T, Errno> {
+fn sysctl_pod<#[blaze::noalloc] #[blaze::nopanic] T: Copy + Default>(name: &CStr) -> Result<T, Errno> {
     let mut val = T::default();
     let mut size = size_of::<T>();
     crate::posix::signal::set_errno(Errno::from_raw(0));
@@ -487,8 +515,13 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
     // SAFETY: `host_processor_info` succeeded and returned a non-null VM buffer of `total_words`
     // contiguous `c_int` values valid until `vm_deallocate` below.
     let slice = unsafe { core::slice::from_raw_parts(info_ptr, total_words) };
-    for (dst, chunk) in out.iter_mut().zip(slice.chunks_exact(CPU_STATE_MAX)).take(total_cpus) {
-        if let &[user, system, idle, nice] = chunk {
+    let count = out.len().min(total_cpus);
+    let mut i = 0usize;
+    while i < count {
+        let base = i.wrapping_mul(CPU_STATE_MAX);
+        if let (Some(dst), Some(&[user, system, idle, nice])) =
+            (out.get_mut(i), slice.get(base..base.wrapping_add(CPU_STATE_MAX)))
+        {
             *dst = CpuCoreTicks {
                 user: user.cast_unsigned(),
                 system: system.cast_unsigned(),
@@ -496,6 +529,7 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
                 nice: nice.cast_unsigned(),
             };
         }
+        i = i.wrapping_add(1);
     }
 
     let task = crate::posix::thread::mach_task_self();
@@ -636,7 +670,9 @@ pub const fn ticks_to_ns(ticks: u64, tb: MachTimebase) -> u64 {
     if tb.denom == 0 {
         return ticks;
     }
-    let ns = ((ticks as u128) * (tb.numer as u128)) / (tb.denom as u128);
+    let Some(ns) = (ticks as u128).wrapping_mul(tb.numer as u128).checked_div(tb.denom as u128) else {
+        return ticks;
+    };
     if ns > u64::MAX as u128 { u64::MAX } else { ns as u64 }
 }
 
@@ -660,9 +696,9 @@ pub fn list_all_pids(out: &mut [i32]) -> Result<usize, Errno> {
     if out.is_empty() {
         return Ok(0);
     }
-    let max_pids = (c_int::MAX as usize) / size_of::<i32>();
-    let cap = out.len().min(max_pids);
-    let buf_bytes = (cap * size_of::<i32>()) as c_int;
+    const MAX_PIDS: usize = (c_int::MAX as usize) / size_of::<i32>();
+    let cap = out.len().min(MAX_PIDS);
+    let buf_bytes = cap.wrapping_mul(size_of::<i32>()) as c_int;
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `out` has at least `cap` writable `i32` slots (`buf_bytes` bytes).
     let count = unsafe { ffi::proc_listallpids(out.as_mut_ptr().cast::<c_void>(), buf_bytes) };
@@ -902,7 +938,11 @@ pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     let Some(dst) = buf.get_mut(..path.len()) else {
         return Err(Errno::Range);
     };
-    dst.copy_from_slice(path);
+    let mut i = 0usize;
+    while let (Some(d), Some(&s)) = (dst.get_mut(i), path.get(i)) {
+        *d = s;
+        i = i.wrapping_add(1);
+    }
     Ok(path.len())
 }
 

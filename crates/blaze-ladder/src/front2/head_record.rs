@@ -6372,7 +6372,7 @@ mod region_tests {
     fn bzhv_extended_head_exposes_fn_effects_and_param_marks() {
         let t = tys();
         let mut effect_type_params = Vec::new_in(a());
-        effect_type_params.push((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::EMPTY))));
+        effect_type_params.push((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
         let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F) {}";
         let fn_key = ItemKey(0xfeed_face);
         let lib_key = LibKey(ContentId([0x33; 32]));
@@ -6390,7 +6390,7 @@ mod region_tests {
             c_variadic: false,
             qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
             cost: tc::CostContract::NONE,
-            effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::EMPTY)),
+            effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE)),
             linear_type_params: 0b01,
             consumes_params: 0b01,
             effect_type_params,
@@ -6424,7 +6424,7 @@ mod region_tests {
         .unwrap_or_else(|e| panic!("encode BZHV: {e}"));
         let view = HeadView::open_extended(ext.as_slice()).unwrap_or_else(|e| panic!("open BZHV: {e}"));
         let decoded = decode(view.raw_bzhd(), Some(text), &tys_empty(), a()).unwrap_or_else(|e| panic!("decode raw_bzhd: {e}"));
-        let Head::Fn { head: back, .. } = &*decoded else {
+        let Head::Fn { head: back, .. } = &decoded else {
             panic!("expected Head::Fn");
         };
         assert_eq!(back.effects, head.effects);

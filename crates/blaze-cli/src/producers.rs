@@ -32,6 +32,17 @@ pub fn table(build_id: &[u8]) -> Producers {
     )
 }
 
+/// Short 4-byte content tag folded from all 5 compiler-stage source digests so dev banners
+/// distinguish exact compiler source revisions without spawning git in sandboxed `build.rs`.
+pub(crate) const fn compiler_source_tag() -> [u8; 4] {
+    [
+        EXPANDER_SOURCE[0] ^ LOWERING_SOURCE[0] ^ NAMES_SOURCE[0] ^ BODY_CHECKER_SOURCE[0] ^ CODE_BUILDER_SOURCE[0],
+        EXPANDER_SOURCE[1] ^ LOWERING_SOURCE[1] ^ NAMES_SOURCE[1] ^ BODY_CHECKER_SOURCE[1] ^ CODE_BUILDER_SOURCE[1],
+        EXPANDER_SOURCE[2] ^ LOWERING_SOURCE[2] ^ NAMES_SOURCE[2] ^ BODY_CHECKER_SOURCE[2] ^ CODE_BUILDER_SOURCE[2],
+        EXPANDER_SOURCE[3] ^ LOWERING_SOURCE[3] ^ NAMES_SOURCE[3] ^ BODY_CHECKER_SOURCE[3] ^ CODE_BUILDER_SOURCE[3],
+    ]
+}
+
 /// Stage-3 per-function `code_id_of` producer table seam: constructs [`Producers`] from
 /// compile-time behaviour digests (`core::reflect::code_id_of`) under `"blaze producer of code 1"`,
 /// keeping `Row::Whole` on `build_id` unless overridden.

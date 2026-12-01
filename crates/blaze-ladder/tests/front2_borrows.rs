@@ -20,7 +20,7 @@
 //! Prints, per body, a line `borrows <name>: <findings> refused <refusal>`; the expected ones:
 //! "borrows moved: [E0382 at \"a\"] refused None", "borrows both: [E0502 at \"&mut c\"] refused
 //! None", "borrows clean: [] refused None", "borrows with_closure: [] refused None". Needs the
-//! installed toolchain under `$HOME/.blaze/v2/toolchain`.
+//! installed toolchain under `$HOME/.blaze/toolchain`.
 
 #![feature(allocator_api)]
 
@@ -77,7 +77,7 @@ fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
 fn own_bodies_move_and_borrow_checked() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -375,7 +375,7 @@ where
 fn async_implied_bounds_and_concrete_type_outlives() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/async-outlives/src/main.rs".to_string(), ASYNC_AND_TYPE_OUTLIVES_MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
@@ -574,7 +574,7 @@ fn needs_static_output_captures_local_ref() -> i32 {
 fn async_block_future_output_slots() {
     let heap = blaze_own::testing::heap();
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/future-output-slots/src/main.rs".to_string(), FUTURE_OUTPUT_SLOTS_MAIN.to_string())];
     let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");

@@ -19,12 +19,14 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled, for_each_use},
+    dce::{
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
+        for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
+    },
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
-    op::{Field, Layout},
     verify,
 };
 
@@ -97,11 +99,6 @@ fn block_kind_byte(kind: BlockKind) -> u8 {
     BlockKind::ALL.iter().position(|&k| k == kind).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
-#[inline]
-fn int_cond_word(c: IntCond) -> u32 {
-    IntCond::ALL.iter().position(|&x| x == c).and_then(|i| u32::try_from(i).ok()).unwrap_or(0)
-}
-
 fn push_inst<A: Allocator>(
     func: &mut Func<A>,
     op: Op,
@@ -144,47 +141,6 @@ fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u
     push_inst(func, op, flags, ty, at, 0)
 }
 
-fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: IntCond, a: u32, b: u32) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(int_cond_word(cond));
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, Op::Icmp, Flags::NONE, Ty::I1, at, 0)
-}
-
-fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(target);
-    func.extra.push(to_u32(args.len()));
-    for &a in args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Jump, Flags::NONE, Ty::NONE, at, 0)
-}
-
-fn push_br<A: Allocator>(
-    func: &mut Func<A>,
-    cond: u32,
-    t_blk: u32,
-    t_args: &[u32],
-    e_blk: u32,
-    e_args: &[u32],
-) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(cond);
-    func.extra.push(t_blk);
-    func.extra.push(to_u32(t_args.len()));
-    for &a in t_args {
-        func.extra.push(a);
-    }
-    func.extra.push(e_blk);
-    func.extra.push(to_u32(e_args.len()));
-    for &a in e_args {
-        func.extra.push(a);
-    }
-    push_inst(func, Op::Br, Flags::NONE, Ty::NONE, at, 0)
-}
-
 fn clear_code_columns<A: Allocator>(func: &mut Func<A>) {
     func.ops.clear();
     func.flags.clear();
@@ -195,131 +151,6 @@ fn clear_code_columns<A: Allocator>(func: &mut Func<A>) {
     func.locs.clear();
     func.block_starts.clear();
     func.block_kinds.clear();
-}
-
-fn copy_inst_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: &[u32],
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let op_raw = at_u8(view.ops, inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let inst_data = at_u32(view.data, inst);
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => at_u32(val_map, to_idx(inst_data)),
-        Layout::Data(Field::Block) => at_u32(blk_map, to_idx(inst_data)),
-        Layout::Data(_) => inst_data,
-        Layout::Extra(fields) => {
-            let src = to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Block => {
-                        func.extra.push(at_u32(blk_map, to_idx(at_u32(view.extra, p))));
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Blocks => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(blk_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let b = to_idx(at_u32(view.extra, p));
-                        let n_u32 = at_u32(view.extra, p + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(at_u32(blk_map, b));
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at_u32(view.extra, src);
-                        let w = to_idx(Ty(at_u16(view.tys, to_idx(scrutinee))).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            let b = to_idx(at_u32(view.extra, p));
-                            let an_u32 = at_u32(view.extra, p + 1);
-                            let an = to_idx(an_u32);
-                            func.extra.push(at_u32(blk_map, b));
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(at_u32(val_map, to_idx(at_u32(view.extra, p + k))));
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = at_u32(view.extra, p);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    _ => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
 }
 
 #[inline]
@@ -1197,6 +1028,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
         let mut func = v.to_func_in(alloc);
         clear_code_columns(&mut func);
         let mut val_map = filled(len, NONE, &alloc);
+        let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
         let h1_params = v.params(Block(plan.loop1.header));
         let h2_params = v.params(Block(plan.loop2.header));
@@ -1216,33 +1048,33 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
             if bu == plan.pre1 {
                 let term = range.end - 1;
                 for inst in range.start..term {
-                    let mapped = copy_inst_remapped(&v, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
                 // Hoist connector's pure setup instructions (e.g., `init_acc = iconst 0`) into `pre1`.
                 if let Some(conn) = plan.connector {
                     let cr = v.block(Block(conn));
                     for inst in cr.start..(cr.end - 1) {
-                        let mapped = copy_inst_remapped(&v, inst, &val_map, &blk_map, &mut func);
+                        let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                 }
-                let mut fused_pre_args: Vec<u32, A> =
+                let mut fused_pre_args: Vec<EmitVal, A> =
                     Vec::with_capacity_in(plan.loop1.pre_args.len() + plan.loop2.pre_args.len(), alloc);
                 for &a in &plan.loop1.pre_args {
-                    fused_pre_args.push(at_u32(&val_map, to_idx(a)));
+                    fused_pre_args.push(EmitVal::resolve(&val_map, a));
                 }
                 for (pos, &a) in plan.loop2.pre_args.iter().enumerate() {
                     if pos != plan.loop2.iv_pos {
-                        fused_pre_args.push(at_u32(&val_map, to_idx(a)));
+                        fused_pre_args.push(EmitVal::resolve(&val_map, a));
                     }
                 }
-                push_jump(&mut func, h1_new, &fused_pre_args);
+                push_jump_emit(&mut func, h1_new, &fused_pre_args, &mut fixups);
             } else if bu == plan.loop1.header {
                 let term = range.end - 1;
                 // Emit `header1` params, then `header2` non-IV params.
                 for p in h1_params.start..h1_params.end {
-                    let mapped = copy_inst_remapped(&v, p, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped_with_fixups(&v, p, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, p, mapped);
                 }
                 let iv1_mapped = at_u32(&val_map, to_idx(plan.loop1.iv_inst));
@@ -1256,29 +1088,31 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                 }
                 // Copy `header1` condition instructions.
                 for inst in h1_params.end..term {
-                    let mapped = copy_inst_remapped(&v, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
                 let br_at = to_idx(at_u32(v.data, term));
-                let cond_new = at_u32(&val_map, to_idx(at_u32(v.extra, br_at)));
-                let mut exit2_args_new: Vec<u32, A> =
+                let cond_emit = EmitVal::resolve(&val_map, at_u32(v.extra, br_at));
+                let mut exit2_args_new: Vec<EmitVal, A> =
                     Vec::with_capacity_in(plan.loop2.exit_args.len(), alloc);
                 for &ea in &plan.loop2.exit_args {
-                    exit2_args_new.push(at_u32(&val_map, to_idx(ea)));
+                    exit2_args_new.push(EmitVal::resolve(&val_map, ea));
                 }
                 if plan.loop1.body_is_then {
-                    push_br(&mut func, cond_new, b1_new, &[], exit2_new, &exit2_args_new);
+                    push_br_emit(&mut func, cond_emit, b1_new, &[], exit2_new, &exit2_args_new, &mut fixups);
                 } else {
-                    push_br(&mut func, cond_new, exit2_new, &exit2_args_new, b1_new, &[]);
+                    push_br_emit(&mut func, cond_emit, exit2_new, &exit2_args_new, b1_new, &[], &mut fixups);
                 }
             } else if bu == plan.loop1.body {
                 let term1 = range.end - 1;
                 for inst in range.start..term1 {
-                    let mapped = copy_inst_remapped(&v, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
                 let r2 = v.block(Block(plan.loop2.body));
                 let term2 = r2.end - 1;
+                let mut fwd_aliases: Vec<(u32, u32), A> = Vec::new_in(alloc);
+                let mut body2_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
                 for inst in r2.start..term2 {
                     if inst == to_idx(plan.loop2.iv_next) {
                         continue;
@@ -1288,30 +1122,47 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                         // Forward producer's SSA value directly, eliminating the load of `tmp[j]`!
                         let fwd_mapped = at_u32(&val_map, to_idx(fwd));
                         set_at(&mut val_map, inst, fwd_mapped);
+                        if fwd_mapped == NONE {
+                            fwd_aliases.push((to_u32(inst), fwd));
+                        }
                     } else {
-                        let mapped = copy_inst_remapped(&v, inst, &val_map, &blk_map, &mut func);
+                        let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut body2_fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                 }
-                let mut fused_back_args: Vec<u32, A> =
+                forward_fixups_with_aliases(&mut body2_fixups, &fwd_aliases, &mut fixups);
+                let resolve_body2 = |old_v: u32| -> EmitVal {
+                    let m = at_u32(&val_map, to_idx(old_v));
+                    if m != NONE {
+                        return EmitVal::New(m);
+                    }
+                    for &(from, to) in fwd_aliases.iter().rev() {
+                        if from == old_v {
+                            return EmitVal::Pending(to);
+                        }
+                    }
+                    EmitVal::Pending(old_v)
+                };
+                let mut fused_back_args: Vec<EmitVal, A> =
                     Vec::with_capacity_in(plan.loop1.back_args.len() + plan.loop2.back_args.len(), alloc);
                 for &a in &plan.loop1.back_args {
-                    fused_back_args.push(at_u32(&val_map, to_idx(a)));
+                    fused_back_args.push(EmitVal::resolve(&val_map, a));
                 }
                 for (pos, &a) in plan.loop2.back_args.iter().enumerate() {
                     if pos != plan.loop2.iv_pos {
-                        fused_back_args.push(at_u32(&val_map, to_idx(a)));
+                        fused_back_args.push(resolve_body2(a));
                     }
                 }
-                push_jump(&mut func, h1_new, &fused_back_args);
+                push_jump_emit(&mut func, h1_new, &fused_back_args, &mut fixups);
             } else {
                 for inst in range {
-                    let mapped = copy_inst_remapped(&v, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped_with_fixups(&v, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
             }
         }
 
+        apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in fuse_adjacent_loops")?;
         crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         cur = dead(func.view(), alloc)?;
         fused_count += 1;
@@ -2060,14 +1911,16 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
     let mut val_map = filled(len, NONE, &alloc);
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let cmp_cond = if plan.is_signed { IntCond::Slt } else { IntCond::Ult };
     let num_red = plan.reductions.len();
     let normal_kind = block_kind_byte(BlockKind::Normal);
 
     let emit_hoisted_and_inner = |func: &mut Func<A>,
                                   val_map: &mut [u32],
-                                  j_body_iv_start: u32,
-                                  j_body_iv_end: u32,
+                                  fixups: &mut Vec<ValFixup, A>,
+                                  j_body_iv_start: EmitVal,
+                                  j_body_iv_end: EmitVal,
                                   j_hdr_blk: u32,
                                   j_hdr_iv: u32,
                                   j_hdr_accs: &[u32],
@@ -2080,15 +1933,15 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         set_at(val_map, to_idx(plan.inner_iv), j_hdr_iv);
         for &hi in &plan.hoisted_j_insts {
             let hii = to_idx(hi);
-            let nv = copy_inst_remapped(&view, hii, val_map, &blk_map, func);
+            let nv = copy_remapped_with_fixups(&view, hii, val_map, Some(&blk_map), func, fixups);
             set_at(val_map, hii, nv);
         }
-        let mut i_entry_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
+        let mut i_entry_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
         i_entry_args.push(j_body_iv_start);
         for &ja in j_hdr_accs {
-            i_entry_args.push(ja);
+            i_entry_args.push(EmitVal::New(ja));
         }
-        push_jump(func, i_hdr_blk, &i_entry_args);
+        push_jump_emit(func, i_hdr_blk, &i_entry_args, fixups);
 
         // `i_hdr(i, acc_i...)`: unit-stride inner loop header (`i < j_body_iv_end`).
         func.block_starts.push(to_u32(func.ops.len()));
@@ -2099,8 +1952,8 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
             let ap = push_inst(func, Op::Param, Flags::NONE, red.ty, 0, 0);
             i_accs.push(ap);
         }
-        let c_i = push_icmp(func, cmp_cond, i_param, j_body_iv_end);
-        push_br(func, c_i, i_body_blk, &[], j_latch_blk, &[]);
+        let c_i = push_icmp_emit(func, cmp_cond, EmitVal::New(i_param), j_body_iv_end, fixups);
+        push_br_emit(func, EmitVal::New(c_i), i_body_blk, &[], j_latch_blk, &[], fixups);
 
         // `i_body`: unit-stride payload (`mat[j * M + i]`) + `i_next = i + 1`.
         func.block_starts.push(to_u32(func.ops.len()));
@@ -2111,29 +1964,29 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         }
         for &pi in &plan.payload_insts {
             let pii = to_idx(pi);
-            let nv = copy_inst_remapped(&view, pii, val_map, &blk_map, func);
+            let nv = copy_remapped_with_fixups(&view, pii, val_map, Some(&blk_map), func, fixups);
             set_at(val_map, pii, nv);
         }
         let k1_i = push_iconst(func, plan.iv_ty, 1);
         let i_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, i_param, k1_i);
-        let mut i_back_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
-        i_back_args.push(i_next);
+        let mut i_back_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+        i_back_args.push(EmitVal::New(i_next));
         for red in &plan.reductions {
-            i_back_args.push(at_u32(val_map, to_idx(red.update_inst)));
+            i_back_args.push(EmitVal::resolve(val_map, red.update_inst));
         }
-        push_jump(func, i_hdr_blk, &i_back_args);
+        push_jump_emit(func, i_hdr_blk, &i_back_args, fixups);
 
         // `j_latch`: `j_next = j + 1`, jump back to `j_hdr(j_next, acc_i...)`.
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(normal_kind);
         let k1_j = push_iconst(func, plan.iv_ty, 1);
         let j_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, j_hdr_iv, k1_j);
-        let mut j_back_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
-        j_back_args.push(j_next);
+        let mut j_back_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+        j_back_args.push(EmitVal::New(j_next));
         for &ia in &i_accs {
-            j_back_args.push(ia);
+            j_back_args.push(EmitVal::New(ia));
         }
-        push_jump(func, j_hdr_blk, &j_back_args);
+        push_jump_emit(func, j_hdr_blk, &j_back_args, fixups);
     };
 
     // Emit blocks `0..=preheader`, then the new interchanged/tiled loop nest, then remaining blocks.
@@ -2148,21 +2001,21 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         if b32 == plan.preheader {
             let term = range.end - 1;
             for inst in range.start..term {
-                let mapped = copy_inst_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
             // Hoist any pure setup instructions from `inner_pre` (e.g., `j_init = iconst 0`).
             if let Some(ip) = plan.inner_pre {
                 let ip_r = view.block(Block(ip));
                 for inst in ip_r.start..(ip_r.end - 1) {
-                    let mapped = copy_inst_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                    let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                     set_at(&mut val_map, inst, mapped);
                 }
             }
-            let outer_init_new = at_u32(&val_map, to_idx(plan.outer_init));
-            let outer_bound_new = at_u32(&val_map, to_idx(plan.outer_bound));
-            let inner_init_new = at_u32(&val_map, to_idx(plan.inner_init));
-            let inner_bound_new = at_u32(&val_map, to_idx(plan.inner_bound));
+            let outer_init_emit = EmitVal::resolve(&val_map, plan.outer_init);
+            let outer_bound_emit = EmitVal::resolve(&val_map, plan.outer_bound);
+            let inner_init_emit = EmitVal::resolve(&val_map, plan.inner_init);
+            let inner_bound_emit = EmitVal::resolve(&val_map, plan.inner_bound);
 
             if !do_tile {
                 // 5 blocks: `j_hdr` (0), `j_body` (1), `i_hdr` (2), `i_body` (3), `j_latch` (4).
@@ -2172,12 +2025,12 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let i_body_blk = nest_base + 3;
                 let j_latch_blk = nest_base + 4;
 
-                let mut pre_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                pre_args.push(inner_init_new);
+                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+                pre_args.push(inner_init_emit);
                 for red in &plan.reductions {
-                    pre_args.push(at_u32(&val_map, to_idx(red.init_val)));
+                    pre_args.push(EmitVal::resolve(&val_map, red.init_val));
                 }
-                push_jump(&mut func, j_hdr_blk, &pre_args);
+                push_jump_emit(&mut func, j_hdr_blk, &pre_args, &mut fixups);
 
                 // `j_hdr(j, acc_j...)`: outer loop header (`j < N`).
                 func.block_starts.push(to_u32(func.ops.len()));
@@ -2189,18 +2042,19 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                     j_accs.push(ap);
                     set_at(&mut val_map, to_idx(red.outer_param_inst), ap);
                 }
-                let mut exit_args_new: Vec<u32, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
+                let mut exit_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
                 for &ea in &plan.exit_args {
-                    exit_args_new.push(at_u32(&val_map, to_idx(ea)));
+                    exit_args_new.push(EmitVal::resolve(&val_map, ea));
                 }
-                let c_j = push_icmp(&mut func, cmp_cond, j_param, inner_bound_new);
-                push_br(&mut func, c_j, j_body_blk, &[], exit_new, &exit_args_new);
+                let c_j = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(j_param), inner_bound_emit, &mut fixups);
+                push_br_emit(&mut func, EmitVal::New(c_j), j_body_blk, &[], exit_new, &exit_args_new, &mut fixups);
 
                 emit_hoisted_and_inner(
                     &mut func,
                     &mut val_map,
-                    outer_init_new,
-                    outer_bound_new,
+                    &mut fixups,
+                    outer_init_emit,
+                    outer_bound_emit,
                     j_hdr_blk,
                     j_param,
                     &j_accs,
@@ -2227,12 +2081,12 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                     (false, false) => tile_size,
                 };
 
-                let mut pre_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                pre_args.push(outer_init_new);
+                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+                pre_args.push(outer_init_emit);
                 for red in &plan.reductions {
-                    pre_args.push(at_u32(&val_map, to_idx(red.init_val)));
+                    pre_args.push(EmitVal::resolve(&val_map, red.init_val));
                 }
-                push_jump(&mut func, tile_hdr_blk, &pre_args);
+                push_jump_emit(&mut func, tile_hdr_blk, &pre_args, &mut fixups);
 
                 // `tile_hdr(ii, acc_tile...)`: `ii < M` -> `tile_body` | `exit`.
                 func.block_starts.push(to_u32(func.ops.len()));
@@ -2244,12 +2098,12 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                     tile_accs.push(ap);
                     set_at(&mut val_map, to_idx(red.outer_param_inst), ap);
                 }
-                let mut exit_args_new: Vec<u32, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
+                let mut exit_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(plan.exit_args.len(), alloc);
                 for &ea in &plan.exit_args {
-                    exit_args_new.push(at_u32(&val_map, to_idx(ea)));
+                    exit_args_new.push(EmitVal::resolve(&val_map, ea));
                 }
-                let c_tile = push_icmp(&mut func, cmp_cond, ii_param, outer_bound_new);
-                push_br(&mut func, c_tile, tile_body_blk, &[], exit_new, &exit_args_new);
+                let c_tile = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(ii_param), outer_bound_emit, &mut fixups);
+                push_br_emit(&mut func, EmitVal::New(c_tile), tile_body_blk, &[], exit_new, &exit_args_new, &mut fixups);
 
                 // `tile_body`: `i_end = min(sat_add(ii, T), M)`, jump to `j_hdr(j_init, acc_tile...)`.
                 func.block_starts.push(to_u32(func.ops.len()));
@@ -2258,13 +2112,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let sat_op = if plan.is_signed { Op::SaddSat } else { Op::UaddSat };
                 let min_op = if plan.is_signed { Op::Smin } else { Op::Umin };
                 let ii_sat = push_bin(&mut func, sat_op, Flags::NONE, plan.iv_ty, ii_param, k_tile);
-                let i_end = push_bin(&mut func, min_op, Flags::NONE, plan.iv_ty, ii_sat, outer_bound_new);
-                let mut j_entry_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                j_entry_args.push(inner_init_new);
+                let i_end = push_bin_emit(&mut func, min_op, Flags::NONE, plan.iv_ty, EmitVal::New(ii_sat), outer_bound_emit, &mut fixups);
+                let mut j_entry_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+                j_entry_args.push(inner_init_emit);
                 for &ta in &tile_accs {
-                    j_entry_args.push(ta);
+                    j_entry_args.push(EmitVal::New(ta));
                 }
-                push_jump(&mut func, j_hdr_blk, &j_entry_args);
+                push_jump_emit(&mut func, j_hdr_blk, &j_entry_args, &mut fixups);
 
                 // `j_hdr(j, acc_j...)`: `j < N` -> `j_body` | `tile_latch`.
                 func.block_starts.push(to_u32(func.ops.len()));
@@ -2275,14 +2129,15 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                     let ap = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0, 0);
                     j_accs.push(ap);
                 }
-                let c_j = push_icmp(&mut func, cmp_cond, j_param, inner_bound_new);
-                push_br(&mut func, c_j, j_body_blk, &[], tile_latch_blk, &[]);
+                let c_j = push_icmp_emit(&mut func, cmp_cond, EmitVal::New(j_param), inner_bound_emit, &mut fixups);
+                push_br_emit(&mut func, EmitVal::New(c_j), j_body_blk, &[], tile_latch_blk, &[], &mut fixups);
 
                 emit_hoisted_and_inner(
                     &mut func,
                     &mut val_map,
-                    ii_param,
-                    i_end,
+                    &mut fixups,
+                    EmitVal::New(ii_param),
+                    EmitVal::New(i_end),
                     j_hdr_blk,
                     j_param,
                     &j_accs,
@@ -2294,16 +2149,16 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 // `tile_latch`: advance `ii -> i_end` (guaranteed strictly increasing & overflow-free).
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
-                let mut tile_back_args: Vec<u32, A> = Vec::with_capacity_in(1 + num_red, alloc);
-                tile_back_args.push(i_end);
+                let mut tile_back_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+                tile_back_args.push(EmitVal::New(i_end));
                 for &ja in &j_accs {
-                    tile_back_args.push(ja);
+                    tile_back_args.push(EmitVal::New(ja));
                 }
-                push_jump(&mut func, tile_hdr_blk, &tile_back_args);
+                push_jump_emit(&mut func, tile_hdr_blk, &tile_back_args, &mut fixups);
             }
         } else {
             for inst in range {
-                let mapped = copy_inst_remapped(&view, inst, &val_map, &blk_map, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
                 set_at(&mut val_map, inst, mapped);
             }
         }
@@ -2317,11 +2172,12 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at_u8(view.block_kinds, b));
         for inst in view.block(Block(to_u32(b))) {
-            let mapped = copy_inst_remapped(&view, inst, &val_map, &blk_map, &mut func);
+            let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
             set_at(&mut val_map, inst, mapped);
         }
     }
 
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in interchange_and_tile_loops")?;
     let _ = (plan.outer_hdr, plan.inner_hdr, plan.inner_body, plan.outer_latch, plan.inner_iv_next);
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;

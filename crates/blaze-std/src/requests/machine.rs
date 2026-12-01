@@ -1051,7 +1051,7 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                         got: conn,
                     });
                 }
-                let Some(net_conn) = self.conn.take() else {
+                let Some(net_conn) = blaze_own::take_option(&mut self.conn) else {
                     return Err(NetHttpHandlerError::AlreadyClosed { conn });
                 };
                 self.closed = true;

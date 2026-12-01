@@ -12,7 +12,7 @@
 //! left-out parameter with no default (E0107 in a body path; a refusal naming "no default"
 //! in a type), as the Reference, "Generic parameters" and "Paths" allow no other reading.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`, as tests/front2_panics.rs.
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain`, as tests/front2_panics.rs.
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
@@ -102,7 +102,7 @@ const BODIES: [(&str, Want2, &str); 12] = [
 #[test]
 fn adt_segment_takes_its_defaults() {
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/adp/src/main.rs".to_string(), PATHS.to_string())];
     let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");

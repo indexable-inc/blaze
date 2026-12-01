@@ -11,7 +11,7 @@ import { ASK_SOURCE } from './ask.ts';
  * (element.ts) instead of a page. Svelte's custom renderer is how: a component compiled with `experimental.customRenderer` calls
  * the object `renderer` below (createElement, insert, setAttribute, addEventListener, ...) wherever the browser's would call the DOM.
  * This file loads that Svelte, gives the renderer nodes to work on, and makes every element name a preloaded component. Copied
- * from den's repl/src/ui/svelte.ts (den's docs/ui-runtime.md says why Svelte and which Svelte: the custom renderer is a pull
+ * from den's repl/src/ui/svelte.ts (den:docs/ui-runtime.md says why Svelte and which Svelte: the custom renderer is a pull
  * request that has not landed), with den's transitions (`trans`, and the outro `removeNode` plays) and without den's own elements.
  *
  * Which svelte: the package's own `exports` map hands a server build to anything that does not set the `custom-renderer` (or

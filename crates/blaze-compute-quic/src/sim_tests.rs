@@ -35,8 +35,8 @@ fn vec_from_slice<'id, T: Copy, A: Allocator>(
     slice: &[T],
     alloc: &BrandedAlloc<'id, A>,
 ) -> UnmanagedVec<'id, T> {
-    let mut out = UnmanagedVec::with_capacity_in(slice.len(), alloc);
-    out.extend_from_slice(slice, alloc);
+    let mut out = UnmanagedVec::with_capacity_in(alloc, slice.len());
+    out.extend_from_slice(alloc, slice);
     out
 }
 
@@ -155,10 +155,10 @@ fn reference_compute<'id, A: Allocator>(
     let summary = hasher.finalize();
 
     // Deterministic 48-byte artifact payload combining task kind tag, summary, and cost.
-    let mut out = UnmanagedVec::with_capacity_in(48, alloc);
-    out.extend_from_slice(b"BZOUT01\0", alloc);
-    out.extend_from_slice(&summary, alloc);
-    out.extend_from_slice(&spec.estimated_cost.to_le_bytes(), alloc);
+    let mut out = UnmanagedVec::with_capacity_in(alloc, 48);
+    out.extend_from_slice(alloc, b"BZOUT01\0");
+    out.extend_from_slice(alloc, &summary);
+    out.extend_from_slice(alloc, &spec.estimated_cost.to_le_bytes());
     let output_digest = blaze_blake3::hash(out.as_slice());
     (out, output_digest)
 }
@@ -304,8 +304,9 @@ fn wire_protocol_canonical_round_trip() {
         // 5. SignedSliceResponse + ResponseVerifier + VerifiedSliceResponse proof type
         let out_bytes = vec_from_slice(b"compiled-sota-scc-artifact", &alloc);
         let out_digest = blaze_blake3::hash(out_bytes.as_slice());
-        let mut records = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut records = UnmanagedVec::with_capacity_in(&alloc, 1);
         records.push(
+            &alloc,
             TaskResultRecord {
                 task_id: t_sota.task_id,
                 output_digest: out_digest,
@@ -313,7 +314,6 @@ fn wire_protocol_canonical_round_trip() {
                 worker_cpu_ns: 1_234_567,
                 worker_cores: 128,
             },
-            &alloc,
         );
         let key_id = make_key_id(PeerId(1));
         let key = make_worker_key(PeerId(1));
@@ -415,7 +415,7 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
 
         // Trailing byte must fail with TrailingBytes.
         let mut with_trailing = vec_from_slice(encoded.as_slice(), &alloc);
-        with_trailing.push(0xAA, &alloc);
+        with_trailing.push(&alloc, 0xAA);
         let trailing_res = WireFrame::decode(with_trailing.as_slice(), &alloc);
         let trailing_ok = matches!(trailing_res, Err(ProtocolError::TrailingBytes { count: 1 }));
         if let Ok(unexpected) = trailing_res {
@@ -465,14 +465,14 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
         encoded.drop_with(&alloc);
 
         // Hostile header claiming payload past MAX_FRAME_BYTES must reject without allocating.
-        let mut oversized_hdr = UnmanagedVec::with_capacity_in(FRAME_HEADER_LEN, &alloc);
-        oversized_hdr.extend_from_slice(&WIRE_MAGIC, &alloc);
-        oversized_hdr.push(1, &alloc);
+        let mut oversized_hdr = UnmanagedVec::with_capacity_in(&alloc, FRAME_HEADER_LEN);
+        oversized_hdr.extend_from_slice(&alloc, &WIRE_MAGIC);
+        oversized_hdr.push(&alloc, 1);
         let over_u32 = match u32::try_from(MAX_FRAME_BYTES) {
             Ok(v) => v,
             Err(_) => u32::MAX,
         };
-        oversized_hdr.extend_from_slice(&over_u32.to_le_bytes(), &alloc);
+        oversized_hdr.extend_from_slice(&alloc, &over_u32.to_le_bytes());
         let over_res = WireFrame::decode(oversized_hdr.as_slice(), &alloc);
         let over_ok = matches!(over_res, Err(ProtocolError::FrameTooLarge { .. }));
         if let Ok(unexpected) = over_res {
@@ -482,16 +482,16 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
         oversized_hdr.drop_with(&alloc);
 
         // Hostile HaveBlobsOffer claiming MAX_SUBTREE_BLOBS + 1 digests.
-        let mut too_many_blobs = UnmanagedVec::with_capacity_in(FRAME_HEADER_LEN + 12, &alloc);
-        too_many_blobs.extend_from_slice(&WIRE_MAGIC, &alloc);
-        too_many_blobs.push(1, &alloc);
-        too_many_blobs.extend_from_slice(&12u32.to_le_bytes(), &alloc);
-        too_many_blobs.extend_from_slice(&1u64.to_le_bytes(), &alloc);
+        let mut too_many_blobs = UnmanagedVec::with_capacity_in(&alloc, FRAME_HEADER_LEN + 12);
+        too_many_blobs.extend_from_slice(&alloc, &WIRE_MAGIC);
+        too_many_blobs.push(&alloc, 1);
+        too_many_blobs.extend_from_slice(&alloc, &12u32.to_le_bytes());
+        too_many_blobs.extend_from_slice(&alloc, &1u64.to_le_bytes());
         let over_blobs = match u32::try_from(MAX_SUBTREE_BLOBS + 1) {
             Ok(v) => v,
             Err(_) => u32::MAX,
         };
-        too_many_blobs.extend_from_slice(&over_blobs.to_le_bytes(), &alloc);
+        too_many_blobs.extend_from_slice(&alloc, &over_blobs.to_le_bytes());
         let blobs_res = WireFrame::decode(too_many_blobs.as_slice(), &alloc);
         let blobs_ok = matches!(
             blobs_res,
@@ -505,16 +505,16 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
         too_many_blobs.drop_with(&alloc);
 
         // Hostile TaskSliceRequest claiming MAX_SLICE_TASKS + 1 tasks.
-        let mut too_many_tasks = UnmanagedVec::with_capacity_in(FRAME_HEADER_LEN + 12, &alloc);
-        too_many_tasks.extend_from_slice(&WIRE_MAGIC, &alloc);
-        too_many_tasks.push(4, &alloc);
-        too_many_tasks.extend_from_slice(&12u32.to_le_bytes(), &alloc);
-        too_many_tasks.extend_from_slice(&1u64.to_le_bytes(), &alloc);
+        let mut too_many_tasks = UnmanagedVec::with_capacity_in(&alloc, FRAME_HEADER_LEN + 12);
+        too_many_tasks.extend_from_slice(&alloc, &WIRE_MAGIC);
+        too_many_tasks.push(&alloc, 4);
+        too_many_tasks.extend_from_slice(&alloc, &12u32.to_le_bytes());
+        too_many_tasks.extend_from_slice(&alloc, &1u64.to_le_bytes());
         let over_tasks = match u32::try_from(MAX_SLICE_TASKS + 1) {
             Ok(v) => v,
             Err(_) => u32::MAX,
         };
-        too_many_tasks.extend_from_slice(&over_tasks.to_le_bytes(), &alloc);
+        too_many_tasks.extend_from_slice(&alloc, &over_tasks.to_le_bytes());
         let tasks_res = WireFrame::decode(too_many_tasks.as_slice(), &alloc);
         let tasks_ok = matches!(
             tasks_res,
@@ -529,20 +529,20 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
 
         // Hostile BlobChunk claiming MAX_BLOB_BYTES + 1 bytes.
         let mut blob_too_big =
-            UnmanagedVec::with_capacity_in(FRAME_HEADER_LEN + DIGEST_LEN + 4, &alloc);
-        blob_too_big.extend_from_slice(&WIRE_MAGIC, &alloc);
-        blob_too_big.push(3, &alloc);
+            UnmanagedVec::with_capacity_in(&alloc, FRAME_HEADER_LEN + DIGEST_LEN + 4);
+        blob_too_big.extend_from_slice(&alloc, &WIRE_MAGIC);
+        blob_too_big.push(&alloc, 3);
         let payload_len = match u32::try_from(DIGEST_LEN + 4) {
             Ok(v) => v,
             Err(_) => u32::MAX,
         };
-        blob_too_big.extend_from_slice(&payload_len.to_le_bytes(), &alloc);
-        blob_too_big.extend_from_slice(&[0u8; DIGEST_LEN], &alloc);
+        blob_too_big.extend_from_slice(&alloc, &payload_len.to_le_bytes());
+        blob_too_big.extend_from_slice(&alloc, &[0u8; DIGEST_LEN]);
         let over_blob = match u32::try_from(MAX_BLOB_BYTES + 1) {
             Ok(v) => v,
             Err(_) => u32::MAX,
         };
-        blob_too_big.extend_from_slice(&over_blob.to_le_bytes(), &alloc);
+        blob_too_big.extend_from_slice(&alloc, &over_blob.to_le_bytes());
         let big_res = WireFrame::decode(blob_too_big.as_slice(), &alloc);
         let big_ok = matches!(
             big_res,
@@ -588,8 +588,9 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
         let task_id = make_digest(10);
         let good_bytes = vec_from_slice(b"good-output", &alloc);
         let good_digest = blaze_blake3::hash(good_bytes.as_slice());
-        let mut recs = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut recs = UnmanagedVec::with_capacity_in(&alloc, 1);
         recs.push(
+            &alloc,
             TaskResultRecord {
                 task_id,
                 output_digest: good_digest,
@@ -597,7 +598,6 @@ fn wire_protocol_rejects_truncation_trailing_oversized_and_corrupt_frames() {
                 worker_cpu_ns: 100,
                 worker_cores: 8,
             },
-            &alloc,
         );
         let key_id = make_key_id(PeerId(9));
         let unknown_resp = SignedSliceResponse {
@@ -676,9 +676,9 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
             policy_digest: policy,
         };
 
-        let mut batch = UnmanagedVec::with_capacity_in(4, &alloc);
+        let mut batch = UnmanagedVec::with_capacity_in(&alloc, 4);
         for spec in [low, tie_hi, tie_lo, max_cost] {
-            batch.push(TaskSubmission { spec, required_blobs: UnmanagedVec::new() }, &alloc);
+            batch.push(&alloc, TaskSubmission { spec, required_blobs: UnmanagedVec::new() });
         }
 
         let mut current_actions =
@@ -692,7 +692,7 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
                 }
             };
 
-        let mut dispatched_ids = UnmanagedVec::with_capacity_in(4, &alloc);
+        let mut dispatched_ids = UnmanagedVec::with_capacity_in(&alloc, 4);
         let mut now = 10u64;
         let mut guard = 0usize;
         while guard < 16 {
@@ -705,7 +705,7 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
                 } = action
                 {
                     if let Some(&spec) = req.tasks.first() {
-                        dispatched_ids.push(spec.task_id, &alloc);
+                        dispatched_ids.push(&alloc, spec.task_id);
                         next_slice = Some((req.slice_id, spec));
                     }
                 }
@@ -717,8 +717,9 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
             now += 5;
             let out_bytes = vec_from_slice(&spec.task_id, &alloc);
             let out_digest = blaze_blake3::hash(out_bytes.as_slice());
-            let mut recs = UnmanagedVec::with_capacity_in(1, &alloc);
+            let mut recs = UnmanagedVec::with_capacity_in(&alloc, 1);
             recs.push(
+                &alloc,
                 TaskResultRecord {
                     task_id: spec.task_id,
                     output_digest: out_digest,
@@ -726,7 +727,6 @@ fn scheduler_lpt_ordering_and_tie_break_determinism() {
                     worker_cpu_ns: 10,
                     worker_cores: 1,
                 },
-                &alloc,
             );
             let mut resp = SignedSliceResponse {
                 slice_id,
@@ -799,8 +799,8 @@ fn scheduler_deadline_and_all_peers_failed_no_silent_fallback() {
             drop_vec_with(a, &alloc);
         }
         let spec = make_task_spec(TaskKind::Bzir01, 100, make_digest(11), make_digest(12));
-        let mut batch = UnmanagedVec::with_capacity_in(1, &alloc);
-        batch.push(TaskSubmission { spec, required_blobs: UnmanagedVec::new() }, &alloc);
+        let mut batch = UnmanagedVec::with_capacity_in(&alloc, 1);
+        batch.push(&alloc, TaskSubmission { spec, required_blobs: UnmanagedVec::new() });
         if let Ok(a) = c1.step(10, ClusterEvent::SubmitTasks(batch), &verifier, &alloc) {
             drop_vec_with(a, &alloc);
         }
@@ -851,8 +851,8 @@ fn scheduler_deadline_and_all_peers_failed_no_silent_fallback() {
         ) {
             drop_vec_with(a, &alloc);
         }
-        let mut batch2 = UnmanagedVec::with_capacity_in(1, &alloc);
-        batch2.push(TaskSubmission { spec, required_blobs: UnmanagedVec::new() }, &alloc);
+        let mut batch2 = UnmanagedVec::with_capacity_in(&alloc, 1);
+        batch2.push(&alloc, TaskSubmission { spec, required_blobs: UnmanagedVec::new() });
         let disp = match c2.step(5, ClusterEvent::SubmitTasks(batch2), &verifier, &alloc) {
             Ok(a) => a,
             Err(err) => {
@@ -872,10 +872,11 @@ fn scheduler_deadline_and_all_peers_failed_no_silent_fallback() {
         drop_vec_with(disp, &alloc);
         assert!(dispatched_slice != 0);
 
-        let mut bad_recs = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut bad_recs = UnmanagedVec::with_capacity_in(&alloc, 1);
         let forged_bytes = vec_from_slice(b"forged", &alloc);
         let forged_digest = blaze_blake3::hash(forged_bytes.as_slice());
         bad_recs.push(
+            &alloc,
             TaskResultRecord {
                 task_id: spec.task_id,
                 output_digest: forged_digest,
@@ -883,7 +884,6 @@ fn scheduler_deadline_and_all_peers_failed_no_silent_fallback() {
                 worker_cpu_ns: 1,
                 worker_cores: 128,
             },
-            &alloc,
         );
         let forged_resp = SignedSliceResponse {
             slice_id: dispatched_slice,
@@ -951,10 +951,10 @@ fn scheduler_blob_deduplication_across_waves() {
 
         // Wave 1: needs [b1, b2] on cold peer -> offers [b1, b2], ships [b1, b2].
         let t1 = make_task_spec(TaskKind::Heads, 100, b1, policy);
-        let mut w1 = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut w1 = UnmanagedVec::with_capacity_in(&alloc, 1);
         w1.push(
-            TaskSubmission { spec: t1, required_blobs: vec_from_slice(&[b1, b2], &alloc) },
             &alloc,
+            TaskSubmission { spec: t1, required_blobs: vec_from_slice(&[b1, b2], &alloc) },
         );
         let a1 = match cluster.step(10, ClusterEvent::SubmitTasks(w1), &verifier, &alloc) {
             Ok(a) => a,
@@ -1009,8 +1009,9 @@ fn scheduler_blob_deduplication_across_waves() {
 
         // Finish Wave 1.
         let out1 = vec_from_slice(b"out1", &alloc);
-        let mut r1 = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut r1 = UnmanagedVec::with_capacity_in(&alloc, 1);
         r1.push(
+            &alloc,
             TaskResultRecord {
                 task_id: t1.task_id,
                 output_digest: blaze_blake3::hash(out1.as_slice()),
@@ -1018,7 +1019,6 @@ fn scheduler_blob_deduplication_across_waves() {
                 worker_cpu_ns: 10,
                 worker_cores: 16,
             },
-            &alloc,
         );
         let mut resp1 = SignedSliceResponse {
             slice_id: s1,
@@ -1044,10 +1044,10 @@ fn scheduler_blob_deduplication_across_waves() {
 
         // Wave 2: needs [b1, b2] again -> ZERO HaveBlobsOffer, ZERO ShipBlob, immediate TaskSliceRequest!
         let t2 = make_task_spec(TaskKind::Bodies, 100, b2, policy);
-        let mut w2 = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut w2 = UnmanagedVec::with_capacity_in(&alloc, 1);
         w2.push(
-            TaskSubmission { spec: t2, required_blobs: vec_from_slice(&[b1, b2], &alloc) },
             &alloc,
+            TaskSubmission { spec: t2, required_blobs: vec_from_slice(&[b1, b2], &alloc) },
         );
         let a2 = match cluster.step(30, ClusterEvent::SubmitTasks(w2), &verifier, &alloc) {
             Ok(a) => a,
@@ -1082,8 +1082,9 @@ fn scheduler_blob_deduplication_across_waves() {
 
         // Finish Wave 2 and submit Wave 3 needing [b2, b3] -> ONLY b3 offered and shipped!
         let out2 = vec_from_slice(b"out2", &alloc);
-        let mut r2 = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut r2 = UnmanagedVec::with_capacity_in(&alloc, 1);
         r2.push(
+            &alloc,
             TaskResultRecord {
                 task_id: t2.task_id,
                 output_digest: blaze_blake3::hash(out2.as_slice()),
@@ -1091,7 +1092,6 @@ fn scheduler_blob_deduplication_across_waves() {
                 worker_cpu_ns: 10,
                 worker_cores: 16,
             },
-            &alloc,
         );
         let mut resp2 = SignedSliceResponse {
             slice_id: s2,
@@ -1115,10 +1115,10 @@ fn scheduler_blob_deduplication_across_waves() {
         }
 
         let t3 = make_task_spec(TaskKind::SotaScc, 100, b3, policy);
-        let mut w3 = UnmanagedVec::with_capacity_in(1, &alloc);
+        let mut w3 = UnmanagedVec::with_capacity_in(&alloc, 1);
         w3.push(
-            TaskSubmission { spec: t3, required_blobs: vec_from_slice(&[b2, b3], &alloc) },
             &alloc,
+            TaskSubmission { spec: t3, required_blobs: vec_from_slice(&[b2, b3], &alloc) },
         );
         let a3 = match cluster.step(50, ClusterEvent::SubmitTasks(w3), &verifier, &alloc) {
             Ok(a) => a,
@@ -1132,7 +1132,7 @@ fn scheduler_blob_deduplication_across_waves() {
         let mut offered_w3 = UnmanagedVec::new();
         for act in a3.as_slice() {
             if let ClusterAction::SendFrame { frame: WireFrame::HaveBlobsOffer(offer), .. } = act {
-                offered_w3.extend_from_slice(offer.digests.as_slice(), &alloc);
+                offered_w3.extend_from_slice(&alloc, offer.digests.as_slice());
             }
         }
         drop_vec_with(a3, &alloc);
@@ -1333,7 +1333,7 @@ fn build_worker_response<'id, A: Allocator>(
     task_refs: &[TaskRecordRef<'id>],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<SignedSliceResponse<'id>, OracleBroken> {
-    let mut records = UnmanagedVec::try_with_capacity_in(req.tasks.len(), alloc)
+    let mut records = UnmanagedVec::try_with_capacity_in(alloc, req.tasks.len())
         .map_err(OracleBroken::Alloc)?;
 
     for spec in req.tasks.as_slice() {
@@ -1578,10 +1578,10 @@ fn run_cluster_dst(
         let mut b_idx = 0usize;
         while b_idx < blob_count {
             let len = tape.int_in(16usize..=96usize, "blob_len");
-            let mut raw = UnmanagedVec::with_capacity_in(len, &alloc);
+            let mut raw = UnmanagedVec::with_capacity_in(&alloc, len);
             let mut z = 0usize;
             while z < len {
-                raw.push(0u8, &alloc);
+                raw.push(&alloc, 0u8);
                 z += 1;
             }
             tape.fill(raw.as_mut_slice(), "blob_bytes");
@@ -1590,7 +1590,7 @@ fn run_cluster_dst(
                 coordinator_cas
                     .insert(digest, raw, &alloc)
                     .map_err(|err| Broken::Oracle(OracleBroken::Alloc(err)))?;
-                blob_digests.push(digest, &alloc);
+                blob_digests.push(&alloc, digest);
             } else {
                 raw.free(&alloc);
             }
@@ -1735,13 +1735,13 @@ fn run_cluster_dst(
             };
             let cost = tape.range(100..=10_000, "task_cost");
             let req_len = tape.int_in(1usize..=blob_digests.len().min(3), "req_blob_count");
-            let mut req_blobs = UnmanagedVec::with_capacity_in(req_len, &alloc);
+            let mut req_blobs = UnmanagedVec::with_capacity_in(&alloc, req_len);
             let mut r_i = 0usize;
             while r_i < req_len {
                 let pick = tape.index(blob_digests.len(), "req_blob_pick");
                 if let Some(&d) = blob_digests.get(pick) {
                     if !req_blobs.as_slice().contains(&d) {
-                        req_blobs.push(d, &alloc);
+                        req_blobs.push(&alloc, d);
                     }
                 }
                 r_i += 1;
@@ -1872,7 +1872,7 @@ fn run_cluster_dst(
                                 let mut missing = UnmanagedVec::new();
                                 for &d in offer.digests.as_slice() {
                                     if !worker.cas.contains_key(&d) {
-                                        missing.push(d, &alloc);
+                                        missing.push(&alloc, d);
                                     }
                                 }
                                 let slice_id = offer.slice_id;

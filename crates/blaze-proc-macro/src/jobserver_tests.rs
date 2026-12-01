@@ -117,7 +117,7 @@ fn jobserver_replaces_a_stale_fifo_and_one_worker_lends_nothing() {
 }
 
 /// Overlapping native build-script runs of the same `key_hex` (either two threads of one command
-/// or two concurrent commands sharing `<home>/.blaze/v2/native-work/blaze`) get disjoint `(id, seq)`
+/// or two concurrent commands sharing `<home>/.blaze/native-work/blaze`) get disjoint `(id, seq)`
 /// work directories from [`Jobserver::next_run_id`], so neither run's `fresh_folder` deletes files
 /// out from under the other's `OutDir::list_output` (`FilesError { op: ListOutput, code: 2 }`),
 /// and `RunWorkGuard` removes all private directories and lock files on drop.

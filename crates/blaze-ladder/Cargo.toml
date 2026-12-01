@@ -136,6 +136,8 @@ blaze-alloc-count.workspace = true
 blaze-producers.workspace = true
 # tests/front2_do_defer_run.rs: effect polymorphism & syscall policy end-to-end tests.
 blaze-ty.workspace = true
+# Tests and examples: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
+blaze-paths.workspace = true
 
 [features]
 # D161 step 3's oracle over every body any test checks (front2 tables/task.rs `compare_asks`):
