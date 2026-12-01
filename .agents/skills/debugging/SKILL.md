@@ -24,10 +24,18 @@ does, that something works, passes, is merged or is running) rests on evidence f
 the rows of a query, a command's output, a test's result, the lines of code read. Quote or name that
 evidence beside the claim. What you have not looked at is said as such: "not measured", "I have not
 checked", or "my guess, unverified:", and a guess is followed by the check that would settle it, run
-before the next claim builds on it. Never turn a prior about how such systems usually behave (Rust
-release builds are LLVM-bound, a daemon restart loses state, this error usually means that) or a
-label on a status line (a task kind named `codegen` is not LLVM) into a sentence in the indicative.
-A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
+before the next claim builds on it. **Base-rate calibration (truth-seeking over optimism):**
+condition every forecast, ETA, and confidence level on your actual hit/miss rate in the current task
+— if the last N attempts each uncovered an unexpected failure, say so plainly and treat untested
+steps as carrying real risk. Never call an unverified fix "the last bug" or give a tight
+single-point ETA over unverified steps; separate **verified facts** from **untested gates** and name
+what could still fail. **Adversarial pre-flight falsification:** before committing to a slow build,
+long run, or broad claim, spend seconds actively trying to *disprove* it with the cheapest probe
+available — enumerate *all* failure instances, stubs, or callers (not just the first crash) and
+verify prerequisites hold before paying the full cost. Never turn a prior about how such systems
+usually behave (Rust release builds are LLVM-bound, a daemon restart loses state, this error usually
+means that) or a label on a status line (a task kind named `codegen` is not LLVM) into a sentence in
+the indicative. A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
 (`ask-the-profile-first`); a works has its command and exit status, of the program itself being run:
 that it compiled or passed a check says only that it compiled (`proof-before-merge`). A pass counts
 only with proof that the check ran: the count of tests that ran (not `test result: ok`, which a

@@ -76,7 +76,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 
 ### Evidence and debugging (skill `debugging`)
 - **17. ask-the-profile-first**: Explain a slow, rerun or grown build from its profile before guessing or measuring.
-- **61. claims-from-evidence**: State only measured facts and Amdahl-bounded estimates; a pass needs proof the check ran.
+- **61. claims-from-evidence**: Calibrate confidence to prior misses; falsify cheaply before long runs; quote measured proof.
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Break & delete replaced APIs/legacy modules completely; LLMs make whole-tree refactors fast/atomic.
