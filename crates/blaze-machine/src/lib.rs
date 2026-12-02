@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 pub use blaze_fixed::fixed;
+pub mod durable;
 pub mod graph;
 pub mod lease;
 pub use blaze_fixed::planted;
@@ -48,6 +49,12 @@ mod tests;
 
 use core::fmt;
 
+pub use durable::{
+    DEFAULT_JOURNAL_CAP, DEFAULT_PAYLOAD_CAP, DurableCodec, DurableError, DurableHandlerError,
+    DurableJournal, DurablePlant, DurableRecorder, DurableReplayHandler, DurableRequest,
+    HibernateOutcome, JOURNAL_MAGIC, JOURNAL_VERSION, JournalEntry, JournalKind, SchemaHash,
+    drive_and_snapshot,
+};
 pub use fixed::{FixedIntoIter, FixedIter, FixedVec, Full};
 pub use graph::{
     EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,

@@ -89,7 +89,7 @@ fn a_split_inside_a_region_keeps_its_layout() {
     let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), TestHeap).expect("the body splits into its region");
     let l = &split.layout;
     assert_eq!((l.size, l.align, l.tag_offset, l.tag_ty, l.points), (32, 3, 24, Ty::I8, 1));
-    assert_eq!(&l.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
+    assert_eq!(&l.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
     }
@@ -321,7 +321,7 @@ fn a_memcpy_between_scratch_slots_before_suspend_is_not_escaped() {
     let func = b.finish_checked().expect("the body is LIR");
     let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a)
         .expect("memcpy between pre-suspend scratch slots must not escape them");
-    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
+    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     crate::verify(split.poll.view()).expect("poll verifies");
     crate::verify(split.drop.view()).expect("drop verifies");
 }
@@ -392,7 +392,7 @@ fn a_loop_slot_overwritten_after_resume_is_not_reached_unless_partial() {
     let (func, shape, kept, _) = build(false);
     let split = split_in(func.view(), shape, Panics::NONE, LAID, &named(kept), a)
         .expect("fully overwritten loop scratch slot must not be marked live across suspend");
-    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
+    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), shape, &split, [2, 0]) {
         panic!("{broke}");
     }
@@ -446,7 +446,7 @@ fn pure_rematerializable_dags_cross_suspend_without_state_fields() {
     let func = b.finish_checked().expect("the body is LIR");
     let split = split_in(func.view(), SHAPE, Panics::NONE, LAID, &named(kept), a)
         .expect("pure DAGs over constants, state_param, and kept slot_addr must rematerialize");
-    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3 }]);
+    assert_eq!(&split.layout.fields[..], &[StateField { what: Saved::Slot(kept), offset: 16, size: 8, align: 3, ty: Ty::NONE }]);
     if let Err(broke) = agree(func.view(), SHAPE, &split, [5, 9]) {
         panic!("{broke}");
     }
