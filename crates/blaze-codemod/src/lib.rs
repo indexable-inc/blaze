@@ -162,6 +162,10 @@ pub enum CodemodError {
     EmptyReplacementPath,
     /// `add_use` path is empty or contains no valid Rust path tokens.
     InvalidUsePath,
+    /// Delimiter token index did not point to a balanced opening delimiter (`(`, `[`, `{`).
+    UnbalancedDelimiters { token_index: usize },
+    /// Span edit had out-of-bounds, inverted, non-UTF-8-boundary, or overlapping byte offsets.
+    InvalidSpanEdit { byte_start: usize, byte_end: usize },
     /// Caller's allocator refused an allocation.
     Alloc(AllocFailure),
 }
@@ -192,6 +196,12 @@ impl fmt::Display for CodemodError {
             Self::EmptyReplacementPath => f.write_str("replacement path (`--to`) cannot be empty"),
             Self::InvalidUsePath => {
                 f.write_str("`--add-use` must be a non-empty Rust import path")
+            }
+            Self::UnbalancedDelimiters { token_index } => {
+                write!(f, "token index {token_index} is not a balanced opening delimiter")
+            }
+            Self::InvalidSpanEdit { byte_start, byte_end } => {
+                write!(f, "invalid or overlapping span edit {byte_start}..{byte_end}")
             }
             Self::Alloc(err) => write!(f, "codemod allocation failed: {err}"),
         }
@@ -254,7 +264,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
         None => None,
     };
 
-    let mut edits: Vec<Edit<A>, A> = Vec::new_in(alloc);
+    let mut edits: Vec<SpanEdit<A>, A> = Vec::new_in(alloc);
     match *rule {
         RuleKind::TokenPattern { pattern, replace } => {
             let compiled = compile_pattern(pattern, alloc)?;
@@ -289,60 +299,7 @@ pub fn apply_rule_to_file_in<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    // Build hunks and rewritten source in one linear pass over non-overlapping edits.
-    let mut hunks: Vec<MatchHunk<A>, A> = Vec::try_with_capacity_in(edits.len(), alloc)?;
-    let mut rewritten = String::try_with_capacity_in(src.len(), alloc)?;
-
-    let mut src_cursor = 0usize;
-    let mut line_cursor = 0usize;
-    let mut current_line = 1usize;
-
-    for edit in edits.as_slice() {
-        // Guard non-overlapping invariant defensively.
-        if edit.byte_start < src_cursor || edit.byte_end < edit.byte_start || edit.byte_end > src.len() {
-            continue;
-        }
-        if let Some(between) = src.as_bytes().get(line_cursor..edit.byte_start) {
-            current_line = current_line.saturating_add(count_newlines(between));
-        }
-        line_cursor = edit.byte_start;
-
-        let line_start = find_line_start(src.as_bytes(), edit.byte_start);
-        let line_end = find_line_end(src.as_bytes(), edit.byte_end);
-
-        let old_slice = src.get(line_start..line_end).unwrap_or("");
-        let old_line = String::try_from_str_in(old_slice, alloc)?;
-
-        let prefix_slice = src.get(line_start..edit.byte_start).unwrap_or("");
-        let suffix_slice = src.get(edit.byte_end..line_end).unwrap_or("");
-        let mut new_line = String::try_with_capacity_in(
-            prefix_slice.len().saturating_add(edit.replacement.len()).saturating_add(suffix_slice.len()),
-            alloc,
-        )?;
-        new_line.try_push_str(prefix_slice)?;
-        new_line.try_push_str(edit.replacement.as_str())?;
-        new_line.try_push_str(suffix_slice)?;
-
-        hunks
-            .try_push(MatchHunk {
-                line: u32::try_from(current_line).unwrap_or(u32::MAX),
-                old_line,
-                new_line,
-                byte_start: edit.byte_start,
-                byte_end: edit.byte_end,
-            })
-            .map_err(|r| r.why)?;
-
-        if let Some(unchanged) = src.get(src_cursor..edit.byte_start) {
-            rewritten.try_push_str(unchanged)?;
-        }
-        rewritten.try_push_str(edit.replacement.as_str())?;
-        src_cursor = edit.byte_end;
-    }
-
-    if let Some(tail) = src.get(src_cursor..) {
-        rewritten.try_push_str(tail)?;
-    }
+    let SpliceOutcome { mut rewritten, hunks } = splice_span_edits(src, edits.as_slice(), alloc)?;
 
     let mut added_use = false;
     if let Some(use_path) = normalized_use
@@ -465,22 +422,341 @@ pub fn format_plan_json_into<A: Allocator>(
 }
 
 // ---------------------------------------------------------------------------
-// Internal token stream & delimiter/attribute indexing
+// Public token-stream, delimiter-balanced arg splitter, `add_use`, & span splicer
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct LexTok {
-    kind: TokenKind,
-    start: usize,
-    end: usize,
-    matching_close: usize,
-    in_attr: bool,
+/// One non-trivia Rust token from [`blaze_lex::tokenize`] with precomputed delimiter matching
+/// and attribute membership (`#[...]` / `#![...]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignificantToken {
+    /// Lexical kind reported by [`blaze_lex`].
+    pub kind: TokenKind,
+    /// Inclusive start byte offset in the original source.
+    pub start: usize,
+    /// Exclusive end byte offset in the original source.
+    pub end: usize,
+    /// Index of the matching closing delimiter token (`)`, `]`, `}`) in the token slice, or
+    /// `usize::MAX` when this token is not a balanced opening delimiter.
+    pub matching_close: usize,
+    /// Whether this token appears inside an outer (`#[...]`) or inner (`#![...]`) attribute.
+    pub in_attr: bool,
 }
 
-struct Edit<A: Allocator> {
-    byte_start: usize,
-    byte_end: usize,
-    replacement: String<A>,
+impl SignificantToken {
+    /// Returns the original source slice covered by this token.
+    #[inline]
+    pub fn text<'s>(self, src: &'s str) -> &'s str {
+        src.get(self.start..self.end).unwrap_or("")
+    }
+
+    /// Returns `true` when this token is an opening delimiter with a resolved matching close.
+    #[inline]
+    pub const fn has_matching_close(self) -> bool {
+        self.matching_close != usize::MAX
+    }
+}
+
+type LexTok = SignificantToken;
+
+/// One byte-span replacement to splice into a source string via [`splice_span_edits`].
+pub struct SpanEdit<A: Allocator> {
+    /// Inclusive start byte offset in the original source.
+    pub byte_start: usize,
+    /// Exclusive end byte offset in the original source.
+    pub byte_end: usize,
+    /// Replacement text inserted in place of `byte_start..byte_end`.
+    pub replacement: String<A>,
+}
+
+type Edit<A> = SpanEdit<A>;
+
+/// Result of splicing non-overlapping [`SpanEdit`]s into a source string.
+pub struct SpliceOutcome<A: Allocator> {
+    /// Rewritten source string with every edit applied.
+    pub rewritten: String<A>,
+    /// Line-annotated [`MatchHunk`]s in ascending source order.
+    pub hunks: Vec<MatchHunk<A>, A>,
+}
+
+/// One argument or parameter span returned by [`split_delimited_args`] /
+/// [`split_top_level_commas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArgSpan {
+    /// Inclusive start byte offset of the argument's first significant token.
+    pub byte_start: usize,
+    /// Exclusive end byte offset of the argument's last significant token.
+    pub byte_end: usize,
+    /// Inclusive start index in the [`SignificantToken`] slice.
+    pub tok_start: usize,
+    /// Exclusive end index in the [`SignificantToken`] slice.
+    pub tok_end: usize,
+}
+
+impl ArgSpan {
+    /// Returns the trimmed argument source slice from `src`.
+    #[inline]
+    pub fn text<'s>(self, src: &'s str) -> &'s str {
+        src.get(self.byte_start..self.byte_end).unwrap_or("")
+    }
+}
+
+/// Header- and `use`-block-aware insertion site returned by [`find_use_insertion_point`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UseInsertionPoint {
+    /// Byte offset in the source where `use <path>;` should be inserted.
+    pub offset: usize,
+    /// Whether a leading `\n` is needed before `use <path>;`.
+    pub leading_newline: bool,
+    /// Whether a trailing blank line `\n` should follow `use <path>;\n`.
+    pub trailing_newline: bool,
+}
+
+type UseInsertion = UseInsertionPoint;
+
+/// Applies strictly ascending, non-overlapping [`SpanEdit`]s to `src`, returning the rewritten
+/// source and line-annotated [`MatchHunk`]s in one linear pass.
+///
+/// Refuses out-of-bounds, inverted, non-UTF-8-boundary, or overlapping edits with
+/// [`CodemodError::InvalidSpanEdit`].
+pub fn splice_span_edits<A: Allocator + Copy>(
+    src: &str,
+    edits: &[SpanEdit<A>],
+    alloc: A,
+) -> Result<SpliceOutcome<A>, CodemodError> {
+    let mut hunks: Vec<MatchHunk<A>, A> = Vec::try_with_capacity_in(edits.len(), alloc)?;
+    let mut rewritten = String::try_with_capacity_in(src.len(), alloc)?;
+
+    let mut src_cursor = 0usize;
+    let mut line_cursor = 0usize;
+    let mut current_line = 1usize;
+
+    for edit in edits {
+        if edit.byte_start < src_cursor
+            || edit.byte_end < edit.byte_start
+            || edit.byte_end > src.len()
+            || !src.is_char_boundary(edit.byte_start)
+            || !src.is_char_boundary(edit.byte_end)
+        {
+            return Err(CodemodError::InvalidSpanEdit {
+                byte_start: edit.byte_start,
+                byte_end: edit.byte_end,
+            });
+        }
+        if let Some(between) = src.as_bytes().get(line_cursor..edit.byte_start) {
+            current_line = current_line.saturating_add(count_newlines(between));
+        }
+        line_cursor = edit.byte_start;
+
+        let line_start = find_line_start(src.as_bytes(), edit.byte_start);
+        let line_end = find_line_end(src.as_bytes(), edit.byte_end);
+
+        let old_slice = src.get(line_start..line_end).unwrap_or("");
+        let old_line = String::try_from_str_in(old_slice, alloc)?;
+
+        let prefix_slice = src.get(line_start..edit.byte_start).unwrap_or("");
+        let suffix_slice = src.get(edit.byte_end..line_end).unwrap_or("");
+        let mut new_line = String::try_with_capacity_in(
+            prefix_slice
+                .len()
+                .saturating_add(edit.replacement.len())
+                .saturating_add(suffix_slice.len()),
+            alloc,
+        )?;
+        new_line.try_push_str(prefix_slice)?;
+        new_line.try_push_str(edit.replacement.as_str())?;
+        new_line.try_push_str(suffix_slice)?;
+
+        hunks
+            .try_push(MatchHunk {
+                line: u32::try_from(current_line).unwrap_or(u32::MAX),
+                old_line,
+                new_line,
+                byte_start: edit.byte_start,
+                byte_end: edit.byte_end,
+            })
+            .map_err(|r| r.why)?;
+
+        if let Some(unchanged) = src.get(src_cursor..edit.byte_start) {
+            rewritten.try_push_str(unchanged)?;
+        }
+        rewritten.try_push_str(edit.replacement.as_str())?;
+        src_cursor = edit.byte_end;
+    }
+
+    if let Some(tail) = src.get(src_cursor..) {
+        rewritten.try_push_str(tail)?;
+    }
+
+    Ok(SpliceOutcome { rewritten, hunks })
+}
+
+/// Lightweight span splicer over ascending, non-overlapping `(byte_start, byte_end, replacement)`
+/// tuples without constructing intermediate owned replacement strings.
+pub fn splice_borrowed_edits<A: Allocator + Copy>(
+    src: &str,
+    edits: &[(usize, usize, &str)],
+    alloc: A,
+) -> Result<String<A>, CodemodError> {
+    let mut rewritten = String::try_with_capacity_in(src.len(), alloc)?;
+    let mut src_cursor = 0usize;
+
+    for &(byte_start, byte_end, replacement) in edits {
+        if byte_start < src_cursor
+            || byte_end < byte_start
+            || byte_end > src.len()
+            || !src.is_char_boundary(byte_start)
+            || !src.is_char_boundary(byte_end)
+        {
+            return Err(CodemodError::InvalidSpanEdit { byte_start, byte_end });
+        }
+        if let Some(unchanged) = src.get(src_cursor..byte_start) {
+            rewritten.try_push_str(unchanged)?;
+        }
+        rewritten.try_push_str(replacement)?;
+        src_cursor = byte_end;
+    }
+
+    if let Some(tail) = src.get(src_cursor..) {
+        rewritten.try_push_str(tail)?;
+    }
+
+    Ok(rewritten)
+}
+
+/// Splits the interior of a balanced delimiter pair (`(...)`, `[...]`, `{...}`) at
+/// `open_delim_idx` into comma-separated [`ArgSpan`]s, respecting nested delimiters and ignoring
+/// trailing commas.
+///
+/// Fails with [`CodemodError::UnbalancedDelimiters`] if `open_delim_idx` does not point to a
+/// balanced opening delimiter in `tokens`.
+pub fn split_delimited_args<A: Allocator + Copy>(
+    tokens: &[SignificantToken],
+    open_delim_idx: usize,
+    alloc: A,
+) -> Result<Vec<ArgSpan, A>, CodemodError> {
+    let Some(&open_tok) = tokens.get(open_delim_idx) else {
+        return Err(CodemodError::UnbalancedDelimiters { token_index: open_delim_idx });
+    };
+    if close_for_open(open_tok.kind).is_none()
+        || !open_tok.has_matching_close()
+        || open_tok.matching_close >= tokens.len()
+        || open_tok.matching_close <= open_delim_idx
+    {
+        return Err(CodemodError::UnbalancedDelimiters { token_index: open_delim_idx });
+    }
+    split_top_level_commas(tokens, open_delim_idx + 1, open_tok.matching_close, false, alloc)
+}
+
+/// Splits `tokens[start_idx..end_idx]` by top-level `,` tokens, skipping nested `()`, `[]`, `{}`
+/// groups (and optionally `<...>` generic angle brackets when `track_angles` is `true`).
+/// Trailing commas do not emit an empty trailing [`ArgSpan`].
+pub fn split_top_level_commas<A: Allocator + Copy>(
+    tokens: &[SignificantToken],
+    start_idx: usize,
+    end_idx: usize,
+    track_angles: bool,
+    alloc: A,
+) -> Result<Vec<ArgSpan, A>, CodemodError> {
+    let mut args: Vec<ArgSpan, A> = Vec::new_in(alloc);
+    let clamped_end = end_idx.min(tokens.len());
+    if start_idx >= clamped_end {
+        return Ok(args);
+    }
+
+    let mut seg_start = start_idx;
+    let mut i = start_idx;
+    let mut angle_depth = 0usize;
+
+    while i < clamped_end {
+        let tok = tokens[i];
+        if close_for_open(tok.kind).is_some()
+            && tok.has_matching_close()
+            && tok.matching_close < clamped_end
+        {
+            i = tok.matching_close + 1;
+            continue;
+        }
+        if track_angles {
+            if tok.kind == TokenKind::Lt {
+                angle_depth = angle_depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            if tok.kind == TokenKind::Gt && angle_depth > 0 {
+                angle_depth -= 1;
+                i += 1;
+                continue;
+            }
+        }
+        if tok.kind == TokenKind::Comma && angle_depth == 0 {
+            if i > seg_start {
+                args.try_push(ArgSpan {
+                    byte_start: tokens[seg_start].start,
+                    byte_end: tokens[i - 1].end,
+                    tok_start: seg_start,
+                    tok_end: i,
+                })
+                .map_err(|r| r.why)?;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+
+    if clamped_end > seg_start {
+        args.try_push(ArgSpan {
+            byte_start: tokens[seg_start].start,
+            byte_end: tokens[clamped_end - 1].end,
+            tok_start: seg_start,
+            tok_end: clamped_end,
+        })
+        .map_err(|r| r.why)?;
+    }
+
+    Ok(args)
+}
+
+/// Computes the header-aware insertion offset for adding a new top-level `use <path>;` line
+/// after leading module docs (`//!`), inner attributes (`#![...]`), and existing top-level `use`
+/// statements.
+pub fn find_use_insertion_point(src: &str) -> UseInsertionPoint {
+    find_use_insertion(src)
+}
+
+/// Returns `true` when `src` already contains a top-level `use` statement importing `use_path`
+/// (either directly or inside a grouped `use prefix::{..., Leaf, ...};`).
+pub fn has_top_level_use<A: Allocator + Copy>(
+    src: &str,
+    use_path: &str,
+    alloc: A,
+) -> Result<bool, CodemodError> {
+    let normalized = normalize_use_path(use_path)?;
+    let use_toks = tokenize_significant(normalized, alloc)?;
+    if use_toks.is_empty() {
+        return Err(CodemodError::InvalidUsePath);
+    }
+    contains_top_level_use(src, normalized, alloc)
+}
+
+/// Idempotently inserts `use <use_path>;` into `src` at [`find_use_insertion_point`] if not
+/// already imported at the top level.
+///
+/// Returns `(rewritten_source, inserted_bool)`.
+pub fn add_use_idempotent<A: Allocator + Copy>(
+    src: &str,
+    use_path: &str,
+    alloc: A,
+) -> Result<(String<A>, bool), CodemodError> {
+    let normalized = normalize_use_path(use_path)?;
+    let use_toks = tokenize_significant(normalized, alloc)?;
+    if use_toks.is_empty() {
+        return Err(CodemodError::InvalidUsePath);
+    }
+    if contains_top_level_use(src, normalized, alloc)? {
+        return Ok((String::try_from_str_in(src, alloc)?, false));
+    }
+    let rewritten = insert_use_line(src, normalized, alloc)?;
+    Ok((rewritten, true))
 }
 
 fn is_trivia(kind: TokenKind) -> bool {
@@ -510,10 +786,13 @@ fn is_close_delim(kind: TokenKind) -> bool {
     )
 }
 
-fn tokenize_significant<A: Allocator + Copy>(
+/// Tokenizes `src` via [`blaze_lex::tokenize`], dropping trivia (whitespace, comments, EOF),
+/// pairing balanced `()`/`[]`/`{}` delimiters (`matching_close`), and flagging tokens inside
+/// `#[...]` / `#![...]` attributes (`in_attr`).
+pub fn tokenize_significant<A: Allocator + Copy>(
     src: &str,
     alloc: A,
-) -> Result<Vec<LexTok, A>, CodemodError> {
+) -> Result<Vec<SignificantToken, A>, CodemodError> {
     let mut out: Vec<LexTok, A> = Vec::new_in(alloc);
     let mut open_stack: Vec<(usize, TokenKind), A> = Vec::new_in(alloc);
     let mut offset = 0usize;
@@ -1574,12 +1853,6 @@ fn group_contains_direct_ident(src: &str, inner: &[LexTok], leaf_text: &str) -> 
     false
 }
 
-struct UseInsertion {
-    offset: usize,
-    leading_newline: bool,
-    trailing_newline: bool,
-}
-
 fn find_use_insertion(src: &str) -> UseInsertion {
     let bytes = src.as_bytes();
     let mut raw_tokens_offset = 0usize;
@@ -2157,5 +2430,102 @@ fn paths() {
         assert!(json_out.as_str().contains("\"files_matched\":1"));
         assert!(json_out.as_str().contains("\"total_matches\":1"));
         assert!(json_out.as_str().contains("\"path\":\"src/hit.rs\""));
+    }
+
+    #[test]
+    fn public_token_arg_splitter_add_use_and_span_splicer_helpers() {
+        let a = heap();
+
+        // 1. `tokenize_significant` + `split_delimited_args` with nested delimiters & trailing comma.
+        let call_src = "fn demo() { invoke(alpha, bar(1, 2), [3, 4], { let x = 5; x }, ); }\n";
+        let toks = tokenize_significant(call_src, a).expect("tokenize");
+        let open_idx = toks
+            .as_slice()
+            .iter()
+            .enumerate()
+            .find_map(|(idx, t)| {
+                (t.kind == TokenKind::OpenParen && idx > 0 && toks[idx - 1].text(call_src) == "invoke")
+                    .then_some(idx)
+            })
+            .expect("invoke open paren");
+        assert!(toks[open_idx].has_matching_close());
+
+        let args = split_delimited_args(toks.as_slice(), open_idx, a).expect("split args");
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0].text(call_src), "alpha");
+        assert_eq!(args[1].text(call_src), "bar(1, 2)");
+        assert_eq!(args[2].text(call_src), "[3, 4]");
+        assert_eq!(args[3].text(call_src), "{ let x = 5; x }");
+
+        // Empty arg list returns 0 args; non-delimiter index returns UnbalancedDelimiters.
+        let empty_src = "fn empty() {}";
+        let empty_toks = tokenize_significant(empty_src, a).expect("tokenize empty");
+        let empty_open = empty_toks
+            .as_slice()
+            .iter()
+            .position(|t| t.kind == TokenKind::OpenParen)
+            .expect("empty open");
+        assert!(split_delimited_args(empty_toks.as_slice(), empty_open, a).expect("empty args").is_empty());
+        assert_eq!(
+            split_delimited_args(empty_toks.as_slice(), 0, a),
+            Err(CodemodError::UnbalancedDelimiters { token_index: 0 })
+        );
+
+        // `split_top_level_commas` with `track_angles = true` handles generic parameter lists.
+        let gen_src = "fn poly<T: Map<u32, u64>, U>(x: T) {}";
+        let gen_toks = tokenize_significant(gen_src, a).expect("tokenize gen");
+        let lt_idx = gen_toks.as_slice().iter().position(|t| t.kind == TokenKind::Lt).expect("lt");
+        let paren_idx = gen_toks.as_slice().iter().position(|t| t.kind == TokenKind::OpenParen).expect("paren");
+        let gen_params = split_top_level_commas(gen_toks.as_slice(), lt_idx + 1, paren_idx - 1, true, a)
+            .expect("generic params");
+        assert_eq!(gen_params.len(), 2);
+        assert_eq!(gen_params[0].text(gen_src), "T: Map<u32, u64>");
+        assert_eq!(gen_params[1].text(gen_src), "U");
+
+        // 2. `has_top_level_use` + `add_use_idempotent` + `find_use_insertion_point`.
+        let mod_src = "//! Header\n#![no_std]\n\nfn main() {}\n";
+        assert!(!has_top_level_use(mod_src, "blaze_own::Vec", a).expect("has_use 1"));
+        let ins = find_use_insertion_point(mod_src);
+        assert!(ins.offset > 0);
+        let (with_use, inserted) = add_use_idempotent(mod_src, "blaze_own::Vec", a).expect("add_use 1");
+        assert!(inserted);
+        assert_eq!(
+            with_use.as_str(),
+            "//! Header\n#![no_std]\n\nuse blaze_own::Vec;\n\nfn main() {}\n"
+        );
+        assert!(has_top_level_use(with_use.as_str(), "blaze_own::Vec", a).expect("has_use 2"));
+        let (again, inserted_again) =
+            add_use_idempotent(with_use.as_str(), "blaze_own::Vec", a).expect("add_use 2");
+        assert!(!inserted_again);
+        assert_eq!(again.as_str(), with_use.as_str());
+
+        // 3. `splice_span_edits` + `splice_borrowed_edits` + overlap refusal.
+        let edits = [
+            (args[0].byte_start, args[0].byte_end, "ctx, alpha"),
+            (args[2].byte_start, args[2].byte_end, "[30, 40]"),
+        ];
+        let spliced = splice_borrowed_edits(call_src, &edits, a).expect("splice borrowed");
+        assert_eq!(
+            spliced.as_str(),
+            "fn demo() { invoke(ctx, alpha, bar(1, 2), [30, 40], { let x = 5; x }, ); }\n"
+        );
+
+        let mut owned_edits = Vec::new_in(a);
+        owned_edits.push(SpanEdit {
+            byte_start: args[1].byte_start,
+            byte_end: args[1].byte_end,
+            replacement: String::try_from_str_in("baz(9)", a).expect("str"),
+        });
+        let outcome = splice_span_edits(call_src, owned_edits.as_slice(), a).expect("splice owned");
+        assert_eq!(outcome.hunks.len(), 1);
+        assert_eq!(outcome.hunks[0].line, 1);
+        assert!(outcome.rewritten.as_str().contains("baz(9)"));
+
+        // Overlapping edits are refused loudly.
+        let bad = [(0, 5, "a"), (3, 7, "b")];
+        assert_eq!(
+            splice_borrowed_edits("0123456789", &bad, a),
+            Err(CodemodError::InvalidSpanEdit { byte_start: 3, byte_end: 7 })
+        );
     }
 }

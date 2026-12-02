@@ -1,0 +1,493 @@
+//! Linux 128-core server [`BlockIo`] driver: `O_DIRECT` + `io_uring` (`IORING_OP_READ`,
+//! `IORING_OP_WRITE`, `IORING_OP_FSYNC`) with `RWF_DSYNC` / `RWF_ATOMIC` support over a
+//! preallocated file or raw `/dev/nvme*` block device, built exclusively on `blaze-sys` (zero
+//! `libc`, `#![no_std]`).
+
+#![cfg(target_os = "linux")]
+#![expect(
+    unsafe_code,
+    reason = "io_uring ring mmap and SQE/CQE ring protocol over raw Linux syscalls via blaze-sys, each with its SAFETY"
+)]
+
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use blaze_core::DirName;
+use blaze_sys::linux::{
+    self, EnterFlags, MapFlags, OpenFlags, OwnedFd, Prot, QueueFact, RWF_ATOMIC, RWF_DSYNC, SetupFlags, UringParams,
+    atomic_write_bounds, block_logical, block_numbers, block_physical, block_size, ftruncate, io_uring_enter,
+    io_uring_setup, mmap, munmap, openat, sysfs_queue,
+};
+use blaze_sys::posix::io::{FallocateFlags, fallocate};
+use blaze_sys::{Errno, Fd, Path as SysPath};
+
+use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, check_page_buffer};
+use super::raw::{Cache, RawFacts};
+use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, Blocks, DeviceFacts, Lba, Range};
+
+/// `IORING_OP_FSYNC` (linux/io_uring.h).
+const IORING_OP_FSYNC: u8 = 3;
+/// `IORING_OP_READ` (linux/io_uring.h).
+const IORING_OP_READ: u8 = 22;
+/// `IORING_OP_WRITE` (linux/io_uring.h).
+const IORING_OP_WRITE: u8 = 23;
+/// `IORING_FSYNC_DATASYNC` (linux/io_uring.h).
+const IORING_FSYNC_DATASYNC: u32 = 1 << 0;
+
+/// `IORING_OFF_SQ_RING` (linux/io_uring.h).
+const IORING_OFF_SQ_RING: u64 = 0;
+/// `IORING_OFF_SQES` (linux/io_uring.h).
+const IORING_OFF_SQES: u64 = 0x1000_0000;
+
+/// Default ring depth for batched direct-IO submissions.
+const RING_ENTRIES: u32 = 64;
+
+/// Maximum retries on `EINTR` when waiting for io_uring completions (Rule 18).
+const MAX_ENTER_RETRIES: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Sqe {
+    opcode: u8,
+    flags: u8,
+    ioprio: u16,
+    fd: i32,
+    off: u64,
+    addr: u64,
+    len: u32,
+    op_flags: u32,
+    user_data: u64,
+    buf_index: u16,
+    personality: u16,
+    file_index: u32,
+    addr3: u64,
+    pad: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Cqe {
+    user_data: u64,
+    res: i32,
+    flags: u32,
+}
+
+struct RingMap {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl RingMap {
+    fn map(fd: Fd, len: usize, offset: u64, device: &DirName) -> Result<Self, BlockError> {
+        // SAFETY: `None` hint lets the kernel choose a fresh shared mapping of the io_uring fd.
+        let ptr = unsafe {
+            mmap(
+                None,
+                len,
+                Prot::READ | Prot::WRITE,
+                MapFlags::SHARED | MapFlags::POPULATE,
+                Some(fd),
+                offset,
+            )
+        }
+        .map_err(|e| sys_err(device, BlockOp::Open, None, "io_uring mmap", e))?;
+        Ok(Self { ptr, len })
+    }
+
+    fn ptr_at<T>(&self, offset: usize) -> *mut T {
+        self.ptr.as_ptr().wrapping_add(offset).cast()
+    }
+}
+
+impl Drop for RingMap {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns this mapping exclusively and unmaps it once after the ring fd closes.
+        let _ = unsafe { munmap(self.ptr, self.len) };
+    }
+}
+
+/// Thin single-issuer Linux `O_DIRECT` + `io_uring` [`BlockIo`] driver.
+pub struct DirectIo {
+    // Field drop order matters: ring fd closes BEFORE ring mappings unmap.
+    ring_fd: OwnedFd,
+    data_fd: OwnedFd,
+    sq_tail: *const AtomicU32,
+    sq_mask: u32,
+    sqes: *mut Sqe,
+    cq_head: *const AtomicU32,
+    cq_tail: *const AtomicU32,
+    cq_mask: u32,
+    cqes: *const Cqe,
+    local_sq_tail: u32,
+    _rings_map: RingMap,
+    _sqes_map: RingMap,
+    facts: DeviceFacts,
+    total_pages: Blocks,
+    atomic_4k: bool,
+    device: DirName,
+}
+
+impl DirectIo {
+    /// Opens a preallocated file with `O_DIRECT` and attaches an `io_uring` submission ring.
+    pub fn open_file(path: SysPath<'_>, min_blocks: Blocks) -> Result<Self, BlockError> {
+        if min_blocks.0 < 2 {
+            return Err(BlockError {
+                device: DirName::Root,
+                range: None,
+                op: BlockOp::Open,
+                kind: BlockKind::InvalidArg { what: "DirectIo requires at least 2 blocks" },
+            });
+        }
+        let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::DIRECT | OpenFlags::CLOSE_ON_EXEC;
+        let data_fd = openat(linux::CWD, path, flags, 0o644)
+            .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "openat(O_DIRECT)", e))?;
+
+        let st = linux::task::fstat(data_fd.fd())
+            .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
+        let current_bytes = u64::try_from(st.st_size).unwrap_or(0);
+        let min_bytes = min_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| BlockError {
+            device: DirName::Root,
+            range: None,
+            op: BlockOp::Open,
+            kind: BlockKind::InvalidArg { what: "DirectIo min_blocks overflow" },
+        })?;
+        let target_bytes = current_bytes.max(min_bytes);
+        if target_bytes > current_bytes {
+            fallocate(data_fd.fd(), FallocateFlags::NONE, current_bytes, target_bytes - current_bytes)
+                .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fallocate", e))?;
+            ftruncate(data_fd.fd(), target_bytes)
+                .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "ftruncate", e))?;
+            linux::fdatasync(data_fd.fd())
+                .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fdatasync", e))?;
+        }
+
+        let atomic_max = atomic_write_bounds(data_fd.fd()).ok().flatten().map(|(_, max)| max);
+        let raw_facts = RawFacts {
+            logical: PAGE_BYTES as u32,
+            physical: Some(PAGE_BYTES as u32),
+            bytes: target_bytes,
+            atomic_max,
+            queue: Some(RING_ENTRIES),
+            write_back: None,
+        };
+        let facts = raw_facts.facts(Cache::Direct).map_err(|kind| BlockError {
+            device: DirName::Root,
+            range: None,
+            op: BlockOp::Open,
+            kind,
+        })?;
+        Self::attach_ring(data_fd, facts, DirName::Root)
+    }
+
+    /// Opens a raw Linux block device (`/dev/nvme*`) with `O_DIRECT`, queries its [`RawFacts`]
+    /// via `BLKSSZGET`/`BLKPBSZGET`/`BLKGETSIZE64`/`statx`/`sysfs`, and attaches an `io_uring`.
+    pub fn open_block_device(path: SysPath<'_>) -> Result<Self, BlockError> {
+        let flags = OpenFlags::READ_WRITE | OpenFlags::DIRECT | OpenFlags::CLOSE_ON_EXEC;
+        let data_fd = openat(linux::CWD, path, flags, 0)
+            .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "openat(O_DIRECT raw)", e))?;
+        let raw_facts = query_raw_facts(data_fd.fd())?;
+        let facts = raw_facts.facts(Cache::Direct).map_err(|kind| BlockError {
+            device: DirName::Root,
+            range: None,
+            op: BlockOp::Open,
+            kind,
+        })?;
+        Self::attach_ring(data_fd, facts, DirName::Root)
+    }
+
+    /// Device facts queried at open time.
+    #[inline]
+    pub const fn facts(&self) -> DeviceFacts {
+        self.facts
+    }
+
+    /// Whether the backing device/filesystem advertises `>= 4 KiB` atomic writes (`RWF_ATOMIC`).
+    #[inline]
+    pub const fn supports_atomic_4k(&self) -> bool {
+        self.atomic_4k
+    }
+
+    /// Writes a single 4 KiB page directly with `RWF_DSYNC` (and `RWF_ATOMIC` if supported by
+    /// the device facts) in one `IORING_OP_WRITE` submission.
+    pub fn write_page_dsync(&mut self, at: Lba, from: Aligned<'_>) -> Result<(), BlockError> {
+        let pages = check_page_buffer(&self.device, BlockOp::Write, at, from.size(), from.bytes().len())?;
+        let off = self.check_range(BlockOp::Write, at, pages)?;
+        let mut rw_flags = RWF_DSYNC;
+        if self.atomic_4k && pages.0 == 1 {
+            rw_flags |= RWF_ATOMIC;
+        }
+        let sqe = Sqe {
+            opcode: IORING_OP_WRITE,
+            fd: self.data_fd.fd().raw(),
+            off,
+            addr: from.bytes().as_ptr() as u64,
+            len: from.bytes().len() as u32,
+            op_flags: rw_flags,
+            user_data: 1,
+            ..Sqe::default()
+        };
+        let res = self.submit_one(sqe, BlockOp::Write, Some(Range { at, len: pages }))?;
+        if (res as usize) != from.bytes().len() {
+            return Err(BlockError {
+                device: self.device.clone(),
+                range: Some(Range { at, len: pages }),
+                op: BlockOp::Write,
+                kind: BlockKind::Short { moved: res as u64 },
+            });
+        }
+        Ok(())
+    }
+
+    fn attach_ring(data_fd: OwnedFd, facts: DeviceFacts, device: DirName) -> Result<Self, BlockError> {
+        if !facts.bytes().is_multiple_of(PAGE_BYTES as u64) || facts.bytes() < 2 * PAGE_BYTES as u64 {
+            return Err(BlockError {
+                device,
+                range: None,
+                op: BlockOp::Open,
+                kind: BlockKind::InvalidArg { what: "DirectIo device size must be >= 8 KiB and 4 KiB aligned" },
+            });
+        }
+
+        let setup_flags = SetupFlags::SINGLE_ISSUER | SetupFlags::DEFER_TASKRUN | SetupFlags::SUBMIT_ALL;
+        let mut params = UringParams { flags: setup_flags.bits(), ..UringParams::default() };
+        let ring_fd = io_uring_setup(RING_ENTRIES, &mut params)
+            .map_err(|e| sys_err(&device, BlockOp::Open, None, "io_uring_setup", e))?;
+
+        let sq_len = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
+        let cq_len = params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<Cqe>();
+        let rings_map = RingMap::map(ring_fd.fd(), sq_len.max(cq_len), IORING_OFF_SQ_RING, &device)?;
+        let sqes_map = RingMap::map(
+            ring_fd.fd(),
+            params.sq_entries as usize * size_of::<Sqe>(),
+            IORING_OFF_SQES,
+            &device,
+        )?;
+
+        let array: *mut u32 = rings_map.ptr_at(params.sq_off.array as usize);
+        for i in 0..params.sq_entries {
+            // SAFETY: kernel-allocated SQ index array has `params.sq_entries` slots.
+            unsafe { array.add(i as usize).write(i) };
+        }
+
+        let sq_tail: *const AtomicU32 = rings_map.ptr_at(params.sq_off.tail as usize);
+        let sq_mask_ptr: *const u32 = rings_map.ptr_at(params.sq_off.ring_mask as usize);
+        let cq_head: *const AtomicU32 = rings_map.ptr_at(params.cq_off.head as usize);
+        let cq_tail: *const AtomicU32 = rings_map.ptr_at(params.cq_off.tail as usize);
+        let cq_mask_ptr: *const u32 = rings_map.ptr_at(params.cq_off.ring_mask as usize);
+        // SAFETY: ring mask words are initialized by `io_uring_setup` inside `rings_map`.
+        let (sq_mask, cq_mask) = unsafe { (*sq_mask_ptr, *cq_mask_ptr) };
+
+        let sqes: *mut Sqe = sqes_map.ptr_at(0);
+        let cqes: *const Cqe = rings_map.ptr_at(params.cq_off.cqes as usize);
+
+        let atomic_bytes = facts.atomic_write.0.saturating_mul(facts.logical.bytes());
+        let atomic_4k = atomic_bytes >= PAGE_BYTES as u64;
+        let total_pages = Blocks(facts.bytes() / PAGE_BYTES as u64);
+
+        Ok(Self {
+            ring_fd,
+            data_fd,
+            sq_tail,
+            sq_mask,
+            sqes,
+            cq_head,
+            cq_tail,
+            cq_mask,
+            cqes,
+            local_sq_tail: 0,
+            _rings_map: rings_map,
+            _sqes_map: sqes_map,
+            facts,
+            total_pages,
+            atomic_4k,
+            device,
+        })
+    }
+
+    fn check_range(&self, op: BlockOp, at: Lba, pages: Blocks) -> Result<u64, BlockError> {
+        match at.plus(pages) {
+            Some(end) if end.0 <= self.total_pages.0 => {
+                at.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| BlockError {
+                    device: self.device.clone(),
+                    range: Some(Range { at, len: pages }),
+                    op,
+                    kind: BlockKind::Past { size: self.total_pages },
+                })
+            }
+            _ => Err(BlockError {
+                device: self.device.clone(),
+                range: Some(Range { at, len: pages }),
+                op,
+                kind: BlockKind::Past { size: self.total_pages },
+            }),
+        }
+    }
+
+    fn submit_one(&mut self, sqe: Sqe, op: BlockOp, range: Option<Range>) -> Result<i32, BlockError> {
+        let slot = (self.local_sq_tail & self.sq_mask) as usize;
+        // SAFETY: `slot` is masked within `sq_entries` and no prior SQE is in flight.
+        unsafe { self.sqes.add(slot).write(sqe) };
+        self.local_sq_tail = self.local_sq_tail.wrapping_add(1);
+        // SAFETY: `sq_tail` points into the live `rings_map`.
+        unsafe { (*self.sq_tail).store(self.local_sq_tail, Ordering::Release) };
+
+        let mut submitted = 1u32;
+        for _ in 0..MAX_ENTER_RETRIES {
+            // SAFETY: the buffer referenced by `sqe` stays alive until this function reaps its CQE.
+            match unsafe { io_uring_enter(self.ring_fd.fd(), submitted, 1, EnterFlags::GET_EVENTS, None) } {
+                Ok(_) => break,
+                Err(Errno::Intr) => {
+                    submitted = 0;
+                    continue;
+                }
+                Err(e) => return Err(sys_err(&self.device, op, range, "io_uring_enter", e)),
+            }
+        }
+
+        // SAFETY: `cq_head` and `cq_tail` point into `rings_map`, synchronized via Acquire/Release.
+        let head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
+        let tail = unsafe { (*self.cq_tail).load(Ordering::Acquire) };
+        if head == tail {
+            return Err(BlockError {
+                device: self.device.clone(),
+                range,
+                op,
+                kind: BlockKind::Short { moved: 0 },
+            });
+        }
+        let cqe = unsafe { *self.cqes.add((head & self.cq_mask) as usize) };
+        unsafe { (*self.cq_head).store(head.wrapping_add(1), Ordering::Release) };
+
+        if cqe.res < 0 {
+            let errno = Errno::from_raw((-cqe.res) as u16);
+            return Err(sys_err(&self.device, op, range, "io_uring cqe", errno));
+        }
+        Ok(cqe.res)
+    }
+}
+
+impl BlockIo for DirectIo {
+    fn read_blocks(&mut self, at: Lba, mut into: AlignedMut<'_>) -> Result<(), BlockError> {
+        let pages = check_page_buffer(&self.device, BlockOp::Read, at, into.size(), into.bytes().len())?;
+        let off = self.check_range(BlockOp::Read, at, pages)?;
+        let expected = into.bytes().len();
+        let sqe = Sqe {
+            opcode: IORING_OP_READ,
+            fd: self.data_fd.fd().raw(),
+            off,
+            addr: into.bytes_mut().as_mut_ptr() as u64,
+            len: expected as u32,
+            user_data: 1,
+            ..Sqe::default()
+        };
+        let res = self.submit_one(sqe, BlockOp::Read, Some(Range { at, len: pages }))?;
+        if (res as usize) != expected {
+            return Err(BlockError {
+                device: self.device.clone(),
+                range: Some(Range { at, len: pages }),
+                op: BlockOp::Read,
+                kind: BlockKind::Short { moved: res as u64 },
+            });
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, at: Lba, from: Aligned<'_>) -> Result<(), BlockError> {
+        let pages = check_page_buffer(&self.device, BlockOp::Write, at, from.size(), from.bytes().len())?;
+        let off = self.check_range(BlockOp::Write, at, pages)?;
+        let expected = from.bytes().len();
+        let rw_flags = if self.atomic_4k && pages.0 == 1 { RWF_ATOMIC } else { 0 };
+        let sqe = Sqe {
+            opcode: IORING_OP_WRITE,
+            fd: self.data_fd.fd().raw(),
+            off,
+            addr: from.bytes().as_ptr() as u64,
+            len: expected as u32,
+            op_flags: rw_flags,
+            user_data: 1,
+            ..Sqe::default()
+        };
+        let res = self.submit_one(sqe, BlockOp::Write, Some(Range { at, len: pages }))?;
+        if (res as usize) != expected {
+            return Err(BlockError {
+                device: self.device.clone(),
+                range: Some(Range { at, len: pages }),
+                op: BlockOp::Write,
+                kind: BlockKind::Short { moved: res as u64 },
+            });
+        }
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> Result<(), BlockError> {
+        let sqe = Sqe {
+            opcode: IORING_OP_FSYNC,
+            fd: self.data_fd.fd().raw(),
+            op_flags: IORING_FSYNC_DATASYNC,
+            user_data: 1,
+            ..Sqe::default()
+        };
+        let _ = self.submit_one(sqe, BlockOp::Flush, None)?;
+        Ok(())
+    }
+}
+
+impl BlockIoExt for DirectIo {
+    fn total_blocks(&self) -> Blocks {
+        self.total_pages
+    }
+}
+
+fn query_raw_facts(fd: Fd) -> Result<RawFacts, BlockError> {
+    let logical = block_logical(fd).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKSSZGET", e))?;
+    let physical = block_physical(fd).ok();
+    let bytes = block_size(fd).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKGETSIZE64", e))?;
+    let atomic_max = atomic_write_bounds(fd).ok().flatten().map(|(_, max)| max);
+
+    let mut queue = None;
+    let mut write_back = None;
+    if let Ok(nums) = block_numbers(fd) {
+        let mut buf = [0u8; 64];
+        if let Ok(n) = sysfs_queue(nums, QueueFact::Requests, &mut buf) {
+            queue = parse_ascii_u32(&buf[..n]);
+        }
+        if let Ok(n) = sysfs_queue(nums, QueueFact::WriteCache, &mut buf) {
+            let line = &buf[..n];
+            if line == b"write through" {
+                write_back = Some(false);
+            } else if line == b"write back" {
+                write_back = Some(true);
+            }
+        }
+    }
+
+    Ok(RawFacts { logical, physical, bytes, atomic_max, queue, write_back })
+}
+
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    let mut any = false;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        any = true;
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    any.then_some(val)
+}
+
+fn sys_err(
+    device: &DirName,
+    op: BlockOp,
+    range: Option<Range>,
+    call: &'static str,
+    errno: Errno,
+) -> BlockError {
+    BlockError {
+        device: device.clone(),
+        range,
+        op,
+        kind: BlockKind::Errno { call, code: errno.raw() },
+    }
+}

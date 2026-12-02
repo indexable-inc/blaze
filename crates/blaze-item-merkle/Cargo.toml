@@ -16,6 +16,7 @@ doctest = false
 [dependencies]
 blaze-blake3.workspace = true
 blaze-id.workspace = true
+blaze-lex.workspace = true
 blaze-own.workspace = true
 
 [dev-dependencies]
