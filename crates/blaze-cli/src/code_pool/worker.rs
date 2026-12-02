@@ -71,7 +71,8 @@ use super::permit::PoolGrant;
 use super::procs::{PROCS_WAIT, PoolClock, ProcsSide, WorkerProcsClient, WorkerProcsRelay};
 use super::unified::{
     DepBodyIrPool, DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome, UnifiedScratch,
-    capture_built_lir_in, compile_blzlir_to_sota_in, maybe_encode_dep_body_ir, try_make_unified,
+    capture_built_lir_in, compile_blzlir_to_sota_in, maybe_encode_dep_body_ir,
+    reset_and_trim_scratch, try_make_unified,
 };
 
 /// Default per-suite resident maker cap on multi-suite test/bin workers (Rule 18).
@@ -87,7 +88,10 @@ const SUITE_FRAME_HARD_RESET_AT: usize = 3 << 30;
 const SUITE_FRAME_KEEP: usize = 16 << 20;
 
 /// Virtual reservation for a Tier-1 worker's resettable per-function LIR/SOTA scratch frame.
-const TIER1_LIR_SCRATCH_RESERVE: usize = 16 << 20;
+/// Untouched virtual pages cost zero RSS; 2 GiB matches `build/lto.rs::EXPORT_LTO_WORKER_FRAME`
+/// so large functions never exhaust bump space, while committed pages above `SCRATCH_TRIM_ABOVE`
+/// are trimmed back to `SCRATCH_TRIM_KEEP` after each function.
+const TIER1_LIR_SCRATCH_RESERVE: usize = 2 << 30;
 
 // ---------------------------------------------------------------------------
 // THE ONE `Maker::of_start` site in `blaze-cli` (sealed via `PoolGrant`)
@@ -1192,8 +1196,8 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                 }
             }
             Err(_panicked) => {
+                unified_scratch.reset_and_trim();
                 if was_warm {
-                    unified_scratch.reset_and_trim();
                     return EpochEnd::Reset(Some(job));
                 }
                 let msg = shared_fmt(
@@ -1388,7 +1392,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                 .ok()
                 .flatten();
                 if compiled.is_none() {
-                    lir_scratch_frame.reset();
+                    reset_and_trim_scratch(lir_scratch_frame);
                 }
                 if done_ch
                     .send(
@@ -1555,7 +1559,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         }
                     }
                     Err(_panicked) => {
-                        lir_scratch_frame.reset();
+                        reset_and_trim_scratch(lir_scratch_frame);
                         if was_warm {
                             return EpochEnd::Reset(Some(job));
                         }
@@ -1618,7 +1622,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     loop {
         names_frame.reset();
         names_frame.trim(budget.frame_keep);
-        lir_scratch_frame.reset();
+        reset_and_trim_scratch(&mut lir_scratch_frame);
         match run_tier_up_epoch(
             worker,
             relay_slot,
@@ -1875,6 +1879,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
     let mut makers: SuiteMakersCache<SuiteWorkerMaker<'w>> =
         SuiteMakersCache::new(tables, SUITE_WORKER_MOST_MAKERS);
     let mut scratch: AVec<'static, u8> = Vec::new_in(tables);
+    let mut makes = 0usize;
     let mut reset_needed = false;
     let mut reset_at = SUITE_FRAME_RESET_AT;
 
@@ -1887,7 +1892,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
             },
         };
         scratch.clear();
-        let was_warm = allow_retry && worker_frame.used() > 0;
+        let was_warm = allow_retry && makes > 0;
         let outcome = {
             let _span = wcx.span("blaze code_pool: suite worker compiles one entry");
             crate::work::unwinding(|| -> Result<(), WalkError<RunError>> {
@@ -1960,11 +1965,13 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
 
         let reply = match outcome {
             Ok(Ok(())) => {
+                makes = makes.saturating_add(1);
                 let mut bytes = Vec::with_capacity_in(scratch.len(), shared);
                 bytes.extend_from_slice(scratch.as_slice());
                 Ok(bytes)
             }
             Ok(Err(why)) => {
+                makes = makes.saturating_add(1);
                 let mut refusal = cross_walk_error(why, shared);
                 let enrich_panicked = makers
                     .kept(job.suite, job.entry, job.start)
@@ -2201,5 +2208,43 @@ mod tests {
         let crossed_suite = cross_walk_error(store_err, shared);
         assert_eq!(crossed_suite.scope(), blaze_ladder::scope::Scope::Suite);
         assert_eq!(crossed_suite.at, None);
+    }
+
+    #[test]
+    fn worker_scratch_reserves_exceed_trim_and_handle_large_bump_alloc() {
+        use super::super::unified::{
+            SCRATCH_TRIM_ABOVE, SCRATCH_TRIM_KEEP, UNIFIED_MONO_FRAME_RESERVE,
+            UNIFIED_SCRATCH_FRAME_RESERVE,
+        };
+
+        assert!(TIER1_LIR_SCRATCH_RESERVE >= (512 << 20));
+        assert!(UNIFIED_MONO_FRAME_RESERVE >= (512 << 20));
+        assert!(UNIFIED_SCRATCH_FRAME_RESERVE >= (512 << 20));
+        assert!(TIER1_LIR_SCRATCH_RESERVE > SCRATCH_TRIM_ABOVE);
+        assert!(UNIFIED_MONO_FRAME_RESERVE > SCRATCH_TRIM_ABOVE);
+        assert!(UNIFIED_SCRATCH_FRAME_RESERVE > SCRATCH_TRIM_ABOVE);
+
+        let mut frame = Frame::with_reserve(TIER1_LIR_SCRATCH_RESERVE, bstd::mem::Tag::Other)
+            .expect("2 GiB virtual reserve");
+        {
+            let erased = blaze_own::Erased::new(&frame);
+            // Single-job allocation >20 MiB (and > SCRATCH_TRIM_ABOVE = 32 MiB) of u32s.
+            let count = (40 << 20) / core::mem::size_of::<u32>();
+            let mut words: AVec<'_, u32> = Vec::with_capacity_in(count, erased.handle());
+            words.resize(count, 0xA5A5_5A5A);
+            assert_eq!(words[count - 1], 0xA5A5_5A5A);
+            assert!(frame.used() >= (40 << 20));
+            assert!(frame.committed() > SCRATCH_TRIM_ABOVE);
+        }
+        assert!(frame.committed() > SCRATCH_TRIM_ABOVE);
+
+        reset_and_trim_scratch(&mut frame);
+        assert_eq!(frame.used(), 0);
+        assert!(
+            frame.committed() <= SCRATCH_TRIM_KEEP,
+            "expected committed {} <= {} after reset_and_trim_scratch",
+            frame.committed(),
+            SCRATCH_TRIM_KEEP
+        );
     }
 }
