@@ -333,3 +333,430 @@ pub extern "C" fn main() -> i32 {
     );
     assert_eq!(got, Ok(2), "expected owned MutCtx drop + &mut param reborrow drop => 2: {got:?}");
 }
+
+#[test]
+fn auto_drop_with_multi_impl_disambiguation_and_ambiguity_reject() {
+    let got = run_main(
+        r#"
+pub struct HeapA {
+    pub drops: Counter,
+    pub sum: Counter,
+}
+impl HeapA {
+    pub fn new() -> Self { Self { drops: Counter::new(), sum: Counter::new() } }
+}
+
+pub struct HeapB {
+    pub drops: Counter,
+    pub sum: Counter,
+}
+impl HeapB {
+    pub fn new() -> Self { Self { drops: Counter::new(), sum: Counter::new() } }
+}
+
+#[blaze::linear]
+pub struct DualBuf {
+    pub id: u32,
+}
+
+impl<'a> DropWith<&'a HeapA> for DualBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a HeapA) {
+        let DualBuf { id } = self;
+        cx.drops.set(cx.drops.get() + 1);
+        cx.sum.set(cx.sum.get() + id);
+    }
+}
+
+impl<'a> DropWith<&'a HeapB> for DualBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a HeapB) {
+        let DualBuf { id } = self;
+        cx.drops.set(cx.drops.get() + 1);
+        cx.sum.set(cx.sum.get() + id * 10);
+    }
+}
+
+fn drop_in_a(a: &HeapA) {
+    let _d = DualBuf { id: 3 };
+}
+
+fn drop_in_b(b: &HeapB) {
+    let _d = DualBuf { id: 4 };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let a = HeapA::new();
+    let b = HeapB::new();
+    drop_in_a(&a);
+    drop_in_b(&b);
+    // Also test both regions coexisting with explicit `in r` pinning!
+    let (pa_drops, pb_drops, pa_sum, pb_sum) = {
+        region ra = HeapA::new();
+        region rb = HeapB::new();
+        {
+            let _x: DualBuf in ra = DualBuf { id: 5 };
+            let _y: DualBuf in rb = DualBuf { id: 2 };
+        }
+        (ra.drops.get(), rb.drops.get(), ra.sum.get(), rb.sum.get())
+    };
+    if a.drops.get() != 1 || b.drops.get() != 1 || pa_drops != 1 || pb_drops != 1 {
+        return 200;
+    }
+    // a.sum=3, b.sum=40, pa_sum=5, pb_sum=20 => 3 + 40 + 5 + 20 = 68
+    (a.sum.get() + b.sum.get() + pa_sum + pb_sum) as i32
+}
+"#,
+    );
+    assert_eq!(got, Ok(68), "expected multi-impl DropWith<&HeapA> and DropWith<&HeapB> => 68: {got:?}");
+
+    // Negative control: both HeapA and HeapB in scope WITHOUT `in r` pinning MUST fail as ambiguous!
+    let ambig = run_main(
+        r#"
+pub struct HeapA { pub drops: Counter }
+pub struct HeapB { pub drops: Counter }
+#[blaze::linear]
+pub struct DualBuf { pub id: u32 }
+impl<'a> DropWith<&'a HeapA> for DualBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a HeapA) { let DualBuf { id: _ } = self; cx.drops.set(cx.drops.get() + 1); }
+}
+impl<'a> DropWith<&'a HeapB> for DualBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a HeapB) { let DualBuf { id: _ } = self; cx.drops.set(cx.drops.get() + 1); }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let _a = HeapA { drops: Counter::new() };
+    let _b = HeapB { drops: Counter::new() };
+    let _d = DualBuf { id: 1 };
+    0
+}
+"#,
+    );
+    assert!(ambig.is_err(), "expected ambiguous multi-impl DropWith without pinning to fail: {ambig:?}");
+}
+
+#[test]
+fn auto_drop_with_bump_alloc_elides_pod_to_zero_calls_but_drops_non_pod() {
+    let got = run_main(
+        r#"
+#[lang = "drop"]
+pub trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_in_place"]
+unsafe fn drop_in_place<T: ?Sized>(_to_drop: *mut T) {}
+
+#[blaze::bump_alloc]
+pub struct BumpArena {
+    pub dw_calls: Counter,
+}
+
+impl BumpArena {
+    pub fn new() -> Self { Self { dw_calls: Counter::new() } }
+}
+
+pub struct NeedsDropPayload {
+    pub hits: *const Counter,
+}
+
+impl Drop for NeedsDropPayload {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.hits).set((*self.hits).get() + 1);
+        }
+    }
+}
+
+#[blaze::linear]
+pub struct VecLike<T> {
+    pub id: u32,
+    pub payload: T,
+}
+
+impl<'a, T> DropWith<&'a BumpArena> for VecLike<T> {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BumpArena) {
+        let VecLike { id: _, payload: _ } = self;
+        cx.dw_calls.set(cx.dw_calls.get() + 1);
+    }
+}
+
+impl<'a, T> DropWith<&'a Ctx> for VecLike<T> {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a Ctx) {
+        let VecLike { id: _, payload: _ } = self;
+        cx.drops.set(cx.drops.get() + 1);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let payload_drops = Counter::new();
+    let (pod_bump_calls, non_pod_bump_calls, pod_heap_calls) = {
+        region bump = BumpArena::new();
+        region heap = Ctx::new();
+        {
+            // POD element on `#[blaze::bump_alloc]` region -> 0 instructions / 0 drop_with calls!
+            let _v1: VecLike<u32> in bump = VecLike { id: 1, payload: 10u32 };
+            let _v2: VecLike<u32> in bump = VecLike { id: 2, payload: 20u32 };
+        }
+        let c_pod_bump = bump.dw_calls.get();
+        {
+            // Non-POD element (`NeedsDropPayload: Drop`) on BumpArena -> MUST STILL call drop_with!
+            let _v3: VecLike<NeedsDropPayload> in bump = VecLike {
+                id: 3,
+                payload: NeedsDropPayload { hits: &payload_drops as *const Counter },
+            };
+        }
+        let c_non_pod_bump = bump.dw_calls.get();
+        {
+            // POD element on non-BumpAlloc `Ctx` -> MUST STILL call drop_with!
+            let _v4: VecLike<u32> in heap = VecLike { id: 4, payload: 40u32 };
+        }
+        (c_pod_bump, c_non_pod_bump, heap.drops.get())
+    };
+    if pod_bump_calls != 0 {
+        return 100 + pod_bump_calls as i32;
+    }
+    if non_pod_bump_calls != 1 {
+        return 120 + non_pod_bump_calls as i32;
+    }
+    if pod_heap_calls != 1 {
+        return 140 + pod_heap_calls as i32;
+    }
+    // Return 50 + payload_drops(1) = 51
+    (50 + payload_drops.get()) as i32
+}
+"#,
+    );
+    assert_eq!(got, Ok(51), "expected 0 calls for POD on BumpArena, 1 call for NeedsDropPayload on BumpArena, 1 call on Heap => 51: {got:?}");
+}
+
+#[test]
+fn auto_drop_with_structural_composite_4_field_struct_all_paths() {
+    let got = run_main(
+        r#"
+// ZERO hand-written `impl DropWith` on `Ast` or `Outer`!
+pub struct Ast {
+    pub a: Buf,
+    pub b: Buf,
+    pub c: Buf,
+    pub d: u32,
+}
+
+pub struct Outer {
+    pub head: Buf,
+    pub ast: Ast,
+    pub tag: u32,
+}
+
+#[blaze::consumes]
+fn consume_ast(ast: Ast) -> u32 {
+    let Ast { a, b, c, d } = ast;
+    consume_without_ctx(a) + consume_without_ctx(b) + consume_without_ctx(c) + d
+}
+
+fn early_return_ast(cx: &Ctx, stop: bool) -> u32 {
+    let ast = Ast { a: Buf { id: 1 }, b: Buf { id: 2 }, c: Buf { id: 3 }, d: 7 };
+    if stop {
+        return ast.d;
+    }
+    consume_ast(ast)
+}
+
+fn question_mark_ast(cx: &Ctx, r: Res<u32, u32>) -> Res<u32, u32> {
+    let ast = Ast { a: Buf { id: 4 }, b: Buf { id: 5 }, c: Buf { id: 6 }, d: 1 };
+    let v = r?;
+    let _ = consume_ast(ast);
+    Res::Ok(v)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    // 1. Normal scope exit: 4-field struct drops c(3), b(2), a(1) in reverse order => order 321.
+    let cx1 = Ctx::new();
+    {
+        let _ast = Ast { a: Buf { id: 1 }, b: Buf { id: 2 }, c: Buf { id: 3 }, d: 99 };
+    }
+    if cx1.drops.get() != 3 || cx1.order.get() != 321 {
+        return 100 + cx1.drops.get() as i32;
+    }
+
+    // 2. Nested composite struct (`Outer` containing `Ast`): drops c(3), b(2), a(1), head(9) => 3219.
+    let cx2 = Ctx::new();
+    {
+        let _outer = Outer {
+            head: Buf { id: 9 },
+            ast: Ast { a: Buf { id: 1 }, b: Buf { id: 2 }, c: Buf { id: 3 }, d: 0 },
+            tag: 5,
+        };
+    }
+    if cx2.drops.get() != 4 || cx2.order.get() != 3219 {
+        return 120 + cx2.drops.get() as i32;
+    }
+
+    // 3. Early return + no double drop when consumed.
+    let cx3 = Ctx::new();
+    let r1 = early_return_ast(&cx3, true);
+    let d_stop = cx3.drops.get();
+    let o_stop = cx3.order.get();
+    let r2 = early_return_ast(&cx3, false);
+    if r1 != 7 || d_stop != 3 || o_stop != 321 || r2 != 13 || cx3.drops.get() != 3 {
+        return 140 + cx3.drops.get() as i32;
+    }
+
+    // 4. `?` error path drops all 3 fields; `Ok` path consumes with 0 drops.
+    let cx4 = Ctx::new();
+    let _ = question_mark_ast(&cx4, Res::Err(8));
+    let d_err = cx4.drops.get();
+    let o_err = cx4.order.get();
+    let _ = question_mark_ast(&cx4, Res::Ok(2));
+    if d_err != 3 || o_err != 654 || cx4.drops.get() != 3 {
+        return 160 + cx4.drops.get() as i32;
+    }
+
+    // 5. Overwrite: old Ast drops 3,2,1 on overwrite; new Ast drops 6,5,4 on scope exit => 321654.
+    let cx5 = Ctx::new();
+    {
+        let mut ast = Ast { a: Buf { id: 1 }, b: Buf { id: 2 }, c: Buf { id: 3 }, d: 0 };
+        ast = Ast { a: Buf { id: 4 }, b: Buf { id: 5 }, c: Buf { id: 6 }, d: 1 };
+        let _ = ast.d;
+    }
+    if cx5.drops.get() != 6 || cx5.order.get() != 321654 {
+        return 180 + cx5.drops.get() as i32;
+    }
+
+    // 6. Partial move: move `ast.a` out, scope exit only drops `c(3)` and `b(2)` => 32.
+    let cx6 = Ctx::new();
+    {
+        let ast = Ast { a: Buf { id: 1 }, b: Buf { id: 2 }, c: Buf { id: 3 }, d: 0 };
+        let _ = consume_without_ctx(ast.a);
+    }
+    if cx6.drops.get() != 2 || cx6.order.get() != 32 {
+        return 200 + cx6.drops.get() as i32;
+    }
+
+    88
+}
+"#,
+    );
+    assert_eq!(got, Ok(88), "expected structural 4-field & nested struct auto-DropWith across all paths => 88: {got:?}");
+}
+
+#[test]
+fn auto_drop_with_structural_composite_enum_and_mixed_std_drop() {
+    let got = run_main(
+        r#"
+#[lang = "drop"]
+pub trait Drop {
+    fn drop(&mut self);
+}
+
+#[lang = "drop_in_place"]
+unsafe fn drop_in_place<T: ?Sized>(_to_drop: *mut T) {}
+
+pub struct StdGuard {
+    pub id: u32,
+    pub log: *const Counter,
+}
+
+impl Drop for StdGuard {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.log).set((*self.log).get() * 10 + self.id);
+        }
+    }
+}
+
+pub struct Ast {
+    pub a: Buf,
+    pub b: Buf,
+    pub c: Buf,
+    pub d: u32,
+}
+
+// ZERO hand-written `impl DropWith` on `Node` or `Mixed`!
+pub enum Node {
+    Empty,
+    One(Buf),
+    Pair { first: Buf, second: Buf, tag: u32 },
+    Nested(Ast),
+}
+
+pub struct Mixed {
+    pub buf: Buf,
+    pub guard: StdGuard,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let cx = Ctx::new();
+    // 1. Empty variant -> 0 drops.
+    {
+        let _n = Node::Empty;
+    }
+    if cx.drops.get() != 0 {
+        return 100;
+    }
+
+    // 2. Single-field variant -> drops 4.
+    {
+        let _n = Node::One(Buf { id: 4 });
+    }
+    if cx.drops.get() != 1 || cx.order.get() != 4 {
+        return 110 + cx.drops.get() as i32;
+    }
+
+    // 3. Multi-field struct variant -> drops second(2) then first(1) => order 421.
+    {
+        let _n = Node::Pair { first: Buf { id: 1 }, second: Buf { id: 2 }, tag: 9 };
+    }
+    if cx.drops.get() != 3 || cx.order.get() != 421 {
+        return 120 + cx.drops.get() as i32;
+    }
+
+    // 4. Nested struct inside enum -> drops c(7), b(6), a(5) => order 421765.
+    {
+        let _n = Node::Nested(Ast { a: Buf { id: 5 }, b: Buf { id: 6 }, c: Buf { id: 7 }, d: 0 });
+    }
+    if cx.drops.get() != 6 || cx.order.get() != 421765 {
+        return 130 + cx.drops.get() as i32;
+    }
+
+    // 5. Overwrite enum variant (`One(8)` overwritten with `Pair(3, 9)`).
+    let cx_ow = Ctx::new();
+    {
+        let mut n = Node::One(Buf { id: 8 });
+        n = Node::Pair { first: Buf { id: 3 }, second: Buf { id: 9 }, tag: 0 };
+        match &n {
+            Node::Pair { tag, .. } => { let _ = *tag; }
+            _ => {}
+        }
+    }
+    if cx_ow.drops.get() != 3 || cx_ow.order.get() != 893 {
+        return 140 + cx_ow.drops.get() as i32;
+    }
+
+    // 6. Struct mixing `DropWith` (`Buf`) and standard `Drop` (`StdGuard`) drops in reverse order!
+    let cx_mix = Ctx::new();
+    {
+        let _m = Mixed {
+            buf: Buf { id: 1 },
+            guard: StdGuard { id: 2, log: &cx_mix.order as *const Counter },
+        };
+    }
+    // Reverse declaration order: `guard` (2) first, then `buf` (1) => 21!
+    if cx_mix.drops.get() != 1 || cx_mix.order.get() != 21 {
+        return 150 + cx_mix.order.get() as i32;
+    }
+
+    99
+}
+"#,
+    );
+    assert_eq!(got, Ok(99), "expected structural enum + mixed Drop/DropWith auto teardown => 99: {got:?}");
+}

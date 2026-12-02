@@ -259,6 +259,14 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
     fn adt_is_linear(&self, adt: ItemKey) -> bool {
         self.inner.adt_is_linear(adt)
     }
+    fn adt_is_bump_alloc(
+        &self,
+        i: usize,
+        adt: ItemKey,
+        alloc: Alloc<'_>,
+    ) -> Result<bool, ResolveError> {
+        self.inner.adt_is_bump_alloc(i, adt, alloc)
+    }
 
     fn drop_with_types(&self) -> PTys<'_> {
         self.inner.drop_with_types()

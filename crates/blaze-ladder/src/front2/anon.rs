@@ -860,7 +860,7 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
                 output,
                 using_params: AVec::new_in(alloc),
                 explicit_empty_using: false,
-                return_region: None,
+                return_regions: AVec::new_in(alloc),
                 param_regions: AVec::new_in(alloc),
                 has_body: true,
                 module: a.module,

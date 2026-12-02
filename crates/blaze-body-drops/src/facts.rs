@@ -119,6 +119,73 @@ pub enum DropWithContextPass {
     CopyLocal,
 }
 
+/// How a field or array element is projected inside a [`StructuralDropNode::Fields`] sequence.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StructuralProj {
+    /// Struct, tuple, or downcast-variant field `.index` whose type `ty` lives in
+    /// [`StructuralDropTree::types`] (when `Some`) or the body's type table.
+    Field { index: u32, ty: PTy },
+    /// Fixed-size array element `[offset]` (`from_end = false`).
+    ConstIndex { offset: u32, min_length: u32 },
+}
+
+/// One child field edge in a [`StructuralDropNode::Fields`] sequence.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StructuralField {
+    pub proj: StructuralProj,
+    /// Index into [`StructuralDropTree::nodes`].
+    pub node: u32,
+    /// If true, guard this field's drop with its own drop flag (partially/conditionally moved).
+    pub maybe_flag: bool,
+}
+
+/// One variant arm in a [`StructuralDropNode::Enum`] switch.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StructuralArm {
+    pub variant: u32,
+    pub discr: u128,
+    /// Index into [`StructuralDropTree::nodes`] (evaluated on `Proj::Downcast(variant)`).
+    pub node: u32,
+}
+
+/// One node in a compiler-synthesized structural teardown tree for a composite
+/// (`struct`, `enum`, tuple, array) containing `DropWith<C>` fields (and optionally
+/// standard `Drop` fields).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StructuralDropNode {
+    /// Standard `Drop` of this sub-place (`StmtKind::Drop`).
+    NormalDrop,
+    /// Contextual `DropWith<C>` call on this sub-place.
+    /// Any `PTy` inside `callee` (`self_ty`, `ctx_ty`) lives in [`StructuralDropTree::types`]
+    /// when `Some`, otherwise in the body's type table.
+    DropWith {
+        callee: DropWithCallee,
+        context_local: Local,
+        pass: DropWithContextPass,
+        unit_ty: Option<PTy>,
+    },
+    /// Elided `DropWith<C>` (e.g. `#[blaze::bump_alloc]` POD payload) — 0 instructions.
+    Elide,
+    /// Drop a sequence of projected child fields (in the order listed, e.g. reverse
+    /// declaration order): `fields[start..end]`.
+    Fields { start: u32, end: u32 },
+    /// Switch on `Value::Discriminant(place)` (stored in a temp of `discr_ty`, which lives in
+    /// [`StructuralDropTree::types`] when `Some`) and run the matching variant arm in
+    /// `arms[start..end]`.
+    Enum { discr_ty: PTy, start: u32, end: u32 },
+}
+
+/// Flat arena of structural teardown nodes for a body's [`DropWithPlan::Structural`] plans.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StructuralDropTree<'f> {
+    pub nodes: &'f [StructuralDropNode],
+    pub fields: &'f [StructuralField],
+    pub arms: &'f [StructuralArm],
+    /// Optional type table holding all `PTy`s referenced by `StructuralProj::Field::ty`,
+    /// `StructuralDropNode::DropWith`, and `StructuralDropNode::Enum::discr_ty`.
+    pub types: Option<PTys<'f>>,
+}
+
 /// How a `Drop` row for a `#[blaze::linear]` `DropWith<C>` place is elaborated.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DropWithPlan {
@@ -132,6 +199,12 @@ pub enum DropWithPlan {
         /// Unit return type `()`, or `None` to intern `()` in the output body's type overlay.
         unit_ty: Option<PTy>,
     },
+    /// 0-instruction elision: `DropWith<C>` resolved to a `#[blaze::bump_alloc]` / `BumpAlloc`
+    /// region and the dropped payload needs no drop (`!needs_drop`).
+    Elide,
+    /// Compiler-synthesized structural field-by-field teardown rooted at `nodes[root]` in
+    /// [`DropFacts::structural_drops`].
+    Structural { root: u32 },
     /// Required `DropWith<C>` context has 0 live matching bindings in scope (compile error).
     MissingContext { required_ty: PTy },
     /// Required `DropWith<C>` context matches 2+ live bindings in scope (compile error).
@@ -162,6 +235,10 @@ pub trait DropFacts {
     /// Defaults to [`DropWithPlan::Normal`] (standard `Drop` elaboration).
     fn drop_with(&self, _drop: Stmt) -> DropWithPlan {
         DropWithPlan::Normal
+    }
+    /// Flat structural teardown arena for any [`DropWithPlan::Structural`] plans in this body.
+    fn structural_drops(&self) -> StructuralDropTree<'_> {
+        StructuralDropTree::default()
     }
     /// Whether `ty` is an `&out T` reference whose dereferenced pointee `(*arg)` starts
     /// uninitialized at function entry (so its drop flag initializes to `false`, not `true`).
@@ -198,6 +275,8 @@ pub struct InitsDropFacts<'a, N, P, D = fn(Stmt) -> DropWithPlan> {
     pub project_ty: P,
     /// Per-statement `DropWith<C>` elaboration plan resolver.
     pub drop_with: D,
+    /// Optional structural teardown arena for [`DropWithPlan::Structural`] plans.
+    pub structural: StructuralDropTree<'a>,
 }
 
 impl<N, P, D> DropFacts for InitsDropFacts<'_, N, P, D>
@@ -237,5 +316,9 @@ where
 
     fn drop_with(&self, drop: Stmt) -> DropWithPlan {
         (self.drop_with)(drop)
+    }
+
+    fn structural_drops(&self) -> StructuralDropTree<'_> {
+        self.structural
     }
 }
