@@ -95,6 +95,7 @@ mod errno;
 mod flags;
 pub mod cpu;
 pub mod effects;
+pub mod fs_watch;
 pub mod per_core;
 pub mod tty;
 mod types;

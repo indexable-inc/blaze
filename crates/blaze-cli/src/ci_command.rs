@@ -1044,6 +1044,7 @@ pub(crate) fn run(
                     err,
                     select,
                     open: blaze_run::viewer::OpenExplore::No,
+                    live: false,
                     grants: &[],
                     grants_specs: &[],
                     raw_grants: &[],

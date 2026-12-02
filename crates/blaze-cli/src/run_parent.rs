@@ -5589,6 +5589,15 @@ impl<'a> Needs<'a> {
         self.fault
     }
 
+    /// Visits every currently published `(symbol, wire_slot, record_id)` in deterministic slot order.
+    pub(crate) fn for_each_published(&self, mut f: impl FnMut([u8; 32], Slot, RecordId)) {
+        for sym in self.slots.iter() {
+            if let Some(Met::Published { slot, record, .. }) = self.met.get(&sym.0) {
+                f(sym.0, *slot, *record);
+            }
+        }
+    }
+
     /// The start list's line of the closing count: what was placed, answered and asked, with
     /// `built` (the resolver's: whether the front end was built, and for what) and `held` (what
     /// the list was at the start).

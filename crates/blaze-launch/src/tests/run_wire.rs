@@ -6,9 +6,12 @@
 use crate::tests::deterministic;
 use blaze_sim::{Config, Tape};
 
-use crate::wire::run::{Declared, Down, Failure, HookKind, Needed, RUN_SCHEMA, Symbol, Up};
+use crate::wire::run::{
+    Declared, Down, Failure, FnSigHash, HookKind, Needed, PatchBind, RUN_SCHEMA, SlotSig, Symbol,
+    Up,
+};
 use crate::wire::{Ask, List, RecordId, WireError, split};
-use crate::{Slot, Thread, Tier};
+use crate::{Slot, Thread, Tier, Txn};
 
 /// A message with what it borrows owned, so a drawn one outlives its draw.
 #[derive(Clone, Debug)]
@@ -20,6 +23,9 @@ enum Owned {
     Hooks { slot: u32, kind: HookKind },
     Promote { slot: u32, record: [u8; 32], inlined: Vec<Slot>, values: Vec<u8> },
     Bytes { record: [u8; 32], at: u64, total: u64, part: Vec<u8> },
+    SlotSig { pairs: Vec<SlotSig> },
+    PatchSlot { txn: u64, binds: Vec<PatchBind>, together: bool },
+    UpdateBlob { asset_id: u64, bytes: Vec<u8> },
     Failed { need: Needed, why: OwnedFailure },
 }
 
@@ -61,6 +67,16 @@ impl Owned {
                 values,
             }),
             Owned::Bytes { record, at, total, part } => Message::Down(Down::Bytes { record: RecordId(*record), at: *at, total: *total, part }),
+            Owned::SlotSig { pairs } => Message::Down(Down::SlotSig { pairs: List::of(pairs) }),
+            Owned::PatchSlot { txn, binds, together } => Message::Down(Down::PatchSlot {
+                txn: Txn(*txn),
+                binds: List::of(binds),
+                together: *together,
+            }),
+            Owned::UpdateBlob { asset_id, bytes } => Message::Down(Down::UpdateBlob {
+                asset_id: *asset_id,
+                bytes,
+            }),
             Owned::Failed { need, why } => {
                 let why = match why {
                     OwnedFailure::Unresolved => Failure::Unresolved,
@@ -105,7 +121,7 @@ fn need(tape: &Tape) -> Needed {
 }
 
 fn owned(tape: &Tape) -> Owned {
-    match tape.below(8, "message") {
+    match tape.below(11, "message") {
         0 => Owned::Need { need: need(tape), thread: number(tape) },
         1 => {
             let count = tape.below(5, "pairs") as usize;
@@ -141,6 +157,29 @@ fn owned(tape: &Tape) -> Owned {
             let at = tape.below(1 << 20, "at");
             let total = at + part.len() as u64 + tape.below(1 << 20, "after");
             Owned::Bytes { record: bytes32(tape), at, total, part }
+        }
+        7 => {
+            let count = tape.below(5, "slot_sigs") as usize;
+            let pairs = (0..count)
+                .map(|_| SlotSig { slot: Slot(small(tape)), sig_hash: FnSigHash(bytes32(tape)) })
+                .collect();
+            Owned::SlotSig { pairs }
+        }
+        8 => {
+            let count = tape.below(5, "patch_binds") as usize;
+            let binds = (0..count)
+                .map(|_| PatchBind {
+                    slot: Slot(small(tape)),
+                    record: RecordId(bytes32(tape)),
+                    sig_hash: FnSigHash(bytes32(tape)),
+                })
+                .collect();
+            Owned::PatchSlot { txn: number(tape), binds, together: tape.coin("together") }
+        }
+        9 => {
+            let bytes: Vec<u8> =
+                (0..tape.below(40, "blob")).map(|_| tape.below(256, "byte") as u8).collect();
+            Owned::UpdateBlob { asset_id: number(tape), bytes }
         }
         _ => {
             let why = match tape.below(5, "failure") {
@@ -210,7 +249,7 @@ const NEED: [u8; 46] = [
     0, 0, 0, 42, // the frame's length
     0xa3, // a map of 3
     0x62, b'i', b'd', 0x01, //
-    0x63, b'r', b'u', b'n', 0x06, // the run schema
+    0x63, b'r', b'u', b'n', 0x07, // the run schema
     0x64, b'b', b'o', b'd', b'y', //
     0xa1, 0x64, b'N', b'e', b'e', b'd', //
     0xa2, //
@@ -223,7 +262,7 @@ const NEED: [u8; 46] = [
 /// Expected: passes with no output.
 #[test]
 fn a_need_by_slot_is_these_bytes() {
-    assert_eq!(RUN_SCHEMA, 6, "a schema step changes the pinned bytes: update NEED");
+    assert_eq!(RUN_SCHEMA, 7, "a schema step changes the pinned bytes: update NEED");
     let need = Up::Need { need: Needed::Slot(Slot(3)), thread: Thread(7) };
     assert_eq!(encoded(&Message::Up(need), 1), NEED);
     assert_eq!(deterministic(&NEED[4..]).map_err(|it| it.to_string()), Ok(()));

@@ -34,6 +34,7 @@ pub struct Launch<'a> {
     pub err: &'a Out,
     pub select: crate::run_package::Select<'a>,
     pub open: blaze_run::viewer::OpenExplore,
+    pub live: bool,
     pub grants: &'a [(&'a str, &'a str)],
     pub grants_specs: &'a [&'a str],
     pub raw_grants: &'a [&'a str],

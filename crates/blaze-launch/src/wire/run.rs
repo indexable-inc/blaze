@@ -26,7 +26,7 @@
 use super::cbor::{Reader, Writer};
 use super::{LONGEST_FRAME, List, Listed, RecordId, WireError, bytes, data, id, native, personality, thread_locals, tier, tier_name, variant};
 use crate::sink::Bytes;
-use crate::{Slot, Thread, Tier};
+use crate::{Slot, Thread, Tier, Txn};
 
 /// The version of the run wire's bodies. A reader of another refuses the message by name
 /// ([`WireError::RunSchema`]). 2: `Up::Fault` carries the code around the pc and the thread's
@@ -35,10 +35,16 @@ use crate::{Slot, Thread, Tier};
 /// record with this run's source-position values. 5: `Down::Hooks` toggles observe/span stubs
 /// dynamically on a live run and `Down::Promote` carries an optimized record's inlined callee
 /// read list for automatic hook-toggle deoptimization. 6: `Down::Bytes` carries a record's bytes
-/// inline, in parts, before the message that names it (wire/bytes.rs).
-pub const RUN_SCHEMA: u32 = 6;
+/// inline, in parts, before the message that names it (wire/bytes.rs). 7: `Down::SlotSig`,
+/// `Down::PatchSlot`, and `Down::UpdateBlob` add live atomic slot hot-patching and live blob
+/// updates (wire/hot_patch.rs).
+pub const RUN_SCHEMA: u32 = 7;
 
 pub use super::bytes::{BYTES_HELD_MOST, BYTES_PART_MOST, BYTES_RECORD_MOST};
+pub use super::hot_patch::{
+    FnSigHash, HOT_PATCH_SCHEMA, HotPatchRefuse, HotPatchUp, MAX_HOT_BLOB_BYTES, MAX_PATCH_BINDS,
+    PatchBind, SlotSig, is_hot_patch_frame,
+};
 
 /// What observe stub (or plain execution) [`Down::Hooks`] selects for a slot.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -191,9 +197,21 @@ pub enum Down<'a> {
     Promote { slot: Slot, record: RecordId, inlined: List<'a, Slot>, values: &'a [u8] },
     /// Bytes `at..at + part.len()` of record `record`, `total` bytes long (wire/bytes.rs): a
     /// record's parts come consecutively, in order, before the first message naming the record
-    /// (`Data`, `Publish`, `Positioned`, `Promote`), once a run. The program assembles them
+    /// (`Data`, `Publish`, `Positioned`, `Promote`, `PatchSlot`), once a run. The program assembles them
     /// under a bound and checks the whole against `record` before it places a byte.
     Bytes { record: RecordId, at: u64, total: u64, part: &'a [u8] },
+    /// Registers the initial [`FnSigHash`] for one or more declared slots so live [`Down::PatchSlot`]
+    /// transactions can verify ABI compatibility before modifying any slot word.
+    SlotSig { pairs: List<'a, SlotSig> },
+    /// Live transactional atomic slot-table hot-patch: validates every bind's [`FnSigHash`]
+    /// against the running slot first, installs fresh code pages (`Step::Copy -> Flush -> Register`),
+    /// swaps slot words atomically (through a commit gate when `together && binds.len() > 1`),
+    /// retreats any SOTA caller that inlined an edited callee, and replies with
+    /// [`HotPatchUp::HotPatchAck`] or [`HotPatchUp::HotPatchRefused`].
+    PatchSlot { txn: Txn, binds: List<'a, PatchBind>, together: bool },
+    /// Atomically publishes a live comptime table or GPU shader blob under `asset_id` into the
+    /// child's lock-free epoch-stamped blob slab, replying with [`HotPatchUp::BlobUpdated`].
+    UpdateBlob { asset_id: u64, bytes: &'a [u8] },
 }
 
 impl Listed<'_> for Declared {
@@ -379,6 +397,29 @@ impl<'a> Down<'a> {
                 inlined.write(to);
             }
             Down::Bytes { record, at, total, part } => bytes::write(to, record, at, total, part),
+            Down::SlotSig { pairs } => {
+                variant(to, "SlotSig", 1);
+                to.text("pairs");
+                pairs.write(to);
+            }
+            Down::PatchSlot { txn, binds, together } => {
+                // Canonical key order: "txn" (3) < "binds" (5) < "together" (8).
+                variant(to, "PatchSlot", 3);
+                to.text("txn");
+                to.uint(txn.0);
+                to.text("binds");
+                binds.write(to);
+                to.text("together");
+                to.bool(together);
+            }
+            Down::UpdateBlob { asset_id, bytes } => {
+                // Canonical key order: "bytes" (5) < "asset_id" (8).
+                variant(to, "UpdateBlob", 2);
+                to.text("bytes");
+                to.bytes(bytes);
+                to.text("asset_id");
+                to.uint(asset_id);
+            }
             Down::Failed { need, why } => {
                 variant(to, "Failed", 2);
                 to.text("why");
@@ -454,6 +495,36 @@ impl<'a> Down<'a> {
             bytes::NAME => {
                 let (record, at, total, part) = bytes::read(&mut from)?;
                 Down::Bytes { record, at, total, part }
+            }
+            "SlotSig" => {
+                from.map(1, "SlotSig, a map of 1")?;
+                from.key("pairs")?;
+                Down::SlotSig { pairs: List::read(&mut from)? }
+            }
+            "PatchSlot" => {
+                from.map(3, "PatchSlot, a map of 3")?;
+                from.key("txn")?;
+                let txn = Txn(from.uint()?);
+                from.key("binds")?;
+                let binds = List::read(&mut from)?;
+                from.key("together")?;
+                let together = from.bool()?;
+                Down::PatchSlot { txn, binds, together }
+            }
+            "UpdateBlob" => {
+                from.map(2, "UpdateBlob, a map of 2")?;
+                from.key("bytes")?;
+                let opened = from.at();
+                let bytes = from.bytes()?;
+                if bytes.len() > MAX_HOT_BLOB_BYTES {
+                    return Err(WireError::Range {
+                        at: opened,
+                        what: "UpdateBlob payload exceeds MAX_HOT_BLOB_BYTES (8 MiB)",
+                    });
+                }
+                from.key("asset_id")?;
+                let asset_id = from.uint()?;
+                Down::UpdateBlob { asset_id, bytes }
             }
             "Failed" => {
                 from.map(2, "Failed, a map of 2")?;

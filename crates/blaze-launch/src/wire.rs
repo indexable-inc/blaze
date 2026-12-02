@@ -23,6 +23,7 @@ mod bytes;
 pub mod cbor;
 pub mod data;
 pub mod fault;
+pub mod hot_patch;
 mod native;
 mod personality;
 pub mod run;

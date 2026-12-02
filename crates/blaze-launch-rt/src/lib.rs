@@ -65,6 +65,7 @@ pub mod code_unwind;
 pub mod control;
 pub mod drive;
 pub mod fault;
+pub mod hot_blob;
 pub(crate) mod libc_interpose;
 pub mod native_lib;
 pub mod observe;

@@ -282,6 +282,8 @@ fn run_declaring(
             Act::Statics => mode.place_statics(&store, &mut memory),
             Act::ThreadLocals => mode.make_thread_locals(&mut memory),
             Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
+            Act::HotPatch => mode.apply_hot_patch(&store, &mut memory, Plant::None),
+            Act::UpdateBlob => mode.apply_update_blob(&mut memory),
             Act::Place { slot, record } => mode.place(slot, record, &store, &mut memory, Plant::None, &mut acts),
             Act::Wake { .. } => Ok(()),
             Act::Promote { .. } => panic!("this simulation publishes no optimized record"),

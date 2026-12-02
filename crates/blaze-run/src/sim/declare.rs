@@ -301,6 +301,9 @@ impl<'id> Sim<'id> {
             Down::ThreadLocals { .. } => {
                 return Err(Broke::Oracle(String::from("the parent sent `ThreadLocals`: this simulation's manifest has no thread-local")));
             }
+            Down::SlotSig { .. } | Down::PatchSlot { .. } | Down::UpdateBlob { .. } => {
+                return Err(Broke::Oracle(String::from("the parent sent a live hot-patch frame: this simulation does not hot-patch")));
+            }
         };
         drop(self.down.drain(..took));
         match got {

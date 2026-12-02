@@ -403,6 +403,55 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         }
     }
 
+    /// Retreats and invalidates every optimized caller that inlined `edited` so subsequent calls
+    /// route through `edited`'s slot word and execute its newly hot-patched body.
+    ///
+    /// Returns the number of optimized callers retreated.
+    pub fn invalidate_inliners<O: Items<ObserveWrite>>(
+        &mut self,
+        edited: Slot,
+        out: &mut O,
+    ) -> u32 {
+        if self.inlined.is_empty() {
+            return 0;
+        }
+        let mut retreated = 0u32;
+        let edited_idx = edited.0 as usize;
+        for caller_idx in 0..self.funcs.len() {
+            if caller_idx == edited_idx || !self.caller_inlined(caller_idx, edited) {
+                continue;
+            }
+            let caller = Slot(caller_idx as u32);
+            let fast = {
+                let func = &mut self.funcs[caller_idx];
+                func.optimized = None;
+                func.inlined_start = 0;
+                func.inlined_len = 0;
+                func.deopt_refs = 0;
+                func.fast
+            };
+            if let Some(fast_addr) = fast
+                && self.funcs[caller_idx].active != Some(fast_addr)
+            {
+                self.switch_active(caller, fast_addr, out);
+                retreated = retreated.saturating_add(1);
+            }
+        }
+        retreated
+    }
+
+    /// Temporarily routes `slot` through a transactional commit gate entry at `gate_entry`
+    /// (preserving any active observe stub by writing the body word first).
+    pub fn route_via_gate<O: Items<ObserveWrite>>(
+        &mut self,
+        slot: Slot,
+        gate_entry: Addr,
+        out: &mut O,
+    ) {
+        self.ensure_slots(slot.0.saturating_add(1));
+        self.switch_active(slot, gate_entry, out);
+    }
+
     /// Takes the stub out of each of `slots`: stores the plain body address back in the slot
     /// word, and re-promotes any deoptimized caller whose inlined callees are now all plain.
     /// A slot with no body, or already plain, is left alone.
@@ -441,5 +490,38 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod invalidate_tests {
+    use super::*;
+    use blaze_own::{Alloc, Vec};
+
+    #[test]
+    fn invalidate_inliners_retreats_only_callers_that_inlined_edited_callee() {
+        let alloc = Alloc::global();
+        let mut obs = Observe::new(4, alloc);
+        let mut writes: Vec<ObserveWrite, Alloc<'static>> = Vec::new_in(alloc);
+
+        // Publish fast bodies for callee (slot 1), caller_a (slot 2), caller_b (slot 3).
+        obs.publish(Slot(1), 0x1000, &mut writes);
+        obs.publish(Slot(2), 0x2000, &mut writes);
+        obs.publish(Slot(3), 0x3000, &mut writes);
+        // Promote caller_a (inlined callee 1) and caller_b (inlined nothing).
+        obs.publish_optimized(Slot(2), 0x2100, &[Slot(1)], &mut writes);
+        obs.publish_optimized(Slot(3), 0x3100, &[], &mut writes);
+        assert_eq!(obs.body(Slot(2)), Some(0x2100));
+        assert_eq!(obs.body(Slot(3)), Some(0x3100));
+
+        // Hot-patch callee 1 -> 0x1200 and invalidate inliners.
+        writes.clear();
+        obs.publish(Slot(1), 0x1200, &mut writes);
+        let retreated = obs.invalidate_inliners(Slot(1), &mut writes);
+        assert_eq!(retreated, 1);
+        assert_eq!(obs.body(Slot(1)), Some(0x1200));
+        assert_eq!(obs.body(Slot(2)), Some(0x2000), "caller_a must retreat to fast body");
+        assert_eq!(obs.optimized_body(Slot(2)), None, "stale SOTA body must be cleared");
+        assert_eq!(obs.body(Slot(3)), Some(0x3100), "unrelated caller_b stays on SOTA body");
     }
 }
