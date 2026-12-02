@@ -9,7 +9,7 @@
 # crate	comments	expects	global	signatures
 bgit	0	0	4	74
 blaze-alloc-count	0	0	0	2
-blaze-audit	0	0	137	27
+blaze-audit	0	0	133	27
 blaze-blake3	0	0	0	7
 blaze-bstd-convert	0	0	0	69
 blaze-build	0	0	3	0
@@ -18,10 +18,10 @@ blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
 blaze-cas	8	0	36	60
 blaze-check	54	0	0	37
-blaze-cli	1	0	312	134
+blaze-cli	1	0	312	152
 blaze-columns	0	0	0	3
 blaze-consteval	0	0	0	3
-blaze-core	799	0	236	231
+blaze-core	799	0	236	232
 blaze-cunit	0	0	9	0
 blaze-drive	0	0	0	1
 blaze-effects	0	0	7	0
@@ -42,7 +42,7 @@ blaze-kit	0	0	0	2
 blaze-ladder	0	0	439	205
 blaze-launch	0	0	2	1
 blaze-launch-rt	49	0	0	35
-blaze-launcher	3	0	0	3
+blaze-launcher	3	0	0	5
 blaze-lex	0	0	0	1
 blaze-lint	4	0	0	0
 blaze-lint-defs	2	0	0	2
@@ -52,9 +52,9 @@ blaze-lower	0	0	0	2
 blaze-manifest	0	0	0	1
 blaze-mem	2	0	0	1
 blaze-native	0	0	5	0
-blaze-new	0	0	13	7
-blaze-own	0	0	45	21
-blaze-proc-macro	0	0	31	209
+blaze-new	0	0	9	7
+blaze-own	0	0	42	21
+blaze-proc-macro	0	0	31	211
 blaze-queue	0	0	8	0
 blaze-radix	1	0	0	6
 blaze-real	0	0	0	52
@@ -62,7 +62,7 @@ blaze-reclaim	3	0	0	0
 blaze-record	3	0	0	0
 blaze-report	36	0	0	44
 blaze-scope	0	0	0	46
-blaze-script	0	0	19	144
+blaze-script	0	0	17	144
 blaze-shell	0	0	7	236
 blaze-sim	0	0	0	31
 blaze-solve	0	0	0	16

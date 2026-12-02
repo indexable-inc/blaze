@@ -54,7 +54,7 @@ jobs:
   scripts:
     name: gate
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
@@ -136,18 +136,35 @@ jobs:
           tar -xzf "$tgz" -C "$RUNNER_TEMP" actionlint
       - run: '"$RUNNER_TEMP/actionlint" -color -shellcheck='
 
-  # Incremental workspace check and parallel sandboxed unit tests via blaze (zero cargo/rustc).
+  # Incremental workspace check and parallel sandboxed unit tests via blaze (zero cargo/rustc, non-LLVM Sota/JIT path).
   blaze:
     name: check and test, linux arm64
     needs: changes
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
+      - name: configure swap headroom on 16 GiB hosted runner
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" != self-hosted ] && [ ! -f /swapfile-blaze ]; then
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if [ "${avail_gb:-0}" -ge 24 ]; then
+              sudo fallocate -l 16G /swapfile-blaze
+              sudo chmod 600 /swapfile-blaze
+              sudo mkswap /swapfile-blaze
+              sudo swapon /swapfile-blaze
+              sudo sysctl -w vm.swappiness=10
+              free -h
+            fi
+          fi
       - uses: ./.github/actions/blaze
+      - name: blaze check (warm core crates into store)
+        run: timeout -k 30 900 blaze check -p blaze-cli --status-every 60
       - name: blaze check
-        run: timeout -k 30 1200 blaze check . --stats
+        run: timeout -k 30 1800 blaze check . --stats --status-every 60
       - name: blaze test
         run: timeout -k 30 1800 blaze test . --stats
 

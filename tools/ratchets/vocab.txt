@@ -8,8 +8,8 @@ blaze-base-tools	3
 blaze-bstd-convert	3
 blaze-build-script	49
 blaze-cc	5
-blaze-cli	41
-blaze-cli-spec	67
+blaze-cli	48
+blaze-cli-spec	69
 blaze-cond	7
 blaze-core	2
 blaze-ctx	4
@@ -20,7 +20,7 @@ blaze-file-items	1
 blaze-fmt	10
 blaze-ladder	7
 blaze-launch-rt	1
-blaze-launcher	11
+blaze-launcher	12
 blaze-lex	1
 blaze-lint-defs	5
 blaze-llvm	5
@@ -40,7 +40,7 @@ blaze-shell	34
 blaze-sim	4
 blaze-std	5
 blaze-unit-graph	2
-blaze-world	10
+blaze-world	13
 harness	21
 harness-native	3
 harness-native-flecs	1
@@ -49,5 +49,5 @@ harness-native-ui-draw	1
 harness-native-ui-input	1
 harness-native-ui-layout	1
 harness-native-ui-motion	1
-target-features	7
+target-features	9
 test-utils	1

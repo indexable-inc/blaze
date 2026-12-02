@@ -1,6 +1,6 @@
 ---
 name: testing
-description: "How blaze tests its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; property tests and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause. What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
+description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
 ---
 
 # Testing blaze
@@ -92,22 +92,18 @@ See [docs/plan.md#11-proof-by-check-not-by-review](../../../docs/plan.md#11-proo
 
 ## verified-compiler (rule 57)
 
-blaze is to be a compiler whose correctness is proved, not only tested. The order that works in
-practice: (1) one specification of what MIR does, written in Lean as an executable semantics (an
-interpreter over a deep embedding of MIR), held to the tree by running it against blaze's MIR
-evaluator and blaze-built code on generated programs; it is the one meaning every proof refers to
-(`one-concept-one-home`); (2) user code is proved against it: the functional models blaze emits are
-derived from, and proved or checked equal to, the semantics of the body they model, so a proof is
-about what blaze compiles and not a hand-written copy; (3) each MIR transformation is correct
-against it: a small pass by a Lean theorem that its output refines its input, a large one by
-translation validation (a checker, itself proved sound, that accepts each run's before and after),
-run in the gate on real crates; (4) then lowering to LIR and to machine code against machine models,
-the front end's rules, and the driver's state machines by refinement from their reference models
-(`invariants-are-stated`). Nothing counts as proved until Lean has checked it in the gate with only
-its allowed axioms and no `sorry`; `docs/plan/invariants.md` gives each claim its level, and
-docs/plan/design/formal-verification.md lists the trusted base (the Lean kernel, the semantics'
-agreement with hardware, each unverified pass) and shrinks it. A change to MIR's meaning changes the
-Lean semantics in the same pull request.
+Blaze uses a strict 3-tier formal verification strategy — never hand-mirroring large Rust compiler
+passes in Lean (model drift!). (1) **Tier 1 (99% of code):** zero-cost type-system proofs in Blaze
+Rust (`Soa`, `region`, `using`, Views, `&out`, `Pod`, `GhostCell`, `#[blaze::immovable]`, `Neon`,
+`Gpu`) — zero manual proofs required. (2) **Tier 2 (~1% tricky invariants):** in-language
+`requires`/`ensures` contracts checked by `crates/blaze-verify` (inductive prover feeding LIR
+`Op::Assume` for zero-cost bounds/disjointness elision). (3) **Tier 3 (~0.01% security/compiler
+crown jewels — Lean 4):** use Lean 4 ONLY for tiny zero-TCB checkers
+(`lean/BlazeAarch64/BinaryVerifier.lean` guarding `MAP_JIT`) and single-source Lean -> Rust
+generated tables (encoder bitmasks, rewrite axioms), backed by `blaze-sim` differential fuzzing
+across the full Rust compiler. Nothing counts as proved until Lean has checked it in the gate with
+only its allowed axioms and no `sorry`; `docs/plan/invariants.md` gives each claim its level, and
+`docs/plan/design/formal-verification.md` tracks the shrinking TCB.
 
 See [docs/plan/design/formal-verification.md](../../../docs/plan/design/formal-verification.md).
 
@@ -117,10 +113,18 @@ Merged into rule 43, `dst-not-review` (`testing` skill).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
-This skill is the one home for how blaze tests its own code. Other skills and docs point here:
-`build-and-test` says how tests are run (`blaze test`, the central loop, the main agent runs it),
-`debugging` says how a cause is found from the profile, and `runtime-code` holds `sans-io-cores`,
-which is this skill's precondition.
+This skill is the one home for how blaze tests and formally verifies its own code. Other skills and
+docs point here: `build-and-test` says how tests are run (`blaze test`, the central loop, the main
+agent runs it), `debugging` says how a cause is found from the profile, and `runtime-code` holds
+`sans-io-cores`, which is this skill's precondition.
+
+## 3-Tier Formal Verification Strategy
+
+| Tier | Share | Mechanism | Scope & Rule |
+|---|---|---|---|
+| **Tier 1** | ~99% | Blaze Rust type-system proofs (`Soa`, `region`, `using`, Views, `&out`, `Pod`, `GhostCell`, `#[blaze::immovable]`, `Neon`, `Gpu`) | Default for all code; zero manual proofs required. |
+| **Tier 2** | ~1% | In-language `requires`/`ensures` + `crates/blaze-verify` | Inductive prover for tricky invariants, feeding LIR `Op::Assume`. |
+| **Tier 3** | ~0.01% | Lean 4 + `blaze-sim` differential fuzzing | **Never hand-mirror large Rust compiler passes in Lean (model drift!).** Use Lean 4 ONLY for tiny zero-TCB checkers (`lean/BlazeAarch64/BinaryVerifier.lean` guarding `MAP_JIT`) and single-source Lean -> Rust generated tables (encoder bitmasks, rewrite axioms), backed by `blaze-sim` differential fuzzing across the full Rust compiler. |
 
 ## Which test, and how many
 

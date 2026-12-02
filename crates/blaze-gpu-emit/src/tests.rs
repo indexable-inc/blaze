@@ -33,9 +33,12 @@ use blaze_own::{
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
-    EmitError, MslOpts, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvOpts, SpirvValidationError, Stmt,
-    StmtId, StructurizeError, StructurizePlant, StructuredCfg, WgslOpts, emit_msl, emit_spirv,
-    emit_wgsl, structurize, structurize_planted, validate_spirv,
+    BufferSpec, EmitError, GpuSafetyError, GpuSafetyPolicy, MslOpts, SPIRV_MAGIC,
+    SPIRV_VERSION_1_6, SafetyPlant, SpirvOpts, SpirvValidationError, Stmt, StmtId,
+    StructurizeError, StructurizePlant, StructuredCfg, Uniformity, UnsafeUncheckedGpuOptOut,
+    WgslOpts, emit_msl, emit_msl_safe, emit_msl_unchecked_opt_out, emit_spirv, emit_spirv_safe,
+    emit_wgsl, emit_wgsl_safe, structurize, structurize_planted, validate_spirv,
+    verify_and_harden_gpu_kernel, verify_and_harden_gpu_kernel_planted, verify_uniformity,
 };
 
 // =================================================================================================
@@ -779,8 +782,10 @@ fn emit_vertex_shader_to_msl_spirv_and_wgsl_zero_leaks() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe vertex shader");
 
-        let msl = emit_msl(verified, MslOpts::new("vs_main"), &alloc).expect("emit vertex MSL");
+        let msl = emit_msl(&safe, MslOpts::new("vs_main"), &alloc).expect("emit vertex MSL");
         assert!(msl.as_str().contains("vertex _bz_vs_out vs_main("), "{}", msl.as_str());
         assert!(msl.as_str().contains("[[vertex_id]]"), "{}", msl.as_str());
         assert!(msl.as_str().contains("[[instance_id]]"), "{}", msl.as_str());
@@ -788,7 +793,7 @@ fn emit_vertex_shader_to_msl_spirv_and_wgsl_zero_leaks() {
         maybe_metal_syntax_check(msl.as_str(), "vertex_shader");
         msl.free(&alloc);
 
-        let spv = emit_spirv(verified, SpirvOpts::new("vs_main"), &alloc).expect("emit vertex SPIR-V");
+        let spv = emit_spirv(&safe, SpirvOpts::new("vs_main"), &alloc).expect("emit vertex SPIR-V");
         assert_eq!(spv.as_words()[0], SPIRV_MAGIC);
         assert_eq!(spv.as_words()[1], SPIRV_VERSION_1_6);
         let stats = validate_spirv(spv.as_words(), &alloc).expect("vertex SPIR-V validates");
@@ -796,11 +801,12 @@ fn emit_vertex_shader_to_msl_spirv_and_wgsl_zero_leaks() {
         assert!(stats.block_count >= 1);
         spv.free(&alloc);
 
-        let wgsl = emit_wgsl(verified, WgslOpts::new("vs_main"), &alloc).expect("emit vertex WGSL");
+        let wgsl = emit_wgsl(&safe, WgslOpts::new("vs_main"), &alloc).expect("emit vertex WGSL");
         assert!(wgsl.as_str().contains("@vertex"), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("@builtin(vertex_index)"), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("@builtin(position)"), "{}", wgsl.as_str());
         wgsl.free(&alloc);
+        safe.free(&alloc);
     });
     counting.assert_empty();
 }
@@ -857,8 +863,10 @@ fn emit_fragment_shader_deriv_tex_discard_to_msl_spirv_and_wgsl_zero_leaks() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe fragment shader");
 
-        let msl = emit_msl(verified, MslOpts::new("fs_main"), &alloc).expect("emit fragment MSL");
+        let msl = emit_msl(&safe, MslOpts::new("fs_main"), &alloc).expect("emit fragment MSL");
         assert!(msl.as_str().contains("fragment float4 fs_main("), "{}", msl.as_str());
         assert!(msl.as_str().contains("dfdx("), "{}", msl.as_str());
         assert!(msl.as_str().contains("dfdy("), "{}", msl.as_str());
@@ -868,12 +876,12 @@ fn emit_fragment_shader_deriv_tex_discard_to_msl_spirv_and_wgsl_zero_leaks() {
         maybe_metal_syntax_check(msl.as_str(), "fragment_shader");
         msl.free(&alloc);
 
-        let spv = emit_spirv(verified, SpirvOpts::new("fs_main"), &alloc).expect("emit fragment SPIR-V");
+        let spv = emit_spirv(&safe, SpirvOpts::new("fs_main"), &alloc).expect("emit fragment SPIR-V");
         let stats = validate_spirv(spv.as_words(), &alloc).expect("fragment SPIR-V validates");
         assert!(stats.selection_merges >= 1, "expected OpSelectionMerge in fragment SPIR-V");
         spv.free(&alloc);
 
-        let wgsl = emit_wgsl(verified, WgslOpts::new("fs_main"), &alloc).expect("emit fragment WGSL");
+        let wgsl = emit_wgsl(&safe, WgslOpts::new("fs_main"), &alloc).expect("emit fragment WGSL");
         assert!(wgsl.as_str().contains("@fragment"), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("dpdx("), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("dpdyFine("), "{}", wgsl.as_str());
@@ -881,6 +889,7 @@ fn emit_fragment_shader_deriv_tex_discard_to_msl_spirv_and_wgsl_zero_leaks() {
         assert!(wgsl.as_str().contains("textureSample("), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("discard;"), "{}", wgsl.as_str());
         wgsl.free(&alloc);
+        safe.free(&alloc);
     });
     counting.assert_empty();
 }
@@ -958,8 +967,13 @@ fn emit_compute_kernel_shared_barrier_subgroup_loop_to_msl_spirv_and_wgsl_zero_l
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe compute kernel");
+        assert_eq!(safe.cert().uniform_barriers, 1);
+        assert_eq!(safe.cert().statically_bounded_loops, 1);
+        assert_eq!(safe.cert().fuel_instrumented_loops, 0);
 
-        let msl = emit_msl(verified, MslOpts::new("cs_main"), &alloc).expect("emit compute MSL");
+        let msl = emit_msl(&safe, MslOpts::new("cs_main"), &alloc).expect("emit compute MSL");
         assert!(msl.as_str().contains("kernel void cs_main("), "{}", msl.as_str());
         assert!(msl.as_str().contains("device uchar*"), "{}", msl.as_str());
         assert!(msl.as_str().contains("constant uchar*"), "{}", msl.as_str());
@@ -969,16 +983,18 @@ fn emit_compute_kernel_shared_barrier_subgroup_loop_to_msl_spirv_and_wgsl_zero_l
         assert!(msl.as_str().contains("simd_shuffle("), "{}", msl.as_str());
         assert!(msl.as_str().contains("simd_sum("), "{}", msl.as_str());
         assert!(msl.as_str().contains("simd_is_first()"), "{}", msl.as_str());
+        // Statically bounded 0..4 loop MUST have zero fuel overhead!
+        assert!(!msl.as_str().contains("_bz_gpu_fuel"), "unexpected fuel in 0..4 loop:\n{}", msl.as_str());
         maybe_metal_syntax_check(msl.as_str(), "compute_kernel");
         msl.free(&alloc);
 
-        let spv = emit_spirv(verified, SpirvOpts::new("cs_main").with_workgroup_size(32, 1, 1), &alloc)
+        let spv = emit_spirv(&safe, SpirvOpts::new("cs_main").with_workgroup_size(32, 1, 1), &alloc)
             .expect("emit compute SPIR-V");
         let stats = validate_spirv(spv.as_words(), &alloc).expect("compute SPIR-V validates");
         assert!(stats.loop_merges >= 1, "expected OpLoopMerge in compute SPIR-V");
         spv.free(&alloc);
 
-        let wgsl = emit_wgsl(verified, WgslOpts::new("cs_main").with_workgroup_size(32, 1, 1), &alloc)
+        let wgsl = emit_wgsl(&safe, WgslOpts::new("cs_main").with_workgroup_size(32, 1, 1), &alloc)
             .expect("emit compute WGSL");
         assert!(wgsl.as_str().contains("@compute @workgroup_size(32, 1, 1)"), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("var<storage, read_write>"), "{}", wgsl.as_str());
@@ -986,7 +1002,9 @@ fn emit_compute_kernel_shared_barrier_subgroup_loop_to_msl_spirv_and_wgsl_zero_l
         assert!(wgsl.as_str().contains("var<workgroup> ss0:"), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("workgroupBarrier();"), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("subgroupAdd("), "{}", wgsl.as_str());
+        assert!(!wgsl.as_str().contains("_bz_gpu_fuel"), "unexpected fuel in 0..4 WGSL loop:\n{}", wgsl.as_str());
         wgsl.free(&alloc);
+        safe.free(&alloc);
     });
     counting.assert_empty();
 }
@@ -1019,24 +1037,27 @@ fn emit_ray_query_kernel_to_msl_and_spirv_and_wgsl_refusal_zero_leaks() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify safe ray-query kernel");
 
-        let msl = emit_msl(verified, MslOpts::new("rq_main"), &alloc).expect("emit ray-query MSL");
+        let msl = emit_msl(&safe, MslOpts::new("rq_main"), &alloc).expect("emit ray-query MSL");
         assert!(msl.as_str().contains("#include <metal_raytracing>"), "{}", msl.as_str());
         assert!(msl.as_str().contains("intersector<triangle_data, instancing>"), "{}", msl.as_str());
         assert!(msl.as_str().contains("instance_acceleration_structure"), "{}", msl.as_str());
         maybe_metal_syntax_check(msl.as_str(), "ray_query_kernel");
         msl.free(&alloc);
 
-        let spv = emit_spirv(verified, SpirvOpts::new("rq_main"), &alloc).expect("emit ray-query SPIR-V");
+        let spv = emit_spirv(&safe, SpirvOpts::new("rq_main"), &alloc).expect("emit ray-query SPIR-V");
         let _stats = validate_spirv(spv.as_words(), &alloc).expect("ray-query SPIR-V validates");
         spv.free(&alloc);
 
         // WGSL has no standard ray query: MUST refuse loudly with typed error (Rule 3).
-        let wgsl_err = emit_wgsl(verified, WgslOpts::new("rq_main"), &alloc);
+        let wgsl_err = emit_wgsl(&safe, WgslOpts::new("rq_main"), &alloc);
         assert!(matches!(wgsl_err, Err(EmitError::UnsupportedOp { op: Op::RayQuery, .. })));
         if let Ok(s) = wgsl_err {
             s.free(&alloc);
         }
+        safe.free(&alloc);
     });
     counting.assert_empty();
 }
@@ -1167,22 +1188,802 @@ fn zero_stored_allocator_layout_and_multilevel_structured_emission() {
     let counting = Counting::new(TestHeap);
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("verify multilevel device fn");
+        assert_eq!(safe.cert().fuel_instrumented_loops, 1);
 
-        let msl = emit_msl(verified, MslOpts::new("helper_loop"), &alloc).expect("emit multilevel MSL");
+        let msl = emit_msl(&safe, MslOpts::new("helper_loop"), &alloc).expect("emit multilevel MSL");
         assert!(msl.as_str().contains("static inline int helper_loop("), "{}", msl.as_str());
         assert!(msl.as_str().contains("_bz_br"), "expected multilevel break dispatch in MSL:\n{}", msl.as_str());
+        assert!(msl.as_str().contains("_bz_gpu_fuel"), "expected dynamic loop fuel in MSL:\n{}", msl.as_str());
         maybe_metal_syntax_check(msl.as_str(), "multilevel_device_fn");
         msl.free(&alloc);
 
-        let spv = emit_spirv(verified, SpirvOpts::new("helper_loop"), &alloc).expect("emit multilevel SPIR-V");
+        let spv = emit_spirv(&safe, SpirvOpts::new("helper_loop"), &alloc).expect("emit multilevel SPIR-V");
         let stats = validate_spirv(spv.as_words(), &alloc).expect("multilevel SPIR-V validates");
         assert!(stats.loop_merges >= 1 && stats.selection_merges >= 1);
         spv.free(&alloc);
 
-        let wgsl = emit_wgsl(verified, WgslOpts::new("helper_loop"), &alloc).expect("emit multilevel WGSL");
+        let wgsl = emit_wgsl(&safe, WgslOpts::new("helper_loop"), &alloc).expect("emit multilevel WGSL");
         assert!(wgsl.as_str().contains("fn helper_loop("), "{}", wgsl.as_str());
         assert!(wgsl.as_str().contains("_bz_br"), "expected multilevel break dispatch in WGSL:\n{}", wgsl.as_str());
+        assert!(wgsl.as_str().contains("_bz_gpu_fuel"), "expected dynamic loop fuel in WGSL:\n{}", wgsl.as_str());
         wgsl.free(&alloc);
+        safe.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+// =================================================================================================
+// 4. Safe GPU Compiler Passes Tests (`uniformity`, `bounds`, `gpu_fuel`, `safe_kernel` + controls)
+// =================================================================================================
+
+#[test]
+fn safe_gpu_uniformity_rejects_divergent_barriers_mutable_loads_and_convergent_calls() {
+    // Case A: Divergent `workgroup_barrier()` inside `if local_id.x % 2 == 0` -> REJECTED!
+    // Built via `parse_in` so we test `verify_uniformity` directly without `verify_in` short-circuiting.
+    let divergent_lid_lir = r#"
+func ptr64 sig s0 attrs [nounwind] features ""
+sig s0 = gpu_kernel () -> ()
+block0 normal:
+  v0 = gpu_builtin i32 1
+  v1 = iconst i32 1
+  v2 = and i32 v0, v1
+  v3 = iconst i32 0
+  v4 = icmp i1 eq, v2, v3
+  br v4, block1(), block2()
+block1 normal:
+  gpu_barrier.acq_rel 5
+  jump block2()
+block2 normal:
+  return ()
+"#;
+    let parsed = blaze_lir::parse::parse_in(divergent_lid_lir, TestHeap)
+        .expect("parse divergent local_id barrier LIR");
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_uniformity(parsed.view(), GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(1),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on `if local_id.x % 2 == 0`, got {err:?}"
+        );
+        if let Ok(r) = err {
+            r.free(&alloc);
+        }
+    });
+    counting.assert_empty();
+
+    // Case A2: Divergent loop (`for i in 0..local_id.x { workgroup_barrier(); }`) -> REJECTED!
+    let divergent_loop_lir = r#"
+func ptr64 sig s0 attrs [nounwind] features ""
+sig s0 = gpu_kernel () -> ()
+block0 normal:
+  v0 = gpu_builtin i32 1
+  v1 = iconst i32 0
+  v2 = iconst i32 1
+  jump block1(v1)
+block1 normal:
+  v4 = param i32
+  v5 = icmp i1 slt, v4, v0
+  br v5, block2(), block3()
+block2 normal:
+  gpu_barrier.acq_rel 5
+  v8 = add i32 v4, v2
+  jump block1(v8)
+block3 normal:
+  return ()
+"#;
+    let parsed_loop = blaze_lir::parse::parse_in(divergent_loop_lir, TestHeap)
+        .expect("parse divergent loop barrier LIR");
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_uniformity(parsed_loop.view(), GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(2),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier in divergent-bound loop, got {err:?}"
+        );
+        if let Ok(r) = err {
+            r.free(&alloc);
+        }
+    });
+    counting.assert_empty();
+
+    // Case B (Soundness Gap #2 closed): `workgroup_barrier()` guarded by a MUTABLE global storage load!
+    // `blaze_lir::verify_in` accepts this, but `verify_and_harden_gpu_kernel` MUST REJECT it!
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+    b.set_signature(sig);
+    let b0 = b.create_block(BlockKind::Normal);
+    let b1 = b.create_block(BlockKind::Normal);
+    let b2 = b.create_block(BlockKind::Normal);
+    b.begin(b0);
+    let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let flag = b.load(Ty::I32, Flags::NONE, buf, 0, MemAttrs::default());
+    let zero = b.iconst(Ty::I32, 0);
+    let cond = b.icmp(IntCond::Ne, flag, zero);
+    b.br(Flags::NONE, cond, (b1, &[]), (b2, &[]));
+    b.begin(b1);
+    b.gpu_barrier(
+        Flags::NONE.with_ordering(Ordering::AcqRel),
+        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    );
+    b.jump((b2, &[]));
+    b.begin(b2);
+    b.ret(&[]);
+    let mut_load_func = b.finish().expect("build mutable-load barrier kernel");
+    let mut_load_verified = verify_in(mut_load_func.view(), TestHeap)
+        .expect("blaze_lir::verify_in accepts mutable load (soundness gap our pass closes)");
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_and_harden_gpu_kernel(mut_load_verified, GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(1),
+                    op: Op::GpuBarrier,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on mutable-storage-load branch, got {err:?}"
+        );
+        if let Ok(k) = err {
+            k.free(&alloc);
+        }
+
+        // Planted-bug control: `SkipMutableLoadTaint` lets the bug slip through (Rule 43)!
+        let planted_ok = verify_and_harden_gpu_kernel_planted(
+            mut_load_verified,
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipMutableLoadTaint),
+            &alloc,
+        )
+        .expect("planted SkipMutableLoadTaint must miss mutable-load divergence");
+        planted_ok.free(&alloc);
+
+        // Planted-bug control: `SkipUniformityCheck` lets the bug slip through!
+        let planted_skip = verify_and_harden_gpu_kernel_planted(
+            mut_load_verified,
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipUniformityCheck),
+            &alloc,
+        )
+        .expect("planted SkipUniformityCheck must miss divergent barrier");
+        planted_skip.free(&alloc);
+    });
+    counting.assert_empty();
+
+    // Case C (Soundness Gap #1 closed): `Op::Call` to convergent helper under `if local_id.x % 2 == 0`!
+    // `blaze_lir::verify_in` accepts this, but `verify_and_harden_gpu_kernel` MUST REJECT it!
+    let mut bc = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let ksig = bc.sig(Conv::GpuKernel, Variadic::No, &[], &[]);
+    let hsig = bc.sig(Conv::GpuDevice, Variadic::No, &[], &[]);
+    let helper_ref = bc.reference(blaze_lir::func::RefKind::Func, 0);
+    bc.set_signature(ksig);
+    bc.set_attrs(FnAttrs(FnAttrs::NOUNWIND | FnAttrs::GPU_CONVERGENT));
+    let c0 = bc.create_block(BlockKind::Normal);
+    let c1 = bc.create_block(BlockKind::Normal);
+    let c2 = bc.create_block(BlockKind::Normal);
+    bc.begin(c0);
+    let lid = bc.gpu_builtin(Ty::I32, GpuBuiltinKind::LocalId);
+    let one = bc.iconst(Ty::I32, 1);
+    let bit = bc.binary(Op::And, Flags::NONE, lid, one);
+    let z = bc.iconst(Ty::I32, 0);
+    let is_even = bc.icmp(IntCond::Eq, bit, z);
+    bc.br(Flags::NONE, is_even, (c1, &[]), (c2, &[]));
+    bc.begin(c1);
+    let _ = bc.call(Flags::NONE, helper_ref, hsig, &[]);
+    bc.jump((c2, &[]));
+    bc.begin(c2);
+    bc.ret(&[]);
+    let call_func = bc.finish().expect("build convergent-call kernel");
+    let call_verified = verify_in(call_func.view(), TestHeap)
+        .expect("blaze_lir::verify_in accepts divergent Op::Call (soundness gap our pass closes)");
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let err = verify_and_harden_gpu_kernel(call_verified, GpuSafetyPolicy::DEFAULT, &alloc);
+        assert!(
+            matches!(
+                err,
+                Err(GpuSafetyError::DivergentBarrier {
+                    block: Block(1),
+                    op: Op::Call,
+                    required: Uniformity::Uniform,
+                    actual: Uniformity::Varying,
+                    ..
+                })
+            ),
+            "expected DivergentBarrier on divergent convergent Op::Call, got {err:?}"
+        );
+        if let Ok(k) = err {
+            k.free(&alloc);
+        }
+
+        // Planted-bug control: `SkipConvergentCallCheck` lets it slip through!
+        let planted = verify_and_harden_gpu_kernel_planted(
+            call_verified,
+            GpuSafetyPolicy::DEFAULT,
+            Plant(SafetyPlant::SkipConvergentCallCheck),
+            &alloc,
+        )
+        .expect("planted SkipConvergentCallCheck must miss divergent Op::Call");
+        planted.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn safe_gpu_uniform_barrier_in_uniform_if_is_accepted_and_emits_clean_msl_wgsl_spirv() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(
+        Conv::GpuKernel,
+        Variadic::No,
+        &[Param::of(Ty::I32), Param::of(Ty::ptr_in(AddrSpace::Global))],
+        &[],
+    );
+    b.set_signature(sig);
+    let shared_slot = b.slot(64, 4, SlotKind::WorkgroupShared);
+
+    let b0 = b.create_block(BlockKind::Normal);
+    let b_then = b.create_block(BlockKind::Normal);
+    let b_merge = b.create_block(BlockKind::Normal);
+
+    b.begin(b0);
+    let uniform_flag = b.param(Ty::I32);
+    let out_buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let p_shared = b.slot_addr_in(shared_slot, AddrSpace::Shared);
+    let zero = b.iconst(Ty::I32, 0);
+    let cond = b.icmp(IntCond::Ne, uniform_flag, zero);
+    b.br(Flags::NONE, cond, (b_then, &[]), (b_merge, &[]));
+
+    b.begin(b_then);
+    b.store(Flags::NONE, uniform_flag, p_shared, 0, MemAttrs::default());
+    b.gpu_barrier(
+        Flags::NONE.with_ordering(Ordering::AcqRel),
+        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED,
+    );
+    b.jump((b_merge, &[]));
+
+    b.begin(b_merge);
+    let loaded = b.load(Ty::I32, Flags::NONE, p_shared, 0, MemAttrs::default());
+    b.store(Flags::NONE, loaded, out_buf, 0, MemAttrs::default());
+    b.ret(&[]);
+
+    let func = b.finish().expect("build uniform barrier kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify uniform barrier kernel");
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let safe1 = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("uniform barrier in uniform if must be ACCEPTED");
+        let safe2 = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+            .expect("second verification must be deterministic");
+        assert_eq!(safe1.cert(), safe2.cert(), "GpuSafetyCert must be deterministic!");
+        assert_eq!(safe1.cert().uniform_barriers, 1);
+
+        let msl = emit_msl_safe(&safe1, MslOpts::new("uniform_bar"), &alloc).expect("emit safe MSL");
+        assert!(msl.as_str().contains("threadgroup_barrier("), "{}", msl.as_str());
+        maybe_metal_syntax_check(msl.as_str(), "uniform_barrier_in_uniform_if");
+        msl.free(&alloc);
+
+        let wgsl = emit_wgsl_safe(&safe1, WgslOpts::new("uniform_bar"), &alloc).expect("emit safe WGSL");
+        assert!(wgsl.as_str().contains("workgroupBarrier();"), "{}", wgsl.as_str());
+        wgsl.free(&alloc);
+
+        let spv = emit_spirv_safe(&safe1, SpirvOpts::new("uniform_bar"), &alloc).expect("emit safe SPIR-V");
+        let _stats = validate_spirv(spv.as_words(), &alloc).expect("safe SPIR-V validates");
+        spv.free(&alloc);
+
+        safe1.free(&alloc);
+        safe2.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn safe_gpu_bounds_rejects_raw_pointers_non_pod_elements_and_static_oob() {
+    let counting = Counting::new(TestHeap);
+
+    // 1. Raw generic pointer parameter -> REJECTED (`RawPointerInSafeKernel`).
+    {
+        let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let raw_ptr = b.param(Ty::PTR);
+        let _v = b.load(Ty::I32, Flags::NONE, raw_ptr, 0, MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish().expect("build raw-ptr kernel");
+        let verified = verify_in(func.view(), TestHeap).expect("verify raw-ptr LIR");
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let res = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc);
+            assert!(
+                matches!(res, Err(GpuSafetyError::RawPointerInSafeKernel { .. })),
+                "expected RawPointerInSafeKernel, got {res:?}"
+            );
+            if let Ok(k) = res {
+                k.free(&alloc);
+            }
+            // Planted-bug control: `SkipBoundsAndPodCheck` misses raw pointer!
+            let planted = verify_and_harden_gpu_kernel_planted(
+                verified,
+                GpuSafetyPolicy::DEFAULT,
+                Plant(SafetyPlant::SkipBoundsAndPodCheck),
+                &alloc,
+            )
+            .expect("planted SkipBoundsAndPodCheck must miss raw pointer");
+            planted.free(&alloc);
+        });
+    }
+
+    // 2. Non-Pod buffer element (`Load` of `Ty::PTR` from global buffer) -> REJECTED (`NonPodBufferElement`).
+    {
+        let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+        b.set_signature(sig);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let _ptr_val = b.load(Ty::ptr_in(AddrSpace::Global), Flags::NONE, buf, 0, MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish().expect("build non-pod ptr load kernel");
+        let verified = verify_in(func.view(), TestHeap).expect("verify non-pod LIR");
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let res = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc);
+            assert!(
+                matches!(res, Err(GpuSafetyError::NonPodBufferElement { .. })),
+                "expected NonPodBufferElement for pointer in buffer, got {res:?}"
+            );
+            if let Ok(k) = res {
+                k.free(&alloc);
+            }
+        });
+    }
+
+    // 3. Non-Pod `i1` bool element in global buffer -> REJECTED (`NonPodBufferElement`).
+    {
+        let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+        b.set_signature(sig);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let _bval = b.load(Ty::I1, Flags::NONE, buf, 0, MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish().expect("build non-pod i1 load kernel");
+        let verified = verify_in(func.view(), TestHeap).expect("verify non-pod i1 LIR");
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let res = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc);
+            assert!(
+                matches!(res, Err(GpuSafetyError::NonPodBufferElement { ty: Ty::I1, .. })),
+                "expected NonPodBufferElement for i1 in buffer, got {res:?}"
+            );
+            if let Ok(k) = res {
+                k.free(&alloc);
+            }
+        });
+    }
+
+    // 4. Static out-of-bounds access into a 16-byte slot -> REJECTED (`StaticOutOfBounds`).
+    {
+        let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let slot = b.slot(16, 4, SlotKind::WorkgroupShared);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let p = b.slot_addr_in(slot, AddrSpace::Shared);
+        let _oob = b.load(Ty::I32, Flags::NONE, p, 16, MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish().expect("build static oob kernel");
+        let verified = verify_in(func.view(), TestHeap).expect("verify static oob LIR");
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let res = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc);
+            assert!(
+                matches!(
+                    res,
+                    Err(GpuSafetyError::StaticOutOfBounds {
+                        offset_bytes: 16,
+                        access_bytes: 4,
+                        len_bytes: 16,
+                        ..
+                    })
+                ),
+                "expected StaticOutOfBounds, got {res:?}"
+            );
+            if let Ok(k) = res {
+                k.free(&alloc);
+            }
+        });
+    }
+
+    counting.assert_empty();
+}
+
+#[test]
+fn safe_gpu_bounds_dynamic_clamping_and_zero_overhead_static_proof_msl_wgsl_spirv() {
+    let counting = Counting::new(TestHeap);
+
+    // Part A: Dynamic buffer index (`buf[gid.x]`) -> emits branchless clamp in MSL, WGSL, and SPIR-V!
+    {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+        b.set_signature(sig);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let gid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId);
+        let four = b.iconst(Ty::I32, 4);
+        let byte_off = b.binary(Op::Mul, Flags::NONE, gid, four);
+        let ptr = b.ptr_add(Flags::NONE, buf, byte_off);
+        let cur = b.load(Ty::I32, Flags::NONE, ptr, 0, MemAttrs::default());
+        let one = b.iconst(Ty::I32, 1);
+        let next = b.binary(Op::Add, Flags::NONE, cur, one);
+        b.store(Flags::NONE, next, ptr, 0, MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish().expect("build dynamic index kernel");
+        let verified = verify_in(func.view(), TestHeap).expect("verify dynamic index kernel");
+
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let safe = verify_and_harden_gpu_kernel(verified, GpuSafetyPolicy::DEFAULT, &alloc)
+                .expect("verify dynamic index kernel");
+            assert_eq!(safe.cert().clamped_dynamic_accesses, 2);
+            assert_eq!(safe.cert().proven_in_bounds_accesses, 0);
+
+            let msl = emit_msl_safe(&safe, MslOpts::new("dyn_clamp"), &alloc).expect("emit clamped MSL");
+            assert!(msl.as_str().contains("constant uint& _bz_len_v0"), "{}", msl.as_str());
+            assert!(msl.as_str().contains("min(uint(v"), "{}", msl.as_str());
+            assert!(msl.as_str().contains("_bz_len_v0 - 4u"), "{}", msl.as_str());
+            maybe_metal_syntax_check(msl.as_str(), "dynamic_bounds_clamp");
+            msl.free(&alloc);
+
+            let wgsl = emit_wgsl_safe(&safe, WgslOpts::new("dyn_clamp"), &alloc).expect("emit clamped WGSL");
+            assert!(wgsl.as_str().contains("arrayLength(&v0)"), "{}", wgsl.as_str());
+            assert!(wgsl.as_str().contains("min("), "{}", wgsl.as_str());
+            assert!(wgsl.as_str().contains("max(_bz_len, 1u) - 1u"), "{}", wgsl.as_str());
+            wgsl.free(&alloc);
+
+            let spv = emit_spirv_safe(&safe, SpirvOpts::new("dyn_clamp"), &alloc).expect("emit clamped SPIR-V");
+            let stats = validate_spirv(spv.as_words(), &alloc).expect("clamped SPIR-V validates");
+            assert!(stats.selection_merges >= 2, "expected empty-buffer guards in SPIR-V");
+            spv.free(&alloc);
+
+            // Also verify explicit `UnsafeUncheckedGpuOptOut` still works when deliberately opted out.
+            let raw_msl = emit_msl_unchecked_opt_out(
+                verified,
+                MslOpts::new("dyn_raw"),
+                UnsafeUncheckedGpuOptOut::new("unit test comparing unchecked vs clamped output"),
+                &alloc,
+            )
+            .expect("opt-out unchecked MSL");
+            assert!(!raw_msl.as_str().contains("_bz_len_v0"), "{}", raw_msl.as_str());
+            raw_msl.free(&alloc);
+
+            safe.free(&alloc);
+        });
+    }
+
+    // Part B: Statically proved `for i in 0..16` indexing into `static_len_bytes: Some(64)` ->
+    // ZERO clamping overhead AND ZERO fuel overhead!
+    {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let hdr = b.create_block(BlockKind::Normal);
+        let body = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let zero = b.iconst(Ty::I32, 0);
+        let one = b.iconst(Ty::I32, 1);
+        let four = b.iconst(Ty::I32, 4);
+        let sixteen = b.iconst(Ty::I32, 16);
+        b.jump((hdr, &[zero]));
+
+        b.begin(hdr);
+        let i = b.param(Ty::I32);
+        let cond = b.icmp(IntCond::Slt, i, sixteen);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let byte_off = b.binary(Op::Mul, Flags::NONE, i, four);
+        let ptr = b.ptr_add(Flags::NONE, buf, byte_off);
+        b.store(Flags::NONE, i, ptr, 0, MemAttrs::default());
+        let i_next = b.binary(Op::Add, Flags::NONE, i, one);
+        b.jump((hdr, &[i_next]));
+
+        b.begin(exit);
+        b.ret(&[]);
+
+        let func = b.finish().expect("build static 0..16 kernel");
+        let verified = verify_in(func.view(), TestHeap).expect("verify static 0..16 kernel");
+        let specs = [BufferSpec { param_index: 0, static_len_bytes: Some(64) }];
+        let policy = GpuSafetyPolicy::DEFAULT.with_buffer_specs(&specs);
+
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let safe = verify_and_harden_gpu_kernel(verified, policy, &alloc)
+                .expect("verify static 0..16 kernel");
+            assert_eq!(safe.cert().statically_bounded_loops, 1);
+            assert_eq!(safe.cert().fuel_instrumented_loops, 0);
+            assert_eq!(safe.cert().proven_in_bounds_accesses, 1);
+            assert_eq!(safe.cert().clamped_static_accesses, 0);
+            assert_eq!(safe.cert().clamped_dynamic_accesses, 0);
+
+            let msl = emit_msl_safe(&safe, MslOpts::new("zero_overhead_loop"), &alloc).expect("emit MSL");
+            assert!(!msl.as_str().contains("min("), "expected ZERO clamp overhead:\n{}", msl.as_str());
+            assert!(!msl.as_str().contains("_bz_len_v0"), "expected ZERO runtime len param:\n{}", msl.as_str());
+            assert!(!msl.as_str().contains("_bz_gpu_fuel"), "expected ZERO fuel overhead:\n{}", msl.as_str());
+            maybe_metal_syntax_check(msl.as_str(), "zero_overhead_static_loop");
+            msl.free(&alloc);
+
+            let wgsl = emit_wgsl_safe(&safe, WgslOpts::new("zero_overhead_loop"), &alloc).expect("emit WGSL");
+            assert!(!wgsl.as_str().contains("min("), "expected ZERO clamp overhead in WGSL:\n{}", wgsl.as_str());
+            assert!(!wgsl.as_str().contains("arrayLength"), "expected ZERO arrayLength in WGSL:\n{}", wgsl.as_str());
+            assert!(!wgsl.as_str().contains("_bz_gpu_fuel"), "expected ZERO fuel overhead in WGSL:\n{}", wgsl.as_str());
+            wgsl.free(&alloc);
+
+            let spv = emit_spirv_safe(&safe, SpirvOpts::new("zero_overhead_loop"), &alloc).expect("emit SPIR-V");
+            let _stats = validate_spirv(spv.as_words(), &alloc).expect("zero-overhead SPIR-V validates");
+            spv.free(&alloc);
+
+            safe.free(&alloc);
+        });
+    }
+
+    counting.assert_empty();
+}
+
+#[test]
+fn safe_gpu_fuel_instruments_unbounded_while_true_and_planted_control() {
+    // Build an unbounded `while true` loop (`bb1 -> bb1`).
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let spin = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+
+    b.begin(entry);
+    let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let zero = b.iconst(Ty::I32, 0);
+    let one = b.iconst(Ty::I32, 1);
+    let t = b.iconst(Ty::I1, 1);
+    b.jump((spin, &[zero]));
+
+    b.begin(spin);
+    let acc = b.param(Ty::I32);
+    let acc2 = b.binary(Op::Add, Flags::NONE, acc, one);
+    b.br(Flags::NONE, t, (spin, &[acc2]), (exit, &[acc2]));
+
+    b.begin(exit);
+    let fin = b.param(Ty::I32);
+    b.store(Flags::NONE, fin, buf, 0, MemAttrs::default());
+    b.ret(&[]);
+
+    let func = b.finish().expect("build while-true kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify while-true kernel");
+    let policy = GpuSafetyPolicy::DEFAULT.with_dynamic_loop_fuel(4096);
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, policy, &alloc)
+            .expect("verify while-true kernel with fuel");
+        assert_eq!(safe.cert().statically_bounded_loops, 0);
+        assert_eq!(safe.cert().fuel_instrumented_loops, 1);
+
+        let msl = emit_msl_safe(&safe, MslOpts::new("bounded_spin"), &alloc).expect("emit fuel MSL");
+        assert!(msl.as_str().contains("uint _bz_gpu_fuel = 4096u;"), "{}", msl.as_str());
+        assert!(msl.as_str().contains("_bz_gpu_fuel -= 1u; if (_bz_gpu_fuel == 0u) { return; }"), "{}", msl.as_str());
+        maybe_metal_syntax_check(msl.as_str(), "fuel_instrumented_while_true");
+        msl.free(&alloc);
+
+        let wgsl = emit_wgsl_safe(&safe, WgslOpts::new("bounded_spin"), &alloc).expect("emit fuel WGSL");
+        assert!(wgsl.as_str().contains("var _bz_gpu_fuel: u32 = 4096u;"), "{}", wgsl.as_str());
+        assert!(wgsl.as_str().contains("_bz_gpu_fuel -= 1u; if (_bz_gpu_fuel == 0u) { return; }"), "{}", wgsl.as_str());
+        wgsl.free(&alloc);
+
+        let spv = emit_spirv_safe(&safe, SpirvOpts::new("bounded_spin"), &alloc).expect("emit fuel SPIR-V");
+        let stats = validate_spirv(spv.as_words(), &alloc).expect("fuel SPIR-V validates");
+        assert!(stats.loop_merges >= 1 && stats.selection_merges >= 1);
+        spv.free(&alloc);
+
+        // Planted-bug control: `SkipLoopFuelPass` leaves the `while true` loop UNMETERED (Rule 43)!
+        let planted = verify_and_harden_gpu_kernel_planted(
+            verified,
+            policy,
+            Plant(SafetyPlant::SkipLoopFuelPass),
+            &alloc,
+        )
+        .expect("planted SkipLoopFuelPass builds");
+        assert_eq!(planted.cert().fuel_instrumented_loops, 0);
+        let unmetered_msl = emit_msl_safe(&planted, MslOpts::new("unmetered_spin"), &alloc).expect("emit planted MSL");
+        assert!(
+            !unmetered_msl.as_str().contains("_bz_gpu_fuel"),
+            "planted SkipLoopFuelPass must omit fuel counter"
+        );
+        unmetered_msl.free(&alloc);
+        planted.free(&alloc);
+
+        // Policy with `dynamic_loop_fuel = 0` MUST refuse an unbounded loop loudly!
+        let zero_fuel_err = verify_and_harden_gpu_kernel(
+            verified,
+            GpuSafetyPolicy::DEFAULT.with_dynamic_loop_fuel(0),
+            &alloc,
+        );
+        assert!(matches!(zero_fuel_err, Err(GpuSafetyError::InvalidPolicy { .. })));
+        if let Ok(k) = zero_fuel_err {
+            k.free(&alloc);
+        }
+
+        safe.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn safe_gpu_ray_query_traversal_loop_is_always_fuel_metered_in_msl_and_spirv() {
+    // Ray-traversal loop (`while ray_query.proceed()` / counted loop with `Op::RayQuery`):
+    // Even with a small static loop counter (0..8), ANY loop containing `Op::RayQuery` MUST be
+    // fuel-metered so a degenerate BVH cannot hang RT cores!
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(
+        Conv::GpuKernel,
+        Variadic::No,
+        &[Param::of(Ty::TLAS), Param::of(Ty::ptr_in(AddrSpace::Global))],
+        &[],
+    );
+    b.set_signature(sig);
+
+    let entry = b.create_block(BlockKind::Normal);
+    let ray_loop = b.create_block(BlockKind::Normal);
+    let ray_body = b.create_block(BlockKind::Normal);
+    let exit = b.create_block(BlockKind::Normal);
+
+    b.begin(entry);
+    let tlas = b.param(Ty::TLAS);
+    let out_buf = b.param(Ty::ptr_in(AddrSpace::Global));
+    let gid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId);
+    let zero = b.iconst(Ty::I32, 0);
+    let one = b.iconst(Ty::I32, 1);
+    let eight = b.iconst(Ty::I32, 8);
+    let zf = b.fconst(Ty::F32, u128::from(0.0f32.to_bits()));
+    b.jump((ray_loop, &[zero, zf]));
+
+    b.begin(ray_loop);
+    let step = b.param(Ty::I32);
+    let best_t = b.param(Ty::F32);
+    let more = b.icmp(IntCond::Slt, step, eight);
+    b.br(Flags::NONE, more, (ray_body, &[]), (exit, &[best_t]));
+
+    b.begin(ray_body);
+    let hit = b.ray_query(Ty::I1, RayQueryKind::Occluded, &[tlas, gid]);
+    let dist = b.ray_query(Ty::F32, RayQueryKind::Trace, &[tlas, step]);
+    let next_t = b.select(Flags::NONE, hit, dist, best_t);
+    let next_step = b.binary(Op::Add, Flags::NONE, step, one);
+    b.jump((ray_loop, &[next_step, next_t]));
+
+    b.begin(exit);
+    let fin_t = b.param(Ty::F32);
+    b.store(Flags::NONE, fin_t, out_buf, 0, MemAttrs::default());
+    b.ret(&[]);
+
+    let func = b.finish().expect("build ray-traversal loop kernel");
+    let verified = verify_in(func.view(), TestHeap).expect("verify ray-traversal loop kernel");
+    let policy = GpuSafetyPolicy::DEFAULT.with_dynamic_loop_fuel(1024);
+
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let safe = verify_and_harden_gpu_kernel(verified, policy, &alloc)
+            .expect("ray-traversal loop kernel must be accepted and fuel-hardened");
+        assert_eq!(safe.cert().ray_query_loops, 1);
+        assert_eq!(safe.cert().fuel_instrumented_loops, 1);
+        assert_eq!(safe.cert().statically_bounded_loops, 0);
+
+        let msl = emit_msl_safe(&safe, MslOpts::new("rt_traverse"), &alloc).expect("emit RT MSL");
+        assert!(msl.as_str().contains("#include <metal_raytracing>"), "{}", msl.as_str());
+        assert!(msl.as_str().contains("intersector<triangle_data, instancing>"), "{}", msl.as_str());
+        assert!(msl.as_str().contains("uint _bz_gpu_fuel = 1024u;"), "{}", msl.as_str());
+        assert!(msl.as_str().contains("_bz_gpu_fuel -= 1u; if (_bz_gpu_fuel == 0u) { return; }"), "{}", msl.as_str());
+        maybe_metal_syntax_check(msl.as_str(), "safe_ray_query_traversal_loop");
+        msl.free(&alloc);
+
+        let spv = emit_spirv_safe(&safe, SpirvOpts::new("rt_traverse"), &alloc).expect("emit RT SPIR-V");
+        let stats = validate_spirv(spv.as_words(), &alloc).expect("RT fuel-metered SPIR-V validates");
+        assert!(stats.loop_merges >= 1 && stats.selection_merges >= 1);
+        // Verify SPV_KHR_ray_query extension string appears in emitted SPIR-V words!
+        let spv_bytes: StdVec<u8> = spv.as_words().iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert!(
+            spv_bytes.windows(b"SPV_KHR_ray_query".len()).any(|w| w == b"SPV_KHR_ray_query"),
+            "expected SPV_KHR_ray_query extension in SPIR-V binary"
+        );
+        spv.free(&alloc);
+
+        safe.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn safe_gpu_cert_is_deterministic_and_policy_sensitive_property() {
+    let counting = Counting::new(TestHeap);
+    blaze_sim::check(Config::cases(32), |tape| {
+        let fuel_a = tape.range(1..10_000, "fuel_a") as u32;
+        let fuel_b = fuel_a.saturating_add(1);
+        let static_len = (tape.range(1..64, "static_words") as u32) * 4;
+
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::GpuKernel, Variadic::No, &[Param::of(Ty::ptr_in(AddrSpace::Global))], &[]);
+        b.set_signature(sig);
+        let b0 = b.create_block(BlockKind::Normal);
+        b.begin(b0);
+        let buf = b.param(Ty::ptr_in(AddrSpace::Global));
+        let gid = b.gpu_builtin(Ty::I32, GpuBuiltinKind::GlobalId);
+        let four = b.iconst(Ty::I32, 4);
+        let off = b.binary(Op::Mul, Flags::NONE, gid, four);
+        let ptr = b.ptr_add(Flags::NONE, buf, off);
+        b.store(Flags::NONE, gid, ptr, 0, MemAttrs::default());
+        b.ret(&[]);
+        let func = b.finish().map_err(|_| Broke::Oracle(std::format!("build failed")))?;
+        let verified = verify_in(func.view(), TestHeap)
+            .map_err(|_| Broke::Oracle(std::format!("verify failed")))?;
+
+        let specs = [BufferSpec { param_index: 0, static_len_bytes: Some(static_len) }];
+        let pol_a = GpuSafetyPolicy::DEFAULT.with_dynamic_loop_fuel(fuel_a).with_buffer_specs(&specs);
+        let pol_b = GpuSafetyPolicy::DEFAULT.with_dynamic_loop_fuel(fuel_b).with_buffer_specs(&specs);
+
+        let (c1, c2, c3) = with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let k1 = verify_and_harden_gpu_kernel(verified, pol_a, &alloc).unwrap();
+            let k2 = verify_and_harden_gpu_kernel(verified, pol_a, &alloc).unwrap();
+            let k3 = verify_and_harden_gpu_kernel(verified, pol_b, &alloc).unwrap();
+            let out = (k1.cert(), k2.cert(), k3.cert());
+            k1.free(&alloc);
+            k2.free(&alloc);
+            k3.free(&alloc);
+            out
+        });
+        if c1 != c2 {
+            return Err(Broke::Oracle(std::format!("cert non-deterministic: {c1:?} vs {c2:?}")));
+        }
+        if c1.digest == c3.digest {
+            return Err(Broke::Oracle(std::format!("cert digest ignored fuel policy change")));
+        }
+        Ok(())
     });
     counting.assert_empty();
 }

@@ -6,14 +6,12 @@ ABI, slot-based JIT/PGO, builder, linter, runtime and unikernel VMs. It has two 
 code path on 128-core servers and Apple Silicon Macs: the shortest time from an edit to its result,
 and execution at the hardware's floor.
 
-- **Tradeoff order:** earlier wins: incremental + lints (huge crates/files, post-reboot, tests) >
-  remote/P2P cache (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache, allocate, or
-  invalidate at crate granularity. Target 128-core servers and Apple Silicon Macs with
-  cross-worktree sharing.
+- **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P cache
+  (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache/allocate/invalidate per crate.
+  Target 128-core servers & Apple Silicon Macs with cross-worktree sharing.
 - **LLM-first tooling:** weigh model costs, not typing. Schema-first (strict ADT via
-  `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` over `blaze-api`,
-  `blaze-tab`/Parquet; 0 TS/Py SDKs), NOT CLI-flag-first; use `blaze
-  query`/`inspect`/`codemod`/`prof`.
+  `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` on `blaze-api`,
+  `blaze-tab`/Parquet; 0 TS/Py SDKs), not flag-first; use `blaze query`/`inspect`/`codemod`/`prof`.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
   graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
@@ -30,16 +28,17 @@ and execution at the hardware's floor.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
-- **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct
-  read/edit/search/shell. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps
-  in `agents/feature-requests.md`; ask if sandbox-blocked. Docs:
-  [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`
-  (`authoring-prompts`, `releasing`).
-- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core compiler in
-  seconds; `blaze` compiles all else (never `rustc`/`cargo`). Tier 0: `#[comptime]` reflection. Safe
-  Rust (0 `unsafe`) runs natively with compiler `RunCapabilities` (even plain `std` via
-  `blaze-comptime-sys`) + OS confinement (0 Wasm); `unsafe`/C/FFI is refused unless opt-in + kernel
-  sandbox. 🚀
+- **Before work:** **Root:** ONLY `invoke_subagent`/`send_message` (no read/edit/search/shell).
+  **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in
+  `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md),
+  [README](docs/README.md), `.agents/skills/` (`authoring-prompts`, `releasing`).
+- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core in seconds;
+  `blaze` compiles all else (never `rustc`/`cargo`). Tier 0: `#[comptime]`. Safe Rust (0 `unsafe`)
+  runs natively (`native_module_compile.rs`, `blaze-comptime-sys`) with `RunCapabilities` + OS box;
+  `unsafe`/C/FFI refused unless opt-in + kernel sandbox. 🚀
+- **Verification (3-tier):** 99% Blaze types (`Soa`, `region`, `using`, Views, `&out`, `Pod`,
+  `GhostCell`, `Neon`, `Gpu`); 1% `requires`/`ensures` + `blaze-verify` (`Op::Assume`); 0.01% Lean 4
+  ONLY for 0-TCB checkers (`BinaryVerifier`) & Lean->Rust tables (no pass mirrors; `blaze-sim`).
 
 ## Core Rules
 

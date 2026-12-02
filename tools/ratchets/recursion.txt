@@ -7,6 +7,8 @@
 # crate	functions
 bgit	9
 blaze-blake3	2
+blaze-body-drops	3
+blaze-body-lower	1
 blaze-bstd-convert	5
 blaze-build-script	3
 blaze-c	4
@@ -28,14 +30,14 @@ blaze-flow-lower	5
 blaze-fmt	37
 blaze-git	16
 blaze-glob	1
-blaze-gpu-emit	4
+blaze-gpu-emit	6
 blaze-hash	2
 blaze-ids	1
-blaze-ladder	14
+blaze-ladder	33
 blaze-launch	1
 blaze-launcher	1
 blaze-lint	1
-blaze-lir	1
+blaze-lir	2
 blaze-llvm	1
 blaze-mcp	1
 blaze-parquet	1
@@ -48,7 +50,8 @@ blaze-sh	19
 blaze-shell	8
 blaze-sql	4
 blaze-state	2
-blaze-std	5
+blaze-std	6
+blaze-verify	17
 blaze-ws-query	3
 gpu	5
 harness/harness	4

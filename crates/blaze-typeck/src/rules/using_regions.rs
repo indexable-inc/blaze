@@ -65,64 +65,109 @@ enum Action {
     },
 }
 
-/// Structural type equality over `TypeCtx` ignoring erased lifetimes (bounded by `MAX_TY_DEPTH`).
-fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, depth: usize) -> bool {
-    if depth > MAX_TY_DEPTH {
-        return false;
-    }
-    let a = cx.shallow_resolve(a);
-    let b = cx.shallow_resolve(b);
-    if a == b {
-        return true;
-    }
-    match (cx.view(a), cx.view(b)) {
-        (TyView::Bool, TyView::Bool)
-        | (TyView::Char, TyView::Char)
-        | (TyView::Str, TyView::Str)
-        | (TyView::Never, TyView::Never) => true,
-        (TyView::Int(x), TyView::Int(y)) => x == y,
-        (TyView::Uint(x), TyView::Uint(y)) => x == y,
-        (TyView::Float(x), TyView::Float(y)) => x == y,
-        (TyView::Param(x), TyView::Param(y)) => x == y,
-        (TyView::Ref(m1, t1), TyView::Ref(m2, t2))
-        | (TyView::Ptr(m1, t1), TyView::Ptr(m2, t2)) => {
-            m1 == m2 && ty_eq(cx, t1, t2, depth + 1)
-        }
-        (TyView::Slice(t1), TyView::Slice(t2)) => ty_eq(cx, t1, t2, depth + 1),
-        (TyView::Array(t1, c1), TyView::Array(t2, c2)) => {
-            ty_eq(cx, t1, t2, depth + 1) && ty_eq(cx, c1, c2, depth + 1)
-        }
-        (TyView::Adt(k1, l1), TyView::Adt(k2, l2))
-        | (TyView::Opaque(k1, l1), TyView::Opaque(k2, l2))
-        | (TyView::FnDef(k1, l1), TyView::FnDef(k2, l2)) => {
-            k1 == k2 && list_eq(cx, l1, l2, depth + 1)
-        }
-        (TyView::Tuple(l1), TyView::Tuple(l2)) | (TyView::Union(l1), TyView::Union(l2)) => {
-            list_eq(cx, l1, l2, depth + 1)
-        }
-        (TyView::Record(s1, l1), TyView::Record(s2, l2)) => {
-            s1 == s2 && list_eq(cx, l1, l2, depth + 1)
-        }
-        (TyView::FnPtr(l1, h1), TyView::FnPtr(l2, h2)) => {
-            h1 == h2 && list_eq(cx, l1, l2, depth + 1)
-        }
-        (TyView::Foreign(k1), TyView::Foreign(k2)) => k1 == k2,
-        (TyView::ConstValue { ty: t1, bits: b1 }, TyView::ConstValue { ty: t2, bits: b2 }) => {
-            b1 == b2 && ty_eq(cx, t1, t2, depth + 1)
-        }
-        (TyView::ConstParam(p1), TyView::ConstParam(p2)) => p1 == p2,
-        _ => false,
-    }
-}
+/// Structural type equality over `TypeCtx` ignoring erased lifetimes (explicit iterative worklist
+/// bounded by `MAX_TY_DEPTH`, zero direct recursion per Rule 18).
+fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, start_depth: usize) -> bool {
+    const WORKLIST_CAP: usize = 128;
+    let mut stack = [(a, b, start_depth); WORKLIST_CAP];
+    let mut sp = 1usize;
 
-fn list_eq<C: TypeCtx>(cx: &mut C, l1: TyList, l2: TyList, depth: usize) -> bool {
-    let n = cx.list_len(l1);
-    if n != cx.list_len(l2) {
-        return false;
-    }
-    for i in 0..n {
-        if !ty_eq(cx, cx.list_get(l1, i), cx.list_get(l2, i), depth) {
+    while sp > 0 {
+        sp -= 1;
+        let Some(&(a, b, depth)) = stack.get(sp) else {
             return false;
+        };
+        if depth > MAX_TY_DEPTH {
+            return false;
+        }
+        let a = cx.shallow_resolve(a);
+        let b = cx.shallow_resolve(b);
+        if a == b {
+            continue;
+        }
+        let mut push_pair = |x: Ty, y: Ty, d: usize| -> bool {
+            let Some(slot) = stack.get_mut(sp) else {
+                return false;
+            };
+            *slot = (x, y, d);
+            sp += 1;
+            true
+        };
+        let push_list = |tcx: &mut C, l1: TyList, l2: TyList, d: usize, buf: &mut [(Ty, Ty, usize); WORKLIST_CAP], top: &mut usize| -> bool {
+            let n = tcx.list_len(l1);
+            if n != tcx.list_len(l2) {
+                return false;
+            }
+            for i in 0..n {
+                let Some(slot) = buf.get_mut(*top) else {
+                    return false;
+                };
+                *slot = (tcx.list_get(l1, i), tcx.list_get(l2, i), d);
+                *top += 1;
+            }
+            true
+        };
+        match (cx.view(a), cx.view(b)) {
+            (TyView::Bool, TyView::Bool)
+            | (TyView::Char, TyView::Char)
+            | (TyView::Str, TyView::Str)
+            | (TyView::Never, TyView::Never) => {}
+            (TyView::Int(x), TyView::Int(y)) if x == y => {}
+            (TyView::Uint(x), TyView::Uint(y)) if x == y => {}
+            (TyView::Float(x), TyView::Float(y)) if x == y => {}
+            (TyView::Param(x), TyView::Param(y)) if x == y => {}
+            (TyView::Foreign(k1), TyView::Foreign(k2)) if k1 == k2 => {}
+            (TyView::ConstParam(p1), TyView::ConstParam(p2)) if p1 == p2 => {}
+            (TyView::Ref(m1, t1), TyView::Ref(m2, t2))
+            | (TyView::Ptr(m1, t1), TyView::Ptr(m2, t2))
+                if m1 == m2 =>
+            {
+                if !push_pair(t1, t2, depth + 1) {
+                    return false;
+                }
+            }
+            (TyView::Slice(t1), TyView::Slice(t2)) => {
+                if !push_pair(t1, t2, depth + 1) {
+                    return false;
+                }
+            }
+            (TyView::Array(t1, c1), TyView::Array(t2, c2)) => {
+                if !push_pair(t1, t2, depth + 1) || !push_pair(c1, c2, depth + 1) {
+                    return false;
+                }
+            }
+            (TyView::Adt(k1, l1), TyView::Adt(k2, l2))
+            | (TyView::Opaque(k1, l1), TyView::Opaque(k2, l2))
+            | (TyView::FnDef(k1, l1), TyView::FnDef(k2, l2))
+                if k1 == k2 =>
+            {
+                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
+                    return false;
+                }
+            }
+            (TyView::Tuple(l1), TyView::Tuple(l2)) | (TyView::Union(l1), TyView::Union(l2)) => {
+                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
+                    return false;
+                }
+            }
+            (TyView::Record(s1, l1), TyView::Record(s2, l2)) if s1 == s2 => {
+                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
+                    return false;
+                }
+            }
+            (TyView::FnPtr(l1, h1), TyView::FnPtr(l2, h2)) if h1 == h2 => {
+                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
+                    return false;
+                }
+            }
+            (TyView::ConstValue { ty: t1, bits: b1 }, TyView::ConstValue { ty: t2, bits: b2 })
+                if b1 == b2 =>
+            {
+                if !push_pair(t1, t2, depth + 1) {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
     true

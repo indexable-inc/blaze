@@ -8,11 +8,10 @@ name: llvm
 # fork is public, so no token is needed. The run's summary has the `targets` to write into llvm.json
 # (`llvm.py` with `{"command": "pin", ...}`), which the flake, CI and the release then fetch by that hash.
 #
-# It runs when the recipe changes, and by hand after moving the pinned commit.
+# Manual dispatch only (`workflow_dispatch`): blaze CI tests the non-LLVM Sota/JIT path only,
+# so LLVM archive rebuilds never run on push or pull_request.
 on:
   workflow_dispatch:
-  push:
-    paths: [.github/scripts/llvm.py, .github/workflows/llvm.yaml]
 
 concurrency:
   group: llvm-${{ github.ref }}
