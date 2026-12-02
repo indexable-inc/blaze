@@ -595,14 +595,32 @@ impl<'f> Scripts<'f> {
         let shim = env.exe_dir.map(|dir| std::format!("{dir}/{}", blaze_build_script::fact_shim::SHIM_NAME));
         let native_opts = match env.sdk {
             Err(refused) => Err(said(frame, format_args!("{refused}"))),
-            Ok(sdk) => match blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, alloc.clone()) {
-                Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
-                Ok(owned) => match (&shim, core::num::NonZeroU32::new(workers)) {
-                    (Err(why), _) => Err(said(frame, format_args!("the native runner's fact shim (D112, N7): {why}"))),
-                    (_, None) => Err(said(frame, format_args!("the command's worker count is 0: the native runner's jobserver needs at least one (scripts.rs)"))),
-                    (Ok(shim), Some(workers)) => Ok(blaze_proc_macro::native_setting::NativeRunOpts { setting: owned, shim: shim.as_str(), workers }),
-                },
-            },
+            Ok(sdk) => {
+                let shelf_ready = blaze_proc_macro::clang_shelf::ensure_clang_shelf(
+                    blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
+                        home,
+                        host,
+                        mode: env.shelf_mode,
+                        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                            cert_file: env.cert_file,
+                            cert_dir: env.cert_dir,
+                        },
+                        heap: env.heap,
+                    },
+                    None,
+                );
+                match shelf_ready {
+                    Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
+                    Ok(_) => match blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, alloc.clone()) {
+                        Err(error) => Err(said(frame, format_args!("the native runner's setting (D112): {error}"))),
+                        Ok(owned) => match (&shim, core::num::NonZeroU32::new(workers)) {
+                            (Err(why), _) => Err(said(frame, format_args!("the native runner's fact shim (D112, N7): {why}"))),
+                            (_, None) => Err(said(frame, format_args!("the command's worker count is 0: the native runner's jobserver needs at least one (scripts.rs)"))),
+                            (Ok(shim), Some(workers)) => Ok(blaze_proc_macro::native_setting::NativeRunOpts { setting: owned, shim: shim.as_str(), workers }),
+                        },
+                    },
+                }
+            }
         };
         let spawn_snapshot = match probes.spawn_setting_snapshot(cx) {
             Ok(spawn) => spawn,
@@ -1184,7 +1202,21 @@ fn open_c_probes_with_sdk(
 ) -> blaze_proc_macro::probe_clang::CProbeSetting {
     let mut sdk_hex = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
     let sdk_pair = encode_sdk_hex(sdk, &mut sdk_hex);
-    blaze_proc_macro::probe_clang::open_command_c_probes(cx, &env.fs, home, host, sdk_pair, alloc)
+    blaze_proc_macro::probe_clang::open_command_c_probes_with_shelf(
+        cx,
+        &env.fs,
+        home,
+        host,
+        sdk_pair,
+        env.shelf_mode,
+        blaze_proc_macro::clang_shelf::TlsCertPlaces {
+            cert_file: env.cert_file,
+            cert_dir: env.cert_dir,
+        },
+        env.heap,
+        env.heap.shared(),
+        alloc,
+    )
 }
 
 /// The command's jobserver ended: its descriptor closed, its fifo removed. A drop cannot return
@@ -2009,6 +2041,7 @@ mod shared_command_probes_dst {
             sdk: crate::sdk::NONE_IN_TESTS,
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             heap: blaze_own::testing::heap(),
         }
     }

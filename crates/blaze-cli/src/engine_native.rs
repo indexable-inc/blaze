@@ -152,6 +152,10 @@ pub(crate) struct NativeAsk<'r> {
     pub(crate) words: &'r Frame,
     /// The file system the command was handed: the SDK's library stubs are read through it.
     pub(crate) fs: bstd::fs::Fs,
+    /// Online vs offline policy for on-demand pinned clang shelf fetch (`--offline`, rule 75).
+    pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    /// TLS certificate overrides read at the command edge (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
+    pub(crate) tls: blaze_proc_macro::clang_shelf::TlsCertPlaces<'r>,
 }
 
 /// Why a library's SDK stub gave no install name.
@@ -848,7 +852,16 @@ fn prepare_crates<'r, 'm: 's, 's>(
     let checkout_root = standing.place.served.root_text();
     // A crate whose script deferred C requests: run here, before the link (native_runner_c.rs),
     // on both macOS (Apple SDK) and Linux ARM64 (host `/usr` sysroot + pinned clang shelf).
-    let mut c_tasks = Some(crate::native_runner_c::CTasks::new(ask.home, checkout_root, target_sdk, &ask.fs, standing.workers.get(), standing.heap));
+    let mut c_tasks = Some(crate::native_runner_c::CTasks::new(
+        ask.home,
+        checkout_root,
+        target_sdk,
+        &ask.fs,
+        standing.workers.get(),
+        standing.heap,
+        ask.shelf_mode,
+        ask.tls,
+    ));
 
     // The crate list, in place from the unit graph's record.
     let payload = native_image::payload_in_place(cx, store, &graph).map_err(NativeError::Store)?;
@@ -1507,7 +1520,14 @@ mod tests {
 
     fn try_image<'f>(f: &'f Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Result<Image, NativeError<'f>> {
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
-        let ask = NativeAsk { producer: f.producer, home: None, words: &f.words, fs: f.io.need_fs().expect("files") };
+        let ask = NativeAsk {
+            producer: f.producer,
+            home: None,
+            words: &f.words,
+            fs: f.io.need_fs().expect("files"),
+            shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            tls: blaze_proc_macro::clang_shelf::TlsCertPlaces::default(),
+        };
         image_in(&cx, store, crates, f.platform, Some(f.sdk), &ask, &f.scratch)
     }
 
@@ -1718,7 +1738,14 @@ mod tests {
     fn elf_holds_native_detects_extra_libraries_and_empty_text() {
         let f = fixture(b"engine_native elf holds");
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
-        let ask = NativeAsk { producer: f.producer, home: None, words: &f.words, fs: f.io.need_fs().expect("files") };
+        let ask = NativeAsk {
+            producer: f.producer,
+            home: None,
+            words: &f.words,
+            fs: f.io.need_fs().expect("files"),
+            shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            tls: blaze_proc_macro::clang_shelf::TlsCertPlaces::default(),
+        };
         let empty = leak(table(&[]));
         let with_m = leak(table(&["m"]));
         let with_gcc_s = leak(table(&["gcc_s"]));

@@ -556,7 +556,7 @@ pub(crate) fn why(
     serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode))
 }
 
-const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024) and bstd (edition blaze-2026.11) into the shared home store";
+const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
 
 const WARM_WORKSPACE_TOML: &[u8] = b"[workspace]\nmembers = [\"std_probe\", \"bstd_probe\", \"pm_probe\"]\nresolver = \"2\"\n";
 const WARM_STD_TOML: &[u8] = b"[package]\nname = \"std_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
@@ -579,9 +579,45 @@ fn write_warm_file(cx: &Cx, dir: &Dir<ReadWrite>, path: &str, bytes: &[u8], fram
     Ok(())
 }
 
-/// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024) + `bstd`
-/// (edition `blaze-2026.11`) into the shared `~/.blaze` store and refreshes
-/// `tool-base.<PINNED>.<TRIPLE>.<tools>` so every fresh project and worktree reuses them.
+/// Ensures the host's pinned clang shelf during `blaze warm-toolchain`, using injectable
+/// transport/unpack seams so tests verify the exact production wiring without hitting GitHub.
+#[cfg(test)]
+pub(crate) fn warm_clang_shelf_with(
+    pin_table: &str,
+    home: &str,
+    host: &str,
+    mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    fetcher: &mut dyn blaze_proc_macro::clang_shelf::ArchiveFetcher,
+    unpacker: &mut dyn blaze_proc_macro::clang_shelf::ArchiveUnpacker,
+    heap: &'static blaze_own::Heap,
+) -> Result<blaze_proc_macro::clang_shelf::EnsureOutcome, blaze_proc_macro::clang_shelf::ClangShelfError> {
+    let paths = blaze_proc_macro::clang_shelf::resolve_shelf_paths_in_table(pin_table, home, host)?;
+    blaze_proc_macro::clang_shelf::ensure_shelf_with(pin_table, &paths, mode, fetcher, unpacker, heap)
+}
+
+/// Formats the user-facing `blaze warm-toolchain` status line for the pinned clang shelf.
+pub(crate) fn format_warm_clang_line<'f>(
+    host: &str,
+    outcome: &blaze_proc_macro::clang_shelf::EnsureOutcome,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
+    match outcome {
+        blaze_proc_macro::clang_shelf::EnsureOutcome::Hit { shelf_dir } => {
+            bstd::mem::format_in!(frame, "clang shelf ({host}) already present at {shelf_dir}")
+        }
+        blaze_proc_macro::clang_shelf::EnsureOutcome::Fetched { shelf_dir, bytes } => {
+            bstd::mem::format_in!(frame, "warmed clang shelf ({host}) at {shelf_dir} ({bytes} bytes verified)")
+        }
+        blaze_proc_macro::clang_shelf::EnsureOutcome::Raced { shelf_dir } => {
+            bstd::mem::format_in!(frame, "clang shelf ({host}) published concurrently at {shelf_dir}")
+        }
+    }
+}
+
+/// `blaze warm-toolchain`: pre-warms `core`/`alloc`/`std` (edition 2024), `bstd`
+/// (edition `blaze-2026.11`), and the pinned clang shelf (`pins/clang.json`) into the shared
+/// `~/.blaze` home and refreshes `tool-base.<PINNED>.<TRIPLE>.<tools>` so every fresh project
+/// and worktree reuses them.
 #[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
 pub(crate) fn warm_toolchain(
     cx: &Cx,
@@ -608,6 +644,7 @@ pub(crate) fn warm_toolchain(
                 return Ok(Status::OK);
             }
             "--fresh" => fresh = true,
+            "--offline" => flags.offline = true,
             "--stats" => flags.stats = true,
             "--workers" => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
@@ -637,6 +674,32 @@ pub(crate) fn warm_toolchain(
     }
     let request = request_frame()?;
     let home_var = crate::user_home(env)?;
+    if !cx.is_simulated()
+        && let Some(home_str) = home_var
+    {
+        let shelf_mode = if flags.offline {
+            blaze_proc_macro::clang_shelf::ShelfMode::Offline
+        } else {
+            blaze_proc_macro::clang_shelf::ShelfMode::Online
+        };
+        let tls = blaze_proc_macro::clang_shelf::TlsCertPlaces {
+            cert_file: crate::env_var(env, "SSL_CERT_FILE")?,
+            cert_dir: crate::env_var(env, "SSL_CERT_DIR")?,
+        };
+        let clang_outcome = blaze_proc_macro::clang_shelf::ensure_clang_shelf(
+            blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
+                home: home_str,
+                host: crate::graph::TRIPLE,
+                mode: shelf_mode,
+                tls,
+                heap,
+            },
+            None,
+        )
+        .map_err(|error| CliError::ClangShelf(blaze_own::Box::new_in(error, heap.alloc())))?;
+        let line = format_warm_clang_line(crate::graph::TRIPLE, &clang_outcome, &request);
+        out.line(cx, format_args!("{}", line.as_str()))?;
+    }
     let home = crate::store::Home::of(cx, fs, home_var)?;
     let rel_ws = "warm-toolchain";
     write_warm_file(cx, home.dir(), "warm-toolchain/Cargo.toml", WARM_WORKSPACE_TOML, &request)?;
@@ -1207,6 +1270,11 @@ fn edge_at<'l, R>(
         sdk,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
+        shelf_mode: if flags.offline || cx.is_simulated() {
+            blaze_proc_macro::clang_shelf::ShelfMode::Offline
+        } else {
+            blaze_proc_macro::clang_shelf::ShelfMode::Online
+        },
     };
     let terminal = out.is_terminal();
     // `detect` reads its variables through an infallible lookup; pre-read every variable it
@@ -3084,6 +3152,11 @@ pub(crate) fn open_pinned_standing<R>(
         sdk,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
+        shelf_mode: if cx.is_simulated() {
+            blaze_proc_macro::clang_shelf::ShelfMode::Offline
+        } else {
+            blaze_proc_macro::clang_shelf::ShelfMode::Online
+        },
     };
     let opened = crate::store::open_for_command(
         cx,
@@ -3176,7 +3249,17 @@ pub(crate) fn open_pinned_standing<R>(
         err,
         heap,
         frame,
-        native: crate::engine_native::NativeAsk { producer: producers.get::<blaze_ids::producer::Native>(), home: place.home, words: frame, fs: fs.clone() },
+        native: crate::engine_native::NativeAsk {
+            producer: producers.get::<blaze_ids::producer::Native>(),
+            home: place.home,
+            words: frame,
+            fs: fs.clone(),
+            shelf_mode: place.shelf_mode,
+            tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                cert_file: place.cert_file,
+                cert_dir: place.cert_dir,
+            },
+        },
         member: "",
         scope,
         picked: Some(picked),
@@ -4484,7 +4567,17 @@ fn check_and_open<R>(
                     err,
                     heap,
                     frame,
-                    native: crate::engine_native::NativeAsk { producer: producers.get::<blaze_ids::producer::Native>(), home: place.home, words: frame, fs: fs.clone() },
+                    native: crate::engine_native::NativeAsk {
+            producer: producers.get::<blaze_ids::producer::Native>(),
+            home: place.home,
+            words: frame,
+            fs: fs.clone(),
+            shelf_mode: place.shelf_mode,
+            tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                cert_file: place.cert_file,
+                cert_dir: place.cert_dir,
+            },
+        },
                     member,
                     scope: check_scope,
                     picked,
@@ -4583,6 +4676,7 @@ pub(crate) struct Place<'f> {
     pub(crate) sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
+    pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
 }
 
 impl<'f> Place<'f> {
@@ -4604,6 +4698,7 @@ impl<'f> Place<'f> {
             sdk: self.sdk,
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
+            shelf_mode: self.shelf_mode,
             // PHASE-MEM-DEBT(Units): the fetches' and every stage's `handles.env.heap` (fetch.rs
             // `FetchEnv::heap`, `&'static Heap`): the stages put what they make on the process
             // heap through it; each becomes the phase's handle when its stage takes one (`kept
@@ -16043,6 +16138,7 @@ mod r4_tests {
                 sdk: crate::sdk::NONE_IN_TESTS,
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+                shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             },
             fresh: false,
             heads_from: crate::engine_seeds::HeadsFrom::Frozen,
@@ -16648,5 +16744,143 @@ mod pipelined_dag_tests {
             heads_elapsed,
             bodies_elapsed
         );
+    }
+
+    #[test]
+    fn offline_flag_is_accepted_on_check_build_run_test_and_warm_toolchain() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let heap = blaze_own::testing::heap();
+        for sub in ["check", "build", "run", "test"] {
+            let arg_list = bstd::args::ArgList::from_slices_in(&["blaze", sub, "--offline"], heap.shared());
+            let args = bstd::args::Args::from_list(arg_list);
+            let flags = crate::parse_flags_in(&args, &frame, |_| {}).unwrap_or_else(|e| panic!("blaze {sub} --offline failed: {e}"));
+            assert!(flags.offline, "blaze {sub} --offline must set flags.offline");
+        }
+        // `warm-toolchain` parses via `blaze_app` spec too (used by help/completions/shell_assets).
+        let erased = blaze_own::Erased::new(&frame);
+        let parsed = bstd::cli::parse_in(
+            &blaze_cli_spec::blaze_app::BLAZE_APP,
+            &["warm-toolchain", "--offline"],
+            erased.handle(),
+        )
+        .expect("warm-toolchain --offline parses cleanly");
+        match parsed {
+            bstd::cli::ParseOutcome::Matched(m) => assert!(m.flag("offline"), "warm-toolchain --offline must match flag"),
+            other => panic!("expected Matched, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn warm_toolchain_clang_shelf_offline_error_online_fetch_and_idempotent_hit() {
+        use blaze_proc_macro::clang_shelf::{ArchiveFetcher, ArchiveUnpacker, ClangShelfError, EnsureOutcome, ShelfMode};
+
+        struct FixedFetcher {
+            bytes: std::vec::Vec<u8>,
+            calls: usize,
+        }
+        impl ArchiveFetcher for FixedFetcher {
+            fn fetch(
+                &mut self,
+                _url: &str,
+                _expected_size: u64,
+                sink: &mut dyn FnMut(&[u8]) -> Result<(), std::string::String>,
+            ) -> Result<(), std::string::String> {
+                self.calls += 1;
+                sink(&self.bytes)
+            }
+        }
+        struct FakeMacUnpacker {
+            calls: usize,
+        }
+        impl ArchiveUnpacker for FakeMacUnpacker {
+            fn unpack(
+                &mut self,
+                _archive: &std::path::Path,
+                stage: &std::path::Path,
+                _members: &[std::string::String],
+            ) -> Result<(), std::string::String> {
+                self.calls += 1;
+                for member in blaze_build_script::toolchain::SHELF_MEMBERS {
+                    let p = stage.join(member);
+                    if member == "lib/clang" {
+                        std::fs::create_dir_all(p.join("23")).map_err(|e| std::format!("{e}"))?;
+                    } else {
+                        std::fs::create_dir_all(p.parent().expect("parent")).map_err(|e| std::format!("{e}"))?;
+                        std::fs::write(&p, member.as_bytes()).map_err(|e| std::format!("{e}"))?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let archive = b"warm-toolchain-test-archive";
+        let sha_of = |b: &[u8]| std::format!("{}", blaze_hex::Hex(&blaze_sha256::digest(b)));
+        let table = std::format!(
+            r#"{{
+  "version": "23.1.4",
+  "release": "https://example.invalid/llvmorg-23.1.4",
+  "targets": {{
+    "aarch64-apple-darwin": {{
+      "name": "LLVM-23.1.4-macOS-ARM64.tar.xz",
+      "size": {},
+      "sha256": "{}"
+    }}
+  }},
+  "sysroots": {{ "aarch64-apple-darwin": "macos-sdk" }},
+  "shelf_programs": {{
+    "aarch64-apple-darwin": {{
+      "clang-23": {{ "member": "LLVM-23.1.4-macOS-ARM64/bin/clang-23", "sha256": "{}" }},
+      "libclang.dylib": {{ "member": "LLVM-23.1.4-macOS-ARM64/lib/libclang.dylib", "sha256": "{}" }},
+      "lld": {{ "member": "LLVM-23.1.4-macOS-ARM64/bin/lld", "sha256": "{}" }},
+      "llvm-ar": {{ "member": "LLVM-23.1.4-macOS-ARM64/bin/llvm-ar", "sha256": "{}" }},
+      "llvm-nm": {{ "member": "LLVM-23.1.4-macOS-ARM64/bin/llvm-nm", "sha256": "{}" }},
+      "names": "clang-23 libclang.dylib lld llvm-ar llvm-nm"
+    }}
+  }}
+}}"#,
+            archive.len(),
+            sha_of(archive),
+            sha_of(b"bin/clang-23"),
+            sha_of(b"lib/libclang.dylib"),
+            sha_of(b"bin/lld"),
+            sha_of(b"bin/llvm-ar"),
+            sha_of(b"bin/llvm-nm"),
+        );
+
+        let home = std::env::temp_dir().join(std::format!("blaze-warm-clang-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("temp home");
+        let home_s = home.to_str().expect("utf8");
+        let host = "aarch64-apple-darwin";
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+
+        // 1. Offline mode on empty home fails loudly naming `blaze warm-toolchain` and exact path.
+        let mut fetcher = FixedFetcher { bytes: archive.to_vec(), calls: 0 };
+        let mut unpacker = FakeMacUnpacker { calls: 0 };
+        let err = super::warm_clang_shelf_with(&table, home_s, host, ShelfMode::Offline, &mut fetcher, &mut unpacker, blaze_own::testing::heap())
+            .expect_err("offline missing shelf must fail");
+        assert!(matches!(err, ClangShelfError::Offline { .. }), "{err}");
+        let err_s = err.to_string();
+        assert!(err_s.contains("blaze warm-toolchain"), "{err_s}");
+        assert!(err_s.contains(&sha_of(archive)), "{err_s}");
+        assert_eq!((fetcher.calls, unpacker.calls), (0, 0));
+
+        // 2. Online mode fetches, verifies SHA-256 + per-member pins, and atomically unpacks.
+        let fetched = super::warm_clang_shelf_with(&table, home_s, host, ShelfMode::Online, &mut fetcher, &mut unpacker, blaze_own::testing::heap())
+            .expect("online warm must succeed");
+        assert!(matches!(fetched, EnsureOutcome::Fetched { bytes, .. } if bytes == archive.len() as u64), "{fetched:?}");
+        assert_eq!((fetcher.calls, unpacker.calls), (1, 1));
+        let line = super::format_warm_clang_line(host, &fetched, &frame);
+        assert!(line.as_str().contains("warmed clang shelf (aarch64-apple-darwin)"), "{}", line.as_str());
+
+        // 3. Second warm (even under Offline!) is an idempotent hit with zero fetch/unpack calls.
+        let hit = super::warm_clang_shelf_with(&table, home_s, host, ShelfMode::Offline, &mut fetcher, &mut unpacker, blaze_own::testing::heap())
+            .expect("second warm must hit");
+        assert!(matches!(hit, EnsureOutcome::Hit { .. }), "{hit:?}");
+        assert_eq!((fetcher.calls, unpacker.calls), (1, 1));
+        let hit_line = super::format_warm_clang_line(host, &hit, &frame);
+        assert!(hit_line.as_str().contains("already present"), "{}", hit_line.as_str());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

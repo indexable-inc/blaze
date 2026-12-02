@@ -124,6 +124,7 @@ const CHECK_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
     FlagSpec {
         long: "names-oracle",
         help: "Run differential names verification oracle",
@@ -256,6 +257,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the built program", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
     FlagSpec {
         long: "verbose",
         short: Some('v'),
@@ -399,6 +401,7 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the run program", .. },
     FlagSpec { long: "open", help: "Open Explore viewer in browser", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
     FlagSpec {
         long: "verbose",
         short: Some('v'),
@@ -533,6 +536,7 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in tests", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
     FlagSpec {
         long: "verbose",
         short: Some('v'),
@@ -901,6 +905,7 @@ const TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
 const WARM_TOOLCHAIN_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "fresh", help: "Re-warm toolchain records from scratch", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
 ];
 
 const WARM_TOOLCHAIN_OPTS: &[OptSpec<'static>] = &[
@@ -922,7 +927,7 @@ const WARM_TOOLCHAIN_OPTS: &[OptSpec<'static>] = &[
 
 const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
     name: "warm-toolchain",
-    about: "Pre-warm toolchain records into the store",
+    about: "Pre-warm toolchain records and the pinned clang shelf",
     usage_args: "[options]",
     flags: WARM_TOOLCHAIN_FLAGS,
     opts: WARM_TOOLCHAIN_OPTS,

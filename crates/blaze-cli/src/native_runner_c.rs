@@ -62,6 +62,7 @@ use blaze_drive::Key;
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_proc_macro::clang_shelf::{EnsureClangShelfOpts, ShelfMode, TlsCertPlaces, ensure_clang_shelf};
 use blaze_proc_macro::native_c::Laid;
 use blaze_proc_macro::native_c_tasks::{self, COMPILE_DEADLINE, CTasksSetting};
 use blaze_proc_macro::native_setting::{LinuxLinkInputs, OwnedNativeSetting, command_native_setting_with_link};
@@ -223,11 +224,14 @@ pub(crate) struct CTasks<'e, 'f> {
     fs: &'f bstd::fs::Fs,
     workers: u32,
     heap: &'static blaze_own::Heap,
+    shelf_mode: ShelfMode,
+    tls: TlsCertPlaces<'e>,
     setup: Option<Setup>,
     dirs: PackDirs,
 }
 
 impl<'e, 'f> CTasks<'e, 'f> {
+    #[expect(clippy::too_many_arguments, reason = "command-edge capability bundle for deferred C/asm tasks")]
     pub(crate) fn new(
         home: Option<&'e str>,
         checkout_root: Option<&'e str>,
@@ -235,14 +239,16 @@ impl<'e, 'f> CTasks<'e, 'f> {
         fs: &'f bstd::fs::Fs,
         workers: u32,
         heap: &'static blaze_own::Heap,
+        shelf_mode: ShelfMode,
+        tls: TlsCertPlaces<'e>,
     ) -> CTasks<'e, 'f> {
-        CTasks { home, checkout_root, sdk, fs, workers, heap, setup: None, dirs: PackDirs::default() }
+        CTasks { home, checkout_root, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
     }
 
     /// The toolchain, set up once.
     fn setup<'w>(&mut self, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
         if self.setup.is_none() {
-            self.setup = Some(set_up(self.home, self.sdk, self.heap.alloc(), scratch)?);
+            self.setup = Some(set_up(self.home, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
         Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
     }
@@ -273,7 +279,15 @@ fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
     crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
 }
 
-fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scratch: &'w Frame) -> Result<Setup, CTaskWhy<'w>> {
+fn set_up<'w>(
+    home: Option<&str>,
+    sdk: TargetSdk<'_>,
+    shelf_mode: ShelfMode,
+    tls: TlsCertPlaces<'_>,
+    heap: &'static blaze_own::Heap,
+    scratch: &'w Frame,
+) -> Result<Setup, CTaskWhy<'w>> {
+    let alloc: Alloc<'static> = heap.alloc();
     let words = |what: fmt::Arguments<'_>| CTaskWhy::Setup { words: kept(scratch, what) };
     let Some(home) = home else { return Err(words(format_args!("HOME is not set, and the shelf and the work folder are beneath it"))) };
     let (sdk_folder, link) = match sdk {
@@ -290,6 +304,11 @@ fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scr
             None => (blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR, LinuxLinkInputs::default()),
         },
     };
+    ensure_clang_shelf(
+        EnsureClangShelfOpts { home, host: crate::graph::TRIPLE, mode: shelf_mode, tls, heap },
+        None,
+    )
+    .map_err(|e| words(format_args!("{e}")))?;
     let setting = command_native_setting_with_link(home, sdk_folder, link, WORK, crate::graph::TRIPLE, alloc)
         .map_err(|e| words(format_args!("{e}")))?;
     let mut clang = String::from_str_in(setting.shelf.as_str(), alloc);
@@ -1370,6 +1389,8 @@ mod dep_out_tests {
             &fs,
             1,
             blaze_own::testing::heap(),
+            ShelfMode::Offline,
+            TlsCertPlaces::default(),
         );
         // Pure-Rust commands construct `CTasks` without invoking the Linux sysroot resolver.
         assert_eq!(calls.load(Ordering::SeqCst), 0, "constructing CTasks must not resolve Linux sysroot");
@@ -1619,5 +1640,30 @@ mod checkout_tests {
         // Succeeds when just within limits (3 dirs: root, d1, d1/d2; depth 2; 3 files; 30 bytes).
         let exact = CheckoutLimits { max_depth: 2, max_dirs: 3, max_files: 3, max_bytes: 30 };
         assert!(walk_checkout_pkg(tree.path_str(), exact, alloc, &scratch).is_ok(), "exact limits must succeed");
+    }
+
+    #[test]
+    fn c_tasks_set_up_offline_refuses_naming_warm_toolchain_and_exact_shelf_path() {
+        let home = TempDir::new("c-tasks-offline");
+        let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
+        let expected = blaze_proc_macro::clang_shelf::resolve_shelf_paths(home.path_str(), crate::graph::TRIPLE)
+            .expect("host has a clang pin");
+        let resolver = || Ok(None);
+        let sdk = TargetSdk::LinuxHost(&resolver);
+        let err = match set_up(
+            Some(home.path_str()),
+            sdk,
+            ShelfMode::Offline,
+            TlsCertPlaces::default(),
+            blaze_own::testing::heap(),
+            &scratch,
+        ) {
+            Ok(_) => panic!("missing shelf under --offline must fail, never fall back to host clang"),
+            Err(err) => err,
+        };
+        let msg = std::format!("{err}");
+        assert!(msg.contains("--offline"), "must mention --offline: {msg}");
+        assert!(msg.contains("blaze warm-toolchain"), "must name `blaze warm-toolchain`: {msg}");
+        assert!(msg.contains(&expected.dir), "must name exact shelf dir `{}`: {msg}", expected.dir);
     }
 }

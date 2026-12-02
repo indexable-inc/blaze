@@ -2202,6 +2202,7 @@ pub fn make_item() {}
                 sdk: crate::sdk::NONE_IN_TESTS,
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+                shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             },
             fresh: true,
             heads_from: crate::engine_seeds::HeadsFrom::Frozen,
