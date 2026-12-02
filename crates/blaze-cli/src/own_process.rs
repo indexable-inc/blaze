@@ -2805,16 +2805,7 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
             ) {
                 Ok(Some(_)) => return true,
                 Ok(None) => {}
-                Err(err) => {
-                    #[derive(Clone, Copy)]
-                    struct SotaProbeIgnore;
-                    impl bstd::error::Why for SotaProbeIgnore {
-                        fn id(self) -> &'static str {
-                            "sota-cas-probe: best-effort prefetch check; the tier-up worker recomputes on miss"
-                        }
-                    }
-                    bstd::error::ignored(err, SotaProbeIgnore);
-                }
+                Err(error) => bstd::error::ignored(error, Ignore::OptionalSotaCas),
             }
         }
     }

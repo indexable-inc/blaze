@@ -2456,13 +2456,12 @@ fn resolve_missing_sysroot_crates<'tc>(
         let scope = cx.scope();
         let helpers = dag_workers.saturating_sub(1);
         let mut handles = OwnVec::with_capacity_in(helpers, shared);
-        let run_worker_ref = &run_worker;
         for _ in 0..helpers {
             handles.push(scope.may_overlap(
                 "native sysroot: resolve worker",
                 2 << 20,
-                move |worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
-                    run_worker_ref(worker_cx);
+                |worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
+                    run_worker(worker_cx);
                     Ok(())
                 },
             ));

@@ -294,7 +294,12 @@ pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
 /// stay warm), the file edition, and the file text's `FILE_DOMAIN` digest (rule 21, rule 52,
 /// rule 54).
 pub(crate) fn pack_file_items_key(edition: blaze_surface::Edition, text_digest: ContentId) -> Key {
-    pack_file_items_key_with_producer(edition, text_digest, crate::producers::PACK_FILE_ITEMS_SOURCE)
+    pack_file_items_key_with_producer_and_version(
+        edition,
+        text_digest,
+        crate::producers::PACK_FILE_ITEMS_SOURCE,
+        blaze_scope::items_record::VERSION,
+    )
 }
 
 pub(crate) fn pack_file_items_key_with_producer(
@@ -302,15 +307,30 @@ pub(crate) fn pack_file_items_key_with_producer(
     text_digest: ContentId,
     producer_digest: [u8; 32],
 ) -> Key {
+    pack_file_items_key_with_producer_and_version(
+        edition,
+        text_digest,
+        producer_digest,
+        blaze_scope::items_record::VERSION,
+    )
+}
+
+pub(crate) fn pack_file_items_key_with_producer_and_version(
+    edition: blaze_surface::Edition,
+    text_digest: ContentId,
+    producer_digest: [u8; 32],
+    items_record_version: u32,
+) -> Key {
     let source = blaze_drive::key::file_source(text_digest, edition.byte());
     let name = Name::new(blaze_drive::Kind::FileItems, text_digest);
-    let base = blaze_drive::key::content_key(b"pack-file-items-v2");
+    let base = blaze_drive::key::content_key(b"pack-file-items-v3");
     let reads = [
         (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::SURFACE_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
         (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::ITEM_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
         (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::SIGNATURE_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
         (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::NAMES_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
         (Name::new(blaze_drive::Kind::FileItems, ContentId(producer_digest)), blaze_drive::key::ABSENT),
+        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(&items_record_version.to_le_bytes()).0), blaze_drive::key::ABSENT),
     ];
     let tool = blaze_drive::Tool(blaze_drive::key::value_key(base, &reads).0);
     blaze_drive::key::task_key(tool, name, &source)
@@ -2416,6 +2436,26 @@ mod tests {
     }
 
     #[test]
+    fn pack_file_items_key_moves_when_items_record_version_changes() {
+        let digest = ContentId::of(crate::sweep::FILE_DOMAIN, b"pub fn versioned() -> u32 { 1 }\n");
+        let current = pack_file_items_key(Edition::E2024, digest);
+        let explicit = pack_file_items_key_with_producer_and_version(
+            Edition::E2024,
+            digest,
+            crate::producers::PACK_FILE_ITEMS_SOURCE,
+            blaze_scope::items_record::VERSION,
+        );
+        let bumped = pack_file_items_key_with_producer_and_version(
+            Edition::E2024,
+            digest,
+            crate::producers::PACK_FILE_ITEMS_SOURCE,
+            blaze_scope::items_record::VERSION + 1,
+        );
+        assert_eq!(current, explicit, "pack_file_items_key must bind items_record::VERSION");
+        assert_ne!(current, bumped, "Rule 21: changing items_record::VERSION must change pack_file_items_key");
+    }
+
+    #[test]
     fn pack_file_items_cas_round_trips_zero_copy_and_checks_every_input() {
         use crate::store::{CommandStore, Facts, Home};
         let heap = blaze_own::testing::heap();
@@ -2440,6 +2480,16 @@ mod tests {
             k2021,
             pack_file_items_key_with_producer(Edition::E2021, digest, crate::producers::PACK_FILE_ITEMS_SOURCE),
             "pack_file_items_key must bind PACK_FILE_ITEMS_SOURCE"
+        );
+        let k_bumped_items_ver = pack_file_items_key_with_producer_and_version(
+            Edition::E2021,
+            digest,
+            crate::producers::PACK_FILE_ITEMS_SOURCE,
+            blaze_scope::items_record::VERSION + 1,
+        );
+        assert_ne!(
+            k2021, k_bumped_items_ver,
+            "pack FileItems CAS key must change when items_record::VERSION changes (rule 21)"
         );
 
         let outline = blaze_file_items::outline(text, Edition::E2021, alloc);

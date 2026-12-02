@@ -682,7 +682,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         self.channels.close();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
         let mut first_err: Option<TaskError> = None;
-        for task in self.tasks.drain(..) {
+        while let Some(task) = self.tasks.pop() {
             if let Err(err) = task.join(&ending)
                 && first_err.is_none()
             {
@@ -1135,7 +1135,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         self.channels.close();
         let ending = self.cx.until(self.clock.deadline_after(end_wait));
         let mut first_err: Option<TaskError> = None;
-        for task in self.tasks.drain(..) {
+        while let Some(task) = self.tasks.pop() {
             if let Err(err) = task.join(&ending)
                 && first_err.is_none()
             {

@@ -213,14 +213,19 @@ pub(crate) fn edition_source(text: ContentId, edition: u8) -> ContentId {
     h.finish()
 }
 
-const OUTLINE_SOURCE_DOMAIN: &str = "blaze-cli engine outline source 2";
+const OUTLINE_SOURCE_DOMAIN: &str = "blaze-cli engine outline source 3";
 
-/// A slot and these flags determine both the physical file that names its signature
-/// parts and the directory in which its child modules are resolved.
-pub(crate) fn outline_source(source_with_edition: ContentId, flags: u8) -> ContentId {
+/// A slot, its module-form flags, and whether it belongs to an external non-member path package
+/// (`external: true` suppresses per-file `Lint` parts in `outline_one_extra`) determine both the
+/// physical file that names its signature parts, the directory in which its child modules are
+/// resolved, and the exact serialized `FileItems` parts (rule 21: member and external outlines of
+/// the same file must never share a CAS key).
+pub(crate) fn outline_source(source_with_edition: ContentId, flags: u8, external: bool) -> ContentId {
     let mut h = blaze_ids::Hasher::new(OUTLINE_SOURCE_DOMAIN);
-    h.update(&source_with_edition.0)
-        .update(&[flags & (crate::sweep::MODULE | crate::sweep::AT_MOD_RS | crate::sweep::BOTH)]);
+    h.update(&source_with_edition.0).update(&[
+        flags & (crate::sweep::MODULE | crate::sweep::AT_MOD_RS | crate::sweep::BOTH),
+        u8::from(external),
+    ]);
     h.finish()
 }
 
@@ -410,5 +415,18 @@ mod item_text_tests {
         assert_eq!((before.0, before.1, before.3), (after.0, after.1, after.3));
         assert_ne!(before.2, after.2, "a call evaluates the edited definition");
         assert_ne!(before.4, after.4, "a call through the member row evaluates that same edit");
+    }
+
+    #[test]
+    fn outline_source_distinguishes_external_and_member_outlines() {
+        let src = edition_source(ContentId::of("outline external test", b"pub fn f() {}"), Edition::E2024.byte());
+        for flags in [0u8, crate::sweep::MODULE, crate::sweep::AT_MOD_RS, crate::sweep::BOTH] {
+            let member = outline_source(src, flags, false);
+            let external = outline_source(src, flags, true);
+            assert_ne!(
+                member, external,
+                "Rule 21: member vs external FileItems outline_source must differ (flags={flags:#x})"
+            );
+        }
     }
 }
