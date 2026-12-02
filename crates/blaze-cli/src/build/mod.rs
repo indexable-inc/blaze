@@ -262,6 +262,7 @@ pub(crate) fn command(
                 Some(picked) => picked,
                 None => run_package::pick(cx, root, select, frame)?,
             };
+            crate::check_cancelled()?;
             let picked_target = bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.bin);
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
             match mode {

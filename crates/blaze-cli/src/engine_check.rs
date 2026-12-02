@@ -746,6 +746,7 @@ pub(crate) fn warm_toolchain(
         let mut check_opts = opts();
         check_opts.fresh = fresh;
         let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
+        crate::check_cancelled()?;
         let tc_hex = blaze_toolchain::PINNED.hex();
         out.line(
             cx,
@@ -1049,12 +1050,6 @@ pub(crate) struct Edge<'f> {
     pub(crate) is_remote: bool,
     /// Policy governing `unsafe`, FFI/ABI escapes, and `asm!` across Stages 1, 2, and 3.
     pub(crate) unsafe_policy: crate::names::UnsafePolicy,
-    /// The check's stop and status signals (blaze-core run_signals.rs `Asked`), `None` for `why`.
-    /// Owned here, not by `edge`'s frame, so a start drops them once its check has answered:
-    /// the program's run and a suite's pool take the parent's signals themselves (D103), and
-    /// both refuse while this is held (`SignalError::AlreadyHeld`).
-    #[cfg(unix)]
-    pub(crate) signals: Option<bstd::procs::Asked>,
 }
 
 /// Folds [`crate::names::UnsafePolicy`], CLI unsafe-script allowlist flags, and any active
@@ -1346,17 +1341,13 @@ fn edge_at<'l, R>(
     // `Shown::ready_to_replay` and therefore never publishes a view it did not print.
     shown.output_only = true;
     phases.mark_cx(cx, "open checkout: the environment and the printer", frame);
-    // The check's stop and status signals, caught until it answers (engine_status.rs);
-    // `why` answers from the stored answer at once, and keeps the default ones.
-    #[cfg(unix)]
-    let asked = match why {
-        None => Some(bstd::procs::Asked::hold().map_err(EngineCheckError::Signals)?),
+    // Read stop/status requests from the ONE unified `CommandInterrupt` installed at `main.rs`
+    // entry (Rule 30: no per-command `Asked::hold()` conflicting with `test`/`run`/`build`).
+    // `why` answers from the stored answer at once and leaves signal requests unwatched.
+    let requests = match why {
+        None => bstd::procs::CancelToken::active().requests(),
         Some(_) => None,
     };
-    #[cfg(unix)]
-    let requests = asked.as_ref().map(bstd::procs::Asked::requests);
-    #[cfg(not(unix))]
-    let requests = None;
     let status = crate::engine_status::Asking {
         requests,
         every: flags.status_every.map(|seconds| core::time::Duration::from_secs(u64::from(seconds.get()))),
@@ -1392,11 +1383,8 @@ fn edge_at<'l, R>(
         unsafe_script_cli,
         allow_all_unsafe_scripts,
     };
-    // `requests` is `&'static` (the handlers' one board), so the guard moves into the edge.
     let edge = Edge {
         root: &root, opts: &opts, shown, err, caps, view, shown_root: shown_root.as_str(), frame, place, lazy_sdk, tools, workers, producers: &producers, member, is_remote, unsafe_policy,
-        #[cfg(unix)]
-        signals: asked,
     };
     then(edge, phases)
 }
@@ -4418,9 +4406,6 @@ fn check_and_open<R>(
 ) -> Result<R, CliError> {
     let request = request_frame()?;
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, None, &request, |edge, phases| {
-        #[cfg(unix)]
-        let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, signals, .. } = edge;
-        #[cfg(not(unix))]
         let Edge { root, opts, mut shown, err, caps, shown_root, frame, place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
         let mut fixes_applied: u32 = 0;
         let mut files_fixed: u32 = 0;
@@ -4549,11 +4534,7 @@ fn check_and_open<R>(
         let toolchain = opts.toolchain;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         let checked = check_live(cx, fs, host, rng, args, net, root, opts, unsafe_policy, &mut shown, phases, out, err, live, Some(&lazy_sdk), Some(&command_probes), Some(&mut reused_store), crate::store::StoreTeardown::Drop)?;
-        // The check has answered: its signals go back before the start, which takes the
-        // parent's own (D103: run_loop.rs `Held::hold`; a suite's pool, test_drive.rs
-        // `Signals`, once for the suite). Held into the start, the first run is refused.
-        #[cfg(unix)]
-        drop(signals);
+        crate::check_cancelled()?;
         let errors = shown.counts.errors;
         // Reuse the already-open store from `check_live` (committed by `finish_store_for_check`
         // whenever puts occurred, 0-commit no-op on certified runs) so `Standing` never

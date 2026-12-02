@@ -259,12 +259,28 @@ pub(crate) fn wait_finished(
     ready: impl Fn() -> bool, task: &'static str, running: usize,
 ) -> Result<(), CliError> {
     let cx = cx.span(task);
+    let wait_clock = WaitClock(clock);
+    let cancel_slice = core::time::Duration::from_millis(25);
     while !ready() {
-        let why = match waiter.park(task, cx.deadline().finite(), &WaitClock(clock)) {
+        crate::check_cancelled()?;
+        let now = blaze_core::wait::Clock::now(&wait_clock);
+        let overall = cx.deadline().finite();
+        let slice_end = blaze_core::wait::Deadline::after(now, cancel_slice);
+        let bounded = match overall {
+            Some(limit) if limit < slice_end => Some(limit),
+            _ => Some(slice_end),
+        };
+        let why = match waiter.park(task, bounded, &wait_clock) {
             Ok(blaze_core::wait::Waited::Ready(())) => continue,
-            Ok(blaze_core::wait::Waited::Deadline) => bstd::task::TaskWhy::Unended {
-                running, stopped: bstd::Stopped::Deadline { span: task, at: cx.deadline().get() },
-            },
+            Ok(blaze_core::wait::Waited::Deadline) => {
+                crate::check_cancelled()?;
+                if overall.is_none_or(|limit| !limit.passed(blaze_core::wait::Clock::now(&wait_clock))) {
+                    continue;
+                }
+                bstd::task::TaskWhy::Unended {
+                    running, stopped: bstd::Stopped::Deadline { span: task, at: cx.deadline().get() },
+                }
+            }
             Err(error) => bstd::task::TaskWhy::Failed(error.to_string()),
         };
         return Err(CliError::Pool(bstd::task::TaskError { scope: cx.name(), task, why }));

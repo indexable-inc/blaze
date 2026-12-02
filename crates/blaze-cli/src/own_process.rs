@@ -83,7 +83,7 @@ use bstd::map::UnmanagedMap;
 use bstd::mem::Frame;
 use bstd::path::Path;
 use bstd::procs::{
-    ChannelError, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
+    ChannelError, ForegroundGuard, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
     RunFault, RunSpec, Spawner, Started, Streams, WakePipe, Waited,
 };
 
@@ -3660,7 +3660,7 @@ where
     // Close parent's copy of the PTY slave immediately after spawn so child exit triggers EOF/EIO
     // on the PTY master without hanging.
     drop(pty_slave);
-    let mut held = Held::hold().map_err(LoopError::Signals)?;
+    let mut held = ForegroundGuard::enter().map_err(LoopError::Signals)?;
 
     let shared = heap.shared();
     let isa = builder.isa;

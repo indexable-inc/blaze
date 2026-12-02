@@ -996,6 +996,7 @@ pub(crate) fn run(
         ci_args.fix,
         |ci, phases, rng| {
             let frame = ci.frame;
+            crate::check_cancelled()?;
             let (mut items, mut summary) = collect_check_items(cx, ci.checkout, ci.shown, ci.checked, ci_args.allow_incomplete, frame)?;
             summary.fixes_applied = ci.fixes_applied;
             summary.files_fixed = ci.files_fixed;

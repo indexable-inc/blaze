@@ -217,10 +217,13 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
                     };
                     let mut local: Vec<(usize, T), SharedAlloc<'static>> = Vec::with_capacity_in(est_per_worker, out_alloc);
                     while let Some((start, end)) = steal_next_lpt_batch(next_ref, single_prefix, batch, count) {
-                        if worker_cx.check().is_err() {
+                        if worker_cx.check().is_err() || bstd::procs::CancelToken::active().is_cancelled() {
                             return Ok(Err("export LTO worker stopped"));
                         }
                         for idx in start..end {
+                            if bstd::procs::CancelToken::active().is_cancelled() {
+                                return Ok(Err("export LTO worker stopped"));
+                            }
                             scratch.reset();
                             if scratch.committed() > EXPORT_LTO_WORKER_TRIM {
                                 scratch.trim(EXPORT_LTO_WORKER_KEEP);
@@ -906,6 +909,9 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             &lto_cache,
         )
         .map_err(|why| {
+            if let Some(by) = bstd::procs::CancelToken::active().reason() {
+                return box_err(ExportCliError::Interrupted(by), heap);
+            }
             if let Some(cache_err) = lto_cache.take_error() {
                 return box_err(ExportCliError::LtoCache(cache_err), heap);
             }
@@ -915,6 +921,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             )
         })?
     };
+    crate::check_cancelled()?;
     drop(row_call_sources);
     drop(eligible_rows);
     drop(persisted_pgo);

@@ -69,7 +69,7 @@ use bstd::fs::{Dir, Durable, FsError, FsKind, ReadWrite};
 use bstd::io::Missing;
 use bstd::mem::Frame;
 use bstd::path::{Path, PathError};
-use bstd::procs::{ChannelError, Exit, GRACE, Held, Message, OutPipe, ParentDeath, ParentSignals, Read as Piped, Relay, RelayAct, RunChild, RunError as ProcError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write as ChannelWrite};
+use bstd::procs::{By, CancelToken, ChannelError, Exit, GRACE, Message, OutPipe, ParentDeath, Read as Piped, Relay, RelayAct, RunChild, RunError as ProcError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write as ChannelWrite};
 
 use blaze_engine::code_pool::Child;
 use blaze_engine::code_pool::relay::{RelayError, Reply};
@@ -178,7 +178,7 @@ pub(crate) enum DriveError {
     CacheStore { what: &'static str, why: crate::test_cache::CacheError },
     /// The command received a termination signal (SIGINT/SIGTERM), stopped only the already-running
     /// children, and exited without starting remaining tests.
-    Interrupted { stopped: u32 },
+    Interrupted { by: By, stopped: u32 },
 }
 
 impl fmt::Display for DriveError {
@@ -201,7 +201,7 @@ impl fmt::Display for DriveError {
             DriveError::Relay(error) => write!(f, "blaze test: {error}"),
             DriveError::CodeWorkers(error) => write!(f, "blaze test: the command's code workers (D194): {error}"),
             DriveError::CacheStore { what, why } => write!(f, "blaze test: {what}: {why}"),
-            DriveError::Interrupted { stopped } => write!(f, "blaze test: stopped by termination signal ({stopped} running test(s) stopped; remaining tests not started)"),
+            DriveError::Interrupted { by, stopped } => write!(f, "blaze test: stopped by {} ({stopped} running test(s) stopped; remaining tests not started)", by.name()),
         }
     }
 }
@@ -1016,8 +1016,9 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
     let mut effects: AVec<'a, Effect<'a>> = Vec::new_in(alloc);
     for _ in 0..steps_left {
         if runner.terminated()? {
+            let by = runner.stopped_by();
             let stopped = runner.abort()?;
-            return Err(DriveError::Interrupted { stopped });
+            return Err(DriveError::Interrupted { by, stopped });
         }
         core::mem::swap(&mut out, &mut effects);
         let mut done = None;
@@ -1031,8 +1032,9 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
                 }
                 Effect::Run { test, row, .. } => {
                     if runner.terminated()? {
+                        let by = runner.stopped_by();
                         let stopped = runner.abort()?;
-                        return Err(DriveError::Interrupted { stopped });
+                        return Err(DriveError::Interrupted { by, stopped });
                     }
                     match refuse.refusal(*row).map_err(DriveError::One)? {
                         Some(why) => {
@@ -1080,8 +1082,9 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
             t.sync_finished(runner.zygotes().now(), machine);
         }
         if runner.terminated()? {
+            let by = runner.stopped_by();
             let stopped = runner.abort()?;
-            return Err(DriveError::Interrupted { stopped });
+            return Err(DriveError::Interrupted { by, stopped });
         }
     }
     Err(DriveError::Steps { most })
@@ -1149,12 +1152,12 @@ pub(crate) trait RunOne {
     }
 }
 
-/// Process-wide dispositions belong to the pool. A SIGTERM is observed by every child,
-/// each of which keeps its own grace deadline. No borrow lives across a poll.
-#[derive(Default)]
+/// Command-level cancellation view shared across the test pool (`CancelToken` from the ONE
+/// `CommandInterrupt` installed at `main.rs` entry — never `Held::hold()`, which set `SIGINT`
+/// to `SIG_IGN` and caused `blaze test` to ignore Ctrl-C!).
 pub(crate) struct Signals {
-    held: RefCell<Option<Held>>,
-    terminate: Cell<bool>,
+    cancel: Cell<CancelToken>,
+    stopped_by: Cell<Option<By>>,
     /// Only one child may block per sweep, for at most one drain interval in total.
     wait: Cell<Duration>,
     /// What the child being polled last began ([`Doing`]): set by its run, read by
@@ -1179,6 +1182,23 @@ pub(crate) struct Signals {
     /// Set by any child turn that observed socket/pipe I/O, started a child, or handled a reply,
     /// so [`OneEach::wait`] immediately does another non-blocking sweep instead of sleeping.
     progress: Cell<bool>,
+}
+
+impl Default for Signals {
+    fn default() -> Self {
+        Signals {
+            cancel: Cell::new(CancelToken::NONE),
+            stopped_by: Cell::new(None),
+            wait: Cell::new(Duration::ZERO),
+            doing: Cell::new(Doing::Idle),
+            host_nanos: Cell::new(None),
+            parked: Cell::new(0),
+            parked_now: Cell::new(false),
+            started: Cell::new(false),
+            stalled: Cell::new(0),
+            progress: Cell::new(false),
+        }
+    }
 }
 
 /// What one child's run was doing on the command thread. Every child is served by that one
@@ -1250,50 +1270,48 @@ impl Signals {
     }
 
     fn is_terminated(&self) -> bool {
-        self.terminate.get()
-    }
-
-    /// Checks whether a termination signal was observed on an already-armed [`Held`] handle (or
-    /// latched via [`Self::terminate`]), without installing process-wide signal handlers.
-    fn poll_terminated(&self, now: Duration) -> bool {
-        if self.terminate.get() {
+        if self.stopped_by.get().is_some() {
             return true;
         }
-        if let Some(held) = self.held.borrow_mut().as_mut()
-            && held.take_terminate(now)
-        {
-            self.terminate.set(true);
+        if let Some(by) = self.cancel.get().reason() {
+            self.stopped_by.set(Some(by));
+            return true;
         }
-        self.terminate.get()
+        false
     }
 
-    /// Installs the process-wide termination signal handler once for a real `blaze test` run.
-    fn arm(&self) -> Result<(), OneError> {
-        let mut slot = self.held.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(Held::hold().map_err(OneError::Signals)?);
+    fn stopped_by(&self) -> Option<By> {
+        if self.stopped_by.get().is_none()
+            && let Some(by) = self.cancel.get().reason()
+        {
+            self.stopped_by.set(Some(by));
         }
-        Ok(())
+        self.stopped_by.get()
+    }
+
+    /// Checks whether a stop signal (`SIGINT`/`SIGTERM`) was observed on the unified
+    /// [`CancelToken`] (or latched in a test).
+    fn poll_terminated(&self, _now: Duration) -> bool {
+        self.is_terminated()
+    }
+
+    /// Binds this pool to the process's unified [`bstd::procs::CommandInterrupt`] token.
+    fn arm(&self) {
+        self.cancel.set(CancelToken::active());
     }
 
     #[cfg(test)]
     fn set_terminated_for_test(&self) {
-        self.terminate.set(true);
+        self.stopped_by.set(Some(By::Interrupt));
     }
 
-    fn terminate(&self, now: Duration) -> Result<bool, OneError> {
-        if self.terminate.get() {
-            return Ok(true);
-        }
-        let mut slot = self.held.borrow_mut();
-        let held = match &mut *slot {
-            Some(held) => held,
-            empty @ None => empty.insert(Held::hold().map_err(OneError::Signals)?),
-        };
-        if held.take_terminate(now) {
-            self.terminate.set(true);
-        }
-        Ok(self.terminate.get())
+    #[cfg(test)]
+    fn arm_token_for_test(&self, token: CancelToken) {
+        self.cancel.set(token);
+    }
+
+    fn terminate(&self, now: Duration) -> bool {
+        self.poll_terminated(now)
     }
 }
 
@@ -1704,6 +1722,10 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
 
     fn terminated(&mut self) -> Result<bool, RunError> {
         Ok(self.signals.poll_terminated(Duration::from_nanos((self.now)().0)))
+    }
+
+    fn stopped_by(&self) -> Option<By> {
+        self.signals.stopped_by()
     }
 }
 
@@ -3341,7 +3363,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                     Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                 }
             }
-            match relay.turn(now, signals.terminate(now)?) {
+            match relay.turn(now, signals.terminate(now)) {
                 RelayAct::Forward => {
                     if let Err(error) = run.terminate() {
                         if is_macos_group_eperm(&error, RunStep::Terminate) {
@@ -5128,7 +5150,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     let launched = Selected { suites: launches.as_mut_slice(), rows: locations };
     let mut refuse = Selected { suites: checks.as_mut_slice(), rows: locations };
     let signals = Signals::default();
-    signals.arm().map_err(one)?;
+    signals.arm();
     let zygotes = OneEach::new(&launched, &signals, now, alloc, tables)?;
     let mut runner = Runner::new(zygotes, &config.plan, TestHost::THIS, alloc);
     let mut verified_loaded: AVec<'_, bool> = Vec::with_capacity_in(suites.len(), alloc);
@@ -5332,6 +5354,42 @@ mod native_tests {
             !until.passed(now),
             "current_until must credit same-turn host_nanos so send deadline is never already expired"
         );
+    }
+
+    /// Regression proof for Ctrl-C during `blaze test`: `Signals::arm()` binds to the unified
+    /// `CommandInterrupt` token (instead of calling `Held::hold()`, which set `SIGINT = SIG_IGN`),
+    /// so a real OS `SIGINT` immediately flips `Signals::terminate(...)` to `true`, records
+    /// `By::Interrupt`, and wakes `CancelToken::wake_fd()` in `< 1 ms`.
+    #[cfg(unix)]
+    #[test]
+    fn signals_arm_receives_real_sigint_from_command_interrupt() {
+        use blaze_sys::Fd;
+        use blaze_sys::posix::io::{PollEvents, PollFd, poll};
+        use blaze_sys::posix::signal as sig;
+        use bstd::procs::{By, CommandInterrupt, CommandInterruptOpts};
+
+        // Ensure SIGINT starts as SIG_DFL (e.g. if an older test runner spawned us with SIG_IGN).
+        // SAFETY: SIG_DFL is always valid for SIGINT.
+        let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
+
+        let Ok(cmd) = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }) else {
+            panic!("install CommandInterrupt");
+        };
+        let signals = Signals::default();
+        signals.arm();
+        assert!(!signals.is_terminated());
+        assert_eq!(signals.stopped_by(), None);
+
+        let wake_fd = cmd.token().wake_fd().expect("CommandInterrupt self-pipe wake_fd");
+        let _ = sig::raise_signal(sig::SIGINT);
+
+        assert!(signals.is_terminated(), "real SIGINT must cancel test_drive::Signals immediately");
+        assert!(signals.terminate(Duration::ZERO), "terminate() must observe SIGINT");
+        assert_eq!(signals.stopped_by(), Some(By::Interrupt));
+        let mut fds = [PollFd::new(Fd::new(wake_fd), PollEvents::IN)];
+        let ready = poll(&mut fds, Some(blaze_sys::Timespec::ZERO)).expect("non-blocking poll on wake_fd");
+        assert_eq!(ready, 1, "wake_fd must be immediately readable after SIGINT");
+        drop(cmd);
     }
 }
 
@@ -6023,8 +6081,14 @@ mod zero_spawn_tests {
         let chk1 = Name::new(Kind::BodyCheck, ContentId([0x62; 32]));
         let ids = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked_ids, blaze_own::testing::bump());
         let cert = crate::start_list::Certificate::for_tests([0xaa; 32]);
-        let Some(lent) = open_sim_lent(Sim::new(77, Faults::default()), 1, heap) else { panic!("open sim lent") };
-        let (mut cache, _, _, _) = crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap).expect("an empty suite list opens over a fresh store");
+        let lent = match open_sim_lent(Sim::new(77, Faults::default()), 1, heap) {
+            Some(lent) => lent,
+            None => panic!("open sim lent"),
+        };
+        let mut cache = match crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap) {
+            Ok((cache, _, _, _)) => cache,
+            Err(err) => panic!("an empty suite list opens over a fresh store: {err:?}"),
+        };
         let config = LoopConfig {
             plan: blaze_run::plan::Config {
                 width: WIDTH,
@@ -6059,7 +6123,10 @@ mod zero_spawn_tests {
         let runs = InterruptibleRuns { started: Cell::new(0), dropped: Cell::new(0), tick: Cell::new(0) };
         let signals = Signals::default();
         let clock = || Nanos(runs.tick.get());
-        let Ok(pool) = OneEach::new(&runs, &signals, &clock, heap, heap) else { panic!("OneEach") };
+        let pool = match OneEach::new(&runs, &signals, &clock, heap, heap) {
+            Ok(pool) => pool,
+            Err(err) => panic!("OneEach: {err:?}"),
+        };
         let mut runner = Runner::new(pool, &config.plan, TestHost::Macos, heap);
         let mut machine = TestLoop::new(config, heap).expect("test loop");
         let mut pending: AVec<'static, Effect<'static>> = Vec::new_in(heap);
@@ -6096,12 +6163,222 @@ mod zero_spawn_tests {
         );
         // Matched by variant with the rest bound: `matches!` left a must-handle `DriveError` unread.
         match result {
-            Err(DriveError::Interrupted { stopped: WIDTH }) => {}
-            other => panic!("expected DriveError::Interrupted {{ stopped: {WIDTH} }}, got {other:?}"),
+            Err(DriveError::Interrupted { by: By::Interrupt, stopped: WIDTH }) => {}
+            other => panic!("expected DriveError::Interrupted {{ by: By::Interrupt, stopped: {WIDTH} }}, got {other:?}"),
         }
         assert_eq!(runs.started.get(), WIDTH, "remaining queued tests must never start after termination signal");
         assert_eq!(runs.dropped.get(), WIDTH, "all running children must be stopped/dropped on abort");
         assert!(printed.is_empty(), "interrupted tests must not spam failure/signal reports: {printed}");
+    }
+
+    /// Regression proof for Ctrl-C during `blaze test`: with the ONE unified `CommandInterrupt`
+    /// installed (instead of `Held::hold()`, which set `SIGINT = SIG_IGN`), a real OS `SIGINT`
+    /// cancels `Signals` immediately via `CancelToken`, makes `Signals::wake_fd()` readable,
+    /// aborts only the running children through `Runner` + `TestLoop` + `drive_pending`, and
+    /// returns `DriveError::Interrupted { by: By::Interrupt, stopped: WIDTH }`.
+    #[cfg(unix)]
+    #[test]
+    fn real_sigint_cancels_test_drive_via_command_interrupt_token() {
+        use blaze_core::sim::Sim;
+        use blaze_run::plan::Asked;
+        use blaze_sys::posix::signal as sig;
+        use bstd::procs::{CommandInterrupt, CommandInterruptOpts};
+
+        // Ensure SIGINT starts as SIG_DFL (e.g. if an older test runner spawned us with SIG_IGN).
+        // SAFETY: SIG_DFL is always valid for SIGINT.
+        let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
+
+        const TOTAL: u32 = 8;
+        const WIDTH: u32 = 2;
+
+        struct LiveSigintZygotes<'s> {
+            signals: &'s Signals,
+            started: u32,
+            running: u32,
+            killed: u32,
+            tick: u64,
+            sent_sigint: bool,
+            ready_pending: bool,
+            heard_ready: bool,
+        }
+
+        impl Zygotes for LiveSigintZygotes<'_> {
+            fn start(&mut self, _suite: SuiteId, _width: u32) -> Result<Start, RunError> {
+                self.ready_pending = true;
+                Ok(Start::Running)
+            }
+
+            fn ask(&mut self, _row: u32, _test: TestId, _budget: Nanos) -> Result<(), RunError> {
+                self.started += 1;
+                self.running += 1;
+                if self.started == WIDTH && !self.sent_sigint {
+                    self.sent_sigint = true;
+                    let _ = sig::raise_signal(sig::SIGINT);
+                }
+                Ok(())
+            }
+
+            fn end(&mut self) -> Result<(), RunError> {
+                Ok(())
+            }
+
+            fn kill(&mut self) -> Result<(), RunError> {
+                self.killed += self.running;
+                self.running = 0;
+                Ok(())
+            }
+
+            fn wait(&mut self, _until: Nanos) -> Result<(), RunError> {
+                self.tick += 1_000_000;
+                if self.ready_pending {
+                    self.ready_pending = false;
+                    self.heard_ready = true;
+                }
+                Ok(())
+            }
+
+            fn heard_len(&self) -> usize {
+                usize::from(self.heard_ready)
+            }
+
+            fn heard(&self, at: usize) -> Option<Heard<'_>> {
+                if self.heard_ready && at == 0 { Some(Heard::Ready) } else { None }
+            }
+
+            fn clear(&mut self) {
+                self.heard_ready = false;
+            }
+
+            fn now(&self) -> Nanos {
+                Nanos(self.tick)
+            }
+
+            fn parked(&self, _row: u32) -> Nanos {
+                Nanos(0)
+            }
+
+            fn terminated(&mut self) -> Result<bool, RunError> {
+                Ok(self.signals.terminate(Duration::from_nanos(self.now().0)))
+            }
+
+            fn stopped_by(&self) -> Option<By> {
+                self.signals.stopped_by()
+            }
+        }
+
+        struct NoRefusal;
+        impl Refuse for NoRefusal {
+            fn refusal(&mut self, _: u32) -> Result<Option<&str>, OneError> {
+                Ok(None)
+            }
+        }
+
+        let cmd_interrupt = match CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }) {
+            Ok(guard) => guard,
+            Err(err) => panic!("install CommandInterrupt: {err:?}"),
+        };
+
+        let heap = blaze_own::testing::heap().alloc();
+        let cx = test_cx();
+        let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([u8::try_from(at).unwrap_or(u8::MAX); 32])));
+        let proofs = StandingProofs;
+        let asked_ids = IdsAsked::default();
+        let chk0 = Name::new(Kind::BodyCheck, ContentId([0x61; 32]));
+        let chk1 = Name::new(Kind::BodyCheck, ContentId([0x62; 32]));
+        let ids = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked_ids, blaze_own::testing::bump());
+        let cert = crate::start_list::Certificate::for_tests([0xab; 32]);
+        let lent = match open_sim_lent(Sim::new(78, Faults::default()), 1, heap) {
+            Some(lent) => lent,
+            None => panic!("open sim lent"),
+        };
+        let mut cache = match crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap) {
+            Ok((cache, _, _, _)) => cache,
+            Err(err) => panic!("empty test cache: {err:?}"),
+        };
+        let config = LoopConfig {
+            plan: blaze_run::plan::Config {
+                width: WIDTH,
+                deadline: Nanos(60_000_000_000),
+                run_all: false,
+                ignored: blaze_run::plan::Ignored::Skip,
+                benches: false,
+                filter: blaze_run::plan::Filter::All,
+                skip: &[],
+            },
+            style: blaze_run::report::Style::text(80, false),
+            list: false,
+            run: blaze_run::CheckoutKey([9; 32]),
+            suites: 1,
+        };
+        let mut asked = Vec::with_capacity_in(TOTAL as usize, heap);
+        let mut owners = Vec::with_capacity_in(TOTAL as usize, heap);
+        for i in 0..TOTAL {
+            asked.push(Asked {
+                test: TestId([i as u8 + 1; 32]),
+                path: "t",
+                ignore: None,
+                bench: false,
+                should_panic: blaze_run::plan::ShouldPanic::No,
+            });
+            owners.push(SuiteId(0));
+        }
+        let heads = [Head::EMPTY];
+        let signals = Signals::default();
+        let token = cmd_interrupt.token();
+        signals.arm_token_for_test(token);
+        assert!(token.wake_fd().is_some(), "CommandInterrupt must expose wake_fd for poll() wakeup");
+        let pool = LiveSigintZygotes {
+            signals: &signals,
+            started: 0,
+            running: 0,
+            killed: 0,
+            tick: 0,
+            sent_sigint: false,
+            ready_pending: false,
+            heard_ready: false,
+        };
+        let mut runner = Runner::new(pool, &config.plan, TestHost::Macos, heap);
+        let mut machine = match TestLoop::new(config, heap) {
+            Ok(machine) => machine,
+            Err(err) => panic!("test loop: {err:?}"),
+        };
+        let mut pending: AVec<'static, Effect<'static>> = Vec::new_in(heap);
+        if machine
+            .begin_inventory(asked, owners.as_slice(), &heads, Postings::EMPTY, &[], 0, runner.zygotes().now(), &mut pending)
+            .is_err()
+        {
+            panic!("begin inventory");
+        }
+        if machine.step(Event::Checked { errors: 0 }, runner.zygotes().now(), &mut pending).is_err() {
+            panic!("checked");
+        }
+
+        let entered_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::EnteredFn<'static>)>> = RefCell::new(Vec::new_in(heap));
+        let read_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::RecordedRead<'static>)>> = RefCell::new(Vec::new_in(heap));
+        let mut refuse = NoRefusal;
+        let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
+        let mut print = |_bytes: &[u8]| -> Result<(), DriveError> { Ok(()) };
+        let result = drive_pending(
+            &mut machine,
+            pending,
+            10_000,
+            10_000,
+            &mut runner,
+            &mut refuse,
+            &mut cache,
+            &entered_sink,
+            &read_sink,
+            &mut on_run,
+            &mut print,
+            heap,
+        );
+        match result {
+            Err(DriveError::Interrupted { by: By::Interrupt, stopped: WIDTH }) => {}
+            other => panic!("expected DriveError::Interrupted {{ by: By::Interrupt, stopped: {WIDTH} }}, got {other:?}"),
+        }
+        assert_eq!(runner.zygotes().started, WIDTH, "remaining tests must not start after real SIGINT");
+        assert_eq!(runner.zygotes().killed, WIDTH, "running children must be killed on real SIGINT");
+        drop(cmd_interrupt);
     }
 
     /// End-to-end driver proof through `prepare_suites_with_opts` + `drive_pending`:

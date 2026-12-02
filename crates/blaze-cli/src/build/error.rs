@@ -145,6 +145,8 @@ pub enum ExportCliError {
     /// Marking the published file executable (`0o755`) failed.
     #[cfg(unix)]
     Chmod { path: AString<'static>, errno: blaze_sys::Errno },
+    /// Build interrupted by `SIGINT` or `SIGTERM`.
+    Interrupted(bstd::procs::By),
 }
 
 /// Why the local LTO cache (`HomeLtoCache`) stopped: its first store fault, kept and returned
@@ -235,6 +237,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::WriteOutput(error) => write!(f, "blaze build: writing executable: {error} (engine_export.rs)"),
             #[cfg(unix)]
             ExportCliError::Chmod { path, errno } => write!(f, "blaze build: chmod 0755 `{}` failed: {errno:?} (engine_export.rs)", path.as_str()),
+            ExportCliError::Interrupted(by) => write!(f, "blaze build: interrupted by {}", by.name()),
         }
     }
 }
