@@ -384,6 +384,7 @@ pub(crate) fn command(
     let checking_label = checking_target(&flags, env, cx.frame());
     let mut doctest_pkgs: std::vec::Vec<std::string::String> = std::vec::Vec::new();
     let mut check_errors: u32 = 0;
+    let mut check_blocked = false;
     let lined = crate::run_line::watched_run(cx, err, clock, line, status_opts, |watch, bg, status_out| {
         status_out.checking(checking_label.as_str());
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
@@ -391,6 +392,15 @@ pub(crate) fn command(
         check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, |standing, phases, rng| {
             let (root, frame) = (standing.checkout, standing.frame);
             check_errors = standing.errors;
+            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false) {
+                check_blocked = true;
+                watch.see(blaze_screen::Step::Says);
+                if let Err(why) = write_start_profile(cx, root, phases, frame) {
+                    let said_as = if command == Command::Run { "run" } else { "test" };
+                    return Err(first_of(cx, err, said_as, why, Ok::<_, CliError>(status)));
+                }
+                return Ok(status);
+            }
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
@@ -436,7 +446,7 @@ pub(crate) fn command(
         })
     });
     let status = lined.map_err(CliError::RunLine)??;
-    if include_doctests && check_errors == 0 {
+    if include_doctests && check_errors == 0 && !check_blocked {
         let pkg_refs: std::vec::Vec<&str> = doctest_pkgs.iter().map(std::string::String::as_str).collect();
         let doc_summary = crate::doctest::run_doctests_for_checkout(
             cx, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, pkg_refs.as_slice(), doc_only,
@@ -2704,6 +2714,29 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(bin, whole);
         assert_ne!(bin, a);
+    }
+
+    #[test]
+    fn check_blocks_start_stops_all_commands_on_task_failures_without_breaking_d151() {
+        let code = |errors: u32, failures: u32, status: super::Status, stop_on_errors: bool| -> Option<u8> {
+            crate::engine_check::check_blocks_start(errors, failures, status, stop_on_errors).map(|s| s.0)
+        };
+
+        // `error[unsafe-blocked]` or failed `MacroModule` / `CrateScope`: 1 failure, 0 errors.
+        // Every downstream runner (`test`, `run`, `build`, `ci`) must exit cleanly with status 1
+        // before querying missing `CrateScope` rows.
+        assert_eq!(code(0, 1, super::Status::FAILED, false), Some(super::Status::FAILED.0));
+        assert_eq!(code(0, 1, super::Status::FAILED, true), Some(super::Status::FAILED.0));
+        assert_eq!(code(0, 1, super::Status::OK, false), Some(super::Status::FAILED.0));
+
+        // Body-level compile errors with zero task failures: `build` stops (`stop_on_errors = true`),
+        // while `test` / `run` proceed to D151's per-call gate (`stop_on_errors = false`).
+        assert_eq!(code(2, 0, super::Status::FAILED, true), Some(super::Status::FAILED.0));
+        assert_eq!(code(2, 0, super::Status::FAILED, false), None);
+
+        // Clean check: all commands proceed.
+        assert_eq!(code(0, 0, super::Status::OK, false), None);
+        assert_eq!(code(0, 0, super::Status::OK, true), None);
     }
 
     #[test]

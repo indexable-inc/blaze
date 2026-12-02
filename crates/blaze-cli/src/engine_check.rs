@@ -1338,6 +1338,7 @@ fn edge_at<'l, R>(
         None => bstd::mem::format_in!(frame, "{}", flags.dir.unwrap_or(".")),
     };
     let mut shown = print::Shown::new(caps, view, shown_root.as_str(), frame);
+    shown.command = flags.rerun_command_in(frame);
     shown.each = flags.each;
     shown.verbose = flags.verbose;
     // `check` owns stdout for the request, so a standing answer may transfer its persisted
@@ -1361,13 +1362,17 @@ fn edge_at<'l, R>(
         every: flags.status_every.map(|seconds| core::time::Duration::from_secs(u64::from(seconds.get()))),
         plant: crate::engine_status::Plant::None,
     };
+    #[cfg(test)]
+    let edge_toolchain = TEST_TOOLCHAIN.with(|cell| cell.get()).unwrap_or(blaze_toolchain::PINNED);
+    #[cfg(not(test))]
+    let edge_toolchain = blaze_toolchain::PINNED;
     // One request's options; `--fix` asks two requests of the one edge.
     let opts = || Opts {
         status,
         tools,
         producers,
         workers,
-        toolchain: blaze_toolchain::PINNED,
+        toolchain: edge_toolchain,
         heap,
         place,
         fresh: false,
@@ -1396,6 +1401,45 @@ fn edge_at<'l, R>(
     then(edge, phases)
 }
 
+/// The one `edge` for `check_command`, `engine_start`, `build`, and `ci_command`!
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TOOLCHAIN: core::cell::Cell<Option<blaze_toolchain::ToolchainId>> = const { core::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `edge(...)` resolving `toolchain` to `id` (fixture shelf) instead of
+/// `blaze_toolchain::PINNED`, for hermetic in-process CLI command tests.
+#[cfg(test)]
+pub(crate) fn with_test_toolchain<R>(id: blaze_toolchain::ToolchainId, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<blaze_toolchain::ToolchainId>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TOOLCHAIN.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_TOOLCHAIN.with(|cell| cell.replace(Some(id)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether a downstream start command (`run` / `test` / `build` / `ci`) must skip opening
+/// `CrateScope` records and return the check's failure status directly.
+///
+/// - Any task-level check failure (`failures > 0`, including `error[unsafe-blocked]` or a failed
+///   `MacroModule` / `Script` / `CrateScope` task) leaves required `CrateScope` rows absent from
+///   the answer: ALL start commands (`test`, `run`, `build`, `ci`) stop cleanly with exit code 1
+///   instead of cascading into `RunNamesError::NotAnswered`.
+/// - Body/lint errors with zero task failures (`errors > 0 && failures == 0`) stop `build`
+///   (`stop_on_errors = true`), while `run` and `test` continue to D151's call gate
+///   (`stop_on_errors = false`) so uncalled broken bodies do not block clean runs/tests.
+pub(crate) const fn check_blocks_start(errors: u32, failures: u32, status: Status, stop_on_errors: bool) -> Option<Status> {
+    if failures > 0 || (stop_on_errors && errors > 0) {
+        Some(if status.0 == Status::OK.0 { Status::FAILED } else { status })
+    } else {
+        None
+    }
+}
+
 /// What a start reads after its check (section R, "THE CONTRACT OF E3"): the answer the check
 /// just stored, read back in place from the store, and the edge's handles the start needs. The
 /// gate is the call: nothing here refuses a body; the parent refuses a body that is not
@@ -1421,6 +1465,10 @@ pub(crate) struct Standing<'r, 'm> {
     pub(crate) names: &'r dyn Fn(Name) -> Option<blaze_drive::Input>,
     /// How many errors the check printed (the summary line is already out).
     pub(crate) errors: u32,
+    /// How many task/check failures the check printed (e.g. `error[unsafe-blocked]`, failed
+    /// `MacroModule` / `Script` / `CrateScope` tasks). When nonzero, downstream `run` / `test` /
+    /// `build` / `ci` return cleanly without querying missing `CrateScope` rows.
+    pub(crate) failures: u32,
     /// The check's exit status: what `run` and `test` say when nothing starts.
     pub(crate) status: Status,
     /// The edge's handles: where the command runs and with what.
@@ -3271,6 +3319,7 @@ pub(crate) fn open_pinned_standing<R>(
         graph,
         names: &input,
         errors: 0,
+        failures: 0,
         status: Status::OK,
         checkout: &root,
         place,
@@ -4598,6 +4647,7 @@ fn check_and_open<R>(
                     graph,
                     names: &input,
                     errors,
+                    failures: checked.failures,
                     status: checked.status,
                     checkout: root,
                     place,
@@ -4830,6 +4880,9 @@ pub(crate) const REQUEST_FRAME: usize = 64 << 30;
 /// What one [`check`] did: its exit status, and the engine's counts.
 pub(crate) struct Checked {
     pub(crate) status: Status,
+    /// Task-level and printed failure count (`shown.counts.failures + tally.failures`), including
+    /// `error[unsafe-blocked]` refusals and failed `MacroModule` / `Script` / `CrateScope` tasks.
+    pub(crate) failures: u32,
     /// The tasks planned.
     pub(crate) tasks: u32,
     /// The tasks the engine entered.
@@ -7896,6 +7949,7 @@ fn checking<'f, 's: 'f>(
         kept.extend(because.iter().copied());
         Ok(blaze_own::Box::new_in(Checked {
             status,
+            failures: shown.counts.failures.saturating_add(tally.failures),
             tasks: u32::try_from(planned.len()).unwrap_or(u32::MAX),
             entered: report.entered,
             phases: ran,
@@ -8341,6 +8395,7 @@ fn print_answer<'m, 'f, 'a>(
     let (ran_stages, not_stages) = crate::check_coverage(names.is_some(), bodies_whole, bodies_whole && tally.borrows == 0, frame);
     let coverage = (!not_stages.is_empty()).then_some(blaze_report::frame::Coverage { ran: &ran_stages, not: &not_stages });
     let silent_clean = shown.quiet_when_clean
+        && shown.counts.failures == 0
         && shown.counts.errors == 0
         && shown.counts.warnings == 0
         && unchecked == 0
@@ -8431,7 +8486,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     (request_mem, heap): (&core::cell::OnceCell<crate::engine_phase_mem::RequestMem>, &'static blaze_own::Heap),
     frame: &'f Frame,
     out: &Out,
-) -> Result<(Status, crate::engine_lines::Tally), CliError> {
+) -> Result<(Status, crate::engine_lines::Tally, u32), CliError> {
     let (chosen, now_places, journal_counts) = journal;
     let facts = pointer.facts;
     // A rendered view is immutable under its semantic lines key and presentation.  A hit
@@ -8473,6 +8528,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     let (ran_stages, not_stages) = crate::check_coverage(facts.printed.names, whole, whole && tally.borrows == 0, frame);
     let coverage = (!not_stages.is_empty()).then_some(blaze_report::frame::Coverage { ran: &ran_stages, not: &not_stages });
     let silent_clean = shown.quiet_when_clean
+        && shown.counts.failures == 0
         && shown.counts.errors == 0
         && shown.counts.warnings == 0
         && tally.unchecked == 0
@@ -8533,7 +8589,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         store.renew(&to_renew, toolchain)?;
     }
     crate::store::Store::after_answer(store, cx, &mut blaze_drive::profile::Profile::default())?;
-    Ok((status, tally))
+    Ok((status, tally, shown.counts.failures.saturating_add(tally.failures)))
 }
 
 /// The certificate's profile and its [`Checked`]: a call of its own, so the result's lists and
@@ -8543,7 +8599,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
 fn certificate_checked(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    (status, tally): (Status, crate::engine_lines::Tally),
+    (status, tally, failures): (Status, crate::engine_lines::Tally, u32),
     sweep_counts: crate::journal_sweep::SweepCounts,
     journal_counts: &crate::journal_checkpoint::Counts,
     cleanup: &crate::store::roots::CleanupLine,
@@ -8565,6 +8621,7 @@ fn certificate_checked(
     // it) and has no lifetime, so its lists are on the process heap; boxed there ([`BoxedChecked`]).
     Ok(blaze_own::Box::new_in(Checked {
         status,
+        failures,
         tasks: 0,
         entered: 0,
         phases: blaze_own::Vec::new_in(heap.alloc()),
