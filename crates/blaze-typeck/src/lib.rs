@@ -87,7 +87,7 @@ pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::drop_with;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
-pub use rules::args_inline::{ArgsMisuse, TypedFinding};
+pub use rules::args_inline::{ArgsMisuse, PodAttrKind, TypedFinding};
 pub use rules::view_types::{InferredMethodView, infer_private_method_view};
 pub use blaze_ty::view_ty::{FieldSet, FieldView};
 pub use rules::capability::{
@@ -329,5 +329,7 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     // Definite-initialization verification for `&out T` and `&out [T]` parameters (rules/out_init.rs).
     m.check_out_refs()?;
     // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
-    m.check_match_exhaustiveness()
+    m.check_match_exhaustiveness()?;
+    // Compiler-verified `#[blaze::pod]` and `#[blaze::zeroable]` invariants (rules/pod_check.rs).
+    m.pod_zeroable_adts()
 }

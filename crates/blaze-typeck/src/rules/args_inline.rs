@@ -65,6 +65,15 @@ impl ArgsMisuse {
     }
 }
 
+/// Which compiler-verified byte-validity attribute failed on an ADT (`rules/pod_check.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PodAttrKind {
+    /// `#[blaze::pod]` (requires `#[repr(C)]`/`#[repr(transparent)]`, zero padding, all bit patterns valid).
+    Pod = 0,
+    /// `#[blaze::zeroable]` (requires all-zero bit pattern to be valid for every field).
+    Zeroable = 1,
+}
+
 /// A finding of a lint the body check decides from types (rule 81): a record keyed like the
 /// check, with no level and an item-relative range (rule 71).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -124,6 +133,14 @@ pub enum TypedFinding {
         borrowed: bool,
         at: Range,
     },
+    /// `pod-invariant` / `zeroable-invariant`: a `#[blaze::pod]` or `#[blaze::zeroable]` ADT
+    /// violated its compiler-checked layout or bit-validity invariant (`rules/pod_check.rs`).
+    PodInvariant {
+        adt: ItemKey,
+        kind: PodAttrKind,
+        violation: blaze_ty::pod_ty::PodViolation,
+        at: Range,
+    },
 }
 
 impl TypedFinding {
@@ -137,6 +154,8 @@ impl TypedFinding {
             TypedFinding::LocalBorrowAcrossDo { .. } => "local-borrow-across-do",
             TypedFinding::SuspendInSansIo { .. } => "suspend-in-sans-io",
             TypedFinding::CoarseKeyInItemQuery { .. } => "coarse-key-in-item-query",
+            TypedFinding::PodInvariant { kind: PodAttrKind::Pod, .. } => "pod-invariant",
+            TypedFinding::PodInvariant { kind: PodAttrKind::Zeroable, .. } => "zeroable-invariant",
         }
     }
 
@@ -149,7 +168,8 @@ impl TypedFinding {
             | TypedFinding::CapabilityInSansIo { at, .. }
             | TypedFinding::LocalBorrowAcrossDo { at, .. }
             | TypedFinding::SuspendInSansIo { at, .. }
-            | TypedFinding::CoarseKeyInItemQuery { at, .. } => at,
+            | TypedFinding::CoarseKeyInItemQuery { at, .. }
+            | TypedFinding::PodInvariant { at, .. } => at,
         }
     }
 
@@ -167,6 +187,7 @@ impl TypedFinding {
                 let sub = if param_index > u8::MAX as u32 { u8::MAX } else { param_index as u8 };
                 (at.start, at.end, 6, sub)
             }
+            TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, kind as u8),
         }
     }
 }

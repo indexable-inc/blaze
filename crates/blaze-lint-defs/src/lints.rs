@@ -605,6 +605,12 @@ pub(super) const BLAZE: &[Lint] = &[
     // `unsafe` code disallowed unless `--allow-unsafe` is enabled, checked by blaze-lint's `unsafe-disallowed` rule.
     l("blaze::unsafe_disallowed", Deny, "detects `unsafe` code (`unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`, `#[unsafe(..)]`) when `--allow-unsafe` is not enabled")
         .externally_loaded(),
+    // Compiler-verified `#[blaze::pod]` invariant (`blaze-typeck` `rules/pod_check.rs`).
+    l("blaze::pod_invariant", Deny, "detects a `#[blaze::pod]` type violating POD invariants (non-C/transparent repr, padding bytes, restricted bit patterns, pointers/refs, Drop glue, or interior mutability)")
+        .externally_loaded(),
+    // Compiler-verified `#[blaze::zeroable]` invariant (`blaze-typeck` `rules/pod_check.rs`).
+    l("blaze::zeroable_invariant", Deny, "detects a `#[blaze::zeroable]` type containing a field for which the all-zero bit pattern is invalid (references, NonZero*, NonNull, enums without a 0 discriminant)")
+        .externally_loaded(),
     // blaze-lint's module rules (rules.rs `MODULES`), in rule-id order (49..): each at the
     // level its file states; one a crate turns on by `#![deny(blaze::<lint>)]` is allowed here.
     l("blaze::discarded_error", Allow, "detects an error dropped where nothing says so (`.ok()`, `let _ =` on a call, `Err(_)`, `if let Ok(..)` with no `else`, `.is_ok();`, a conversion's `.unwrap_or(..)`), where it is propagated, matched by variant, `absent_if`'d or given to `bstd::error::ignored`")

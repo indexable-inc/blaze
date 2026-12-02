@@ -72,6 +72,10 @@ impl fmt::Display for CastError {
 
 impl core::error::Error for CastError {}
 
+/// Canonical error type returned by fallible `bstd::pod` casts (`from_bytes`, `from_bytes_mut`,
+/// `cast_slice`, `cast_slice_mut`).
+pub type PodCastError = CastError;
+
 // -------------------------------------------------------------------------------------------------
 // Core Marker Traits
 // -------------------------------------------------------------------------------------------------
@@ -133,6 +137,9 @@ pub unsafe trait CheckedBitPattern: Copy + 'static {
     /// Returns `true` iff `bits` encodes a valid value of `Self`.
     fn is_valid_bit_pattern(bits: &Self::Bits) -> bool;
 }
+
+/// Alias for [`CheckedBitPattern`]: types with compiler- or runtime-checked bit validity.
+pub use CheckedBitPattern as BitValid;
 
 #[inline(always)]
 const fn assert_transparent_layout<A, B>() {
@@ -398,6 +405,13 @@ pub fn zeroed<T: Zeroable>() -> T {
     pod_zeroed()
 }
 
+/// Initializes an uninitialized [`crate::out_ref::OutRef`] slot with all-zero bytes, consuming
+/// the linear output reference and returning `&mut T` with zero `unsafe`.
+#[inline]
+pub fn zeroed_out<'a, T: Zeroable>(dst: crate::out_ref::OutRef<'a, T>) -> &'a mut T {
+    dst.write(pod_zeroed())
+}
+
 /// Overwrites `dst` with all-zero bytes in place.
 #[inline]
 pub fn write_zeroes<T: Zeroable>(dst: &mut T) {
@@ -406,13 +420,19 @@ pub fn write_zeroes<T: Zeroable>(dst: &mut T) {
 
 /// Overwrites every element of `dst` with zeroes in place.
 #[inline]
-pub fn fill_zeroes<T: Zeroable>(dst: &mut [T]) {
+pub fn fill_zeroed<T: Zeroable>(dst: &mut [T]) {
     if size_of::<T>() == 0 || dst.is_empty() {
         return;
     }
     for item in dst.iter_mut() {
         *item = pod_zeroed();
     }
+}
+
+/// Alias for [`fill_zeroed`]: overwrites every element of `dst` with zeroes in place.
+#[inline]
+pub fn fill_zeroes<T: Zeroable>(dst: &mut [T]) {
+    fill_zeroed(dst);
 }
 
 /// Allocates a [`Vec<T, A>`] of `len` zeroed elements in `alloc`, returning [`AllocFailure`] on OOM.
@@ -489,61 +509,101 @@ pub fn cast_mut<A: Pod, B: Pod>(a: &mut A) -> &mut B {
     }
 }
 
+/// Reinterprets `&T` as a byte slice `&[u8]` of length `size_of::<T>()` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes<T: NoUninit>(val: &T) -> &[u8] {
+    pod_as_bytes(slice::from_ref(val))
+}
+
+/// Reinterprets `&mut T` as a mutable byte slice `&mut [u8]` of length `size_of::<T>()` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes_mut<T: Pod>(val: &mut T) -> &mut [u8] {
+    pod_as_bytes_mut(slice::from_mut(val))
+}
+
+/// Reinterprets `&[T]` as a contiguous byte slice `&[u8]` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes_slice<T: NoUninit>(s: &[T]) -> &[u8] {
+    pod_as_bytes(s)
+}
+
+/// Reinterprets `&mut [T]` as a contiguous mutable byte slice `&mut [u8]` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes_slice_mut<T: Pod>(s: &mut [T]) -> &mut [u8] {
+    pod_as_bytes_mut(s)
+}
+
 /// Reinterprets `&T` as a byte slice `&[u8]` of length `size_of::<T>()`.
 #[inline]
 #[must_use]
 pub fn bytes_of<T: NoUninit>(t: &T) -> &[u8] {
-    pod_as_bytes(slice::from_ref(t))
+    as_bytes(t)
 }
 
 /// Reinterprets `&mut T` as a mutable byte slice `&mut [u8]` of length `size_of::<T>()`.
 #[inline]
 #[must_use]
 pub fn bytes_of_mut<T: Pod>(t: &mut T) -> &mut [u8] {
-    pod_as_bytes_mut(slice::from_mut(t))
+    as_bytes_mut(t)
 }
 
 /// Reinterprets `&[T]` as a contiguous byte slice `&[u8]`.
 #[inline]
 #[must_use]
 pub fn bytes_of_slice<T: NoUninit>(s: &[T]) -> &[u8] {
-    pod_as_bytes(s)
+    as_bytes_slice(s)
 }
 
 /// Reinterprets `&mut [T]` as a contiguous mutable byte slice `&mut [u8]`.
 #[inline]
 #[must_use]
 pub fn bytes_of_slice_mut<T: Pod>(s: &mut [T]) -> &mut [u8] {
-    pod_as_bytes_mut(s)
+    as_bytes_slice_mut(s)
 }
 
-/// Fallible borrow of `bytes` as `&T` (requires exact length and target alignment).
+/// Borrows `bytes` as `&T`, verifying exact length (`size_of::<T>()`) and pointer alignment.
 #[inline]
-pub fn try_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, CastError> {
+pub fn from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, PodCastError> {
     pod_from_bytes(bytes)
 }
 
-/// Panicking borrow of `bytes` as `&T`.
+/// Alias for [`from_bytes`]: fallible borrow of `bytes` as `&T`.
+#[inline]
+pub fn try_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, PodCastError> {
+    pod_from_bytes(bytes)
+}
+
+/// Panicking borrow of `bytes` as `&T`. Prefer [`from_bytes`] for fallible decoding.
 #[inline]
 #[must_use]
-pub fn from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> &T {
-    match try_from_bytes(bytes) {
+pub fn must_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> &T {
+    match from_bytes(bytes) {
         Ok(v) => v,
         Err(e) => panic!("{e}"),
     }
 }
 
-/// Fallible mutable borrow of `bytes` as `&mut T` (requires exact length and target alignment).
+/// Mutably borrows `bytes` as `&mut T`, verifying exact length (`size_of::<T>()`) and alignment.
 #[inline]
-pub fn try_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, CastError> {
+pub fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, PodCastError> {
     pod_from_bytes_mut(bytes)
 }
 
-/// Panicking mutable borrow of `bytes` as `&mut T`.
+/// Alias for [`from_bytes_mut`]: fallible mutable borrow of `bytes` as `&mut T`.
+#[inline]
+pub fn try_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, PodCastError> {
+    pod_from_bytes_mut(bytes)
+}
+
+/// Panicking mutable borrow of `bytes` as `&mut T`. Prefer [`from_bytes_mut`].
 #[inline]
 #[must_use]
-pub fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
-    match try_from_bytes_mut(bytes) {
+pub fn must_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
+    match from_bytes_mut(bytes) {
         Ok(v) => v,
         Err(e) => panic!("{e}"),
     }
@@ -551,7 +611,7 @@ pub fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
 
 /// Reads a `T` by value from `bytes` regardless of alignment (requires `bytes.len() == size_of::<T>()`).
 #[inline]
-pub fn try_pod_read_unaligned<T: AnyBitPattern>(bytes: &[u8]) -> Result<T, CastError> {
+pub fn try_pod_read_unaligned<T: AnyBitPattern>(bytes: &[u8]) -> Result<T, PodCastError> {
     pod_read_unaligned_bytes(bytes)
 }
 
@@ -565,33 +625,45 @@ pub fn pod_read_unaligned<T: AnyBitPattern>(bytes: &[u8]) -> T {
     }
 }
 
-/// Fallible slice cast `&[A] -> &[B]`.
+/// Reinterprets `&[A]` as `&[B]`, checking element size divisibility and pointer alignment.
 #[inline]
-pub fn try_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], CastError> {
+pub fn cast_slice<A: NoUninit, B: AnyBitPattern>(s: &[A]) -> Result<&[B], PodCastError> {
+    pod_cast_slice(s)
+}
+
+/// Alias for [`cast_slice`]: fallible slice cast `&[A] -> &[B]`.
+#[inline]
+pub fn try_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], PodCastError> {
     pod_cast_slice(a)
 }
 
-/// Panicking slice cast `&[A] -> &[B]`.
+/// Panicking slice cast `&[A] -> &[B]`. Prefer [`cast_slice`].
 #[inline]
 #[must_use]
-pub fn cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> &[B] {
-    match try_cast_slice(a) {
+pub fn must_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> &[B] {
+    match cast_slice(a) {
         Ok(s) => s,
         Err(e) => panic!("{e}"),
     }
 }
 
-/// Fallible mutable slice cast `&mut [A] -> &mut [B]`.
+/// Reinterprets `&mut [A]` as `&mut [B]`, checking element size divisibility and pointer alignment.
 #[inline]
-pub fn try_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], CastError> {
+pub fn cast_slice_mut<A: Pod, B: Pod>(s: &mut [A]) -> Result<&mut [B], PodCastError> {
+    pod_cast_slice_mut(s)
+}
+
+/// Alias for [`cast_slice_mut`]: fallible mutable slice cast `&mut [A] -> &mut [B]`.
+#[inline]
+pub fn try_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], PodCastError> {
     pod_cast_slice_mut(a)
 }
 
-/// Panicking mutable slice cast `&mut [A] -> &mut [B]`.
+/// Panicking mutable slice cast `&mut [A] -> &mut [B]`. Prefer [`cast_slice_mut`].
 #[inline]
 #[must_use]
-pub fn cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> &mut [B] {
-    match try_cast_slice_mut(a) {
+pub fn must_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> &mut [B] {
+    match cast_slice_mut(a) {
         Ok(s) => s,
         Err(e) => panic!("{e}"),
     }
@@ -672,7 +744,9 @@ unsafe impl<T: ?Sized + 'static> Pod for PhantomData<T> {}
 unsafe impl<T> Zeroable for *const T {}
 unsafe impl<T> Zeroable for *mut T {}
 
-// SAFETY: `bool` is 1 byte with no padding; valid bit patterns are `0` and `1`.
+// SAFETY: `bool` is 1 byte with no padding; `0` is `false` (valid `Zeroable`), and valid bit
+// patterns are `0` and `1` (NOT `Pod` / `AnyBitPattern`).
+unsafe impl Zeroable for bool {}
 unsafe impl NoUninit for bool {}
 unsafe impl CheckedBitPattern for bool {
     type Bits = u8;
@@ -907,17 +981,34 @@ mod tests {
         assert_eq!(arr, 0x0102_0304_u32.to_ne_bytes());
 
         let mut hdr = Header { magic: 0x424C_5A31, version: 2, flags: 7 };
-        let b = bytes_of(&hdr);
+        let b = as_bytes(&hdr);
         assert_eq!(b.len(), 8);
+        assert_eq!(b, bytes_of(&hdr));
         let decoded: Header = pod_read_unaligned(b);
         assert_eq!(decoded, hdr);
-        assert_eq!(*from_bytes::<Header>(b), hdr);
+        assert_eq!(from_bytes::<Header>(b), Ok(&hdr));
+        assert_eq!(*must_from_bytes::<Header>(b), hdr);
 
-        bytes_of_mut(&mut hdr).fill(0);
+        as_bytes_mut(&mut hdr).fill(0);
         assert_eq!(hdr, zeroed::<Header>());
 
+        // Mutable borrow from aligned bytes round-trip.
+        let mut hdr_buf = [0u32; 2];
+        let hdr_bytes = cast_slice_mut::<u32, u8>(&mut hdr_buf).expect("aligned u32 -> u8");
+        let hdr_mut = from_bytes_mut::<Header>(hdr_bytes).expect("aligned bytes -> &mut Header");
+        hdr_mut.magic = 0xDEAD_BEEF;
+        hdr_mut.version = 3;
+        hdr_mut.flags = 9;
+        assert_eq!(from_bytes::<Header>(as_bytes(&hdr_buf)).expect("back").magic, 0xDEAD_BEEF);
+
+        // `bool` is `Zeroable` (`0` = `false`) and `zeroed_out` initializes `OutRef` safely.
+        assert!(!zeroed::<bool>());
+        let mut slot = MaybeUninit::<Header>::uninit();
+        let init_hdr = zeroed_out(crate::out_ref::OutRef::from_uninit(&mut slot));
+        assert_eq!(*init_hdr, zeroed::<Header>());
+
         let blocks = [AlignedBlock([0xAB; 16]), AlignedBlock([0xCD; 16])];
-        let flat = bytes_of_slice(&blocks);
+        let flat = as_bytes_slice(&blocks);
         assert_eq!(flat.len(), 32);
         assert_eq!(flat[0], 0xAB);
         assert_eq!(flat[16], 0xCD);
@@ -926,19 +1017,22 @@ mod tests {
     #[test]
     fn slice_casts_and_error_cases() {
         let words: [u32; 4] = [1, 2, 3, 4];
-        let raw: &[u8] = cast_slice(&words);
+        let raw: &[u8] = cast_slice(&words).expect("u32 -> u8 slice");
         assert_eq!(raw.len(), 16);
-        assert_eq!(cast_slice::<u8, u32>(raw), &words);
+        assert_eq!(cast_slice::<u8, u32>(raw), Ok(&words[..]));
+        assert_eq!(must_cast_slice::<u8, u32>(raw), &words[..]);
 
-        // Unaligned sub-slice fails alignment check on try_cast_slice, succeeds on pod_read_unaligned.
-        assert_eq!(try_cast_slice::<u8, u32>(&raw[1..5]), Err(CastError::AlignmentMismatch));
-        assert_eq!(try_cast_slice::<u8, u32>(&raw[0..6]), Err(CastError::OutputSliceWouldHaveSlop));
-        assert_eq!(try_from_bytes::<u32>(&raw[0..3]), Err(CastError::SizeMismatch));
-        assert_eq!(try_from_bytes::<u32>(&raw[1..5]), Err(CastError::TargetAlignmentGreaterAndInputNotAligned));
+        // Unaligned sub-slice fails alignment check on cast_slice, succeeds on pod_read_unaligned.
+        assert_eq!(cast_slice::<u8, u32>(&raw[1..5]), Err(PodCastError::AlignmentMismatch));
+        assert_eq!(cast_slice::<u8, u32>(&raw[0..6]), Err(PodCastError::OutputSliceWouldHaveSlop));
+        assert_eq!(from_bytes::<u32>(&raw[0..3]), Err(PodCastError::SizeMismatch));
+        assert_eq!(from_bytes::<u32>(&raw[1..5]), Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned));
 
         let mut buf = [0u32; 2];
-        let bytes = cast_slice_mut::<u32, u8>(&mut buf);
+        let bytes = cast_slice_mut::<u32, u8>(&mut buf).expect("u32 -> u8 mut");
         bytes[0] = 0xAA;
+        assert_eq!(from_bytes_mut::<u32>(&mut bytes[1..5]), Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned));
+        assert_eq!(from_bytes_mut::<u32>(&mut bytes[0..3]), Err(PodCastError::SizeMismatch));
         assert_eq!(bytes_of_slice(&buf)[0], 0xAA);
     }
 
@@ -975,7 +1069,7 @@ mod tests {
         assert_eq!(v.len(), 8);
         assert!(v.iter().all(|h| *h == zeroed()));
         v[3].magic = 123;
-        fill_zeroes(&mut v);
+        fill_zeroed(&mut v);
         assert_eq!(v[3], zeroed());
 
         let opt_nz: Option<NonZeroU32> = zeroed();

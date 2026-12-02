@@ -403,6 +403,16 @@ pub enum Rule {
     /// `#[expect(too_many_arguments)]` / `#[allow(too_many_arguments)]` in non-test code:
     /// `blaze::no_expect_too_many_args`, rules/no_expect_many_args.rs.
     NoExpectTooManyArgs = 67,
+    /// Compiler-verified `#[blaze::pod]` invariant violation (`#[repr(C)]`/`#[repr(transparent)]`,
+    /// zero padding holes, all bit patterns valid, no pointers/refs/Drop/UnsafeCell): a TYPED rule,
+    /// decided by `blaze-typeck` (`rules/pod_check.rs`). Error at every step ([`Step::levels`]).
+    /// The lint `blaze::pod_invariant`.
+    PodInvariant = 68,
+    /// Compiler-verified `#[blaze::zeroable]` invariant violation (all-zero bit pattern invalid for
+    /// a field, e.g. `&T`, `NonZero*`, `NonNull`, enum without 0 discriminant): a TYPED rule,
+    /// decided by `blaze-typeck` (`rules/pod_check.rs`). Error at every step ([`Step::levels`]).
+    /// The lint `blaze::zeroable_invariant`.
+    ZeroableInvariant = 69,
 }
 
 impl Rule {
@@ -447,7 +457,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 53] = [
+    const BUILT_IN: [Rule; 55] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -501,6 +511,8 @@ impl Rule {
         Rule::LinearInLoop,
         Rule::CoarseKeyInItemQuery,
         Rule::UnsafeDisallowed,
+        Rule::PodInvariant,
+        Rule::ZeroableInvariant,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -581,6 +593,8 @@ impl Rule {
             Rule::LinearInLoop => "linear-in-loop",
             Rule::CoarseKeyInItemQuery => "coarse-key-in-item-query",
             Rule::UnsafeDisallowed => "unsafe-disallowed",
+            Rule::PodInvariant => "pod-invariant",
+            Rule::ZeroableInvariant => "zeroable-invariant",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -635,6 +649,8 @@ impl Rule {
             Rule::LinearInLoop => Some("linear_in_loop"),
             Rule::CoarseKeyInItemQuery => Some("coarse_key_in_item_query"),
             Rule::UnsafeDisallowed => Some("unsafe_disallowed"),
+            Rule::PodInvariant => Some("pod_invariant"),
+            Rule::ZeroableInvariant => Some("zeroable_invariant"),
             _ => None,
         }
     }
@@ -658,6 +674,8 @@ impl Rule {
                 | Rule::LocalBorrowAcrossDo
                 | Rule::SuspendInSansIo
                 | Rule::CoarseKeyInItemQuery
+                | Rule::PodInvariant
+                | Rule::ZeroableInvariant
         )
     }
 
@@ -1756,6 +1774,8 @@ impl Step {
             .with(Rule::SuspendInSansIo, Level::Error)
             .with(Rule::CoarseKeyInItemQuery, Level::Error)
             .with(Rule::UnsafeDisallowed, Level::Error)
+            .with(Rule::PodInvariant, Level::Error)
+            .with(Rule::ZeroableInvariant, Level::Error)
     }
 }
 

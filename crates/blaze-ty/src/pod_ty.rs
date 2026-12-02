@@ -424,6 +424,11 @@ pub struct LayoutFlags {
     pub first_interior_mut: Option<u32>,
     /// Whether this layout contains a `#[non_exhaustive]` enum.
     pub non_exhaustive_enum: bool,
+    /// Whether this layout (or a nested struct field) lacks `#[repr(C)]` or `#[repr(transparent)]`.
+    pub invalid_repr: bool,
+    /// First outer field index carrying an invalid repr (`None` if the root struct itself lacks
+    /// `#[repr(C)]` / `#[repr(transparent)]`).
+    pub first_invalid_repr_field: Option<u32>,
     /// First unsized, opaque, or unresolved field (`field_index`).
     pub first_unsized_or_opaque: Option<u32>,
 }
@@ -450,6 +455,10 @@ impl LayoutFlags {
         }
         if child.non_exhaustive_enum {
             self.non_exhaustive_enum = true;
+        }
+        if child.invalid_repr && !self.invalid_repr {
+            self.invalid_repr = true;
+            self.first_invalid_repr_field = Some(field_index);
         }
         if self.first_unsized_or_opaque.is_none() && child.first_unsized_or_opaque.is_some() {
             self.first_unsized_or_opaque = Some(field_index);
@@ -785,6 +794,25 @@ impl<'a> LayoutByteMap<'a> {
         has_drop_impl: bool,
         alloc: Alloc<'a>,
     ) -> Result<Self, PodViolation> {
+        Self::from_fields_with_repr(
+            fields,
+            if packed { Some(1) } else { None },
+            1,
+            has_drop_impl,
+            alloc,
+        )
+    }
+
+    /// Builds a C-ordered struct layout honoring explicit `#[repr(packed(N))]` (`packed_max_align`)
+    /// and `#[repr(align(M))]` (`min_align`), explicitly recording every inter-field and trailing
+    /// padding byte as [`BitValidity::InvalidPadding`].
+    pub fn from_fields_with_repr(
+        fields: &[&LayoutByteMap<'_>],
+        packed_max_align: Option<u32>,
+        min_align: u32,
+        has_drop_impl: bool,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, PodViolation> {
         let mut bytes = AVec::new_in(alloc);
         let mut constraints = AVec::new_in(alloc);
         let mut spans = AVec::new_in(alloc);
@@ -798,7 +826,11 @@ impl<'a> LayoutByteMap<'a> {
 
         for (idx, field_map) in fields.iter().enumerate() {
             let field_idx = u32::try_from(idx).map_err(|_| PodViolation::LayoutOverflow)?;
-            let field_align = if packed { 1 } else { field_map.align.max(1) };
+            let natural_align = field_map.align.max(1);
+            let field_align = match packed_max_align {
+                Some(cap) => natural_align.min(cap.max(1)),
+                None => natural_align,
+            };
             if field_align > max_align {
                 max_align = field_align;
             }
@@ -840,7 +872,7 @@ impl<'a> LayoutByteMap<'a> {
             cursor = next_cursor;
         }
 
-        let final_align = if packed { 1 } else { max_align };
+        let final_align = max_align.max(min_align.max(1));
         let total = align_up_u32(cursor, final_align)?;
         if total > MAX_LAYOUT_BYTES {
             return Err(PodViolation::LayoutOverflow);
@@ -873,6 +905,52 @@ impl<'a> LayoutByteMap<'a> {
     #[inline]
     pub fn mark_non_exhaustive(&mut self) {
         self.flags.non_exhaustive_enum = true;
+    }
+
+    /// Marks the root struct itself as lacking `#[repr(C)]` or `#[repr(transparent)]`
+    /// (e.g. `#[repr(Rust)]`). Preserved and attributed to the enclosing field index if nested.
+    #[inline]
+    pub fn mark_invalid_repr(&mut self) {
+        self.flags.invalid_repr = true;
+        self.flags.first_invalid_repr_field = None;
+    }
+
+    /// Attaches a non-zero scalar valid-range constraint (`NonZero*` / `NonNull<T>` via
+    /// `#[rustc_layout_scalar_valid_range_start(1..)]`) while preserving existing flags.
+    pub fn mark_nonzero_scalar(&mut self, field: u32, ty: Ty) {
+        let len = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        if len == 0 {
+            return;
+        }
+        if len == 1
+            && let Some(first) = self.bytes.first_mut()
+            && *first == BitValidity::AllBitsValid
+        {
+            *first = BitValidity::Restricted { valid_ranges: ValidByteRanges::NON_ZERO_U8 };
+        }
+        self.constraints.push(ScalarConstraint {
+            offset: 0,
+            len,
+            field,
+            ty,
+            kind: ScalarConstraintKind::NonZero,
+        });
+    }
+
+    /// Attaches a restricted scalar valid-range constraint (`#[rustc_layout_scalar_valid_range_*]`)
+    /// while preserving existing flags.
+    pub fn mark_restricted_scalar(&mut self, field: u32, zero_valid: bool, ty: Ty) {
+        let len = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        if len == 0 {
+            return;
+        }
+        self.constraints.push(ScalarConstraint {
+            offset: 0,
+            len,
+            field,
+            ty,
+            kind: ScalarConstraintKind::RestrictedMultiByte { zero_valid },
+        });
     }
 
     /// Total layout size in bytes.
@@ -1092,6 +1170,9 @@ impl SafeTransmuteProof {
 /// Why a type failed [`check_pod_layout`], [`check_zeroable_layout`], or [`check_no_padding_layout`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PodViolation {
+    /// Struct (or nested struct field) is `#[repr(Rust)]` instead of `#[repr(C)]` or
+    /// `#[repr(transparent)]`.
+    InvalidRepr { field: Option<u32> },
     /// Uninitialized padding hole of `len` bytes starting at byte `offset`.
     PaddingHole { offset: u32, len: u32 },
     /// Field has restricted bit patterns (e.g. `bool`, `char`, `NonZeroU32`, partial enum).
@@ -1113,8 +1194,21 @@ pub enum PodViolation {
 impl fmt::Display for PodViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            PodViolation::InvalidRepr { field: None } => {
+                f.write_str("struct must be #[repr(C)] or #[repr(transparent)] (found #[repr(Rust)])")
+            }
+            PodViolation::InvalidRepr { field: Some(field) } => {
+                write!(
+                    f,
+                    "field #{field} must be #[repr(C)] or #[repr(transparent)] (found #[repr(Rust)])"
+                )
+            }
             PodViolation::PaddingHole { offset, len } => {
-                write!(f, "type has a {len}-byte uninitialized padding hole at byte offset {offset}")
+                write!(
+                    f,
+                    "type has a {len}-byte uninitialized padding hole at byte offset {offset}; \
+                     reorder fields by descending alignment or add an explicit `_pad: [u8; {len}]` field"
+                )
             }
             PodViolation::RestrictedBitPattern { field, ty } => {
                 write!(f, "field #{field} ({ty:?}) has restricted valid bit patterns")
@@ -1249,6 +1343,9 @@ pub fn check_pod_layout(map: &LayoutByteMap<'_>) -> Result<PodProof, PodViolatio
     }
     if flags.non_exhaustive_enum {
         return Err(PodViolation::NonExhaustiveEnum);
+    }
+    if flags.invalid_repr {
+        return Err(PodViolation::InvalidRepr { field: flags.first_invalid_repr_field });
     }
     if let Some(field) = flags.first_drop_glue {
         return Err(PodViolation::DropGlue { field });
@@ -1631,5 +1728,55 @@ mod tests {
         assert_eq!(err, PodError::Pod(PodViolation::NonExhaustiveEnum));
         let err2: PodError = TransmuteViolation::DropGlue.into();
         assert_eq!(err2, PodError::Transmute(TransmuteViolation::DropGlue));
+    }
+
+    #[test]
+    fn invalid_repr_overalign_padding_and_nonzero_scalar_constraints() {
+        let alloc = test_alloc();
+        let u8_map = LayoutByteMap::all_bits_valid(1, 1, Ty::uint(UintTy::U8), alloc).expect("u8");
+        let u32_map = LayoutByteMap::all_bits_valid(4, 4, Ty::uint(UintTy::U32), alloc).expect("u32");
+
+        // 1. `#[repr(Rust)]` struct is rejected for Pod (`InvalidRepr { field: None }`), accepted for Zeroable.
+        let mut rust_repr = LayoutByteMap::from_fields(&[&u32_map, &u32_map], false, false, alloc).expect("rust");
+        rust_repr.mark_invalid_repr();
+        assert_eq!(check_pod_layout(&rust_repr), Err(PodViolation::InvalidRepr { field: None }));
+        assert!(check_zeroable_layout(&rust_repr).is_ok());
+
+        // 2. Nested `#[repr(Rust)]` struct inside `#[repr(C)]` reports `InvalidRepr { field: Some(1) }`.
+        let outer = LayoutByteMap::from_fields(&[&u32_map, &rust_repr], false, false, alloc).expect("outer");
+        assert_eq!(check_pod_layout(&outer), Err(PodViolation::InvalidRepr { field: Some(1) }));
+        assert!(check_zeroable_layout(&outer).is_ok());
+
+        // 3. `#[repr(C, align(16))]` on single `u32` introduces 12-byte trailing padding hole at offset 4.
+        let over_aligned =
+            LayoutByteMap::from_fields_with_repr(&[&u32_map], None, 16, false, alloc).expect("over_aligned");
+        assert_eq!(over_aligned.size(), 16);
+        assert_eq!(over_aligned.align(), 16);
+        assert_eq!(
+            check_pod_layout(&over_aligned),
+            Err(PodViolation::PaddingHole { offset: 4, len: 12 })
+        );
+
+        // 4. `#[repr(C, packed(2))]` on `(u8, u32)` has 1-byte hole at offset 1.
+        let packed2 =
+            LayoutByteMap::from_fields_with_repr(&[&u8_map, &u32_map], Some(2), 1, false, alloc).expect("packed2");
+        assert_eq!(packed2.size(), 6);
+        assert_eq!(packed2.align(), 2);
+        assert_eq!(
+            check_pod_layout(&packed2),
+            Err(PodViolation::PaddingHole { offset: 1, len: 1 })
+        );
+
+        // 5. Padding diagnostic names the offset/len and suggests reorder or explicit `_pad`.
+        let mut msg = blaze_own::AString::new_in(alloc);
+        let _ = core::fmt::write(&mut msg, format_args!("{}", PodViolation::PaddingHole { offset: 1, len: 3 }));
+        assert!(msg.as_str().contains("_pad: [u8; 3]"), "padding suggestion: {}", msg.as_str());
+        assert!(msg.as_str().contains("reorder"), "padding suggestion: {}", msg.as_str());
+
+        // 6. `mark_nonzero_scalar` rejects both Pod and Zeroable.
+        let mut nz_wrap = LayoutByteMap::from_fields(&[&u32_map], false, false, alloc).expect("nz_wrap");
+        nz_wrap.mark_nonzero_scalar(0, Ty::uint(UintTy::U32));
+        assert!(matches!(check_pod_layout(&nz_wrap), Err(PodViolation::RestrictedBitPattern { .. })));
+        assert!(matches!(check_zeroable_layout(&nz_wrap), Err(PodViolation::RestrictedBitPattern { .. })));
     }
 }

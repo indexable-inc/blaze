@@ -275,7 +275,10 @@ pub use indexed_soa::{
 pub use make::{CloneIn, DefaultIn, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn, Share};
 pub use os_str::{EnvView, HostPath, NotRooted, NotUtf8, OsStr, RootedPath};
 pub use packed::{Pack, Packed};
-pub use pod::{AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable};
+pub use pod::{
+    AnyBitPattern, BitValid, CastError, CheckedBitPattern, NoUninit, Pod, PodCastError,
+    TransparentWrapper, Zeroable,
+};
 pub use pow2_table::{FixedTable, Pow2Array, Pow2Table, SlackSlice, low_u32, top_bits};
 pub use raw::RawBuf;
 pub use rc::Rc;

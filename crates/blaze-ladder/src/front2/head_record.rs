@@ -229,7 +229,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 55: `AdtRow` carries `always_sized` (syntactic `Sized` tail guarantee) after `marks`.
 /// 56: `FnHead` carries `return_regions` (`Vec<Name>`) and multi-region `param_regions`; `LinearMarks`
 /// bit 3 carries `#[blaze::bump_alloc]`.
-pub const VERSION: u32 = 56;
+/// 57: `AdtRow` carries `pod` (`#[blaze::pod]`) and `zeroable` (`#[blaze::zeroable]`) flags after `coarse_key`.
+pub const VERSION: u32 = 57;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1459,6 +1460,8 @@ fn encode_into_scratch<'b>(
             o.flag(row.handle);
             o.flag(row.sans_io);
             o.flag(row.coarse_key);
+            o.flag(row.pod);
+            o.flag(row.zeroable);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.flag(row.always_sized);
@@ -3774,6 +3777,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let handle = self.flag("an ADT's `#[blaze::handle]` mark")?;
         let sans_io = self.flag("an ADT's `#![blaze::sans_io]` scope mark")?;
         let coarse_key = self.flag("an ADT's `#[blaze::coarse_key]` mark")?;
+        let pod = self.flag("an ADT's `#[blaze::pod]` mark")?;
+        let zeroable = self.flag("an ADT's `#[blaze::zeroable]` mark")?;
         let linear_byte = self.u8("an ADT's linearity marks")?;
         let linear = super::heads::LinearMarks::from_byte(linear_byte).ok_or(E::Byte { what: "an ADT's linearity marks", byte: linear_byte })?;
         let marks = self.coherence_marks()?;
@@ -3816,7 +3821,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks, always_sized, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, linear, marks, always_sized, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return Err(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
@@ -4216,6 +4221,8 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark");
             need!(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark");
             need!(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark");
+            need!(r1.pod == r2.pod, "an ADT's `#[blaze::pod]` mark");
+            need!(r1.zeroable == r2.zeroable, "an ADT's `#[blaze::zeroable]` mark");
             need!(r1.linear == r2.linear, "an ADT's linearity marks");
             need!(r1.marks == r2.marks, "an ADT's coherence marks");
             need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");

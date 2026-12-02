@@ -18,9 +18,13 @@ use blaze_ty::pod_ty::{
     check_safe_transmute, check_zeroable_layout,
 };
 
+use crate::diag::At;
 use crate::error::{CheckError, Stop};
-use crate::ids::{FloatTy, IntTy, ItemKey, LangItem, List, UintTy};
+use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Range, UintTy};
+use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
+use crate::rules::args_inline::{PodAttrKind, TypedFinding};
+use crate::ty::{TyView, TypeCtx};
 use crate::world::{AdtKind, DiscrRepr, Field, ImplPolarity, Reads, Shape, TypeAttrs, World};
 
 /// Maximum ADT/compound nesting depth during layout traversal (Rule 18).
@@ -225,8 +229,13 @@ enum BuildFrame<'a, 'w> {
         types: PTys<'w>,
         fields: &'w [Field],
         next_field: usize,
-        packed: bool,
+        packed_max_align: Option<u32>,
+        min_align: u32,
+        invalid_repr: bool,
         has_drop: bool,
+        has_interior_mut: bool,
+        valid_range_restricted: bool,
+        valid_range_nonzero: bool,
         built: Vec<LayoutByteMap<'a>, Alloc<'a>>,
         subst: Option<usize>,
         pushed_subst: bool,
@@ -419,7 +428,18 @@ fn build_layout_iter<'a, 'w, W: World>(
             break;
         };
         let assembled = match done {
-            BuildFrame::Struct { packed, has_drop, built, pushed_subst, .. } => {
+            BuildFrame::Struct {
+                packed_max_align,
+                min_align,
+                invalid_repr,
+                has_drop,
+                has_interior_mut,
+                valid_range_restricted,
+                valid_range_nonzero,
+                built,
+                pushed_subst,
+                ..
+            } => {
                 let _ = active_adts.pop();
                 if pushed_subst {
                     let _ = substs.pop();
@@ -434,10 +454,28 @@ fn build_layout_iter<'a, 'w, W: World>(
                         return Ok(Err(PodCheckError::AllocFailed));
                     }
                 }
-                match LayoutByteMap::from_fields(refs.as_slice(), packed, has_drop, alloc) {
+                let mut map = match LayoutByteMap::from_fields_with_repr(
+                    refs.as_slice(),
+                    packed_max_align,
+                    min_align,
+                    has_drop,
+                    alloc,
+                ) {
                     Ok(m) => m,
                     Err(v) => return Ok(Err(PodCheckError::Pod(v))),
+                };
+                if invalid_repr {
+                    map.mark_invalid_repr();
                 }
+                if has_interior_mut {
+                    map.mark_interior_mut(0);
+                }
+                if valid_range_nonzero {
+                    map.mark_nonzero_scalar(0, blaze_ty::Ty::ERROR);
+                } else if valid_range_restricted {
+                    map.mark_restricted_scalar(0, true, blaze_ty::Ty::ERROR);
+                }
+                map
             }
             BuildFrame::Tuple { built, .. } => {
                 let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
@@ -679,7 +717,12 @@ fn open_adt_node<'a, 'w, W: World>(
     };
 
     let has_drop = adt_has_drop_in(reads, adt)?;
-    let packed = (attrs.0 & TypeAttrs::PACKED) != 0;
+    let has_interior_mut = attrs.is_interior_mut() || adt_has_negative_freeze_in(reads, adt)?;
+    let packed_max_align = attrs.repr_packed_max_align();
+    let min_align = attrs.repr_min_align();
+    let invalid_repr = !attrs.has_pod_repr();
+    let valid_range_restricted = attrs.has_restricted_valid_range();
+    let valid_range_nonzero = attrs.has_nonzero_valid_range();
     let non_exhaustive = (attrs.0 & TypeAttrs::NON_EXHAUSTIVE) != 0;
 
     match def.kind {
@@ -688,15 +731,31 @@ fn open_adt_node<'a, 'w, W: World>(
                 return Ok(Err(PodCheckError::DepthLimitExceeded { adt: Some(adt) }));
             }
             let Some(variant) = def.variants.first() else {
-                return Ok(Ok(Some(LayoutByteMap::zst(1, alloc))));
+                let mut z = LayoutByteMap::zst(min_align, alloc);
+                if invalid_repr {
+                    z.mark_invalid_repr();
+                }
+                if has_drop {
+                    z.mark_drop_glue(0);
+                }
+                if has_interior_mut {
+                    z.mark_interior_mut(0);
+                }
+                return Ok(Ok(Some(z)));
             };
             let Some(fields) = def.fields.get(variant.fields.range()) else {
                 return Ok(Err(PodCheckError::MissingWorldData { adt: Some(adt) }));
             };
             if fields.is_empty() {
-                let mut z = LayoutByteMap::zst(1, alloc);
+                let mut z = LayoutByteMap::zst(min_align, alloc);
+                if invalid_repr {
+                    z.mark_invalid_repr();
+                }
                 if has_drop {
                     z.mark_drop_glue(0);
+                }
+                if has_interior_mut {
+                    z.mark_interior_mut(0);
                 }
                 return Ok(Ok(Some(z)));
             }
@@ -731,8 +790,13 @@ fn open_adt_node<'a, 'w, W: World>(
                     types: def.types,
                     fields,
                     next_field: 0,
-                    packed,
+                    packed_max_align,
+                    min_align,
+                    invalid_repr,
                     has_drop,
+                    has_interior_mut,
+                    valid_range_restricted,
+                    valid_range_nonzero,
                     built,
                     subst: child_subst,
                     pushed_subst,
@@ -755,15 +819,23 @@ fn open_adt_node<'a, 'w, W: World>(
                 };
                 return Ok(Ok(Some(map)));
             }
+            let has_zero_discr = !attrs.enum_lacks_zero_discr();
             let all_unit = def.variants.iter().all(|v| v.fields.len == 0);
             if all_unit {
-                let mut map = match build_unit_enum_layout(attrs.discr(), def.variants.len(), alloc)
-                {
+                let mut map = match build_unit_enum_layout(
+                    attrs.discr(),
+                    def.variants.len(),
+                    has_zero_discr,
+                    alloc,
+                ) {
                     Ok(m) => m,
                     Err(v) => return Ok(Err(PodCheckError::Pod(v))),
                 };
                 if has_drop {
                     map.mark_drop_glue(0);
+                }
+                if has_interior_mut {
+                    map.mark_interior_mut(0);
                 }
                 return Ok(Ok(Some(map)));
             }
@@ -782,6 +854,9 @@ fn open_adt_node<'a, 'w, W: World>(
             if has_drop {
                 map.mark_drop_glue(0);
             }
+            if has_interior_mut {
+                map.mark_interior_mut(0);
+            }
             Ok(Ok(Some(map)))
         }
         AdtKind::Union => {
@@ -789,6 +864,9 @@ fn open_adt_node<'a, 'w, W: World>(
             let mut map = LayoutByteMap::unsized_or_opaque(alloc);
             if has_drop {
                 map.mark_drop_glue(0);
+            }
+            if has_interior_mut {
+                map.mark_interior_mut(0);
             }
             Ok(Ok(Some(map)))
         }
@@ -798,6 +876,7 @@ fn open_adt_node<'a, 'w, W: World>(
 fn build_unit_enum_layout<'a>(
     discr: DiscrRepr,
     variant_count: usize,
+    has_zero_discr: bool,
     alloc: Alloc<'a>,
 ) -> Result<LayoutByteMap<'a>, PodViolation> {
     if variant_count == 0 {
@@ -805,18 +884,23 @@ fn build_unit_enum_layout<'a>(
     }
     let (size, align) = discr_size_align(discr, variant_count);
     if size == 1 {
-        if variant_count >= 256 {
+        if has_zero_discr && variant_count >= 256 {
             return LayoutByteMap::all_bits_valid(1, 1, blaze_ty::Ty::uint(blaze_ty::UintTy::U8), alloc);
         }
-        let max_tag = u8::try_from(variant_count - 1).unwrap_or(u8::MAX);
-        let ranges = ValidByteRanges::from_range(0, max_tag).unwrap_or(ValidByteRanges::ZERO_ONLY);
+        let ranges = if has_zero_discr {
+            let max_tag = u8::try_from(variant_count - 1).unwrap_or(u8::MAX);
+            ValidByteRanges::from_range(0, max_tag).unwrap_or(ValidByteRanges::ZERO_ONLY)
+        } else {
+            let max_tag = u8::try_from(variant_count).unwrap_or(u8::MAX).max(1);
+            ValidByteRanges::from_range(1, max_tag).unwrap_or(ValidByteRanges::NON_ZERO_U8)
+        };
         return Ok(LayoutByteMap::restricted_byte(
             ranges,
             blaze_ty::Ty::uint(blaze_ty::UintTy::U8),
             alloc,
         ));
     }
-    LayoutByteMap::restricted_scalar(size, align, true, blaze_ty::Ty::ERROR, alloc)
+    LayoutByteMap::restricted_scalar(size, align, has_zero_discr, blaze_ty::Ty::ERROR, alloc)
 }
 
 fn discr_size_align(discr: DiscrRepr, variant_count: usize) -> (u32, u32) {
@@ -990,6 +1074,101 @@ fn adt_has_drop_in<'a, 'w, W: World>(
     Ok(false)
 }
 
+/// Checks whether `adt` has a negative `impl !Freeze` (e.g. `core::cell::UnsafeCell<T>`).
+fn adt_has_negative_freeze_in<'a, 'w, W: World>(
+    reads: &mut Reads<'w, 'a, W>,
+    adt: ItemKey,
+) -> Result<bool, Stop> {
+    let Some(freeze_trait) = reads.lang_item(LangItem::Freeze)? else {
+        return Ok(false);
+    };
+    let impls = reads.impls_of(freeze_trait, Shape::Adt(adt))?;
+    for &imp in impls {
+        let Some(h) = reads.impl_header(imp)? else {
+            continue;
+        };
+        if h.trait_ != Some(freeze_trait) || h.polarity == ImplPolarity::Positive {
+            continue;
+        }
+        if let Ok(PNode::Adt(k, _)) = h.types.node(h.self_ty)
+            && k == adt
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    /// Body-level `#[blaze::pod]` and `#[blaze::zeroable]` verifier: checks every distinct
+    /// marked ADT referenced by parameter patterns or expressions in the body and emits
+    /// [`TypedFinding::PodInvariant`] for any violated layout or bit-validity requirement.
+    pub(crate) fn pod_zeroable_adts(&mut self) -> Result<(), Stop> {
+        let alloc = self.alloc;
+        let mut checked: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+
+        // 1. Check ADTs named in parameter patterns (even if unused in the body).
+        for &p in self.body.params {
+            let t = self.pat_ty[p.ix()];
+            let TyView::Adt(adt, _) = self.view(t) else {
+                continue;
+            };
+            if checked.iter().any(|&k| k == adt) {
+                continue;
+            }
+            checked.push(adt);
+            let at = self.range_of(At::Pat(p));
+            self.check_marked_pod_zeroable_adt(adt, at)?;
+        }
+
+        // 2. Check ADTs appearing as expression types (struct literals, tuple ctors, locals, returns).
+        for i in 0..self.body.exprs.len() {
+            let e = ExprId(i as u32);
+            let t = self.expr_ty[e.ix()];
+            let TyView::Adt(adt, _) = self.view(t) else {
+                continue;
+            };
+            if checked.iter().any(|&k| k == adt) {
+                continue;
+            }
+            checked.push(adt);
+            let at = self.range_of(At::Expr(e));
+            self.check_marked_pod_zeroable_adt(adt, at)?;
+        }
+        Ok(())
+    }
+
+    fn check_marked_pod_zeroable_adt(&mut self, adt: ItemKey, at: Range) -> Result<(), Stop> {
+        let attrs = self.reads.attrs(adt)?;
+        if !attrs.is_pod() && !attrs.is_zeroable() {
+            return Ok(());
+        }
+        let alloc = self.alloc;
+        if attrs.is_pod()
+            && let Err(PodCheckError::Pod(violation)) = check_pod_adt_in(&mut self.reads, adt, alloc)?
+        {
+            self.typed_findings.push(TypedFinding::PodInvariant {
+                adt,
+                kind: PodAttrKind::Pod,
+                violation,
+                at,
+            });
+        }
+        if attrs.is_zeroable()
+            && let Err(PodCheckError::Pod(violation)) =
+                check_zeroable_adt_in(&mut self.reads, adt, alloc)?
+        {
+            self.typed_findings.push(TypedFinding::PodInvariant {
+                adt,
+                kind: PodAttrKind::Zeroable,
+                violation,
+                at,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[inline]
 const fn uint_size_align(u: UintTy) -> (u32, u32) {
     match u {
@@ -1073,22 +1252,30 @@ mod tests {
         let u32_ = fx.u32();
         let arr4 = fx.array(u32_, 4);
 
-        // Aligned 8-byte header: `{ magic: u32, ver: u16, flags: u16 }`
+        // Aligned `#[repr(C)]` 8-byte header: `{ magic: u32, ver: u16, flags: u16 }`
         let header = fx.strukt("Header", 0, &[("magic", u32_), ("ver", u16_), ("flags", u16_)]);
+        fx.set_attrs(header, TypeAttrs(TypeAttrs::REPR_C));
         let header_ty = Fx::adt(&mut fx, header, &[]);
 
-        // Nested struct containing `Header` + `[u32; 4]` = 24 bytes, align 4, zero holes.
+        // Nested `#[repr(C)]` struct containing `Header` + `[u32; 4]` = 24 bytes, align 4, zero holes.
         let packet = fx.strukt("Packet", 0, &[("hdr", header_ty), ("words", arr4)]);
+        fx.set_attrs(packet, TypeAttrs(TypeAttrs::REPR_C));
 
-        // Packed `(u8, u32)` = 5 bytes, align 1, zero holes!
+        // `#[repr(C, packed)]` `(u8, u32)` = 5 bytes, align 1, zero holes!
         let packed = fx.strukt("PackedPair", 0, &[("tag", u8_), ("val", u32_)]);
-        fx.set_attrs(packed, TypeAttrs(TypeAttrs::PACKED));
+        fx.set_attrs(packed, TypeAttrs(TypeAttrs::REPR_C | TypeAttrs::PACKED));
 
-        // Generic pair `Pair<T> { a: T, b: T }` instantiated inside `TwoU32s { p: Pair<u32> }`.
+        // `#[repr(transparent)]` newtype around `u32` = 4 bytes, align 4, zero holes!
+        let transparent_u32 = fx.strukt("Word", 0, &[("0", u32_)]);
+        fx.set_attrs(transparent_u32, TypeAttrs(TypeAttrs::REPR_TRANSPARENT));
+
+        // Generic `#[repr(C)]` pair `Pair<T> { a: T, b: T }` instantiated inside `TwoU32s { p: Pair<u32> }`.
         let t0 = fx.param(0);
         let pair = fx.strukt("Pair", 1, &[("a", t0), ("b", t0)]);
+        fx.set_attrs(pair, TypeAttrs(TypeAttrs::REPR_C));
         let pair_u32 = Fx::adt(&mut fx, pair, &[u32_]);
         let two_u32s = fx.strukt("TwoU32s", 0, &[("p", pair_u32)]);
+        fx.set_attrs(two_u32s, TypeAttrs(TypeAttrs::REPR_C));
 
         fx.finish();
         let alloc = blaze_own::testing::heap().alloc();
@@ -1111,6 +1298,12 @@ mod tests {
         assert_eq!(p_packed.size(), 5);
         assert_eq!(p_packed.align(), 1);
 
+        let p_trans = check_pod_adt(&fx, transparent_u32, alloc)
+            .expect("check")
+            .expect("transparent Word is Pod");
+        assert_eq!(p_trans.size(), 4);
+        assert_eq!(p_trans.align(), 4);
+
         let p_gen = check_pod_adt(&fx, two_u32s, alloc)
             .expect("check")
             .expect("TwoU32s is Pod");
@@ -1127,40 +1320,110 @@ mod tests {
     }
 
     #[test]
-    fn check_pod_adt_rejects_padding_bool_refs_ptrs_drop_non_exhaustive_and_cycles() {
+    fn check_pod_adt_rejects_repr_rust_padding_bool_char_nonzero_unsafe_cell_refs_ptrs_drop_non_exhaustive_and_cycles() {
         let mut fx = Fx::new();
         let u8_ = fx.u8();
         let u32_ = fx.u32();
         let bool_ = fx.ty(PNode::Bool);
+        let char_ = fx.ty(PNode::Char);
         let ref_u32 = fx.r(Mutbl::Not, u32_);
         let ptr_u8 = fx.ty(PNode::Ptr(Mutbl::Not, u8_));
 
-        // 1. Padding hole `(u8, u32)` -> offset 1, len 3.
+        // 0. `#[repr(Rust)]` struct -> InvalidRepr for Pod, allowed for Zeroable!
+        let rust_repr = fx.strukt("RustRepr", 0, &[("a", u32_), ("b", u32_)]);
+        let rust_repr_ty = Fx::adt(&mut fx, rust_repr, &[]);
+        let nested_rust_repr = fx.strukt("NestedRustRepr", 0, &[("ok", u32_), ("bad", rust_repr_ty)]);
+        fx.set_attrs(nested_rust_repr, TypeAttrs(TypeAttrs::REPR_C));
+
+        // 1. `#[repr(C)]` padding hole `(u8, u32)` -> offset 1, len 3.
         let padded = fx.strukt("Padded", 0, &[("a", u8_), ("b", u32_)]);
-        // 2. Bool field -> RestrictedBitPattern.
+        fx.set_attrs(padded, TypeAttrs(TypeAttrs::REPR_C));
+
+        // 1b. `#[repr(C, align(16))]` trailing padding `(u32,)` -> offset 4, len 12.
+        let over_aligned = fx.strukt("OverAligned", 0, &[("x", u32_)]);
+        fx.set_attrs(over_aligned, TypeAttrs(TypeAttrs::REPR_C).with_repr_align_log2(Some(4)));
+
+        // 2. Bool field -> RestrictedBitPattern for Pod, allowed for Zeroable.
         let with_bool = fx.strukt("WithBool", 0, &[("flag", bool_)]);
-        // 3. Ref field -> PointerOrRef.
+        fx.set_attrs(with_bool, TypeAttrs(TypeAttrs::REPR_C));
+
+        // 2b. Char field -> RestrictedBitPattern for Pod.
+        let with_char = fx.strukt("WithChar", 0, &[("ch", char_)]);
+        fx.set_attrs(with_char, TypeAttrs(TypeAttrs::REPR_C));
+
+        // 2c. `NonZeroU32` (both `#[rustc_layout_scalar_valid_range_start(1)]` and pattern type) -> rejected by Pod & Zeroable.
+        let nz_adt = fx.strukt("NonZeroU32", 0, &[("0", u32_)]);
+        fx.set_attrs(
+            nz_adt,
+            TypeAttrs(
+                TypeAttrs::REPR_TRANSPARENT
+                    | TypeAttrs::SCALAR_VALID_RANGE_RESTRICTED
+                    | TypeAttrs::SCALAR_VALID_RANGE_NONZERO,
+            ),
+        );
+        let nz_adt_ty = Fx::adt(&mut fx, nz_adt, &[]);
+        let with_nz = fx.strukt("WithNonZero", 0, &[("n", nz_adt_ty)]);
+        fx.set_attrs(with_nz, TypeAttrs(TypeAttrs::REPR_C));
+
+        // 2d. `NonNull<u8>` (`#[repr(transparent)]` + `SCALAR_VALID_RANGE_NONZERO` around `*const u8`) -> rejected by Pod & Zeroable.
+        let non_null = fx.strukt("NonNullU8", 0, &[("ptr", ptr_u8)]);
+        fx.set_attrs(
+            non_null,
+            TypeAttrs(
+                TypeAttrs::REPR_TRANSPARENT
+                    | TypeAttrs::SCALAR_VALID_RANGE_RESTRICTED
+                    | TypeAttrs::SCALAR_VALID_RANGE_NONZERO,
+            ),
+        );
+
+        // 2e. `UnsafeCell<u32>` via `INTERIOR_MUT` -> InteriorMutability for Pod.
+        let unsafe_cell = fx.strukt("UnsafeCellU32", 0, &[("value", u32_)]);
+        fx.set_attrs(unsafe_cell, TypeAttrs(TypeAttrs::REPR_TRANSPARENT | TypeAttrs::INTERIOR_MUT));
+        let unsafe_cell_ty = Fx::adt(&mut fx, unsafe_cell, &[]);
+        let with_cell = fx.strukt("WithCell", 0, &[("c", unsafe_cell_ty)]);
+        fx.set_attrs(with_cell, TypeAttrs(TypeAttrs::REPR_C));
+
+        // 3. Ref field -> PointerOrRef for both Pod and Zeroable.
         let with_ref = fx.strukt("WithRef", 0, &[("r", ref_u32)]);
+        fx.set_attrs(with_ref, TypeAttrs(TypeAttrs::REPR_C));
+
         // 4. Raw ptr field -> PointerOrRef for Pod, allowed for Zeroable.
         let with_ptr = fx.strukt("WithPtr", 0, &[("p", ptr_u8)]);
+        fx.set_attrs(with_ptr, TypeAttrs(TypeAttrs::REPR_C));
+
         // 5. Drop impl -> DropGlue.
         let drop_tr = fx.tr("Drop", 1, std::vec::Vec::new(), &[]);
         fx.lang(LangItem::Drop, drop_tr);
         let droppable = fx.strukt("Droppable", 0, &[("x", u32_)]);
+        fx.set_attrs(droppable, TypeAttrs(TypeAttrs::REPR_C));
         let droppable_ty = Fx::adt(&mut fx, droppable, &[]);
         fx.imp("DropForDroppable", 0, droppable_ty, Some((drop_tr, &[])), &[], std::vec::Vec::new());
+
         // 6. `#[non_exhaustive]` enum -> NonExhaustiveEnum.
         let (non_ex, _) = fx.enum_("Status", 0, &[("Ok", &[]), ("Err", &[])]);
         fx.set_attrs(
             non_ex,
             TypeAttrs(TypeAttrs::NON_EXHAUSTIVE).with_discr(DiscrRepr::Uint(UintTy::U8)),
         );
+
+        // 6b. Unit enum WITH 0 discriminant -> Zeroable, NOT Pod.
+        let (zero_enum, _) = fx.enum_("ZeroEnum", 0, &[("Zero", &[]), ("One", &[])]);
+        fx.set_attrs(zero_enum, TypeAttrs(0).with_discr(DiscrRepr::Uint(UintTy::U8)));
+
+        // 6c. Unit enum WITHOUT 0 discriminant (`A = 1, B = 2`) -> rejected by BOTH Pod and Zeroable!
+        let (nonzero_enum, _) = fx.enum_("NonZeroEnum", 0, &[("One", &[]), ("Two", &[])]);
+        fx.set_attrs(
+            nonzero_enum,
+            TypeAttrs(TypeAttrs::ENUM_NO_ZERO_DISCR).with_discr(DiscrRepr::Uint(UintTy::U8)),
+        );
+
         // 7. Build a 35-deep chain (> MAX_WALK_DEPTH = 32) to verify bounded iterative traversal!
         let mut cur_ty = u32_;
         let mut deep_adt = padded;
         for i in 0..35u32 {
             let name = std::format!("Deep{i}");
             let s = fx.strukt(&name, 0, &[("inner", cur_ty)]);
+            fx.set_attrs(s, TypeAttrs(TypeAttrs::REPR_C));
             cur_ty = Fx::adt(&mut fx, s, &[]);
             deep_adt = s;
         }
@@ -1169,11 +1432,27 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         assert_eq!(
-            check_pod_adt(&fx, padded, alloc).expect("check"),
-            Err(PodCheckError::Pod(PodViolation::PaddingHole { offset: 1, len: 3 }))
+            check_pod_adt(&fx, rust_repr, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::InvalidRepr { field: None }))
         );
+        assert!(check_zeroable_adt(&fx, rust_repr, alloc).expect("check").is_ok());
+
+        assert_eq!(
+            check_pod_adt(&fx, nested_rust_repr, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::InvalidRepr { field: Some(1) }))
+        );
+
+        let pad_err = check_pod_adt(&fx, padded, alloc).expect("check").unwrap_err();
+        assert_eq!(pad_err, PodCheckError::Pod(PodViolation::PaddingHole { offset: 1, len: 3 }));
+        let pad_msg = std::format!("{pad_err}");
+        assert!(pad_msg.contains("3-byte") && pad_msg.contains("offset 1") && pad_msg.contains("_pad: [u8; 3]"), "pad msg: {pad_msg}");
         // Padded struct is still Zeroable!
         assert!(check_zeroable_adt(&fx, padded, alloc).expect("check").is_ok());
+
+        assert_eq!(
+            check_pod_adt(&fx, over_aligned, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::PaddingHole { offset: 4, len: 12 }))
+        );
 
         assert_eq!(
             check_pod_adt(&fx, with_bool, alloc).expect("check"),
@@ -1183,6 +1462,37 @@ mod tests {
             }))
         );
         assert!(check_zeroable_adt(&fx, with_bool, alloc).expect("check").is_ok());
+
+        assert_eq!(
+            check_pod_adt(&fx, with_char, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern {
+                field: 0,
+                ty: blaze_ty::Ty::CHAR,
+            }))
+        );
+
+        assert!(matches!(
+            check_pod_adt(&fx, with_nz, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
+        ));
+        assert!(matches!(
+            check_zeroable_adt(&fx, with_nz, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
+        ));
+
+        assert!(matches!(
+            check_pod_adt(&fx, non_null, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::PointerOrRef { field: 0 }))
+        ));
+        assert!(matches!(
+            check_zeroable_adt(&fx, non_null, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
+        ));
+
+        assert_eq!(
+            check_pod_adt(&fx, with_cell, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::InteriorMutability { field: 0 }))
+        );
 
         assert_eq!(
             check_pod_adt(&fx, with_ref, alloc).expect("check"),
@@ -1208,6 +1518,15 @@ mod tests {
             check_pod_adt(&fx, non_ex, alloc).expect("check"),
             Err(PodCheckError::Pod(PodViolation::NonExhaustiveEnum))
         );
+
+        assert!(check_pod_adt(&fx, zero_enum, alloc).expect("check").is_err());
+        assert!(check_zeroable_adt(&fx, zero_enum, alloc).expect("check").is_ok());
+
+        assert!(check_pod_adt(&fx, nonzero_enum, alloc).expect("check").is_err());
+        assert!(matches!(
+            check_zeroable_adt(&fx, nonzero_enum, alloc).expect("check"),
+            Err(PodCheckError::Pod(PodViolation::RestrictedBitPattern { field: 0, .. }))
+        ));
 
         assert!(matches!(
             check_pod_adt(&fx, deep_adt, alloc).expect("check"),
