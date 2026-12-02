@@ -1,6 +1,6 @@
 ---
 name: landing
-description: "How a change gets to main: the hello-world smoke run on the Mac with a release blaze of the exact merge commit, quoted in the pull request, before any merge; `land.py` and its merge gate; taking any open pull request or issue to done; and crediting people with `Co-authored-by:`. Load before committing, opening, merging (admin merges too) or finishing a pull request, or picking up someone else's."
+description: "How a change gets to main and ships as a release: the hello-world smoke run on the Mac with a release blaze of the exact merge commit, quoted in the pull request, before any merge; `land.py` and its merge gate; taking any open pull request or issue to done; crediting people with `Co-authored-by:`; and Minecraft-style release versioning (`0.1` -> `0.2` -> ... public drops, dated `0.YYYYMMDD.N` canary, `1.0` once stabilized with few bugs; see `.agents/skills/releasing/SKILL.md`). Load before committing, opening, merging (admin merges too) or finishing a pull request, picking up someone else's, or cutting a release."
 ---
 
 # Landing changes
@@ -74,6 +74,18 @@ rules) is smoked too: an exemption a pull request declares for itself is the kin
 rule removes.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
+
+## release-versioning (rule 97)
+
+Use Minecraft-style `MAJOR.MINOR` milestone numbers for public `stable` releases (`0.1` -> `0.2` ->
+`0.3`..., with `0.X.Y` for bugfix patches between drops), keeping dated `0.YYYYMMDD.N` builds on
+`canary` (`promote_stable=false`) so engineering ships continuously without slowing down or diluting
+public milestones. Cut `1.0` once the core Rust drop-in contract is stabilized with few bugs on real
+macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates), then continue `1.x` (or
+year-based drops) and reserve `2.0` for a genuine full-stack paradigm shift. Load
+`.agents/skills/releasing/SKILL.md` before cutting, tagging, or announcing a release.
+
+See [docs/release.md](../../../docs/release.md).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

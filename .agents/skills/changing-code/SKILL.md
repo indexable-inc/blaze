@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze

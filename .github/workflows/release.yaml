@@ -8,11 +8,11 @@ name: release
 # the `canary` (and optionally `stable`) channel pointers.
 on:
   push:
-    tags: ["v0.*"]
+    tags: ["v[0-9]*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.20261127.0)"
+        description: "Release tag to build and publish (e.g. v0.2, v0.2.1, v1.0, or canary v0.20261202.0)"
         required: true
         type: string
       promote_stable:

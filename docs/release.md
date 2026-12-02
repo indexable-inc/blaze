@@ -4,10 +4,20 @@ summary: Releases: what release.yaml builds and publishes, the R2 layout, the sm
 ---
 # Releases
 
-`.github/workflows/release.yaml`, on a `v0.*` tag or by hand, builds `blaze` (blaze-cli) for
-macOS ARM64, Linux x86-64 and Linux ARM64 with the stage 0 `.github/blaze-cli-version` names,
-publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by
-hand). There is no yanking and no promotion apart from a release.
+`.github/workflows/release.yaml`, on a `v<version>` tag (`v[0-9]*`) or by hand, builds `blaze`
+(blaze-cli) for macOS ARM64 and Linux ARM64 with the stage 0 `.github/blaze-cli-version` names,
+publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by hand).
+There is no yanking and no promotion apart from a release.
+
+## Versioning
+
+Public `stable` drops use Minecraft-style `MAJOR.MINOR` milestones (`0.1` -> `0.2` -> `0.3`...,
+with `0.X.Y` for bugfix patches between drops), while daily bleeding-edge builds on `canary` keep
+dated `0.YYYYMMDD.N` tags (`promote_stable=false`) so engineering ships continuously without
+burning public version numbers. `1.0` is cut once the core Rust drop-in contract is stabilized
+with few bugs on real macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates);
+after `1.0`, releases continue on `1.x` (or year-based drops) and `2.0` is reserved for a genuine
+full-stack paradigm shift. See `.agents/skills/releasing/SKILL.md`.
 
 ## Where the bytes are
 
@@ -38,8 +48,8 @@ prints `wrangler r2 object put` commands for `llvm.yaml` (`cloudflare/wrangler-a
 either with the `R2_*` env vars set or logged in with `wrangler login`, `"run": true` puts them
 itself, which is how a published release gets there:
 
-    gh release download v0.YYYYMMDD.N -R indexable-inc/blaze -D out
-    python3 -I .github/scripts/r2.py '{"kind": "release", "tag": "v0.YYYYMMDD.N", "dir": "out", "run": true}'
+    gh release download v0.2 -R indexable-inc/blaze -D out
+    python3 -I .github/scripts/r2.py '{"kind": "release", "tag": "v0.2", "dir": "out", "run": true}'
 
 R2 holds every release from v0.20261105.1 on (.1 and .4, the pin on 2026-11-05), v0.20261027.0
 (stable on 2026-11-05) and LLVM 23.1.4 at e152d9fa2bc2. A pin to an older release fails until it
@@ -93,7 +103,7 @@ installed release), in dev and with `--release`, which v2's `run` and `test` do 
 ```sh
 curl -fsSL https://ix.dev/blaze | sh                         # stable
 curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary  # the newest release
-curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261028.0
+curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.2
 ```
 
 `BLAZE_CHANNEL=canary` is the same as `--channel canary`; `--version` wins over a channel.

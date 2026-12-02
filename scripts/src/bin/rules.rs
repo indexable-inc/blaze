@@ -64,29 +64,21 @@ const AGENTS_LINE_LIMIT: usize = 140;
 const CORE_RULES: &[&str] = &[
     // Memory and data
     "bump-allocate",
-    "one-memory-measure",
     "outputs-are-records",
-    "soa-for-parallel-vecs",
     // Correctness
     "no-rustc",
     "superset-of-rust",
-    "sandbox-everything",
-    "keys-cover-every-input",
     "own-the-language",
-    "verify-once",
     "alarm-on-any-compile-failure",
     // Runtime code
     "no-fallback",
     "sans-io-cores",
-    "bounded-progress",
-    "panics-fail-one-job",
     "nothing-ambient",
     // Testing and proof
     "test-the-cause",
     "dst-not-review",
     // Speed and tracing
     "slow-is-p0-traced",
-    "incremental-first",
     "sharpen-your-tools",
     // Evidence and debugging
     "ask-the-profile-first",
@@ -94,15 +86,9 @@ const CORE_RULES: &[&str] = &[
     // Design and changing code
     "whole-ports",
     "one-concept-one-home",
-    "guard-the-cause",
     "sota-first",
     "edit-rust-by-syntax",
-    "type-then-lint-then-rule",
     "flag-jank-or-monumentous-in-all-caps",
-    "narrow-collection-views",
-    "rename-surprising-methods",
-    "no-manual-enum-from",
-    "refactor-friction-by-construction",
     // Building, lanes and machines
     "blaze-builds-blaze",
     "work-on-the-mac",
@@ -112,8 +98,6 @@ const CORE_RULES: &[&str] = &[
     "land-through-pr",
     "proof-before-merge",
     // Docs and scripts
-    "docs-say-what-they-are",
-    "scripts-take-typed-input",
     "docs-stay-small",
     "fraction-for-progress",
 ];
@@ -193,12 +177,12 @@ const SKILLS: &[Skill] = &[
     Skill {
         id: "changing-code",
         title: "Changing code across blaze",
-        description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill.",
+        description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill.",
     },
     Skill {
         id: "landing",
         title: "Landing changes",
-        description: "How a change gets to main: the hello-world smoke run on the Mac with a release blaze of the exact merge commit, quoted in the pull request, before any merge; `land.py` and its merge gate; taking any open pull request or issue to done; and crediting people with `Co-authored-by:`. Load before committing, opening, merging (admin merges too) or finishing a pull request, or picking up someone else's.",
+        description: "How a change gets to main and ships as a release: the hello-world smoke run on the Mac with a release blaze of the exact merge commit, quoted in the pull request, before any merge; `land.py` and its merge gate; taking any open pull request or issue to done; crediting people with `Co-authored-by:`; and Minecraft-style release versioning (`0.1` -> `0.2` -> ... public drops, dated `0.YYYYMMDD.N` canary, `1.0` once stabilized with few bugs; see `.agents/skills/releasing/SKILL.md`). Load before committing, opening, merging (admin merges too) or finishing a pull request, picking up someone else's, or cutting a release.",
     },
     Skill {
         id: "testing",
@@ -218,7 +202,7 @@ const SKILLS: &[Skill] = &[
     Skill {
         id: "memory-and-data",
         title: "Memory and durable data",
-        description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and a named allocator where one is (a task's frame, reset per item in a long task; the `Heap` grant `main` passes down); footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill.",
+        description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and a named allocator where one is (a task's frame, reset per item in a long task; the `Heap` grant `main` passes down); `Soa` + `BrandedIdx`/bitflags for parallel `Vec` columns; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill.",
     },
 ];
 
@@ -248,14 +232,14 @@ blaze owns every layer of a Rust stack: language, comptime reflection, pinned st
 - **LLM-first tooling:** weigh model costs (hidden state, wasted turns), not typing. Schema/SDK-first (typed ADT via `bstd::data::decode_strict`, Rust/TS/Py SDKs, `blaze-tab`/Parquet), NOT CLI-flag-first; use `blaze query`/`inspect`/`codemod`/`prof` first.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** content-addressed item records written once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal & unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd` + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** When profiling/metrics/analysis shows an uncontested objective win (perf, memory, types, dedup, correctness), implement, verify + smoke, and admin-merge PR unprompted. Rank options with `Effort`/`Impact` bars.
+- **Autonomy:** On an uncontested objective win (perf, memory, types, dedup, correctness), implement, verify + smoke, and admin-merge PR unprompted. Rank options with `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS + `var(--*)`, no CDN / `path` / `height`).
-- **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct read/edit/search/shell. **Subagents:** read `.agents/skills/must_read_blaze/SKILL.md` & `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/` (`authoring-prompts`).
+- **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct read/edit/search/shell. **Subagents:** read `must_read_blaze` & `agents/LIVE_REALITY.md`; log gaps in `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/` (`authoring-prompts`, `releasing`).
 - ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, fork edits ok) builds/tests core compiler in seconds; `blaze` compiles everything else (never `rustc`/`cargo`). Tier 0: `#[comptime]` reflection. Tier 1: safe `build.rs`/proc macros (0 `unsafe` in closure) run natively (`blaze-lir` → native, zero Wasm) on Blaze's instrumented `std` (`blaze-comptime-sys`) for hermetic sandboxing + exact read-tracing. Tier 2: `unsafe` or C/cmd needs explicit allowlist (refused by default) + OS confinement/micro-VM. 🚀
 
 ## Core Rules
 
-The 44 rules below apply to every task. All 83 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`). Rule numbers are stable ids: they run to 96, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
+The 28 rules below apply to every task. All 84 rules, in full, are in the skill each heading names (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merged numbers points at the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`."#;
 
 const RULES: &[Rule<'static>] = &[
     Rule {
@@ -1121,6 +1105,15 @@ const RULES: &[Rule<'static>] = &[
         reason: Some(r#"Andrew, 2026-12-01, after reading 11k-line `engine_export.rs` and 45-arg `run_export_walk_phase` to wire `--deny-stubs` and PGO pre-warm: "admin merge in an agent.md change, which says after you do any research, or do any changes, think about all the things that were complicated in reading, and in variance that was hard for you to fix, and then try to fix by construction and refactor the code. to make it easier for future readers"."#),
         link: None,
         also_in: &["runtime-code"],
+    },
+    Rule {
+        id: "release-versioning",
+        skill: "landing",
+        line: "Public drops `0.1`->`0.2`->`1.0` (few bugs); daily `canary` stays `0.YYYYMMDD.N` (`releasing`).",
+        info: r#"Use Minecraft-style `MAJOR.MINOR` milestone numbers for public `stable` releases (`0.1` -> `0.2` -> `0.3`..., with `0.X.Y` for bugfix patches between drops), keeping dated `0.YYYYMMDD.N` builds on `canary` (`promote_stable=false`) so engineering ships continuously without slowing down or diluting public milestones. Cut `1.0` once the core Rust drop-in contract is stabilized with few bugs on real macOS/Linux Cargo workspaces (including native `build.rs` / `-sys` crates), then continue `1.x` (or year-based drops) and reserve `2.0` for a genuine full-stack paradigm shift. Load `.agents/skills/releasing/SKILL.md` before cutting, tagging, or announcing a release."#,
+        reason: Some(r#"Andrew, 2026-12-02: "i think right now it hsould be 0,.1 but SOON will be 0.2 or osmeithng and change from the year dates... and hten once we cut 0.2 which iwll be supoer super soon (a l ot of in past wia 0.1) we will do big relase on x... and hten once stabilized ish then 1.0 ? once few bugs"."#),
+        link: Some("docs/release.md"),
+        also_in: &[],
     },
 ];
 
