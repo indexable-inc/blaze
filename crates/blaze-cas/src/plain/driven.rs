@@ -692,6 +692,21 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.root_through(name, indexes, life_ns)
     }
 
+    /// Monotonic union twin of [`Driven::root_through_owned`]: validates all indexes are held,
+    /// then queues an atomic union-merge update so concurrent writers updating `name` never drop
+    /// each other's indexes under the flip lock.
+    pub(crate) fn root_through_union_owned(
+        &mut self,
+        name: &str,
+        union: super::core::IndexedRootUnion<'_>,
+        life_ns: u64,
+        own: &dyn Fn(&Key) -> bool,
+    ) -> Result<Key, StoreError> {
+        self.root_names_held(name, union.indexes, own)?;
+        self.root_names_held(name, union.added, own)?;
+        self.core.root_through_union(name, union, life_ns)
+    }
+
     pub fn unroot(&mut self, name: &str) {
         self.core.unroot(name)
     }
