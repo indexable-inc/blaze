@@ -689,6 +689,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     | Expr::TupleField { base: x, .. }
                     | Expr::Unary { operand: x, .. }
                     | Expr::Ref { operand: x, .. }
+                    | Expr::OutRef { operand: x }
                     | Expr::RawRef { operand: x, .. }
                     | Expr::Cast { operand: x, .. }
                     | Expr::Await(x)

@@ -222,7 +222,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             if first_at.is_none() {
                 first_at = Some(at);
             }
-            self.sched.insert_shift(at, Entry { local: b.local, place: b.place, drops: b.drops, storage: true, cleanup: None });
+            self.sched.insert_shift(at, Entry { local: b.local, place: b.place, drops: b.drops, unwind_only: false, storage: true, cleanup: None });
             for m in self.marks.iter_mut().skip(target_d) {
                 *m += 1;
             }
@@ -565,6 +565,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.unit(ret, ty, At::Expr(e), span)?;
             }
         }
+        self.emit_ensures(span)?;
         self.emit_exit(0, span)?;
         self.b.terminate(StmtKind::Return, span);
         self.dead_block();

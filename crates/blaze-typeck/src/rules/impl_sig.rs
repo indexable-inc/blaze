@@ -517,6 +517,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let c = norm_child(self, c, &done);
                     self.mk(TyView::Ref(m, c))?
                 }
+                TyView::OutRef(c) => {
+                    let c = norm_child(self, c, &done);
+                    self.mk(TyView::OutRef(c))?
+                }
                 TyView::Ptr(m, c) => {
                     let c = norm_child(self, c, &done);
                     self.mk(TyView::Ptr(m, c))?

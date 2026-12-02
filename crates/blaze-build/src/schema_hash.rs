@@ -556,9 +556,9 @@ pub fn hash_type_schema<F: SchemaFacts>(
                         }
                     }
                     // Non-persistable or non-ground types: refused explicitly by name (Rule 3).
-                    PNode::Ref(_, _) => {
+                    PNode::Ref(_, _) | PNode::OutRef(_) => {
                         return Err(SchemaHashError::UnsupportedType {
-                            what: "reference (`&T` / `&mut T`) cannot appear in a persisted schema",
+                            what: "reference (`&T` / `&mut T` / `&out T`) cannot appear in a persisted schema",
                         });
                     }
                     PNode::Ptr(_, _) => {

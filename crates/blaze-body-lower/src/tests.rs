@@ -469,6 +469,9 @@ fn empty_body_view<'b>(owner: ItemKey, types: blaze_typeck::PTys<'b>, root: Expr
         loop_marks: &[],
         for_indices_loops: &[],
         mut_method_bases: &[],
+        requires: &[],
+        ensures: &[],
+        ensures_ret: None,
     }
 }
 

@@ -76,10 +76,18 @@ pub const ERROR_PATH_NOT_FOUND: WIN32_ERROR = 3u32;
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
 pub const ERROR_ACCESS_DENIED: WIN32_ERROR = 5u32;
+/// `ERROR_INVALID_HANDLE` (6).
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE
+pub const ERROR_INVALID_HANDLE: WIN32_ERROR = 6u32;
 /// `ERROR_NO_MORE_FILES` (18).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES
 pub const ERROR_NO_MORE_FILES: WIN32_ERROR = 18u32;
+/// `ERROR_LOCK_VIOLATION` (33): another process holds a conflicting byte-range lock.
+///
+/// replaces windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION
+pub const ERROR_LOCK_VIOLATION: WIN32_ERROR = 33u32;
 /// `ERROR_HANDLE_EOF` (38).
 ///
 /// replaces windows_sys::Win32::Foundation::ERROR_HANDLE_EOF

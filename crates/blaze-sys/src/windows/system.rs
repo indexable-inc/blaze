@@ -3,8 +3,8 @@
 //! `Win32::System::ProcessStatus` (a process's modules), declared from the Win32 API reference
 //! (libloaderapi.h, sysinfoapi.h, psapi.h) as windows-sys 0.61.2 has them.
 
-use super::foundation::{FARPROC, HMODULE};
-use super::{Bool, Handle, PCSTR, PCWSTR};
+use super::foundation::{FARPROC, FILETIME, HMODULE};
+use super::{Bool, Handle, PCSTR, PCWSTR, WinError};
 
 // ---- Win32::System::SystemInformation --------------------------------------------------------
 
@@ -127,6 +127,18 @@ unsafe extern "system" {
         cb: u32,
         lpcbneeded: *mut u32,
     ) -> Bool;
+
+    /// `QueryPerformanceCounter` (profileapi.h): high-resolution monotonic timestamp counter.
+    /// replaces windows_sys::Win32::System::Performance::QueryPerformanceCounter
+    pub fn QueryPerformanceCounter(lpperformancecount: *mut i64) -> Bool;
+
+    /// `QueryPerformanceFrequency` (profileapi.h): ticks per second of `QueryPerformanceCounter`.
+    /// replaces windows_sys::Win32::System::Performance::QueryPerformanceFrequency
+    pub fn QueryPerformanceFrequency(lpfrequency: *mut i64) -> Bool;
+
+    /// `GetSystemTimePreciseAsFileTime` (sysinfoapi.h): high-resolution UTC wall time in 100 ns ticks.
+    /// replaces windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime
+    pub fn GetSystemTimePreciseAsFileTime(lpsystemtimeasfiletime: *mut FILETIME);
 }
 
 // ---- Typed wrappers --------------------------------------------------------------------------
@@ -140,4 +152,49 @@ pub fn get_system_info() -> SYSTEM_INFO {
     // and keeps no pointer to it.
     unsafe { GetSystemInfo(&raw mut info) };
     info
+}
+
+/// `QueryPerformanceCounter`: current monotonic counter ticks.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn query_performance_counter() -> Result<i64, WinError> {
+    let mut ticks = 0i64;
+    // SAFETY: `ticks` is a live `i64` written by `QueryPerformanceCounter`.
+    unsafe { QueryPerformanceCounter(&raw mut ticks) }.ok()?;
+    Ok(ticks)
+}
+
+/// `QueryPerformanceFrequency`: monotonic counter ticks per second (constant after boot).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn query_performance_frequency() -> Result<i64, WinError> {
+    let mut freq = 0i64;
+    // SAFETY: `freq` is a live `i64` written by `QueryPerformanceFrequency`.
+    unsafe { QueryPerformanceFrequency(&raw mut freq) }.ok()?;
+    Ok(freq)
+}
+
+/// Monotonic clock reading in nanoseconds derived from `QueryPerformanceCounter` /
+/// `QueryPerformanceFrequency` using overflow-safe `u128` arithmetic.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn monotonic_nanos() -> Result<u64, WinError> {
+    let ticks = query_performance_counter()?;
+    let freq = query_performance_frequency()?;
+    if ticks < 0 || freq <= 0 {
+        return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
+    }
+    let nanos = (ticks as u128).saturating_mul(1_000_000_000u128) / (freq as u128);
+    Ok(nanos as u64)
+}
+
+/// `GetSystemTimePreciseAsFileTime`: high-precision UTC wall clock in 100 ns intervals since
+/// 1601-01-01.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn system_time_precise() -> FILETIME {
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: `ft` is a live `FILETIME` written by `GetSystemTimePreciseAsFileTime`.
+    unsafe { GetSystemTimePreciseAsFileTime(&raw mut ft) };
+    ft
 }

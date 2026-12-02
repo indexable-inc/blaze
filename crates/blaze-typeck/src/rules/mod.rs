@@ -118,6 +118,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Underscore => self.expr_underscore(e),
             Expr::OffsetOf { ty, fields } => self.expr_offset_of(e, ty, fields),
             Expr::RawRef { mutbl, operand } => self.expr_raw_ref(f, e, mutbl, operand),
+            Expr::OutRef { operand } => self.expr_out_ref(f, e, operand),
             Expr::ConstBlock { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),
             Expr::Asm { operands, options, arch, .. } => self.expr_asm(f, operands, arch, options),
         }

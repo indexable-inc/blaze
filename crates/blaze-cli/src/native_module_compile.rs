@@ -6064,6 +6064,7 @@ fn publish_staged_module(
     marker_file: &'static str,
     files: &[(&'static str, &[u8], u32)],
 ) -> Result<(), PublishModuleError> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     let base = ensure_module_dir(store.join(subdir).join("modules"))?;
@@ -6076,14 +6077,18 @@ fn publish_staged_module(
     let stage = stage_root.join(std::format!("{key}.{}.{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
     let stage = ensure_module_dir(stage)?;
+    #[cfg(unix)]
     std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o755))
         .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod("stage_dir"), source })?;
     for &(name, bytes, mode) in files {
         let dest = stage.join(name);
         std::fs::write(&dest, bytes)
             .map_err(|source| PublishModuleError { op: PublishModuleOp::WriteFile(name), source })?;
+        #[cfg(unix)]
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))
             .map_err(|source| PublishModuleError { op: PublishModuleOp::Chmod(name), source })?;
+        #[cfg(not(unix))]
+        let _ = mode;
     }
     if let Err(source) = std::fs::rename(&stage, &final_dir) {
         let published = final_dir.join(marker_file).is_file();

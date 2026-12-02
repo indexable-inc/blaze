@@ -785,6 +785,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
             }
             Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::of(mutbl))),
+            Expr::OutRef { operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::MutBorrow)),
             Expr::Tuple { elems } | Expr::Array { elems } => {
                 for &x in b.expr_list(elems)?.iter().rev() {
                     cp.tasks.push(Task::Consume(x));
@@ -1020,7 +1021,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 AdjustKind::Deref { overloaded } => match (self.view(before), self.view(target), overloaded) {
                     // The slice step of an array (rules/field.rs): the same place, unsized.
                     (TyView::Array(..), TyView::Slice(_), None) => {}
-                    (TyView::Ref(..) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit)?,
+                    (TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit)?,
                     // `Box`'s deref is builtin (the place `*b`), whatever the row says.
                     (TyView::Adt(k, _), _, Some(_)) if Some(k) == cp.owned_box => {
                         place = cp.extend(place, ProjKind::Deref, target, limit)?;

@@ -186,7 +186,13 @@ impl fmt::Display for Hex<'_> {
 impl fmt::Display for ExportCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS and arm64 Linux hosts are supported (engine_export.rs)"),
+            ExportCliError::UnsupportedHost => write!(
+                f,
+                "blaze build --aot-experimental: standalone native executable export is not yet supported on `{}` \
+                 (currently arm64 macOS and arm64 Linux; track Windows PE/COFF support at \
+                 https://github.com/indexable-inc/blaze/issues/1389 or https://discord.gg/KWnzdyJpZ3) (build/mod.rs)",
+                crate::graph::TRIPLE
+            ),
             ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),

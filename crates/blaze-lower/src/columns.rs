@@ -11,8 +11,8 @@ use blaze_surface::Range;
 
 use crate::form::*;
 
-/// The number of `u32` words in a [`Head`].
-pub const HEAD_WORDS: usize = head::FN_TEXT_PREFIX + 1;
+/// The number of `u32` words in a [`Head`] (even, so `LoweredRoot` has zero trailing padding).
+pub const HEAD_WORDS: usize = head::RESERVED_PAD + 1;
 
 /// What a lowering is about, beyond its columns: the root of a body, or the parts of a
 /// signature. Words by [`Head`]'s constants; lists are (start, len) pairs.
@@ -66,6 +66,14 @@ pub mod head {
     pub const ITEM_LEN: usize = 30;
     /// Item-relative offset of a fn body's opening brace. Absent for declarations.
     pub const FN_TEXT_PREFIX: usize = 31;
+    /// `requires(...)` precondition expression ids in `ids` (`start`, `len`).
+    pub const REQUIRES: usize = 32;
+    /// `ensures(...)` postcondition expression ids in `ids` (`start`, `len`).
+    pub const ENSURES: usize = 34;
+    /// Return-value binding pattern (`PatId`) for `ensures` (`-> (r: T)` or synthetic `result`), or `NONE`.
+    pub const ENSURES_RET: usize = 36;
+    /// Reserved zero word keeping `HEAD_WORDS` even (8-byte aligned `LoweredRoot`, zero padding).
+    pub const RESERVED_PAD: usize = 37;
 }
 
 blaze_format_core::record! {
@@ -75,8 +83,9 @@ blaze_format_core::record! {
     /// Format 3: the marks of the expansions' words (`mark_starts`, `mark_bytes`).
     /// Format 4 assigns the reserved last head word to the fn text prefix.
     /// Format 5: `mark_bytes` rows widen from 76 to 84 bytes (`TextMark::hygiene: u64`).
+    /// Format 6: `head` widens from 32 to 38 words for `requires`, `ensures`, `ensures_ret`, and pad.
     #[derive(Clone, Copy, Debug)]
-    pub struct LoweredRoot: 5 {
+    pub struct LoweredRoot: 6 {
         pub langs: u64,
         pub exprs: Slice<Node>,
         pub expr_ranges: Slice<Range>,
@@ -119,7 +128,7 @@ blaze_format_core::record! {
         // Written as the array itself: the record's compile-time field check (blaze-format-core
         // declared.rs) refuses the alias `Head` here ("a field type that is not its struct's
         // field's", first compile of lane CX17).
-        pub head: [u32; 32],
+        pub head: [u32; 38],
     }
 }
 
@@ -827,6 +836,29 @@ impl<'b> View<'b> {
 
     pub fn ids(&self, l: List) -> Result<&'b [u32], BadRow> {
         slice("ids", self.ids, l)
+    }
+
+    /// Lowered `requires(...)` precondition expression ids for a function body.
+    pub fn requires(&self) -> Result<&'b [u32], BadRow> {
+        let l = self.list(head::REQUIRES);
+        if l.start == NONE || l.len == 0 {
+            return Ok(&[]);
+        }
+        self.ids(l)
+    }
+
+    /// Lowered `ensures(...)` postcondition expression ids for a function body.
+    pub fn ensures(&self) -> Result<&'b [u32], BadRow> {
+        let l = self.list(head::ENSURES);
+        if l.start == NONE || l.len == 0 {
+            return Ok(&[]);
+        }
+        self.ids(l)
+    }
+
+    /// Return-value binding pattern for `ensures` (`-> (r: T)` or synthetic `result`), if any.
+    pub fn ensures_ret(&self) -> Option<PatId> {
+        self.head_opt(head::ENSURES_RET).map(PatId)
     }
 
     pub fn segments(&self, p: PathRef) -> Result<&'b [Node], BadRow> {

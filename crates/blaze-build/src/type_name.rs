@@ -201,6 +201,10 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
             text(seq, if m == Mutbl::Mut { "&mut " } else { "&" });
             seq.push(Piece::Ty(p));
         }
+        PNode::OutRef(p) => {
+            text(seq, "&out ");
+            seq.push(Piece::Ty(p));
+        }
         PNode::Ptr(m, p) => {
             text(seq, if m == Mutbl::Mut { "*mut " } else { "*const " });
             seq.push(Piece::Ty(p));

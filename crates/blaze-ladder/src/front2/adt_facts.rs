@@ -911,6 +911,7 @@ fn hash_node(h: &mut StableHasher, n: &LaidNode) {
             h.tag(1);
             h.tag(m as u8);
         }
+        N::OutRef(_) => h.tag(25),
         N::Ptr(m, _) => {
             h.tag(2);
             h.tag(m as u8);

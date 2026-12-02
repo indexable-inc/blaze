@@ -21,7 +21,7 @@ fn decode_hex_str<'a>(hex: &str, alloc: Alloc<'a>) -> Result<AString<'a>, FieldW
     Ok(String::from_str_in(text, alloc))
 }
 
-/// Why reading a launcher or built executable file via POSIX `openat` + `read` failed.
+/// Why reading a launcher or built executable file failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ReadFileError {
     InvalidPath,
@@ -39,6 +39,7 @@ impl fmt::Display for ReadFileError {
 
 /// Reads an entire file at `path` via safe `blaze_sys::posix::io` calls (`openat` + `read`),
 /// retrying only `EINTR` (shared by `test_bins.rs` and `engine_export.rs`, Rule 30).
+#[cfg(unix)]
 pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ReadFileError> {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::{CWD, OpenFlags, openat, read};
@@ -73,6 +74,17 @@ pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'
             Err(errno) => return Err(ReadFileError::Os(errno)),
         }
     }
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn read_file_bytes<'a>(path: &str, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ReadFileError> {
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return Err(ReadFileError::InvalidPath);
+    }
+    let data = std::fs::read(path).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
+    let mut out = Vec::with_capacity_in(data.len(), alloc);
+    out.extend_from_slice(&data);
     Ok(out)
 }
 
@@ -539,6 +551,7 @@ impl LauncherGeometry {
     }
 }
 
+#[cfg(unix)]
 fn with_cstr_path<R>(path: &str, f: impl FnOnce(blaze_sys::Path<'_>) -> R) -> Result<R, ReadFileError> {
     let bytes = path.as_bytes();
     let mut buf = [0u8; 4096];
@@ -558,6 +571,7 @@ fn with_cstr_path<R>(path: &str, f: impl FnOnce(blaze_sys::Path<'_>) -> R) -> Re
 }
 
 /// Returns `(mtime_ns, size)` for `path` via `stat_at(CWD, path, 0)` (zero allocation).
+#[cfg(unix)]
 pub(crate) fn stat_file(path: &str) -> Result<(i128, u64), ReadFileError> {
     use blaze_sys::posix::io::CWD;
     use blaze_sys::posix::proc::stat_at;
@@ -570,6 +584,27 @@ pub(crate) fn stat_file(path: &str) -> Result<(i128, u64), ReadFileError> {
     Ok((mtime_ns, size))
 }
 
+#[cfg(not(unix))]
+pub(crate) fn stat_file(path: &str) -> Result<(i128, u64), ReadFileError> {
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return Err(ReadFileError::InvalidPath);
+    }
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ReadFileError::Os(blaze_sys::Errno::NoEnt)
+        } else {
+            ReadFileError::Os(blaze_sys::Errno::Io)
+        }
+    })?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0i128, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX));
+    Ok((mtime_ns, meta.len()))
+}
+
+#[cfg(unix)]
 fn pread_exact(fd: blaze_sys::Fd, mut dst: &mut [u8], mut at: u64) -> Result<(), blaze_sys::Errno> {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::pread;
@@ -588,6 +623,7 @@ fn pread_exact(fd: blaze_sys::Fd, mut dst: &mut [u8], mut at: u64) -> Result<(),
     Ok(())
 }
 
+#[cfg(unix)]
 fn pwrite_all(fd: blaze_sys::Fd, mut src: &[u8], mut at: u64) -> Result<(), blaze_sys::Errno> {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::pwrite;
@@ -610,6 +646,7 @@ fn pwrite_all(fd: blaze_sys::Fd, mut src: &[u8], mut at: u64) -> Result<(), blaz
 /// when its size matches `expected_size`, avoiding any 25 MB full-file read on unchanged builds.
 /// Returns `Ok(true)` if the slot was read into `out`, or `Ok(false)` if the file is absent or
 /// has a different size.
+#[cfg(unix)]
 pub(crate) fn read_slot_at(
     path: &str,
     slot_off: u64,
@@ -636,7 +673,34 @@ pub(crate) fn read_slot_at(
     Ok(true)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn read_slot_at(
+    path: &str,
+    slot_off: u64,
+    expected_size: u64,
+    out: &mut [u8; STUB_SLOT_SIZE],
+) -> Result<bool, ReadFileError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let size = match stat_file(path) {
+        Ok((_, size)) => size,
+        Err(ReadFileError::Os(blaze_sys::Errno::NoEnt)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if size != expected_size {
+        return Ok(false);
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(ReadFileError::Os(blaze_sys::Errno::Io)),
+    };
+    file.seek(SeekFrom::Start(slot_off)).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
+    file.read_exact(out).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
+    Ok(true)
+}
+
 /// Reads a cached 128-byte [`LauncherGeometry`] sidecar file if present and valid.
+#[cfg(unix)]
 pub(crate) fn read_geometry_sidecar(sidecar_path: &str) -> Option<LauncherGeometry> {
     use blaze_sys::posix::io::{CWD, OpenFlags, openat};
 
@@ -648,7 +712,14 @@ pub(crate) fn read_geometry_sidecar(sidecar_path: &str) -> Option<LauncherGeomet
     LauncherGeometry::decode(&buf)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn read_geometry_sidecar(sidecar_path: &str) -> Option<LauncherGeometry> {
+    let bytes = std::fs::read(sidecar_path).ok()?;
+    LauncherGeometry::decode(&bytes)
+}
+
 /// Atomically writes a 128-byte [`LauncherGeometry`] sidecar via sibling temp + `rename_at`.
+#[cfg(unix)]
 pub(crate) fn write_geometry_sidecar(
     sidecar_path: &str,
     geom: &LauncherGeometry,
@@ -689,6 +760,28 @@ pub(crate) fn write_geometry_sidecar(
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn write_geometry_sidecar(
+    sidecar_path: &str,
+    geom: &LauncherGeometry,
+    pid: u32,
+    alloc: Alloc<'_>,
+) -> Result<(), ReadFileError> {
+    if sidecar_path.is_empty() || sidecar_path.as_bytes().contains(&0) {
+        return Err(ReadFileError::InvalidPath);
+    }
+    let mut tmp = String::with_capacity_in(sidecar_path.len().saturating_add(24), alloc);
+    tmp.push_str(sidecar_path);
+    let _ = write!(&mut tmp, ".tmp.{pid}");
+    let encoded = geom.encode();
+    std::fs::write(tmp.as_str(), encoded).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
+    if std::fs::rename(tmp.as_str(), sidecar_path).is_err() {
+        let _ = std::fs::remove_file(tmp.as_str());
+        return Err(ReadFileError::Os(blaze_sys::Errno::Io));
+    }
+    Ok(())
+}
+
 /// Outcome of [`clone_and_patch_launcher`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ClonePatchOutcome {
@@ -715,6 +808,8 @@ pub(crate) enum ClonePatchError {
     WriteHashes(blaze_sys::Errno),
     Chmod(blaze_sys::Errno),
     Rename(blaze_sys::Errno),
+    #[cfg(not(unix))]
+    UnsupportedPlatform,
 }
 
 impl fmt::Display for ClonePatchError {
@@ -730,12 +825,19 @@ impl fmt::Display for ClonePatchError {
             ClonePatchError::WriteHashes(e) => write!(f, "pwrite of Mach-O CodeDirectory SHA-256 delta hashes failed: {e}"),
             ClonePatchError::Chmod(e) => write!(f, "fchmod 0755 on staged launcher binary failed: {e}"),
             ClonePatchError::Rename(e) => write!(f, "atomic rename of staged launcher binary failed: {e}"),
+            #[cfg(not(unix))]
+            ClonePatchError::UnsupportedPlatform => f.write_str(
+                "JIT launcher stub patching is not yet supported on Windows (experimental v0.2) — \
+                 please track & report issues at https://github.com/indexable-inc/blaze/issues/1389 \
+                 or https://discord.gg/KWnzdyJpZ3",
+            ),
         }
     }
 }
 
 /// Copies `from_path` into a newly created `to_path` (64 KiB buffered stream, never holding 25 MB
 /// in memory), used ONLY when `clonefile`/`FICLONE` returns `EXDEV` or `ENOTSUP`/`EOPNOTSUPP`.
+#[cfg(unix)]
 fn copy_file_streaming(from_path: &str, to_path: &str) -> Result<(), ClonePatchError> {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::{CWD, OpenFlags, openat, read, write};
@@ -841,6 +943,7 @@ fn resign_macho_fd_delta(
 ///    and applies the 4-page Mach-O `CS_CodeDirectory` SHA-256 delta re-hash (`128 B` `pwrite`
 ///    into `__LINKEDIT`).
 /// 3. Marks `0o755` via `fchmod` and atomically publishes via `rename_at`.
+#[cfg(unix)]
 pub(crate) fn clone_and_patch_launcher(
     launcher_path: &str,
     output_path: &str,
@@ -990,6 +1093,19 @@ pub(crate) fn clone_and_patch_launcher(
             Err(ClonePatchError::InvalidPath)
         }
     }
+}
+
+/// Refuses JIT launcher stub patching loudly on non-Unix platforms (Rule 3: no silent stub).
+#[cfg(not(unix))]
+pub(crate) fn clone_and_patch_launcher(
+    _launcher_path: &str,
+    _output_path: &str,
+    _geom: &LauncherGeometry,
+    _payload: &[u8],
+    _pid: u32,
+    _alloc: Alloc<'_>,
+) -> Result<ClonePatchOutcome, ClonePatchError> {
+    Err(ClonePatchError::UnsupportedPlatform)
 }
 
 /// Which `CheckScope` variant produced the pinned engine answer embedded in a JIT executable.

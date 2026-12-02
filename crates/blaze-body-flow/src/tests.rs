@@ -702,6 +702,9 @@ mod d119_oracle_parity {
         fn promoted_value(&self, _: ItemKey, borrow: ExprId, _: &[PTy]) -> Option<&PromotedRecord> {
             self.promoted.iter().find(|(e, _)| *e == borrow).map(|(_, r)| r)
         }
+        fn lang_fn(&self, name: &str) -> Option<ItemKey> {
+            (name == "panic_bounds_check").then_some(ItemKey(0xB000_0001))
+        }
     }
 
     fn base_view<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b> {
@@ -746,6 +749,9 @@ mod d119_oracle_parity {
             loop_marks: &[],
             for_indices_loops: &[],
             mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
         }
     }
 
@@ -1571,5 +1577,117 @@ mod d119_oracle_parity {
             assert_eq!(old_vals.as_slice(), &[expected], "old walk mismatch for x={x}");
             assert_eq!(new_vals.as_slice(), old_vals.as_slice(), "D119 vs old walk divergence for x={x}");
         }
+    }
+
+    #[test]
+    fn requires_contract_emits_op_assume_and_eliminates_all_bounds_checks_in_lir() {
+        use blaze_build::{OverflowChecks, Subst};
+        use blaze_lir::Op;
+        use blaze_lir::simplify::{coalesce_cfg, dead, eliminate_redundant_checks};
+        use blaze_typeck::{BinOp, BindAnn, Expr, ExprId, List, Mutbl, Name, PNode, Pat, PatId, PortableTys, UintTy};
+
+        let mut fx = Fx::new();
+        let u64_t = fx.ty(PNode::Uint(UintTy::U64));
+        let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+        let slice_u64 = fx.ty(PNode::Slice(u64_t));
+        let ref_slice_u64 = fx.ty(PNode::Ref(Mutbl::Not, slice_u64));
+        let slice_imp = fx.imp("impl [u64]", 0, slice_u64, None, &[], Default::default());
+        let _len_fn = fx.impl_fn(slice_imp, "len", true, &[ref_slice_u64], usize_t);
+        let owner = fx.func("get", 0, &[ref_slice_u64, usize_t], u64_t, Default::default());
+        fx.finish();
+
+        let mk_bind = |name: &str| Pat::Bind {
+            ann: BindAnn { by_ref: None, mutable: false },
+            name: Name::of(name),
+            sub: None,
+            ty: None,
+        };
+        let pats = [mk_bind("xs"), mk_bind("i")];
+        let pat_ranges = make_ranges(pats.len());
+        let params = [PatId(0), PatId(1)];
+        let exprs = [
+            // 0..3: `requires(i < xs.len())`
+            Expr::Local(PatId(1)),                                                        // 0: i
+            Expr::Local(PatId(0)),                                                        // 1: xs
+            Expr::MethodCall { receiver: ExprId(1), name: Name::of("len"), generic_args: List::EMPTY, args: List::EMPTY, scope: ScopeId(0) }, // 2: xs.len()
+            Expr::Binary { op: BinOp::Lt, lhs: ExprId(0), rhs: ExprId(2) },               // 3: i < xs.len()
+            // 4..6: body `xs[i]`
+            Expr::Local(PatId(0)),                                                        // 4: xs
+            Expr::Local(PatId(1)),                                                        // 5: i
+            Expr::Index { base: ExprId(4), index: ExprId(5) },                            // 6: xs[i]
+        ];
+        let expr_ranges = make_ranges(exprs.len());
+        let method_name_ranges = [(ExprId(2), blaze_typeck::Range { start: 2, end: 3 })];
+        let exprs_plain = [
+            Expr::Local(PatId(0)),                             // 0: xs
+            Expr::Local(PatId(1)),                             // 1: i
+            Expr::Index { base: ExprId(0), index: ExprId(1) }, // 2: xs[i]
+        ];
+        let expr_ranges_plain = make_ranges(exprs_plain.len());
+        let body_tys = PortableTys::new_in(heap());
+        let world = OracleWorld::new(OverflowChecks::Off, &[], &[]);
+
+        let build_and_opt = |with_requires: bool| -> (usize, usize, usize, usize) {
+            let reqs = [ExprId(3)];
+            let mut bv = if with_requires {
+                let mut bv = base_view(owner, body_tys.view(), ExprId(6));
+                bv.exprs = &exprs;
+                bv.expr_ranges = &expr_ranges;
+                bv.method_name_ranges = &method_name_ranges;
+                bv.requires = &reqs;
+                bv
+            } else {
+                let mut bv = base_view(owner, body_tys.view(), ExprId(2));
+                bv.exprs = &exprs_plain;
+                bv.expr_ranges = &expr_ranges_plain;
+                bv
+            };
+            bv.params = &params;
+            bv.pats = &pats;
+            bv.pat_ranges = &pat_ranges;
+            let ck = check_clean(&fx, &bv);
+            let body = blaze_body_lower::lower(&bv, &ck, &world, heap()).expect("body lowers");
+            let verified = blaze_body::verify(&body).expect("body verifies");
+
+            // Check MIR-level `StmtKind::Assume`.
+            let mir_assumes = (0..verified.stmts())
+                .filter(|&s| matches!(verified.stmt(blaze_body::Stmt(s)).kind, blaze_body::StmtKind::Assume(_)))
+                .count();
+            assert_eq!(mir_assumes, usize::from(with_requires), "MIR StmtKind::Assume count");
+
+            let mut g = PortableTys::new_in(heap());
+            let mut subst = Subst { args: &[], ground: &mut g, scratch: heap() };
+            let built = blaze_body_build::build(verified, ck.types.view(), owner, &mut subst, &world, heap())
+                .expect("builds to LIR");
+
+            let count_op = |v: blaze_lir::View<'_>, pred: fn(Op) -> bool| -> usize {
+                (0..v.len()).filter(|&i| pred(v.op(i))).count()
+            };
+            let raw_view = built.func.view();
+            let raw_assumes = count_op(raw_view, |op| op == Op::Assume);
+            let raw_calls = count_op(raw_view, |op| op == Op::Call);
+            assert!(raw_calls >= 1, "raw LIR before BCE must have bounds-check panic call");
+
+            // Run BCE + dead + coalesce_cfg!
+            let after_bce = eliminate_redundant_checks(raw_view, heap()).expect("BCE succeeds");
+            let after_dead = dead(after_bce.func.view(), heap()).expect("dead succeeds");
+            let after_cfg = coalesce_cfg(after_dead.view(), heap()).expect("coalesce_cfg succeeds");
+            let opt_view = after_cfg.view();
+            let opt_calls = count_op(opt_view, |op| op == Op::Call || op == Op::Trap);
+            let opt_brs = count_op(opt_view, |op| op == Op::Br);
+            (raw_assumes, raw_calls, opt_calls, opt_brs)
+        };
+
+        // 1. WITH `requires(i < xs.len())`: `Op::Assume` is emitted and 100% of bounds checks vanish!
+        let (raw_assumes, raw_calls, opt_calls, opt_brs) = build_and_opt(true);
+        assert!(raw_assumes >= 1, "expected Op::Assume in raw LIR");
+        assert!(raw_calls >= 1, "expected bounds-check call before BCE");
+        assert_eq!(opt_calls, 0, "requires(i < xs.len()) must eliminate 100% of bounds-check panic calls/traps!");
+        assert_eq!(opt_brs, 0, "requires(i < xs.len()) must eliminate 100% of bounds-check branches!");
+
+        // 2. Negative control (Rule 23): WITHOUT `requires`, the bounds-check branch and panic call remain!
+        let (_no_assumes, _no_raw_calls, no_opt_calls, no_opt_brs) = build_and_opt(false);
+        assert!(no_opt_calls >= 1, "without requires, bounds-check panic call must remain");
+        assert!(no_opt_brs >= 1, "without requires, bounds-check branch must remain");
     }
 }

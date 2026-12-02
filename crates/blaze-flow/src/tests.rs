@@ -1241,15 +1241,14 @@ fn large_flow_stress_and_equivalence() {
     // Verify drop_kind & drop_may_run match brute-force `is_prefix` check stepped from block entry on all 200 drops.
     let st = inits(&flow, Plant::None, crate::test_alloc()).expect("inits converges");
     assert_eq!(st.reached.len(), flow.blocks.len());
-    let w = st.init.words();
+    let w = flow.places.len().div_ceil(64);
     let mut cur_init = std::vec![0u64; w];
     let mut cur_uninit = std::vec![0u64; w];
     for &(s, p) in &drop_stmts {
         let blk = flow.stmt_block[s.index()];
         let b = blk.index();
         let range = flow.blocks[b];
-        cur_init.copy_from_slice(st.init.row(blk));
-        cur_uninit.copy_from_slice(st.uninit.row(blk));
+        st.copy_block_entry(&flow, blk, &mut cur_init, &mut cur_uninit);
         if st.reached[b] {
             for t in range.start..s.0 {
                 crate::moves::transfer(&flow, Stmt(t), &mut cur_init, &mut cur_uninit);
@@ -1729,111 +1728,103 @@ fn block_grain_moves_equals_statement_level_oracle() {
 /// without OOM.
 #[test]
 fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
-    // Run on a worker thread with a 24 MiB stack so `Inline<8 MiB>` lives safely on-stack in debug builds.
-    let handle = std::thread::Builder::new()
-        .name("blaze-flow-bounded-bump".into())
-        .stack_size(24 * 1024 * 1024)
-        .spawn(|| {
-            const BUDGET: usize = 8 * 1024 * 1024; // 8 MiB (< 16 MiB)
-            let arena = blaze_own::Inline::<BUDGET>::new();
-            let alloc = &arena;
+    const BUDGET: usize = 8 * 1024 * 1024; // 8 MiB (< 16 MiB)
+    let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
+    let alloc = &arena;
 
-            // 500 locals + 500 field projections = 1,000 places; 200 blocks × 100 stmts = 20,000 stmts.
-            const N_LOCALS: u32 = 500;
-            const N_BLOCKS: usize = 200;
-            const STMTS_PER_BLOCK: usize = 100;
+    // 500 locals + 500 field projections = 1,000 places; 200 blocks × 100 stmts = 20,000 stmts.
+    const N_LOCALS: u32 = 500;
+    const N_BLOCKS: usize = 200;
+    const STMTS_PER_BLOCK: usize = 100;
 
-            let mut b = FlowBuilder::new_in(N_LOCALS, 1, alloc);
-            let mut fields = blaze_own::Vec::with_capacity_in(N_LOCALS as usize, alloc);
-            for l in 0..N_LOCALS {
-                let f = b.project(Place(l), Proj::Field(0));
-                fields.push(f);
-            }
+    let mut b = FlowBuilder::new_in(N_LOCALS, 1, alloc);
+    let mut fields = blaze_own::Vec::with_capacity_in(N_LOCALS as usize, alloc);
+    for l in 0..N_LOCALS {
+        let f = b.project(Place(l), Proj::Field(0));
+        fields.push(f);
+    }
 
-            let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
-            for _ in 0..N_BLOCKS {
-                bbs.push(b.block());
-            }
+    let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
+    for _ in 0..N_BLOCKS {
+        bbs.push(b.block());
+    }
 
-            let mut check_drops = blaze_own::Vec::new_in(alloc);
-            for bi in 0..N_BLOCKS {
-                b.start(bbs[bi]);
-                // 99 body statements + 1 terminator = 100 statements per block.
-                let slot = 2 + (bi as u32 % (N_LOCALS - 2));
-                let p = Place(slot);
-                let pf = fields[slot as usize];
-                b.stmt(StmtKind::StorageLive(Local(slot)), S);
-                b.assign(p, Operand::Const, S);
-                for k in 0..95usize {
-                    let t_local = 2 + (((bi * 7 + k) as u32) % (N_LOCALS - 2));
-                    let tp = Place(t_local);
-                    b.assign(tp, Operand::Const, S);
-                }
-                // Partial move of `pf`, then drop `p` (should be `DropKind::Open`), then StorageDead.
-                b.assign(Place(0), Operand::Move(pf), S);
-                let d = b.stmt(StmtKind::Drop(p), S);
-                if bi % 20 == 0 {
-                    check_drops.push((d, p));
-                }
-                // Terminator: last block returns; block 50 adds a loop back-edge to block 45.
-                if bi + 1 == N_BLOCKS {
-                    b.ret(S);
-                } else if bi == 50 {
-                    b.switch(Place(1), &[bbs[45], bbs[51]], S);
-                } else {
-                    b.goto(bbs[bi + 1], S);
-                }
-            }
+    let mut check_drops = blaze_own::Vec::new_in(alloc);
+    for bi in 0..N_BLOCKS {
+        b.start(bbs[bi]);
+        // 99 body statements + 1 terminator = 100 statements per block.
+        let slot = 2 + (bi as u32 % (N_LOCALS - 2));
+        let p = Place(slot);
+        let pf = fields[slot as usize];
+        b.stmt(StmtKind::StorageLive(Local(slot)), S);
+        b.assign(p, Operand::Const, S);
+        for k in 0..95usize {
+            let t_local = 2 + (((bi * 7 + k) as u32) % (N_LOCALS - 2));
+            let tp = Place(t_local);
+            b.assign(tp, Operand::Const, S);
+        }
+        // Partial move of `pf`, then drop `p` (should be `DropKind::Open`), then StorageDead.
+        b.assign(Place(0), Operand::Move(pf), S);
+        let d = b.stmt(StmtKind::Drop(p), S);
+        if bi % 20 == 0 {
+            check_drops.push((d, p));
+        }
+        // Terminator: last block returns; block 50 adds a loop back-edge to block 45.
+        if bi + 1 == N_BLOCKS {
+            b.ret(S);
+        } else if bi == 50 {
+            b.switch(Place(1), &[bbs[45], bbs[51]], S);
+        } else {
+            b.goto(bbs[bi + 1], S);
+        }
+    }
 
-            let flow = b.finish().expect("synthetic flow builds");
-            assert_eq!(flow.places.len(), 1_000);
-            assert_eq!(flow.blocks.len(), 200);
-            assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
+    let flow = b.finish().expect("synthetic flow builds");
+    assert_eq!(flow.places.len(), 1_000);
+    assert_eq!(flow.blocks.len(), 200);
+    assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
 
-            let after_build = arena.used();
-            let st = inits(&flow, Plant::None, alloc).expect("inits converges within bounded bump");
-            let after_inits = arena.used();
-            let inits_bytes = after_inits - after_build;
+    let after_build = arena.used();
+    let st = inits(&flow, Plant::None, alloc).expect("inits converges within bounded bump");
+    let after_inits = arena.used();
+    let inits_bytes = after_inits - after_build;
 
-            assert_eq!(st.reached.len(), flow.blocks.len());
-            for &(d, p) in check_drops.iter() {
-                assert_eq!(drop_kind(&flow, &st, d, p), DropKind::Open);
-                assert!(st.drop_may_run(&flow, d, p));
-            }
+    assert_eq!(st.reached.len(), flow.blocks.len());
+    for &(d, p) in check_drops.iter() {
+        assert_eq!(drop_kind(&flow, &st, d, p), DropKind::Open);
+        assert!(st.drop_may_run(&flow, d, p));
+    }
 
-            let moves = check_moves(&flow, alloc).expect("check_moves converges within bounded bump");
-            assert!(moves.is_empty(), "expected clean synthetic flow, got {} findings", moves.len());
-            let after_moves = arena.used();
+    let moves = check_moves(&flow, alloc).expect("check_moves converges within bounded bump");
+    assert!(moves.is_empty(), "expected clean synthetic flow, got {} findings", moves.len());
+    let after_moves = arena.used();
 
-            let rec = check_body(&flow, alloc).expect("full check converges within bounded bump");
-            assert!(rec.moves.is_empty());
-            assert!(rec.borrows.is_empty());
-            assert_eq!(rec.proof.map(|p| p.tier()), Some(1));
-            let total_used = arena.used();
+    let rec = check_body(&flow, alloc).expect("full check converges within bounded bump");
+    assert!(rec.moves.is_empty());
+    assert!(rec.borrows.is_empty());
+    assert_eq!(rec.proof.map(|p| p.tier()), Some(1));
+    let total_used = arena.used();
 
-            std::println!(
-                "bounded_bump: stmts={} blocks={} places={} inits_bytes={} moves_delta={} total_used={} / {}",
-                flow.stmts.len(),
-                flow.blocks.len(),
-                flow.places.len(),
-                inits_bytes,
-                after_moves - after_inits,
-                total_used,
-                BUDGET,
-            );
-            // Statement-level `inits` alone would have needed 2 * 20_000 * 128 B = 5.12 MiB just for the two bitsets;
-            // basic-block grain needs ~2 * 200 * 128 B = 51.2 KiB + compact CSR (~160 KiB total).
-            assert!(
-                inits_bytes < 512 * 1024,
-                "expected block-grain inits to use < 512 KiB, used {inits_bytes} bytes"
-            );
-            assert!(
-                total_used < BUDGET,
-                "total bump usage {total_used} exceeded budget {BUDGET}"
-            );
-        })
-        .expect("spawn bounded bump test thread");
-    handle.join().expect("bounded bump test panicked");
+    std::println!(
+        "bounded_bump: stmts={} blocks={} places={} inits_bytes={} moves_delta={} total_used={} / {}",
+        flow.stmts.len(),
+        flow.blocks.len(),
+        flow.places.len(),
+        inits_bytes,
+        after_moves - after_inits,
+        total_used,
+        BUDGET,
+    );
+    // Statement-level `inits` alone would have needed 2 * 20_000 * 128 B = 5.12 MiB just for the two bitsets;
+    // basic-block grain needs ~2 * 200 * 128 B = 51.2 KiB + compact CSR (~160 KiB total).
+    assert!(
+        inits_bytes < 512 * 1024,
+        "expected block-grain inits to use < 512 KiB, used {inits_bytes} bytes"
+    );
+    assert!(
+        total_used < BUDGET,
+        "total bump usage {total_used} exceeded budget {BUDGET}"
+    );
 }
 
 /// Bit-for-bit equivalence of block-grain `Facts::is_live` and `Facts::is_active` against a
@@ -2044,8 +2035,10 @@ fn block_grain_facts_equals_statement_level_oracle() {
             return false;
         }
         let range = flow.blocks[bi];
-        let mut ci = f.init.init.row(blk).to_vec();
-        let mut cu = f.init.uninit.row(blk).to_vec();
+        let w = flow.places.len().div_ceil(64);
+        let mut ci = std::vec![0u64; w];
+        let mut cu = std::vec![0u64; w];
+        f.init.copy_block_entry(&flow, blk, &mut ci, &mut cu);
         for t in range.start..=(s as u32) {
             crate::moves::transfer(&flow, Stmt(t), &mut ci, &mut cu);
         }
@@ -2233,166 +2226,640 @@ fn block_grain_facts_equals_statement_level_oracle() {
 fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
     use crate::loans::facts;
 
-    // Run on a worker thread with a 24 MiB stack so `Inline<12 MiB>` lives safely on-stack.
-    let handle = std::thread::Builder::new()
-        .name("blaze-flow-borrow-bump".into())
-        .stack_size(24 * 1024 * 1024)
-        .spawn(|| {
-            for force_tier_two in [false, true] {
-                const BUDGET: usize = 12 * 1024 * 1024; // 12 MiB (< 16 MiB)
-                let arena = blaze_own::Inline::<BUDGET>::new();
-                let alloc = &arena;
+    for force_tier_two in [false, true] {
+        const BUDGET: usize = 12 * 1024 * 1024; // 12 MiB (< 16 MiB)
+        let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
+        let alloc = &arena;
 
-                // 200 blocks × 100 stmts = 20,000 statements; 1,000 origins; 500 loans.
-                const N_BLOCKS: usize = 200;
-                const STMTS_PER_BLOCK: usize = 100;
-                const N_ORIGINS: usize = 1_000;
-                const N_LOANS: usize = 500;
-                const N_LOCALS: u32 = 600;
+        // 200 blocks × 100 stmts = 20,000 statements; 1,000 origins; 500 loans.
+        const N_BLOCKS: usize = 200;
+        const STMTS_PER_BLOCK: usize = 100;
+        const N_ORIGINS: usize = 1_000;
+        const N_LOANS: usize = 500;
+        const N_LOCALS: u32 = 600;
 
-                let mut b = FlowBuilder::new_in(N_LOCALS, 2, alloc);
-                let ph_a = b.origin(true);
-                let ph_b = b.origin(true);
-                b.known(ph_a, ph_b);
-                let mut origs = blaze_own::Vec::with_capacity_in(N_ORIGINS, alloc);
-                origs.push(ph_a);
-                origs.push(ph_b);
-                for _ in 2..N_ORIGINS {
-                    origs.push(b.origin(false));
-                }
-                b.mentions(0, ph_b);
-                for i in 2..N_LOCALS {
-                    let oi = 2 + (i as usize - 2);
-                    b.mentions(i, origs[oi]);
-                    if i % 10 == 0 {
-                        let oi2 = 600 + (((i as usize) / 10) % 390);
-                        b.mentions_no_drop(i, origs[oi2]);
-                    }
-                }
-
-                let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
-                for _ in 0..N_BLOCKS {
-                    bbs.push(b.block());
-                }
-
-                let mut loans_emitted = 0usize;
-                for bi in 0..N_BLOCKS {
-                    b.start(bbs[bi]);
-                    let mut stmts_in_block = 0usize;
-
-                    if bi == 0 {
-                        // Seed a known placeholder bridge across blocks.
-                        b.assign(Place(2), Operand::Const, S);
-                        b.subset(ph_a, origs[2]);
-                        b.subset(origs[2], ph_b);
-                        stmts_in_block += 1;
-                    }
-
-                    // Emit 2 or 3 loans per block to reach exactly 500 loans total.
-                    let target_loans_in_block =
-                        if loans_emitted < N_LOANS { (N_LOANS - loans_emitted).min(if bi < 100 { 3 } else { 2 }) } else { 0 };
-                    for k in 0..target_loans_in_block {
-                        let loan_idx = loans_emitted;
-                        loans_emitted += 1;
-                        let ref_local = 10 + loan_idx as u32;
-                        let target_local = 3 + ((loan_idx as u32) % 6);
-                        // Give each loan its own unique `ref_local` and `o_base` so Tier 1
-                        // accepts the clean variant (`force_tier_two == false`).
-                        let o_base = origs[2 + (ref_local as usize - 2)];
-                        let o_next = origs[600 + (loan_idx % 390)];
-
-                        b.stmt(StmtKind::StorageLive(Local(ref_local)), S);
-                        b.assign(Place(target_local), Operand::Const, S);
-                        let kind = if loan_idx % 5 == 0 {
-                            BorrowKind::TwoPhase
-                        } else if loan_idx % 3 == 0 {
-                            BorrowKind::Mut
-                        } else {
-                            BorrowKind::Shared
-                        };
-                        let loan = b.borrow(Place(ref_local), kind, Place(target_local), o_base, S);
-                        b.subset(o_base, o_next);
-                        if kind == BorrowKind::TwoPhase {
-                            b.stmt(StmtKind::Activate(loan), S);
-                            stmts_in_block += 1;
-                        }
-                        if force_tier_two && bi == 25 && k == 0 {
-                            // Overwrite the borrowed local while the loan is still live: forces
-                            // Tier 1 refusal and full Tier 2 solve + `loan_parts`.
-                            b.assign(Place(target_local), Operand::Const, S);
-                            stmts_in_block += 1;
-                        }
-                        b.call(&[Operand::Move(Place(ref_local))], Place(0), S);
-                        b.stmt(StmtKind::Drop(Place(ref_local)), S);
-                        b.stmt(StmtKind::StorageDead(Local(ref_local)), S);
-                        stmts_in_block += 6;
-                    }
-
-                    // Pad to 99 body statements + 1 terminator = 100 statements per block.
-                    while stmts_in_block < STMTS_PER_BLOCK - 1 {
-                        let tmp = 520 + (((bi * 31 + stmts_in_block) as u32) % (N_LOCALS - 520));
-                        b.assign(Place(tmp), Operand::Const, S);
-                        stmts_in_block += 1;
-                    }
-
-                    if bi + 1 == N_BLOCKS {
-                        b.ret(S);
-                    } else if bi == 50 {
-                        b.switch(Place(1), &[bbs[45], bbs[51]], S);
-                    } else {
-                        b.goto(bbs[bi + 1], S);
-                    }
-                }
-
-                let flow = b.finish().expect("synthetic borrow flow builds");
-                assert_eq!(flow.blocks.len(), N_BLOCKS);
-                assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
-                assert_eq!(flow.origins as usize, N_ORIGINS);
-                assert_eq!(flow.loans.len(), N_LOANS);
-
-                let after_build = arena.used();
-                let f = facts(&flow, alloc).expect("facts converge inside bounded bump");
-                let after_facts = arena.used();
-                let facts_bytes = after_facts - after_build;
-
-                let rec = check_body(&flow, alloc).expect("full check converges inside bounded bump");
-                let total_used = arena.used();
-
-                std::println!(
-                    "borrow_bump(tier2={force_tier_two}): stmts={} blocks={} origins={} loans={} facts_bytes={} total_used={} / {}",
-                    flow.stmts.len(),
-                    flow.blocks.len(),
-                    flow.origins,
-                    flow.loans.len(),
-                    facts_bytes,
-                    total_used,
-                    BUDGET,
-                );
-
-                // Dense statement-grain `live` (2*20_000 × 1000 bits = 5.12 MiB) + `active`
-                // (20_000 × 500 bits = 1.28 MiB) alone would take 6.40 MiB!
-                // Block-grain `Facts` must stay well under 1 MiB.
-                assert!(
-                    facts_bytes < 1024 * 1024,
-                    "expected block-grain facts to use < 1 MiB, used {facts_bytes} bytes"
-                );
-                assert!(
-                    total_used < BUDGET,
-                    "total bump usage {total_used} exceeded budget {BUDGET}"
-                );
-                assert!(rec.moves.is_empty());
-                if force_tier_two {
-                    assert_eq!(rec.borrows.len(), 1, "expected 1 invalidated loan, got {:?}", rec.borrows);
-                    assert_eq!(rec.loan_parts.len(), 1);
-                    assert!(rec.proof.is_none());
-                } else {
-                    assert!(rec.borrows.is_empty(), "expected clean flow, got {:?}", rec.borrows);
-                    assert_eq!(rec.proof.map(|p| p.tier()), Some(1));
-                }
-                // Keep `f` alive until after measuring to ensure `facts` wasn't optimized away.
-                assert!(f.is_live(&flow, Point::start(Stmt(0)), ph_a));
+        let mut b = FlowBuilder::new_in(N_LOCALS, 2, alloc);
+        let ph_a = b.origin(true);
+        let ph_b = b.origin(true);
+        b.known(ph_a, ph_b);
+        let mut origs = blaze_own::Vec::with_capacity_in(N_ORIGINS, alloc);
+        origs.push(ph_a);
+        origs.push(ph_b);
+        for _ in 2..N_ORIGINS {
+            origs.push(b.origin(false));
+        }
+        b.mentions(0, ph_b);
+        for i in 2..N_LOCALS {
+            let oi = 2 + (i as usize - 2);
+            b.mentions(i, origs[oi]);
+            if i % 10 == 0 {
+                let oi2 = 600 + (((i as usize) / 10) % 390);
+                b.mentions_no_drop(i, origs[oi2]);
             }
-        })
-        .expect("spawn borrow bump test thread");
-    handle.join().expect("borrow bump test panicked");
+        }
+
+        let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
+        for _ in 0..N_BLOCKS {
+            bbs.push(b.block());
+        }
+
+        let mut loans_emitted = 0usize;
+        for bi in 0..N_BLOCKS {
+            b.start(bbs[bi]);
+            let mut stmts_in_block = 0usize;
+
+            if bi == 0 {
+                // Seed a known placeholder bridge across blocks.
+                b.assign(Place(2), Operand::Const, S);
+                b.subset(ph_a, origs[2]);
+                b.subset(origs[2], ph_b);
+                stmts_in_block += 1;
+            }
+
+            // Emit 2 or 3 loans per block to reach exactly 500 loans total.
+            let target_loans_in_block =
+                if loans_emitted < N_LOANS { (N_LOANS - loans_emitted).min(if bi < 100 { 3 } else { 2 }) } else { 0 };
+            for k in 0..target_loans_in_block {
+                let loan_idx = loans_emitted;
+                loans_emitted += 1;
+                let ref_local = 10 + loan_idx as u32;
+                let target_local = 3 + ((loan_idx as u32) % 6);
+                // Give each loan its own unique `ref_local` and `o_base` so Tier 1
+                // accepts the clean variant (`force_tier_two == false`).
+                let o_base = origs[2 + (ref_local as usize - 2)];
+                let o_next = origs[600 + (loan_idx % 390)];
+
+                b.stmt(StmtKind::StorageLive(Local(ref_local)), S);
+                b.assign(Place(target_local), Operand::Const, S);
+                let kind = if loan_idx % 5 == 0 {
+                    BorrowKind::TwoPhase
+                } else if loan_idx % 3 == 0 {
+                    BorrowKind::Mut
+                } else {
+                    BorrowKind::Shared
+                };
+                let loan = b.borrow(Place(ref_local), kind, Place(target_local), o_base, S);
+                b.subset(o_base, o_next);
+                if kind == BorrowKind::TwoPhase {
+                    b.stmt(StmtKind::Activate(loan), S);
+                    stmts_in_block += 1;
+                }
+                if force_tier_two && bi == 25 && k == 0 {
+                    // Overwrite the borrowed local while the loan is still live: forces
+                    // Tier 1 refusal and full Tier 2 solve + `loan_parts`.
+                    b.assign(Place(target_local), Operand::Const, S);
+                    stmts_in_block += 1;
+                }
+                b.call(&[Operand::Move(Place(ref_local))], Place(0), S);
+                b.stmt(StmtKind::Drop(Place(ref_local)), S);
+                b.stmt(StmtKind::StorageDead(Local(ref_local)), S);
+                stmts_in_block += 6;
+            }
+
+            // Pad to 99 body statements + 1 terminator = 100 statements per block.
+            while stmts_in_block < STMTS_PER_BLOCK - 1 {
+                let tmp = 520 + (((bi * 31 + stmts_in_block) as u32) % (N_LOCALS - 520));
+                b.assign(Place(tmp), Operand::Const, S);
+                stmts_in_block += 1;
+            }
+
+            if bi + 1 == N_BLOCKS {
+                b.ret(S);
+            } else if bi == 50 {
+                b.switch(Place(1), &[bbs[45], bbs[51]], S);
+            } else {
+                b.goto(bbs[bi + 1], S);
+            }
+        }
+
+        let flow = b.finish().expect("synthetic borrow flow builds");
+        assert_eq!(flow.blocks.len(), N_BLOCKS);
+        assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
+        assert_eq!(flow.origins as usize, N_ORIGINS);
+        assert_eq!(flow.loans.len(), N_LOANS);
+
+        let after_build = arena.used();
+        let f = facts(&flow, alloc).expect("facts converge inside bounded bump");
+        let after_facts = arena.used();
+        let facts_bytes = after_facts - after_build;
+
+        let rec = check_body(&flow, alloc).expect("full check converges inside bounded bump");
+        let total_used = arena.used();
+
+        std::println!(
+            "borrow_bump(tier2={force_tier_two}): stmts={} blocks={} origins={} loans={} facts_bytes={} total_used={} / {}",
+            flow.stmts.len(),
+            flow.blocks.len(),
+            flow.origins,
+            flow.loans.len(),
+            facts_bytes,
+            total_used,
+            BUDGET,
+        );
+
+        // Dense statement-grain `live` (2*20_000 × 1000 bits = 5.12 MiB) + `active`
+        // (20_000 × 500 bits = 1.28 MiB) alone would take 6.40 MiB!
+        // Block-grain `Facts` must stay well under 1 MiB.
+        assert!(
+            facts_bytes < 1024 * 1024,
+            "expected block-grain facts to use < 1 MiB, used {facts_bytes} bytes"
+        );
+        assert!(
+            total_used < BUDGET,
+            "total bump usage {total_used} exceeded budget {BUDGET}"
+        );
+        assert!(rec.moves.is_empty());
+        if force_tier_two {
+            assert_eq!(rec.borrows.len(), 1, "expected 1 invalidated loan, got {:?}", rec.borrows);
+            assert_eq!(rec.loan_parts.len(), 1);
+            assert!(rec.proof.is_none());
+        } else {
+            assert!(rec.borrows.is_empty(), "expected clean flow, got {:?}", rec.borrows);
+            assert_eq!(rec.proof.map(|p| p.tier()), Some(1));
+        }
+        // Keep `f` alive until after measuring to ensure `facts` wasn't optimized away.
+        assert!(f.is_live(&flow, Point::start(Stmt(0)), ph_a));
+    }
+}
+
+/// The refinement: cross-block filtered + delta-from-default `inits` (both adaptive dense mode and
+/// forced-sparse `BlockBits` mode) and `check_moves_with_inits` match the dense statement-level
+/// reference oracle bit-for-bit across randomized CFGs (branches, loops, entry back-edges,
+/// unreachable blocks, partial field moves, overwrites, drops, `StorageLive`/`StorageDead`, and
+/// multi-word > 64 place counts).
+#[test]
+fn sparse_and_filtered_inits_match_dense_oracle() {
+    use crate::moves::{check_moves_with_inits, inits_with_sparse};
+
+    let check_case = |t: &Tape, plant: Plant| -> Result<(), Broke> {
+        let wide = t.one_in(6, "wide_places");
+        let locals = if wide {
+            66 + t.below(10, "extra_locals") as u32
+        } else {
+            2 + t.below(6, "locals") as u32
+        };
+        let args = t.below(u64::from(locals.min(5)), "args") as u32;
+        let alloc = crate::test_alloc();
+        let mut b = FlowBuilder::new_in(locals, args, alloc);
+        let mut places = blaze_own::Vec::with_capacity_in(locals as usize + 8, alloc);
+        for l in 0..locals {
+            places.push(Place(l));
+        }
+        let max_proj_base = places.len().min(8);
+        for _ in 0..t.below(6, "projections") {
+            let parent = places[t.index(places.len().min(max_proj_base + 4), "parent")];
+            let proj = match t.below(5, "proj") {
+                0 => Proj::Field(0),
+                1 => Proj::Field(1),
+                2 => Proj::Deref,
+                3 => Proj::DerefBox,
+                _ => Proj::Index,
+            };
+            let marked = matches!(proj, Proj::Field(_)) && t.one_in(4, "drop_field");
+            let p = b.project_marked(parent, proj, marked);
+            if !places.iter().any(|&x| x == p) {
+                places.push(p);
+            }
+        }
+        let n_blocks = 1 + t.below(7, "blocks") as usize;
+        let mut bbs = blaze_own::Vec::with_capacity_in(n_blocks, alloc);
+        for _ in 0..n_blocks {
+            bbs.push(b.block());
+        }
+        let pick_place = |t: &Tape, label| {
+            if wide && t.coin("high_word_place") {
+                let lo = places.len().saturating_sub(12);
+                places[lo + t.index(places.len() - lo, label)]
+            } else {
+                places[t.index(places.len().min(10), label)]
+            }
+        };
+        let pick_op = |t: &Tape| match t.below(3, "op") {
+            0 => Operand::Copy(pick_place(t, "copy")),
+            1 => Operand::Move(pick_place(t, "move")),
+            _ => Operand::Const,
+        };
+        for &bb in bbs.iter() {
+            b.start(bb);
+            for _ in 0..t.below(6, "stmts") {
+                match t.below(7, "stmt_kind") {
+                    0 | 1 => {
+                        let dest = pick_place(t, "dest");
+                        let op = pick_op(t);
+                        b.assign(dest, op, S);
+                    }
+                    2 => {
+                        let dest = pick_place(t, "agg_dest");
+                        let o0 = pick_op(t);
+                        let o1 = pick_op(t);
+                        b.aggregate(dest, &[o0, o1], S);
+                    }
+                    3 => {
+                        let dest = pick_place(t, "call_dest");
+                        let o0 = pick_op(t);
+                        b.call(&[o0], dest, S);
+                    }
+                    4 => {
+                        let p = pick_place(t, "drop");
+                        b.stmt(StmtKind::Drop(p), S);
+                    }
+                    5 => {
+                        let l = Local(t.below(u64::from(locals.min(10)), "stor") as u32);
+                        let kind = if t.coin("dead") {
+                            StmtKind::StorageDead(l)
+                        } else {
+                            StmtKind::StorageLive(l)
+                        };
+                        b.stmt(kind, S);
+                    }
+                    _ => {
+                        let dest = pick_place(t, "bdest");
+                        let of = pick_place(t, "bof");
+                        let o = b.origin(false);
+                        let _ = b.borrow(dest, BorrowKind::Shared, of, o, S);
+                    }
+                }
+            }
+            match t.below(5, "term") {
+                0 => {
+                    let _ = b.ret(S);
+                }
+                1 => {
+                    let _ = b.stmt(StmtKind::Unreachable, S);
+                }
+                2 => {
+                    let target = bbs[t.index(bbs.len(), "goto")];
+                    let _ = b.goto(target, S);
+                }
+                3 => {
+                    let on = pick_place(t, "switch_on");
+                    let t0 = bbs[t.index(bbs.len(), "t0")];
+                    let t1 = bbs[t.index(bbs.len(), "t1")];
+                    let _ = b.switch(on, &[t0, t1], S);
+                }
+                _ => {
+                    let r = bbs[t.index(bbs.len(), "resume")];
+                    let c = bbs[t.index(bbs.len(), "cancel")];
+                    let _ = b.stmt(StmtKind::Suspend { resume: r, cancel: c }, S);
+                }
+            }
+        }
+        let flow = finish(b);
+        let (o_init, o_uninit, o_reached) = stmt_level_inits_oracle(&flow, plant);
+        let exp_moves = stmt_level_check_moves_oracle(&flow, plant);
+
+        for force_sparse in [false, true] {
+            let st = inits_with_sparse(&flow, plant, force_sparse, alloc)
+                .map_err(|e| Broke::Harness(format!("inits(sparse={force_sparse}, {plant:?}) bound: {e:?}")))?;
+            let got_moves = check_moves_with_inits(&flow, &st, plant, alloc);
+            if got_moves.as_slice() != exp_moves.as_slice() {
+                return Err(Broke::Oracle(format!(
+                    "moves mismatch (sparse={force_sparse}, {plant:?}): got {:?}, exp {:?}",
+                    got_moves.as_slice(),
+                    exp_moves.as_slice(),
+                )));
+            }
+            for bi in 0..flow.blocks.len() {
+                let blk = crate::flow::Block(bi as u32);
+                let start = flow.blocks[bi].start as usize;
+                if st.reached[bi] != o_reached[start] {
+                    return Err(Broke::Oracle(format!(
+                        "reached mismatch at bb{bi} (sparse={force_sparse}, {plant:?})"
+                    )));
+                }
+                for p_idx in 0..flow.places.len() {
+                    let p = Place(p_idx as u32);
+                    let got = st.block_entry_state(&flow, blk, p);
+                    let exp = (o_init.get(start, p_idx), o_uninit.get(start, p_idx));
+                    if got != exp {
+                        return Err(Broke::Oracle(format!(
+                            "block_entry_state mismatch at bb{bi} p{p_idx} (sparse={force_sparse}, {plant:?}): got {got:?}, exp {exp:?}"
+                        )));
+                    }
+                }
+            }
+            // Check every statement × place for `drop_may_run` and `drop_kind` on compact flows
+            // (and a dense subset on wide flows to keep sim cases fast).
+            let check_places = if wide { flow.places.len().min(12) } else { flow.places.len() };
+            for s_idx in 0..flow.stmts.len() {
+                let s = Stmt(s_idx as u32);
+                for p_idx in 0..check_places {
+                    let p = Place(p_idx as u32);
+                    let exp_may_run = o_reached[s_idx]
+                        && (0..flow.places.len())
+                            .any(|q| flow.is_prefix(p, Place(q as u32)) && o_init.get(s_idx, q));
+                    let exp_part_moved = (0..flow.places.len()).any(|q| {
+                        let qp = Place(q as u32);
+                        qp != p && flow.is_prefix(p, qp) && o_uninit.get(s_idx, q)
+                    });
+                    let exp_kind = match (o_init.get(s_idx, p_idx), o_uninit.get(s_idx, p_idx)) {
+                        (false, _) => DropKind::Nothing,
+                        (true, true) => DropKind::Flag,
+                        (true, false) if exp_part_moved => DropKind::Open,
+                        (true, false) => DropKind::Static,
+                    };
+                    if st.drop_may_run(&flow, s, p) != exp_may_run {
+                        return Err(Broke::Oracle(format!(
+                            "drop_may_run mismatch at s{s_idx} p{p_idx} (sparse={force_sparse}, {plant:?})"
+                        )));
+                    }
+                    if drop_kind(&flow, &st, s, p) != exp_kind {
+                        return Err(Broke::Oracle(format!(
+                            "drop_kind mismatch at s{s_idx} p{p_idx} (sparse={force_sparse}, {plant:?})"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    check(Config::cases(256), |t| -> Result<(), Broke> {
+        check_case(t, Plant::None)?;
+        if t.one_in(4, "check_planted") {
+            check_case(t, Plant::MovesIntersect)?;
+            check_case(t, Plant::OperandsAtEntry)?;
+        }
+        Ok(())
+    });
+}
+
+/// Control for `sparse_and_filtered_inits_match_dense_oracle`: the oracle catches
+/// `Plant::MovesIntersect` under forced-sparse mode.
+#[test]
+fn the_oracle_catches_sparse_moves_intersect() {
+    use crate::moves::inits_with_sparse;
+
+    let case = |t: &Tape, plant: Plant| -> Result<(), Broke> {
+        let flow = random_flow(t);
+        let (o_init, o_uninit, _) = stmt_level_inits_oracle(&flow, Plant::None);
+        let st = inits_with_sparse(&flow, plant, true, crate::test_alloc())
+            .map_err(|e| Broke::Harness(format!("{e:?}")))?;
+        for bi in 0..flow.blocks.len() {
+            let blk = crate::flow::Block(bi as u32);
+            let start = flow.blocks[bi].start as usize;
+            for p_idx in 0..flow.places.len() {
+                let got = st.block_entry_state(&flow, blk, Place(p_idx as u32));
+                let exp = (o_init.get(start, p_idx), o_uninit.get(start, p_idx));
+                if got != exp {
+                    return Err(Broke::Oracle(format!(
+                        "block_entry_state mismatch at bb{bi} p{p_idx}: got {got:?}, exp {exp:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    control(Config::cases(256), Plant::None, Plant::MovesIntersect, "block_entry_state mismatch", case);
+}
+
+/// Issue #2899 regression test: a 20,000-branch generated function (`if x == i { return i; }`,
+/// both in `blaze-flow-lower`'s exact 5-block-per-branch shape with cross-block condition copies
+/// AND a 3-block-per-branch no-`StorageDead` shape) must complete `inits()`, `check_moves()`, and
+/// `check()` quickly and stay far below 32 MiB of frame scratch (down from `> 1 GiB` dense).
+#[test]
+fn twenty_thousand_branch_flow_stays_under_32_mib() {
+    const N_BRANCHES: usize = 20_000;
+    const LIMIT_BYTES: usize = 32 * 1024 * 1024;
+
+    // Shape A: Exact `blaze-flow-lower` lowering of `pub fn f(x: u32) -> u32 { if x == i { return i; } ...; 0 }`:
+    // - 5 blocks per branch (`cond`, `te`, `fe`, `then_ret`, `next`) -> 100,001 blocks total.
+    // - 3 locals per branch: 2 block-local inner temps (`lhs`, `rhs`, killed in `cond` -> Class 0)
+    //   + 1 cross-block condition copy `c_i` (written in `cond`, `StorageDead(c_i)` in `te` and `fe` -> Class 2,
+    //   20,000 tracked cross-block places across 100,001 blocks -> triggers sparse `BlockBits`!).
+    // Dense `BlockBits` would need `2 * 100,001 * ceil(60,002/64) * 8 = 1.50 GiB` (> 1 GiB BODY_SCRATCH!).
+    {
+        let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
+        let alloc = &arena;
+        let locals = (2 + N_BRANCHES * 3) as u32;
+        let mut b = FlowBuilder::new_in(locals, 1, alloc);
+
+        let mut b_cond = blaze_own::Vec::with_capacity_in(N_BRANCHES + 1, alloc);
+        let mut b_te = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
+        let mut b_fe = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
+        let mut b_then = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
+        for _ in 0..N_BRANCHES {
+            b_cond.push(b.block());
+            b_te.push(b.block());
+            b_fe.push(b.block());
+            b_then.push(b.block());
+        }
+        b_cond.push(b.block()); // final `0; return` block
+
+        for i in 0..N_BRANCHES {
+            let base = (2 + i * 3) as u32;
+            let (l_lhs, l_rhs, l_cond) = (Local(base), Local(base + 1), Local(base + 2));
+            let (p_lhs, p_rhs, p_cond) = (Place(base), Place(base + 1), Place(base + 2));
+
+            b.start(b_cond[i]);
+            b.stmt(StmtKind::StorageLive(l_lhs), S);
+            b.assign(p_lhs, Operand::Copy(Place(1)), S);
+            b.stmt(StmtKind::StorageLive(l_rhs), S);
+            b.assign(p_rhs, Operand::Const, S);
+            b.stmt(StmtKind::StorageLive(l_cond), S);
+            b.call(&[Operand::Move(p_lhs), Operand::Move(p_rhs)], p_cond, S);
+            b.stmt(StmtKind::StorageDead(l_rhs), S);
+            b.stmt(StmtKind::StorageDead(l_lhs), S);
+            b.switch(p_cond, &[b_te[i], b_fe[i]], S);
+
+            b.start(b_te[i]);
+            b.stmt(StmtKind::StorageDead(l_cond), S);
+            b.goto(b_then[i], S);
+
+            b.start(b_then[i]);
+            b.assign(Place(0), Operand::Const, S);
+            b.ret(S);
+
+            b.start(b_fe[i]);
+            b.stmt(StmtKind::StorageDead(l_cond), S);
+            b.goto(b_cond[i + 1], S);
+        }
+        b.start(b_cond[N_BRANCHES]);
+        b.assign(Place(0), Operand::Const, S);
+        b.ret(S);
+
+        let flow = b.finish().expect("20k-branch Shape A flow builds");
+        assert_eq!(flow.blocks.len(), N_BRANCHES * 4 + 1);
+        assert_eq!(flow.places.len(), locals as usize);
+
+        let after_build = arena.used();
+        let t0 = std::time::Instant::now();
+        let st = inits(&flow, Plant::None, alloc).expect("20k-branch Shape A inits converges");
+        let inits_elapsed = t0.elapsed();
+        let after_inits = arena.used();
+        let inits_bytes = after_inits - after_build;
+
+        assert!(st.reached.iter().all(|&r| r), "all Shape A blocks reachable");
+        assert!(st.is_sparse(), "Shape A must exercise sparse BlockBits path");
+        assert_eq!(st.tracked_places(), N_BRANCHES, "Class-0 filtering must keep only the 20,000 cross-block condition copies");
+        // Spot-check exact entry states: `c_i` is initialized at `te_i` & `fe_i`, uninit at `cond_{i+1}`.
+        for i in [0usize, 1, 9_999, 19_999] {
+            let p_cond = Place((2 + i * 3 + 2) as u32);
+            assert_eq!(st.block_entry_state(&flow, b_cond[i], p_cond), (false, true));
+            assert_eq!(st.block_entry_state(&flow, b_te[i], p_cond), (true, false));
+            assert_eq!(st.block_entry_state(&flow, b_fe[i], p_cond), (true, false));
+            assert_eq!(st.block_entry_state(&flow, b_cond[i + 1], p_cond), (false, true));
+        }
+
+        let moves = check_moves(&flow, alloc).expect("20k-branch Shape A check_moves converges");
+        let after_moves = arena.used();
+        assert!(moves.is_empty(), "expected clean 20k-branch flow, got {} findings", moves.len());
+
+        let rec = check_body(&flow, alloc).expect("20k-branch Shape A full check converges");
+        let after_check = arena.used();
+        let check_bytes = after_check - after_moves;
+        assert!(rec.moves.is_empty());
+        assert!(rec.borrows.is_empty());
+        assert_eq!(rec.proof.map(|p| p.tier()), Some(1));
+
+        std::eprintln!(
+            "issue_2899_shape_a: blocks={} places={} tracked={} sparse={} inits_bytes={} ({:.2} MiB) inits_ms={} check_bytes={} ({:.2} MiB)",
+            flow.blocks.len(),
+            flow.places.len(),
+            st.tracked_places(),
+            st.is_sparse(),
+            inits_bytes,
+            inits_bytes as f64 / (1024.0 * 1024.0),
+            inits_elapsed.as_millis(),
+            check_bytes,
+            check_bytes as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            inits_bytes < LIMIT_BYTES,
+            "Shape A inits used {inits_bytes} bytes (>= 32 MiB limit)"
+        );
+        assert!(
+            check_bytes < LIMIT_BYTES,
+            "Shape A full check used {check_bytes} bytes (>= 32 MiB limit)"
+        );
+    }
+
+    // Shape B: 20,000 branches with NO `StorageDead` on per-branch temps (Class-1 single-block escape).
+    {
+        let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
+        let alloc = &arena;
+        let locals = (2 + N_BRANCHES * 2) as u32;
+        let mut b = FlowBuilder::new_in(locals, 1, alloc);
+
+        let mut b_cond = blaze_own::Vec::with_capacity_in(N_BRANCHES + 1, alloc);
+        let mut b_then = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
+        for _ in 0..N_BRANCHES {
+            b_cond.push(b.block());
+            b_then.push(b.block());
+        }
+        b_cond.push(b.block());
+
+        for i in 0..N_BRANCHES {
+            let base = (2 + i * 2) as u32;
+            let (p_tmp, p_cond) = (Place(base), Place(base + 1));
+            b.start(b_cond[i]);
+            b.assign(p_tmp, Operand::Copy(Place(1)), S);
+            b.call(&[Operand::Copy(p_tmp)], p_cond, S);
+            b.switch(p_cond, &[b_then[i], b_cond[i + 1]], S);
+
+            b.start(b_then[i]);
+            b.assign(Place(0), Operand::Const, S);
+            b.ret(S);
+        }
+        b.start(b_cond[N_BRANCHES]);
+        b.assign(Place(0), Operand::Const, S);
+        b.ret(S);
+
+        let flow = b.finish().expect("20k-branch Shape B flow builds");
+        let after_build = arena.used();
+        let t0 = std::time::Instant::now();
+        let st = inits(&flow, Plant::None, alloc).expect("20k-branch Shape B inits converges");
+        let inits_elapsed = t0.elapsed();
+        let after_inits = arena.used();
+        let inits_bytes = after_inits - after_build;
+
+        assert_eq!(st.tracked_places(), 0, "Class-1 single-block escape must track 0 cross-block columns");
+        let moves = check_moves(&flow, alloc).expect("20k-branch Shape B check_moves converges");
+        assert!(moves.is_empty());
+        assert_eq!(st.block_entry_state(&flow, b_cond[0], Place(3)), (false, true));
+        assert_eq!(st.block_entry_state(&flow, b_then[0], Place(3)), (true, false));
+
+        std::eprintln!(
+            "issue_2899_shape_b: blocks={} places={} tracked={} inits_bytes={} ({:.2} MiB) inits_ms={}",
+            flow.blocks.len(),
+            flow.places.len(),
+            st.tracked_places(),
+            inits_bytes,
+            inits_bytes as f64 / (1024.0 * 1024.0),
+            inits_elapsed.as_millis(),
+        );
+        assert!(
+            inits_bytes < LIMIT_BYTES,
+            "Shape B inits used {inits_bytes} bytes (>= 32 MiB limit)"
+        );
+    }
+}
+
+#[test]
+fn out_ref_caller_and_callee_definite_init_moves() {
+    let a = crate::test_alloc();
+
+    // 1. Caller: `let x: T; let r = &out x; init(r); use(x);` — ZERO `UseOfMoved` findings!
+    {
+        let mut b = FlowBuilder::new_in(4, 0, a);
+        let bb0 = b.block();
+        let o = b.origin(false);
+        b.start(bb0);
+        b.stmt(StmtKind::StorageLive(Local(1)), S); // x (uninit)
+        b.stmt(StmtKind::StorageLive(Local(2)), S); // r: &out T
+        b.borrow(Place(2), BorrowKind::Out, Place(1), o, S);
+        b.call(&[Operand::Move(Place(2))], Place(3), S); // init(r) -> x is now definitely initialized!
+        b.stmt(StmtKind::StorageDead(Local(2)), S);
+        b.assign(Place(0), Operand::Move(Place(1)), S); // use(x) succeeds!
+        b.stmt(StmtKind::StorageDead(Local(1)), S);
+        b.ret(S);
+        let flow = b.finish().expect("valid caller flow");
+        let findings = crate::moves::check_moves(&flow, a).expect("move check");
+        assert!(findings.is_empty(), "caller `&out x` init must have zero move findings, got: {findings:?}");
+    }
+
+    // 2. Callee: `fn init(dst: &out T)` — reading `*dst` before write fails; first-write Drop is
+    //    `DropKind::Nothing` (no garbage drop!), second-write Drop is `DropKind::Static`!
+    {
+        let mut b = FlowBuilder::new_in(3, 1, a);
+        b.mark_out_param(Local(1));
+        let star_dst = b.project(Place(1), Proj::Deref);
+        let bb0 = b.block();
+        b.start(bb0);
+        let first_drop = b.stmt(StmtKind::Drop(star_dst), S); // before first write: uninit!
+        b.assign(star_dst, Operand::Const, S); // *dst = v1
+        let second_drop = b.stmt(StmtKind::Drop(star_dst), S); // before overwrite: init!
+        b.assign(star_dst, Operand::Const, S); // *dst = v2
+        b.assign(Place(0), Operand::Const, S);
+        b.ret(S);
+        let flow = b.finish().expect("valid callee flow");
+        let st = crate::moves::inits(&flow, crate::record::Plant::None, a).expect("inits");
+        assert_eq!(
+            crate::moves::drop_kind(&flow, &st, first_drop, star_dst),
+            crate::moves::DropKind::Nothing,
+            "first write to `*dst` must see Uninit (no drop of garbage)"
+        );
+        assert_eq!(
+            crate::moves::drop_kind(&flow, &st, second_drop, star_dst),
+            crate::moves::DropKind::Static,
+            "second overwrite of `*dst` must see Init (drop old value)"
+        );
+    }
+
+    // 3. Callee negative control: reading `*dst` before initialization MUST report `UseOfMoved`.
+    {
+        let mut b = FlowBuilder::new_in(2, 1, a);
+        b.mark_out_param(Local(1));
+        let star_dst = b.project(Place(1), Proj::Deref);
+        let bb0 = b.block();
+        b.start(bb0);
+        b.assign(Place(0), Operand::Copy(star_dst), S);
+        b.ret(S);
+        let flow = b.finish().expect("valid bad callee flow");
+        let findings = crate::moves::check_moves(&flow, a).expect("move check");
+        assert!(
+            findings.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved && f.place == star_dst),
+            "uninit read of `*dst` must report UseOfMoved, got: {findings:?}"
+        );
+    }
 }

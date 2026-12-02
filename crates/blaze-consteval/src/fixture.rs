@@ -97,6 +97,7 @@ impl Types for Names<'_> {
         enum Step {
             Visit(TypeId),
             FinishRef(Mutbl),
+            FinishOutRef,
             FinishPtr(Mutbl),
             FinishTuple(usize),
             FinishArray(u64),
@@ -128,6 +129,11 @@ impl Types for Names<'_> {
                         }
                         TypeRef::Ref { mutbl, inner, .. } => {
                             work.push(Step::FinishRef(mutbl));
+                            work.push(Step::Visit(inner));
+                            continue;
+                        }
+                        TypeRef::OutRef { inner, .. } => {
+                            work.push(Step::FinishOutRef);
                             work.push(Step::Visit(inner));
                             continue;
                         }
@@ -186,6 +192,10 @@ impl Types for Names<'_> {
                 Step::FinishRef(mutbl) => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
                     vals.push(tys.intern(PNode::Ref(mutbl, inner))?);
+                }
+                Step::FinishOutRef => {
+                    let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
+                    vals.push(tys.intern(PNode::OutRef(inner))?);
                 }
                 Step::FinishPtr(mutbl) => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;

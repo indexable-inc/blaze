@@ -89,6 +89,7 @@ pub const fn expr_form(e: &Expr) -> &'static str {
         Expr::Underscore => "an `_` assignee",
         Expr::OffsetOf { .. } => "an `offset_of!`",
         Expr::RawRef { .. } => "a raw reference",
+        Expr::OutRef { .. } => "an `&out` borrow",
         Expr::ConstBlock { .. } => "an inline `const` block",
         Expr::Asm { .. } => "an `asm!`",
     }
@@ -448,6 +449,7 @@ impl Sketch<'_, '_, '_, '_> {
                         Expr::Loop { .. } => self.out.write_str("loop { .. }")?,
                         Expr::AsyncBlock { .. } => self.out.write_str("async { .. }")?,
                         Expr::Defer(_) => self.out.write_str("defer { .. }")?,
+                        Expr::OutRef { .. } => self.out.write_str("&out ..")?,
                         Expr::FormatArgs { .. } => self.out.write_str("format_args!(..)")?,
                         Expr::OffsetOf { .. } => self.out.write_str("offset_of!(..)")?,
                         Expr::Asm { .. } => self.out.write_str("asm!(..)")?,

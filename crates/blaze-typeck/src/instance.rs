@@ -264,6 +264,7 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
         Record(crate::ids::RecordSchema, u64),
         Union,
         Ref(crate::ids::Mutbl),
+        OutRef,
         Ptr(crate::ids::Mutbl),
         Array,
         Slice,
@@ -299,6 +300,10 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
                 TyView::Ref(m, p)
+            }
+            Kind::OutRef => {
+                let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
+                TyView::OutRef(p)
             }
             Kind::Ptr(m) => {
                 let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
@@ -373,6 +378,12 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
             PNode::Infer => return Err(CheckError::Malformed(Malformed::InstanceImportInfer { node: cur_t }).into()),
             PNode::Ref(m, p) => {
                 frames.push(Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None });
+                cur_t = p;
+                cur_d = d;
+                continue;
+            }
+            PNode::OutRef(p) => {
+                frames.push(Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None });
                 cur_t = p;
                 cur_d = d;
                 continue;
@@ -533,6 +544,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
         Record(crate::ids::RecordSchema, u64),
         Union,
         Ref(crate::ids::Mutbl),
+        OutRef,
         Ptr(crate::ids::Mutbl),
         Array,
         Slice,
@@ -572,6 +584,10 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(None) };
                 PNode::Ref(m, p)
+            }
+            Kind::OutRef => {
+                let Some(&p) = slice.first() else { return Ok(None) };
+                PNode::OutRef(p)
             }
             Kind::Ptr(m) => {
                 let Some(&p) = slice.first() else { return Ok(None) };
@@ -644,6 +660,12 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             TyView::Foreign(k) => ground.intern(PNode::Foreign(k))?,
             TyView::Ref(m, p) => {
                 frames.push(Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None });
+                cur_t = p;
+                cur_d = d;
+                continue;
+            }
+            TyView::OutRef(p) => {
+                frames.push(Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None });
                 cur_t = p;
                 cur_d = d;
                 continue;
@@ -803,6 +825,7 @@ pub(crate) fn shape_of(v: TyView, cx: &InferCtxIn<'_, '_>) -> Option<Shape> {
         TyView::Record(s, l) => Shape::Record(s.0, cx.list_len(l)),
         TyView::Union(l) => Shape::Union(cx.list_len(l)),
         TyView::Ref(m, _) => Shape::Ref(m),
+        TyView::OutRef(_) => Shape::OutRef,
         TyView::Ptr(m, _) => Shape::Ptr(m),
         TyView::Array(..) => Shape::Array,
         TyView::Slice(_) => Shape::Slice,

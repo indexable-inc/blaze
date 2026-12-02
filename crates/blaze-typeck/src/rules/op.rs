@@ -462,7 +462,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match op {
             UnOp::Deref => {
                 match self.view(t) {
-                    TyView::Ref(_, inner) | TyView::Ptr(_, inner) => return Ok(Flow::Done(inner)),
+                    TyView::Ref(_, inner) | TyView::OutRef(inner) | TyView::Ptr(_, inner) => return Ok(Flow::Done(inner)),
                     TyView::Error => return Ok(Flow::Done(t)),
                     _ => {}
                 }
@@ -558,6 +558,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.check_place_code(operand, DiagCode::RawBorrowOfTemporary)?;
         }
         self.expr_borrow(f, e, mutbl, operand, true)
+    }
+
+    /// `&out place`: produces `&out T` for a place expression of type `T`.
+    pub(crate) fn expr_out_ref(&mut self, f: Frame, _e: ExprId, operand: ExprId) -> Result<Flow, Stop> {
+        if f.state == 0 {
+            self.check_place(operand)?;
+            let hint = match f.expect.to_option() {
+                Some(t) => match self.view(t) {
+                    TyView::OutRef(inner) => {
+                        let inner = self.ty.shallow_resolve(inner);
+                        self.rvalue_hint(inner)?
+                    }
+                    _ => Expectation::None,
+                },
+                None => Expectation::None,
+            };
+            self.resume(f, 1)?;
+            self.push_expr(operand, hint, Then::Nothing)?;
+            return Ok(Flow::Wait);
+        }
+        let inner = self.ret;
+        if self.is_err(inner) {
+            return Ok(Flow::Done(inner));
+        }
+        Ok(Flow::Done(self.mk(TyView::OutRef(inner))?))
     }
 
     /// `_` outside the left side of an assignment, which `expr_assign` types without this rule.

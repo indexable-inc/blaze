@@ -1,0 +1,20 @@
+[package]
+name = "blaze-v02-shaders"
+workspace = "../../../apps"
+description = "Rust-authored WebGPU compute and particle render shaders emitted to WGSL and MSL via Blaze's `gpu::emit` pipeline for the Blaze v0.2 interactive walkthrough"
+version.workspace = true
+authors.workspace = true
+edition = "blaze-2026.11"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+gpu.workspace = true
+
+[lints]
+workspace = true

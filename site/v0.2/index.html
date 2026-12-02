@@ -1,0 +1,1121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Blaze v0.2 — A faster compiler for Rust</title>
+<style>
+  @font-face {
+    font-family: 'Inter';
+    src: url('/static/fonts/InterVariable-latin.woff2') format('woff2');
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: 'Berkeley Mono';
+    src: url('/static/fonts/BerkeleyMono-Variable.woff2') format('woff2');
+    font-weight: 100 700;
+    font-style: normal;
+    font-display: swap;
+  }
+
+  :root {
+    --bg: #07080B;
+    --ink: #F8FAFC;
+    --muted: #94A3B8;
+    --dim: #64748B;
+    --ember: #FF6B2B;
+    --amber: #FF9F43;
+    --emerald: #34D399;
+    --sky: #38BDF8;
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+    --mono: 'Berkeley Mono', 'SF Mono', Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: pointer;
+  }
+
+  #gpu-canvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    z-index: 0;
+  }
+
+  /* Quiet centered editorial overlay in the upper third */
+  #ui {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    pointer-events: none;
+    padding: clamp(28px, 4.5vh, 52px) clamp(24px, 5vw, 72px);
+  }
+
+  /* Minimal top bar: tiny wordmark left, step counter right */
+  .top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 14px;
+    color: rgba(248, 250, 252, 0.52);
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    pointer-events: auto;
+    cursor: pointer;
+  }
+  .brand img {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    image-rendering: pixelated;
+  }
+  .step-num {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: rgba(148, 163, 184, 0.72);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Main copy area — intentionally quiet, spacious, positioned in upper third above the WebGPU stage */
+  .copy-wrap {
+    margin: clamp(18px, 4.5vh, 52px) auto auto;
+    max-width: 880px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    transition: opacity 280ms ease, transform 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .copy-wrap.centered {
+    margin: auto;
+  }
+  .copy-wrap.fading {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+
+  .kicker {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: rgba(148, 163, 184, 0.78);
+    margin-bottom: 14px;
+    min-height: 16px;
+  }
+
+  h1 {
+    font-size: clamp(38px, 5.2vw, 68px);
+    font-weight: 720;
+    letter-spacing: -0.04em;
+    line-height: 1.06;
+    color: var(--ink);
+  }
+
+  .lead {
+    margin-top: 16px;
+    font-size: clamp(18px, 2vw, 24px);
+    font-weight: 420;
+    line-height: 1.45;
+    color: var(--muted);
+    letter-spacing: -0.012em;
+  }
+
+  /* Simple 4-number row on Step 2 (no cards, no borders) */
+  .stat-row {
+    margin-top: 32px;
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: clamp(24px, 4.5vw, 64px);
+  }
+  .stat-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .stat-val {
+    font-size: clamp(30px, 3.6vw, 48px);
+    font-weight: 760;
+    letter-spacing: -0.04em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+  .stat-lbl {
+    font-size: 15px;
+    color: var(--muted);
+  }
+  .tiny-note {
+    margin-top: 18px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: rgba(148, 163, 184, 0.56);
+  }
+
+  /* Clean borderless code snippet (max 3 lines) */
+  .code-simple {
+    margin: 24px auto 0;
+    display: inline-block;
+    text-align: left;
+    font-family: var(--mono);
+    font-size: clamp(15px, 1.5vw, 19px);
+    line-height: 1.7;
+    color: #E2E8F0;
+    padding: 16px 26px;
+    border-radius: 14px;
+    background: rgba(12, 15, 23, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(10px);
+    white-space: pre;
+    pointer-events: auto;
+    cursor: default;
+  }
+  .kw { color: #FF7B54; }
+  .fn { color: #7DD3FC; }
+  .ty { color: #FCD34D; }
+  .cap { color: #34D399; }
+
+  /* Single interactive control per interactive step */
+  .controls {
+    margin-top: 24px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    pointer-events: auto;
+  }
+  .seg-btn {
+    font-family: var(--sans);
+    font-size: 14px;
+    font-weight: 560;
+    padding: 9px 18px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(14, 17, 26, 0.78);
+    color: var(--muted);
+    cursor: pointer;
+    transition: all 180ms ease;
+    backdrop-filter: blur(8px);
+  }
+  .seg-btn:hover {
+    color: var(--ink);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+  .seg-btn.active {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.34);
+    color: var(--ink);
+  }
+  .seg-btn.accent {
+    background: rgba(255, 107, 43, 0.18);
+    border-color: rgba(255, 159, 67, 0.45);
+    color: #FED7AA;
+  }
+
+  /* Subtle floating canvas labels for Steps 2, 3, 6 */
+  #stage-labels {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 6;
+    transition: opacity 280ms ease;
+  }
+  .stage-lbl {
+    position: absolute;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: rgba(226, 232, 240, 0.72);
+    transform: translate(-50%, -50%);
+    white-space: nowrap;
+  }
+  .stage-lbl.dim { color: rgba(148, 163, 184, 0.55); }
+  .stage-lbl.ember { color: #FDBA74; }
+  .stage-lbl.emerald { color: #6EE7B7; }
+  .stage-lbl.sky { color: #7DD3FC; }
+
+  /* Step 7 install bar & links */
+  .install-bar {
+    margin: 28px auto 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    padding: 15px 24px;
+    border-radius: 14px;
+    background: rgba(12, 15, 23, 0.84);
+    border: 1px solid rgba(255, 159, 67, 0.36);
+    font-family: var(--mono);
+    font-size: clamp(15px, 1.8vw, 21px);
+    color: var(--ink);
+    pointer-events: auto;
+    cursor: pointer;
+    transition: border-color 160ms ease, background 160ms ease;
+  }
+  .install-bar:hover {
+    border-color: rgba(255, 159, 67, 0.7);
+    background: rgba(18, 22, 34, 0.92);
+  }
+  .install-bar .prompt { color: var(--ember); font-weight: 700; }
+  .copy-tag {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    padding-left: 10px;
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  .links-row {
+    margin-top: 26px;
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 24px;
+    pointer-events: auto;
+  }
+  .links-row a, .links-row button {
+    font-family: var(--mono);
+    font-size: 14px;
+    color: var(--muted);
+    text-decoration: none;
+    background: none;
+    border: none;
+    cursor: pointer;
+    transition: color 160ms ease;
+  }
+  .links-row a:hover, .links-row button:hover {
+    color: var(--ink);
+  }
+
+  /* Quiet bottom navigation bar */
+  .bottom-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .hint {
+    font-size: 13px;
+    color: rgba(148, 163, 184, 0.55);
+    min-width: 180px;
+  }
+  .dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    pointer-events: auto;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.22);
+    border: none;
+    cursor: pointer;
+    padding: 0;
+    transition: all 220ms ease;
+  }
+  .dot:hover { background: rgba(255, 255, 255, 0.5); }
+  .dot.active {
+    width: 24px;
+    background: var(--ember);
+  }
+  .wgsl-btn {
+    min-width: 180px;
+    text-align: right;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: rgba(148, 163, 184, 0.58);
+    background: none;
+    border: none;
+    cursor: pointer;
+    pointer-events: auto;
+    transition: color 160ms ease;
+  }
+  .wgsl-btn:hover { color: var(--ink); }
+
+  /* Optional shader source inspector modal (hidden by default) */
+  #shader-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(4, 6, 10, 0.82);
+    backdrop-filter: blur(12px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 32px;
+    cursor: default;
+  }
+  #shader-modal.open { display: flex; }
+  .modal-card {
+    width: min(920px, 94vw);
+    max-height: 82vh;
+    background: #0D1018;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 18px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .modal-tabs { display: flex; gap: 8px; }
+  .modal-code {
+    padding: 20px;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.55;
+    color: #CBD5E1;
+    white-space: pre;
+    user-select: text;
+  }
+
+  /* Honest error notice if browser lacks WebGPU (Rule 3: no silent fake fallback) */
+  #no-webgpu {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg);
+    text-align: center;
+    padding: 32px;
+    cursor: default;
+  }
+  #no-webgpu.show { display: flex; }
+  #no-webgpu p {
+    max-width: 520px;
+    font-size: 18px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+<canvas id="gpu-canvas"></canvas>
+<div id="stage-labels"></div>
+
+<div id="ui">
+  <div class="top-bar">
+    <div class="brand" id="brand-home" title="Back to start">
+      <img src="/static/brand/blaze-icon-dark.svg" alt="Blaze" />
+      <span>Blaze</span>
+    </div>
+    <span class="step-num" id="step-num">1 / 7</span>
+  </div>
+
+  <div class="copy-wrap" id="copy-wrap"></div>
+
+  <div class="bottom-bar">
+    <div class="hint" id="hint">Click anywhere or press Space →</div>
+    <div class="dots" id="dots"></div>
+    <button class="wgsl-btn" id="open-wgsl" title="Inspect WGSL emitted from Rust by Blaze">WebGPU · Blaze WGSL</button>
+  </div>
+</div>
+
+<div id="shader-modal">
+  <div class="modal-card" onclick="event.stopPropagation()">
+    <div class="modal-head">
+      <div class="modal-tabs">
+        <button class="seg-btn active" data-tab="compute">compute.wgsl</button>
+        <button class="seg-btn" data-tab="render">render.wgsl</button>
+        <button class="seg-btn" data-tab="metal">render.metal</button>
+      </div>
+      <button class="seg-btn" id="close-wgsl">Close</button>
+    </div>
+    <pre class="modal-code" id="modal-code"></pre>
+  </div>
+</div>
+
+<div id="no-webgpu">
+  <div>
+    <h1 style="font-size:32px;margin-bottom:12px;">WebGPU required</h1>
+    <p id="no-webgpu-msg">This interactive walkthrough runs live WGSL shaders emitted from Rust by Blaze. Open in Chrome or Safari with WebGPU enabled.</p>
+  </div>
+</div>
+
+<script type="module">
+const PARTICLE_COUNT = 12288;
+
+// Official Blaze pixel-flame coordinates (from site/static/brand/blaze-icon-dark.svg)
+const FLAME_PIXELS = [
+  ...[[12,3],[11,4],[13,5],[10,6],[13,6],[16,8],[9,9],[15,9],[9,10],[14,10],[17,10],[10,12],[18,12],[18,13]].map(([x,y])=>[x,y,[0.88,0.22,0.09,0.85]]),
+  ...[[12,4],[11,5],[12,5],[12,6],[10,7],[13,7],[10,8],[13,8],[13,9],[16,9],[15,10],[10,11],[14,11],[17,11],[17,12],[18,14],[18,15]].map(([x,y])=>[x,y,[1.0,0.36,0.12,0.92]]),
+  ...[[11,6],[11,7],[12,7],[12,8],[10,9],[10,10],[13,10],[16,10],[13,11],[15,11],[16,11],[14,12],[17,13]].map(([x,y])=>[x,y,[1.0,0.58,0.16,0.96]]),
+  ...[[11,8],[11,9],[12,9],[12,10],[13,12],[15,12],[16,12],[13,13],[14,13],[16,13],[17,14],[17,15]].map(([x,y])=>[x,y,[1.0,0.84,0.26,1.0]]),
+  ...[[11,10],[15,13],[13,14],[14,14],[15,14],[16,14]].map(([x,y])=>[x,y,[1.0,0.96,0.78,1.0]]),
+  ...[[16,22],[17,21],[12,15],[11,13],[11,19],[12,12],[12,18],[11,16],[14,15],[11,22],[12,21],[17,17],[16,15],[17,20],[16,18],[14,21],[16,21],[13,16],[13,22],[15,16],[15,22],[11,12],[12,11],[12,17],[11,15],[12,14],[12,20],[11,18],[11,21],[16,17],[17,16],[16,20],[17,19],[13,15],[15,15],[13,21],[15,21],[11,14],[12,13],[11,11],[11,17],[12,16],[12,22],[11,20],[12,19],[14,16],[14,22],[16,19],[17,18],[16,16]].map(([x,y])=>[x,y,[0.96,0.98,1.0,0.98]]),
+];
+
+function mulberry32(seed) {
+  return () => {
+    let t = (seed += 0x6D2B79F5);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Fetch config and Blaze-emitted WGSL/MSL shaders in parallel
+const [cfg, computeWgsl, renderWgsl, renderMsl] = await Promise.all([
+  fetch('/config.json').then(r => r.json()),
+  fetch('/gen/compute.wgsl').then(r => r.text()),
+  fetch('/gen/render.wgsl').then(r => r.text()),
+  fetch('/gen/render.metal').then(r => r.text()),
+]);
+
+const shaderTexts = { compute: computeWgsl, render: renderWgsl, metal: renderMsl };
+
+// Interactive state
+let currentStep = 0;
+let tigerSim = true;       // Step 4: Deterministic Sim vs Real IO
+let soaMode = true;        // Step 6: Soa<T> lanes vs scattered AoS
+let regionFill = 1.0;      // Step 5: 0..1 bump-arena fill (resets to 0 on click!)
+let regionResetting = false;
+
+const STEPS = [
+  {
+    kicker: '',
+    renderHtml: () => `
+      <h1>Blaze ${cfg.version}</h1>
+      <p class="lead">A faster compiler for Rust.</p>
+    `,
+    labels: [],
+  },
+  {
+    kicker: '',
+    renderHtml: () => `
+      <h1>Faster builds. Smaller footprint.</h1>
+      <div class="stat-row">
+        ${cfg.stats.map(s => `
+          <div class="stat-item">
+            <span class="stat-val">${s.value}</span>
+            <span class="stat-lbl">${s.label}</span>
+          </div>
+        `).join('')}
+      </div>
+      ${cfg.placeholder ? `<div class="tiny-note">${cfg.placeholderNote}</div>` : ''}
+    `,
+    labels: [
+      { x: 14, y: 63, text: 'BLAZE', cls: 'ember' },
+      { x: 14, y: 78, text: 'RUSTC', cls: 'dim' },
+    ],
+  },
+  {
+    kicker: '',
+    renderHtml: () => `
+      <h1>No LLVM required.</h1>
+      <p class="lead">Our experimental Sota optimizer compiles Rust straight to ARM64.</p>
+    `,
+    labels: [
+      { x: 24, y: 54, text: 'MIR', cls: 'ember' },
+      { x: 50, y: 54, text: 'SOTA SSA', cls: 'ember' },
+      { x: 76, y: 54, text: 'ARM64', cls: 'emerald' },
+      { x: 50, y: 84, text: 'LLVM IR  ·  PASSES  ·  LINK', cls: 'dim' },
+    ],
+  },
+  {
+    kicker: '',
+    renderHtml: () => `
+      <h1>Built TigerStyle.</h1>
+      <p class="lead">No hidden state. Explicit memory. Deterministic simulation testing.</p>
+      <div class="controls" onclick="event.stopPropagation()">
+        <button class="seg-btn ${!tigerSim ? 'active' : ''}" id="btn-io">Real IO</button>
+        <button class="seg-btn ${tigerSim ? 'active' : ''}" id="btn-sim">Deterministic Sim</button>
+      </div>
+    `,
+    labels: [],
+  },
+  {
+    kicker: 'OPTIONAL RUST EXTENSIONS',
+    renderHtml: () => `
+      <h1>Scoped regions &amp; explicit effects.</h1>
+      <div class="code-simple" onclick="event.stopPropagation()"><span class="kw">fn</span> <span class="fn">hash</span>(b: <span class="ty">&amp;[u8]</span>) -&gt; <span class="ty">u64</span> <span class="kw">using</span> <span class="cap">{}</span>
+<span class="kw">region</span> <span class="cap">tmp</span> = <span class="ty">Arena</span>::<span class="fn">new</span>();
+<span class="kw">let</span> nodes: <span class="ty">Vec&lt;Node&gt;</span> <span class="kw">in</span> <span class="cap">tmp</span>;</div>
+      <div class="controls" onclick="event.stopPropagation()">
+        <button class="seg-btn accent" id="btn-reset-region">Reset region · O(1)</button>
+      </div>
+    `,
+    labels: [
+      { x: 20, y: 84, text: '0x0000', cls: 'dim' },
+      { x: 50, y: 84, text: 'REGION TMP · 0 LEAKS PROVEN', cls: 'emerald' },
+      { x: 80, y: 84, text: '0xFFFF', cls: 'dim' },
+    ],
+  },
+  {
+    kicker: 'OPTIONAL RUST EXTENSIONS',
+    renderHtml: () => `
+      <h1>Native Soa&lt;T&gt; &amp; Rust GPU.</h1>
+      <p class="lead">SIMD-ready data layouts, plus Rust shaders for Metal, Vulkan, and WGSL.</p>
+      <div class="controls" onclick="event.stopPropagation()">
+        <button class="seg-btn ${!soaMode ? 'active' : ''}" id="btn-aos">AoS (scattered)</button>
+        <button class="seg-btn ${soaMode ? 'active' : ''}" id="btn-soa">Soa&lt;T&gt; (NEON lanes)</button>
+      </div>
+    `,
+    labels: [
+      { x: 14, y: 60, text: 'u1', cls: 'ember' },
+      { x: 14, y: 67, text: 'i4', cls: 'ember' },
+      { x: 14, y: 74, text: 'bf16', cls: 'emerald' },
+      { x: 14, y: 81, text: 'f8e4m3', cls: 'sky' },
+    ],
+  },
+  {
+    kicker: '',
+    renderHtml: () => `
+      <h1>Try Blaze ${cfg.version}</h1>
+      <div class="install-bar" id="btn-copy" onclick="event.stopPropagation()">
+        <span class="prompt">$</span>
+        <span>${cfg.installCmd}</span>
+        <span class="copy-tag" id="copy-tag">Copy</span>
+      </div>
+      <div class="links-row" onclick="event.stopPropagation()">
+        <a href="${cfg.links.github}" target="_blank" rel="noreferrer">${cfg.links.githubLabel}</a>
+        <a href="${cfg.links.discord}" target="_blank" rel="noreferrer">${cfg.links.discordLabel}</a>
+        <a href="${cfg.links.handleUrl}" target="_blank" rel="noreferrer">${cfg.links.handle}</a>
+        <button id="btn-replay">↺ Replay</button>
+      </div>
+    `,
+    labels: [],
+  },
+];
+
+// Build target particle formations (pos_meta: [tx, ty, size, phase], col: [r, g, b, a])
+function buildTargets(stepIdx, aspect, timeNow = 0) {
+  const data = new Float32Array(PARTICLE_COUNT * 8);
+  const rand = mulberry32(202602 + stepIdx * 97);
+
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    const o = i * 8;
+    const u = i / PARTICLE_COUNT;
+    const phase = rand() * Math.PI * 2;
+    let x = 0, y = 0, size = 1.0;
+    let r = 1.0, g = 0.5, b = 0.2, a = 0.7;
+
+    if (stepIdx === 0) {
+      // Step 1: Iconic Blaze flame emblem gently centered below the title
+      if (i < PARTICLE_COUNT * 0.86) {
+        const px = FLAME_PIXELS[i % FLAME_PIXELS.length];
+        const nx = (px[0] - 13.5) / 13.0;
+        const ny = -(px[1] - 13.0) / 13.0;
+        const jitterX = (rand() - 0.5) * 0.055;
+        const jitterY = (rand() - 0.5) * 0.055;
+        x = (nx * 0.44 + jitterX) / Math.max(aspect, 1.0) * 1.45;
+        y = ny * 0.44 - 0.25 + jitterY;
+        size = 0.85 + rand() * 0.85;
+        [r, g, b, a] = px[2];
+        a *= 0.65;
+      } else {
+        // Soft orbital ember halo
+        const ang = rand() * Math.PI * 2;
+        const rad = 0.48 + rand() * 0.14;
+        x = (Math.cos(ang) * rad) / Math.max(aspect, 1.0) * 1.45;
+        y = Math.sin(ang) * rad - 0.25;
+        size = 0.65 + rand() * 0.6;
+        r = 1.0; g = 0.45; b = 0.15; a = 0.22;
+      }
+    } else if (stepIdx === 1) {
+      // Step 2: Speed comparison — crisp blazing stream (Blaze) vs slow dim stream (rustc)
+      const isBlaze = i < PARTICLE_COUNT * 0.56;
+      const laneY = isBlaze ? -0.26 : -0.56;
+      const spreadY = isBlaze ? 0.032 : 0.048;
+      const prog = isBlaze
+        ? ((u * 4.3 + timeNow * 0.62) % 1.0)
+        : ((u * 2.1 + timeNow * 0.14) % 1.0);
+      x = -0.64 + prog * 1.38;
+      y = laneY + (rand() - 0.5) * spreadY;
+      size = isBlaze ? (0.9 + rand() * 0.7) : (0.7 + rand() * 0.5);
+      if (isBlaze) {
+        r = 1.0; g = 0.52 + prog * 0.35; b = 0.16 + prog * 0.25; a = 0.72 * Math.sin(prog * Math.PI);
+      } else {
+        r = 0.48; g = 0.56; b = 0.68; a = 0.34 * Math.sin(prog * Math.PI);
+      }
+    } else if (stepIdx === 2) {
+      // Step 3: Sota clean tight stream vs LLVM wide turbulent bottleneck
+      const isSota = i < PARTICLE_COUNT * 0.52;
+      if (isSota) {
+        const prog = ((u * 5.0 + timeNow * 0.55) % 1.0);
+        x = -0.68 + prog * 1.36;
+        // Pinch tightly through 3 crisp gates (MIR, Sota, ARM64)
+        const pinch = 0.018 + 0.022 * Math.abs(Math.sin(prog * Math.PI * 3));
+        y = -0.16 + (rand() - 0.5) * pinch;
+        size = 0.85 + rand() * 0.65;
+        r = 1.0 - prog * 0.65;
+        g = 0.52 + prog * 0.35;
+        b = 0.16 + prog * 0.42;
+        a = 0.72 * Math.sin(prog * Math.PI);
+      } else {
+        const prog = ((u * 3.0 + timeNow * 0.13) % 1.0);
+        // Stall & scatter in the middle LLVM bottleneck
+        const slowProg = prog - 0.09 * Math.sin(prog * Math.PI * 2);
+        x = -0.68 + slowProg * 1.36;
+        const bulge = 0.025 + 0.14 * Math.sin(slowProg * Math.PI);
+        y = -0.58 + (rand() - 0.5) * bulge;
+        size = 0.7 + rand() * 0.6;
+        r = 0.68; g = 0.42; b = 0.46; a = 0.34 * Math.sin(prog * Math.PI);
+      }
+    } else if (stepIdx === 3) {
+      // Step 4: TigerStyle — Deterministic Sim lattice vs chaotic Real IO
+      const cols = 128;
+      const rows = Math.ceil(PARTICLE_COUNT / cols);
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const gx = (col / (cols - 1)) * 1.48 - 0.74;
+      const gyBase = -0.44 + ((row / (rows - 1)) - 0.5) * 0.42;
+      const wave = Math.sin(gx * 4.2 + timeNow * 1.6) * 0.07;
+      x = gx;
+      y = gyBase + wave;
+      size = 0.72;
+      if (tigerSim) {
+        r = 0.18; g = 0.86; b = 0.62; a = 0.55;
+      } else {
+        r = 0.96; g = 0.45; b = 0.28; a = 0.48;
+      }
+    } else if (stepIdx === 4) {
+      // Step 5: Scoped region bump-arena packing left-to-right + instant O(1) reset
+      const fill = Math.max(0.015, regionFill);
+      const blockIdx = Math.floor(u * 5);
+      const colors = [
+        [1.0, 0.45, 0.18, 0.65],
+        [1.0, 0.64, 0.25, 0.65],
+        [0.20, 0.84, 0.58, 0.65],
+        [0.18, 0.80, 0.78, 0.65],
+        [0.24, 0.74, 0.98, 0.65],
+      ];
+      if (regionResetting) {
+        // Snap cleanly to 0x0000 origin line!
+        x = -0.60 + (rand() - 0.5) * 0.018;
+        y = -0.46 + (rand() - 0.5) * 0.22;
+        size = 0.9;
+        r = 0.25; g = 0.95; b = 0.65; a = 0.8;
+      } else {
+        const localX = u * fill;
+        x = -0.60 + localX * 1.20;
+        // Subtle crisp gaps between allocations
+        const gap = Math.floor(u * 5) * 0.008;
+        x += gap;
+        y = -0.46 + (rand() - 0.5) * 0.21;
+        size = 0.76 + rand() * 0.35;
+        [r, g, b, a] = colors[blockIdx % colors.length];
+      }
+    } else if (stepIdx === 5) {
+      // Step 6: AoS (scattered 4-field soup) <-> Soa<T> (4 parallel contiguous SIMD lanes)
+      const field = i % 4;
+      const laneColors = [
+        [1.0, 0.42, 0.18, 0.68], // u1
+        [1.0, 0.66, 0.26, 0.68], // i4
+        [0.20, 0.84, 0.54, 0.68], // bf16
+        [0.22, 0.75, 0.98, 0.68], // f8e4m3
+      ];
+      [r, g, b, a] = laneColors[field];
+      if (soaMode) {
+        const laneYs = [-0.20, -0.34, -0.48, -0.62];
+        const frac = Math.floor(i / 4) / (PARTICLE_COUNT / 4);
+        x = -0.58 + frac * 1.28;
+        y = laneYs[field] + (rand() - 0.5) * 0.042;
+        size = 0.82;
+      } else {
+        // Interleaved scattered AoS cloud
+        const ang = rand() * Math.PI * 2;
+        const rad = Math.sqrt(rand()) * 0.44;
+        x = Math.cos(ang) * rad * 1.35;
+        y = -0.41 + Math.sin(ang) * rad * 0.58;
+        size = 0.76;
+      }
+    } else {
+      // Step 7: Serene luminous ember ring framing the CTA
+      const ang = u * Math.PI * 2 + timeNow * 0.08;
+      const rad = 0.62 + (rand() - 0.5) * 0.06;
+      x = (Math.cos(ang) * rad) / Math.max(aspect, 1.0) * 1.48;
+      y = Math.sin(ang) * rad - 0.06;
+      size = 0.7 + rand() * 0.65;
+      const warm = 0.5 + 0.5 * Math.sin(ang * 2.0 + timeNow);
+      r = 1.0; g = 0.44 + warm * 0.34; b = 0.16 + warm * 0.18; a = 0.42;
+    }
+
+    data[o + 0] = x;
+    data[o + 1] = y;
+    data[o + 2] = size;
+    data[o + 3] = phase;
+    data[o + 4] = r;
+    data[o + 5] = g;
+    data[o + 6] = b;
+    data[o + 7] = a;
+  }
+  return data;
+}
+
+// ===== WebGPU Initialization (100% real WGSL emitted from Rust by Blaze!) =====
+const canvas = document.getElementById('gpu-canvas');
+const noWebGpuEl = document.getElementById('no-webgpu');
+const noWebGpuMsg = document.getElementById('no-webgpu-msg');
+
+if (!navigator.gpu) {
+  noWebGpuEl.classList.add('show');
+  throw new Error('WebGPU not supported in this browser');
+}
+
+const adapter = (await navigator.gpu.requestAdapter()) || (await navigator.gpu.requestAdapter({ forceFallbackAdapter: true }));
+if (!adapter) {
+  noWebGpuMsg.textContent = 'No WebGPU adapter found. Ensure hardware acceleration is enabled in Chrome or Safari.';
+  noWebGpuEl.classList.add('show');
+  throw new Error('No WebGPU adapter');
+}
+const device = await adapter.requestDevice();
+device.addEventListener('uncapturederror', (e) => {
+  console.error('[Blaze WebGPU]', e.error?.message || e.error);
+});
+const ctx = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+
+function resizeCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+  canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+  ctx.configure({ device, format, alphaMode: 'premultiplied' });
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// Compile Blaze-emitted WGSL modules directly on GPU!
+const computeModule = device.createShaderModule({ label: 'blaze-compute-wgsl', code: computeWgsl });
+const renderModule = device.createShaderModule({ label: 'blaze-render-wgsl', code: renderWgsl });
+
+const computePipeline = device.createComputePipeline({
+  layout: 'auto',
+  compute: { module: computeModule, entryPoint: 'step_particles' },
+});
+
+const renderPipeline = device.createRenderPipeline({
+  layout: 'auto',
+  vertex: { module: renderModule, entryPoint: 'particle_vs' },
+  fragment: {
+    module: renderModule,
+    entryPoint: 'particle_fs',
+    targets: [{
+      format,
+      blend: {
+        color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+        alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+      },
+    }],
+  },
+  primitive: { topology: 'triangle-list' },
+});
+
+// GPU Buffers
+const simUniformBuf = device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const viewUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const targetBuf = device.createBuffer({ size: PARTICLE_COUNT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+const stateBuf = device.createBuffer({ size: PARTICLE_COUNT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+
+// Seed initial particle state directly into Step 0 formation so first frame looks crisp immediately
+const initAspect = window.innerWidth / Math.max(1, window.innerHeight);
+const initTargets = buildTargets(0, initAspect, 0);
+device.queue.writeBuffer(targetBuf, 0, initTargets);
+{
+  const initState = new Float32Array(PARTICLE_COUNT * 8);
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    const o = i * 8;
+    initState[o + 0] = initTargets[o + 0];
+    initState[o + 1] = initTargets[o + 1];
+    initState[o + 2] = 0;
+    initState[o + 3] = 0;
+    initState[o + 4] = initTargets[o + 4];
+    initState[o + 5] = initTargets[o + 5];
+    initState[o + 6] = initTargets[o + 6];
+    initState[o + 7] = initTargets[o + 7];
+  }
+  device.queue.writeBuffer(stateBuf, 0, initState);
+}
+
+const computeBindGroup = device.createBindGroup({
+  layout: computePipeline.getBindGroupLayout(0),
+  entries: [
+    { binding: 0, resource: { buffer: simUniformBuf } },
+    { binding: 1, resource: { buffer: targetBuf } },
+    { binding: 2, resource: { buffer: stateBuf } },
+  ],
+});
+
+const renderBindGroup = device.createBindGroup({
+  layout: renderPipeline.getBindGroupLayout(0),
+  entries: [
+    { binding: 0, resource: { buffer: viewUniformBuf } },
+    { binding: 1, resource: { buffer: stateBuf } },
+    { binding: 2, resource: { buffer: targetBuf } },
+  ],
+});
+
+// ===== Minimal UI Navigation & Controls =====
+const copyWrap = document.getElementById('copy-wrap');
+const stageLabels = document.getElementById('stage-labels');
+const stepNum = document.getElementById('step-num');
+const dotsEl = document.getElementById('dots');
+const hintEl = document.getElementById('hint');
+
+STEPS.forEach((_, idx) => {
+  const b = document.createElement('button');
+  b.className = 'dot' + (idx === 0 ? ' active' : '');
+  b.ariaLabel = `Step ${idx + 1}`;
+  b.addEventListener('click', (e) => { e.stopPropagation(); goToStep(idx); });
+  dotsEl.appendChild(b);
+});
+
+function refreshTargets(nowSec = 0) {
+  const asp = window.innerWidth / Math.max(1, window.innerHeight);
+  const t = buildTargets(currentStep, asp, nowSec);
+  device.queue.writeBuffer(targetBuf, 0, t);
+}
+
+function bindStepControls() {
+  const btnIo = document.getElementById('btn-io');
+  const btnSim = document.getElementById('btn-sim');
+  if (btnIo && btnSim) {
+    btnIo.onclick = () => { tigerSim = false; renderStepDom(false); refreshTargets(elapsed); };
+    btnSim.onclick = () => { tigerSim = true; renderStepDom(false); refreshTargets(elapsed); };
+  }
+  const btnReset = document.getElementById('btn-reset-region');
+  if (btnReset) {
+    btnReset.onclick = () => {
+      regionResetting = true;
+      refreshTargets(elapsed);
+      setTimeout(() => {
+        regionResetting = false;
+        regionFill = 1.0;
+        refreshTargets(elapsed);
+      }, 650);
+    };
+  }
+  const btnAos = document.getElementById('btn-aos');
+  const btnSoa = document.getElementById('btn-soa');
+  if (btnAos && btnSoa) {
+    btnAos.onclick = () => { soaMode = false; renderStepDom(false); refreshTargets(elapsed); };
+    btnSoa.onclick = () => { soaMode = true; renderStepDom(false); refreshTargets(elapsed); };
+  }
+  const btnCopy = document.getElementById('btn-copy');
+  if (btnCopy) {
+    btnCopy.onclick = async () => {
+      try { await navigator.clipboard.writeText(cfg.installCmd); } catch {}
+      const tag = document.getElementById('copy-tag');
+      if (tag) { tag.textContent = 'Copied ✓'; setTimeout(() => { tag.textContent = 'Copy'; }, 1400); }
+    };
+  }
+  const btnReplay = document.getElementById('btn-replay');
+  if (btnReplay) {
+    btnReplay.onclick = () => goToStep(0);
+  }
+}
+
+function renderStepDom(animate = true) {
+  const step = STEPS[currentStep];
+  const apply = () => {
+    copyWrap.classList.toggle('centered', currentStep === 6);
+    copyWrap.innerHTML = (step.kicker ? `<div class="kicker">${step.kicker}</div>` : '') + step.renderHtml();
+    bindStepControls();
+    stageLabels.innerHTML = step.labels
+      .filter(() => !(currentStep === 5 && !soaMode))
+      .map(l => `<div class="stage-lbl ${l.cls || ''}" style="left:${l.x}%;top:${l.y}%">${l.text}</div>`)
+      .join('');
+    stepNum.textContent = `${currentStep + 1} / ${STEPS.length}`;
+    hintEl.textContent = currentStep === STEPS.length - 1 ? 'Click to restart · ← to go back' : 'Click anywhere or press Space →';
+    [...dotsEl.children].forEach((d, i) => d.classList.toggle('active', i === currentStep));
+  };
+
+  if (!animate) { apply(); return; }
+  copyWrap.classList.add('fading');
+  stageLabels.style.opacity = '0';
+  setTimeout(() => {
+    apply();
+    copyWrap.classList.remove('fading');
+    stageLabels.style.opacity = '1';
+  }, 160);
+}
+
+function goToStep(idx) {
+  currentStep = (idx + STEPS.length) % STEPS.length;
+  regionResetting = false;
+  regionFill = 1.0;
+  renderStepDom(true);
+  refreshTargets(elapsed);
+}
+
+// Expose deterministic step hook for automated verification (compute-only warmup + single render)
+window.__goToStep = (idx) => {
+  currentStep = (idx + STEPS.length) % STEPS.length;
+  regionResetting = false;
+  regionFill = 1.0;
+  renderStepDom(false);
+  refreshTargets(elapsed);
+  for (let k = 0; k < 45; k++) stepComputeOnly(1 / 60);
+  renderFrameOnly();
+};
+
+// Click anywhere on canvas advances step
+document.body.addEventListener('click', (e) => {
+  if (document.getElementById('shader-modal').classList.contains('open')) return;
+  if (e.target.closest('button, a, .controls, .install-bar, .code-simple, .dots, .brand')) return;
+  goToStep(currentStep + 1);
+});
+
+document.getElementById('brand-home').addEventListener('click', (e) => {
+  e.stopPropagation();
+  goToStep(0);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    document.getElementById('shader-modal').classList.remove('open');
+    return;
+  }
+  if (document.getElementById('shader-modal').classList.contains('open')) return;
+  if (e.key === ' ' || e.key === 'ArrowRight' || e.key === 'Enter') {
+    e.preventDefault();
+    goToStep(currentStep + 1);
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    goToStep(currentStep - 1);
+  } else if (e.key >= '1' && e.key <= String(STEPS.length)) {
+    goToStep(parseInt(e.key, 10) - 1);
+  }
+});
+
+// Shader inspector modal
+const modal = document.getElementById('shader-modal');
+const modalCode = document.getElementById('modal-code');
+function showTab(tab) {
+  modalCode.textContent = shaderTexts[tab] || '';
+  modal.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+}
+document.getElementById('open-wgsl').addEventListener('click', (e) => {
+  e.stopPropagation();
+  showTab('compute');
+  modal.classList.add('open');
+});
+document.getElementById('close-wgsl').addEventListener('click', () => modal.classList.remove('open'));
+modal.addEventListener('click', () => modal.classList.remove('open'));
+modal.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
+
+// Pointer tracking for subtle GPU particle ripple
+const mouse = { x: 0, y: 0, active: 0 };
+window.addEventListener('pointermove', (e) => {
+  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.y = 1 - (e.clientY / window.innerHeight) * 2;
+  mouse.active = 1;
+});
+window.addEventListener('pointerleave', () => { mouse.active = 0; });
+
+// ===== 60–120 FPS WebGPU Loop =====
+let elapsed = 0;
+let lastTs = performance.now();
+const simArr = new Float32Array(12);
+const viewArr = new Float32Array(4);
+
+function stepComputeOnly(dt) {
+  elapsed += dt;
+  const aspect = canvas.width / Math.max(1, canvas.height);
+
+  if (currentStep === 1 || currentStep === 2 || currentStep === 3 || currentStep === 6) {
+    refreshTargets(elapsed);
+  }
+
+  const chaos = (currentStep === 3 && !tigerSim) ? 0.055 : 0.0;
+  const scanOn = (currentStep === 5 && soaMode) ? 1.0 : 0.0;
+  const scanX = ((elapsed * 0.55) % 1.8) - 0.9;
+
+  simArr[0] = Math.min(dt, 0.04);
+  simArr[1] = elapsed;
+  simArr[2] = chaos;
+  simArr[3] = PARTICLE_COUNT;
+  simArr[4] = mouse.x;
+  simArr[5] = mouse.y;
+  simArr[6] = mouse.active;
+  simArr[7] = aspect;
+  simArr[8] = scanX;
+  simArr[9] = scanOn;
+  simArr[10] = 0;
+  simArr[11] = 0;
+  device.queue.writeBuffer(simUniformBuf, 0, simArr);
+
+  const enc = device.createCommandEncoder();
+  const cpass = enc.beginComputePass();
+  cpass.setPipeline(computePipeline);
+  cpass.setBindGroup(0, computeBindGroup);
+  cpass.dispatchWorkgroups(Math.ceil(PARTICLE_COUNT / 64));
+  cpass.end();
+  device.queue.submit([enc.finish()]);
+}
+
+function renderFrameOnly() {
+  const aspect = canvas.width / Math.max(1, canvas.height);
+  viewArr[0] = aspect;
+  viewArr[1] = 0.0115;
+  viewArr[2] = elapsed;
+  viewArr[3] = 0;
+  device.queue.writeBuffer(viewUniformBuf, 0, viewArr);
+
+  const enc = device.createCommandEncoder();
+  const rpass = enc.beginRenderPass({
+    colorAttachments: [{
+      view: ctx.getCurrentTexture().createView(),
+      clearValue: { r: 0.027, g: 0.031, b: 0.043, a: 1.0 },
+      loadOp: 'clear',
+      storeOp: 'store',
+    }],
+  });
+  rpass.setPipeline(renderPipeline);
+  rpass.setBindGroup(0, renderBindGroup);
+  rpass.draw(6, PARTICLE_COUNT, 0, 0);
+  rpass.end();
+  device.queue.submit([enc.finish()]);
+}
+
+function tickGpu(dt) {
+  stepComputeOnly(dt);
+  renderFrameOnly();
+}
+
+renderStepDom(false);
+
+function frame(ts) {
+  const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+  lastTs = ts;
+  tickGpu(dt);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

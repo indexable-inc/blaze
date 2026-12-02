@@ -155,15 +155,15 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
         // `range.start..s`.
         let b = flow.stmt_block[s];
         let range = flow.blocks[b.index()];
-        st.copy_from_slice(storage.row(b));
-        bo.copy_from_slice(borrowed.row(b));
+        storage.copy_row_into(b, &mut st);
+        borrowed.copy_row_into(b, &mut bo);
         let s_u32 = u32::try_from(s).unwrap_or(u32::MAX);
         for t in range.start..s_u32 {
             storage_step(flow, Stmt(t), &mut st);
             borrow_step(flow, Stmt(t), &mut bo);
         }
-        keep.copy_from_slice(live.row(resume));
-        bits::union_into(&mut keep, live.row(cancel));
+        live.copy_row_into(resume, &mut keep);
+        live.or_row_into(cancel, &mut keep);
         if borrows {
             bits::union_into(&mut keep, &bo);
         }
@@ -242,9 +242,8 @@ fn compute_conflicts<A: Allocator + Copy>(
     for b in 0..flow.blocks.len() {
         cur.fill(0);
         let blk = Block(b as u32);
-        let st_row = storage.row(blk);
         for (i, &local) in saved_locals.iter().enumerate() {
-            if bits::test(st_row, local.index()) {
+            if storage.get(blk, local.index()) {
                 cur[i / 64] |= 1u64 << (i % 64);
             }
         }
@@ -326,7 +325,7 @@ fn forward<A: Allocator + Copy>(
     if blocks == 0 {
         return Ok(rows);
     }
-    rows.row_mut(Block(0)).copy_from_slice(entry);
+    rows.write_row_from(Block(0), entry);
     let mut cur = zeroed(rows.words(), alloc);
     let mut passes = 0u64;
     loop {
@@ -342,13 +341,13 @@ fn forward<A: Allocator + Copy>(
             if range.end <= range.start {
                 continue;
             }
-            cur.copy_from_slice(rows.row(blk));
+            rows.copy_row_into(blk, &mut cur);
             for s in range.start..range.end {
                 step(flow, Stmt(s), &mut cur);
             }
             flow.for_each_succ(Stmt(range.end - 1), |t| {
                 let to = flow.stmt_block[t.index()];
-                changed |= bits::union_into(rows.row_mut(to), &cur);
+                changed |= rows.union_row_from(to, &cur);
             });
         }
         if !changed {
@@ -438,12 +437,12 @@ fn live_by_use<A: Allocator + Copy>(
             cur.fill(0);
             flow.for_each_succ(Stmt(range.end - 1), |t| {
                 let from = flow.stmt_block[t.index()];
-                bits::union_into(&mut cur, rows.row(from));
+                rows.or_row_into(from, &mut cur);
             });
             for s in (range.start..range.end).rev() {
                 live_step(flow, init, Stmt(s), &mut cur);
             }
-            changed |= bits::union_into(rows.row_mut(blk), &cur);
+            changed |= rows.union_row_from(blk, &cur);
         }
         if !changed {
             return Ok(rows);

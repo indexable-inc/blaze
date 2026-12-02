@@ -1114,7 +1114,7 @@ fn walk_adt_field_ty(
                     slot.join_assign(AdtParamUse::Concrete);
                 }
             }
-            PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                 let next_ctx = match ctx {
                     WalkCtx::Phantom => WalkCtx::Phantom,
                     WalkCtx::Concrete => WalkCtx::Concrete,
@@ -1719,7 +1719,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
                         self.mark_param(i, ParamUse::CONST_PARAM)?;
                     }
                 }
-                PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                     let next_ctx = match ctx {
                         WalkCtx::Phantom => WalkCtx::Phantom,
                         WalkCtx::Concrete => WalkCtx::Concrete,
@@ -1880,7 +1880,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
                 // Dropping `&T` / `*const T` by value is a no-op, but when `ctx == WalkCtx::Concrete`
                 // (e.g. a custom `Drop` impl on `Weak<T, &A>`), the pointee type is part of the
                 // `Drop` impl's trait resolution and MUST stay concrete!
-                PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                     if ctx == WalkCtx::Concrete {
                         self.stack.push((inner, WalkCtx::Concrete));
                     }
@@ -2573,7 +2573,7 @@ fn propagate_arg_ty(
                     slot.join_assign(ParamUse::CONST_PARAM);
                 }
             }
-            PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                 // Behind a reference/pointer, `needs_drop(&T)` is always `false`.
                 let next_ctx = match ctx {
                     WalkCtx::Phantom => WalkCtx::Phantom,
@@ -3590,7 +3590,7 @@ fn witness_free_walk_sig_ty(
                 }
                 usage[idx] |= ParamUse::CONST_PARAM;
             }
-            PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                 let next_ctx = if ctx == WalkCtx::Phantom {
                     WalkCtx::Phantom
                 } else if ctx == WalkCtx::ByValue
@@ -4155,6 +4155,10 @@ fn encode_sig_types_structural(
                 out.extend_from_slice(&[8, m as u8]);
                 stack.push(inner);
             }
+            PNode::OutRef(inner) => {
+                out.push(27);
+                stack.push(inner);
+            }
             PNode::Ptr(m, inner) => {
                 out.extend_from_slice(&[9, m as u8]);
                 stack.push(inner);
@@ -4514,6 +4518,7 @@ pub fn analyze_checked_body<'a>(
             | blaze_typeck::Expr::TupleField { .. }
             | blaze_typeck::Expr::Assign { .. }
             | blaze_typeck::Expr::Ref { .. }
+            | blaze_typeck::Expr::OutRef { .. }
             | blaze_typeck::Expr::RawRef { .. }
             | blaze_typeck::Expr::Tuple { .. }
             | blaze_typeck::Expr::Array { .. }
@@ -4744,7 +4749,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                         self.mark_param(i, ParamUse::CONST_PARAM)?;
                     }
                 }
-                PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                     let next_ctx = match ctx {
                         WalkCtx::Phantom => WalkCtx::Phantom,
                         WalkCtx::Concrete => WalkCtx::Concrete,
@@ -4921,7 +4926,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
                 // Dropping `&T` / `*const T` by value is a no-op, but under `WalkCtx::Concrete`
                 // (e.g. a custom `Drop` impl on `Weak<T, &A>`), the pointee type participates in
                 // the `Drop` impl's trait resolution and MUST stay concrete!
-                PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                     if ctx == WalkCtx::Concrete {
                         self.stack.push((inner, WalkCtx::Concrete));
                     }
@@ -5287,6 +5292,7 @@ fn encode_pnode_head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), PolyErro
         PNode::Never => out.push(6),
         PNode::Tuple(_) => out.push(7),
         PNode::Ref(m, _) => out.extend_from_slice(&[8, m as u8]),
+        PNode::OutRef(_) => out.push(27),
         PNode::Ptr(m, _) => out.extend_from_slice(&[9, m as u8]),
         PNode::Array(..) => out.push(10),
         PNode::Slice(_) => out.push(11),

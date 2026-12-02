@@ -1474,6 +1474,10 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
                 seq.push(Step::Lit(if m == tc::Mutbl::Mut { "&mut " } else { "&" }));
                 seq.push(Step::Ty(i));
             }
+            Ok(tc::PNode::OutRef(i)) => {
+                seq.push(Step::Lit("&out "));
+                seq.push(Step::Ty(i));
+            }
             Ok(tc::PNode::Ptr(m, i)) => {
                 seq.push(Step::Lit(if m == tc::Mutbl::Mut { "*mut " } else { "*const " }));
                 seq.push(Step::Ty(i));
@@ -2503,7 +2507,7 @@ fn holds_param(v: tc::PTys<'_>, args: tc::List, alloc: blaze_own::Alloc<'static>
             | tc::PNode::ExAuto(_)
             | tc::PNode::Foreign(_) => None,
             tc::PNode::Closure { args: l, .. } | tc::PNode::Coroutine { args: l, .. } => Some(l),
-            tc::PNode::Ref(_, a) | tc::PNode::Ptr(_, a) | tc::PNode::Slice(a) | tc::PNode::ConstValue { ty: a, .. } => {
+            tc::PNode::Ref(_, a) | tc::PNode::OutRef(a) | tc::PNode::Ptr(_, a) | tc::PNode::Slice(a) | tc::PNode::ConstValue { ty: a, .. } => {
                 work.push(a);
                 None
             }

@@ -129,6 +129,14 @@ pub mod ty {
     pub const RECORD: u8 = 43;
     /// A structural tagged union: `a` the canonical member types (a list).
     pub const UNION: u8 = 44;
+    /// A sub-byte or arbitrary-width integer (`u1..u7`, `i1..i7`, `u9..u127`, `i9..i127`):
+    /// `a` is [`crate::SubByteInt::code`].
+    pub const SUB_BYTE_INT: u8 = 45;
+    /// A quantized small float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` stays `ty::FLOAT`):
+    /// `a` is [`crate::SmallFloat::code`].
+    pub const SMALL_FLOAT: u8 = 46;
+    /// `&b out a`: write-only definite-initialization output reference.
+    pub const OUT_REF: u8 = 47;
 
     /// Predicates. `a`: the trait; `b`: its arguments, `Self` first.
     pub const P_TRAIT: u8 = 48;
@@ -210,10 +218,12 @@ const fn ty_desc(kind: u8) -> Desc {
     use Role::{Child, Def, None, Raw, Scalar};
     match kind {
         ty::BOOL | ty::CHAR | ty::STR | ty::NEVER => Desc::new(None, None, false, 0),
-        ty::INT | ty::UINT | ty::FLOAT => Desc::new(Raw, None, false, 0),
+        ty::INT | ty::UINT | ty::FLOAT | ty::SUB_BYTE_INT | ty::SMALL_FLOAT => {
+            Desc::new(Raw, None, false, 0)
+        }
         ty::ADT | ty::FN_DEF => Desc::new(Def, Child, false, 0),
         ty::FOREIGN => Desc::new(Def, None, false, 0),
-        ty::ARRAY | ty::REF | ty::REF_MUT => Desc::new(Child, Child, false, 0),
+        ty::ARRAY | ty::REF | ty::REF_MUT | ty::OUT_REF => Desc::new(Child, Child, false, 0),
         ty::SLICE | ty::PTR | ty::PTR_MUT | ty::TUPLE | ty::UNION => Desc::new(Child, None, false, 0),
         ty::RECORD => Desc::new(Child, Scalar, false, 0),
         ty::FN_PTR => Desc::new(Child, Raw, true, 0),
@@ -306,7 +316,7 @@ pub(crate) fn valid(tag: u32, kind: u8) -> bool {
     match tag {
         crate::ids::TAG_TY => {
             kind <= ty::PAT
-                || (kind >= ty::EX_TRAIT && kind <= ty::UNION)
+                || (kind >= ty::EX_TRAIT && kind <= ty::OUT_REF)
                 || (kind >= ty::P_TRAIT && kind <= ty::P_AMBIGUOUS)
         }
         crate::ids::TAG_REGION => ix8(kind) < re::COUNT,

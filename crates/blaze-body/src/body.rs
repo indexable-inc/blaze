@@ -241,6 +241,8 @@ pub enum BorrowKind {
     TwoPhase,
     /// A guard's fake borrow: shallow, conflicts only with writes.
     Shallow,
+    /// `&out place`: write-only definite-initialization borrow.
+    Out,
 }
 
 /// A binary operator on primitive operands (an overloaded operator is a call).
@@ -426,8 +428,8 @@ pub enum StmtKind {
     Deinit(Place),
     /// Registers a lexical `defer { body }` cleanup block on the current scope.
     Defer(Block),
-    /// Static proof hint (`cond == true`), lowered to LIR `Op::Assume` (zero runtime check,
-    /// e.g. for `SoaLenEnv`-verified bounds-check elision).
+    /// Static proof hint (`cond == true`, e.g. `SoaLenEnv` or `requires`/`ensures` contracts),
+    /// lowered to LIR `Op::Assume` (zero runtime check).
     Assume(Operand),
     /// Terminator: go to a block.
     Goto(Block),

@@ -51,6 +51,7 @@ pub enum Shape {
     Record(u64, u32),
     Union(u32),
     Ref(Mutbl),
+    OutRef,
     Ptr(Mutbl),
     Array,
     Slice,

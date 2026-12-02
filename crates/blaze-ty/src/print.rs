@@ -143,6 +143,10 @@ impl Printer<'_, '_> {
             TyKind::Int(i) => self.push(Text(["isize", "i8", "i16", "i32", "i64", "i128"][crate::ids::ix(i.code())])),
             TyKind::Uint(u) => self.push(Text(["usize", "u8", "u16", "u32", "u64", "u128"][crate::ids::ix(u.code())])),
             TyKind::Float(f) => self.push(Text(["f16", "f32", "f64", "f128"][crate::ids::ix(f.code())])),
+            TyKind::SubByteInt(sb) => {
+                self.seq(&[Text(if sb.signed { "i" } else { "u" }), Num(u128::from(sb.bits))]);
+            }
+            TyKind::SmallFloat(sf) => self.push(Text(sf.name())),
             TyKind::Str => self.push(Text("str")),
             TyKind::Never => self.push(Text("!")),
             TyKind::Adt(d, l) | TyKind::FnDef(d, l) => self.path(d, l, 0),
@@ -157,6 +161,9 @@ impl Printer<'_, '_> {
             TyKind::Ref(r, e, m) => {
                 let mt = if m == Mutability::Mut { " mut " } else { " " };
                 self.seq(&[Text("&"), N(r.node()), Text(mt), N(e.node())]);
+            }
+            TyKind::OutRef(r, e) => {
+                self.seq(&[Text("&"), N(r.node()), Text(" out "), N(e.node())]);
             }
             TyKind::FnPtr(sig, h) => {
                 if let Some(effs) = h.declared_effects() {

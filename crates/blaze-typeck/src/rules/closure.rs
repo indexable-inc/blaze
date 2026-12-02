@@ -356,7 +356,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let list = self.mk_list(&lowered)?;
                     self.projected.push((expr, trait_, Some(name), list));
                 }
-                PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) => {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::Array(inner, _) => {
                     stack.push(inner);
                 }
                 PNode::Pat(inner, list) => {
@@ -1369,6 +1369,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => {
                 exprs.push((operand, u8::from(mutbl == Mutbl::Mut)));
+            }
+            Expr::OutRef { operand } => {
+                exprs.push((operand, 1));
             }
             // An inline constant sees no local of the body: it captures nothing.
             Expr::ConstBlock { .. } => {}

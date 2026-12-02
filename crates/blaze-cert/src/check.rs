@@ -735,6 +735,7 @@ fn sizedness<T: Tys, F: Facts>(
         | TyKind::RawPtr(..)
         | TyKind::Char
         | TyKind::Ref(..)
+        | TyKind::OutRef(..)
         | TyKind::Array(..)
         | TyKind::Closure(..)
         | TyKind::Coroutine(..)
@@ -812,7 +813,7 @@ fn auto_constituents<T: Tys, F: Facts>(
             w.cons.push(tys.mk(TyKind::Slice(u8_))?);
             true
         }
-        TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) | TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Pat(e, _) => {
+        TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Pat(e, _) => {
             w.cons.push(e);
             true
         }
@@ -920,6 +921,7 @@ fn bare(k: TyKind) -> TyKind {
         TyKind::Record(s, _, l) => TyKind::Record(s, 0, l0(l)),
         TyKind::Union(l) => TyKind::Union(l0(l)),
         TyKind::Ref(_, _, m) => TyKind::Ref(Z, Z, m),
+        TyKind::OutRef(..) => TyKind::OutRef(Z, Z),
         TyKind::RawPtr(_, m) => TyKind::RawPtr(Z, m),
         TyKind::Array(..) => TyKind::Array(Z, Z),
         TyKind::Slice(_) => TyKind::Slice(Z),

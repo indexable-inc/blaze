@@ -154,7 +154,7 @@ pub fn children<'t>(tys: tc::PTys<'t>, t: tc::PTy, node: tc::PNode) -> Result<(&
     let list = |l| tys.list(l).map_err(LaidError::Table);
     Ok(match node {
         N::Tuple(l) | N::Record(_, l) | N::Union(l) | N::Adt(_, l) | N::FnDef(_, l) | N::FnPtr(l, _) | N::Opaque(_, l) | N::Alias { args: l, .. } | N::Dynamic(l) | N::ExTrait(_, l) => (list(l)?, None),
-        N::Ref(_, c) | N::Ptr(_, c) | N::Slice(c) | N::Array(c, _) | N::Pat(c, _) => (&[], Some(c)),
+        N::Ref(_, c) | N::OutRef(c) | N::Ptr(_, c) | N::Slice(c) | N::Array(c, _) | N::Pat(c, _) => (&[], Some(c)),
         N::ExProj { args, term, .. } => (list(args)?, Some(term)),
         N::Infer | N::Closure { .. } | N::Future(..) | N::Coroutine { .. } => return Err(LaidError::BodyType { node: t }),
         N::Bool

@@ -628,6 +628,8 @@ pub fn mentions_region_in_tys(
             | TyKind::Int(_)
             | TyKind::Uint(_)
             | TyKind::Float(_)
+            | TyKind::SubByteInt(_)
+            | TyKind::SmallFloat(_)
             | TyKind::Str
             | TyKind::Never
             | TyKind::Foreign(_)
@@ -640,7 +642,7 @@ pub fn mentions_region_in_tys(
             | TyKind::FloatVar(_)
             | TyKind::Error
             | TyKind::NotAType => {}
-            TyKind::Ref(region, inner, _) => {
+            TyKind::Ref(region, inner, _) | TyKind::OutRef(region, inner) => {
                 if region == target {
                     return Ok(true);
                 }

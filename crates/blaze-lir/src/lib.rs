@@ -103,6 +103,8 @@ pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
 pub mod print;
+/// Sub-byte & quantized numerics lowering, bit-exact IEEE/OCP FP8 oracles, and NEON helpers.
+pub mod quant;
 /// The linear simplify stage in front of the Fast tier (backend-next.md D100 point 1): scalar
 /// replacement of slots that do not escape, then (S2) propagation and dead code.
 pub mod simplify;

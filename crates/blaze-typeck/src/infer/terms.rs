@@ -318,6 +318,26 @@ impl<'a> Terms<'a> {
             TyKind::Int(i) => K::Int(s_int(i)),
             TyKind::Uint(u) => K::Uint(s_uint(u)),
             TyKind::Float(f) => K::Float(s_float(f)),
+            TyKind::SubByteInt(sb) => {
+                if sb.is_signed() {
+                    K::Int(match sb.storage_bits() {
+                        8 => s::IntTy::I8,
+                        16 => s::IntTy::I16,
+                        32 => s::IntTy::I32,
+                        64 => s::IntTy::I64,
+                        _ => s::IntTy::I128,
+                    })
+                } else {
+                    K::Uint(match sb.storage_bits() {
+                        8 => s::UintTy::U8,
+                        16 => s::UintTy::U16,
+                        32 => s::UintTy::U32,
+                        64 => s::UintTy::U64,
+                        _ => s::UintTy::U128,
+                    })
+                }
+            }
+            TyKind::SmallFloat(_) => K::Float(s::FloatTy::F16),
             TyKind::Str => K::Str,
             TyKind::Never => K::Never,
             TyKind::Adt(d, l) => K::Adt(self.sdef(d), self.slist(l)),
@@ -327,6 +347,7 @@ impl<'a> Terms<'a> {
             TyKind::Pat(b, l) => K::Pat(STy(b.node().bits()), self.slist(l)),
             TyKind::RawPtr(p, m) => K::RawPtr(STy(p.node().bits()), s_mut(m)),
             TyKind::Ref(r, p, m) => K::Ref(STy(r.node().bits()), STy(p.node().bits()), s_mut(m)),
+            TyKind::OutRef(r, p) => K::OutRef(STy(r.node().bits()), STy(p.node().bits())),
             TyKind::FnDef(d, l) => K::FnDef(self.sdef(d), self.slist(l)),
             TyKind::FnPtr(l, h) => K::FnPtr(self.slist(l), s_header(h)),
             TyKind::Dynamic(l, r) => K::Dynamic(self.slist(l), STy(r.node().bits())),
@@ -549,6 +570,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             K::Ref(r, p, m) => {
                 let (r, p) = (self.region(r)?, self.ty(p)?);
                 self.cx.tys.reference(r, p, b_mut(m)).node()
+            }
+            K::OutRef(r, p) => {
+                let (r, p) = (self.region(r)?, self.ty(p)?);
+                self.cx.tys.out_ref(r, p).node()
             }
             K::RawPtr(p, m) => {
                 let p = self.ty(p)?;

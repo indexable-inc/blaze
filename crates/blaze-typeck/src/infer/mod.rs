@@ -1049,12 +1049,33 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
             TyKind::Int(i) => TyView::Int(typeck_int(i)),
             TyKind::Uint(u) => TyView::Uint(typeck_uint(u)),
             TyKind::Float(f) => TyView::Float(typeck_float(f)),
+            TyKind::SubByteInt(sb) => {
+                if sb.is_signed() {
+                    TyView::Int(match sb.storage_bits() {
+                        8 => crate::ids::IntTy::I8,
+                        16 => crate::ids::IntTy::I16,
+                        32 => crate::ids::IntTy::I32,
+                        64 => crate::ids::IntTy::I64,
+                        _ => crate::ids::IntTy::I128,
+                    })
+                } else {
+                    TyView::Uint(match sb.storage_bits() {
+                        8 => crate::ids::UintTy::U8,
+                        16 => crate::ids::UintTy::U16,
+                        32 => crate::ids::UintTy::U32,
+                        64 => crate::ids::UintTy::U64,
+                        _ => crate::ids::UintTy::U128,
+                    })
+                }
+            }
+            TyKind::SmallFloat(_) => TyView::Float(crate::ids::FloatTy::F16),
             TyKind::Str => TyView::Str,
             TyKind::Never => TyView::Never,
             TyKind::Tuple(l) => TyView::Tuple(list(l)),
             TyKind::Record(s, l) => TyView::Record(RecordSchema(s), list(l)),
             TyKind::Union(l) => TyView::Union(list(l)),
             TyKind::Ref(_, p, m) => TyView::Ref(mutbl(m), ty(p)),
+            TyKind::OutRef(_, p) => TyView::OutRef(ty(p)),
             TyKind::RawPtr(p, m) => TyView::Ptr(mutbl(m), ty(p)),
             TyKind::Array(e, n) => TyView::Array(ty(e), Ty(n.node().bits())),
             TyKind::Slice(e) => TyView::Slice(ty(e)),
@@ -1978,6 +1999,10 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             TyView::Ref(m, t) => {
                 let t = self.bty(t);
                 self.terms.cx.tys.reference(Region::ERASED, t, mutability(m))
+            }
+            TyView::OutRef(t) => {
+                let t = self.bty(t);
+                self.terms.cx.tys.out_ref(Region::ERASED, t)
             }
             TyView::Ptr(m, t) => {
                 let t = self.bty(t);

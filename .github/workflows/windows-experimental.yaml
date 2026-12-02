@@ -1,0 +1,179 @@
+name: windows-experimental
+
+# Dedicated experimental Windows v0.2 (`x86_64-pc-windows-msvc`) build, compile-check, and
+# release asset workflow. Intentionally isolated from `.github/workflows/release.yaml` with
+# `continue-on-error: true` on release builds so Windows experiments NEVER block macOS or Linux
+# releases.
+on:
+  pull_request:
+    paths:
+      - 'crates/blaze-sys/**'
+      - 'crates/blaze-paths/**'
+      - 'crates/blaze-world/src/toolchain.rs'
+      - 'crates/blaze-launcher/**'
+      - 'crates/blaze-cli/src/launcher_stub.rs'
+      - 'crates/blaze-cli/src/graph.rs'
+      - 'crates/blaze-cli/src/main.rs'
+      - 'site/install.ps1'
+      - '.github/workflows/windows-experimental.yaml'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing GitHub release tag to attach the experimental Windows archive to (leave empty for artifact-only build)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: windows-experimental-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-windows:
+    name: check windows crates & install.ps1 (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Validate site/install.ps1 PowerShell syntax
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'site/install.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            foreach ($e in $errors) {
+              Write-Error $e.Message
+            }
+            exit 1
+          }
+          Write-Host "site/install.ps1 parsed cleanly with zero syntax errors."
+      - name: Install pinned nightly toolchain (Stage 0 bootstrap)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $tc = (Get-Content -Raw pins/toolchain).Trim()
+          Write-Host "Installing pinned nightly toolchain: $tc"
+          rustup toolchain install $tc --profile minimal
+          "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Compile-check Windows OS, paths, world, and launcher crates
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          cargo "+$env:PINNED_TC" check -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher
+          cargo "+$env:PINNED_TC" test -p blaze-sys -p blaze-paths -p blaze-world --lib
+
+  build-experimental-release:
+    name: build experimental Windows archive (x86_64-pc-windows-msvc)
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    permissions:
+      contents: write
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:EVENT_NAME -eq 'release') {
+            $env:RELEASE_TAG
+          } elseif ($env:INPUT_TAG) {
+            $env:INPUT_TAG
+          } else {
+            "v0.2-experimental-$($env:GITHUB_SHA.Substring(0, 8))"
+          }
+          $attach = if ($env:EVENT_NAME -eq 'release' -or $env:INPUT_TAG) { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "attach=$attach" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Resolved tag=$tag attach=$attach"
+      - name: Install pinned nightly toolchain (Stage 0 bootstrap)
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $tc = (Get-Content -Raw pins/toolchain).Trim()
+          rustup toolchain install $tc --profile minimal
+          "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build experimental blaze.exe and blaze-launcher.exe
+        shell: pwsh
+        timeout-minutes: 60
+        env:
+          BLAZE_GIT_SHA: ${{ github.sha }}
+        run: |
+          cargo "+$env:PINNED_TC" build --release -p blaze-cli --bin blaze --no-default-features --features fetch
+          cargo "+$env:PINNED_TC" build --release -p blaze-launcher --bin blaze-launcher
+      - name: Package experimental ZIP and SHA-256 checksum
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $name = "blaze-$($env:TAG)-$($env:TARGET)"
+          $dir = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Copy-Item LICENSE-APACHE, LICENSE-MIT, README.md -Destination $dir
+          Copy-Item target/release/blaze.exe -Destination $dir
+          Copy-Item target/release/blaze-launcher.exe -Destination $dir
+          @(
+            "Blaze Experimental Windows Build ($($env:TAG), $($env:TARGET))"
+            ""
+            "Windows support is EXPERIMENTAL in v0.2."
+            "Unsupported subsystems (sandbox, JIT launcher patching, PE AOT export) fail loudly"
+            "rather than silently falling back."
+            ""
+            "Report test results and issues:"
+            "  GitHub:  https://github.com/indexable-inc/blaze/issues/1389"
+            "  Discord: https://discord.gg/KWnzdyJpZ3"
+            "  X:       @andrewgazelka (https://x.com/andrewgazelka)"
+            "  Email:   andrew@ix.dev"
+          ) | Set-Content -Path (Join-Path $dir 'EXPERIMENTAL-WINDOWS.txt') -Encoding utf8
+
+          & (Join-Path $dir 'blaze.exe') --version
+
+          $zipPath = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Compress-Archive -Path $dir -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Path "$zipPath.sha256" -Encoding ascii -NoNewline
+          Write-Host "Built $zipPath ($hash)"
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc-experimental
+          path: |
+            ${{ runner.temp }}/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip
+            ${{ runner.temp }}/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip.sha256
+          if-no-files-found: error
+      - name: Attach experimental Windows asset to GitHub Release
+        if: steps.meta.outputs.attach == 'true'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $name = "blaze-$($env:TAG)-$($env:TARGET)"
+          $zipPath = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $shaPath = "$zipPath.sha256"
+          gh release upload $env:TAG $zipPath $shaPath --repo $env:GITHUB_REPOSITORY --clobber

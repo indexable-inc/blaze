@@ -343,6 +343,7 @@ pub fn classify_binding_ty<C: TypeCtx>(ctx: &mut C, ty: Ty) -> ClassifiedBinding
         | TyView::Tuple(_)
         | TyView::Record(_, _)
         | TyView::Union(_)
+        | TyView::OutRef(_)
         | TyView::Ptr(_, _)
         | TyView::Array(_, _)
         | TyView::Slice(_)

@@ -506,6 +506,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             loop_marks: &[],
             for_indices_loops: &[],
             mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
         };
         let asked = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
         let asked_gaps = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
@@ -2068,6 +2071,10 @@ fn copy_body_ty_to_store(
             let a = copy_body_ty_to_store(body, caller_tys, a, subst, into, alloc, depth + 1)?;
             into.intern(PNode::Ref(mu, a)).ok()
         }
+        PNode::OutRef(a) => {
+            let a = copy_body_ty_to_store(body, caller_tys, a, subst, into, alloc, depth + 1)?;
+            into.intern(PNode::OutRef(a)).ok()
+        }
         PNode::Ptr(mu, a) => {
             let a = copy_body_ty_to_store(body, caller_tys, a, subst, into, alloc, depth + 1)?;
             into.intern(PNode::Ptr(mu, a)).ok()
@@ -2155,7 +2162,7 @@ fn is_store_ty_ground(tys: blaze_typeck::PTys<'_>, ty: blaze_typeck::PTy, depth:
         | PNode::Never
         | PNode::Foreign(_) => true,
         PNode::ConstValue { ty: cty, .. } => is_store_ty_ground(tys, cty, depth + 1),
-        PNode::Ref(_, a) | PNode::Ptr(_, a) | PNode::Slice(a) => is_store_ty_ground(tys, a, depth + 1),
+        PNode::Ref(_, a) | PNode::OutRef(a) | PNode::Ptr(_, a) | PNode::Slice(a) => is_store_ty_ground(tys, a, depth + 1),
         PNode::Array(a, len) => is_store_ty_ground(tys, a, depth + 1) && is_store_ty_ground(tys, len, depth + 1),
         PNode::Pat(a, r) => is_store_ty_ground(tys, a, depth + 1) && list_ground(r),
         PNode::Tuple(l)
@@ -2197,7 +2204,7 @@ fn store_ty_depth(tys: blaze_typeck::PTys<'_>, ty: blaze_typeck::PTy, depth: usi
             })
     };
     match node {
-        PNode::Ref(_, a) | PNode::Ptr(_, a) | PNode::Slice(a) | PNode::ConstValue { ty: a, .. } => {
+        PNode::Ref(_, a) | PNode::OutRef(a) | PNode::Ptr(_, a) | PNode::Slice(a) | PNode::ConstValue { ty: a, .. } => {
             store_ty_depth(tys, a, depth + 1)
         }
         PNode::Array(a, len) => store_ty_depth(tys, a, depth + 1).max(store_ty_depth(tys, len, depth + 1)),
@@ -2231,6 +2238,7 @@ fn store_ty_shape(tys: blaze_typeck::PTys<'_>, mut ty: blaze_typeck::PTy) -> Opt
             PNode::Never => return Some(Shape::Never),
             PNode::Tuple(l) => return Some(Shape::Tuple(u32::try_from(tys.list(l).ok()?.len()).ok()?)),
             PNode::Ref(m, _) => return Some(Shape::Ref(m)),
+            PNode::OutRef(_) => return Some(Shape::OutRef),
             PNode::Ptr(m, _) => return Some(Shape::Ptr(m)),
             PNode::Array(..) => return Some(Shape::Array),
             PNode::Slice(_) => return Some(Shape::Slice),

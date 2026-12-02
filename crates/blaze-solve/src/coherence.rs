@@ -229,7 +229,7 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
                 // Otherwise non-local, opaque types included (they hide their hidden type).
             }
             // Fundamental types: look inside.
-            TyKind::Ref(_, pointee, _) => stack.push(pointee),
+            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) => stack.push(pointee),
             TyKind::Adt(d, l) => {
                 if local(reads, d)? {
                     return Ok(Walk::LocalTy);

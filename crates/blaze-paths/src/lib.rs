@@ -323,12 +323,75 @@ pub mod home {
 
 /// Environment variable names owned by Blaze (one home, never hand-typed across crates).
 pub mod env_vars {
-    /// Override for Blaze's home directory (when unset, `$HOME` is used).
+    /// Override for Blaze's home directory (when unset, `$HOME` on Unix or `%USERPROFILE%` /
+    /// `%LOCALAPPDATA%` on Windows is used).
     pub const BLAZE_HOME: &str = "BLAZE_HOME";
+    /// POSIX / shell user home directory variable.
+    pub const HOME: &str = "HOME";
+    /// Windows user profile directory (`%USERPROFILE%\.blaze`).
+    pub const USERPROFILE: &str = "USERPROFILE";
+    /// Windows local application data directory (`%LOCALAPPDATA%\blaze`).
+    pub const LOCALAPPDATA: &str = "LOCALAPPDATA";
     /// Opt-in runtime stats print on `blaze jit-exec` / `blaze run`.
     pub const BLAZE_STATS: &str = "BLAZE_STATS";
     /// File descriptor carrying the launcher RPC pipe to a JIT child.
     pub const BLAZE_LAUNCH_FD: &str = "BLAZE_LAUNCH_FD";
+}
+
+/// Platform executable filename suffix (`".exe"` on Windows, `""` on Unix).
+pub const EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
+
+/// Canonical file name of the main `blaze` CLI binary on the current host.
+pub const BLAZE_BIN: &str = if cfg!(windows) { "blaze.exe" } else { "blaze" };
+
+/// Canonical file name of `blaze-launcher` on the current host.
+pub const LAUNCHER_BIN: &str = if cfg!(windows) { "blaze-launcher.exe" } else { "blaze-launcher" };
+
+/// Canonical file name of `blaze-fact-shim` on the current host.
+pub const FACT_SHIM_BIN: &str = if cfg!(windows) { "blaze-fact-shim.exe" } else { "blaze-fact-shim" };
+
+/// Canonical Blaze home folder name under `%LOCALAPPDATA%` on Windows (`%LOCALAPPDATA%\blaze`).
+pub const WINDOWS_LOCAL_APP_DATA_DIR: &str = "blaze";
+
+/// Splits a host path into `(parent_dir, file_name)`, recognizing both POSIX `/` and Windows `\`
+/// separators. Returns `None` if `path` contains no separator or ends with one.
+pub fn split_parent(path: &str) -> Option<(&str, &str)> {
+    let sep = path.rfind(['/', '\\'])?;
+    let parent = &path[..sep];
+    let file = &path[sep + 1..];
+    if file.is_empty() {
+        return None;
+    }
+    Some((parent, file))
+}
+
+/// Strips a leading absolute root prefix from `path`, accepting POSIX `/` and Windows drive roots
+/// (`C:\...` or `C:/...`). Returns `None` if `path` is relative.
+pub fn strip_absolute_prefix(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix('/') {
+        return Some(rest);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(&path[3..]);
+    }
+    None
+}
+
+/// Returns the preferred native path separator for a host (`'\\'` if `path` already uses
+/// backslashes or on Windows when no forward slash is present, otherwise `'/'`).
+pub fn preferred_sep(path: &str) -> char {
+    if path.contains('\\') {
+        '\\'
+    } else if cfg!(windows) && !path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    }
 }
 
 #[cfg(test)]
@@ -345,5 +408,23 @@ mod tests {
         assert_eq!(home::paths::BINS_CURRENT.parent().expect("parent").as_str(), ".blaze/bins");
         assert_eq!(ROOT_PATH.parent(), None);
         assert_eq!(home::BUILD_SCRIPT_MODULES, ".blaze/build-script/modules");
+    }
+
+    #[test]
+    fn windows_and_posix_path_helpers() {
+        assert_eq!(split_parent("/opt/blaze/bin/blaze"), Some(("/opt/blaze/bin", "blaze")));
+        assert_eq!(split_parent(r"C:\Users\alice\.blaze\bin\blaze.exe"), Some((r"C:\Users\alice\.blaze\bin", "blaze.exe")));
+        assert_eq!(split_parent("blaze.exe"), None);
+        assert_eq!(split_parent(r"C:\Users\alice\"), None);
+
+        assert_eq!(strip_absolute_prefix("/Users/alice"), Some("Users/alice"));
+        assert_eq!(strip_absolute_prefix(r"C:\Users\alice"), Some(r"Users\alice"));
+        assert_eq!(strip_absolute_prefix("D:/work/repo"), Some("work/repo"));
+        assert_eq!(strip_absolute_prefix("relative/path"), None);
+        assert_eq!(strip_absolute_prefix("C:relative"), None);
+
+        assert_eq!(preferred_sep(r"C:\Users\alice"), '\\');
+        assert_eq!(preferred_sep("/Users/alice"), '/');
+        assert_eq!(WINDOWS_LOCAL_APP_DATA_DIR, "blaze");
     }
 }

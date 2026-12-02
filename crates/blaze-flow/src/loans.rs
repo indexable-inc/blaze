@@ -56,7 +56,7 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
             if let Value::Borrow { kind, place, .. } = value {
                 f(match kind {
                     BorrowKind::Shared | BorrowKind::TwoPhase => access(place, false, true),
-                    BorrowKind::Mut => access(place, true, true),
+                    BorrowKind::Mut | BorrowKind::Out => access(place, true, true),
                     BorrowKind::Shallow => access(place, false, false),
                 });
             }
@@ -131,7 +131,11 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
         return false;
     }
     let row = flow.loan(l);
-    if !a.write && !(row.kind == BorrowKind::Mut || row.kind == BorrowKind::TwoPhase && activated) {
+    if !a.write
+        && !(row.kind == BorrowKind::Mut
+            || row.kind == BorrowKind::Out
+            || row.kind == BorrowKind::TwoPhase && activated)
+    {
         return false;
     }
     // Prefix checks when the access is a strict prefix of the borrowed place (`a.place` above
@@ -532,63 +536,30 @@ impl<T, A: Allocator> Csr<T, A> {
     }
 }
 
-#[inline]
-fn fill_all_bits(row: &mut [u64], count: usize) {
-    if count == 0 {
-        return;
-    }
-    row.fill(u64::MAX);
-    let rem = count % 64;
-    if rem != 0
-        && let Some(last) = row.last_mut()
-    {
-        *last = (1u64 << rem) - 1;
-    }
-}
-
-/// `dst |= src & mask`; says whether `dst` grew.
-#[inline]
-fn union_masked_into(dst: &mut [u64], src: &[u64], mask: &[u64]) -> bool {
-    let mut grew = false;
-    for ((d, &s), &m) in dst.iter_mut().zip(src.iter()).zip(mask.iter()) {
-        let next = *d | (s & m);
-        if next != *d {
-            *d = next;
-            grew = true;
-        }
-    }
-    grew
-}
-
-/// Initializes `(cur_init, init_count, mi_row)` from block `b`'s entry `init` row for the
-/// tracked drop-origin locals (`local_to_dl`).
+/// Initializes `(cur_init, init_count, mi_row)` from block `b`'s entry `init` state for the
+/// tracked drop-origin locals (`local_to_dl`, `dl_places`).
+#[allow(clippy::too_many_arguments)]
 fn init_tracked_block<A: Allocator>(
     flow: &Flow<A>,
     init: &Inits<A>,
     b: Block,
     local_to_dl: &[u32],
+    dl_places: &[u32],
     cur_init: &mut [u64],
     init_count: &mut [u32],
     mi_row: &mut [u64],
 ) {
-    cur_init.copy_from_slice(init.init.row(b));
     init_count.fill(0);
     mi_row.fill(0);
-    for (w, &word) in cur_init.iter().enumerate() {
-        let mut bits_w = word;
-        let base = w * 64;
-        while bits_w != 0 {
-            let bit = usize::try_from(bits_w.trailing_zeros()).unwrap_or(0);
-            bits_w &= bits_w - 1;
-            if let Some(pr) = flow.places.get(base + bit) {
-                let dli = local_to_dl[pr.local.index()];
-                if dli != u32::MAX {
-                    let dli = dli as usize;
-                    init_count[dli] += 1;
-                    if init_count[dli] == 1 {
-                        bits::put(mi_row, dli, true);
-                    }
-                }
+    for &q in dl_places {
+        let qi = q as usize;
+        let on = init.block_entry_state(flow, b, Place(q)).0;
+        bits::put(cur_init, qi, on);
+        if on {
+            let dli = local_to_dl[flow.places[qi].local.index()] as usize;
+            init_count[dli] += 1;
+            if init_count[dli] == 1 {
+                bits::put(mi_row, dli, true);
             }
         }
     }
@@ -895,10 +866,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 // `live_in(b) = block_use(b) | (live_out(b) & block_trans(b))`.
                 let mut block_live_in = BlockBits::new_in(flow, cross_ol, alloc);
                 let mut block_live_out = BlockBits::new_in(flow, cross_ol, alloc);
-                let mut block_trans = BlockBits::new_in(flow, cross_ol, alloc);
-                for b in 0..nb {
-                    fill_all_bits(block_trans.row_mut(Block(b as u32)), cross_ol);
-                }
+                let mut block_trans = BlockBits::new_ones_in(flow, cross_ol, alloc);
                 for (ci, &oi) in cross_to_ol.iter().enumerate() {
                     let mut last_b = u32::MAX;
                     for &e in live.ol_events.row(oi as usize) {
@@ -915,19 +883,16 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 }
                 for b in 0..nb {
                     let blk = Block(b as u32);
-                    if block_live_in.row(blk).iter().any(|&w| w != 0) {
+                    if block_live_in.row_is_nonempty(blk) {
                         for &pred in preds.row(b) {
                             let pb = Block(pred);
-                            if bits::union_into(block_live_out.row_mut(pb), block_live_in.row(blk)) {
+                            if block_live_out.union_from_other(pb, &block_live_in, blk) {
                                 worklist.push(post_rank[pb.index()] as usize);
                             }
                         }
                     }
                 }
 
-                let olw = block_live_in.words();
-                let mut scratch_l = Vec::with_capacity_in(olw, alloc);
-                scratch_l.resize(olw, 0u64);
                 let limit = (nb as u64)
                     .saturating_mul(cross_ol as u64)
                     .saturating_mul(2)
@@ -939,23 +904,15 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         return Err(Bound::Passes { what: "liveness passes", limit });
                     }
                     let blk = Block(postorder[rank]);
-                    for ((dst, &out_w), &tr_w) in scratch_l
-                        .iter_mut()
-                        .zip(block_live_out.row(blk).iter())
-                        .zip(block_trans.row(blk).iter())
-                    {
-                        *dst = out_w & tr_w;
-                    }
-                    if bits::union_into(block_live_in.row_mut(blk), &scratch_l) {
+                    if block_live_in.union_and_from(blk, &block_live_out, blk, &block_trans, blk) {
                         for &pred in preds.row(blk.index()) {
                             let pb = Block(pred);
-                            if bits::union_into(block_live_out.row_mut(pb), block_live_in.row(blk)) {
+                            if block_live_out.union_from_other(pb, &block_live_in, blk) {
                                 worklist.push(post_rank[pb.index()] as usize);
                             }
                         }
                     }
                 }
-                drop(scratch_l);
                 drop(block_trans);
                 drop(block_live_in);
                 live.block_live_out = block_live_out;
@@ -1018,10 +975,16 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
                 let mut block_d_in = BlockBits::new_in(flow, dl, alloc);
                 let mut block_d_out = BlockBits::new_in(flow, dl, alloc);
-                let mut block_drop_trans = BlockBits::new_in(flow, dl, alloc);
+                let mut block_drop_trans = BlockBits::new_ones_in(flow, dl, alloc);
                 let mut block_mi_out = BlockBits::new_in(flow, dl, alloc);
 
-                let pw = init.init.words();
+                let mut dl_places: Vec<u32, A> = Vec::new_in(alloc);
+                for (qi, pr) in flow.places.iter().enumerate() {
+                    if local_to_dl[pr.local.index()] != u32::MAX {
+                        dl_places.push(qi as u32);
+                    }
+                }
+                let pw = flow.places.len().div_ceil(64);
                 let mut cur_init = Vec::with_capacity_in(pw, alloc);
                 cur_init.resize(pw, 0u64);
                 let mut init_count = Vec::with_capacity_in(dl, alloc);
@@ -1046,11 +1009,11 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         &init,
                         blk,
                         local_to_dl,
+                        &dl_places,
                         &mut cur_init,
                         &mut init_count,
                         &mut mi_row,
                     );
-                    fill_all_bits(block_drop_trans.row_mut(blk), dl);
                     let mut du = drop_uses.partition_point(|&(ds, _)| ds.0 < range.start);
                     for s in range.start..range.end {
                         let stmt = Stmt(s);
@@ -1067,7 +1030,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                                 block_drop_trans.clear(blk, dli as usize);
                             }
                         }
-                        bits::intersect_into(block_drop_trans.row_mut(blk), &mi_row);
+                        block_drop_trans.intersect_row_from(blk, &mi_row);
                         step_tracked_init(
                             flow,
                             &init,
@@ -1079,25 +1042,21 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                             |_| {},
                         );
                         if s + 1 < range.end {
-                            bits::intersect_into(block_drop_trans.row_mut(blk), &mi_row);
+                            block_drop_trans.intersect_row_from(blk, &mi_row);
                         }
                     }
-                    block_mi_out.row_mut(blk).copy_from_slice(&mi_row);
+                    block_mi_out.write_row_from(blk, &mi_row);
                 }
 
                 // Seed backward worklist from blocks whose `block_d_in` has any upward-exposed drop.
                 for b in 0..nb {
                     let blk = Block(b as u32);
-                    if !init.reached[b] || !block_d_in.row(blk).iter().any(|&w| w != 0) {
+                    if !init.reached[b] || !block_d_in.row_is_nonempty(blk) {
                         continue;
                     }
                     for &pred in preds.row(b) {
                         let pb = Block(pred);
-                        if union_masked_into(
-                            block_d_out.row_mut(pb),
-                            block_d_in.row(blk),
-                            block_mi_out.row(pb),
-                        ) {
+                        if block_d_out.union_and_from(pb, &block_d_in, blk, &block_mi_out, pb) {
                             worklist.push(post_rank[pb.index()] as usize);
                         }
                     }
@@ -1106,8 +1065,6 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                     .saturating_mul(dl as u64)
                     .saturating_mul(2)
                     .saturating_add(1);
-                let mut scratch_d = Vec::with_capacity_in(dlw, alloc);
-                scratch_d.resize(dlw, 0u64);
                 let mut dpops = 0u64;
                 while let Some(rank) = worklist.pop_min() {
                     dpops += 1;
@@ -1115,21 +1072,10 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         return Err(Bound::Passes { what: "drop liveness passes", limit: dlimit });
                     }
                     let blk = Block(postorder[rank]);
-                    for ((dst, &out_w), &tr_w) in scratch_d
-                        .iter_mut()
-                        .zip(block_d_out.row(blk).iter())
-                        .zip(block_drop_trans.row(blk).iter())
-                    {
-                        *dst = out_w & tr_w;
-                    }
-                    if bits::union_into(block_d_in.row_mut(blk), &scratch_d) {
+                    if block_d_in.union_and_from(blk, &block_d_out, blk, &block_drop_trans, blk) {
                         for &pred in preds.row(blk.index()) {
                             let pb = Block(pred);
-                            if union_masked_into(
-                                block_d_out.row_mut(pb),
-                                block_d_in.row(blk),
-                                block_mi_out.row(pb),
-                            ) {
+                            if block_d_out.union_and_from(pb, &block_d_in, blk, &block_mi_out, pb) {
                                 worklist.push(post_rank[pb.index()] as usize);
                             }
                         }
@@ -1147,10 +1093,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         continue;
                     }
                     let blk = Block(b as u32);
-                    let out_r = block_d_out.row(blk);
-                    let tr_r = block_drop_trans.row(blk);
-                    for w in 0..dlw {
-                        let mut c = out_r[w] & tr_r[w];
+                    block_d_out.for_each_and_word(blk, &block_drop_trans, blk, |w, mut c| {
                         let base = w * 64;
                         while c != 0 {
                             let dli = base + usize::try_from(c.trailing_zeros()).unwrap_or(0);
@@ -1160,7 +1103,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                                 cross_to_dl.push(dli as u32);
                             }
                         }
-                    }
+                    });
                 }
                 let cross_dl = cross_to_dl.len();
                 if cross_dl > 0 {
@@ -1170,17 +1113,14 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                             continue;
                         }
                         let blk = Block(b as u32);
-                        let out_r = block_d_out.row(blk);
-                        let tr_r = block_drop_trans.row(blk);
-                        for w in 0..dlw {
-                            let mut c = out_r[w] & tr_r[w];
+                        block_d_out.for_each_and_word(blk, &block_drop_trans, blk, |w, mut c| {
                             let base = w * 64;
                             while c != 0 {
                                 let dli = base + usize::try_from(c.trailing_zeros()).unwrap_or(0);
                                 c &= c - 1;
                                 block_d_const.set(blk, dl_to_cross[dli] as usize);
                             }
-                        }
+                        });
                     }
                     live.block_d_const = block_d_const;
                 }
@@ -1199,7 +1139,8 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 let mut mi_flips: Vec<(u32, u32), A> = Vec::new_in(alloc);
                 let mut cur_out = Vec::with_capacity_in(dlw, alloc);
                 cur_out.resize(dlw, 0u64);
-                let mut cur_in = scratch_d;
+                let mut cur_in = Vec::with_capacity_in(dlw, alloc);
+                cur_in.resize(dlw, 0u64);
 
                 for b in 0..nb {
                     if !init.reached[b] {
@@ -1210,19 +1151,17 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         continue;
                     }
                     let blk = Block(b as u32);
-                    let out_r = block_d_out.row(blk);
-                    let tr_r = block_drop_trans.row(blk);
+                    case3_mask.fill(0);
                     let mut any_case3 = false;
-                    for w in 0..dlw {
-                        let m = out_r[w] & !tr_r[w];
+                    block_d_out.for_each_and_not_word(blk, &block_drop_trans, blk, |w, m| {
                         case3_mask[w] = m;
-                        any_case3 |= m != 0;
-                    }
+                        any_case3 = true;
+                    });
                     let du_start = drop_uses.partition_point(|&(ds, _)| ds.0 < range.start);
                     let mut du_end = du_start;
                     while du_end < drop_uses.len() && drop_uses[du_end].0.0 < range.end {
                         let dli = drop_uses[du_end].1 as usize;
-                        if !(bits::test(out_r, dli) && bits::test(tr_r, dli)) {
+                        if !(block_d_out.get(blk, dli) && block_drop_trans.get(blk, dli)) {
                             bits::put(&mut case3_mask, dli, true);
                             any_case3 = true;
                         }
@@ -1249,6 +1188,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         &init,
                         blk,
                         local_to_dl,
+                        &dl_places,
                         &mut cur_init,
                         &mut init_count,
                         &mut mi_row,
@@ -1267,7 +1207,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         );
                     }
 
-                    cur_out.copy_from_slice(block_d_out.row(blk));
+                    block_d_out.copy_row_into(blk, &mut cur_out);
                     let mut du_cur = du_end;
                     for i in (0..len).rev() {
                         // Undo statement `i`'s flips so `mi_row` holds `mi_in[i]`.
@@ -1429,7 +1369,8 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 }
                 let blk = Block(postorder[nb - 1 - rpo_r]);
                 let range = flow.blocks[blk.index()];
-                scratch.copy_from_slice(block_active.row(blk));
+                scratch.fill(0);
+                block_active.copy_row_into(blk, &mut scratch);
                 for s in range.start..range.end {
                     match flow.stmt(Stmt(s)).kind {
                         StmtKind::Activate(l) => {
@@ -1453,7 +1394,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                     if first {
                         reached[t] = true;
                     }
-                    let grew = bits::union_into(block_active.row_mut(tb), &scratch);
+                    let grew = block_active.union_row_from(tb, &scratch);
                     if first || grew {
                         worklist.push(nb - 1 - post_rank[t] as usize);
                     }
@@ -1569,7 +1510,7 @@ pub fn local_borrow_state<A: Allocator + Copy>(
         }
         let loan = Loan(i as u32);
         let loan_state = match row.kind {
-            BorrowKind::Mut => LocalBorrowState::MutablyBorrowed,
+            BorrowKind::Mut | BorrowKind::Out => LocalBorrowState::MutablyBorrowed,
             BorrowKind::TwoPhase if facts.is_active(flow, s, loan) => LocalBorrowState::MutablyBorrowed,
             BorrowKind::Shared | BorrowKind::TwoPhase => LocalBorrowState::SharedBorrowed,
             BorrowKind::Shallow => continue,

@@ -278,7 +278,7 @@ pub(crate) fn command(
     };
     let home = crate::env_var(env, blaze_paths::env_vars::BLAZE_HOME)?
         .filter(|v| !v.is_empty())
-        .or(crate::env_var(env, "HOME")?.filter(|v| !v.is_empty()))
+        .or(crate::user_home(env)?.filter(|v| !v.is_empty()))
         .ok_or_else(|| prof_err("blaze prof: HOME is unset"))?;
     let prof_args = ProfArgs {
         action,

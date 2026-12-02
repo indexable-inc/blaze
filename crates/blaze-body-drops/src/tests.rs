@@ -1616,3 +1616,212 @@ fn drop_with_copy_local_and_reborrow_pass_modes() {
         assert!(saw_deref_borrow, "Reborrow must emit `&mut *ctx`");
     }
 }
+
+#[test]
+fn out_ref_drop_elaboration_callee_and_caller() {
+    use blaze_body::ConstDecl;
+    use blaze_body::body::{ExprId, ItemKey, List, PatId};
+    let a = blaze_own::testing::heap().alloc();
+
+    struct OutRefFacts<'a> {
+        at: &'a [(Stmt, DropState<'a>)],
+        out_ref_ty: PTy,
+        drop_ty: PTy,
+        bool_ty: PTy,
+    }
+    impl DropFacts for OutRefFacts<'_> {
+        fn at(&self, drop: Stmt) -> DropState<'_> {
+            self.at.iter().find(|&&(s, _)| s == drop).map_or(DropState::Maybe, |&(_, st)| st)
+        }
+        fn needs_drop(&self, ty: PTy) -> NeedsDrop {
+            if ty == self.drop_ty { NeedsDrop::Yes } else { NeedsDrop::No }
+        }
+        fn bool_ty(&self) -> PTy {
+            self.bool_ty
+        }
+        fn project_ty(&self, parent_ty: PTy, proj: Proj) -> Option<PTy> {
+            if parent_ty == self.out_ref_ty && proj == Proj::Deref {
+                Some(self.drop_ty)
+            } else {
+                None
+            }
+        }
+        fn is_out_ref(&self, ty: PTy) -> bool {
+            ty == self.out_ref_ty
+        }
+    }
+
+    // 1. Callee `fn init(dst: &out DropTy, cond: bool)`:
+    //    - First write `*dst = v1` has `Drop(*dst)` with `DropState::Uninit` -> REMOVED (`Goto`, zero drop of garbage!).
+    //    - Second write `*dst = v2` has `Drop(*dst)` with `DropState::Init` -> KEPT (drops `v1`!).
+    //    - Unwind cleanup `Drop(*dst)` with `DropState::Maybe` -> flag initialized to `false` at entry, set to `true` by write!
+    {
+        let mut b = BodyBuilder::new_in(a);
+        let unit_ty = PTy(0);
+        let bool_ty = PTy(1);
+        let drop_ty = PTy(2);
+        let out_ref_ty = PTy(3);
+
+        let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let dst = b.new_local(LocalDecl { ty: out_ref_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let cond = b.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let dst_p = b.local_place(dst);
+        let cond_p = b.local_place(cond);
+        let star_dst = b.project(dst_p, Proj::Deref);
+        let c_val = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 7 }, ty: drop_ty });
+
+        let bb0 = b.new_block(BlockKind::Normal);
+        let bb1 = b.new_block(BlockKind::Normal);
+        let bb2 = b.new_block(BlockKind::Normal);
+        let bb3 = b.new_block(BlockKind::Normal);
+        let bb4 = b.new_block(BlockKind::Normal);
+        let bb_clean = b.new_block(BlockKind::Cleanup);
+        let bb_res = b.new_block(BlockKind::Cleanup);
+
+        b.start(bb0);
+        let cases = b.cases(&[(0, bb4)]);
+        b.terminate(StmtKind::Switch { on: Operand::Copy(cond_p), cases, otherwise: bb1 }, Span::default());
+
+        // First write path: Drop(*dst) is Uninit -> MUST be removed!
+        b.start(bb1);
+        let first_drop = b.terminate(
+            StmtKind::Drop { place: star_dst, target: bb2, unwind: Unwind::Cleanup(bb_clean) },
+            Span::default(),
+        );
+
+        // Write *dst = v1, then second overwrite: Drop(*dst) is Init -> MUST stay!
+        b.start(bb2);
+        b.assign(star_dst, Value::Use(Operand::Const(c_val)), Span::default());
+        let second_drop = b.terminate(
+            StmtKind::Drop { place: star_dst, target: bb3, unwind: Unwind::Cleanup(bb_clean) },
+            Span::default(),
+        );
+
+        b.start(bb3);
+        b.assign(star_dst, Value::Use(Operand::Const(c_val)), Span::default());
+        b.terminate(StmtKind::Goto(bb4), Span::default());
+
+        b.start(bb4);
+        b.terminate(StmtKind::Return, Span::default());
+
+        b.start(bb_clean);
+        let unwind_drop = b.terminate(
+            StmtKind::Drop { place: star_dst, target: bb_res, unwind: Unwind::Terminate },
+            Span::default(),
+        );
+
+        b.start(bb_res);
+        b.terminate(StmtKind::Resume, Span::default());
+
+        let input = b.finish().expect("callee body builds");
+        let v = verify(&input).expect("callee body verifies");
+        let at = [
+            (first_drop, DropState::Uninit),
+            (second_drop, DropState::Init),
+            (unwind_drop, DropState::Maybe),
+        ];
+        let facts = OutRefFacts { at: &at, out_ref_ty, drop_ty, bool_ty };
+        let out = crate::elaborate(v, &facts, a).expect("callee elaborates");
+        let ov = verify(&out).expect("elaborated callee verifies");
+
+        // bb1 (first write's Drop) MUST have been eliminated to `Goto(bb2)` (zero garbage drop!).
+        assert_eq!(
+            ov.stmt(ov.terminator(bb1)).kind,
+            StmtKind::Goto(bb2),
+            "first write to `&out T` must not drop uninitialized garbage"
+        );
+        // bb2 (second overwrite's Drop) MUST stay a `Drop(*dst)`.
+        assert!(
+            matches!(ov.stmt(ov.terminator(bb2)).kind, StmtKind::Drop { place, .. } if place == star_dst),
+            "second overwrite to `&out T` must drop the previous value"
+        );
+        // Entry block bb0 MUST initialize the drop flag for `(*dst)` to `false` (0), NOT `true` (1)!
+        let mut saw_flag_false = false;
+        let bb0_row = ov.block(bb0);
+        for s in bb0_row.stmts.start..bb0_row.stmts.end {
+            if let StmtKind::Assign { dest, value: Value::Use(Operand::Const(c)) } = ov.stmt(Stmt(s)).kind {
+                let l = ov.place(dest).local;
+                if matches!(ov.local(l).kind, LocalKind::DropFlag(_))
+                    && matches!(ov.konst(c).kind, ConstKind::Scalar { bits: 0 })
+                {
+                    saw_flag_false = true;
+                }
+            }
+        }
+        assert!(saw_flag_false, "entry drop flag for `(*dst)` of `&out T` must start `false`");
+    }
+
+    // 2. Caller `let x: DropTy; if cond { init(&out x); } Drop(x)`:
+    //    drop flag for `x` starts `false`, is set to `true` on `Call`'s normal return trampoline!
+    {
+        let mut b = BodyBuilder::new_in(a);
+        let unit_ty = PTy(0);
+        let bool_ty = PTy(1);
+        let drop_ty = PTy(2);
+        let out_ref_ty = PTy(3);
+
+        let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let cond = b.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let x = b.new_local(LocalDecl { ty: drop_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+        let tmp_ref = b.new_local(LocalDecl { ty: out_ref_ty, kind: LocalKind::Temp(ExprId(0), Role::Borrow), mutbl: Mutbl::Mut });
+        let call_ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Temp(ExprId(1), Role::Value), mutbl: Mutbl::Mut });
+        let cond_p = b.local_place(cond);
+        let x_p = b.local_place(x);
+        let ref_p = b.local_place(tmp_ref);
+        let call_ret_p = b.local_place(call_ret);
+        let init_callee = b.callee(Callee::FnItem { key: ItemKey(99), args: List::EMPTY });
+        let o0 = b.origin(false);
+
+        let bb0 = b.new_block(BlockKind::Normal);
+        let bb1 = b.new_block(BlockKind::Normal);
+        let bb2 = b.new_block(BlockKind::Normal);
+        let bb3 = b.new_block(BlockKind::Normal);
+
+        b.start(bb0);
+        b.push(StmtKind::StorageLive(x), Span::default());
+        let cases = b.cases(&[(0, bb2)]);
+        b.terminate(StmtKind::Switch { on: Operand::Copy(cond_p), cases, otherwise: bb1 }, Span::default());
+
+        b.start(bb1);
+        b.push(StmtKind::StorageLive(tmp_ref), Span::default());
+        b.borrow(ref_p, BorrowKind::Out, x_p, o0, Span::default());
+        let args = b.operands(&[Operand::Move(ref_p)]);
+        b.terminate(
+            StmtKind::Call { callee: init_callee, args, dest: Some(call_ret_p), target: Some(bb2), unwind: Unwind::Continue },
+            Span::default(),
+        );
+
+        b.start(bb2);
+        let drop_x = b.terminate(StmtKind::Drop { place: x_p, target: bb3, unwind: Unwind::Continue }, Span::default());
+
+        b.start(bb3);
+        b.push(StmtKind::StorageDead(x), Span::default());
+        b.terminate(StmtKind::Return, Span::default());
+
+        let input = b.finish().expect("caller body builds");
+        let v = verify(&input).expect("caller body verifies");
+        let at = [(drop_x, DropState::Maybe)];
+        let facts = OutRefFacts { at: &at, out_ref_ty, drop_ty, bool_ty };
+        let out = crate::elaborate(v, &facts, a).expect("caller elaborates");
+        let ov = verify(&out).expect("elaborated caller verifies");
+
+        // The Call in bb1 must redirect to a return trampoline that sets `x`'s drop flag to `true` (1)!
+        let StmtKind::Call { target: Some(tramp), .. } = ov.stmt(ov.terminator(bb1)).kind else {
+            panic!("expected Call terminator in bb1");
+        };
+        assert_ne!(tramp, bb2, "Call taking `&out x` must redirect to a drop-flag trampoline");
+        let mut sets_true = false;
+        let trow = ov.block(tramp);
+        for s in trow.stmts.start..trow.stmts.end {
+            if let StmtKind::Assign { dest, value: Value::Use(Operand::Const(c)) } = ov.stmt(Stmt(s)).kind {
+                let l = ov.place(dest).local;
+                if matches!(ov.local(l).kind, LocalKind::DropFlag(of) if of == x)
+                    && matches!(ov.konst(c).kind, ConstKind::Scalar { bits: 1 })
+                {
+                    sets_true = true;
+                }
+            }
+        }
+        assert!(sets_true, "normal return trampoline of `init(&out x)` must set `x`'s drop flag to `true`");
+    }
+}

@@ -448,6 +448,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
             };
             node(p, work, head, &[W::Expr(operand)])
         }
+        Expr::OutRef { operand } => node(p, work, "ref-out", &[W::Expr(operand)]),
         Expr::Cast { operand, ty } => node(p, work, "cast", &[W::Expr(operand), W::Ty(ty)]),
         Expr::Tuple { elems } => node(p, work, "tuple", &[W::Exprs(elems)]),
         Expr::Array { elems } => node(p, work, "array", &[W::Exprs(elems)]),
@@ -567,6 +568,15 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
         }
         TypeRef::Ref { mutbl, lifetime, inner } => {
             p.open(if mutbl == Mutbl::Mut { "&mut" } else { "&" })?;
+            work.push(W::Close);
+            work.push(W::Ty(inner));
+            if let Some(l) = lifetime {
+                work.push(W::Name(l));
+            }
+            Ok(())
+        }
+        TypeRef::OutRef { lifetime, inner } => {
+            p.open("&out")?;
             work.push(W::Close);
             work.push(W::Ty(inner));
             if let Some(l) = lifetime {

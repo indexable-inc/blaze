@@ -208,13 +208,13 @@ impl<'a> TyCx<'a> {
                 self.bound = true;
                 return Ok(());
             }
-            (ty::INT_VAR, ty::INT | ty::UINT) => {
+            (ty::INT_VAR, ty::INT | ty::UINT | ty::SUB_BYTE_INT) => {
                 let va = self.var_of(a);
                 self.vars.bind(Table::Int, va, b.index());
                 self.bound = true;
                 return Ok(());
             }
-            (ty::INT | ty::UINT, ty::INT_VAR) => {
+            (ty::INT | ty::UINT | ty::SUB_BYTE_INT, ty::INT_VAR) => {
                 let vb = self.var_of(b);
                 self.vars.bind(Table::Int, vb, a.index());
                 self.bound = true;
@@ -226,13 +226,13 @@ impl<'a> TyCx<'a> {
                 self.bound = true;
                 return Ok(());
             }
-            (ty::FLOAT_VAR, ty::FLOAT) => {
+            (ty::FLOAT_VAR, ty::FLOAT | ty::SMALL_FLOAT) => {
                 let va = self.var_of(a);
                 self.vars.bind(Table::Float, va, b.index());
                 self.bound = true;
                 return Ok(());
             }
-            (ty::FLOAT, ty::FLOAT_VAR) => {
+            (ty::FLOAT | ty::SMALL_FLOAT, ty::FLOAT_VAR) => {
                 let vb = self.var_of(b);
                 self.vars.bind(Table::Float, vb, a.index());
                 self.bound = true;

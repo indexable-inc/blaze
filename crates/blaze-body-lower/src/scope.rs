@@ -34,6 +34,10 @@ pub(crate) struct Entry {
     pub(crate) place: Place,
     /// Its type needs drop: a `Drop` row at each exit and in each cleanup chain.
     pub(crate) drops: bool,
+    /// Drop only on unwind, never on normal exit (used for `&out T` parameter pointees:
+    /// on normal return ownership transfers to the caller; on unwind an initialized pointee
+    /// must be dropped to avoid leaking).
+    pub(crate) unwind_only: bool,
     /// It had a `StorageLive` (a parameter has none, and no `StorageDead`).
     pub(crate) storage: bool,
     /// The cleanup block that drops it, then what is below it.
@@ -142,7 +146,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// Reference, "Temporary lifetime extension"), below that statement's own temporaries.
     pub(crate) fn declare(&mut self, local: Local, place: Place, drops: bool, e: ExprId, span: Span) {
         self.b.push(StmtKind::StorageLive(local), span);
-        let entry = Entry { local, place, drops, storage: true, cleanup: None };
+        let entry = Entry { local, place, drops, unwind_only: false, storage: true, cleanup: None };
         if let Some(d) = self.ext_mark
             && self.extended.scan_for(&e).is_some()
             && let Some(&at) = self.marks.get(d)
@@ -161,7 +165,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// Bindings made by a pattern join the innermost scope, in the order the pattern made them.
     pub(crate) fn schedule(&mut self, out: &[Binding]) {
         for x in out {
-            self.sched.push(Entry { local: x.local, place: x.place, drops: x.drops, storage: true, cleanup: None });
+            self.sched.push(Entry { local: x.local, place: x.place, drops: x.drops, unwind_only: false, storage: true, cleanup: None });
         }
     }
 
@@ -181,7 +185,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         while i > 0 {
             i -= 1;
             let Some(&x) = self.sched.get(i) else { return self.refuse(crate::Construct::Malformed, self.body.root) };
-            if x.drops {
+            if x.drops && !x.unwind_only {
                 let base_unwind = self.chain(i);
                 // Chain any droppable tail-call argument temps (`below..`) ahead of `base_unwind`.
                 let mut head = match base_unwind {
@@ -229,7 +233,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         while i > to {
             i -= 1;
             let Some(&x) = self.sched.get(i) else { return self.refuse(crate::Construct::Malformed, self.body.root) };
-            if x.drops {
+            if x.drops && !x.unwind_only {
                 let unwind = self.chain(i);
                 let next = self.b.new_block(BlockKind::Normal);
                 self.b.terminate(StmtKind::Drop { place: x.place, target: next, unwind }, span);
@@ -254,7 +258,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         while i > from {
             i -= 1;
             let Some(&x) = self.sched.get(i) else { return self.refuse(crate::Construct::Malformed, self.body.root) };
-            if x.drops {
+            if x.drops && !x.unwind_only {
                 let unwind = self.chain(i);
                 let next = self.b.new_block(BlockKind::Normal);
                 self.b.terminate(StmtKind::Drop { place: x.place, target: next, unwind }, span);

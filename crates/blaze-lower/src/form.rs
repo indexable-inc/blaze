@@ -654,6 +654,8 @@ impl WherePred {
 pub enum TypeRef {
     Path(PathIdx),
     Ref { mutbl: Mutbl, lifetime: Option<NameIdx>, inner: TypeId },
+    /// Write-only definite-initialization output reference: `&out T`, `&'a out T`, `&out [T]`.
+    OutRef { lifetime: Option<NameIdx>, inner: TypeId },
     Ptr { mutbl: Mutbl, inner: TypeId },
     /// Elements in the `ids` column; `()` is the empty tuple.
     Tuple(List),
@@ -730,6 +732,7 @@ impl TypeRef {
             TypeRef::Pat { base, pat: TyPat::Of(p) } => Node { a: base.0, b: p.0, ..n.with(14) },
             TypeRef::Record(l) => Node { a: l.start, b: l.len, ..n.with(15) },
             TypeRef::Union(l) => Node { a: l.start, b: l.len, ..n.with(16) },
+            TypeRef::OutRef { lifetime, inner } => Node { a: inner.0, b: opt(lifetime.map(|l| l.0)), ..n.with(17) },
         }
     }
 
@@ -765,6 +768,7 @@ impl TypeRef {
             14 => TypeRef::Pat { base: TypeId(n.a), pat: TyPat::Of(PatId(n.b)) },
             15 => TypeRef::Record(list(n.a, n.b)),
             16 => TypeRef::Union(list(n.a, n.b)),
+            17 => TypeRef::OutRef { lifetime: unopt(n.b).map(NameIdx), inner: TypeId(n.a) },
             _ => return Err(bad("types", n.tag)),
         })
     }
@@ -852,6 +856,8 @@ pub enum Expr {
     Assign { lhs: ExprId, rhs: ExprId },
     AssignOp { op: BinOp, lhs: ExprId, rhs: ExprId },
     Ref { mutbl: Mutbl, raw: bool, operand: ExprId },
+    /// `&out place`: write-only definite-initialization output reference borrow.
+    OutRef { operand: ExprId },
     Cast { operand: ExprId, ty: TypeId },
     /// `elems` in `ids`.
     Tuple { elems: List },
@@ -1031,6 +1037,7 @@ impl Expr {
             E::Do(e) => Node { a: e.0, ..n(39) },
             E::Defer(e) => Node { a: e.0, ..n(40) },
             E::ReflectedField { base, field } => Node { a: base.0, b: field.0, ..n(41) },
+            E::OutRef { operand } => Node { a: operand.0, ..n(42) },
         }
     }
 
@@ -1139,6 +1146,7 @@ impl Expr {
             39 => E::Do(ExprId(n.a)),
             40 => E::Defer(ExprId(n.a)),
             41 => E::ReflectedField { base: ExprId(n.a), field: ExprId(n.b) },
+            42 => E::OutRef { operand: ExprId(n.a) },
             _ => return Err(err),
         })
     }

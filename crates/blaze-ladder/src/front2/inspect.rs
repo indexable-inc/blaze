@@ -395,6 +395,10 @@ pub fn format_ty_in<'a, 'n, S, A, B>(
                         });
                         stack.push(FmtOp::Ty(inner));
                     }
+                    PNode::OutRef(inner) => {
+                        out.push_str("&out ");
+                        stack.push(FmtOp::Ty(inner));
+                    }
                     PNode::Ptr(mutbl, inner) => {
                         out.push_str(match mutbl {
                             Mutbl::Not => "*const ",

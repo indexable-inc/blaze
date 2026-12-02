@@ -752,6 +752,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     steps.push(Step::Eval { expr: body, as_place_write: false });
                 }
             }
+            Expr::OutRef { operand } => {
+                steps.push(Step::Eval { expr: operand, as_place_write: false });
+            }
             Expr::Asm { operands, .. } => {
                 let ops = self.body.asm_operand_list(operands)?;
                 let mut count = 0u32;
@@ -912,6 +915,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::ExProj { .. }
                 | TyView::ExAuto(_) => {}
                 TyView::Ref(..)
+                | TyView::OutRef(..)
                 | TyView::Ptr(..)
                 | TyView::Str
                 | TyView::Param(_)

@@ -433,6 +433,7 @@ fn portable_head_byte(types: PTys<'_>, n: PNode) -> u8 {
         PNode::Record(schema, l) => K::Record(schema.0, 0, SList { start: 0, len: l.len }),
         PNode::Union(l) => K::Union(SList { start: 0, len: l.len }),
         PNode::Ref(m, _) => K::Ref(STy::NONE, STy::NONE, mutbl(m)),
+        PNode::OutRef(_) => K::OutRef(STy::NONE, STy::NONE),
         PNode::Ptr(m, _) => K::RawPtr(STy::NONE, mutbl(m)),
         PNode::Array(..) => K::Array(STy::NONE, STy::NONE),
         PNode::Slice(_) => K::Slice(STy::NONE),
@@ -490,7 +491,7 @@ fn portable_first_children(types: PTys<'_>, n: PNode) -> [Option<PTy>; 3] {
         | PNode::Dynamic(l) => list_first3(l),
         // `TyKind::Ref(region, pointee, _)` has `Children::Two(region, pointee)`: child 0 is a
         // region (wildcard byte 0) and child 1 is the pointee.
-        PNode::Ref(_, pointee) => [None, Some(pointee), None],
+        PNode::Ref(_, pointee) | PNode::OutRef(pointee) => [None, Some(pointee), None],
         PNode::Ptr(_, pointee) | PNode::Slice(pointee) => [Some(pointee), None, None],
         PNode::Array(elem, len) => [Some(elem), Some(len), None],
         // `TyKind::Pat(base, ranges)` has `Children::ListThen(ranges, base)`.
@@ -582,6 +583,7 @@ pub fn shape(s: SShape) -> Shape {
         SShape::Record(s, n) => Shape::Record(s, n),
         SShape::Union(n) => Shape::Union(n),
         SShape::Ref(x) => Shape::Ref(m(x)),
+        SShape::OutRef => Shape::OutRef,
         SShape::Ptr(x) => Shape::Ptr(m(x)),
         SShape::Array => Shape::Array,
         SShape::Slice => Shape::Slice,
@@ -636,6 +638,7 @@ fn sshape(s: Shape) -> Option<SShape> {
         Shape::Record(s, n) => SShape::Record(s, n),
         Shape::Union(n) => SShape::Union(n),
         Shape::Ref(x) => SShape::Ref(m(x)),
+        Shape::OutRef => SShape::OutRef,
         Shape::Ptr(x) => SShape::Ptr(m(x)),
         Shape::Array => SShape::Array,
         Shape::Slice => SShape::Slice,
@@ -1339,6 +1342,7 @@ impl<'a> FactCache<'a> {
                 PNode::Record(schema, l) => K::Record(schema.0, t.record_defaults_tag(at), list(l)?),
                 PNode::Union(l) => K::Union(list(l)?),
                 PNode::Ref(m, p) => K::Ref(STy(erased), ty(p)?, mutbl(m)),
+                PNode::OutRef(p) => K::OutRef(STy(erased), ty(p)?),
                 PNode::Ptr(m, p) => K::RawPtr(ty(p)?, mutbl(m)),
                 PNode::Array(e, n) => K::Array(ty(e)?, ty(n)?),
                 PNode::Slice(e) => K::Slice(ty(e)?),
@@ -1499,6 +1503,7 @@ impl<'a> FactCache<'a> {
         let unbalanced = || column(RegionColumnWhy::Unbalanced);
         enum RegBuild {
             Ref(STy, Mutbl),
+            OutRef(STy),
             Dynamic(STy, u32),
             Ptr(Mutbl),
             Slice,
@@ -1557,6 +1562,12 @@ impl<'a> FactCache<'a> {
                             let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
                             let r = self.region_term(r, binders, depth, used_bound);
                             work.push(RegWork::Build(RegBuild::Ref(r, m)));
+                            work.push(RegWork::Visit { t: p, depth });
+                        }
+                        PNode::OutRef(p) => {
+                            let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
+                            let r = self.region_term(r, binders, depth, used_bound);
+                            work.push(RegWork::Build(RegBuild::OutRef(r)));
                             work.push(RegWork::Visit { t: p, depth });
                         }
                         PNode::Dynamic(l) => {
@@ -1666,6 +1677,10 @@ impl<'a> FactCache<'a> {
                         RegBuild::Ref(r, m) => {
                             let Some(p) = vals.pop() else { return Err(unbalanced()) };
                             K::Ref(r, p, mutbl(m))
+                        }
+                        RegBuild::OutRef(r) => {
+                            let Some(p) = vals.pop() else { return Err(unbalanced()) };
+                            K::OutRef(r, p)
                         }
                         RegBuild::Dynamic(r, len) => {
                             let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };

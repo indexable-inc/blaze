@@ -70,6 +70,7 @@ fn head(v: TyView) -> TyView {
         TyView::Record(s, _) => TyView::Record(s, L),
         TyView::Union(_) => TyView::Union(L),
         TyView::Ref(m, _) => TyView::Ref(m, T),
+        TyView::OutRef(_) => TyView::OutRef(T),
         TyView::Ptr(m, _) => TyView::Ptr(m, T),
         TyView::Array(..) => TyView::Array(T, T),
         TyView::Slice(_) => TyView::Slice(T),

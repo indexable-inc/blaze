@@ -304,6 +304,10 @@ pub enum TyKind {
     Int(IntTy),
     Uint(UintTy),
     Float(FloatTy),
+    /// Sub-byte or arbitrary-width integer (`u1..u7`, `i1..i7`, `u9..u127`, `i9..i127`).
+    SubByteInt(crate::quant_ty::SubByteInt),
+    /// Quantized low-precision float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` canonically uses `Float(FloatTy::F16)`).
+    SmallFloat(crate::quant_ty::SmallFloat),
     Str,
     Never,
     Adt(Def, List),
@@ -314,6 +318,8 @@ pub enum TyKind {
     Pat(Ty, List),
     RawPtr(Ty, Mutability),
     Ref(Region, Ty, Mutability),
+    /// `&'r out T` or `&'r out [T]`: write-only definite-initialization output reference.
+    OutRef(Region, Ty),
     FnDef(Def, List),
     /// The signature (inputs, then the output) under the binder, and the header.
     FnPtr(List, FnHeader),
@@ -582,6 +588,23 @@ impl<'a> Tys<'a> {
             for (i, w) in chunk.iter().enumerate() {
                 got(c * INTERN_BATCH + i, self.intern_node(w.tag, w.kind, w.a, w.b));
             }
+        }
+    }
+
+    /// Interns a sub-byte or arbitrary-width integer (`u1`, `u4`, `i4`, `u12`, `u24`, ...).
+    #[inline]
+    pub fn sub_byte_int(&mut self, sb: crate::quant_ty::SubByteInt) -> Ty {
+        self.intern_ty(ty::SUB_BYTE_INT, sb.code(), 0)
+    }
+
+    /// Interns a quantized low-precision float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` returns the
+    /// canonical preset `Ty::float(FloatTy::F16)`).
+    #[inline]
+    pub fn small_float(&mut self, sf: crate::quant_ty::SmallFloat) -> Ty {
+        if matches!(sf, crate::quant_ty::SmallFloat::F16) {
+            Ty::float(FloatTy::F16)
+        } else {
+            self.intern_ty(ty::SMALL_FLOAT, sf.code(), 0)
         }
     }
 
@@ -862,6 +885,14 @@ impl<'a> Tys<'a> {
                 Some(x) => TyKind::Float(x),
                 None => TyKind::NotAType,
             },
+            ty::SUB_BYTE_INT => match crate::quant_ty::SubByteInt::of_code(a) {
+                Some(x) => TyKind::SubByteInt(x),
+                None => TyKind::NotAType,
+            },
+            ty::SMALL_FLOAT => match crate::quant_ty::SmallFloat::of_code(a) {
+                Some(x) => TyKind::SmallFloat(x),
+                None => TyKind::NotAType,
+            },
             ty::STR => TyKind::Str,
             ty::NEVER => TyKind::Never,
             ty::ADT => TyKind::Adt(Def(a), nb.list()),
@@ -873,6 +904,7 @@ impl<'a> Tys<'a> {
             ty::PTR_MUT => TyKind::RawPtr(na.ty(), Mutability::Mut),
             ty::REF => TyKind::Ref(nb.region(), na.ty(), Mutability::Not),
             ty::REF_MUT => TyKind::Ref(nb.region(), na.ty(), Mutability::Mut),
+            ty::OUT_REF => TyKind::OutRef(nb.region(), na.ty()),
             ty::FN_DEF => TyKind::FnDef(Def(a), nb.list()),
             ty::FN_PTR => TyKind::FnPtr(na.list(), FnHeader(b)),
             ty::DYNAMIC => TyKind::Dynamic(na.list(), nb.region()),
@@ -1009,6 +1041,11 @@ impl<'a> Tys<'a> {
             Mutability::Mut => ty::REF_MUT,
         };
         self.intern_ty(k, pointee.node().bits(), r.node().bits())
+    }
+
+    /// `&'r out pointee`: write-only definite-initialization output reference.
+    pub fn out_ref(&mut self, r: Region, pointee: Ty) -> Ty {
+        self.intern_ty(ty::OUT_REF, pointee.node().bits(), r.node().bits())
     }
 
     pub fn fn_def(&mut self, def: Def, args: List) -> Ty {

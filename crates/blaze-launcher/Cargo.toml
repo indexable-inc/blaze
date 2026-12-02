@@ -19,7 +19,9 @@ doctest = false
 # The launcher's own start is on `std`; a hosted program's host is bstd's (`Hosting` over the
 # process's world, run.md "Every program runs in the child"). The old reason for keeping bstd
 # out, that cargo could not build it, no longer holds: blaze-cli links blaze-std under cargo.
-[dependencies]
+# On Windows (experimental v0.2), `blaze-launcher.exe` prints a typed refusal naming #1389 and
+# exits 127 without pulling Unix-only runtime dependencies.
+[target.'cfg(unix)'.dependencies]
 blaze-launch.workspace = true
 blaze-launch-rt.workspace = true
 # A hosted entry's host table: `bstd::hosting::Hosting` over a native `Io`, made only for one.
@@ -37,7 +39,6 @@ blaze-own = { workspace = true, features = ["std"] }
 blaze-comptime-sys = { workspace = true, features = ["child"] }
 blaze-comptime.workspace = true
 
-[target.'cfg(unix)'.dependencies]
 # comptime.rs: the host's descriptor read, written and polled to a deadline, the clock, the
 # page size and the process's end; main.rs: standard error, the descriptor checks, the wall
 # clock, the pid, the viewer wait's sleep, `fflush`, `execv`/`execve_raw`, `exit`, and `_exit`.

@@ -34,6 +34,8 @@ pub enum PNode {
     /// Structural union members in canonical order.
     Union(List),
     Ref(Mutbl, PTy),
+    /// `&out T` or `&out [T]`: write-only definite-initialization output reference.
+    OutRef(PTy),
     Ptr(Mutbl, PTy),
     /// `[elem; len]`: `len` a `ConstValue` of `usize`, a `ConstParam`, or (in a body's types
     /// only) an `Infer` hole.
@@ -195,7 +197,7 @@ impl<'a> PTys<'a> {
             | PNode::Alias { args: l, .. } | PNode::Dynamic(l) | PNode::ExTrait(_, l) => {
                 out.extend(self.list(l)?.iter().copied());
             }
-            PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.extend([t]),
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.extend([t]),
             PNode::Future(_, a, b) | PNode::Array(a, b) => out.extend([a, b]),
             PNode::Pat(base, ranges) => {
                 out.extend([base]);
@@ -714,6 +716,10 @@ pub(crate) fn hash_node(n: &PNode, h: &mut StableHasher) {
             h.tag(32);
             hash_list(l, h);
         }
+        PNode::OutRef(t) => {
+            h.tag(33);
+            h.u32(t.0);
+        }
     }
 }
 
@@ -728,6 +734,7 @@ pub fn node_shape(n: PNode) -> PNode {
         PNode::Record(s, x) => PNode::Record(s, l(x)),
         PNode::Union(x) => PNode::Union(l(x)),
         PNode::Ref(m, _) => PNode::Ref(m, p),
+        PNode::OutRef(_) => PNode::OutRef(p),
         PNode::Ptr(m, _) => PNode::Ptr(m, p),
         PNode::Array(..) => PNode::Array(p, p),
         PNode::Slice(_) => PNode::Slice(p),
@@ -1444,6 +1451,7 @@ impl<'a> PortableTys<'a> {
             PNode::Record(s, _) => PNode::Record(s, self.intern_list(children)?),
             PNode::Union(_) => PNode::Union(self.intern_list(children)?),
             PNode::Ref(m, _) => PNode::Ref(m, children[0]),
+            PNode::OutRef(_) => PNode::OutRef(children[0]),
             PNode::Ptr(m, _) => PNode::Ptr(m, children[0]),
             PNode::Array(..) => PNode::Array(children[0], children[1]),
             PNode::Slice(_) => PNode::Slice(children[0]),
@@ -2271,6 +2279,7 @@ pub mod encoded_ty_tag {
     pub const FOREIGN: u32 = 31;
     pub const RECORD: u32 = 32;
     pub const UNION: u32 = 33;
+    pub const OUT_REF: u32 = 34;
 }
 
 const fn split_u128_words(v: u128) -> [u32; 4] {
@@ -2424,6 +2433,10 @@ pub fn encode_pnode(n: PNode) -> EncodedTyNode {
                 _ => encoded_ty_tag::PTR,
             }
         }
+        PNode::OutRef(t) => {
+            w[0] = t.0;
+            encoded_ty_tag::OUT_REF
+        }
         PNode::Array(t, len) => {
             (w[0], w[1]) = (t.0, len.0);
             encoded_ty_tag::ARRAY
@@ -2536,6 +2549,7 @@ pub fn decode_pnode(r: EncodedTyNode) -> Option<PNode> {
         encoded_ty_tag::RECORD => PNode::Record(RecordSchema(u64_at(0)?), list_at(2)?),
         encoded_ty_tag::UNION => PNode::Union(list_at(0)?),
         encoded_ty_tag::REF => PNode::Ref(decode_mutbl_word(w[0])?, PTy(w[1])),
+        encoded_ty_tag::OUT_REF => PNode::OutRef(PTy(w[0])),
         encoded_ty_tag::PTR => PNode::Ptr(decode_mutbl_word(w[0])?, PTy(w[1])),
         encoded_ty_tag::ARRAY => PNode::Array(PTy(w[0]), PTy(w[1])),
         encoded_ty_tag::SLICE => PNode::Slice(PTy(w[0])),
@@ -2738,7 +2752,7 @@ impl<'b> PTysView<'b> {
             | PNode::ExTrait(_, l) => {
                 out.extend(self.list_iter(l)?);
             }
-            PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
                 out.extend([t]);
             }
             PNode::Future(_, a, b) | PNode::Array(a, b) => out.extend([a, b]),
@@ -2807,7 +2821,7 @@ impl<'b> PTysView<'b> {
                 | PNode::Alias { args: l, .. }
                 | PNode::Dynamic(l)
                 | PNode::ExTrait(_, l) => check_list(l)?,
-                PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
                     check_child(t)?;
                 }
                 PNode::Future(_, a, b) | PNode::Array(a, b) => {

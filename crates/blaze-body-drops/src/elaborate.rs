@@ -37,7 +37,7 @@ use core::cmp::Ordering;
 use blaze_body::body::{ExprId, ItemKey, Mutbl, NONE, PNode, PTy, Role};
 use blaze_body::{
     AsmOpInput, AsmPiece, AsmPieceInput, BadRow, Block, BlockKind, Body, BodyBuilder, BorrowKind,
-    BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Local, LocalDecl, LocalKind,
+    BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Loan, Local, LocalDecl, LocalKind,
     Operand, Ops, Origin, Place, Proj, Span, Stmt, StmtKind, Subset, Table, Unwind, Value,
     Verified,
 };
@@ -128,8 +128,10 @@ pub fn elaborate_planted<F: DropFacts, A: Allocator + Copy>(
         order: Vec::new_in(alloc),
         blocks: Vec::new_in(alloc),
         projs: Vec::new_in(alloc),
+        out_targets: Vec::new_in(alloc),
         konst: None,
     };
+    e.collect_out_targets();
     e.copy_tables()?;
     e.plan()?;
     e.emit()?;
@@ -224,7 +226,9 @@ enum Pending {
         kind: BlockKind,
         span: Span,
     },
-    /// A call's return edge: the flags its destination covers, then the call's target.
+    /// A call's return edge: sets flags covered by `dest` and any `&out` argument targets, then jumps to `target`.
+    CallReturn { block: Block, dest: Option<Place>, in_args: Ops, target: Block, span: Span },
+    /// A `Do` resume edge: sets flags covered by `dest`, then jumps to `target`.
     Return { block: Block, dest: Place, target: Block, span: Span },
     /// An `asm!`'s fall-through edge: sets drop flags for any non-discarded output places, then jumps to `target`.
     AsmReturn { block: Block, asm: u32, target: Block, span: Span },
@@ -265,15 +269,89 @@ struct Elab<'v, 'f, F: DropFacts, A: Allocator + Copy> {
     order: Vec<usize, A>,
     blocks: Vec<Block, A>,
     projs: Vec<Proj, A>,
+    /// Per-local `&out` borrow target place (`OUT_NONE` = none, `OUT_AMBIG` = ambiguous).
+    out_targets: Vec<u32, A>,
     /// The flags' `false` and `true`, made when the first flag is.
     konst: Option<(Const, Const)>,
 }
+
+const OUT_NONE: u32 = u32::MAX;
+const OUT_AMBIG: u32 = u32::MAX - 1;
 
 fn path_order(a: &[Field], b: &[Field]) -> Ordering {
     a.iter().map(|f| f.index).cmp(b.iter().map(|f| f.index))
 }
 
 impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
+    fn collect_out_targets(&mut self) {
+        let locals = usize::try_from(self.v.locals()).unwrap_or(0);
+        self.out_targets.resize(locals, OUT_NONE);
+        let has_out = (0..self.v.loans()).any(|i| self.v.loan(blaze_body::Loan(i)).kind == BorrowKind::Out);
+        if !has_out {
+            return;
+        }
+        let merge = |slot: &mut u32, place: Place| {
+            if *slot == OUT_NONE {
+                *slot = place.0;
+            } else if *slot != place.0 {
+                *slot = OUT_AMBIG;
+            }
+        };
+        for s in 0..self.v.stmts() {
+            if let StmtKind::Assign { dest, value: Value::Borrow { kind: BorrowKind::Out, place, .. } } =
+                self.v.stmt(Stmt(s)).kind
+            {
+                let drow = self.v.place(dest);
+                if drow.parent.is_none()
+                    && let Some(slot) = self.out_targets.get_mut(drow.local.index())
+                {
+                    merge(slot, place);
+                }
+            }
+        }
+        let max_passes = locals.min(8);
+        for _ in 0..max_passes {
+            let mut changed = false;
+            for s in 0..self.v.stmts() {
+                if let StmtKind::Assign {
+                    dest,
+                    value: Value::Use(Operand::Move(src) | Operand::Copy(src)),
+                } = self.v.stmt(Stmt(s)).kind
+                {
+                    let (drow, srow) = (self.v.place(dest), self.v.place(src));
+                    if drow.parent.is_none() && srow.parent.is_none() {
+                        let st = self.out_targets.get(srow.local.index()).copied().unwrap_or(OUT_NONE);
+                        if st < OUT_AMBIG
+                            && let Some(slot) = self.out_targets.get_mut(drow.local.index())
+                        {
+                            let prev = *slot;
+                            merge(slot, Place(st));
+                            if *slot != prev {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn out_target_of(&self, op: Operand) -> Option<Place> {
+        let p = match op {
+            Operand::Move(p) | Operand::Copy(p) => p,
+            Operand::Const(_) => return None,
+        };
+        let row = self.v.place(p);
+        if row.parent.is_some() {
+            return None;
+        }
+        let t = self.out_targets.get(row.local.index()).copied().unwrap_or(OUT_NONE);
+        (t < OUT_AMBIG).then_some(Place(t))
+    }
+
     /// `got` must be the input's id `want` of `table`: the builder's first error if it has one.
     fn same(&self, table: Table, got: u32, want: u32) -> Result<(), ElabError> {
         if got == want {
@@ -830,7 +908,11 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                 for i in 0..self.flags.len() {
                     let Some(flag) = self.flags.get(i) else { continue };
                     let l = flag.of.0;
-                    self.set(i, l >= 1 && l <= v.args(), Span::default());
+                    let is_arg = l >= 1 && l <= v.args();
+                    let is_out_deref = is_arg
+                        && flag.chain.end.saturating_sub(flag.chain.start) > 1
+                        && self.facts.is_out_ref(v.local(flag.of).ty);
+                    self.set(i, is_arg && !is_out_deref, Span::default());
                 }
             }
             for s in row.stmts.start..row.stmts.end - 1 {
@@ -909,12 +991,22 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
         self.moved_in_terminator(row.kind, span);
         match row.kind {
             StmtKind::Drop { place, target, unwind } => self.drop(s, place, target, unwind, kind, span)?,
-            StmtKind::Call { callee, args, dest, target, unwind } => {
-                let args = self.reops(args);
-                let target = match (dest, target) {
-                    (Some(d), Some(t)) if self.any_under(d) => {
+            StmtKind::Call { callee, args: in_args, dest, target, unwind } => {
+                let args = self.reops(in_args);
+                let any_out_flag = v
+                    .ops(in_args)
+                    .any(|o| self.out_target_of(o).is_some_and(|p| self.any_under(p)));
+                let any_dest_flag = dest.is_some_and(|d| self.any_under(d));
+                let target = match target {
+                    Some(t) if any_dest_flag || any_out_flag => {
                         let r = self.b.new_block(v.block(t).kind);
-                        self.pending.push(Pending::Return { block: r, dest: d, target: t, span });
+                        self.pending.push(Pending::CallReturn {
+                            block: r,
+                            dest,
+                            in_args,
+                            target: t,
+                            span,
+                        });
                         Some(r)
                     }
                     _ => target,
@@ -1219,6 +1311,18 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                     self.set(fi, false, span);
                 }
                 self.emit_drop_with(place, spec, target, unwind, kind, span);
+            }
+            Pending::CallReturn { block, dest, in_args, target, span } => {
+                self.b.start(block);
+                if let Some(d) = dest {
+                    self.set_under(d, span);
+                }
+                for o in self.v.ops(in_args) {
+                    if let Some(out_p) = self.out_target_of(o) {
+                        self.set_under(out_p, span);
+                    }
+                }
+                self.b.terminate(StmtKind::Goto(target), span);
             }
             Pending::Return { block, dest, target, span } => {
                 self.b.start(block);

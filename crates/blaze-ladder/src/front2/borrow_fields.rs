@@ -232,7 +232,7 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
             take(col, &mut taken, lifetimes, &mut late, out)?;
         }
         match node {
-            tc::PNode::Ref(_, inner) | tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Pat(inner, _) | tc::PNode::Array(inner, _) => stack.push(inner),
+            tc::PNode::Ref(_, inner) | tc::PNode::OutRef(inner) | tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Pat(inner, _) | tc::PNode::Array(inner, _) => stack.push(inner),
             // Pre-order child walk matching `RegionCol` / `RegionSlots` (`blaze_borrow::Columns`).
             tc::PNode::Tuple(l)
             | tc::PNode::Record(_, l)
@@ -1616,6 +1616,7 @@ impl<'a> InstDropEval<'a> {
             | tc::PNode::ExAuto(_)
             | tc::PNode::Foreign(_) => node,
             tc::PNode::Ref(m, i) => tc::PNode::Ref(m, self.copy_from_table(src, i, subst, depth + 1, budget)?),
+            tc::PNode::OutRef(i) => tc::PNode::OutRef(self.copy_from_table(src, i, subst, depth + 1, budget)?),
             tc::PNode::Ptr(m, i) => tc::PNode::Ptr(m, self.copy_from_table(src, i, subst, depth + 1, budget)?),
             tc::PNode::Slice(i) => tc::PNode::Slice(self.copy_from_table(src, i, subst, depth + 1, budget)?),
             tc::PNode::Array(elem, len) => tc::PNode::Array(
@@ -3092,6 +3093,7 @@ fn hash_shape(h: &mut tc::StableHasher, shape: tc::Shape) {
             h.tag(10);
             h.tag(u8::from(m == tc::Mutbl::Mut));
         }
+        tc::Shape::OutRef => h.tag(25),
         tc::Shape::Ptr(m) => {
             h.tag(11);
             h.tag(u8::from(m == tc::Mutbl::Mut));

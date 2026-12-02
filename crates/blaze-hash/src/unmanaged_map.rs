@@ -296,8 +296,13 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         hasher: S,
     ) -> Result<UnmanagedMap<'id, K, V, S>, AllocFailure> {
         let mut map = UnmanagedMap::with_hasher(hasher);
-        map.try_reserve(alloc, capacity)?;
-        Ok(map)
+        match map.try_reserve(alloc, capacity) {
+            Ok(()) => Ok(map),
+            Err(failure) => {
+                map.free(alloc);
+                Err(failure)
+            }
+        }
     }
 
     /// [`Self::try_with_capacity_and_hasher_in`], panicking on allocation failure.
@@ -352,7 +357,10 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
             additional: capacity - self.len(),
         };
         let groups = raw::groups_for(capacity)?;
-        let (Ok(groups32), Ok(room)) = (u32::try_from(groups), u32::try_from(limit(groups))) else {
+        let Ok(groups32) = u32::try_from(groups) else {
+            return Err(overflow);
+        };
+        let Some(room) = groups32.checked_mul((SLOTS - 1) as u32) else {
             return Err(overflow);
         };
         let (ctrl, slots) = raw::allocate::<(K, V), _>(alloc.alloc(), groups)?;
@@ -586,6 +594,29 @@ mod tests {
             assert_eq!(map.get(&k), Some(&100));
 
             map.drop_with(&alloc);
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn unmanaged_map_try_with_capacity_consumes_linear_map_on_error() {
+        let counting = Counting::new(blaze_own::testing::heap().alloc());
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            match UnmanagedMap::<u64, u32>::try_with_capacity_in(&alloc, usize::MAX) {
+                Ok(m) => {
+                    m.free(&alloc);
+                    panic!("usize::MAX capacity must fail");
+                }
+                Err(_) => {}
+            }
+
+            let mut map = UnmanagedMap::<u64, u32>::try_with_capacity_in(&alloc, 16)
+                .expect("small capacity succeeds");
+            assert!(map.capacity() >= 16);
+            assert_eq!(map.insert(&alloc, 42, 7), None);
+            assert_eq!(map.get(&42), Some(&7));
+            map.free(&alloc);
         });
         counting.assert_empty();
     }

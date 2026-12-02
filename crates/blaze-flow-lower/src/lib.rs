@@ -1776,6 +1776,7 @@ fn collect_break_targets<A: Allocator + Copy>(body: &BodyView<'_>, nested_root: 
                     | Expr::TupleField { base: i, .. }
                     | Expr::Unary { operand: i, .. }
                     | Expr::Ref { operand: i, .. }
+                    | Expr::OutRef { operand: i }
                     | Expr::RawRef { operand: i, .. }
                     | Expr::Cast { operand: i, .. }
                     | Expr::Await(i)
@@ -6611,6 +6612,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::RefDone(e, mutbl));
                 self.tasks.push(Task::Eval(operand, mutbl == Mutbl::Mut));
             }
+            Expr::OutRef { operand } => {
+                self.tasks.push(Task::RefDone(e, Mutbl::Mut));
+                self.tasks.push(Task::Eval(operand, true));
+            }
             Expr::RawRef { mutbl, operand } => {
                 self.tasks.push(Task::RawDone(e));
                 self.tasks.push(Task::Eval(operand, mutbl == Mutbl::Mut));
@@ -8056,6 +8061,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
                 Expr::Missing
                 | Expr::Ref { mutbl: Mutbl::Mut, .. }
+                | Expr::OutRef { .. }
                 | Expr::RawRef { mutbl: Mutbl::Mut, .. }
                 | Expr::Assign { .. }
                 | Expr::AssignOp { .. }
@@ -9843,6 +9849,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             Expr::Paren(i)
                             | Expr::Unary { op: UnOp::Deref, operand: i }
                             | Expr::Ref { operand: i, .. }
+                    | Expr::OutRef { operand: i }
                             | Expr::Cast { operand: i, .. }
                             | Expr::Block { tail: Some(i), .. } => cur = i,
                             Expr::Call { callee: call_callee, args: call_args } => {

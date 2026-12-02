@@ -660,7 +660,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// `*p` for `p` of type `ty`: a reference's or raw pointer's deref, or a `Box`'s.
     pub(crate) fn deref(&mut self, p: Place, ty: PTy, at: At) -> Result<Place, LowerError> {
         match self.node(ty, at)? {
-            PNode::Ref(..) | PNode::Ptr(..) => Ok(self.b.project(p, Proj::Deref)),
+            PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => Ok(self.b.project(p, Proj::Deref)),
             PNode::Adt(k, _) if self.adt_facts(k, at)?.is_box => Ok(self.b.project(p, Proj::DerefBox)),
             _ => self.refuse_at(Construct::OverloadedDeref, at),
         }
@@ -669,7 +669,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     /// The type a reference, raw pointer or `Box` of type `ty` points to.
     pub(crate) fn pointee(&self, ty: PTy, at: At) -> Result<PTy, LowerError> {
         match self.node(ty, at)? {
-            PNode::Ref(_, t) | PNode::Ptr(_, t) => Ok(t),
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) => Ok(t),
             PNode::Adt(k, l) if self.adt_facts(k, at)?.is_box => match self.list(l, at)?.first() {
                 Some(&t) => Ok(t),
                 None => self.refuse_at(Construct::Malformed, at),
@@ -995,7 +995,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             Expr::Become { value } => self.become_(e, value),
             Expr::Let { pat, init } => self.let_expr_into(dest, e, pat, init),
             Expr::Call { callee, args } => self.call_into(dest, e, callee, args),
-            Expr::MethodCall { receiver, args, .. } => self.method_into(dest, e, receiver, args),
+            Expr::MethodCall { receiver, name, args, .. } => self.method_into(dest, e, receiver, name, args),
             Expr::Unary { op, operand } => self.unary_into(dest, e, op, operand),
             Expr::Binary { op, lhs, rhs } => self.binary_into(dest, e, op, lhs, rhs),
             Expr::Assign { lhs, rhs } => {
@@ -1009,6 +1009,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 self.unit(dest, ty, At::Expr(e), span)
             }
             Expr::Ref { mutbl, operand } => self.ref_into(dest, e, mutbl, operand),
+            Expr::OutRef { operand } => self.ref_out_into(dest, e, operand),
             Expr::RawRef { mutbl, operand } => {
                 let p = self.place(operand)?;
                 self.b.assign(dest, Value::RawAddr { mutbl, place: p }, span);
@@ -1170,11 +1171,45 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
     }
 
     /// `receiver.name(args..)`: the method the check chose, the adjusted receiver first.
-    fn method_into(&mut self, dest: Place, e: ExprId, receiver: ExprId, args: List) -> Result<(), LowerError> {
+    ///
+    /// Inherent slice/str/array `.len()` lowers directly to `Value::Len((*receiver))` so
+    /// `requires(i < xs.len())` produces the exact same wide-pointer metadata SSA value as `xs[i]`
+    /// for LIR bounds-check elimination (`bce` / `bce_hoist`).
+    fn method_into(
+        &mut self,
+        dest: Place,
+        e: ExprId,
+        receiver: ExprId,
+        name: blaze_typeck::Name,
+        args: List,
+    ) -> Result<(), LowerError> {
         let Some((k, l)) = self.callee_of(e) else { return self.refuse(Construct::Malformed, e) };
+        let ids = self.exprs_in(args, e)?;
+        let recv_ty = self.adjusted_ty(receiver)?;
+        let is_builtin_len = name == blaze_typeck::Name::of("len")
+            && ids.is_empty()
+            && matches!(self.node(self.expr_ty(e)?, At::Expr(e))?, PNode::Uint(UintTy::Usize))
+            && matches!(self.facts.trait_item(k), None | Some(false))
+            && match self.node(recv_ty, At::Expr(receiver))? {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) => {
+                    matches!(self.node(inner, At::Expr(receiver))?, PNode::Slice(_) | PNode::Str | PNode::Array(..))
+                }
+                _ => false,
+            };
+        if is_builtin_len {
+            let (lo, hi) = self.adjust_rows(receiver);
+            let rp = if lo == hi && self.is_place_expr(receiver)? {
+                self.place_unadjusted(receiver)?
+            } else {
+                let v = self.val(receiver)?;
+                self.to_place(v, receiver)?
+            };
+            let bp = self.b.project(rp, Proj::Deref);
+            self.b.assign(dest, Value::Len(bp), self.span(e));
+            return Ok(());
+        }
         let c = self.item_callee(k, l, e)?;
         let act = self.activate.len();
-        let ids = self.exprs_in(args, e)?;
         let mut ops = Vec::new_in(self.alloc);
         ops.push(self.operand(receiver)?);
         for &a in ids {
@@ -1661,6 +1696,15 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         };
         let o = self.b.origin(false);
         self.b.borrow(dest, kind, p, o, span);
+        Ok(())
+    }
+
+    /// `&out x`: a write-only definite-initialization loan of `x`'s place.
+    fn ref_out_into(&mut self, dest: Place, e: ExprId, operand: ExprId) -> Result<(), LowerError> {
+        let span = self.span(e);
+        let p = self.place(operand)?;
+        let o = self.b.origin(false);
+        self.b.borrow(dest, BorrowKind::Out, p, o, span);
         Ok(())
     }
 
@@ -2263,6 +2307,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     let node = body_tys.node(t).map_err(|_| self.error_at(Construct::Malformed, at))?;
                     match node {
                         PNode::Ref(_, inner)
+                        | PNode::OutRef(inner)
                         | PNode::Ptr(_, inner)
                         | PNode::Slice(inner)
                         | PNode::ConstValue { ty: inner, .. } => {
@@ -2321,6 +2366,10 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                         PNode::Ref(m, _) => {
                             let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
                             self.find_ty(PNode::Ref(m, inner), at)?
+                        }
+                        PNode::OutRef(_) => {
+                            let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            self.find_ty(PNode::OutRef(inner), at)?
                         }
                         PNode::Ptr(m, _) => {
                             let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;

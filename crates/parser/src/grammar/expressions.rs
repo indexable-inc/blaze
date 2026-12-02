@@ -434,9 +434,16 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
                     // &raw foo;
                     p.bump_remap(T![raw]);
                 }
-            } else if !p.eat(T![mut]) && uniq::at_expr(p) {
-                // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
-                p.bump_remap(T![mut]);
+            } else if !p.eat(T![mut]) {
+                if uniq::at_expr(p) {
+                    // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
+                    p.bump_remap(T![mut]);
+                } else if p.at_contextual_kw(T![out])
+                    && matches!(p.nth(1), IDENT | T![self] | T![super] | T![crate] | T![Self])
+                {
+                    // `&out place`: write-only definite-init output reference borrow.
+                    p.bump_remap(T![out]);
+                }
             }
             REF_EXPR
         }

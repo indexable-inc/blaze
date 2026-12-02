@@ -744,7 +744,7 @@ fn self_shape(shape: Shape, lib: &dyn Fn(ItemKey) -> Option<LibKey>) -> Result<S
         Shape::Closure => S::Closure,
         Shape::Dynamic(None) => S::DynMarker,
         Shape::Adt(k) | Shape::Foreign(k) | Shape::Dynamic(Some(k)) => S::Def(lib(k)?),
-        Shape::FnDef(_) | Shape::Param | Shape::Opaque(_) | Shape::AnyInt | Shape::AnyFloat | Shape::Record(..) | Shape::Union(_) => return Err(Unwritten::Shape),
+        Shape::FnDef(_) | Shape::Param | Shape::Opaque(_) | Shape::AnyInt | Shape::AnyFloat | Shape::Record(..) | Shape::Union(_) | Shape::OutRef => return Err(Unwritten::Shape),
     };
     SelfShape::new(written).map_err(Unwritten::Refused)
 }

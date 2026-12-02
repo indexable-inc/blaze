@@ -374,7 +374,7 @@ fn provisional_pending_assoc_cycle(
                     work.extend_from_slice(list);
                 }
             }
-            tc::PNode::Ref(_, p) | tc::PNode::Ptr(_, p) | tc::PNode::Slice(p) | tc::PNode::ConstValue { ty: p, .. } => work.push(p),
+            tc::PNode::Ref(_, p) | tc::PNode::OutRef(p) | tc::PNode::Ptr(_, p) | tc::PNode::Slice(p) | tc::PNode::ConstValue { ty: p, .. } => work.push(p),
             tc::PNode::Array(e, n) => {
                 work.push(e);
                 work.push(n);

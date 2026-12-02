@@ -864,6 +864,7 @@ fn copy_reached<'a>(
             PNode::Record(s, a) => PNode::Record(s, l(a, &mapped, out)?),
             PNode::Union(a) => PNode::Union(l(a, &mapped, out)?),
             PNode::Ref(mu, a) => PNode::Ref(mu, m(a, &mapped)?),
+            PNode::OutRef(a) => PNode::OutRef(m(a, &mapped)?),
             PNode::Ptr(mu, a) => PNode::Ptr(mu, m(a, &mapped)?),
             PNode::Array(a, len) => PNode::Array(m(a, &mapped)?, m(len, &mapped)?),
             PNode::Slice(a) => PNode::Slice(m(a, &mapped)?),

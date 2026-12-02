@@ -114,7 +114,10 @@ mod work;
 mod tests;
 
 pub use again::{Again, Touched};
-pub use builtin::{BUILTIN_TYPES, Builtin, PREFIX as BUILTIN_PREFIX, builtin_of, builtin_type, builtin_type_in, is_builtin_type};
+pub use builtin::{
+    BUILTIN_TYPES, Builtin, PREFIX as BUILTIN_PREFIX, SMALL_FLOAT_TYPES, builtin_of, builtin_type, builtin_type_in,
+    is_builtin_type,
+};
 pub use error::{GlobBug, ResolveError};
 pub use facts::{Name, RecordFacts, ScopeFacts};
 

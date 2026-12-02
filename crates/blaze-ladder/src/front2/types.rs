@@ -1763,6 +1763,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             // The written lifetime is the reference's region slot (`regions_made`), never
             // part of the erased type.
             lf::TypeRef::Ref { mutbl, .. } => intern(tys, PNode::Ref(mutbl, kids[0])),
+            lf::TypeRef::OutRef { .. } => intern(tys, PNode::OutRef(kids[0])),
             lf::TypeRef::Ptr { mutbl, .. } => intern(tys, PNode::Ptr(mutbl, kids[0])),
             lf::TypeRef::Slice(_) => intern(tys, PNode::Slice(kids[0])),
             lf::TypeRef::Tuple(_) => {
@@ -2878,7 +2879,10 @@ pub(super) fn children(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Al
 pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf::TypeId)) -> Result<(), Why> {
     let r = place(v, v.type_range(t))?;
     match v.ty(t)? {
-        lf::TypeRef::Ref { inner, .. } | lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) => out(inner),
+        lf::TypeRef::Ref { inner, .. }
+        | lf::TypeRef::OutRef { inner, .. }
+        | lf::TypeRef::Ptr { inner, .. }
+        | lf::TypeRef::Slice(inner) => out(inner),
         lf::TypeRef::Array { elem, .. } => out(elem),
         lf::TypeRef::Tuple(l) | lf::TypeRef::Union(l) => {
             for &i in v.ids(l)? {
@@ -3926,7 +3930,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             Ok(0)
         } else {
             match v.ty(t)? {
-                lf::TypeRef::Ref { lifetime, .. } => {
+                lf::TypeRef::Ref { lifetime, .. } | lf::TypeRef::OutRef { lifetime, .. } => {
                     let own = lifetime_kind(v, lifetime, r, s)?;
                     s.wrap(n, Some(own))
                 }

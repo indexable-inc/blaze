@@ -777,7 +777,7 @@ pub(crate) fn node_kind(n: PNode) -> &'static str {
         PNode::Tuple(_) => "tuple",
         PNode::Record(..) => "record",
         PNode::Union(_) => "union",
-        PNode::Ref(..) => "ref",
+        PNode::Ref(..) | PNode::OutRef(_) => "ref",
         PNode::Ptr(..) => "ptr",
         PNode::Array(..) => "array",
         PNode::Slice(_) => "slice",

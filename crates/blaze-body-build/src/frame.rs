@@ -771,7 +771,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             StmtKind::Deinit(_) => Ok(()),
             // The borrow checker's rows and lexical defer markers: nothing emitted at runtime.
             StmtKind::Activate(_) | StmtKind::FakeRead(_) | StmtKind::Defer(_) => Ok(()),
-            // Static proof hint (`cond == true`): emit LIR `Op::Assume` (zero runtime check).
+            // Static proof hint (`cond == true`, e.g. SoA bounds or `requires`/`ensures`
+            // contracts): emit LIR `Op::Assume(i1)` (zero runtime check) so `bce`/`bce_hoist`
+            // can eliminate dominated bounds-check traps.
             StmtKind::Assume(cond) => {
                 let (c, _) = self.operand(cond)?;
                 let c = self.scalar(c)?;

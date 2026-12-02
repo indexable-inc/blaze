@@ -76,6 +76,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         enum Frame<A: Allocator> {
             ConstValue(u128),
             Ref(blaze_typeck::Mutbl),
+            OutRef,
             Ptr(blaze_typeck::Mutbl),
             Slice,
             Array { len: PTy, elem: Option<PTy> },
@@ -137,6 +138,12 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     }
                     PNode::Ref(m, inner) => {
                         stack.push((cur_depth, Frame::Ref(m)));
+                        cur_ty = inner;
+                        cur_depth += 1;
+                        continue;
+                    }
+                    PNode::OutRef(inner) => {
+                        stack.push((cur_depth, Frame::OutRef));
                         cur_ty = inner;
                         cur_depth += 1;
                         continue;
@@ -262,6 +269,9 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                     }
                     Frame::Ref(m) => {
                         resolved = self.subst.ground.intern(PNode::Ref(m, resolved)).map_err(|_| self.malformed("the ground table is full"))?;
+                    }
+                    Frame::OutRef => {
+                        resolved = self.subst.ground.intern(PNode::OutRef(resolved)).map_err(|_| self.malformed("the ground table is full"))?;
                     }
                     Frame::Ptr(m) => {
                         resolved = self.subst.ground.intern(PNode::Ptr(m, resolved)).map_err(|_| self.malformed("the ground table is full"))?;
@@ -510,7 +520,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             self.assume_scalar_valid(data, sa);
             self.assume_scalar_valid(meta, sb);
         }
-        if let PNode::Ref(_, pointee) = self.node(ty)? {
+        if let PNode::Ref(_, pointee) | PNode::OutRef(pointee) = self.node(ty)? {
             match self.node(pointee)? {
                 PNode::Slice(elem) => {
                     let elem_lay = self.layout(elem)?;
@@ -647,7 +657,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 }
                 Proj::Deref => {
                     let (is_ref, pointee) = match self.node(g)? {
-                        PNode::Ref(_, t) => (true, t),
+                        PNode::Ref(_, t) | PNode::OutRef(t) => (true, t),
                         PNode::Ptr(_, t) => (false, t),
                         _ => return Err(self.unsupported("a dereference of a type that is not a reference or raw pointer (a `Box`)")),
                     };
@@ -1582,7 +1592,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             }
             BinOp::Offset => {
                 let pointee = match self.node(ga)? {
-                    PNode::Ptr(_, t) | PNode::Ref(_, t) => t,
+                    PNode::Ptr(_, t) | PNode::Ref(_, t) | PNode::OutRef(t) => t,
                     _ => return Err(self.malformed("an offset of a value that is not a pointer")),
                 };
                 let lay = self.layout(pointee)?;
@@ -1855,7 +1865,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             return Ok(a);
         }
         let pointee_of = |cx: &Self, ty: PTy| match cx.node(ty)? {
-            PNode::Ref(_, t) | PNode::Ptr(_, t) => Ok(t),
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) => Ok(t),
             _ => Err(cx.unsupported("an unsizing of a value that is not a reference or raw pointer")),
         };
         let mut f = pointee_of(self, from_ty)?;

@@ -78,6 +78,7 @@ members = [
     "../crates/syntax",
     "../crates/syntax-tree",
     "../site/explore/wasm",
+    "../site/v0.2/shaders",
     "../site/renderer/core",
     "../site/renderer/snapshot",
     "../site/renderer/wasm",

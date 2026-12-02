@@ -32,10 +32,18 @@ pub fn builtin_type(name: &str) -> Option<Def> {
 /// (`1..=19`), so the two kinds of key never meet. Byte 9 is the width; the rest are zero.
 const ARBITRARY_INT: u8 = 0x80;
 
+/// Byte 8 of a quantized small-float key (`bf16`, `f8e4m3`, `f8e5m2`): disjoint from both the
+/// standard builtins (`1..=19`) and `ARBITRARY_INT` (`0x80 | 0x81`). Byte 9 is the format index.
+const SMALL_FLOAT: u8 = 0x82;
+
+/// Opt-in quantized small floats (`f16` is already a standard builtin in [`BUILTIN_TYPES`]).
+pub const SMALL_FLOAT_TYPES: [&str; 3] = ["bf16", "f8e4m3", "f8e5m2"];
+
 /// The definition `name` is as a builtin type in a crate whose root says
 /// `#![blaze::arbitrary_ints]` or not (`arbitrary_ints`): a named builtin, or with the
-/// attribute an integer of any width, `u1`..`u127` and `i1`..`i127` but the named widths
-/// (docs/plan/design/arbitrary-ints.md). A crate without it may name its own `u24`.
+/// attribute an integer of any width (`u1`..`u127` and `i1`..`i127` except the standard widths,
+/// docs/plan/design/arbitrary-ints.md) or a quantized small float (`bf16`, `f8e4m3`, `f8e5m2`).
+/// A crate without the opt-in is unchanged and may define its own `u24` or `bf16`.
 pub fn builtin_type_in(name: &str, arbitrary_ints: bool) -> Option<Def> {
     if let Some(def) = builtin_type(name) {
         return Some(def);
@@ -43,11 +51,18 @@ pub fn builtin_type_in(name: &str, arbitrary_ints: bool) -> Option<Def> {
     if !arbitrary_ints {
         return None;
     }
-    let (signed, bits) = arbitrary_int(name)?;
+    if let Some((signed, bits)) = arbitrary_int(name) {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&PREFIX);
+        bytes[8] = ARBITRARY_INT | u8::from(signed);
+        bytes[9] = bits;
+        return Some(Def { key: ItemKey(ContentId(bytes)), kind: DefKind::Other });
+    }
+    let sf_idx = SMALL_FLOAT_TYPES.binary_search(&name).ok()?;
     let mut bytes = [0u8; 32];
     bytes[..8].copy_from_slice(&PREFIX);
-    bytes[8] = ARBITRARY_INT | u8::from(signed);
-    bytes[9] = bits;
+    bytes[8] = SMALL_FLOAT;
+    bytes[9] = u8::try_from(sf_idx).ok()? + 1;
     Some(Def { key: ItemKey(ContentId(bytes)), kind: DefKind::Other })
 }
 
@@ -81,6 +96,8 @@ pub enum Builtin {
     Named(&'static str),
     /// `u<bits>` or `i<bits>` under `#![blaze::arbitrary_ints]`.
     Int { signed: bool, bits: u8 },
+    /// Quantized small float (`bf16`, `f8e4m3`, `f8e5m2`) under `#![blaze::arbitrary_ints]`.
+    SmallFloat(&'static str),
 }
 
 /// The builtin type `key` is the key of ([`builtin_type_in`]'s), or `None`.
@@ -92,6 +109,9 @@ pub fn builtin_of(key: ItemKey) -> Option<Builtin> {
     match b[8] {
         0 => None,
         at if at & !1 == ARBITRARY_INT => arbitrary_width(b[9]).then_some(Builtin::Int { signed: at & 1 == 1, bits: b[9] }),
+        SMALL_FLOAT if b[9] >= 1 => {
+            SMALL_FLOAT_TYPES.get(usize::from(b[9] - 1)).map(|&name| Builtin::SmallFloat(name))
+        }
         at if b[9] == 0 => BUILTIN_TYPES.get(usize::from(at - 1)).map(|&name| Builtin::Named(name)),
         _ => None,
     }
@@ -177,6 +197,65 @@ mod tests {
                 assert_eq!(u24.and_then(builtin_of), Some(Builtin::Int { signed: false, bits: 24 }));
             } else {
                 assert_eq!((i80, u24), (None, None));
+            }
+        }
+    }
+
+    /// PL-6 Rule 4 check: `bf16`, `f8e4m3`, `f8e5m2` (and `u1`/`u4`/`i4`/`u12`/`u24`) resolve
+    /// cleanly in `Namespace::Types` under opt-in, shadowable by local type items, and NEVER
+    /// collide with value-namespace bindings named `u4`, `f16`, `bf16`, `f8e4m3`, `f8e5m2`.
+    #[test]
+    fn quantized_small_floats_and_subbyte_ints_respect_namespaces_and_shadowing() {
+        for name in ["bf16", "f8e4m3", "f8e5m2"] {
+            let def = builtin_type_in(name, true);
+            assert!(def.is_some(), "{name} must resolve when opted in");
+            assert_eq!(def.and_then(|d| builtin_of(d.key)), Some(Builtin::SmallFloat(name)));
+            assert_eq!(builtin_type_in(name, false), None, "{name} must not leak without opt-in");
+        }
+        assert_eq!(builtin_type_in("f16", false).and_then(|d| builtin_of(d.key)), Some(Builtin::Named("f16")));
+
+        for arbitrary_ints in [true, false] {
+            let mut w = World::new();
+            let root = w.root(2, Edition::E2021);
+            w.cr(root).head.arbitrary_ints = arbitrary_ints;
+            // Local value items named `u4`, `f16`, `bf16` must ALWAYS resolve to the local value!
+            let val_u4 = w.item(root, "u4", Namespace::Values, DefKind::Other, V::Pub);
+            let val_f16 = w.item(root, "f16", Namespace::Values, DefKind::Other, V::Pub);
+            let val_bf16 = w.item(root, "bf16", Namespace::Values, DefKind::Other, V::Pub);
+            // Local type item shadowing `bf16` in root must shadow the builtin in root.
+            let local_bf16_ty = w.item(root, "bf16", Namespace::Types, DefKind::Other, V::Priv);
+            w.use_as(root, "bf16", "my_bf16", V::Priv);
+
+            let sub = w.module(root, "sub", V::Pub);
+            w.use_(sub, "u4", V::Pub);
+            w.use_(sub, "i4", V::Pub);
+            w.use_(sub, "bf16", V::Pub);
+            w.use_(sub, "f8e4m3", V::Pub);
+            w.use_(sub, "f8e5m2", V::Pub);
+
+            let s = match solve(&w, None) {
+                Ok(s) => s,
+                Err(e) => panic!("the driver failed: {e}"),
+            };
+            assert_eq!(s.def(root, Namespace::Values, "u4"), Some(val_u4));
+            assert_eq!(s.def(root, Namespace::Values, "f16"), Some(val_f16));
+            assert_eq!(s.def(root, Namespace::Values, "bf16"), Some(val_bf16));
+            assert_eq!(s.def(root, Namespace::Types, "my_bf16"), Some(local_bf16_ty));
+
+            let u4_ty = s.def(sub, Namespace::Types, "u4");
+            let i4_ty = s.def(sub, Namespace::Types, "i4");
+            let bf16_ty = s.def(sub, Namespace::Types, "bf16");
+            let f8e4m3_ty = s.def(sub, Namespace::Types, "f8e4m3");
+            let f8e5m2_ty = s.def(sub, Namespace::Types, "f8e5m2");
+            if arbitrary_ints {
+                assert!(s.errors(sub).is_empty(), "{:?}", s.errors(sub));
+                assert_eq!(u4_ty.and_then(builtin_of), Some(Builtin::Int { signed: false, bits: 4 }));
+                assert_eq!(i4_ty.and_then(builtin_of), Some(Builtin::Int { signed: true, bits: 4 }));
+                assert_eq!(bf16_ty.and_then(builtin_of), Some(Builtin::SmallFloat("bf16")));
+                assert_eq!(f8e4m3_ty.and_then(builtin_of), Some(Builtin::SmallFloat("f8e4m3")));
+                assert_eq!(f8e5m2_ty.and_then(builtin_of), Some(Builtin::SmallFloat("f8e5m2")));
+            } else {
+                assert_eq!((u4_ty, i4_ty, bf16_ty, f8e4m3_ty, f8e5m2_ty), (None, None, None, None, None));
             }
         }
     }

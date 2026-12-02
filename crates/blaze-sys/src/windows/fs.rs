@@ -213,6 +213,16 @@ pub const MOVEFILE_REPLACE_EXISTING: MOVE_FILE_FLAGS = 1u32;
 /// replaces windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH
 pub const MOVEFILE_WRITE_THROUGH: MOVE_FILE_FLAGS = 8u32;
 
+/// `LOCK_FILE_FLAGS` (fileapi.h): `LockFileEx`'s flags.
+/// replaces windows_sys::Win32::Storage::FileSystem::LOCK_FILE_FLAGS
+pub type LOCK_FILE_FLAGS = u32;
+/// `LOCKFILE_FAIL_IMMEDIATELY` (minwinbase.h): return `ERROR_LOCK_VIOLATION` instead of waiting.
+/// replaces windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY
+pub const LOCKFILE_FAIL_IMMEDIATELY: LOCK_FILE_FLAGS = 1u32;
+/// `LOCKFILE_EXCLUSIVE_LOCK` (minwinbase.h): exclusive write lock (otherwise shared read lock).
+/// replaces windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK
+pub const LOCKFILE_EXCLUSIVE_LOCK: LOCK_FILE_FLAGS = 2u32;
+
 // ---- Structures ------------------------------------------------------------------------------
 
 /// `FILETIME` zero, for the `Default`s below (not every `FILETIME` declaration derives one).
@@ -620,6 +630,37 @@ unsafe extern "system" {
         lpnumberofbyteswritten: *mut u32,
         lpoverlapped: *mut OVERLAPPED,
     ) -> Bool;
+
+    /// `FlushFileBuffers` (fileapi.h): flushes buffered writes to the backing storage.
+    /// replaces windows_sys::Win32::Storage::FileSystem::FlushFileBuffers
+    pub fn FlushFileBuffers(hfile: Handle) -> Bool;
+
+    /// `LockFileEx` (fileapi.h): locks a byte range of an open file.
+    /// replaces windows_sys::Win32::Storage::FileSystem::LockFileEx
+    pub fn LockFileEx(
+        hfile: Handle,
+        dwflags: LOCK_FILE_FLAGS,
+        dwreserved: u32,
+        nnumberofbytestolocklow: u32,
+        nnumberofbytestolockhigh: u32,
+        lpoverlapped: *mut OVERLAPPED,
+    ) -> Bool;
+
+    /// `UnlockFileEx` (fileapi.h): releases a byte-range lock acquired with `LockFileEx`.
+    /// replaces windows_sys::Win32::Storage::FileSystem::UnlockFileEx
+    pub fn UnlockFileEx(
+        hfile: Handle,
+        dwreserved: u32,
+        nnumberofbytestounlocklow: u32,
+        nnumberofbytestounlockhigh: u32,
+        lpoverlapped: *mut OVERLAPPED,
+    ) -> Bool;
+
+    /// `GetTempPathW` (fileapi.h): writes the directory designated for temporary files into
+    /// `lpbuffer` (`u16` code units). Returns the length written (excluding NUL), or the required
+    /// buffer size (including NUL) if `nbufferlength` is too small, or `0` on failure.
+    /// replaces windows_sys::Win32::Storage::FileSystem::GetTempPathW
+    pub fn GetTempPathW(nbufferlength: u32, lpbuffer: PWSTR) -> u32;
 }
 
 // ---- Typed wrappers --------------------------------------------------------------------------
@@ -757,4 +798,113 @@ pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Resul
         )
     }
     .ok()
+}
+
+/// `MoveFileExW`: atomically replaces `to` with `from` (`MOVEFILE_REPLACE_EXISTING`, optionally
+/// with `MOVEFILE_WRITE_THROUGH`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn move_file_replace(from: WideCStr<'_>, to: WideCStr<'_>, write_through: bool) -> Result<(), WinError> {
+    let flags = if write_through {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
+    };
+    // SAFETY: both `from` and `to` are NUL-terminated UTF-16 slices (`WideCStr`).
+    unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) }.ok()
+}
+
+/// `DeleteFileW`: unlinks the file at `path`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn delete_file(path: WideCStr<'_>) -> Result<(), WinError> {
+    // SAFETY: `path` is NUL-terminated within its slice (`WideCStr`).
+    unsafe { DeleteFileW(path.as_ptr()) }.ok()
+}
+
+/// `FlushFileBuffers`: flushes buffered writes on `file` to backing storage.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn flush_file_buffers(file: Handle) -> Result<(), WinError> {
+    // SAFETY: `FlushFileBuffers` takes a handle and reads no caller memory.
+    unsafe { FlushFileBuffers(file) }.ok()
+}
+
+/// `LockFileEx`: acquires a shared or exclusive byte-range lock on `file` at `[offset, offset + len)`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn lock_file_range(
+    file: Handle,
+    offset: u64,
+    len: u64,
+    exclusive: bool,
+    nonblocking: bool,
+) -> Result<(), WinError> {
+    let mut flags: LOCK_FILE_FLAGS = 0;
+    if exclusive {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    if nonblocking {
+        flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    }
+    let mut ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = offset as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    // SAFETY: `ov` is a live `OVERLAPPED` whose offset fields specify the range start; synchronous
+    // handles do not retain `ov` after `LockFileEx` returns.
+    unsafe { LockFileEx(file, flags, 0, len as u32, (len >> 32) as u32, &raw mut ov) }.ok()
+}
+
+/// `UnlockFileEx`: releases a byte-range lock on `file` at `[offset, offset + len)`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn unlock_file_range(file: Handle, offset: u64, len: u64) -> Result<(), WinError> {
+    let mut ov = OVERLAPPED::default();
+    ov.Anonymous.Anonymous.Offset = offset as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    // SAFETY: `ov` is a live `OVERLAPPED` whose offset fields specify the unlocked range start.
+    unsafe { UnlockFileEx(file, 0, len as u32, (len >> 32) as u32, &raw mut ov) }.ok()
+}
+
+/// Synchronous `ReadFile` into `dst` (at most `u32::MAX` bytes per call).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
+    let want = dst.len().min(u32::MAX as usize) as u32;
+    let mut got = 0u32;
+    // SAFETY: `dst` has at least `want` writable bytes and `got` is a live `u32`; null overlapped
+    // is valid for synchronous file handles.
+    unsafe { ReadFile(file, dst.as_mut_ptr(), want, &raw mut got, core::ptr::null_mut()) }.ok()?;
+    Ok(got as usize)
+}
+
+/// Synchronous `WriteFile` from `src` (at most `u32::MAX` bytes per call).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
+    let want = src.len().min(u32::MAX as usize) as u32;
+    let mut wrote = 0u32;
+    // SAFETY: `src` has at least `want` readable bytes and `wrote` is a live `u32`; null overlapped
+    // is valid for synchronous file handles.
+    unsafe { WriteFile(file, src.as_ptr(), want, &raw mut wrote, core::ptr::null_mut()) }.ok()?;
+    Ok(wrote as usize)
+}
+
+/// `GetTempPathW`: writes the system temporary directory path into `buf` (UTF-16 code units,
+/// NUL-terminated) and returns the count of code units excluding the trailing NUL.
+///
+/// Returns `Err(WinError(ERROR_INSUFFICIENT_BUFFER))` if `buf` is too small.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_temp_path(buf: &mut [u16]) -> Result<usize, WinError> {
+    let cap = buf.len().min(u32::MAX as usize) as u32;
+    // SAFETY: `buf` holds `cap` writable `u16` units.
+    let len = unsafe { GetTempPathW(cap, buf.as_mut_ptr()) };
+    if len == 0 {
+        return Err(WinError::last());
+    }
+    if len >= cap {
+        return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
+    }
+    Ok(len as usize)
 }

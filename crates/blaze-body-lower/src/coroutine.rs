@@ -150,7 +150,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                             let ct = self.find_ty(PNode::Coroutine { owner: self.body.owner, ordinal, args }, at)?;
                             vals.push(ct);
                         }
-                        PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::ConstValue { ty: inner, .. } => {
+                        PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::ConstValue { ty: inner, .. } => {
                             work.push(Step::Rebuild { orig: t, node, list_len: 0 });
                             work.push(Step::Visit(inner));
                         }
@@ -232,6 +232,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                         PNode::Ref(m, old) => {
                             let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
                             if inner == old { orig } else { self.find_ty(PNode::Ref(m, inner), at)? }
+                        }
+                        PNode::OutRef(old) => {
+                            let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
+                            if inner == old { orig } else { self.find_ty(PNode::OutRef(inner), at)? }
                         }
                         PNode::Ptr(m, old) => {
                             let inner = vals.pop().ok_or_else(|| self.error_at(Construct::Malformed, at))?;
@@ -416,11 +420,11 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             let place = match ef.how {
                 CaptureKind::ByValue => {
                     let drops = self.needs_drop(vt_raw, at)?;
-                    self.sched.push(Entry { local, place: arg_place, drops, storage: false, cleanup: None });
+                    self.sched.push(Entry { local, place: arg_place, drops, unwind_only: false, storage: false, cleanup: None });
                     arg_place
                 }
                 CaptureKind::ByRef | CaptureKind::ByMutRef => {
-                    self.sched.push(Entry { local, place: arg_place, drops: false, storage: false, cleanup: None });
+                    self.sched.push(Entry { local, place: arg_place, drops: false, unwind_only: false, storage: false, cleanup: None });
                     self.b.project(arg_place, Proj::Deref)
                 }
             };
@@ -476,7 +480,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         // `fut` is initialized upon reaching `head`: schedule it as the innermost live temporary
         // so both `poll`'s unwind path and `cancel` drop `fut` first.
         let fut_mark = self.sched.len();
-        self.sched.push(Entry { local: fut_local, place: fut_place, drops: fut_drops, storage: true, cleanup: None });
+        self.sched.push(Entry { local: fut_local, place: fut_place, drops: fut_drops, unwind_only: false, storage: true, cleanup: None });
 
         // Steps 2 & 3: pin `fut` (`&mut fut` wrapped in `Pin`) and call `Future::poll`.
         self.b.start(head);

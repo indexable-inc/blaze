@@ -108,6 +108,7 @@ pub(crate) fn normalize_ground(
                 }
                 PNode::Pat(t, l) => PNode::Pat(m(t)?, l),
                 PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
+                PNode::OutRef(t) => PNode::OutRef(m(t)?),
                 PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
                 PNode::Slice(t) => PNode::Slice(m(t)?),
                 PNode::Array(t, len) => PNode::Array(m(t)?, m(len)?),

@@ -22,11 +22,11 @@ pub(crate) const DEFAULT_KEEP_RECENT: usize = 5;
 pub(crate) const SNAPSHOT_HASH_HEX_LEN: usize = 16;
 
 /// Binary file names stored inside each immutable snapshot directory.
-pub(crate) const BLAZE_BIN: &str = "blaze";
+pub(crate) const BLAZE_BIN: &str = blaze_paths::BLAZE_BIN;
 #[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-pub(crate) const LAUNCHER_BIN: &str = "blaze-launcher";
+pub(crate) const LAUNCHER_BIN: &str = blaze_paths::LAUNCHER_BIN;
 #[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-pub(crate) const FACT_SHIM_BIN: &str = "blaze-fact-shim";
+pub(crate) const FACT_SHIM_BIN: &str = blaze_paths::FACT_SHIM_BIN;
 
 /// Upper bound on directory entries inspected inside `~/.blaze/bins/` (Rule 18).
 const MAX_SNAPSHOTS_SCAN: usize = 4096;

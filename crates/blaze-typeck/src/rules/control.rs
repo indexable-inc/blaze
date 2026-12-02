@@ -229,8 +229,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let site = self.new_coerce_many(output)?;
         self.ret_sites.push(site);
         self.async_sites.push(self.body.coroutine.is_some() && !async_root);
+        let bool_ = self.common.bool_;
+        let ensures = self.body.ensures;
+        for &ens in ensures.iter().rev() {
+            self.push_expr(ens, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
+        }
+        if let Some(ret_pat) = self.body.ensures_ret {
+            self.push_pat(ret_pat, output, 0)?;
+        }
         let root = self.body.root;
         self.push_expr(root, Expectation::HasType(output), Then::CoerceMany(site))?;
+        let requires = self.body.requires;
+        for &req in requires.iter().rev() {
+            self.push_expr(req, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
+        }
         let params = self.body.params;
         for (i, &p) in params.iter().enumerate().rev() {
             let t = match inputs.get(i) {

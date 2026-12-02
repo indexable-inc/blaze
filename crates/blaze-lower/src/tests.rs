@@ -1741,3 +1741,29 @@ fn for_indices_preserves_pat_and_col_root_in_loop_source() {
     assert!(!has_for_indices, "regular for-range loop must remain LoopSource::ForLoop");
     let _ = loop_e;
 }
+
+#[test]
+fn out_ref_and_requires_ensures_lower_end_to_end() {
+    let init_sig = signature("fn init<'a>(dst: &out u64, buf: &'a out [u8]) {}");
+    let init_sig_dump = dump_of(&init_sig);
+    assert!(init_sig.view().diags.is_empty(), "init sig diags:\n{init_sig_dump}");
+    assert!(init_sig_dump.contains("&out "), "expected `&out ` in signature dump:\n{init_sig_dump}");
+
+    let caller = body("fn caller() { let x: u64; init(&out x); }");
+    let caller_dump = dump_of(&caller);
+    assert!(caller.view().diags.is_empty(), "caller diags:\n{caller_dump}");
+    assert!(caller_dump.contains("(ref-out "), "expected `(ref-out ` expr in caller dump:\n{caller_dump}");
+
+    let get_body = body("fn get(xs: &[u64], i: usize) -> u64 requires(i < xs.len()) { xs[i] }");
+    let get_v = get_body.view();
+    assert!(get_v.diags.is_empty(), "get diags:\n{}", dump_of(&get_body));
+    assert_eq!(get_v.requires().expect("requires").len(), 1, "expected 1 requires clause");
+    assert!(get_v.ensures().expect("ensures").is_empty());
+
+    let inc_body = body("fn inc(x: u64) -> (r: u64) requires(x < 100) ensures(r > x) { x + 1 }");
+    let inc_v = inc_body.view();
+    assert!(inc_v.diags.is_empty(), "inc diags:\n{}", dump_of(&inc_body));
+    assert_eq!(inc_v.requires().expect("requires").len(), 1, "expected 1 requires clause");
+    assert_eq!(inc_v.ensures().expect("ensures").len(), 1, "expected 1 ensures clause");
+    assert!(inc_v.ensures_ret().is_some(), "expected named return binding `r` for ensures");
+}

@@ -3323,6 +3323,24 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
                             && argc == 3
                             && !vfp
                             && vsize == 2)
+                        || ((name == b"blaze.neon.fcvtl.4h"
+                            || name == b"blaze.neon.fcvtl2.8h"
+                            || name == b"blaze.neon.bf16.widen.lo"
+                            || name == b"blaze.neon.bf16.widen.hi")
+                            && argc == 1
+                            && vfp
+                            && vsize == 2)
+                        || ((name == b"blaze.neon.fcvtn.4s" || name == b"blaze.neon.bfcvtn.4s")
+                            && argc == 1
+                            && !vfp
+                            && vsize == 1)
+                        || ((name == b"blaze.neon.unpack.i4.lo"
+                            || name == b"blaze.neon.unpack.i4.hi"
+                            || name == b"blaze.neon.unpack.u4.lo"
+                            || name == b"blaze.neon.unpack.u4.hi")
+                            && argc == 1
+                            && !vfp
+                            && vsize == 0)
                 }
                 _ => false,
             };
@@ -3532,6 +3550,18 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
                     || (name == b"blaze.neon.tbl64" && argc == 5 && is_vec128_ty(ty).is_some())
                     || ((name == b"blaze.neon.sdot" || name == b"blaze.neon.udot")
                         && argc == 3
+                        && is_vec128_ty(ty).is_some())
+                    || ((name == b"blaze.neon.fcvtl.4h"
+                        || name == b"blaze.neon.fcvtl2.8h"
+                        || name == b"blaze.neon.fcvtn.4s"
+                        || name == b"blaze.neon.bfcvtn.4s"
+                        || name == b"blaze.neon.bf16.widen.lo"
+                        || name == b"blaze.neon.bf16.widen.hi"
+                        || name == b"blaze.neon.unpack.i4.lo"
+                        || name == b"blaze.neon.unpack.i4.hi"
+                        || name == b"blaze.neon.unpack.u4.lo"
+                        || name == b"blaze.neon.unpack.u4.hi")
+                        && argc == 1
                         && is_vec128_ty(ty).is_some());
                 if !ok {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported target_intrinsic" });
@@ -12683,6 +12713,38 @@ fn emit_vec_i128_reduce_op<'a>(
                             let va = load_vec(&mut words, at_u32(view.extra, at + 3), V29);
                             let vb = load_vec(&mut words, at_u32(view.extra, at + 4), V30);
                             emit_vec_acc3(&mut words, vd, va, vb, vc, super::sme2::udot_4s);
+                        } else if name == b"blaze.neon.fcvtl.4h" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::fcvtl_4s_4h(vd, vn));
+                        } else if name == b"blaze.neon.fcvtl2.8h" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::fcvtl2_4s_8h(vd, vn));
+                        } else if name == b"blaze.neon.fcvtn.4s" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::fcvtn_4h_4s(vd, vn));
+                        } else if name == b"blaze.neon.bfcvtn.4s" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::bfcvtn_4h_4s(vd, vn));
+                        } else if name == b"blaze.neon.bf16.widen.lo" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::shll_4s_4h_16(vd, vn));
+                        } else if name == b"blaze.neon.bf16.widen.hi" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::shll2_4s_8h_16(vd, vn));
+                        } else if name == b"blaze.neon.unpack.i4.lo" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(enc::shl_imm_v(0, vd, vn, 4));
+                            words.push(enc::sshr_imm_v(0, vd, vd, 4));
+                        } else if name == b"blaze.neon.unpack.i4.hi" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(enc::sshr_imm_v(0, vd, vn, 4));
+                        } else if name == b"blaze.neon.unpack.u4.lo" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(super::sme2::movi_16b_imm(V30, 0x0f));
+                            words.push(enc::and_v(true, vd, vn, V30));
+                        } else if name == b"blaze.neon.unpack.u4.hi" {
+                            let vn = load_vec(&mut words, at_u32(view.extra, at + 2), V29);
+                            words.push(enc::ushr_imm_v(0, vd, vn, 4));
                         }
                         if let Some(s) = sp {
                             emit_st_spill_vec(&mut words, vd, spill_base, s);
@@ -27767,6 +27829,168 @@ mod tests {
             assert_eq!(f(100, 10, 0), 1, "case 0 switch arm");
             // Small path (`flag = 10 < 64`) -> `entry -> join` cold stub (`px = 1010, py = 1005 != 0`) -> `1011`.
             assert_eq!(f(10, 10, 5), 1011, "cold stub path");
+        }
+    }
+
+    #[test]
+    fn pl6_quantized_neon_fcvtl_bfcvtn_shll_and_i4_u4_soa_unpack_codegen_and_hardware_exec() {
+        use blaze_lir::quant::{
+            bf16_to_f32_bits, emit_neon_bf16_to_f32_hi, emit_neon_bf16_to_f32_lo,
+            emit_neon_f16_to_f32_hi, emit_neon_f16_to_f32_lo, emit_neon_f32_to_bf16,
+            emit_neon_f32_to_f16, emit_neon_unpack_i4_hi, emit_neon_unpack_i4_lo,
+            emit_neon_unpack_u4_hi, emit_neon_unpack_u4_lo, f16_to_f32_bits, f32_to_bf16_bits,
+            f32_to_f16_bits,
+        };
+
+        let alloc = test_alloc();
+        let build_unary_vec = |in_ty: Ty,
+                               out_ty: Ty,
+                               emit_op: fn(&mut Builder<Alloc<'static>, Full>, blaze_lir::Value) -> Option<blaze_lir::Value>|
+         -> Emitted<'static> {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                &[],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let inp = b.param(Ty::PTR);
+            let outp = b.param(Ty::PTR);
+            let v = b.load(in_ty, Flags::NONE, inp, 0, MemAttrs::aligned(1));
+            let r = emit_op(&mut b, v).expect("emit neon quantized intrinsic");
+            let _ = out_ty;
+            b.store(Flags::NONE, r, outp, 0, MemAttrs::aligned(1));
+            b.ret(&[]);
+            let func = b.finish_checked().expect("quantized neon LIR builds");
+            emit_sota_a64(func.view(), &NoNames, CallMode::DirectBl, Machine::LSE, true, alloc)
+                .expect("quantized neon emits")
+        };
+
+        let v8h = Ty::vector(Scalar::I16, 8).expect("v8i16");
+        let v4f = Ty::vector(Scalar::F32, 4).expect("v4f32");
+        let v16b = Ty::vector(Scalar::I8, 16).expect("v16i8");
+
+        let e_fcvtl = build_unary_vec(v8h, v4f, emit_neon_f16_to_f32_lo);
+        let e_fcvtl2 = build_unary_vec(v8h, v4f, emit_neon_f16_to_f32_hi);
+        let e_fcvtn = build_unary_vec(v4f, v8h, emit_neon_f32_to_f16);
+        let e_bfcvtn = build_unary_vec(v4f, v8h, emit_neon_f32_to_bf16);
+        let e_bf_lo = build_unary_vec(v8h, v4f, emit_neon_bf16_to_f32_lo);
+        let e_bf_hi = build_unary_vec(v8h, v4f, emit_neon_bf16_to_f32_hi);
+        let e_i4_lo = build_unary_vec(v16b, v16b, emit_neon_unpack_i4_lo);
+        let e_i4_hi = build_unary_vec(v16b, v16b, emit_neon_unpack_i4_hi);
+        let e_u4_lo = build_unary_vec(v16b, v16b, emit_neon_unpack_u4_lo);
+        let e_u4_hi = build_unary_vec(v16b, v16b, emit_neon_unpack_u4_hi);
+
+        // Verify exact ARM64 NEON opcodes were emitted!
+        let has_op = |em: &Emitted<'static>, mask: u32, pat: u32| -> bool {
+            decode_words(&em.code, alloc).iter().any(|&w| (w & mask) == pat)
+        };
+        assert!(has_op(&e_fcvtl, 0xffff_fc00, 0x0e21_7800), "must emit NEON fcvtl.4s");
+        assert!(has_op(&e_fcvtl2, 0xffff_fc00, 0x4e21_7800), "must emit NEON fcvtl2.4s");
+        assert!(has_op(&e_fcvtn, 0xffff_fc00, 0x0e21_6800), "must emit NEON fcvtn.4h");
+        assert!(has_op(&e_bfcvtn, 0xffff_fc00, 0x0ea1_6800), "must emit NEON bfcvtn.4h");
+        assert!(has_op(&e_bf_lo, 0xffff_fc00, 0x2e61_3800), "must emit NEON shll.4s #16");
+        assert!(has_op(&e_bf_hi, 0xffff_fc00, 0x6e61_3800), "must emit NEON shll2.4s #16");
+        assert!(
+            has_op(&e_i4_lo, 0xffff_fc00, 0x4f0c_5400) && has_op(&e_i4_lo, 0xffff_fc00, 0x4f0c_0400),
+            "must emit NEON shl.16b #4 + sshr.16b #4 for i4 lo unpack"
+        );
+        assert!(has_op(&e_i4_hi, 0xffff_fc00, 0x4f0c_0400), "must emit NEON sshr.16b #4 for i4 hi unpack");
+        assert!(
+            has_op(&e_u4_lo, 0xffff_ffe0, 0x4f00_e5e0) && has_op(&e_u4_lo, 0xffe0_fc00, 0x4e20_1c00),
+            "must emit NEON movi.16b #0x0f + and.16b for u4 lo unpack"
+        );
+        assert!(has_op(&e_u4_hi, 0xffff_fc00, 0x6f0c_0400), "must emit NEON ushr.16b #4 for u4 hi unpack");
+
+        // Execute all 10 JIT-emitted NEON kernels directly on Apple Silicon hardware!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            // 1. `f16` <-> `f32` via NEON `fcvtl` / `fcvtl2` / `fcvtn`
+            let f16_in: [u16; 8] = [0x3c00, 0xc000, 0x0400, 0x0001, 0x7bff, 0x3555, 0xbc00, 0x0000];
+            let mut f32_lo = [0u32; 4];
+            let mut f32_hi = [0u32; 4];
+            let ex_fcvtl = exec_leaf(e_fcvtl);
+            let ex_fcvtl2 = exec_leaf(e_fcvtl2);
+            // SAFETY: Valid AAPCS64 leaf function matching `(*const u8, *mut u8)`.
+            let fn_fcvtl: extern "C" fn(*const u16, *mut u32) = unsafe { ex_fcvtl.as_fn() };
+            let fn_fcvtl2: extern "C" fn(*const u16, *mut u32) = unsafe { ex_fcvtl2.as_fn() };
+            fn_fcvtl(f16_in.as_ptr(), f32_lo.as_mut_ptr());
+            fn_fcvtl2(f16_in.as_ptr(), f32_hi.as_mut_ptr());
+            for i in 0..4 {
+                assert_eq!(f32_lo[i], f16_to_f32_bits(f16_in[i]), "NEON fcvtl lane {i}");
+                assert_eq!(f32_hi[i], f16_to_f32_bits(f16_in[i + 4]), "NEON fcvtl2 lane {i}");
+            }
+
+            let mut f16_rt = [0u16; 8];
+            let ex_fcvtn = exec_leaf(e_fcvtn);
+            let fn_fcvtn: extern "C" fn(*const u32, *mut u16) = unsafe { ex_fcvtn.as_fn() };
+            fn_fcvtn(f32_lo.as_ptr(), f16_rt.as_mut_ptr());
+            for i in 0..4 {
+                assert_eq!(f16_rt[i], f32_to_f16_bits(f32_lo[i]), "NEON fcvtn lane {i}");
+            }
+
+            // 2. `bf16` <-> `f32` via NEON `shll`/`shll2` and `bfcvtn`
+            let bf16_in: [u16; 8] = [0x3f80, 0xc000, 0x4049, 0xbf80, 0x7f7f, 0x0080, 0x8000, 0x0000];
+            let mut bf_lo = [0u32; 4];
+            let mut bf_hi = [0u32; 4];
+            let ex_bf_lo = exec_leaf(e_bf_lo);
+            let ex_bf_hi = exec_leaf(e_bf_hi);
+            let fn_bf_lo: extern "C" fn(*const u16, *mut u32) = unsafe { ex_bf_lo.as_fn() };
+            let fn_bf_hi: extern "C" fn(*const u16, *mut u32) = unsafe { ex_bf_hi.as_fn() };
+            fn_bf_lo(bf16_in.as_ptr(), bf_lo.as_mut_ptr());
+            fn_bf_hi(bf16_in.as_ptr(), bf_hi.as_mut_ptr());
+            for i in 0..4 {
+                assert_eq!(bf_lo[i], bf16_to_f32_bits(bf16_in[i]), "NEON shll bf16 lane {i}");
+                assert_eq!(bf_hi[i], bf16_to_f32_bits(bf16_in[i + 4]), "NEON shll2 bf16 lane {i}");
+            }
+
+            let f32_src: [u32; 4] = [0x3f80_0000, 0x3f80_8000, 0x3f81_8000, 0xc049_0fdb];
+            let mut bf_out = [0u16; 8];
+            let ex_bfcvtn = exec_leaf(e_bfcvtn);
+            let fn_bfcvtn: extern "C" fn(*const u32, *mut u16) = unsafe { ex_bfcvtn.as_fn() };
+            fn_bfcvtn(f32_src.as_ptr(), bf_out.as_mut_ptr());
+            for i in 0..4 {
+                assert_eq!(bf_out[i], f32_to_bf16_bits(f32_src[i]), "NEON bfcvtn lane {i}");
+            }
+
+            // 3. Packed `Soa<QuantBlock>` `i4` & `u4` column unpack (32 quantized weights per 128-bit load!)
+            let mut packed_bytes = [0u8; 16];
+            for (k, slot) in packed_bytes.iter_mut().enumerate() {
+                let lo = (k as u8) & 0x0f;
+                let hi = (15u8 - (k as u8)) & 0x0f;
+                *slot = lo | (hi << 4);
+            }
+            let mut i4_lo_out = [0i8; 16];
+            let mut i4_hi_out = [0i8; 16];
+            let mut u4_lo_out = [0u8; 16];
+            let mut u4_hi_out = [0u8; 16];
+
+            let ex_i4_lo = exec_leaf(e_i4_lo);
+            let ex_i4_hi = exec_leaf(e_i4_hi);
+            let ex_u4_lo = exec_leaf(e_u4_lo);
+            let ex_u4_hi = exec_leaf(e_u4_hi);
+            let fn_i4_lo: extern "C" fn(*const u8, *mut i8) = unsafe { ex_i4_lo.as_fn() };
+            let fn_i4_hi: extern "C" fn(*const u8, *mut i8) = unsafe { ex_i4_hi.as_fn() };
+            let fn_u4_lo: extern "C" fn(*const u8, *mut u8) = unsafe { ex_u4_lo.as_fn() };
+            let fn_u4_hi: extern "C" fn(*const u8, *mut u8) = unsafe { ex_u4_hi.as_fn() };
+            fn_i4_lo(packed_bytes.as_ptr(), i4_lo_out.as_mut_ptr());
+            fn_i4_hi(packed_bytes.as_ptr(), i4_hi_out.as_mut_ptr());
+            fn_u4_lo(packed_bytes.as_ptr(), u4_lo_out.as_mut_ptr());
+            fn_u4_hi(packed_bytes.as_ptr(), u4_hi_out.as_mut_ptr());
+
+            for k in 0..16 {
+                let lo_nib = packed_bytes[k] & 0x0f;
+                let hi_nib = packed_bytes[k] >> 4;
+                let exp_i4_lo = ((lo_nib << 4) as i8) >> 4;
+                let exp_i4_hi = ((hi_nib << 4) as i8) >> 4;
+                assert_eq!(i4_lo_out[k], exp_i4_lo, "NEON i4 lo lane {k}");
+                assert_eq!(i4_hi_out[k], exp_i4_hi, "NEON i4 hi lane {k}");
+                assert_eq!(u4_lo_out[k], lo_nib, "NEON u4 lo lane {k}");
+                assert_eq!(u4_hi_out[k], hi_nib, "NEON u4 hi lane {k}");
+            }
         }
     }
 }

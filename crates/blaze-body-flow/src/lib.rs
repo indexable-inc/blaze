@@ -32,4 +32,4 @@ pub mod project;
 mod tests;
 
 pub use canon::canon;
-pub use project::{ProjectError, Projected, project};
+pub use project::{ProjectError, Projected, project, project_with_out_params};

@@ -230,6 +230,7 @@ fn borrow_kind(k: bd::BorrowKind) -> fl::BorrowKind {
         bd::BorrowKind::Mut => fl::BorrowKind::Mut,
         bd::BorrowKind::TwoPhase => fl::BorrowKind::TwoPhase,
         bd::BorrowKind::Shallow => fl::BorrowKind::Shallow,
+        bd::BorrowKind::Out => fl::BorrowKind::Out,
     }
 }
 
@@ -239,6 +240,16 @@ fn span(s: bd::Span) -> fl::Span {
 
 /// Projects `body` to its flow (the module doc gives each row's form).
 pub fn project<A: Allocator + Copy>(body: Verified<'_>, alloc: A) -> Result<Projected<A>, ProjectError> {
+    project_with_out_params(body, &[], alloc)
+}
+
+/// Projects `body` to its flow, marking any parameter in `out_params` as an `&out T` parameter
+/// whose dereferenced pointee `(*arg)` starts uninitialized at function entry.
+pub fn project_with_out_params<A: Allocator + Copy>(
+    body: Verified<'_>,
+    out_params: &[bd::Local],
+    alloc: A,
+) -> Result<Projected<A>, ProjectError> {
     let locals = body.locals();
     let args = body.args();
     for i in 1..=args {
@@ -248,6 +259,9 @@ pub fn project<A: Allocator + Copy>(body: Verified<'_>, alloc: A) -> Result<Proj
         }
     }
     let mut b = FlowBuilder::new_in(locals, args, alloc);
+    for &l in out_params {
+        b.mark_out_param(fl::Local(l.0));
+    }
     for o in 0..body.origins() {
         b.origin(body.placeholder(bd::Origin(o)));
     }

@@ -542,7 +542,7 @@ fn dispatch_pty<'a, 'w, W: World>(
             PNode::Char => {
                 return Ok(Ok(Some(LayoutByteMap::char_layout(alloc))));
             }
-            PNode::Ref(_, _) | PNode::FnPtr(_, _) => {
+            PNode::Ref(_, _) | PNode::OutRef(_) | PNode::FnPtr(_, _) => {
                 let map = match LayoutByteMap::reference_layout(
                     TARGET_PTR_SIZE,
                     blaze_ty::Ty::ERROR,

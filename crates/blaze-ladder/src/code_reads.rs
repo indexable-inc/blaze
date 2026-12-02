@@ -619,6 +619,10 @@ pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: All
                 out.node((8u8, m));
                 stack.push(p);
             }
+            PNode::OutRef(p) => {
+                out.node(27u8);
+                stack.push(p);
+            }
             PNode::Ptr(m, p) => {
                 out.node((9u8, m));
                 stack.push(p);

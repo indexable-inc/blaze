@@ -384,7 +384,7 @@ impl RegionTypes for Columns<'_> {
             | PNode::Alias { args: l, .. }
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l) => Kids::List(list(l)?),
-            PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => Kids::One(c),
+            PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => Kids::One(c),
             PNode::ExProj { args, term, .. } => Kids::ListThen(list(args)?, term),
             PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => return Err(Unknown { node: ty, why: Why::BodyType }),
             PNode::Infer => return Err(Unknown { node: ty, why: Why::Hole }),

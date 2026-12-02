@@ -1085,6 +1085,7 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                 if elems.is_empty() { Shape::Scalar } else { Shape::Other }
             }
             PNode::Ref(mutbl, pointee) => Shape::Ref { mutbl, pointee },
+            PNode::OutRef(pointee) => Shape::Ref { mutbl: Mutbl::Mut, pointee },
             PNode::Ptr(mutbl, pointee) => Shape::Ptr { mutbl, pointee },
             PNode::Array(elem, _) | PNode::Slice(elem) => Shape::Elem(elem),
             PNode::Adt(key, args) => {
@@ -1981,6 +1982,9 @@ bb1:
             loop_marks: &[],
             for_indices_loops: &[],
             mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
         }
     }
 

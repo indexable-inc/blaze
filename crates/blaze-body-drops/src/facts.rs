@@ -163,6 +163,11 @@ pub trait DropFacts {
     fn drop_with(&self, _drop: Stmt) -> DropWithPlan {
         DropWithPlan::Normal
     }
+    /// Whether `ty` is an `&out T` reference whose dereferenced pointee `(*arg)` starts
+    /// uninitialized at function entry (so its drop flag initializes to `false`, not `true`).
+    fn is_out_ref(&self, _ty: PTy) -> bool {
+        false
+    }
 }
 
 /// Summary of `blaze_flow::moves::inits` (`drop_kind`) for one `StmtKind::Drop` row when driving

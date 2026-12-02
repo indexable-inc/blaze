@@ -206,7 +206,9 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
         }
         if blaze_scope::is_builtin_type(def.key) {
             return match blaze_scope::builtin_of(def.key) {
-                Some(blaze_scope::Builtin::Named(n)) => Ok(Kind::Builtin(n)),
+                Some(blaze_scope::Builtin::Named(n)) | Some(blaze_scope::Builtin::SmallFloat(n)) => {
+                    Ok(Kind::Builtin(n))
+                }
                 Some(blaze_scope::Builtin::Int { signed, bits }) => Ok(Kind::WideInt { signed, bits }),
                 None => Err(ResolveError::NoText { key: def.key }),
             };

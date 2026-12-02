@@ -51,6 +51,28 @@ impl OutRefTy {
     pub const fn entry_state(self) -> InitState {
         InitState::Uninit
     }
+
+    /// Extracts an [`OutRefTy`] from an interned [`Ty`] if it is `TyKind::OutRef(_, inner)`.
+    ///
+    /// `&out [T]` becomes [`OutRefTy::Slice`]; any other `&out T` becomes [`OutRefTy::Single`].
+    pub fn from_ty(tys: &crate::Tys<'_>, ty: Ty) -> Option<Self> {
+        let crate::TyKind::OutRef(_, inner) = tys.ty_kind(ty) else {
+            return None;
+        };
+        match tys.ty_kind(inner) {
+            crate::TyKind::Slice(elem) => Some(OutRefTy::Slice(elem)),
+            _ => Some(OutRefTy::Single(inner)),
+        }
+    }
+
+    /// Interns this [`OutRefTy`] back into `tys` at lifetime `region`.
+    pub fn to_ty(self, tys: &mut crate::Tys<'_>, region: crate::Region) -> Ty {
+        let inner = match self {
+            OutRefTy::Single(t) => t,
+            OutRefTy::Slice(elem) => tys.slice(elem),
+        };
+        tys.out_ref(region, inner)
+    }
 }
 
 impl fmt::Display for OutRefTy {
@@ -290,6 +312,18 @@ pub const fn transition_write_full(state: InitState) -> Result<InitState, OutRef
     match state.normalize() {
         InitState::Uninit | InitState::MovedOut => Ok(InitState::Init),
         InitState::Init | InitState::PartialSlice { .. } => Err(OutRefError::DoubleInitWithoutDrop),
+    }
+}
+
+/// Checks a Rust-level assignment `*dst = val` into an `&out T` or `&out [T]` place.
+///
+/// - In `Uninit` or `MovedOut`: performs a raw initializing write (`-> Init`, no drop of garbage).
+/// - In `Init`: performs a drop-and-overwrite on the promoted `&mut T` view (`-> Init`).
+/// - In `PartialSlice`: refused with [`OutRefError::DoubleInitWithoutDrop`].
+pub const fn transition_assign(state: InitState) -> Result<InitState, OutRefError> {
+    match state.normalize() {
+        InitState::Uninit | InitState::MovedOut | InitState::Init => Ok(InitState::Init),
+        InitState::PartialSlice { .. } => Err(OutRefError::DoubleInitWithoutDrop),
     }
 }
 

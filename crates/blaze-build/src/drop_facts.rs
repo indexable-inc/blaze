@@ -112,6 +112,7 @@ pub fn needs_drop<'g, E>(
             | PNode::Str
             | PNode::Never
             | PNode::Ref(..)
+            | PNode::OutRef(_)
             | PNode::Ptr(..)
             | PNode::FnDef(..)
             | PNode::FnPtr(..) => {}

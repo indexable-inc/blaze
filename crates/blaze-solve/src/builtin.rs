@@ -541,6 +541,7 @@ fn is_known_rigid(k: TyKind) -> bool {
             | TyKind::Pat(..)
             | TyKind::RawPtr(..)
             | TyKind::Ref(..)
+            | TyKind::OutRef(..)
             | TyKind::FnDef(..)
             | TyKind::FnPtr(..)
             | TyKind::Dynamic(..)
@@ -920,6 +921,7 @@ fn step_sizedness<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, meta
         | TyKind::RawPtr(..)
         | TyKind::Char
         | TyKind::Ref(..)
+        | TyKind::OutRef(..)
         | TyKind::Array(..)
         | TyKind::Closure(..)
         | TyKind::Coroutine(..)
@@ -991,6 +993,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
         | TyKind::Slice(_)
         | TyKind::Foreign(_)
         | TyKind::Ref(_, _, Mutbl::Mut)
+        | TyKind::OutRef(..)
         | TyKind::Alias(..)
         | TyKind::Param(_)
         | TyKind::Placeholder(..) => return Ok(Step::No),

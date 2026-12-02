@@ -242,6 +242,7 @@ pub(crate) fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Record(s, l) => Shape::Record(s.0, l.len),
         PNode::Union(l) => Shape::Union(l.len),
         PNode::Ref(m, _) => Shape::Ref(m),
+        PNode::OutRef(_) => Shape::OutRef,
         PNode::Ptr(m, _) => Shape::Ptr(m),
         PNode::Array(..) => Shape::Array,
         PNode::Slice(_) => Shape::Slice,
@@ -442,6 +443,7 @@ enum Written {
 fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, t: lf::TypeId) -> Option<Written> {
     let shape = match v.ty(t).ok()? {
         lf::TypeRef::Ref { mutbl, .. } => Some(Shape::Ref(mutbl)),
+        lf::TypeRef::OutRef { .. } => Some(Shape::OutRef),
         lf::TypeRef::Ptr { mutbl, .. } => Some(Shape::Ptr(mutbl)),
         lf::TypeRef::Slice(_) => Some(Shape::Slice),
         lf::TypeRef::Array { .. } => Some(Shape::Array),
@@ -1092,7 +1094,7 @@ fn trait_local<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, keys
             }
         }
         Shape::Foreign(k) | Shape::Dynamic(Some(k)) => crate_of_checker(facts, keys, k).map_or(Local::Any, Local::In),
-        Shape::Ref(_) => Local::Any,
+        Shape::Ref(_) | Shape::OutRef => Local::Any,
         Shape::Bool
         | Shape::Char
         | Shape::Int(_)
@@ -1139,6 +1141,7 @@ fn inherent_local<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, k
         | Shape::Slice
         | Shape::Array
         | Shape::Ref(_)
+        | Shape::OutRef
         | Shape::Ptr(_)
         | Shape::FnPtr(_)
         | Shape::FnDef(_)
@@ -1261,7 +1264,7 @@ fn trait_crates(home: Option<usize>, shape: Shape, local_type: Local, parameters
         | Shape::Opaque(_)
         | Shape::Pat
         | Shape::Dynamic(None) => None,
-        Shape::Ref(_) => return wide,
+        Shape::Ref(_) | Shape::OutRef => return wide,
     };
     let by_self = Home::In(home, local);
     match parameters {

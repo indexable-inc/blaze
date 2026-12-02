@@ -1647,6 +1647,12 @@ impl Bb {
         StmtId(at)
     }
 
+    pub fn let_uninit(&mut self, pat: PatId, ty: Option<PTy>) -> StmtId {
+        let at = self.stmts.len() as u32;
+        self.stmts.push(Stmt::Let { pat, ty, init: None, else_: None });
+        StmtId(at)
+    }
+
     pub fn let_else(&mut self, pat: PatId, ty: Option<PTy>, init: ExprId, else_: ExprId) -> StmtId {
         let at = self.stmts.len() as u32;
         self.stmts.push(Stmt::Let { pat, ty, init: Some(init), else_: Some(else_) });
@@ -1737,6 +1743,9 @@ impl Bb {
             loop_marks: &self.loop_marks,
             for_indices_loops: &self.for_indices_loops,
             mut_method_bases: &self.mut_method_bases,
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
         }
     }
 

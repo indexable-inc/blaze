@@ -302,20 +302,20 @@ type.
 
 ## syscalls-in-blaze-sys (rule 87)
 
-`crates/blaze-sys` is the one home for all OS syscalls, Mach/libproc/sysctl/POSIX kernel FFI, and
-raw kernel struct layouts (`one-concept-one-home`; Linux via raw syscalls with no libc, macOS via
-`libSystem`; Windows is out of scope now, and this seam is where it would go). Every operation in
+`crates/blaze-sys` is the one home for all OS syscalls, Mach/libproc/sysctl/POSIX/Win32 kernel FFI,
+and raw kernel struct layouts (`one-concept-one-home`; Linux via raw syscalls with no libc, macOS
+via `libSystem`, Windows experimental v0.2 via `raw-dylib` Win32 exports). Every operation in
 `blaze-sys` is `#![no_std]`, zero-alloc, and typed per operation (`#[blaze::noalloc]`,
-`#[blaze::nopanic]`, returning `Result<T, Errno>`), never a raw passthrough or implicit retry. App,
-runtime, and driver crates MUST NOT declare inline `extern "C"`
-kernel/libc/libproc/sysctl/Mach/POSIX bindings or duplicate raw OS struct layouts (`#[repr(C)]`
-`kinfo_proc`, `proc_taskinfo`, `rusage`, `stat`, `kevent`, etc.); when a driver needs a syscall or
-kernel query that `blaze-sys` does not yet expose, add the typed operation to `crates/blaze-sys`
-first (`own-the-language`). On macOS, any new `libSystem` import must also be recorded with its
-reason in `tools/ratchets/blaze-sys-libsystem.txt` (checked by `scripts/src/bin/sys_imports.rs`;
-private symbols also follow `macos-private-apis`). Higher-level OS framework bindings that are not
-kernel syscalls (UI/GPU/AppKit/Metal/IOKit/CoreGraphics) stay in their thin macOS host driver crate
-rather than `blaze-sys`.
+`#[blaze::nopanic]`, returning `Result<T, Errno>` or `Result<T, WinError>`), never a raw passthrough
+or implicit retry. App, runtime, and driver crates MUST NOT declare inline `extern "C"`
+kernel/libc/libproc/sysctl/Mach/POSIX/Win32 bindings or duplicate raw OS struct layouts
+(`#[repr(C)]` `kinfo_proc`, `proc_taskinfo`, `rusage`, `stat`, `kevent`, etc.); when a driver needs
+a syscall or kernel query that `blaze-sys` does not yet expose, add the typed operation to
+`crates/blaze-sys` first (`own-the-language`). On macOS, any new `libSystem` import must also be
+recorded with its reason in `tools/ratchets/blaze-sys-libsystem.txt` (checked by
+`scripts/src/bin/sys_imports.rs`; private symbols also follow `macos-private-apis`). Higher-level OS
+framework bindings that are not kernel syscalls (UI/GPU/AppKit/Metal/IOKit/CoreGraphics) stay in
+their thin macOS host driver crate rather than `blaze-sys`.
 
 See [docs/plan/design/sys.md](../../../docs/plan/design/sys.md).
 

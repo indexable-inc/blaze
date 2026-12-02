@@ -79,7 +79,7 @@ pub(crate) fn impl_var_kinds<'a>(h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result
             | PNode::Alias { args: l, .. }
             | PNode::Closure { args: l, .. }
             | PNode::Coroutine { args: l, .. } => work.extend_from_slice(h.types.list(l)?),
-            PNode::Ref(_, p) | PNode::Ptr(_, p) | PNode::Slice(p) | PNode::ConstValue { ty: p, .. } => work.push(p),
+            PNode::Ref(_, p) | PNode::OutRef(p) | PNode::Ptr(_, p) | PNode::Slice(p) | PNode::ConstValue { ty: p, .. } => work.push(p),
             PNode::Array(e, n) => {
                 work.push(e);
                 work.push(n);
