@@ -7,7 +7,7 @@
 // From helper -> host:
 //   0x01 Hello     magic[8] ("BZOP01\0\0"), u16 version (1), u8 confinement,
 //                  u16 llvm_major, u16 llvm_minor, u16 llvm_patch
-//   0x02 Out       u32 job_id, u8 kind (1 Object, 2 Remarks, 3 Bitcode), bytes (<= 1 MiB)
+//   0x02 Out       u32 job_id, u8 kind (1 Object, 2 Remarks, 3 Bitcode, 4 Assembly), bytes (<= 1 MiB)
 //   0x03 Done      u32 job_id, u8 status (0 Ok, 1 VerifyErr, 2 PipelineErr, 3 CodegenErr),
 //                  UTF-8 error message (empty on Ok)
 //
@@ -59,6 +59,7 @@ enum class OutKind : uint8_t {
   Object = 1,
   Remarks = 2,
   Bitcode = 3,
+  Assembly = 4,
 };
 
 enum class DoneStatus : uint8_t {

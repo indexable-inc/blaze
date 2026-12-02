@@ -642,7 +642,7 @@ fn run_sota_loop_and_late_passes_with_loops<'a>(
 ) -> Result<(), MidendError> {
     let default_super_arch = match machine.arch {
         Arch::Arm64 => blaze_lir::superopt::AArch64MicroArch::AppleSilicon,
-        Arch::X86_64 => blaze_lir::superopt::AArch64MicroArch::X86_64Zen5,
+        Arch::X86_64 | Arch::Nvptx64 | Arch::Amdgpu => blaze_lir::superopt::AArch64MicroArch::X86_64Zen5,
     };
 
     // Stage 1a: Small-constant `Memcpy`/`Memmove` scalarization (`1, 2, 4, 8` bytes ->
@@ -979,6 +979,7 @@ pub(crate) fn optimize_sota_midend<'i, 'a>(
     let reg_budget = match machine.arch {
         Arch::Arm64 => RegBudget::AARCH64,
         Arch::X86_64 => RegBudget { hardware_fma: (machine.features & Machine::FMA) != 0, ..RegBudget::X86_64 },
+        Arch::Nvptx64 | Arch::Amdgpu => RegBudget::AARCH64,
     };
     let mut st = Staged::new(input, plant);
 
@@ -1073,6 +1074,7 @@ impl Tier for Sota {
             Arch::X86_64 => {
                 x86_64::emit_sota_x64(opt_verified.view(), names, self.call_mode, machine.features, alloc)
             }
+            Arch::Nvptx64 | Arch::Amdgpu => Err(TierError::Machine { tier: Self::NAME, machine }),
         }
     }
 }
@@ -1599,7 +1601,7 @@ pub(crate) fn a64_covers(
     let machine = opts.machine;
     let os = match machine.os {
         blaze_tier::Os::MacOs => crate::Os::MacOs,
-        blaze_tier::Os::Linux => crate::Os::Linux,
+        blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
     };
     let has_lse = machine.features & Machine::LSE != 0;
     let has_crc32 = machine.features & Machine::CRC32 != 0;
@@ -1856,7 +1858,7 @@ pub(crate) fn emit_sota_record_planted<'a>(
         lse: (machine.features & Machine::LSE) != 0,
         os: match machine.os {
             blaze_tier::Os::MacOs => crate::Os::MacOs,
-            blaze_tier::Os::Linux => crate::Os::Linux,
+            blaze_tier::Os::Linux | blaze_tier::Os::Device => crate::Os::Linux,
         },
     };
     let has_fast_abi_req = opts.internal_fast

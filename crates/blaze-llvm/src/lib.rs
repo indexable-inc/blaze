@@ -57,5 +57,9 @@ pub use wire::{Confinement, DoneStatus, MAGIC, OptLevel, OutKind, VERSION, WireF
 /// interprocedural fact inference).
 pub const PIPELINE_V1: &str = "blaze-opt-v1";
 
+/// The named GPU optimization pipeline for `blaze-opt` targeting NVPTX (`.ptx` assembly) and
+/// AMDGPU (`amdgcn-amd-amdhsa`).
+pub const PIPELINE_GPU_V1: &str = "blaze-gpu-opt-v1";
+
 /// Expected pinned LLVM major/minor/patch version spoken by `blaze-opt`.
 pub const PINNED_LLVM_VERSION: (u16, u16, u16) = (23, 1, 4);

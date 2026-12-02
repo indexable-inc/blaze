@@ -35,6 +35,8 @@ target_compile_options(blaze-opt PRIVATE -fno-rtti -fno-exceptions -Wall -Wextra
 llvm_map_components_to_libnames(BLAZE_OPT_LLVM_LIBS
   AArch64
   X86
+  NVPTX
+  AMDGPU
   Core
   Support
   MC

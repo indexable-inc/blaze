@@ -866,13 +866,13 @@ impl StackArgCursor {
         let natural = sz.byte_size();
         let slot_bytes = match self.os {
             Os::MacOs => natural,
-            Os::Linux => natural.max(8),
+            Os::Linux | Os::Device => natural.max(8),
         };
         let off = align_up_u32(self.next, slot_bytes)?;
         self.next = off.checked_add(slot_bytes)?;
         let access_sz = match self.os {
             Os::MacOs => sz,
-            Os::Linux => {
+            Os::Linux | Os::Device => {
                 if sz.is_fp_or_vec() {
                     sz
                 } else {

@@ -529,7 +529,7 @@ fn find_defined_symbol(obj: &object::Object<'_>, os: Os, logical: &[u8]) -> Opti
 fn strip_platform_prefix(os: Os, name: &[u8]) -> &[u8] {
     match os {
         Os::MacOs => name.strip_prefix(b"_").unwrap_or(name),
-        Os::Linux => name,
+        Os::Linux | Os::Device => name,
     }
 }
 

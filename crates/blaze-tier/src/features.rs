@@ -274,11 +274,17 @@ pub const INTERNAL_X86_64: &[(&str, &str)] = &[
 
 const _: () = assert!(AARCH64.len() <= MAX_FEATURES && X86_64.len() <= MAX_FEATURES);
 
+/// Empty feature table for GPU device targets (features pass through as LLVM target-features).
+const GPU_EMPTY: &[Feature] = &[];
+const INTERNAL_GPU_EMPTY: &[(&str, &str)] = &[];
+static GPU_EMPTY_CLOSED: [u128; MAX_FEATURES] = [0; MAX_FEATURES];
+
 /// The feature table of `arch`, in rustc's order: bit `i` of a [`Features`] of `arch` is row `i`.
 pub fn table(arch: Arch) -> &'static [Feature] {
     match arch {
         Arch::Arm64 => AARCH64,
         Arch::X86_64 => X86_64,
+        Arch::Nvptx64 | Arch::Amdgpu => GPU_EMPTY,
     }
 }
 
@@ -286,6 +292,7 @@ const fn internal(arch: Arch) -> &'static [(&'static str, &'static str)] {
     match arch {
         Arch::Arm64 => INTERNAL_AARCH64,
         Arch::X86_64 => INTERNAL_X86_64,
+        Arch::Nvptx64 | Arch::Amdgpu => INTERNAL_GPU_EMPTY,
     }
 }
 
@@ -368,6 +375,7 @@ fn closed(arch: Arch) -> &'static [u128; MAX_FEATURES] {
     match arch {
         Arch::Arm64 => &AARCH64_CLOSED,
         Arch::X86_64 => &X86_64_CLOSED,
+        Arch::Nvptx64 | Arch::Amdgpu => &GPU_EMPTY_CLOSED,
     }
 }
 
@@ -415,10 +423,12 @@ pub fn base(arch: Arch, os: Os) -> Features {
     let a = match arch {
         Arch::Arm64 => 0,
         Arch::X86_64 => 1,
+        Arch::Nvptx64 | Arch::Amdgpu => return Features::empty(arch),
     };
     let o = match os {
         Os::MacOs => 0,
         Os::Linux => 1,
+        Os::Device => return Features::empty(arch),
     };
     Features { arch, bits: BASE[a][o] }
 }

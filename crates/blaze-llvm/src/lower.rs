@@ -28,12 +28,14 @@ use blaze_code::{
     trap::{DIV_OVERFLOW, DIV_ZERO, UNREACHABLE},
 };
 use blaze_lir::{
-    Flags, Op, Ty, Verified, View,
+    AddrSpace, Flags, GpuBuiltinKind, GpuDerivKind, Op, RayQueryKind, SubgroupKind, TexSampleKind, Ty, Verified, View,
     flags::{AtomicRmw, Ordering},
     func::{
         AsmId, AsmOperandKind, AsmPieceRec, AsmRec, Block, BlockKind, Conv, DataId, DataPositionRec, Ext, FnAttrs,
-        Inline, IntrinsicId, MemAttrsRec, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, Value,
+        Inline, IntrinsicId, MemAttrsRec, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind,
+        Value,
     },
+    gpu_barrier,
     ty::{Form, Scalar},
 };
 use blaze_own::{AString, AVec, Alloc, String, Vec, planted::Planted};
@@ -158,8 +160,12 @@ pub const fn target_triple(machine: Machine) -> &'static str {
     match (machine.arch, machine.os) {
         (Arch::Arm64, Os::MacOs) => "aarch64-apple-darwin",
         (Arch::Arm64, Os::Linux) => "aarch64-unknown-linux-gnu",
+        (Arch::Arm64, Os::Device) => "aarch64-unknown-none",
         (Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
         (Arch::X86_64, Os::Linux) => "x86_64-unknown-linux-gnu",
+        (Arch::X86_64, Os::Device) => "x86_64-unknown-none",
+        (Arch::Nvptx64, _) => "nvptx64-nvidia-cuda",
+        (Arch::Amdgpu, _) => "amdgcn-amd-amdhsa",
     }
 }
 
@@ -167,9 +173,33 @@ pub const fn target_triple(machine: Machine) -> &'static str {
 pub const fn target_datalayout(machine: Machine) -> &'static str {
     match (machine.arch, machine.os) {
         (Arch::Arm64, Os::MacOs) => "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
-        (Arch::Arm64, Os::Linux) => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+        (Arch::Arm64, Os::Linux | Os::Device) => {
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+        }
         (Arch::X86_64, Os::MacOs) => "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-        (Arch::X86_64, Os::Linux) => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        (Arch::X86_64, Os::Linux | Os::Device) => {
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        }
+        (Arch::Nvptx64, _) => {
+            "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-i128:128:128-f32:32:32-f64:64:64-v16:16:16-v32:32:32-v64:64:64-v128:128:128-n16:32:64"
+        }
+        (Arch::Amdgpu, _) => {
+            "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-p7:160:256:256:32-p8:128:128-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9"
+        }
+    }
+}
+
+/// Maps a LIR [`AddrSpace`] to its canonical LLVM GPU address-space number
+/// (`Generic=0, Global=1, Shared=3, Constant=4, Local=5, Param=101`).
+#[inline]
+pub const fn llvm_addr_space(space: AddrSpace) -> u32 {
+    match space {
+        AddrSpace::Generic => 0,
+        AddrSpace::Global => 1,
+        AddrSpace::Shared => 3,
+        AddrSpace::Constant => 4,
+        AddrSpace::Local => 5,
+        AddrSpace::Param => 101,
     }
 }
 
@@ -197,7 +227,7 @@ pub fn lower_to_ir_planted<'a, P: Planted<OptPlant>>(
 
     // Check root signature calling convention upfront.
     let root_sig = view.sig(SigId(view.head.sig));
-    conv_llvm(root_sig.conv, None)?;
+    conv_llvm(root_sig.conv, input.machine.arch, None)?;
 
     let mut ctx = LowerCtx::new(view, input, plant, alloc);
     ctx.collect_declarations()?;
@@ -613,7 +643,11 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             }
             Op::Null => {
                 let mut w = IrBuf(&mut self.block_bodies);
-                w.s("  %v").u32(inst as u32).s(" = bitcast ptr null to ptr\n");
+                w.s("  %v").u32(inst as u32).s(" = bitcast ");
+                write_ty(&mut w, view, ty);
+                w.s(" null to ");
+                write_ty(&mut w, view, ty);
+                w.b(b'\n');
             }
             Op::Uninit => {
                 let mut w = IrBuf(&mut self.block_bodies);
@@ -985,6 +1019,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             // ---- Pointers & Slots (11) ----
             Op::PtrAdd => {
                 let (p, off) = (o.value(), o.value());
+                let ptr_ty = view.ty(p);
                 let off_ty = view.ty(off);
                 let mut w = IrBuf(&mut self.block_bodies);
                 w.s("  %v").u32(inst as u32).s(" = getelementptr");
@@ -994,14 +1029,19 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 if flags.contains(Flags::NUW) {
                     w.s(" nuw");
                 }
-                w.s(" i8, ptr %v").u32(p.0).s(", ");
+                w.s(" i8, ");
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(p.0).s(", ");
                 write_ty(&mut w, view, off_ty);
                 w.s(" %v").u32(off.0).b(b'\n');
             }
             Op::PtrAddr | Op::Expose => {
                 let p = o.value();
+                let ptr_ty = view.ty(p);
                 let mut w = IrBuf(&mut self.block_bodies);
-                w.s("  %v").u32(inst as u32).s(" = ptrtoint ptr %v").u32(p.0).s(" to ");
+                w.s("  %v").u32(inst as u32).s(" = ptrtoint ");
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(p.0).s(" to ");
                 write_ty(&mut w, view, ty);
                 w.b(b'\n');
             }
@@ -1011,21 +1051,28 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 let mut w = IrBuf(&mut self.block_bodies);
                 w.s("  %v").u32(inst as u32).s(" = inttoptr ");
                 write_ty(&mut w, view, from_ty);
-                w.s(" %v").u32(addr.0).s(" to ptr\n");
+                w.s(" %v").u32(addr.0).s(" to ");
+                write_ty(&mut w, view, ty);
+                w.b(b'\n');
             }
             Op::PtrWithAddr => {
                 let (p, new_addr) = (o.value(), o.value());
+                let ptr_ty = view.ty(p);
                 let addr_ty = view.ty(new_addr);
                 let t_old = self.fresh_tmp();
                 let t_diff = self.fresh_tmp();
                 let mut w = IrBuf(&mut self.block_bodies);
-                w.s("  %t").u32(t_old).s(" = ptrtoint ptr %v").u32(p.0).s(" to ");
+                w.s("  %t").u32(t_old).s(" = ptrtoint ");
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(p.0).s(" to ");
                 write_ty(&mut w, view, addr_ty);
                 w.b(b'\n');
                 w.s("  %t").u32(t_diff).s(" = sub ");
                 write_ty(&mut w, view, addr_ty);
                 w.s(" %v").u32(new_addr.0).s(", %t").u32(t_old).b(b'\n');
-                w.s("  %v").u32(inst as u32).s(" = getelementptr i8, ptr %v").u32(p.0).s(", ");
+                w.s("  %v").u32(inst as u32).s(" = getelementptr i8, ");
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(p.0).s(", ");
                 write_ty(&mut w, view, addr_ty);
                 w.s(" %t").u32(t_diff).b(b'\n');
             }
@@ -1046,32 +1093,51 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             }
             Op::SlotAddr => {
                 let slot: SlotId = o.slot();
+                let slot_kind = SlotKind::from_byte(view.slots[slot.index()].kind);
+                let alloca_as = self.alloca_addr_space();
                 let mut w = IrBuf(&mut self.block_bodies);
-                w.s("  %v").u32(inst as u32).s(" = bitcast ptr %ss").u32(slot.0).s(" to ptr\n");
+                if slot_kind == Some(SlotKind::WorkgroupShared) {
+                    let cast = if ty.addr_space() == AddrSpace::Shared { "bitcast" } else { "addrspacecast" };
+                    w.s("  %v").u32(inst as u32).s(" = ").s(cast).s(" ptr addrspace(3) @__bz_wg_ss").u32(slot.0).s(" to ");
+                    write_ty(&mut w, view, ty);
+                    w.b(b'\n');
+                } else {
+                    let dst_as = llvm_addr_space(ty.addr_space());
+                    let cast = if alloca_as == dst_as { "bitcast" } else { "addrspacecast" };
+                    w.s("  %v").u32(inst as u32).s(" = ").s(cast).b(b' ');
+                    write_llvm_ptr_as(&mut w, alloca_as);
+                    w.s(" %ss").u32(slot.0).s(" to ");
+                    write_ty(&mut w, view, ty);
+                    w.b(b'\n');
+                }
             }
             Op::SlotLive | Op::SlotDead => {
                 let slot: SlotId = o.slot();
-                let size = view.slots[slot.index()].size;
-                let intr = if op == Op::SlotLive {
-                    self.add_decl(String::from_str_in(
-                        "declare void @llvm.lifetime.start.p0(i64 immarg, ptr captures(none))",
-                        self.alloc,
-                    ));
-                    "llvm.lifetime.start.p0"
-                } else {
-                    self.add_decl(String::from_str_in(
-                        "declare void @llvm.lifetime.end.p0(i64 immarg, ptr captures(none))",
-                        self.alloc,
-                    ));
-                    "llvm.lifetime.end.p0"
-                };
-                let mut w = IrBuf(&mut self.block_bodies);
-                w.s("  call void @").s(intr).s("(i64 ").u32(size).s(", ptr %ss").u32(slot.0).s(")\n");
+                let slot_rec = view.slots[slot.index()];
+                if SlotKind::from_byte(slot_rec.kind) != Some(SlotKind::WorkgroupShared) && self.alloca_addr_space() == 0 {
+                    let size = slot_rec.size;
+                    let intr = if op == Op::SlotLive {
+                        self.add_decl(String::from_str_in(
+                            "declare void @llvm.lifetime.start.p0(i64 immarg, ptr captures(none))",
+                            self.alloc,
+                        ));
+                        "llvm.lifetime.start.p0"
+                    } else {
+                        self.add_decl(String::from_str_in(
+                            "declare void @llvm.lifetime.end.p0(i64 immarg, ptr captures(none))",
+                            self.alloc,
+                        ));
+                        "llvm.lifetime.end.p0"
+                    };
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  call void @").s(intr).s("(i64 ").u32(size).s(", ptr %ss").u32(slot.0).s(")\n");
+                }
             }
 
             // ---- Memory & Atomics (11) ----
             Op::Load => {
                 let (ptr, offset) = (o.value(), o.offset());
+                let ptr_ty = view.ty(ptr);
                 let attrs = view.mem_attrs(inst).copied();
                 let addr_tmp = self.emit_offset_ptr(ptr, offset, flags.contains(Flags::INBOUNDS));
                 let align = attrs.map_or(1u64, |a| 1u64 << u32::from(a.align));
@@ -1083,7 +1149,9 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 }
                 w.b(b' ');
                 write_ty(&mut w, view, ty);
-                w.s(", ptr ");
+                w.s(", ");
+                write_ty(&mut w, view, ptr_ty);
+                w.b(b' ');
                 write_ptr_ref(&mut w, ptr, addr_tmp);
                 w.s(", align ").u64(align);
                 w.s(md_suffix.as_str());
@@ -1092,6 +1160,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             Op::Store => {
                 let (val, ptr, offset) = (o.value(), o.value(), o.offset());
                 let val_ty = view.ty(val);
+                let ptr_ty = view.ty(ptr);
                 let attrs = view.mem_attrs(inst).copied();
                 let addr_tmp = self.emit_offset_ptr(ptr, offset, flags.contains(Flags::INBOUNDS));
                 let align = attrs.map_or(1u64, |a| 1u64 << u32::from(a.align));
@@ -1107,7 +1176,9 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 }
                 w.b(b' ');
                 write_ty(&mut w, view, val_ty);
-                w.s(" %v").u32(val.0).s(", ptr ");
+                w.s(" %v").u32(val.0).s(", ");
+                write_ty(&mut w, view, ptr_ty);
+                w.b(b' ');
                 write_ptr_ref(&mut w, ptr, addr_tmp);
                 w.s(", align ").u64(align);
                 if let Some(md) = nt_md {
@@ -1167,6 +1238,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             }
             Op::AtomicLoad => {
                 let ptr = o.value();
+                let ptr_ty = view.ty(ptr);
                 let ord = llvm_ordering(flags.ordering().unwrap_or(Ordering::SeqCst));
                 let align = view.mem_attrs(inst).map_or_else(|| natural_align(ty), |a| 1u64 << u32::from(a.align));
                 let mut w = IrBuf(&mut self.block_bodies);
@@ -1176,11 +1248,14 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 }
                 w.b(b' ');
                 write_ty(&mut w, view, ty);
-                w.s(", ptr %v").u32(ptr.0).b(b' ').s(ord).s(", align ").u64(align).b(b'\n');
+                w.s(", ");
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(ptr.0).b(b' ').s(ord).s(", align ").u64(align).b(b'\n');
             }
             Op::AtomicStore => {
                 let (val, ptr) = (o.value(), o.value());
                 let val_ty = view.ty(val);
+                let ptr_ty = view.ty(ptr);
                 let ord = llvm_ordering(flags.ordering().unwrap_or(Ordering::SeqCst));
                 let align = view.mem_attrs(inst).map_or_else(|| natural_align(val_ty), |a| 1u64 << u32::from(a.align));
                 let mut w = IrBuf(&mut self.block_bodies);
@@ -1190,11 +1265,14 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 }
                 w.b(b' ');
                 write_ty(&mut w, view, val_ty);
-                w.s(" %v").u32(val.0).s(", ptr %v").u32(ptr.0).b(b' ').s(ord).s(", align ").u64(align).b(b'\n');
+                w.s(" %v").u32(val.0).s(", ");
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(ptr.0).b(b' ').s(ord).s(", align ").u64(align).b(b'\n');
             }
             Op::AtomicRmw => {
                 let rmw = o.rmw();
                 let (ptr, val) = (o.value(), o.value());
+                let ptr_ty = view.ty(ptr);
                 let ord = llvm_ordering(flags.ordering().unwrap_or(Ordering::SeqCst));
                 let align = view.mem_attrs(inst).map_or_else(|| natural_align(ty), |a| 1u64 << u32::from(a.align));
                 let mut w = IrBuf(&mut self.block_bodies);
@@ -1202,12 +1280,15 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 if flags.contains(Flags::VOLATILE) {
                     w.s(" volatile");
                 }
-                w.b(b' ').s(llvm_rmw(rmw)).s(" ptr %v").u32(ptr.0).s(", ");
+                w.b(b' ').s(llvm_rmw(rmw)).b(b' ');
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(ptr.0).s(", ");
                 write_ty(&mut w, view, ty);
                 w.s(" %v").u32(val.0).b(b' ').s(ord).s(", align ").u64(align).b(b'\n');
             }
             Op::Cmpxchg => {
                 let (ptr, expected, new_val) = (o.value(), o.value(), o.value());
+                let ptr_ty = view.ty(ptr);
                 let val_ty = view.ty(expected);
                 let succ = llvm_ordering(flags.ordering().unwrap_or(Ordering::SeqCst));
                 let fail = llvm_ordering(flags.failure().unwrap_or(Ordering::Relaxed));
@@ -1220,7 +1301,9 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 if flags.contains(Flags::VOLATILE) {
                     w.s(" volatile");
                 }
-                w.s(" ptr %v").u32(ptr.0).s(", ");
+                w.b(b' ');
+                write_ty(&mut w, view, ptr_ty);
+                w.s(" %v").u32(ptr.0).s(", ");
                 write_ty(&mut w, view, val_ty);
                 w.s(" %v").u32(expected.0).s(", ");
                 write_ty(&mut w, view, val_ty);
@@ -1657,7 +1740,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 return Err(LowerError::UnsplitCoroutine { inst: inst as u32 });
             }
 
-            // ---- GPU operations (8, lowered by GPU backends / PR-G2 NVPTX+AMDGPU) ----
+            // ---- GPU operations (8, lowered on NVPTX / AMDGPU; refused on CPU targets) ----
             Op::AddrSpaceCast
             | Op::GpuBarrier
             | Op::SubgroupOp
@@ -1666,7 +1749,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             | Op::GpuDeriv
             | Op::TexSample
             | Op::RayQuery => {
-                return Err(LowerError::UnsupportedForm { inst: inst as u32, what: "GPU operation on CPU LLVM tier" });
+                self.emit_gpu_op(inst as u32, op, flags, ty, &mut o)?;
             }
         }
         Ok(())
@@ -1706,6 +1789,9 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
         if code > 0xffff {
             return Err(LowerError::TrapCodeOutOfRange { inst, code });
         }
+        if self.input.machine.arch == Arch::Amdgpu {
+            self.add_decl(String::from_str_in("declare void @llvm.amdgcn.s.trap(i16 immarg)", self.alloc));
+        }
         let mut w = IrBuf(&mut self.block_bodies);
         match self.input.machine.arch {
             Arch::Arm64 => {
@@ -1714,6 +1800,12 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             Arch::X86_64 => {
                 w.s("  call void asm sideeffect \"ud2\", \"\"() noreturn\n  unreachable\n");
             }
+            Arch::Nvptx64 => {
+                w.s("  call void asm sideeffect \"trap;\", \"\"() noreturn\n  unreachable\n");
+            }
+            Arch::Amdgpu => {
+                w.s("  call void @llvm.amdgcn.s.trap(i16 2)\n  unreachable\n");
+            }
         }
         Ok(())
     }
@@ -1721,6 +1813,9 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
     fn emit_cold_trap_block(&mut self, code: u32) -> AString<'a> {
         let id = self.next_trap;
         self.next_trap = self.next_trap.wrapping_add(1);
+        if self.input.machine.arch == Arch::Amdgpu {
+            self.add_decl(String::from_str_in("declare void @llvm.amdgcn.s.trap(i16 immarg)", self.alloc));
+        }
         let mut lbl_bytes = Vec::new_in(self.alloc);
         IrBuf(&mut lbl_bytes).s("trap").u32(id);
         let lbl = String::from_utf8(lbl_bytes).unwrap_or_else(|_| String::new_in(self.alloc));
@@ -1732,6 +1827,12 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             }
             Arch::X86_64 => {
                 w.s("  call void asm sideeffect \"ud2\", \"\"() noreturn\n  unreachable\n");
+            }
+            Arch::Nvptx64 => {
+                w.s("  call void asm sideeffect \"trap;\", \"\"() noreturn\n  unreachable\n");
+            }
+            Arch::Amdgpu => {
+                w.s("  call void @llvm.amdgcn.s.trap(i16 2)\n  unreachable\n");
             }
         }
         lbl
@@ -2017,6 +2118,9 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
     ) -> Result<(), LowerError> {
         let arch = self.input.machine.arch;
         let os = self.input.machine.os;
+        if arch.is_gpu() || os == Os::Device {
+            return Err(LowerError::UnsupportedForm { inst, what: "tls_addr unsupported on bare/GPU device target" });
+        }
         let tls_sym = self.sym_for_ref(RefKind::Tls, place);
         let slow_lbl = self.format_label(block_idx, Some(*cont_idx));
         *cont_idx += 1;
@@ -2072,6 +2176,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                 w.s("  %t").u32(t_tp).s(" = call i64 asm \"movq %gs:0, $0\", \"=r\"() memory(none)\n");
                 w.s("  %t").u32(t_tp_base).s(" = bitcast i64 %t").u32(t_tp).s(" to i64\n");
             }
+            _ => unreachable!("checked above"),
         }
 
         w.s("  %t").u32(t_root_addr).s(" = add i64 %t").u32(t_tp_base).s(", %t").u32(t_root).b(b'\n');
@@ -2205,14 +2310,666 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
         if offset == 0 {
             return None;
         }
+        let ptr_ty = self.view.ty(ptr);
         let t = self.fresh_tmp();
         let mut w = IrBuf(&mut self.block_bodies);
         w.s("  %t").u32(t).s(" = getelementptr");
         if inbounds {
             w.s(" inbounds");
         }
-        w.s(" i8, ptr %v").u32(ptr.0).s(", i32 ").i64(i64::from(offset)).b(b'\n');
+        w.s(" i8, ");
+        write_ty(&mut w, self.view, ptr_ty);
+        w.s(" %v").u32(ptr.0).s(", i32 ").i64(i64::from(offset)).b(b'\n');
         Some(t)
+    }
+
+    #[inline]
+    fn alloca_addr_space(&self) -> u32 {
+        match self.input.machine.arch {
+            Arch::Amdgpu => 5,
+            Arch::Arm64 | Arch::X86_64 | Arch::Nvptx64 => 0,
+        }
+    }
+
+    fn emit_gpu_op(
+        &mut self,
+        inst: u32,
+        op: Op,
+        flags: Flags,
+        ty: Ty,
+        o: &mut blaze_lir::Operands<'_>,
+    ) -> Result<(), LowerError> {
+        let arch = self.input.machine.arch;
+        if !arch.is_gpu() {
+            return Err(LowerError::UnsupportedForm { inst, what: "GPU operation on CPU LLVM tier" });
+        }
+        let view = self.view;
+        match op {
+            Op::AddrSpaceCast => {
+                let src = o.value();
+                let src_ty = view.ty(src);
+                let src_as = llvm_addr_space(src_ty.addr_space());
+                let dst_as = llvm_addr_space(ty.addr_space());
+                let cast = if src_as == dst_as { "bitcast" } else { "addrspacecast" };
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %v").u32(inst).s(" = ").s(cast).b(b' ');
+                write_ty(&mut w, view, src_ty);
+                w.s(" %v").u32(src.0).s(" to ");
+                write_ty(&mut w, view, ty);
+                w.b(b'\n');
+            }
+            Op::GpuBarrier => {
+                let bits = o.imm();
+                let scope_wg = (bits & gpu_barrier::SCOPE_WORKGROUP) != 0;
+                let mem_global = (bits & gpu_barrier::MEM_GLOBAL) != 0;
+                let mem_shared = (bits & gpu_barrier::MEM_SHARED) != 0;
+                match arch {
+                    Arch::Nvptx64 => {
+                        if mem_global {
+                            self.add_decl(String::from_str_in("declare void @llvm.nvvm.membar.gl()", self.alloc));
+                        }
+                        if scope_wg {
+                            self.add_decl(String::from_str_in("declare void @llvm.nvvm.barrier0()", self.alloc));
+                            let mut w = IrBuf(&mut self.block_bodies);
+                            if mem_global {
+                                w.s("  call void @llvm.nvvm.membar.gl()\n");
+                            }
+                            w.s("  call void @llvm.nvvm.barrier0()\n");
+                        } else {
+                            self.add_decl(String::from_str_in(
+                                "declare void @llvm.nvvm.bar.warp.sync(i32)",
+                                self.alloc,
+                            ));
+                            let mut w = IrBuf(&mut self.block_bodies);
+                            w.s("  call void @llvm.nvvm.bar.warp.sync(i32 -1)\n");
+                        }
+                    }
+                    Arch::Amdgpu => {
+                        let ord = llvm_ordering(flags.ordering().unwrap_or(Ordering::AcqRel));
+                        if scope_wg {
+                            self.add_decl(String::from_str_in("declare void @llvm.amdgcn.s.barrier()", self.alloc));
+                            let mut w = IrBuf(&mut self.block_bodies);
+                            if mem_global || mem_shared {
+                                w.s("  fence syncscope(\"workgroup\") ").s(ord).b(b'\n');
+                            }
+                            w.s("  call void @llvm.amdgcn.s.barrier()\n");
+                        } else {
+                            self.add_decl(String::from_str_in("declare void @llvm.amdgcn.wave.barrier()", self.alloc));
+                            let mut w = IrBuf(&mut self.block_bodies);
+                            if mem_global || mem_shared {
+                                w.s("  fence syncscope(\"wavefront\") ").s(ord).b(b'\n');
+                            }
+                            w.s("  call void @llvm.amdgcn.wave.barrier()\n");
+                        }
+                    }
+                    _ => unreachable!("is_gpu checked"),
+                }
+            }
+            Op::GpuBuiltin => {
+                let raw = o.imm();
+                let Some(kind) = GpuBuiltinKind::from_word(raw) else {
+                    return Err(LowerError::UnsupportedForm { inst, what: "unknown gpu_builtin kind" });
+                };
+                self.emit_gpu_builtin(inst, arch, ty, kind)?;
+            }
+            Op::SubgroupOp => {
+                let raw = o.imm();
+                let vals = o.values();
+                let Some(kind) = SubgroupKind::from_word(raw) else {
+                    return Err(LowerError::UnsupportedForm { inst, what: "unknown subgroup_op kind" });
+                };
+                self.emit_subgroup_op(inst, arch, ty, kind, vals)?;
+            }
+            Op::GpuDiscard => match arch {
+                Arch::Amdgpu => {
+                    self.add_decl(String::from_str_in("declare void @llvm.amdgcn.kill(i1)", self.alloc));
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  call void @llvm.amdgcn.kill(i1 false)\n  unreachable\n");
+                }
+                _ => {
+                    return Err(LowerError::UnsupportedForm { inst, what: "gpu_discard unsupported on NVPTX" });
+                }
+            },
+            Op::GpuDeriv => {
+                let raw = o.imm();
+                let val = o.value();
+                let Some(kind) = GpuDerivKind::from_word(raw) else {
+                    return Err(LowerError::UnsupportedForm { inst, what: "unknown gpu_deriv kind" });
+                };
+                if arch != Arch::Amdgpu {
+                    return Err(LowerError::UnsupportedForm { inst, what: "gpu_deriv unsupported on NVPTX" });
+                }
+                self.emit_amdgpu_deriv(inst, ty, kind, val)?;
+            }
+            Op::TexSample => {
+                let raw = o.imm();
+                let tex = o.value();
+                let samp = o.value();
+                let coords = o.values();
+                let Some(kind) = TexSampleKind::from_word(raw) else {
+                    return Err(LowerError::UnsupportedForm { inst, what: "unknown tex_sample kind" });
+                };
+                self.emit_gpu_tex_sample(inst, arch, ty, kind, tex, samp, coords)?;
+            }
+            Op::RayQuery => {
+                let raw = o.imm();
+                let args = o.values();
+                let Some(kind) = RayQueryKind::from_word(raw) else {
+                    return Err(LowerError::UnsupportedForm { inst, what: "unknown ray_query kind" });
+                };
+                self.emit_gpu_ray_query(inst, arch, ty, kind, args)?;
+            }
+            _ => unreachable!("only GPU ops enter emit_gpu_op"),
+        }
+        Ok(())
+    }
+
+    fn emit_gpu_read_i32_intr(&mut self, intr: &str) -> u32 {
+        let mut decl = Vec::new_in(self.alloc);
+        IrBuf(&mut decl).s("declare i32 @").s(intr).s("()");
+        if let Ok(s) = String::from_utf8(decl) {
+            self.add_decl(s);
+        }
+        let t = self.fresh_tmp();
+        IrBuf(&mut self.block_bodies).s("  %t").u32(t).s(" = call i32 @").s(intr).s("()\n");
+        t
+    }
+
+    fn emit_gpu_builtin(
+        &mut self,
+        inst: u32,
+        arch: Arch,
+        ty: Ty,
+        kind: GpuBuiltinKind,
+    ) -> Result<(), LowerError> {
+        let view = self.view;
+        let (x, y, z): (u32, Option<u32>, Option<u32>) = match (arch, kind) {
+            (Arch::Nvptx64, GpuBuiltinKind::LocalId) => (
+                self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.tid.x"),
+                Some(self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.tid.y")),
+                Some(self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.tid.z")),
+            ),
+            (Arch::Nvptx64, GpuBuiltinKind::WorkgroupId) => (
+                self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ctaid.x"),
+                Some(self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ctaid.y")),
+                Some(self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ctaid.z")),
+            ),
+            (Arch::Nvptx64, GpuBuiltinKind::GlobalId) => {
+                let cx = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ctaid.x");
+                let nx = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ntid.x");
+                let tx = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.tid.x");
+                let mx = self.fresh_tmp();
+                let gx = self.fresh_tmp();
+                {
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  %t").u32(mx).s(" = mul i32 %t").u32(cx).s(", %t").u32(nx).b(b'\n');
+                    w.s("  %t").u32(gx).s(" = add i32 %t").u32(mx).s(", %t").u32(tx).b(b'\n');
+                }
+                if ty.form() == Form::Vector {
+                    let cy = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ctaid.y");
+                    let ny = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ntid.y");
+                    let ty_i = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.tid.y");
+                    let my = self.fresh_tmp();
+                    let gy = self.fresh_tmp();
+                    let cz = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ctaid.z");
+                    let nz = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.ntid.z");
+                    let tz = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.tid.z");
+                    let mz = self.fresh_tmp();
+                    let gz = self.fresh_tmp();
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  %t").u32(my).s(" = mul i32 %t").u32(cy).s(", %t").u32(ny).b(b'\n');
+                    w.s("  %t").u32(gy).s(" = add i32 %t").u32(my).s(", %t").u32(ty_i).b(b'\n');
+                    w.s("  %t").u32(mz).s(" = mul i32 %t").u32(cz).s(", %t").u32(nz).b(b'\n');
+                    w.s("  %t").u32(gz).s(" = add i32 %t").u32(mz).s(", %t").u32(tz).b(b'\n');
+                    (gx, Some(gy), Some(gz))
+                } else {
+                    (gx, None, None)
+                }
+            }
+            (Arch::Nvptx64, GpuBuiltinKind::SubgroupLane) => {
+                (self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.laneid"), None, None)
+            }
+            (Arch::Nvptx64, GpuBuiltinKind::SubgroupId) => {
+                (self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.warpid"), None, None)
+            }
+            (Arch::Amdgpu, GpuBuiltinKind::LocalId | GpuBuiltinKind::GlobalId) => (
+                self.emit_gpu_read_i32_intr("llvm.amdgcn.workitem.id.x"),
+                Some(self.emit_gpu_read_i32_intr("llvm.amdgcn.workitem.id.y")),
+                Some(self.emit_gpu_read_i32_intr("llvm.amdgcn.workitem.id.z")),
+            ),
+            (Arch::Amdgpu, GpuBuiltinKind::WorkgroupId) => (
+                self.emit_gpu_read_i32_intr("llvm.amdgcn.workgroup.id.x"),
+                Some(self.emit_gpu_read_i32_intr("llvm.amdgcn.workgroup.id.y")),
+                Some(self.emit_gpu_read_i32_intr("llvm.amdgcn.workgroup.id.z")),
+            ),
+            (Arch::Amdgpu, GpuBuiltinKind::SubgroupLane) => {
+                self.add_decl(String::from_str_in("declare i32 @llvm.amdgcn.mbcnt.lo(i32, i32)", self.alloc));
+                self.add_decl(String::from_str_in("declare i32 @llvm.amdgcn.mbcnt.hi(i32, i32)", self.alloc));
+                let lo = self.fresh_tmp();
+                let hi = self.fresh_tmp();
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %t").u32(lo).s(" = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)\n");
+                w.s("  %t").u32(hi).s(" = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 %t").u32(lo).s(")\n");
+                (hi, None, None)
+            }
+            (Arch::Amdgpu, GpuBuiltinKind::SubgroupId) => {
+                let lid = self.emit_gpu_read_i32_intr("llvm.amdgcn.workitem.id.x");
+                let sg = self.fresh_tmp();
+                IrBuf(&mut self.block_bodies).s("  %t").u32(sg).s(" = lshr i32 %t").u32(lid).s(", 6\n");
+                (sg, None, None)
+            }
+            _ => {
+                return Err(LowerError::UnsupportedForm {
+                    inst,
+                    what: "graphics-stage gpu_builtin unsupported on NVPTX/AMDGPU compute tier",
+                });
+            }
+        };
+
+        if ty.form() == Form::Vector {
+            let lanes = ty.lanes();
+            let mut cur_vec: Option<u32> = None;
+            for lane in 0..lanes {
+                let src = match lane {
+                    0 => Some(x),
+                    1 => y,
+                    2 => z,
+                    _ => None,
+                };
+                let is_last = lane + 1 == lanes;
+                let dst_tmp = if is_last { None } else { Some(self.fresh_tmp()) };
+                let mut w = IrBuf(&mut self.block_bodies);
+                if let Some(t) = dst_tmp {
+                    w.s("  %t").u32(t).s(" = insertelement ");
+                } else {
+                    w.s("  %v").u32(inst).s(" = insertelement ");
+                }
+                write_ty(&mut w, view, ty);
+                if let Some(prev) = cur_vec {
+                    w.s(" %t").u32(prev);
+                } else {
+                    w.s(" zeroinitializer");
+                }
+                w.s(", i32 ");
+                if let Some(sv) = src {
+                    w.s("%t").u32(sv);
+                } else {
+                    w.b(b'0');
+                }
+                w.s(", i32 ").u32(lane).b(b'\n');
+                cur_vec = dst_tmp;
+            }
+        } else {
+            let mut w = IrBuf(&mut self.block_bodies);
+            match ty.elem() {
+                Scalar::I32 => {
+                    w.s("  %v").u32(inst).s(" = bitcast i32 %t").u32(x).s(" to i32\n");
+                }
+                Scalar::I64 => {
+                    w.s("  %v").u32(inst).s(" = zext i32 %t").u32(x).s(" to i64\n");
+                }
+                Scalar::I1 => {
+                    w.s("  %v").u32(inst).s(" = icmp ne i32 %t").u32(x).s(", 0\n");
+                }
+                _ => {
+                    return Err(LowerError::UnsupportedForm { inst, what: "gpu_builtin result type" });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_subgroup_op(
+        &mut self,
+        inst: u32,
+        arch: Arch,
+        ty: Ty,
+        kind: SubgroupKind,
+        vals: blaze_lir::op::Values<'_>,
+    ) -> Result<(), LowerError> {
+        let view = self.view;
+        match (arch, kind) {
+            (Arch::Nvptx64, SubgroupKind::Ballot) => {
+                let pred = vals.iter().next().ok_or(LowerError::UnsupportedForm { inst, what: "ballot operand" })?;
+                self.add_decl(String::from_str_in(
+                    "declare i32 @llvm.nvvm.vote.ballot.sync(i32, i1)",
+                    self.alloc,
+                ));
+                let t = self.fresh_tmp();
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %t").u32(t).s(" = call i32 @llvm.nvvm.vote.ballot.sync(i32 -1, i1 %v").u32(pred.0).s(")\n");
+                if ty == Ty::I64 {
+                    w.s("  %v").u32(inst).s(" = zext i32 %t").u32(t).s(" to i64\n");
+                } else {
+                    w.s("  %v").u32(inst).s(" = bitcast i32 %t").u32(t).s(" to ");
+                    write_ty(&mut w, view, ty);
+                    w.b(b'\n');
+                }
+            }
+            (Arch::Amdgpu, SubgroupKind::Ballot) => {
+                let pred = vals.iter().next().ok_or(LowerError::UnsupportedForm { inst, what: "ballot operand" })?;
+                self.add_decl(String::from_str_in("declare i64 @llvm.amdgcn.ballot.i64(i1)", self.alloc));
+                let t = self.fresh_tmp();
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %t").u32(t).s(" = call i64 @llvm.amdgcn.ballot.i64(i1 %v").u32(pred.0).s(")\n");
+                if ty == Ty::I32 {
+                    w.s("  %v").u32(inst).s(" = trunc i64 %t").u32(t).s(" to i32\n");
+                } else {
+                    w.s("  %v").u32(inst).s(" = bitcast i64 %t").u32(t).s(" to ");
+                    write_ty(&mut w, view, ty);
+                    w.b(b'\n');
+                }
+            }
+            (Arch::Nvptx64, SubgroupKind::Shuffle | SubgroupKind::ShuffleXor | SubgroupKind::BroadcastFirst) => {
+                let mut it = vals.iter();
+                let val = it.next().ok_or(LowerError::UnsupportedForm { inst, what: "shuffle value" })?;
+                let lane_or_mask = it.next();
+                let intr = match kind {
+                    SubgroupKind::ShuffleXor => "llvm.nvvm.shfl.sync.bfly.i32",
+                    _ => "llvm.nvvm.shfl.sync.idx.i32",
+                };
+                let mut decl = Vec::new_in(self.alloc);
+                IrBuf(&mut decl).s("declare i32 @").s(intr).s("(i32, i32, i32, i32)");
+                if let Ok(s) = String::from_utf8(decl) {
+                    self.add_decl(s);
+                }
+                let is_f32 = ty == Ty::F32;
+                let in_tmp = if is_f32 {
+                    let t = self.fresh_tmp();
+                    IrBuf(&mut self.block_bodies).s("  %t").u32(t).s(" = bitcast float %v").u32(val.0).s(" to i32\n");
+                    Some(t)
+                } else {
+                    None
+                };
+                let out_tmp = if is_f32 { Some(self.fresh_tmp()) } else { None };
+                let mut w = IrBuf(&mut self.block_bodies);
+                if let Some(t) = out_tmp {
+                    w.s("  %t").u32(t).s(" = call i32 @").s(intr).s("(i32 -1, i32 ");
+                } else {
+                    w.s("  %v").u32(inst).s(" = call i32 @").s(intr).s("(i32 -1, i32 ");
+                }
+                if let Some(t) = in_tmp {
+                    w.s("%t").u32(t);
+                } else {
+                    w.s("%v").u32(val.0);
+                }
+                w.s(", i32 ");
+                if let Some(lm) = lane_or_mask {
+                    w.s("%v").u32(lm.0);
+                } else {
+                    w.b(b'0');
+                }
+                w.s(", i32 31)\n");
+                if let Some(t) = out_tmp {
+                    w.s("  %v").u32(inst).s(" = bitcast i32 %t").u32(t).s(" to float\n");
+                }
+            }
+            (Arch::Amdgpu, SubgroupKind::Shuffle | SubgroupKind::ShuffleXor | SubgroupKind::BroadcastFirst) => {
+                let mut it = vals.iter();
+                let val = it.next().ok_or(LowerError::UnsupportedForm { inst, what: "shuffle value" })?;
+                let lane_or_mask = it.next();
+                let is_f32 = ty == Ty::F32;
+                let in_tmp = if is_f32 {
+                    let t = self.fresh_tmp();
+                    IrBuf(&mut self.block_bodies).s("  %t").u32(t).s(" = bitcast float %v").u32(val.0).s(" to i32\n");
+                    Some(t)
+                } else {
+                    None
+                };
+                let out_tmp = if is_f32 { Some(self.fresh_tmp()) } else { None };
+                if kind == SubgroupKind::BroadcastFirst {
+                    self.add_decl(String::from_str_in("declare i32 @llvm.amdgcn.readfirstlane(i32)", self.alloc));
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    if let Some(t) = out_tmp {
+                        w.s("  %t").u32(t).s(" = call i32 @llvm.amdgcn.readfirstlane(i32 ");
+                    } else {
+                        w.s("  %v").u32(inst).s(" = call i32 @llvm.amdgcn.readfirstlane(i32 ");
+                    }
+                    if let Some(t) = in_tmp {
+                        w.s("%t").u32(t);
+                    } else {
+                        w.s("%v").u32(val.0);
+                    }
+                    w.s(")\n");
+                } else {
+                    self.add_decl(String::from_str_in("declare i32 @llvm.amdgcn.ds.bpermute(i32, i32)", self.alloc));
+                    let addr_tmp = self.fresh_tmp();
+                    let lm = lane_or_mask.ok_or(LowerError::UnsupportedForm { inst, what: "shuffle lane" })?;
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  %t").u32(addr_tmp).s(" = shl i32 %v").u32(lm.0).s(", 2\n");
+                    if let Some(t) = out_tmp {
+                        w.s("  %t").u32(t).s(" = call i32 @llvm.amdgcn.ds.bpermute(i32 %t").u32(addr_tmp).s(", i32 ");
+                    } else {
+                        w.s("  %v").u32(inst).s(" = call i32 @llvm.amdgcn.ds.bpermute(i32 %t").u32(addr_tmp).s(", i32 ");
+                    }
+                    if let Some(t) = in_tmp {
+                        w.s("%t").u32(t);
+                    } else {
+                        w.s("%v").u32(val.0);
+                    }
+                    w.s(")\n");
+                }
+                if let Some(t) = out_tmp {
+                    IrBuf(&mut self.block_bodies).s("  %v").u32(inst).s(" = bitcast i32 %t").u32(t).s(" to float\n");
+                }
+            }
+            (Arch::Nvptx64, SubgroupKind::ReduceAdd | SubgroupKind::ReduceMin | SubgroupKind::ReduceMax | SubgroupKind::PrefixAdd) => {
+                let val = vals.iter().next().ok_or(LowerError::UnsupportedForm { inst, what: "subgroup reduce operand" })?;
+                let intr = match kind {
+                    SubgroupKind::ReduceAdd => "llvm.nvvm.redux.sync.add",
+                    SubgroupKind::ReduceMin => "llvm.nvvm.redux.sync.min",
+                    SubgroupKind::ReduceMax => "llvm.nvvm.redux.sync.max",
+                    SubgroupKind::PrefixAdd => "llvm.nvvm.shfl.sync.up.i32",
+                    _ => unreachable!(),
+                };
+                if kind == SubgroupKind::PrefixAdd {
+                    self.add_decl(String::from_str_in(
+                        "declare i32 @llvm.nvvm.shfl.sync.up.i32(i32, i32, i32, i32)",
+                        self.alloc,
+                    ));
+                    let t_up = self.fresh_tmp();
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  %t").u32(t_up).s(" = call i32 @llvm.nvvm.shfl.sync.up.i32(i32 -1, i32 %v").u32(val.0).s(", i32 1, i32 0)\n");
+                    w.s("  %v").u32(inst).s(" = add i32 %v").u32(val.0).s(", %t").u32(t_up).b(b'\n');
+                } else {
+                    let mut decl = Vec::new_in(self.alloc);
+                    IrBuf(&mut decl).s("declare i32 @").s(intr).s("(i32, i32)");
+                    if let Ok(s) = String::from_utf8(decl) {
+                        self.add_decl(s);
+                    }
+                    let mut w = IrBuf(&mut self.block_bodies);
+                    w.s("  %v").u32(inst).s(" = call i32 @").s(intr).s("(i32 %v").u32(val.0).s(", i32 -1)\n");
+                }
+            }
+            (Arch::Amdgpu, SubgroupKind::ReduceAdd | SubgroupKind::ReduceMin | SubgroupKind::ReduceMax | SubgroupKind::PrefixAdd) => {
+                let val = vals.iter().next().ok_or(LowerError::UnsupportedForm { inst, what: "subgroup reduce operand" })?;
+                self.add_decl(String::from_str_in(
+                    "declare i32 @llvm.amdgcn.update.dpp.i32(i32, i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg)",
+                    self.alloc,
+                ));
+                let dpp = self.fresh_tmp();
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %t").u32(dpp).s(" = call i32 @llvm.amdgcn.update.dpp.i32(i32 0, i32 %v").u32(val.0).s(", i32 273, i32 15, i32 15, i1 true)\n");
+                match kind {
+                    SubgroupKind::ReduceAdd | SubgroupKind::PrefixAdd => {
+                        w.s("  %v").u32(inst).s(" = add i32 %v").u32(val.0).s(", %t").u32(dpp).b(b'\n');
+                    }
+                    SubgroupKind::ReduceMin => {
+                        let cmp = self.fresh_tmp();
+                        let mut w = IrBuf(&mut self.block_bodies);
+                        w.s("  %t").u32(cmp).s(" = icmp slt i32 %v").u32(val.0).s(", %t").u32(dpp).b(b'\n');
+                        w.s("  %v").u32(inst).s(" = select i1 %t").u32(cmp).s(", i32 %v").u32(val.0).s(", i32 %t").u32(dpp).b(b'\n');
+                    }
+                    SubgroupKind::ReduceMax => {
+                        let cmp = self.fresh_tmp();
+                        let mut w = IrBuf(&mut self.block_bodies);
+                        w.s("  %t").u32(cmp).s(" = icmp sgt i32 %v").u32(val.0).s(", %t").u32(dpp).b(b'\n');
+                        w.s("  %v").u32(inst).s(" = select i1 %t").u32(cmp).s(", i32 %v").u32(val.0).s(", i32 %t").u32(dpp).b(b'\n');
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            (Arch::Nvptx64, SubgroupKind::Elect) => {
+                self.add_decl(String::from_str_in("declare i32 @llvm.nvvm.vote.ballot.sync(i32, i1)", self.alloc));
+                self.add_decl(String::from_str_in("declare i32 @llvm.cttz.i32(i32, i1 immarg)", self.alloc));
+                let lane = self.emit_gpu_read_i32_intr("llvm.nvvm.read.ptx.sreg.laneid");
+                let mask = self.fresh_tmp();
+                let first = self.fresh_tmp();
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %t").u32(mask).s(" = call i32 @llvm.nvvm.vote.ballot.sync(i32 -1, i1 true)\n");
+                w.s("  %t").u32(first).s(" = call i32 @llvm.cttz.i32(i32 %t").u32(mask).s(", i1 true)\n");
+                w.s("  %v").u32(inst).s(" = icmp eq i32 %t").u32(lane).s(", %t").u32(first).b(b'\n');
+            }
+            (Arch::Amdgpu, SubgroupKind::Elect) => {
+                self.add_decl(String::from_str_in("declare i64 @llvm.amdgcn.ballot.i64(i1)", self.alloc));
+                self.add_decl(String::from_str_in("declare i64 @llvm.cttz.i64(i64, i1 immarg)", self.alloc));
+                self.add_decl(String::from_str_in("declare i32 @llvm.amdgcn.mbcnt.lo(i32, i32)", self.alloc));
+                self.add_decl(String::from_str_in("declare i32 @llvm.amdgcn.mbcnt.hi(i32, i32)", self.alloc));
+                let lo = self.fresh_tmp();
+                let hi = self.fresh_tmp();
+                let lane64 = self.fresh_tmp();
+                let mask = self.fresh_tmp();
+                let first = self.fresh_tmp();
+                let mut w = IrBuf(&mut self.block_bodies);
+                w.s("  %t").u32(lo).s(" = call i32 @llvm.amdgcn.mbcnt.lo(i32 -1, i32 0)\n");
+                w.s("  %t").u32(hi).s(" = call i32 @llvm.amdgcn.mbcnt.hi(i32 -1, i32 %t").u32(lo).s(")\n");
+                w.s("  %t").u32(lane64).s(" = zext i32 %t").u32(hi).s(" to i64\n");
+                w.s("  %t").u32(mask).s(" = call i64 @llvm.amdgcn.ballot.i64(i1 true)\n");
+                w.s("  %t").u32(first).s(" = call i64 @llvm.cttz.i64(i64 %t").u32(mask).s(", i1 true)\n");
+                w.s("  %v").u32(inst).s(" = icmp eq i64 %t").u32(lane64).s(", %t").u32(first).b(b'\n');
+            }
+            _ => unreachable!("is_gpu checked"),
+        }
+        Ok(())
+    }
+
+    fn emit_amdgpu_deriv(
+        &mut self,
+        inst: u32,
+        ty: Ty,
+        kind: GpuDerivKind,
+        val: Value,
+    ) -> Result<(), LowerError> {
+        self.add_decl(String::from_str_in(
+            "declare i32 @llvm.amdgcn.mov.dpp.i32(i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg)",
+            self.alloc,
+        ));
+        let dpp_ctrl: u32 = match kind {
+            GpuDerivKind::Dpdx | GpuDerivKind::DpdxFine => 0x55, // quad permute [1,1,3,3]
+            GpuDerivKind::Dpdy | GpuDerivKind::DpdyFine => 0xaa, // quad permute [2,2,2,2]
+            GpuDerivKind::Fwidth | GpuDerivKind::FwidthFine => 0xb1, // quad swap
+        };
+        if ty != Ty::F32 {
+            return Err(LowerError::UnsupportedForm { inst, what: "amdgpu gpu_deriv expects f32 scalar" });
+        }
+        let bits = self.fresh_tmp();
+        let peer_bits = self.fresh_tmp();
+        let peer = self.fresh_tmp();
+        let mut w = IrBuf(&mut self.block_bodies);
+        w.s("  %t").u32(bits).s(" = bitcast float %v").u32(val.0).s(" to i32\n");
+        w.s("  %t").u32(peer_bits).s(" = call i32 @llvm.amdgcn.mov.dpp.i32(i32 %t").u32(bits)
+            .s(", i32 ").u32(dpp_ctrl).s(", i32 15, i32 15, i1 true)\n");
+        w.s("  %t").u32(peer).s(" = bitcast i32 %t").u32(peer_bits).s(" to float\n");
+        w.s("  %v").u32(inst).s(" = fsub float %t").u32(peer).s(", %v").u32(val.0).b(b'\n');
+        Ok(())
+    }
+
+    fn emit_gpu_tex_sample(
+        &mut self,
+        inst: u32,
+        arch: Arch,
+        ty: Ty,
+        kind: TexSampleKind,
+        tex: Value,
+        samp: Value,
+        coords: blaze_lir::op::Values<'_>,
+    ) -> Result<(), LowerError> {
+        let view = self.view;
+        let sym = match (arch, kind) {
+            (Arch::Nvptx64, TexSampleKind::Implicit) => "__bz_nvvm_tex_sample",
+            (Arch::Nvptx64, TexSampleKind::Lod) => "__bz_nvvm_tex_sample_lod",
+            (Arch::Nvptx64, TexSampleKind::Grad) => "__bz_nvvm_tex_sample_grad",
+            (Arch::Nvptx64, TexSampleKind::Load) => "__bz_nvvm_tex_load",
+            (Arch::Amdgpu, TexSampleKind::Implicit) => "__bz_amdgcn_tex_sample",
+            (Arch::Amdgpu, TexSampleKind::Lod) => "__bz_amdgcn_tex_sample_lod",
+            (Arch::Amdgpu, TexSampleKind::Grad) => "__bz_amdgcn_tex_sample_grad",
+            (Arch::Amdgpu, TexSampleKind::Load) => "__bz_amdgcn_tex_load",
+            _ => unreachable!("is_gpu checked"),
+        };
+        let mut decl = Vec::new_in(self.alloc);
+        {
+            let mut dw = IrBuf(&mut decl);
+            dw.s("declare ");
+            write_ty(&mut dw, view, ty);
+            dw.s(" @").s(sym).s("(ptr, ptr");
+            for c in coords.iter() {
+                dw.s(", ");
+                write_ty(&mut dw, view, view.ty(c));
+            }
+            dw.b(b')');
+        }
+        if let Ok(s) = String::from_utf8(decl) {
+            self.add_decl(s);
+        }
+        let mut w = IrBuf(&mut self.block_bodies);
+        w.s("  %v").u32(inst).s(" = call ");
+        write_ty(&mut w, view, ty);
+        w.s(" @").s(sym).s("(ptr %v").u32(tex.0).s(", ptr %v").u32(samp.0);
+        for c in coords.iter() {
+            w.s(", ");
+            write_ty(&mut w, view, view.ty(c));
+            w.s(" %v").u32(c.0);
+        }
+        w.s(")\n");
+        Ok(())
+    }
+
+    fn emit_gpu_ray_query(
+        &mut self,
+        inst: u32,
+        arch: Arch,
+        ty: Ty,
+        kind: RayQueryKind,
+        args: blaze_lir::op::Values<'_>,
+    ) -> Result<(), LowerError> {
+        let view = self.view;
+        let sym = match (arch, kind) {
+            (Arch::Nvptx64, RayQueryKind::Trace) => "__bz_nvvm_ray_query_trace",
+            (Arch::Nvptx64, RayQueryKind::Occluded) => "__bz_nvvm_ray_query_occluded",
+            (Arch::Amdgpu, RayQueryKind::Trace) => "__bz_amdgcn_ray_query_trace",
+            (Arch::Amdgpu, RayQueryKind::Occluded) => "__bz_amdgcn_ray_query_occluded",
+            _ => unreachable!("is_gpu checked"),
+        };
+        let mut decl = Vec::new_in(self.alloc);
+        {
+            let mut dw = IrBuf(&mut decl);
+            dw.s("declare ");
+            write_ty(&mut dw, view, ty);
+            dw.s(" @").s(sym).b(b'(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    dw.s(", ");
+                }
+                write_ty(&mut dw, view, view.ty(a));
+            }
+            dw.b(b')');
+        }
+        if let Ok(s) = String::from_utf8(decl) {
+            self.add_decl(s);
+        }
+        let mut w = IrBuf(&mut self.block_bodies);
+        w.s("  %v").u32(inst).s(" = call ");
+        write_ty(&mut w, view, ty);
+        w.s(" @").s(sym).b(b'(');
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                w.s(", ");
+            }
+            write_ty(&mut w, view, view.ty(a));
+            w.s(" %v").u32(a.0);
+        }
+        w.s(")\n");
+        Ok(())
     }
 
     fn build_load_metadata(&mut self, ty: Ty, flags: Flags, attrs: Option<MemAttrsRec>) -> AString<'a> {
@@ -2267,7 +3024,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
     ) -> Result<(), LowerError> {
         let view = self.view;
         let sig = view.sig(sig_id);
-        let conv = conv_llvm(sig.conv, Some(inst))?;
+        let conv = conv_llvm(sig.conv, self.input.machine.arch, Some(inst))?;
         let is_variadic = sig.bits & SigRec::VARIADIC != 0;
 
         let (callee_place, callee_sym) = match callee {
@@ -2540,6 +3297,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             match self.input.machine.arch {
                 Arch::Arm64 => constraints.push(String::from_str_in("~{cc}", self.alloc)),
                 Arch::X86_64 => constraints.push(String::from_str_in("~{dirflag},~{fpsr},~{flags}", self.alloc)),
+                Arch::Nvptx64 | Arch::Amdgpu => {}
             }
         }
         if rec.options & (AsmRec::NOMEM | AsmRec::READONLY) == 0 {
@@ -2556,6 +3314,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
                     "~{rax},~{rcx},~{rdx},~{rsi},~{rdi},~{r8},~{r9},~{r10},~{r11}",
                     self.alloc,
                 )),
+                Arch::Nvptx64 | Arch::Amdgpu => {}
             }
         }
 
@@ -3027,6 +3786,17 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
             w.s("], section \"llvm.metadata\"\n");
         }
 
+        // 2b. Workgroup shared memory slots (`SlotKind::WorkgroupShared` -> addrspace(3) globals).
+        for (s_idx, slot) in view.slots.iter().enumerate() {
+            if SlotKind::from_byte(slot.kind) == Some(SlotKind::WorkgroupShared) {
+                let align = 1u64 << u32::from(slot.align);
+                let size = slot.size.max(1);
+                w.s("@__bz_wg_ss").u32(s_idx as u32)
+                    .s(" = internal addrspace(3) global [").u32(size).s(" x i8] undef, align ")
+                    .u64(align).b(b'\n');
+            }
+        }
+
         // 3. Deduplicated LLVM intrinsics / C helpers.
         for d in self.decls.iter() {
             w.s(d.as_str()).b(b'\n');
@@ -3035,10 +3805,14 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
 
         // 4. Root function definition (`@__bz_root`).
         let root_sig = view.sig(SigId(view.head.sig));
-        let root_conv = conv_llvm(root_sig.conv, None)?;
+        let root_conv = conv_llvm(root_sig.conv, machine.arch, None)?;
         let fn_attrs = FnAttrs(view.head.attrs);
 
-        w.s("define dso_local ").s(root_conv).b(b' ');
+        if machine.arch.is_gpu() {
+            w.s("define ").s(root_conv).b(b' ');
+        } else {
+            w.s("define dso_local ").s(root_conv).b(b' ');
+        }
         if root_sig.rets.len() == 1 {
             write_param_attrs(&mut w, view, &root_sig.rets[0], true);
         }
@@ -3069,14 +3843,22 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
         w.s(" {\n");
 
         // Emit blocks in layout order: entry block gets stack slot `alloca`s first.
+        let alloca_as = self.alloca_addr_space();
         for b in 0..view.blocks() {
             let block = Block(b as u32);
             w.s("b").u32(b as u32).s(":\n");
             if b == 0 {
                 for (s_idx, slot) in view.slots.iter().enumerate() {
+                    if SlotKind::from_byte(slot.kind) == Some(SlotKind::WorkgroupShared) {
+                        continue;
+                    }
                     let align = 1u64 << u32::from(slot.align);
                     let size = slot.size.max(1);
-                    w.s("  %ss").u32(s_idx as u32).s(" = alloca [").u32(size).s(" x i8], align ").u64(align).b(b'\n');
+                    w.s("  %ss").u32(s_idx as u32).s(" = alloca [").u32(size).s(" x i8], align ").u64(align);
+                    if alloca_as != 0 {
+                        w.s(", addrspace(").u32(alloca_as).b(b')');
+                    }
+                    w.b(b'\n');
                 }
             } else {
                 let kind = view.block_kind(block);
@@ -3131,10 +3913,13 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
         if fn_attrs.0 & FnAttrs::NORETURN != 0 {
             w.s(" noreturn");
         }
-        if fn_attrs.0 & FnAttrs::NOUNWIND != 0 {
+        if fn_attrs.0 & FnAttrs::NOUNWIND != 0 || machine.arch.is_gpu() {
             w.s(" nounwind");
         } else {
             w.s(" uwtable(sync)");
+        }
+        if fn_attrs.0 & FnAttrs::GPU_CONVERGENT != 0 {
+            w.s(" convergent");
         }
         if fn_attrs.0 & FnAttrs::COLD != 0 {
             w.s(" cold");
@@ -3147,7 +3932,7 @@ impl<'i, 'a, P: Planted<OptPlant>> LowerCtx<'i, 'a, P> {
         }
         if fn_attrs.0 & FnAttrs::NAKED != 0 {
             w.s(" naked");
-        } else {
+        } else if !machine.arch.is_gpu() {
             w.s(" \"frame-pointer\"=\"all\"");
         }
         match fn_attrs.inline() {
@@ -3282,17 +4067,29 @@ enum CallMode {
 // -------------------------------------------------------------------------------------------------
 // Pure formatting / mapping helpers.
 
-fn conv_llvm(conv_byte: u8, inst: Option<u32>) -> Result<&'static str, LowerError> {
-    match Conv::from_byte(conv_byte) {
-        Some(Conv::C) => Ok("ccc"),
-        Some(Conv::SysV64) => Ok("x86_64_sysvcc"),
-        Some(Conv::Win64) => Ok("win64cc"),
-        Some(Conv::Aapcs) => Ok("arm_aapcscc"),
-        Some(Conv::PreserveMost) => Ok("preserve_mostcc"),
-        Some(c @ (Conv::BlazeResult | Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice)) => {
-            Err(LowerError::UnsupportedConv { inst, conv: c })
-        }
-        None => Err(LowerError::UnsupportedConv { inst, conv: Conv::C }),
+fn conv_llvm(conv_byte: u8, arch: Arch, inst: Option<u32>) -> Result<&'static str, LowerError> {
+    match (Conv::from_byte(conv_byte), arch) {
+        (Some(Conv::C), _) => Ok("ccc"),
+        (Some(Conv::SysV64), _) => Ok("x86_64_sysvcc"),
+        (Some(Conv::Win64), _) => Ok("win64cc"),
+        (Some(Conv::Aapcs), _) => Ok("arm_aapcscc"),
+        (Some(Conv::PreserveMost), _) => Ok("preserve_mostcc"),
+        (Some(Conv::GpuKernel), Arch::Nvptx64) => Ok("ptx_kernel"),
+        (Some(Conv::GpuKernel), Arch::Amdgpu) => Ok("amdgpu_kernel"),
+        (Some(Conv::GpuDevice), Arch::Nvptx64) => Ok("ptx_device"),
+        (Some(Conv::GpuDevice), Arch::Amdgpu) => Ok("ccc"),
+        (Some(Conv::GpuVertex), Arch::Amdgpu) => Ok("amdgpu_vs"),
+        (Some(Conv::GpuFragment), Arch::Amdgpu) => Ok("amdgpu_ps"),
+        (Some(c), _) => Err(LowerError::UnsupportedConv { inst, conv: c }),
+        (None, _) => Err(LowerError::UnsupportedConv { inst, conv: Conv::C }),
+    }
+}
+
+fn write_llvm_ptr_as(w: &mut IrBuf<'_, '_>, addr_space: u32) {
+    if addr_space == 0 {
+        w.s("ptr");
+    } else {
+        w.s("ptr addrspace(").u32(addr_space).b(b')');
     }
 }
 
@@ -3315,15 +4112,29 @@ fn write_scalar(w: &mut IrBuf<'_, '_>, s: Scalar) {
 
 fn write_ty(w: &mut IrBuf<'_, '_>, view: View<'_>, ty: Ty) {
     match ty.form() {
-        Form::Scalar => write_scalar(w, ty.elem()),
+        Form::Scalar => {
+            if ty.elem() == Scalar::Ptr {
+                write_llvm_ptr_as(w, llvm_addr_space(ty.addr_space()));
+            } else {
+                write_scalar(w, ty.elem());
+            }
+        }
         Form::Vector => {
             w.b(b'<').u32(ty.lanes()).s(" x ");
-            write_scalar(w, ty.elem());
+            if ty.elem() == Scalar::Ptr {
+                write_llvm_ptr_as(w, llvm_addr_space(ty.addr_space()));
+            } else {
+                write_scalar(w, ty.elem());
+            }
             w.b(b'>');
         }
         Form::Scalable => {
             w.s("<vscale x ").u32(ty.lanes()).s(" x ");
-            write_scalar(w, ty.elem());
+            if ty.elem() == Scalar::Ptr {
+                write_llvm_ptr_as(w, llvm_addr_space(ty.addr_space()));
+            } else {
+                write_scalar(w, ty.elem());
+            }
             w.b(b'>');
         }
         Form::Compound => {

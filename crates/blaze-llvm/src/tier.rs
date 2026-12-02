@@ -9,11 +9,11 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::{Emitted, Machine, Names, Tier, TierError, TierName};
 
 use crate::{
-    PIPELINE_V1,
+    PIPELINE_GPU_V1, PIPELINE_V1,
     driver::{DriverError, Worker},
     ingest::{CompileOutput, IngestError, ingest_object},
     lower::{CompileInput, LowerError, lower_to_ir, target_triple},
-    wire::{CompileRequest, DoneStatus, OfferedBc, OptLevel},
+    wire::{CompileRequest, CompileResponse, DoneStatus, OfferedBc, OptLevel},
 };
 
 /// Configuration for [`LlvmTier`].
@@ -38,6 +38,18 @@ impl<'c> OptConfig<'c> {
             cpu,
             pipeline: PIPELINE_V1,
             opt_level: OptLevel::O2,
+            emit_bitcode: false,
+            deadline_ns,
+        }
+    }
+
+    /// Default GPU configuration targeting `cpu` (e.g. `"sm_80"` or `"gfx1100"`) with
+    /// `blaze-gpu-opt-v1` at `-O3`.
+    pub const fn gpu(cpu: &'c str, deadline_ns: u64) -> OptConfig<'c> {
+        OptConfig {
+            cpu,
+            pipeline: PIPELINE_GPU_V1,
+            opt_level: OptLevel::O3,
             emit_bitcode: false,
             deadline_ns,
         }
@@ -126,6 +138,66 @@ impl<'w, 'c, W: Worker> LlvmTier<'w, 'c, W> {
         )
         .map_err(|e| map_ingest_err(e, input.machine))
     }
+
+    /// Compiles a GPU `Verified<'_>` LIR function (`Arch::Nvptx64` or `Arch::Amdgpu`) through the
+    /// confined `blaze-opt` worker, returning the raw response (`.ptx` text in `resp.assembly` for
+    /// NVPTX, or HSACO/ELF object in `resp.object` for AMDGPU).
+    pub fn compile_gpu_input<'a>(
+        &self,
+        input: &CompileInput<'_>,
+        alloc: Alloc<'a>,
+    ) -> Result<CompileResponse<'a>, TierError> {
+        if !input.machine.arch.is_gpu() {
+            return Err(TierError::Machine { tier: Self::NAME, machine: input.machine });
+        }
+        let mut ir_bytes: AVec<'a, u8> = Vec::new_in(alloc);
+        let lower_map = lower_to_ir(input, &mut ir_bytes, alloc).map_err(map_lower_err)?;
+
+        let features = core::str::from_utf8(input.func.view().features)
+            .map_err(|_| TierError::Refused { tier: Self::NAME, inst: None, what: "non-UTF-8 target features" })?;
+
+        let mut offered_bc: AVec<'a, OfferedBc<'_>> = Vec::with_capacity_in(input.offer.len(), alloc);
+        for item in input.offer {
+            offered_bc.push(OfferedBc { symbol: item.symbol, bitcode: item.bitcode });
+        }
+
+        let req = CompileRequest {
+            job_id: 0,
+            opt_level: self.config.opt_level,
+            emit_bitcode: self.config.emit_bitcode,
+            triple: target_triple(input.machine),
+            cpu: self.config.cpu,
+            features,
+            pipeline: self.config.pipeline,
+            root_sym: lower_map.root_symbol,
+            ir_bytes: ir_bytes.as_slice(),
+            offered_bc: offered_bc.as_slice(),
+        };
+
+        let resp = self
+            .worker
+            .compile(&req, self.config.deadline_ns, alloc)
+            .map_err(map_driver_err)?;
+
+        match resp.status {
+            DoneStatus::Ok => Ok(resp),
+            DoneStatus::VerifyErr => Err(TierError::Refused {
+                tier: Self::NAME,
+                inst: None,
+                what: "blaze-opt rejected GPU LLVM IR verification",
+            }),
+            DoneStatus::PipelineErr => Err(TierError::Refused {
+                tier: Self::NAME,
+                inst: None,
+                what: "blaze-opt GPU optimization pipeline failed",
+            }),
+            DoneStatus::CodegenErr => Err(TierError::Refused {
+                tier: Self::NAME,
+                inst: None,
+                what: "blaze-opt GPU codegen failed",
+            }),
+        }
+    }
 }
 
 impl<W: Worker> Tier for LlvmTier<'_, '_, W> {
@@ -160,7 +232,7 @@ fn map_lower_err(err: LowerError) -> TierError {
             TierError::Refused { tier: TIER, inst: Some(inst), what: "unsplit coroutine op" }
         }
         LowerError::UnsupportedConv { inst, .. } => {
-            TierError::Refused { tier: TIER, inst, what: "Conv::BlazeResult is Sota-only" }
+            TierError::Refused { tier: TIER, inst, what: "calling convention unsupported on this LLVM target" }
         }
         LowerError::TrapCodeOutOfRange { inst, .. } => {
             TierError::Refused { tier: TIER, inst: Some(inst), what: "trap code exceeds imm16" }

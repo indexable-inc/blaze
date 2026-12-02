@@ -367,8 +367,9 @@ void run_compile_job(const blaze_opt_wire::CompileRequest &req) {
     return;
   }
 
-  // 6. Run custom named pipeline (`blaze-opt-v1`): zero interprocedural fact inference!
-  if (req.pipeline != "blaze-opt-v1") {
+  // 6. Run custom named pipeline (`blaze-opt-v1` or `blaze-gpu-opt-v1`): zero interprocedural fact inference!
+  const bool is_gpu_pipeline = (req.pipeline == "blaze-gpu-opt-v1");
+  if (req.pipeline != "blaze-opt-v1" && !is_gpu_pipeline) {
     llvm::finalizeLLVMOptimizationRemarks(ctx);
     send_msg(blaze_opt_wire::done(req.job_id, DoneStatus::PipelineErr, "unknown pipeline: " + req.pipeline));
     return;
@@ -429,20 +430,25 @@ void run_compile_job(const blaze_opt_wire::CompileRequest &req) {
     llvm::WriteBitcodeToFile(*mod, bc_os);
   }
 
-  // 8. Emit relocatable native object into memory buffer.
-  llvm::SmallVector<char, 0> obj_buf;
+  // 8. Emit target assembly (`.ptx` for NVPTX) or relocatable object into memory buffer.
+  const bool emit_asm = triple.isNVPTX() || (is_gpu_pipeline && triple.isAMDGPU() && req.opt_level == blaze_opt_wire::OptLevel::O0);
+  llvm::SmallVector<char, 0> out_buf;
   {
-    llvm::raw_svector_ostream obj_os(obj_buf);
+    llvm::raw_svector_ostream out_os(out_buf);
     llvm::legacy::PassManager codegen_pm;
-    if (tm->addPassesToEmitFile(codegen_pm, obj_os, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-      send_msg(blaze_opt_wire::done(req.job_id, DoneStatus::CodegenErr, "TargetMachine cannot emit ObjectFile"));
+    const auto file_type = emit_asm ? llvm::CodeGenFileType::AssemblyFile : llvm::CodeGenFileType::ObjectFile;
+    if (tm->addPassesToEmitFile(codegen_pm, out_os, nullptr, file_type)) {
+      send_msg(blaze_opt_wire::done(
+          req.job_id, DoneStatus::CodegenErr,
+          emit_asm ? "TargetMachine cannot emit AssemblyFile" : "TargetMachine cannot emit ObjectFile"));
       return;
     }
     codegen_pm.run(*mod);
   }
 
   // 9. Stream outputs and completion status back to blaze.
-  send_out(req.job_id, OutKind::Object, llvm::StringRef(obj_buf.data(), obj_buf.size()));
+  send_out(req.job_id, emit_asm ? OutKind::Assembly : OutKind::Object,
+           llvm::StringRef(out_buf.data(), out_buf.size()));
   send_out(req.job_id, OutKind::Remarks, llvm::StringRef(remarks_buf.data(), remarks_buf.size()));
   if (req.emit_bitcode) {
     send_out(req.job_id, OutKind::Bitcode, llvm::StringRef(bitcode_buf.data(), bitcode_buf.size()));
@@ -460,7 +466,7 @@ int main(int argc, char **argv) {
     stop(BadUsage);
   }
 
-  // Initialize AArch64 and X86 LLVM backends once before confinement.
+  // Initialize AArch64, X86, NVPTX, and AMDGPU LLVM backends once before confinement.
   LLVMInitializeAArch64TargetInfo();
   LLVMInitializeAArch64Target();
   LLVMInitializeAArch64TargetMC();
@@ -472,6 +478,17 @@ int main(int argc, char **argv) {
   LLVMInitializeX86TargetMC();
   LLVMInitializeX86AsmPrinter();
   LLVMInitializeX86AsmParser();
+
+  LLVMInitializeNVPTXTargetInfo();
+  LLVMInitializeNVPTXTarget();
+  LLVMInitializeNVPTXTargetMC();
+  LLVMInitializeNVPTXAsmPrinter();
+
+  LLVMInitializeAMDGPUTargetInfo();
+  LLVMInitializeAMDGPUTarget();
+  LLVMInitializeAMDGPUTargetMC();
+  LLVMInitializeAMDGPUAsmPrinter();
+  LLVMInitializeAMDGPUAsmParser();
 
   // Confine process BEFORE reading or sending any wire message.
   blaze_opt_wire::Confinement conf = confine();

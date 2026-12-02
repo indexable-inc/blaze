@@ -940,6 +940,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-gpu-emit"
+version = "0.0.0"
+dependencies = [
+ "blaze-fixed",
+ "blaze-lir",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-h1"
 version = "0.0.0"
 dependencies = [
