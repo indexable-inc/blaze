@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-272 invariants, 51 refinements, 13 reference models.
-By level: 225 tested, 82 simulated, 1 model-checked, 15 proved.
+273 invariants, 51 refinements, 13 reference models.
+By level: 225 tested, 83 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -596,6 +596,8 @@ By level: 225 tested, 82 simulated, 1 model-checked, 15 proved.
   Controls: `a_swap_that_frees_at_once`.
 - **`each_call_asks_the_device_for_exactly_what_its_durability_says`** *simulated* (`crates/blaze-std/src/tests/syncs.rs`): an unsynced call asks nothing of the device (`Started` only begins a write-back and a name sync), and a synced one asks exactly its contract's syncs, in order.
   Controls: `an_unsynced_rename_that_syncs`, `a_synced_call_that_skips_the_directory_sync`.
+- **`writers_in_several_processes_never_break_one_another`** *simulated* (`crates/blaze-std/src/tests/writers.rs`): processes publishing at once into one folder never fail one another; a commit's name reads back whole once it returned; a reader sees each content-named file absent or whole and the mutable one as one writer's whole content; and a durable publish that returned survives a power cut whole.
+  Controls: `a_temporary_shared_across_processes`, `a_publish_that_replaces`.
 - **`property_datetime_epoch_and_rfc3339_round_trip`** *tested* (`crates/blaze-std/src/time.rs`): datetime epoch and RFC3339 conversions round-trip accurately including century leap-year rules.
   Controls: `missing_century_leap_rule`.
 - **`property_uuid_v7_round_trip_and_monotonic_time`** *tested* (`crates/blaze-std/src/uuid.rs`): UUID v7 encoding, parsing, and version/variant bits round-trip and preserve timestamp ordering.
@@ -923,7 +925,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5418 claims. By level: 32 none, 481 unverified, 397 obligation, 4459 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
+5422 claims. By level: 32 none, 481 unverified, 397 obligation, 4463 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -967,7 +969,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-std | 0 | 70 | 19 | 1554 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 90 | 1771 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 90 | 1775 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
@@ -1205,7 +1207,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-sys::macos::fcopyfile#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:196`): `fcopyfile` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::getentropy#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:219`): `getentropy` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::getentropy#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:219`): `getentropy` is nopanic Unverified: libSystem C syscall.
-- **`blaze-sys::macos::getpid#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:448`): `getpid` is nonblocking Unverified: getpid is a non-blocking process id query.
+- **`blaze-sys::macos::getpid#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:456`): `getpid` is nonblocking Unverified: getpid is a non-blocking process id query.
 - **`blaze-sys::macos::ioctl#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:208`): `ioctl` is noalloc Unverified: libSystem C syscall.
 - **`blaze-sys::macos::ioctl#2`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:208`): `ioctl` is nopanic Unverified: libSystem C syscall.
 - **`blaze-sys::macos::kevent_id#1`** *unverified* trusted (`crates/blaze-sys/src/macos.rs:161`): `kevent_id` is noalloc Unverified: libSystem C syscall.
