@@ -22,10 +22,14 @@
 use blaze_code::record::Symbol;
 use blaze_lir::{
     Op, Verified, View,
-    body::{Bodies, BodyId, DatumId, Target},
+    body::{Bodies, BodyId, Datum, DatumId, Target},
     func::{FnAttrs, RefId, RefKind},
-    inline::{InlinePolicy, SiteWeights},
-    lto::{ModuleBody, OptimizedBody, lto_optimize_module, tarjan_sccs},
+    inline::{ImportedRef, InlinePolicy, SiteWeights},
+    lto::{
+        IndirectProfiles, ModuleBody, NoIndirectProfiles, OptimizedBody, SotaLtoOpts,
+        lto_optimize_module_sota, tarjan_sccs,
+    },
+    simplify::RegBudget,
     superopt::SuperoptOpts,
     verify_in,
 };
@@ -53,6 +57,14 @@ pub struct ModuleFn<'a> {
     pub names: &'a dyn Names,
 }
 
+/// One static or vtable datum supplied alongside [`ModuleFn`]s so whole-program CHA and `BPG1`
+/// PIC devirtualization can inspect `&dyn Trait` / `using` vtable method slots.
+#[derive(Clone, Copy)]
+pub struct ModuleDatum<'a> {
+    pub symbol: Symbol,
+    pub datum: Datum<'a>,
+}
+
 /// Configuration for [`compile_module_a64`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct SotaModuleOpts {
@@ -62,6 +74,8 @@ pub struct SotaModuleOpts {
     pub superopt: Option<SuperoptOpts>,
     pub auto_vectorize: bool,
     pub max_rounds: u32,
+    /// Minimum PGO hit percentage (`0..=100`) required for speculative PIC devirtualization.
+    pub min_devirt_hit_percent: u8,
 }
 
 impl SotaModuleOpts {
@@ -83,6 +97,7 @@ impl SotaModuleOpts {
             superopt: Some(SuperoptOpts::apple_silicon()),
             auto_vectorize: true,
             max_rounds: 3,
+            min_devirt_hit_percent: 80,
         }
     }
 
@@ -104,6 +119,7 @@ impl SotaModuleOpts {
             superopt: None,
             auto_vectorize: true,
             max_rounds: 3,
+            min_devirt_hit_percent: 80,
         }
     }
 }
@@ -127,26 +143,40 @@ pub struct SotaModuleOut<'a> {
     pub page_order: Vec<PlacedFn, Alloc<'a>>,
 }
 
-/// [`Bodies`] view over the original input slice of [`ModuleFn`], resolving `RefKind::Func`
-/// references via each function's [`Names`] table.
+/// [`Bodies`] view over the original input slice of [`ModuleFn`] and optional [`ModuleDatum`]s,
+/// resolving `RefKind::Func`/`Static`/`Vtable`/`Tls` references via each function's [`Names`]
+/// table.
 struct InputBodies<'a, 'b, 'f> {
     fns: &'b [ModuleFn<'f>],
     by_sym: Vec<([u8; 32], usize), Alloc<'a>>,
+    datums: &'b [ModuleDatum<'f>],
+    datums_by_sym: Vec<([u8; 32], usize), Alloc<'a>>,
 }
 
 impl<'a, 'b, 'f> InputBodies<'a, 'b, 'f> {
-    fn new(fns: &'b [ModuleFn<'f>], alloc: Alloc<'a>) -> Self {
+    fn new(fns: &'b [ModuleFn<'f>], datums: &'b [ModuleDatum<'f>], alloc: Alloc<'a>) -> Self {
         let mut by_sym: Vec<([u8; 32], usize), Alloc<'a>> = Vec::with_capacity_in(fns.len(), alloc);
         for (i, f) in fns.iter().enumerate() {
             by_sym.push((f.symbol.0, i));
         }
         by_sym.sort_unstable();
-        Self { fns, by_sym }
+        let mut datums_by_sym: Vec<([u8; 32], usize), Alloc<'a>> =
+            Vec::with_capacity_in(datums.len(), alloc);
+        for (i, d) in datums.iter().enumerate() {
+            datums_by_sym.push((d.symbol.0, i));
+        }
+        datums_by_sym.sort_unstable();
+        Self { fns, by_sym, datums, datums_by_sym }
     }
 
     fn find_idx(&self, sym: [u8; 32]) -> Option<usize> {
         let at = self.by_sym.binary_search_by(|row| row.0.cmp(&sym)).ok()?;
         self.by_sym.get(at).map(|row| row.1)
+    }
+
+    fn find_datum_idx(&self, sym: [u8; 32]) -> Option<usize> {
+        let at = self.datums_by_sym.binary_search_by(|row| row.0.cmp(&sym)).ok()?;
+        self.datums_by_sym.get(at).map(|row| row.1)
     }
 }
 
@@ -187,6 +217,16 @@ impl Bodies for InputBodies<'_, '_, '_> {
             RefKind::Data => None,
         }
     }
+
+    fn datum(&self, id: DatumId) -> Option<Datum<'_>> {
+        let idx = self.find_datum_idx(id.0)?;
+        self.datums.get(idx).map(|d| d.datum)
+    }
+
+    fn body(&self, id: BodyId) -> Option<View<'_>> {
+        let idx = self.find_idx(id.0)?;
+        self.fns.get(idx).map(|f| f.func.view())
+    }
 }
 
 /// [`Names`] adapter that transparently resolves both original `Outside` references on body
@@ -216,6 +256,9 @@ impl<'a, 'b, 'f> ImportedNames<'a, 'b, 'f> {
             let mut next = None;
             for imp in self.lto_bodies.get(cur_idx)?.imported_refs.iter() {
                 if RefKind::from_word(imp.rec.kind) == Some(want_kind) && imp.rec.place == place {
+                    if imp.source_ref == ImportedRef::DIRECT_BODY_REF && want_kind == RefKind::Func {
+                        return Some(Named::Symbol(Symbol(imp.source_body.0)));
+                    }
                     let src_idx = self.find_idx(imp.source_body.0)?;
                     let src_row = self.lto_bodies.get(src_idx)?.func.view().refs.get(imp.source_ref.index())?;
                     let src_outside = match of {
@@ -340,8 +383,9 @@ fn direct_callee_idx(
     input_bodies.find_idx(sym.0)
 }
 
-/// Compiles a whole module of verified LIR functions through `ThinLTO` cross-function inlining,
-/// `Sota`'s full mid-end optimization pipeline, and bottom-up IPRA AArch64 code generation.
+/// Compiles a whole module of verified LIR functions through `ThinLTO` whole-program CHA/PIC
+/// devirtualization, cross-function inlining (`lto_optimize_module_sota`), `Sota`'s full mid-end
+/// optimization pipeline, and bottom-up IPRA AArch64 code generation.
 ///
 /// No fallback (rule 3): a failed inlining, a mid-end pass that fails or breaks verify, and a
 /// function `isel` refuses (inline `asm!`, `f128`, ...) are each the module's error, naming the
@@ -349,6 +393,19 @@ fn direct_callee_idx(
 pub fn compile_module_a64<'a, 'f>(
     fns: &[ModuleFn<'f>],
     weights: &dyn SiteWeights,
+    opts: SotaModuleOpts,
+    alloc: Alloc<'a>,
+) -> Result<SotaModuleOut<'a>, TierError> {
+    compile_module_a64_with_profiles(fns, &[], weights, &NoIndirectProfiles, opts, alloc)
+}
+
+/// Whole-module SOTA compilation with explicit vtable/static [`ModuleDatum`]s and `BPG1`
+/// [`IndirectProfiles`] driving closed-world CHA and profile-guided PIC devirtualization.
+pub fn compile_module_a64_with_profiles<'a, 'f>(
+    fns: &[ModuleFn<'f>],
+    datums: &[ModuleDatum<'f>],
+    weights: &dyn SiteWeights,
+    indirect: &dyn IndirectProfiles,
     opts: SotaModuleOpts,
     alloc: Alloc<'a>,
 ) -> Result<SotaModuleOut<'a>, TierError> {
@@ -360,10 +417,13 @@ pub fn compile_module_a64<'a, 'f>(
         });
     }
     let n = fns.len();
-    let input_bodies = InputBodies::new(fns, alloc);
+    let input_bodies = InputBodies::new(fns, datums, alloc);
 
-    // 1. Bottom-up Tarjan SCC ThinLTO: pre-inline simplify, priority-guided cross-function
-    //    inlining honoring `FnAttrs` & PGO weights, and post-inline SROA/propagate/DCE.
+    // 1. Whole-program SOTA ThinLTO (`lto_optimize_module_sota`): Closed-World CHA + BPG1 PIC
+    //    devirtualization, bottom-up Tarjan SCC priority-guided cross-function inlining honoring
+    //    `FnAttrs` & PGO weights, self-TCE, and post-inline SROA/aegraph/BCE/memopt.
+    //    Per-function vectorization/unrolling/superopt run in Step 2 (`optimize_sota_midend`) so
+    //    each pass reports its exact `MidendPass` and loops are never double-unrolled.
     let mut mod_bodies: Vec<ModuleBody<Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
     for f in fns {
         mod_bodies.push(ModuleBody {
@@ -371,12 +431,27 @@ pub fn compile_module_a64<'a, 'f>(
             func: f.func.view().to_func_in(alloc),
         });
     }
-    let lto = lto_optimize_module(mod_bodies, &input_bodies, weights, opts.policy, alloc).map_err(|error| {
-        TierError::Pass {
-            tier: TierName::Sota,
-            pass: MidendPass::LtoOptimizeModule.as_str(),
-            error,
-        }
+    let lto_opts = SotaLtoOpts {
+        reg_budget: RegBudget::AARCH64,
+        max_aegraph_rounds: opts.max_rounds.min(1),
+        min_devirt_hit_percent: opts.min_devirt_hit_percent,
+        auto_vectorize: false,
+        scalar_unroll: false,
+        superopt: None,
+    };
+    let lto = lto_optimize_module_sota(
+        mod_bodies,
+        &input_bodies,
+        weights,
+        indirect,
+        opts.policy,
+        lto_opts,
+        alloc,
+    )
+    .map_err(|error| TierError::Pass {
+        tier: TierName::Sota,
+        pass: MidendPass::LtoOptimizeModule.as_str(),
+        error,
     })?;
 
     // 2. Run full Sota per-function mid-end optimization pipeline on every post-inline body,
@@ -748,6 +823,7 @@ impl Sota {
             superopt: self.superopt,
             auto_vectorize: self.auto_vectorize,
             max_rounds: self.max_rounds,
+            min_devirt_hit_percent: 80,
         };
         compile_module_a64(fns, weights, opts, alloc)
     }
@@ -1518,5 +1594,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compile_module_a64_with_profiles_devirtualizes_single_impl_dyn_trait_via_sota_lto() {
+        use blaze_lir::body::{BodyId, Datum, DatumReloc, Target};
+        use blaze_lir::func::SlotKind;
+        use blaze_lir::lto::NoIndirectProfiles;
+
+        let alloc = test_alloc();
+        let opts = SotaModuleOpts::for_export(MAC_ARM64);
+
+        let sym_root = Symbol::of_name("sota_cha_test::root");
+        let sym_dispatch = Symbol::of_name("sota_cha_test::dispatch");
+        let sym_impl_a = Symbol::of_name("sota_cha_test::impl_a");
+        let sym_vt_a = Symbol::of_name("sota_cha_test::vtable_a");
+
+        struct FuncAndVtNames<'a>(&'a [(u32, Symbol)], &'a [(u32, Symbol)]);
+        impl Names for FuncAndVtNames<'_> {
+            fn name(&self, of: Outside) -> Option<Named<'_>> {
+                match of {
+                    Outside::Func(p) => self.0.iter().find(|&&(q, _)| q == p).map(|&(_, s)| Named::Symbol(s)),
+                    Outside::Vtable(p) => self.1.iter().find(|&&(q, _)| q == p).map(|&(_, s)| Named::Symbol(s)),
+                    _ => None,
+                }
+            }
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
+        }
+
+        // impl_a(self_ptr: PTR, x: I64) -> I64 { *self_ptr + x * 3 + 5 }
+        let func_impl_a = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let sp = b.param(Ty::PTR);
+            let x = b.param(Ty::I64);
+            let st = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
+            let c3 = b.iconst(Ty::I64, 3);
+            let prod = b.binary(Op::Mul, Flags::NONE, x, c3);
+            let c5 = b.iconst(Ty::I64, 5);
+            let t = b.binary(Op::Add, Flags::NONE, prod, c5);
+            let res = b.binary(Op::Add, Flags::NONE, st, t);
+            b.ret(&[res]);
+            b.finish_checked().expect("impl_a builds")
+        };
+
+        // dispatch(self_ptr: PTR, vt: PTR, x: I64) -> I64 { (load vt+24)(self_ptr, x) }
+        let func_dispatch = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            let msig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let sp = b.param(Ty::PTR);
+            let vt = b.param(Ty::PTR);
+            let x = b.param(Ty::I64);
+            let fp = b.load(Ty::PTR, Flags::NONE, vt, 24, MemAttrs::aligned(3));
+            let res = b.call_indirect(Flags::NONE, fp, msig, &[sp, x]);
+            b.ret(&[res]);
+            b.finish_checked().expect("dispatch builds")
+        };
+
+        // root(x: I64) -> I64 { let st = 100; dispatch(&st, &VTABLE_A, x) }
+        let func_root = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            let dsig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let disp_ref = b.reference(RefKind::Func, 0);
+            let vt_ref = b.reference(RefKind::Vtable, 0);
+            let slot = b.slot(8, 3, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let sp = b.slot_addr(slot);
+            let c100 = b.iconst(Ty::I64, 100);
+            b.store(Flags::NONE, c100, sp, 0, MemAttrs::aligned(3));
+            let vt = b.data_addr(vt_ref);
+            let res = b.call(Flags::NONE, disp_ref, dsig, &[sp, vt, x]);
+            b.ret(&[res]);
+            b.finish_checked().expect("root builds")
+        };
+
+        let root_names = FuncAndVtNames(&[(0, sym_dispatch)], &[(0, sym_vt_a)]);
+        let empty_names = FuncAndVtNames(&[], &[]);
+
+        let vt_bytes = [0u8; 32];
+        let vt_relocs = [DatumReloc { offset: 24, target: Target::Func(BodyId(sym_impl_a.0)), addend: 0 }];
+        let datums = [super::ModuleDatum {
+            symbol: sym_vt_a,
+            datum: Datum { bytes: &vt_bytes, align: 3, relocs: &vt_relocs, writable: false },
+        }];
+
+        let fns = [
+            ModuleFn { symbol: sym_root, func: verify(func_root.view()).unwrap(), names: &root_names },
+            ModuleFn { symbol: sym_dispatch, func: verify(func_dispatch.view()).unwrap(), names: &empty_names },
+            ModuleFn { symbol: sym_impl_a, func: verify(func_impl_a.view()).unwrap(), names: &empty_names },
+        ];
+
+        let out = super::compile_module_a64_with_profiles(
+            &fns,
+            &datums,
+            &NoWeights,
+            &NoIndirectProfiles,
+            opts,
+            alloc,
+        )
+        .expect("whole-module SOTA CHA compilation succeeds");
+
+        let root_out = &out.functions[0];
+        assert!(out.total_inlined_bodies >= 2, "expected impl_a -> dispatch -> root to inline completely");
+        assert!(
+            !root_out.emitted.relocs.iter().any(|r| matches!(r.kind, RelocKind::Branch26)),
+            "devirtualized single-impl dyn root must have zero direct call relocs"
+        );
+        assert!(
+            !decode_words(&root_out.emitted.code).any(|w| (w & 0xfc00_0000) == 0x9400_0000),
+            "devirtualized root must contain zero direct `bl` calls"
+        );
+        assert!(
+            !decode_words(&root_out.emitted.code).any(|w| (w & 0xffff_fc1f) == 0xd63f_0000),
+            "devirtualized root must contain zero indirect `blr` calls"
+        );
     }
 }

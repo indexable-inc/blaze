@@ -40,10 +40,12 @@ pub(crate) use sched::{
     item_home_worker,
 };
 pub(crate) use unified::{
-    BLZLIR02_MAGIC, DepBodyIrPool, DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome,
-    UnifiedScratch, capture_built_lir_in, compile_blzlir_to_sota_in, compile_blzlir_to_sota_shared,
-    decode_built_lir_in, encode_built_lir_in, maybe_encode_dep_body_ir,
-    probe_shared_extended_head, snapshot_probe, try_make_unified, try_make_unified_with_cas,
+    BLZLIR02_MAGIC, BlzlirBodyCache, CachedBlzlirEntry, CompiledSota, DepBodyIrPool,
+    DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome, UnifiedScratch,
+    capture_built_lir_in, compile_blzlir_to_sota_in, compile_blzlir_to_sota_shared,
+    compile_blzlir_to_sota_with_cache_in, decode_built_lir_in, encode_built_lir_in,
+    maybe_encode_dep_body_ir, probe_shared_extended_head, scan_blzlir_direct_callees,
+    snapshot_probe, try_make_unified, try_make_unified_with_cas,
 };
 pub(crate) use worker::{
     CompileError, CompileOutcome, CompileRequest, CompileSuccess, LirKeySpec, RunCratesSource,
@@ -127,6 +129,7 @@ impl CodePool {
         procs: Procs<'n>,
         config: JitConfig,
         tier_arena: &'t Arena,
+        blzlir_cache: Option<&'s BlzlirBodyCache>,
         machine: ExportLtoMachine,
         collect_sizes: bool,
         heap: &'static Heap,
@@ -145,6 +148,7 @@ impl CodePool {
             procs,
             config,
             tier_arena,
+            blzlir_cache,
             machine,
             collect_sizes,
             heap,

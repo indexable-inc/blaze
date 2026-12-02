@@ -71,9 +71,9 @@ use crate::test_loop::SuiteId;
 use super::permit::PoolGrant;
 use super::procs::{PROCS_WAIT, PoolClock, ProcsSide, WorkerProcsClient, WorkerProcsRelay};
 use super::unified::{
-    DepBodyIrPool, DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome, UnifiedScratch,
-    capture_built_lir_in, compile_blzlir_to_sota_in, maybe_encode_dep_body_ir,
-    reset_and_trim_scratch, try_make_unified,
+    BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome,
+    UnifiedScratch, capture_built_lir_in, compile_blzlir_to_sota_with_cache_in,
+    maybe_encode_dep_body_ir, reset_and_trim_scratch, try_make_unified,
 };
 
 /// Default per-suite resident maker cap on multi-suite test/bin workers (Rule 18).
@@ -712,6 +712,9 @@ pub(crate) struct TierUpOutcome<'t> {
     pub base_key: [u8; 32],
     pub compiled: Option<([u8; 32], &'t [u8])>,
     pub built_lir: Option<([u8; 32], &'t [u8])>,
+    /// Deterministic sorted `(callee_symbol, blzlir_digest)` pairs for every callee spliced into
+    /// this SOTA record by `inline_guided_with_cache` (Rule 21 cache-key inputs).
+    pub inlined_callees: &'t [([u8; 32], [u8; 32])],
 }
 
 // ---------------------------------------------------------------------------
@@ -1371,6 +1374,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
     wake: Option<&WakePipe>,
     out_local: &blaze_mem::ArenaLocal<'t>,
+    blzlir_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
     names_frame: &'w Frame,
     lir_scratch_frame: &mut Frame,
@@ -1397,14 +1401,28 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
         };
         match job {
             TierUpWork::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
-                let compiled = crate::work::unwinding(|| {
-                    compile_blzlir_to_sota_in(blzlir_bytes, machine, lir_scratch_frame, out_local)
+                if let Some(cache) = blzlir_cache {
+                    cache.insert(CodeSymbol(symbol), blzlir_bytes);
+                }
+                let sota = crate::work::unwinding(|| {
+                    compile_blzlir_to_sota_with_cache_in(
+                        CodeSymbol(symbol),
+                        blzlir_bytes,
+                        blzlir_cache,
+                        machine,
+                        lir_scratch_frame,
+                        out_local,
+                    )
                 })
                 .ok()
                 .flatten();
-                if compiled.is_none() {
-                    reset_and_trim_scratch(lir_scratch_frame);
-                }
+                let (compiled, inlined_callees) = match sota {
+                    Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
+                    None => {
+                        reset_and_trim_scratch(lir_scratch_frame);
+                        (None, &[][..])
+                    }
+                };
                 if done_ch
                     .send(
                         wcx,
@@ -1415,6 +1433,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             base_key,
                             compiled,
                             built_lir: None,
+                            inlined_callees,
                         },
                     )
                     .is_err()
@@ -1478,6 +1497,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                         base_key,
                                         compiled: None,
                                         built_lir: None,
+                                        inlined_callees: &[],
                                     },
                                 )
                                 .is_err()
@@ -1516,22 +1536,30 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             lir_scratch_frame,
                             &mut encoded_buf,
                         ) {
-                            return (None, None);
+                            return (None, None, &[][..]);
                         }
                         let lir_bytes: &'t [u8] = out_local.alloc_slice_copy(encoded_buf.as_slice());
+                        if let Some(cache) = blzlir_cache {
+                            cache.insert(CodeSymbol(symbol), lir_bytes);
+                        }
                         let built_lir = lir_cas_key.map(|k| (k, lir_bytes));
-                        let compiled = compile_blzlir_to_sota_in(
+                        let (compiled, inlined_callees) = match compile_blzlir_to_sota_with_cache_in(
+                            CodeSymbol(symbol),
                             lir_bytes,
+                            blzlir_cache,
                             machine,
                             lir_scratch_frame,
                             out_local,
-                        );
-                        (compiled, built_lir)
+                        ) {
+                            Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
+                            None => (None, &[][..]),
+                        };
+                        (compiled, built_lir, inlined_callees)
                     })
                 };
 
                 match outcome {
-                    Ok((compiled, built_lir)) => {
+                    Ok((compiled, built_lir, inlined_callees)) => {
                         lowers = lowers.saturating_add(1);
                         if lowers == 1 {
                             *reset_at = budget.first_make_reset_at(names_frame.used());
@@ -1546,6 +1574,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                     base_key,
                                     compiled,
                                     built_lir,
+                                    inlined_callees,
                                 },
                             )
                             .is_err()
@@ -1593,6 +1622,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                     base_key,
                                     compiled: None,
                                     built_lir: None,
+                                    inlined_callees: &[],
                                 },
                             )
                             .is_err()
@@ -1628,6 +1658,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
     wake: Option<&WakePipe>,
     tier_arena: &'t Arena,
+    blzlir_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
     heap: &'static Heap,
 ) -> Result<(), core::convert::Infallible> {
@@ -1660,6 +1691,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
             done_ch,
             wake,
             &out_local,
+            blzlir_cache,
             machine,
             &names_frame,
             &mut lir_scratch_frame,

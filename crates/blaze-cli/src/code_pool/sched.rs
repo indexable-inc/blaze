@@ -725,6 +725,7 @@ impl TieredJitDriver {
         procs: Procs<'n>,
         config: JitConfig,
         tier_arena: &'t Arena,
+        blzlir_cache: Option<&'s super::unified::BlzlirBodyCache>,
         machine: ExportLtoMachine,
         collect_sizes: bool,
         heap: &'static Heap,
@@ -836,6 +837,7 @@ impl TieredJitDriver {
                         &chans.tier_up_done,
                         Some(&chans.wake),
                         tier_arena,
+                        blzlir_cache,
                         machine,
                         heap,
                     )

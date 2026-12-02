@@ -23,6 +23,11 @@ use blaze_ladder::run::make_one::export_lto::{
 use blaze_ladder::run::make_one::{
     BuiltCallee, BuiltForeignStatic, BuiltLir, EmitMode, Maker, RecordsProgram, Typing,
 };
+use blaze_lir::body::{Bodies, BodyId, DatumId, Target};
+use blaze_lir::func::{RefId, RefKind};
+use blaze_lir::inline::{InlinePolicy, NoWeights, inline_guided_with_cache};
+use blaze_lir::summary::FnSummary;
+use blaze_lir::{Op, View};
 use blaze_mem::ArenaLocal;
 use blaze_own::{AVec, Alloc, Arc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
@@ -859,48 +864,593 @@ where
     ok
 }
 
-fn emit_sota_code_record_in<'a>(
-    blzlir_bytes: &[u8],
-    machine: ExportLtoMachine,
-    scratch: Alloc<'a>,
-) -> Option<([u8; 32], AVec<'a, u8>)> {
-    let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
-    prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
-    let verified = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
+/// Maximum total raw `BLZLIR02` bytes retained in [`BlzlirBodyCache`] for Tier-1 SOTA
+/// cross-function inlining within one run (Rule 18).
+pub(crate) const MAX_BLZLIR_BODY_CACHE_BYTES: usize = 32 << 20;
 
-    let c_text = built.c_text.as_slice();
-    let mut funcs: AVec<'_, Callee<'_>> = Vec::with_capacity_in(built.funcs.len(), scratch);
-    for callee in built.funcs.iter() {
-        match *callee {
-            BuiltCallee::Symbol(sym) => funcs.push(Callee::Symbol(sym)),
-            BuiltCallee::C { start, len } => {
-                let st = usize::try_from(start).ok()?;
-                let end = st.checked_add(usize::try_from(len).ok()?)?;
-                let cname = core::str::from_utf8(c_text.get(st..end)?).ok()?;
-                funcs.push(Callee::C(cname));
-            }
+/// Maximum distinct callee symbols cached in [`BlzlirBodyCache`] (Rule 18).
+pub(crate) const MAX_BLZLIR_BODY_CACHE_ENTRIES: usize = 8_192;
+
+/// Maximum size of one callee `BLZLIR02` payload accepted into [`BlzlirBodyCache`] (Rule 18):
+/// larger functions exceed [`TIER1_INLINE_POLICY`]'s `max_callee_insts` anyway.
+pub(crate) const MAX_BLZLIR_CALLEE_BYTES: usize = 256 << 10;
+
+/// Maximum distinct transitively reachable callees decoded into a worker's scratch frame during
+/// one Tier-1 SOTA compile (Rule 18).
+const MAX_TIER1_CALLEES_PER_FN: usize = 64;
+
+/// Bounded Tier-1 SOTA cross-function inlining policy (`bstr`/`regex-automata`/`memchr` wrappers).
+pub(crate) const TIER1_INLINE_POLICY: InlinePolicy = InlinePolicy {
+    cost_threshold: 45,
+    max_callee_insts: 128,
+    hot_multiplier: 4,
+    hot_weight_threshold: 10,
+    max_depth: 4,
+    max_growth: 512,
+    allow_external_refs: true,
+    allow_loops: true,
+};
+
+/// Immutable, zero-copy shared `BLZLIR02` payload entry inside [`BlzlirBodyCache`].
+#[derive(Clone)]
+pub(crate) struct CachedBlzlirEntry {
+    /// BLAKE3 digest of `bytes` (contributes to Rule 21 SOTA cache keys when spliced).
+    pub digest: [u8; 32],
+    /// Immutable shared `BLZLIR02` wire bytes (`Arc::clone` only; zero duplicate deep-clones).
+    pub bytes: Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+}
+
+struct BlzlirBodyCacheInner {
+    entries: Map<[u8; 32], CachedBlzlirEntry, FixedState, SharedAlloc<'static>>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+/// Thread-safe, bounded, read-only-on-lookup `BLZLIR02` body cache backing Tier-1 SOTA
+/// cross-function `inline_guided_with_cache` (Rules 11, 18, 21, 25).
+pub(crate) struct BlzlirBodyCache {
+    inner: blaze_core::lock::ReadLock<BlzlirBodyCacheInner>,
+    shared: SharedAlloc<'static>,
+}
+
+impl BlzlirBodyCache {
+    pub(crate) fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self::with_limits_in(MAX_BLZLIR_BODY_CACHE_BYTES, MAX_BLZLIR_BODY_CACHE_ENTRIES, shared)
+    }
+
+    pub(crate) fn with_limits_in(
+        max_bytes: usize,
+        max_entries: usize,
+        shared: SharedAlloc<'static>,
+    ) -> Self {
+        Self {
+            inner: blaze_core::lock::ReadLock::new(
+                "blaze code_pool: tier1 blzlir body cache",
+                BlzlirBodyCacheInner {
+                    entries: Map::new(MapOpts {
+                        hasher: FixedState,
+                        alloc: shared,
+                        capacity: Some(max_entries.min(512)),
+                    }),
+                    total_bytes: 0,
+                    max_bytes,
+                    max_entries,
+                },
+            ),
+            shared,
         }
     }
-    let mut c_statics: AVec<'_, ForeignStatic<'_>> =
+
+    /// Inserts or refreshes immutable `BLZLIR02` bytes for `symbol`, enforcing explicit byte and
+    /// entry caps (Rule 18). Returns `true` when the cache was updated.
+    pub(crate) fn insert(&self, symbol: CodeSymbol, blzlir_bytes: &[u8]) -> bool {
+        if blzlir_bytes.len() > MAX_BLZLIR_CALLEE_BYTES || !blzlir_bytes.starts_with(BLZLIR02_MAGIC) {
+            return false;
+        }
+        let digest = blaze_blake3::hash(blzlir_bytes);
+        {
+            let guard = self.inner.read();
+            if let Some(existing) = guard.entries.get(&symbol.0)
+                && existing.digest == digest
+            {
+                return false;
+            }
+        }
+        let mut guard = self.inner.write();
+        if let Some(existing) = guard.entries.get(&symbol.0) {
+            if existing.digest == digest {
+                return false;
+            }
+            let prev_len = existing.bytes.len();
+            let next_total = guard.total_bytes.saturating_sub(prev_len).saturating_add(blzlir_bytes.len());
+            if next_total > guard.max_bytes {
+                return false;
+            }
+            let mut copy = Vec::with_capacity_in(blzlir_bytes.len(), self.shared);
+            copy.extend_from_slice(blzlir_bytes);
+            guard.entries.insert(
+                symbol.0,
+                CachedBlzlirEntry { digest, bytes: Arc::new_in(copy, self.shared) },
+            );
+            guard.total_bytes = next_total;
+            return true;
+        }
+        if guard.entries.len() >= guard.max_entries {
+            return false;
+        }
+        let next_total = guard.total_bytes.saturating_add(blzlir_bytes.len());
+        if next_total > guard.max_bytes {
+            return false;
+        }
+        let mut copy = Vec::with_capacity_in(blzlir_bytes.len(), self.shared);
+        copy.extend_from_slice(blzlir_bytes);
+        guard.entries.insert(
+            symbol.0,
+            CachedBlzlirEntry { digest, bytes: Arc::new_in(copy, self.shared) },
+        );
+        guard.total_bytes = next_total;
+        true
+    }
+
+    /// Zero-copy lookup returning a shared `Arc` handle to the cached `BLZLIR02` bytes and digest.
+    pub(crate) fn get(&self, symbol: CodeSymbol) -> Option<CachedBlzlirEntry> {
+        let guard = self.inner.read();
+        guard.entries.get(&symbol.0).cloned()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, symbol: CodeSymbol) -> bool {
+        self.inner.read().entries.contains_key(&symbol.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.read().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.inner.read().total_bytes
+    }
+}
+
+/// Fast O(1)-skip scan of a `BLZLIR02` payload's `funcs` table (without decoding `Func`!) to
+/// discover up to `limit` direct `BuiltCallee::Symbol` targets for pre-warming [`BlzlirBodyCache`].
+pub(crate) fn scan_blzlir_direct_callees(
+    blzlir_bytes: &[u8],
+    limit: usize,
+    out: &mut AVec<'_, CodeSymbol>,
+) {
+    if limit == 0 {
+        return;
+    }
+    let mut r = LirReader::new(blzlir_bytes);
+    let Some(magic) = r.take(8) else {
+        return;
+    };
+    if magic != BLZLIR02_MAGIC {
+        return;
+    }
+    let Some(func_len_u64) = r.u64() else {
+        return;
+    };
+    let Ok(func_len) = usize::try_from(func_len_u64) else {
+        return;
+    };
+    if r.take(func_len).is_none() {
+        return;
+    }
+    let Some(funcs_len) = r.len() else {
+        return;
+    };
+    for _ in 0..funcs_len {
+        let Some(tag) = r.u8() else {
+            return;
+        };
+        match tag {
+            0 => {
+                let Some(sym) = r.sym() else {
+                    return;
+                };
+                if out.len() < limit {
+                    out.push(sym);
+                } else {
+                    return;
+                }
+            }
+            1 => {
+                if r.u32().is_none() || r.u32().is_none() {
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Output of Tier-1 SOTA compilation with cross-function [`BlzlirBodyCache`] inlining.
+#[derive(Clone, Copy)]
+pub(crate) struct CompiledSota<'t> {
+    pub record_id: [u8; 32],
+    pub code_bytes: &'t [u8],
+    /// Deterministic sorted `(callee_symbol, blzlir_digest)` pairs for every callee spliced into
+    /// this function by `inline_guided_with_cache` (Rule 21 cache-key inputs).
+    pub inlined_callees: &'t [([u8; 32], [u8; 32])],
+}
+
+struct DecodedBlzlirCallee<'a> {
+    sym: CodeSymbol,
+    digest: [u8; 32],
+    built: BuiltLir<Alloc<'a>>,
+}
+
+/// Frame-scoped, read-only [`Bodies`] provider over decoded `BLZLIR02` callees from
+/// [`BlzlirBodyCache`] for Tier-1 SOTA `inline_guided_with_cache` (Rules 11, 18, 25).
+struct BlzlirBodies<'r, 'a> {
+    root_id: BodyId,
+    root: &'r BuiltLir<Alloc<'a>>,
+    callees: AVec<'a, DecodedBlzlirCallee<'a>>,
+    by_id: Map<BodyId, usize, FixedState, Alloc<'a>>,
+}
+
+impl<'r, 'a> BlzlirBodies<'r, 'a> {
+    fn build(
+        root_sym: CodeSymbol,
+        root: &'r BuiltLir<Alloc<'a>>,
+        cache: &BlzlirBodyCache,
+        machine: ExportLtoMachine,
+        scratch: Alloc<'a>,
+    ) -> Self {
+        let root_id = BodyId(root_sym.0);
+        let mut callees: AVec<'a, DecodedBlzlirCallee<'a>> = Vec::new_in(scratch);
+        let mut by_id: Map<BodyId, usize, FixedState, Alloc<'a>> = Map::new(MapOpts {
+            hasher: FixedState,
+            alloc: scratch,
+            capacity: Some(16),
+        });
+        let mut visited: Set<[u8; 32], FixedState, Alloc<'a>> = Set::new(SetOpts {
+            hasher: FixedState,
+            alloc: scratch,
+            capacity: Some(32),
+        });
+        visited.insert(root_sym.0);
+
+        // Bounded BFS over direct `BuiltCallee::Symbol` edges up to `TIER1_INLINE_POLICY.max_depth`.
+        let mut frontier: AVec<'a, (CodeSymbol, u8)> = Vec::new_in(scratch);
+        for callee in root.funcs.iter() {
+            if let BuiltCallee::Symbol(sym) = *callee
+                && visited.insert(sym.0)
+            {
+                frontier.push((sym, 1));
+            }
+        }
+        let mut head = 0usize;
+        while head < frontier.len() && callees.len() < MAX_TIER1_CALLEES_PER_FN {
+            let (sym, depth) = frontier[head];
+            head += 1;
+            let Some(entry) = cache.get(sym) else {
+                continue;
+            };
+            let Some(mut decoded) = decode_built_lir_in(entry.bytes.as_slice(), scratch) else {
+                continue;
+            };
+            if !decoded.func.view().data_positions.is_empty() {
+                continue;
+            }
+            if prepare_built_lir_in_place(&mut decoded, machine, scratch).is_err()
+                || blaze_lir::verify::verify_in(decoded.func.view(), scratch).is_err()
+            {
+                continue;
+            }
+            if depth < TIER1_INLINE_POLICY.max_depth {
+                for next in decoded.funcs.iter() {
+                    if let BuiltCallee::Symbol(next_sym) = *next
+                        && visited.insert(next_sym.0)
+                    {
+                        frontier.push((next_sym, depth.saturating_add(1)));
+                    }
+                }
+            }
+            let idx = callees.len();
+            callees.push(DecodedBlzlirCallee { sym, digest: entry.digest, built: decoded });
+            by_id.insert(BodyId(sym.0), idx);
+        }
+
+        Self { root_id, root, callees, by_id }
+    }
+
+    #[inline]
+    fn built_of(&self, id: BodyId) -> Option<&BuiltLir<Alloc<'a>>> {
+        if id == self.root_id {
+            return Some(self.root);
+        }
+        let &idx = self.by_id.get(&id)?;
+        self.callees.get(idx).map(|c| &c.built)
+    }
+}
+
+fn synthetic_c_callee_id(cname: &str) -> BodyId {
+    let mut h = blaze_ids::Hasher::new("blaze code_pool blzlir c callee 1");
+    h.part(cname.as_bytes());
+    BodyId(h.finish().0)
+}
+
+fn synthetic_item_datum_id(domain: &'static str, item: ItemKey) -> DatumId {
+    let mut h = blaze_ids::Hasher::new(domain);
+    h.part(&item.0.to_le_bytes());
+    DatumId(h.finish().0)
+}
+
+impl Bodies for BlzlirBodies<'_, '_> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        let src = self.built_of(from)?;
+        let rec = src.func.view().refs.get(reference.index())?;
+        if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+            return None;
+        }
+        let place = usize::try_from(rec.place).ok()?;
+        let BuiltCallee::Symbol(sym) = *src.funcs.get(place)? else {
+            return None;
+        };
+        let cid = BodyId(sym.0);
+        let &cidx = self.by_id.get(&cid)?;
+        self.callees.get(cidx).map(|c| (cid, c.built.func.view()))
+    }
+
+    fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
+        let src = self.built_of(from)?;
+        let rec = src.func.view().refs.get(reference.index())?;
+        let kind = RefKind::from_word(rec.kind)?;
+        let place = usize::try_from(rec.place).ok()?;
+        match kind {
+            RefKind::Func => match *src.funcs.get(place)? {
+                BuiltCallee::Symbol(sym) => Some(Target::Func(BodyId(sym.0))),
+                BuiltCallee::C { start, len } => {
+                    let st = usize::try_from(start).ok()?;
+                    let end = st.checked_add(usize::try_from(len).ok()?)?;
+                    let cname = core::str::from_utf8(src.c_text.get(st..end)?).ok()?;
+                    Some(Target::Func(synthetic_c_callee_id(cname)))
+                }
+            },
+            RefKind::Static => {
+                let item = *src.statics.get(place)?;
+                Some(Target::Datum(synthetic_item_datum_id("blaze code_pool blzlir static 1", item)))
+            }
+            RefKind::Vtable => {
+                let vsym = *src.vtables.get(place)?;
+                Some(Target::Datum(DatumId(vsym.0)))
+            }
+            RefKind::Tls => {
+                let item = *src.tls.get(place)?;
+                Some(Target::Datum(synthetic_item_datum_id("blaze code_pool blzlir tls 1", item)))
+            }
+            RefKind::Data => None,
+        }
+    }
+
+    fn body(&self, id: BodyId) -> Option<View<'_>> {
+        self.built_of(id).map(|b| b.func.view())
+    }
+}
+
+fn put_at_place<T: Copy>(vec: &mut AVec<'_, T>, place: usize, val: T, fill: T) {
+    if place >= vec.len() {
+        vec.resize(place + 1, fill);
+    }
+    vec[place] = val;
+}
+
+fn resolve_built_callee<'a>(
+    built: &'a BuiltLir<Alloc<'a>>,
+    place: usize,
+) -> Option<Callee<'a>> {
+    match *built.funcs.get(place)? {
+        BuiltCallee::Symbol(sym) => Some(Callee::Symbol(sym)),
+        BuiltCallee::C { start, len } => {
+            let st = usize::try_from(start).ok()?;
+            let end = st.checked_add(usize::try_from(len).ok()?)?;
+            let cname = core::str::from_utf8(built.c_text.get(st..end)?).ok()?;
+            Some(Callee::C(cname))
+        }
+    }
+}
+
+fn emit_sota_code_record_with_cache_in<'a>(
+    root_symbol: CodeSymbol,
+    blzlir_bytes: &[u8],
+    body_cache: Option<&BlzlirBodyCache>,
+    machine: ExportLtoMachine,
+    scratch: Alloc<'a>,
+) -> Option<([u8; 32], AVec<'a, u8>, AVec<'a, ([u8; 32], [u8; 32])>)> {
+    let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
+    prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
+    let verified_pre = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
+
+    let orig_unreachables = verified_pre
+        .view()
+        .ops
+        .iter()
+        .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
+        .count();
+
+    let mut funcs: AVec<'a, Callee<'a>> = Vec::with_capacity_in(built.funcs.len(), scratch);
+    for place in 0..built.funcs.len() {
+        funcs.push(resolve_built_callee(&built, place)?);
+    }
+    let mut statics: AVec<'a, ItemKey> = Vec::with_capacity_in(built.statics.len(), scratch);
+    statics.extend_from_slice(built.statics.as_slice());
+    let mut c_statics: AVec<'a, ForeignStatic<'a>> =
         Vec::with_capacity_in(built.c_statics.len(), scratch);
     for cs in built.c_statics.iter() {
         let st = usize::try_from(cs.start).ok()?;
         let end = st.checked_add(usize::try_from(cs.len).ok()?)?;
-        let cname = core::str::from_utf8(c_text.get(st..end)?).ok()?;
+        let cname = core::str::from_utf8(built.c_text.get(st..end)?).ok()?;
         c_statics.push(ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
     }
+    let mut vtables: AVec<'a, CodeSymbol> = Vec::with_capacity_in(built.vtables.len(), scratch);
+    vtables.extend_from_slice(built.vtables.as_slice());
+    let mut tls: AVec<'a, ItemKey> = Vec::with_capacity_in(built.tls.len(), scratch);
+    tls.extend_from_slice(built.tls.as_slice());
+
+    let mut inlined_callees: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(scratch);
+    let mut inlined_func: Option<blaze_lir::Func<Alloc<'a>>> = None;
+
+    // Cross-function Tier-1 SOTA inlining through bounded `BLZLIR02`-backed `BlzlirBodies`.
+    // Keep `bodies_opt` alive across `emit_code_record_for_machine` so any borrowed C symbol
+    // slices from spliced callees remain valid for the duration of `scratch`.
+    let bodies_opt = body_cache
+        .map(|cache| BlzlirBodies::build(root_symbol, &built, cache, machine, scratch))
+        .filter(|b| !b.callees.is_empty());
+
+    if let Some(ref bodies) = bodies_opt {
+        let mut summaries: Map<BodyId, FnSummary, FixedState, Alloc<'a>> = Map::new(MapOpts {
+            hasher: FixedState,
+            alloc: scratch,
+            capacity: Some(bodies.callees.len().saturating_add(1)),
+        });
+        if let Ok(guided) = inline_guided_with_cache(
+            verified_pre.view(),
+            BodyId(root_symbol.0),
+            bodies,
+            &NoWeights,
+            TIER1_INLINE_POLICY,
+            &mut summaries,
+            scratch,
+        ) && !guided.read.is_empty()
+        {
+            let mut import_ok = true;
+            for imp in guided.imported_refs.iter() {
+                let Some(kind) = RefKind::from_word(imp.rec.kind) else {
+                    import_ok = false;
+                    break;
+                };
+                let Ok(place) = usize::try_from(imp.rec.place) else {
+                    import_ok = false;
+                    break;
+                };
+                let Some(src_built) = bodies.built_of(imp.source_body) else {
+                    import_ok = false;
+                    break;
+                };
+                let Some(src_rec) = src_built.func.view().refs.get(imp.source_ref.index()) else {
+                    import_ok = false;
+                    break;
+                };
+                if RefKind::from_word(src_rec.kind) != Some(kind) {
+                    import_ok = false;
+                    break;
+                }
+                let Ok(src_place) = usize::try_from(src_rec.place) else {
+                    import_ok = false;
+                    break;
+                };
+                match kind {
+                    RefKind::Func => {
+                        let Some(callee) = resolve_built_callee(src_built, src_place) else {
+                            import_ok = false;
+                            break;
+                        };
+                        put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])));
+                    }
+                    RefKind::Static => {
+                        let Some(&item) = src_built.statics.get(src_place) else {
+                            import_ok = false;
+                            break;
+                        };
+                        put_at_place(&mut statics, place, item, ItemKey(0));
+                        for cs in src_built.c_statics.iter() {
+                            if cs.item == item && !c_statics.iter().any(|e| e.item == item) {
+                                let Some(st) = usize::try_from(cs.start).ok() else {
+                                    import_ok = false;
+                                    break;
+                                };
+                                let Some(end) = usize::try_from(cs.len).ok().and_then(|l| st.checked_add(l)) else {
+                                    import_ok = false;
+                                    break;
+                                };
+                                let Some(cname) = src_built.c_text.get(st..end).and_then(|b| core::str::from_utf8(b).ok()) else {
+                                    import_ok = false;
+                                    break;
+                                };
+                                c_statics.push(ForeignStatic { item, name: cname, weak: cs.weak });
+                            }
+                        }
+                        if !import_ok {
+                            break;
+                        }
+                    }
+                    RefKind::Vtable => {
+                        let Some(&vsym) = src_built.vtables.get(src_place) else {
+                            import_ok = false;
+                            break;
+                        };
+                        put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]));
+                    }
+                    RefKind::Tls => {
+                        let Some(&item) = src_built.tls.get(src_place) else {
+                            import_ok = false;
+                            break;
+                        };
+                        put_at_place(&mut tls, place, item, ItemKey(0));
+                    }
+                    RefKind::Data => {
+                        import_ok = false;
+                        break;
+                    }
+                }
+            }
+            if import_ok {
+                for &read_id in guided.read.iter() {
+                    if let Some(&cidx) = bodies.by_id.get(&read_id)
+                        && let Some(c) = bodies.callees.get(cidx)
+                    {
+                        inlined_callees.push((c.sym.0, c.digest));
+                    }
+                }
+                inlined_callees.sort_unstable();
+                inlined_callees.dedup();
+                inlined_func = Some(guided.func);
+            } else {
+                // Restore original tables cleanly if an imported ref failed resolution.
+                funcs.truncate(built.funcs.len());
+                statics.truncate(built.statics.len());
+                c_statics.truncate(built.c_statics.len());
+                vtables.truncate(built.vtables.len());
+                tls.truncate(built.tls.len());
+            }
+        }
+    }
+
+    let verified = match inlined_func.as_ref() {
+        Some(f) => blaze_lir::verify::verify_in(f.view(), scratch).ok()?,
+        None => verified_pre,
+    };
+    let post_unreachables = verified
+        .view()
+        .ops
+        .iter()
+        .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
+        .count();
+    let traps: &[TrapSource] =
+        if inlined_callees.is_empty() && orig_unreachables == post_unreachables {
+            built.traps.as_slice()
+        } else {
+            &[]
+        };
+
     let names = InstanceNames {
         funcs: funcs.as_slice(),
-        statics: built.statics.as_slice(),
+        statics: statics.as_slice(),
         c_statics: c_statics.as_slice(),
-        vtables: built.vtables.as_slice(),
-        tls: built.tls.as_slice(),
+        vtables: vtables.as_slice(),
+        tls: tls.as_slice(),
     };
     let (code, extra_declared) = emit_code_record_for_machine(
         verified,
         &names,
         Routines::NONE,
-        built.traps.as_slice(),
+        traps,
         machine,
         scratch,
     )
@@ -910,7 +1460,52 @@ fn emit_sota_code_record_in<'a>(
     }
     let _view = CodeView::read(code.as_slice()).ok()?;
     let record_id = blaze_blake3::hash(code.as_slice());
-    Some((record_id, code))
+    Some((record_id, code, inlined_callees))
+}
+
+fn emit_sota_code_record_in<'a>(
+    blzlir_bytes: &[u8],
+    machine: ExportLtoMachine,
+    scratch: Alloc<'a>,
+) -> Option<([u8; 32], AVec<'a, u8>)> {
+    emit_sota_code_record_with_cache_in(CodeSymbol([0; 32]), blzlir_bytes, None, machine, scratch)
+        .map(|(record_id, code, _)| (record_id, code))
+}
+
+/// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
+/// worker's resettable `worker_frame`, optionally inlining cross-function callees from
+/// `body_cache` via `blaze_lir::inline::inline_guided_with_cache` and returning the exact sorted
+/// `inlined_callees` (`(callee_symbol, blzlir_digest)`) for Rule 21 cache keying.
+pub(crate) fn compile_blzlir_to_sota_with_cache_in<'t>(
+    symbol: CodeSymbol,
+    blzlir_bytes: &[u8],
+    body_cache: Option<&BlzlirBodyCache>,
+    machine: ExportLtoMachine,
+    worker_frame: &mut Frame,
+    out_arena: &ArenaLocal<'t>,
+) -> Option<CompiledSota<'t>> {
+    worker_frame.reset();
+    let result = {
+        let erased = Erased::new(&*worker_frame);
+        emit_sota_code_record_with_cache_in(
+            symbol,
+            blzlir_bytes,
+            body_cache,
+            machine,
+            erased.handle(),
+        )
+        .map(|(record_id, code, inlined)| {
+            let code_bytes: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
+            let inlined_callees: &'t [([u8; 32], [u8; 32])] = if inlined.is_empty() {
+                &[]
+            } else {
+                out_arena.alloc_slice_copy(inlined.as_slice())
+            };
+            CompiledSota { record_id, code_bytes, inlined_callees }
+        })
+    };
+    reset_and_trim_scratch(worker_frame);
+    result
 }
 
 /// Compiles a cached `BLZLIR02` payload to a sealed SOTA `CodeRecord` for `machine` inside the
@@ -927,16 +1522,15 @@ pub(crate) fn compile_blzlir_to_sota_in<'t>(
     worker_frame: &mut Frame,
     out_arena: &ArenaLocal<'t>,
 ) -> Option<([u8; 32], &'t [u8])> {
-    worker_frame.reset();
-    let result = {
-        let erased = Erased::new(&*worker_frame);
-        emit_sota_code_record_in(blzlir_bytes, machine, erased.handle()).map(|(record_id, code)| {
-            let persisted: &'t [u8] = out_arena.alloc_slice_copy(code.as_slice());
-            (record_id, persisted)
-        })
-    };
-    reset_and_trim_scratch(worker_frame);
-    result
+    compile_blzlir_to_sota_with_cache_in(
+        CodeSymbol([0; 32]),
+        blzlir_bytes,
+        None,
+        machine,
+        worker_frame,
+        out_arena,
+    )
+    .map(|c| (c.record_id, c.code_bytes))
 }
 
 /// Variant of [`compile_blzlir_to_sota_in`] returning owned record bytes in `SharedAlloc<'static>`.
@@ -992,5 +1586,154 @@ mod tests {
         assert!(decode_built_lir_in(b"", alloc).is_none());
         assert!(decode_built_lir_in(b"NOTLIR02\0\0\0\0\0\0\0\0", alloc).is_none());
         assert!(decode_built_lir_in(b"BLZLIR02\x01\0\0", alloc).is_none());
+    }
+
+    #[test]
+    fn blzlir_body_cache_enforces_bounds_and_inlines_cross_function_callee_in_tier1_sota() {
+        use blaze_lir::{
+            BlockKind, Flags, Op, Ty,
+            builder::{Builder as LirBuilder, Full, Param, Variadic},
+            func::{Conv, RefKind},
+        };
+        use blaze_mem::Arena;
+
+        let shared = heap().shared();
+        let alloc = heap().alloc();
+        let machine = crate::own_process::portable_sota_machine(blaze_emit::Isa {
+            os: blaze_emit::Os::MacOs,
+            lse: true,
+        });
+
+        let sym_caller = CodeSymbol(blaze_blake3::hash(b"tier1_sota_test::caller"));
+        let sym_helper = CodeSymbol(blaze_blake3::hash(b"tier1_sota_test::helper"));
+
+        let encode_one = |func: blaze_lir::Func<Alloc<'static>>, funcs: &[BuiltCallee]| -> AVec<'static, u8> {
+            let mut funcs_v: AVec<'static, BuiltCallee> = Vec::with_capacity_in(funcs.len(), alloc);
+            funcs_v.extend_from_slice(funcs);
+            let built = BuiltLir {
+                func,
+                funcs: funcs_v,
+                statics: Vec::new_in(alloc),
+                c_statics: Vec::new_in(alloc),
+                vtables: Vec::new_in(alloc),
+                vtable_data: Vec::new_in(alloc),
+                tls: Vec::new_in(alloc),
+                traps: Vec::new_in(alloc),
+                c_text: Vec::new_in(alloc),
+            };
+            let declared = DeclaredList::new_in(alloc);
+            let mut out = Vec::new_in(alloc);
+            encode_built_lir_in(&built, &declared, alloc, &mut out).expect("encode BLZLIR02");
+            out
+        };
+
+        // helper_v1(x: i64) -> i64 { x * 7 + 3 }
+        let build_helper = |mul_k: u64, add_k: u64| -> AVec<'static, u8> {
+            let mut b = LirBuilder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let cm = b.iconst(Ty::I64, u128::from(mul_k));
+            let p = b.binary(Op::Mul, Flags::NONE, x, cm);
+            let ca = b.iconst(Ty::I64, u128::from(add_k));
+            let r = b.binary(Op::Add, Flags::NONE, p, ca);
+            b.ret(&[r]);
+            encode_one(b.finish_checked().unwrap(), &[])
+        };
+
+        // caller(x: i64) -> i64 { helper(x) + 1 }
+        let caller_blzlir = {
+            let mut b = LirBuilder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let h_ref = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let h = b.call(Flags::NONE, h_ref, sig, &[x]);
+            let c1 = b.iconst(Ty::I64, 1);
+            let out = b.binary(Op::Add, Flags::NONE, h, c1);
+            b.ret(&[out]);
+            encode_one(b.finish_checked().unwrap(), &[BuiltCallee::Symbol(sym_helper)])
+        };
+
+        let helper_v1 = build_helper(7, 3);
+        let helper_v2 = build_helper(11, 9);
+        assert_ne!(helper_v1.as_slice(), helper_v2.as_slice());
+
+        // Verify fast O(1)-skip direct callee scanner sees `sym_helper`.
+        let mut scanned: AVec<'_, CodeSymbol> = Vec::new_in(alloc);
+        scan_blzlir_direct_callees(caller_blzlir.as_slice(), 8, &mut scanned);
+        assert_eq!(scanned.as_slice(), &[sym_helper]);
+
+        // Verify Rule 18 byte/entry bounds and zero-clone Arc sharing in `BlzlirBodyCache`.
+        let tiny_cache = BlzlirBodyCache::with_limits_in(helper_v1.len(), 1, shared);
+        assert!(tiny_cache.insert(sym_helper, helper_v1.as_slice()));
+        assert!(!tiny_cache.insert(sym_caller, caller_blzlir.as_slice()), "cap must reject over-budget insert");
+        assert_eq!(tiny_cache.len(), 1);
+        assert_eq!(tiny_cache.total_bytes(), helper_v1.len());
+        let e1 = tiny_cache.get(sym_helper).expect("present");
+        let e2 = tiny_cache.get(sym_helper).expect("present");
+        assert!(Arc::ptr_eq(&e1.bytes, &e2.bytes), "lookups must share immutable Arc bytes with zero deep-clone");
+
+        // Compile `caller` WITHOUT cache -> keeps external call to `sym_helper`, empty `inlined_callees`.
+        let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+        let arena = Arena::new(bstd::mem::Tag::Other);
+        let local = arena.local();
+
+        let isolated = compile_blzlir_to_sota_with_cache_in(
+            sym_caller,
+            caller_blzlir.as_slice(),
+            None,
+            machine,
+            &mut wf,
+            &local,
+        )
+        .expect("isolated Tier-1 SOTA compile succeeds");
+        assert!(isolated.inlined_callees.is_empty());
+        let isolated_view = CodeView::read(isolated.code_bytes).expect("valid CodeView");
+        assert!(isolated_view.targets() >= 1, "isolated compile must keep call target to helper");
+
+        // Compile `caller` WITH cache containing `helper_v1` -> inlines `helper_v1` completely!
+        let cache = BlzlirBodyCache::new_in(shared);
+        assert!(cache.insert(sym_helper, helper_v1.as_slice()));
+        let inlined_v1 = compile_blzlir_to_sota_with_cache_in(
+            sym_caller,
+            caller_blzlir.as_slice(),
+            Some(&cache),
+            machine,
+            &mut wf,
+            &local,
+        )
+        .expect("cross-function Tier-1 SOTA compile succeeds");
+        let expected_v1_digest = blaze_blake3::hash(helper_v1.as_slice());
+        assert_eq!(inlined_v1.inlined_callees, &[(sym_helper.0, expected_v1_digest)]);
+        let inlined_v1_view = CodeView::read(inlined_v1.code_bytes).expect("valid CodeView");
+        assert_eq!(
+            inlined_v1_view.targets(),
+            0,
+            "inlined Tier-1 SOTA caller must have zero remaining external call targets"
+        );
+
+        // Refresh cache with edited `helper_v2` -> `inlined_callees` digest AND `record_id` MUST change (Rule 21)!
+        assert!(cache.insert(sym_helper, helper_v2.as_slice()));
+        let inlined_v2 = compile_blzlir_to_sota_with_cache_in(
+            sym_caller,
+            caller_blzlir.as_slice(),
+            Some(&cache),
+            machine,
+            &mut wf,
+            &local,
+        )
+        .expect("recompiled cross-function Tier-1 SOTA succeeds");
+        let expected_v2_digest = blaze_blake3::hash(helper_v2.as_slice());
+        assert_ne!(expected_v1_digest, expected_v2_digest);
+        assert_eq!(inlined_v2.inlined_callees, &[(sym_helper.0, expected_v2_digest)]);
+        assert_ne!(
+            inlined_v1.record_id, inlined_v2.record_id,
+            "edited callee body must yield distinct SOTA CodeRecord bytes"
+        );
     }
 }
