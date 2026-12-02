@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: The bottom of bstd. One crate, blaze-sys, is the only home of system calls (Linux by raw call with no libc, macOS through libSystem, Windows through ntdll and kernel32; all three modules exist, Windows's keeping the seam's place while Windows is out of scope); the runtime pieces Rust's std provided each get an owner in `bstd::rt` (not built: bstd's rt.rs still takes them from std); blaze-core moves onto blaze-sys call by call behind a ban list, harness/v2/nostd.json, that is the progress meter; wave 4 puts the users' std on blaze-sys.
+summary: The bottom of bstd. One crate, blaze-sys, is the only home of system calls (Linux by raw call with no libc, macOS through libSystem, Windows through ntdll and kernel32; all three modules exist, Windows's keeping the seam's place while Windows is out of scope); the runtime pieces Rust's std provided each get an owner in `bstd::rt` (not built: bstd's rt.rs still takes them from std); blaze-core moves onto blaze-sys call by call behind a ban list, harness/nostd.json, that is the progress meter; wave 4 puts the users' std on blaze-sys.
 date: 2026-11-10
 ---
 # blaze-sys and the runtime under bstd
@@ -162,7 +162,7 @@ What a Windows build would lack, by reading the tree on 2026-11-20 (none of it r
 blaze-core's drivers move call by call from `libc` and `std::fs` to blaze-sys behind the function
 boundaries they have, so the tree compiles at every save point (rule whole-ports). The ban:
 `libc::`, `std::fs`, `std::net`, `std::thread`, `std::process` and `std::time::{Instant,
-SystemTime}` are named only in blaze-sys. `harness/v2/nostd.json` lists every file (blaze-core,
+SystemTime}` are named only in blaze-sys. `harness/nostd.json` lists every file (blaze-core,
 bstd) or crate (the rest) that still names one, with why, and `scripts/src/bin/nostd.rs` holds
 the list to the tree: `progress` fails when an unlisted file names a banned path or a listed one
 no longer does; `check` passes only when the list is empty, every crate is

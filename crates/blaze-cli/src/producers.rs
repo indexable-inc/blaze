@@ -6,7 +6,7 @@
 //!   [`CODE_BUILDER_SOURCE`]) computed by `build.rs` plus target & `debug_assertions` cfg,
 //!   EXCLUDING `blaze-cli` CLI/TUI glue (and `blaze-export` for `CodeBuilder`). Rebuilding
 //!   `blaze-cli` after editing CLI/TUI/linker glue changes the binary's `LC_UUID` without
-//!   invalidating cached front-end or codegen records in `~/.blaze/v2` (Rule 21, Rule 52).
+//!   invalidating cached front-end or codegen records in `~/.blaze` (Rule 21, Rule 52).
 //! - `Row::Whole` stays keyed by the running binary's linker id (`Host::build_id`).
 //! - [`table_from_code_ids`] is the Stage-3 per-fn `code_id_of` seam over [`Producers::of_code`],
 //!   ready to flip once Stage-2 carries `BlazeCodeId` without breaking Stage-1 bootstrap.

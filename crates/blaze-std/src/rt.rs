@@ -2,7 +2,7 @@
 //!
 //! bstd is `#![no_std]`: every other module names only `core`, `alloc` and blaze's crates. The
 //! few things Rust's `std` alone provides today are named here and nowhere else, and this
-//! module is a row of S4's ban list (`harness/v2/nostd.json`): it shrinks as `bstd::rt` (the
+//! module is a row of S4's ban list (`harness/nostd.json`): it shrinks as `bstd::rt` (the
 //! process's entry, unwinding and exit on `blaze-sys`) is built, and is deleted with the row
 //! (docs/v2/plan/design/sys.md, "Runtime" and "Migration").
 //!

@@ -35,7 +35,7 @@
 //! prints the sweep's `NOT RUN` with `HostError` for `Include` and `Env` again.
 //!
 //! macOS only: Linux has no test sandbox (test_command_runs.rs says why). Needs the installed
-//! toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 //!
 //! Run: `cargo test -p blaze-cli --test run_dependency_env`.
 

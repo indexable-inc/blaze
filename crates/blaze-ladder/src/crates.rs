@@ -38,7 +38,7 @@ pub const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 /// The profile's atoms, beside the target's: the ladder builds as `dev`.
 const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];
 
-/// The installed toolchain's files: `<home>/.blaze/v2/toolchain/<64 hex digits>`.
+/// The installed toolchain's files: `<home>/.blaze/toolchain/<64 hex digits>`.
 pub struct DirShelf {
     place: String,
 }

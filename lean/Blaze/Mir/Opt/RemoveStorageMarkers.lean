@@ -4,7 +4,7 @@ import Blaze.Mir.Opt.Local
 `RemoveStorageMarkers` (crates/hir-ty-mir/src/mir/optimize/locals.rs,
 `remove_storage_markers`; rustc's pass of the name): every `StorageLive` and `StorageDead`
 goes. The Rust pass does exactly this, so `after = removeStorageMarkers before` is checked
-for every body it runs on (`harness/v2/mir_semantics.py validate`).
+for every body it runs on (`harness/mir_semantics.py validate`).
 
 The theorem is about this semantics, in which a storage marker does nothing: it says the
 pass changes no run, and it says nothing of what a marker means to a backend (the extent of a

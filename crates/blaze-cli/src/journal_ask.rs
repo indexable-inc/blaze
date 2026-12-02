@@ -188,7 +188,7 @@ impl Me {
     }
 }
 
-/// Whether `<HOME>/.blaze/v2/journal/<16 hex>.sock` (journal_wire/helper.rs `socket_path`,
+/// Whether `<HOME>/.blaze/journal/<16 hex>.sock` (journal_wire/helper.rs `socket_path`,
 /// under store.rs `HOME_FOLDER`), its NUL counted, fits a local socket's path
 /// (`bstd::local::SOCKET_PATH_MOST`: `sun_path`, 104 bytes on macOS). Its length is the home's
 /// plus a constant ([`PAST_HOME`]: 40 bytes and the NUL), whatever the checkout's depth: a home

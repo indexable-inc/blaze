@@ -1,7 +1,7 @@
 //! Where a command's bytes are (rule 16: anything large is a P0 until the profile names it):
 //! the records the command made, by kind, with each kind's largest named; a `CrateScope`
 //! record's sections, summed and for the largest; and the frames its tasks ran in, by kind. Rows
-//! of `.blaze/v2/profile.txt`, one line each, kept in fixed tables: nothing is allocated to
+//! of `.blaze/profile.txt`, one line each, kept in fixed tables: nothing is allocated to
 //! count, and a record's name is written only when it is its kind's largest so far.
 //!
 //! The rows, to grep:

@@ -10,4 +10,4 @@ version = "0.1.0"
 edition = "blaze-2026.11"
 
 [dependencies]
-bstd = { package = "blaze-std", path = "../../../../crates/blaze-std" }
+bstd = { package = "blaze-std", path = "../../../crates/blaze-std" }

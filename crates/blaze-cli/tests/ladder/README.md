@@ -1073,7 +1073,7 @@ Eighteenth port lane (2026-11-16 08:00; handing on): rungs 6, 7, 7a through fron
 - Driver line (crates/blaze-cli/src/program.rs:65, the driver's lane's): `blaze_ladder::run::
   run_with(&files, ROOT, Some(host), FrontChoice::New(NewFront { package, edition, shelf:
   Some(&shelf) }))`, package and edition from the project's Cargo.toml, shelf
-  `$HOME/.blaze/v2/toolchain`.
+  `$HOME/.blaze/toolchain`.
 
 Nineteenth port lane (2026-11-16 08:50; handing on): all nine rungs through front2.
 - THE ENTRY RULE, one place (program.rs `exported_entry`): the free fn of crate 0 exported as

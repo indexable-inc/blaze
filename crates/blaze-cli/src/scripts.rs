@@ -133,7 +133,7 @@ pub(crate) fn payload_parts(payload: &[u8]) -> Option<(RanAs, &[u8])> {
 }
 
 /// The stored files of `outputs` as this command reads them: from the home's file area
-/// (`<home>/.blaze/v2/build-script/files/<sha256 hex>`, `HOME` read at the edge), each mapped
+/// (`<home>/.blaze/build-script/files/<sha256 hex>`, `HOME` read at the edge), each mapped
 /// on its first ask ([`blaze_world::StoredFiles`]); no home, no area (each ask refused).
 pub(crate) fn file_area(home: Option<&str>, outputs: &OutputsRef<'_>) -> blaze_world::StoredFiles {
     let folder = home.map(|home| Path::new(home).join(STORE_UNDER_HOME).join(blaze_build_script::outputs::FILE_AREA));
@@ -162,7 +162,7 @@ const C_MODE: CMode = CMode::Deferred;
 /// until touched; a full frame fails that script alone (rule 20).
 pub(crate) const SCRIPT_FRAME: usize = 4 << 30;
 
-/// The native work folder's command name (`<home>/.blaze/v2/native-work/<this>`).
+/// The native work folder's command name (`<home>/.blaze/native-work/<this>`).
 const NATIVE_WORK: &str = "blaze";
 
 /// The macro side's target (D89 (a), rule 10): a macro-side crate's script runs for it.
@@ -259,7 +259,7 @@ const fn mode_byte(mode: Mode) -> u8 {
 pub(crate) struct Shared<'f> {
     result_alloc: blaze_own::SharedAlloc<'static>,
     runtime: ScriptRuntime,
-    /// `<home>/.blaze/v2`.
+    /// `<home>/.blaze`.
     store: PathBuf,
     /// The checkout's root, resolved once at the command's edge (engine_script_reads.rs
     /// `Served::at_edge`); a simulated world's member script run is refused naming it.
@@ -358,7 +358,7 @@ impl core::fmt::Display for SetupError<'_> {
     }
 }
 
-/// The fetched sources' records, `<home>/.blaze/v2/sources/<hex of the key>`, MAPPED read-only
+/// The fetched sources' records, `<home>/.blaze/sources/<hex of the key>`, MAPPED read-only
 /// and read in place, as graph.rs `Mapped` does (rule 51): a package's record (a `-sys` crate's
 /// is megabytes) is never copied into the request's frame, which holds only the mapping's
 /// handle. `StoreSources` opens each record once a command.

@@ -7,8 +7,8 @@ with a proof (crates/blaze-graph/lean/BlazeGraph/Ledger.lean). Its model is the 
 lean/BlazeModel/blaze_graph/ledger/fnv1a_from.lean, which crates/hir-ty-lean's golden test holds to
 what the translator emits; lean/Blaze/Tests/Fnv1aMain.lean reads inputs and runs it.
 
-    uv run --frozen python harness/v2/lean_differential.py '{"blaze": "target/release/blaze", "lake": "/abs/path/to/lake"}'
-    uv run --frozen python harness/v2/lean_differential.py selftest
+    uv run --frozen python harness/lean_differential.py '{"blaze": "target/release/blaze", "lake": "/abs/path/to/lake"}'
+    uv run --frozen python harness/lean_differential.py selftest
 
 The input is one JSON object (inline, a file's path, or `-`):
 
@@ -165,7 +165,7 @@ def expect(holds: bool, what: str) -> None:
 
 
 def selftest() -> None:
-    root = HERE.parent.parent
+    root = HERE.parent
     text = function_text((root / SOURCE).read_text())
     expect(text.startswith(OPENS) and text.endswith("}\n") and "wrapping_mul" in text, "the function's text is the tree's")
     try:

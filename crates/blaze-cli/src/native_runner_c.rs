@@ -600,7 +600,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
 }
 
 /// Whether every stored file referenced by a cached built-C `payload` still exists in
-/// `<home>/.blaze/v2/build-script/files/<sha256>` with its recorded length.
+/// `<home>/.blaze/build-script/files/<sha256>` with its recorded length.
 /// Auxiliary GC (`gc.rs`) evicts `v2/build-script/files` independently of the KV store, so a
 /// built record whose archive or process-tree blob was evicted must be treated as a cache miss.
 fn built_stored_files_present(home: Option<&str>, payload: &[u8], alloc: Alloc<'_>) -> bool {

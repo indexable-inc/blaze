@@ -1406,7 +1406,7 @@ fn selftest(p: &Patterns) {
             && !own_source("crates/a/src/lib_tests.rs")
             && !own_source("crates/a/tests/t.rs")
             && !own_source("crates/a/build.rs")
-            && !own_source("harness/v2/frontend/cases/c/main.rs")
+            && !own_source("harness/frontend/cases/c/main.rs")
             && !own_source("demo/life/src/window.rs")
             && !own_source("scripts/src/bin/docs.rs"),
         "a setting is read by blaze's own non-test sources",

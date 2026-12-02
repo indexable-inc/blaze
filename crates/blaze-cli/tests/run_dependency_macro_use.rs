@@ -20,7 +20,7 @@
 //!    checked, so the run is the first to lower them); never a pass.
 //!
 //! macOS only: Linux has no test sandbox. Needs the installed toolchain under
-//! `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! `$HOME/.blaze/toolchain` (linked into a fresh home).
 //!
 //! Run: `cargo test -p blaze-cli --test run_dependency_macro_use`.
 

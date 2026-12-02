@@ -37,7 +37,7 @@ fn side(tape: &Tape, label: &'static str) -> StdVec<&'static str> {
 
 /// The oracle's answer: `ours`' compared names that no compared name of `theirs` covers.
 fn alone(ours: &[&'static str], theirs: &[&'static str]) -> BTreeSet<&'static str> {
-    // The socket is under the home since 2026-11-21: an old checkout's `.blaze/v2/journal` is
+    // The socket is under the home since 2026-11-21: an old checkout's `.blaze/journal` is
     // a name like any other.
     let own = |name: &str| name.is_empty() || name.starts_with(blaze_paths::checkout::FSEVENTS);
     ours.iter().copied().filter(|name| !own(name)).filter(|name| !theirs.iter().any(|other| !own(other) && since::covers(other, name))).collect()
@@ -81,7 +81,7 @@ fn a_checkout_key_is_its_root() {
     assert_ne!(tempo, checkout_key(None, &frame), "a simulated world's key is no checkout's");
 }
 
-/// The socket's fit at its boundary: a home whose `<home>/.blaze/v2/journal/<16 hex>.sock` and
+/// The socket's fit at its boundary: a home whose `<home>/.blaze/journal/<16 hex>.sock` and
 /// NUL are exactly the platform's most fits, one byte more does not, and the refusal names the
 /// socket's folder, both counts and the limit. No home has no path to fit; the checkout's depth
 /// counts for nothing.

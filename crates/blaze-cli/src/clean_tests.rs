@@ -641,3 +641,99 @@ fn clean_unroots_checkouts_cached_answers_and_keeps_other_checkouts() {
     expect_ok(again);
     assert_eq!(said2.as_str(), bstd::mem::format_in!(frame, "{NOTHING}\n").as_str());
 }
+
+/// Legacy pre-flatten checkouts hold `<checkout>/.blaze/v2/{profile.txt, start.txt}` beside
+/// current checkout files. When every entry inside the legacy `v2` folder is a known
+/// `CheckoutEntry`, `blaze clean` removes `.blaze` (including `v2`) cleanly while keeping
+/// sources and the home intact.
+#[test]
+fn clean_removes_legacy_v2_checkout_subdir_when_all_entries_are_blazes() {
+    const WS_V2: &blaze_paths::ConstPath = &WS_BLAZE.join("v2");
+    const WS_V2_PROFILE: &blaze_paths::ConstPath = &WS_V2.join(blaze_paths::checkout::names::PROFILE);
+    const WS_V2_START: &blaze_paths::ConstPath = &WS_V2.join(blaze_paths::checkout::names::START);
+    let io = world(&[
+        ("ws/Cargo.toml", "[package]\n"),
+        ("ws/src/lib.rs", "fn f() {}\n"),
+        (WS_PROFILE.as_str(), "new-prof\n"),
+        (WS_V2_PROFILE.as_str(), "old-prof\n"),
+        (WS_V2_START.as_str(), "old-start\n"),
+        (H_STORE_TAG.as_str(), TAG),
+        (OWN_HEAD, "head"),
+        (H_TOOLCHAIN_RLIB.as_str(), "toolchain"),
+    ]);
+    let (result, said) = clean(&io, &["ws"]);
+    println!("blaze clean ws, with legacy v2 subdir:\n{said}");
+    expect_ok(result);
+    let freed = "new-prof\n".len() + "old-prof\n".len() + "old-start\n".len();
+    assert_eq!(said.as_str(), format!("removed {}: 3 files, {freed} bytes freed\n", WS_BLAZE.as_str()));
+    assert!(!there(&io, WS_BLAZE.as_str()));
+    assert!(!there(&io, WS_V2.as_str()));
+    for kept in ["ws/Cargo.toml", "ws/src/lib.rs", H_STORE_TAG.as_str(), H_TOOLCHAIN_RLIB.as_str()] {
+        assert!(there(&io, kept), "{kept} was removed");
+    }
+    let (again, said) = clean(&io, &["ws"]);
+    expect_ok(again);
+    assert_eq!(said.as_str(), format!("{NOTHING}\n"));
+}
+
+/// A legacy `v2` folder inside checkout state holding ANY unknown/user file (or legacy home
+/// shelves like `store`/`toolchain`), or a symlink named `v2`, is refused safely and nothing is
+/// removed.
+#[test]
+fn clean_refuses_legacy_v2_checkout_subdir_with_unknown_file_or_link() {
+    const WS_V2: &blaze_paths::ConstPath = &WS_BLAZE.join("v2");
+    const WS_V2_PROFILE: &blaze_paths::ConstPath = &WS_V2.join(blaze_paths::checkout::names::PROFILE);
+    const WS_V2_NOTES: &blaze_paths::ConstPath = &WS_V2.join("my_precious_notes.txt");
+    const OLD_HOME_V2: &blaze_paths::ConstPath = &blaze_paths::ConstPath::new("oldhome").join(blaze_paths::checkout::STATE).join("v2");
+    const OLD_HOME_TAG: &blaze_paths::ConstPath = &OLD_HOME_V2.join("store/CACHEDIR.TAG");
+    const OLD_HOME_TC: &blaze_paths::ConstPath = &OLD_HOME_V2.join("toolchain/abc/lib.rlib");
+
+    // 1. Unknown user file inside legacy `v2/`: refused with CleanError::Unknown naming the path.
+    let io = world(&[
+        ("ws/src/lib.rs", "fn f() {}\n"),
+        (WS_PROFILE.as_str(), "profile\n"),
+        (WS_V2_PROFILE.as_str(), "old\n"),
+        (WS_V2_NOTES.as_str(), "do not delete"),
+        (H_STORE_TAG.as_str(), TAG),
+        (OWN_HEAD, "head"),
+    ]);
+    let (result, said) = clean(&io, &["ws", "--store"]);
+    let refusal = match result {
+        Err(CliError::Clean(refusal @ CleanError::Unknown { .. })) => refusal,
+        other => panic!("unknown file inside legacy v2 was not refused: {other:?}"),
+    };
+    let words = refusal.to_string();
+    println!("blaze clean ws --store, with {}: {words}", WS_V2_NOTES.as_str());
+    let expected_rel = format!("{}/v2/my_precious_notes.txt", blaze_paths::checkout::STATE);
+    assert!(words.contains(expected_rel.as_str()), "{words}");
+    assert!(words.contains("nothing was removed"), "{words}");
+    assert_eq!(said, "");
+    for kept in [WS_V2_NOTES.as_str(), WS_V2_PROFILE.as_str(), WS_PROFILE.as_str(), H_STORE_TAG.as_str()] {
+        assert!(there(&io, kept), "{kept} was removed");
+    }
+
+    // 2. Legacy pre-flatten home passed as checkout (`store`, `toolchain` under `v2`):
+    //    must still be refused safely.
+    let legacy_home = world(&[
+        (OLD_HOME_TAG.as_str(), TAG),
+        (OLD_HOME_TC.as_str(), "toolchain"),
+    ]);
+    let (result, said) = clean(&legacy_home, &["oldhome"]);
+    assert!(matches!(result, Err(CliError::Clean(CleanError::Unknown { .. }))), "legacy home as checkout must be refused: {result:?}");
+    assert_eq!(said, "");
+    assert!(there(&legacy_home, OLD_HOME_TAG.as_str()));
+    assert!(there(&legacy_home, OLD_HOME_TC.as_str()));
+
+    // 3. Symlink `v2`: refused with CleanError::Link, never followed.
+    let linked = world(&[
+        (WS_PROFILE.as_str(), "profile\n"),
+        ("elsewhere/precious", "mine"),
+    ]);
+    let link = blaze_core::FileName::new(WS_V2.as_str()).expect("a name");
+    linked.with_sim(|sim| sim.symlink(&link, "/elsewhere")).expect("a simulated world");
+    let (result, said) = clean(&linked, &["ws"]);
+    assert!(matches!(result, Err(CliError::Clean(CleanError::Link { .. }))), "symlink legacy v2 must be refused: {result:?}");
+    assert_eq!(said, "");
+    assert!(there(&linked, WS_PROFILE.as_str()));
+    assert!(there(&linked, "elsewhere/precious"));
+}

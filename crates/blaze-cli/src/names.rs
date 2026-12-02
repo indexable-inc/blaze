@@ -821,7 +821,7 @@ impl Tree for ReadTree {
 }
 
 /// The fetched sources' records: `<hex of the key>` in the machine's sources store
-/// (`<home>/.blaze/v2/sources`, fetch.rs `SOURCES`), never the checkout, for any key the graph
+/// (`<home>/.blaze/sources`, fetch.rs `SOURCES`), never the checkout, for any key the graph
 /// pins: each MAPPED read-only in place, never read whole into a frame (it was until
 /// 2026-11-20: every command copied every fetched package's record, about 920 on tempo, into
 /// the names frame). A record there is written once and only ever renamed into place

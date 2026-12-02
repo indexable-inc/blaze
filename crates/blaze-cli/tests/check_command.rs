@@ -26,13 +26,13 @@
 //!    on the same checkout answers (1).
 //! 5. `check --stats` on the clean checkout, checked before (its certificate stands): the
 //!    same status and closing line as a plain check, and on stderr one line "blaze: 0 of N
-//!    task(s) entered, .., certificate stood; .. ms in main; .blaze/v2/profile.txt"
+//!    task(s) entered, .., certificate stood; .. ms in main; .blaze/profile.txt"
 //!    (engine_check.rs `stats_line`). CONTROL: the plain check prints no such line.
 //!
 //! Expected line: `CHECK COMMAND: clean <s>, type error <s> at <line>, borrows-only <s>,
 //! check-old refused <s>, --stats <s>` (`--stats Some(3)` while borrows are notes).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 #[path = "support/switch.rs"]

@@ -90,7 +90,7 @@ fn unit_c<'f>(units: &'f [Unit<'f, 'static>]) -> &'f Unit<'f, 'static> {
     units.iter().find(|unit| matches!(unit, Unit::Crate { name: "c", .. })).expect("the lock's registry unit `c`")
 }
 
-/// The machine's sources store under `HOME=/h` (`h/.blaze/v2/sources` in the simulation).
+/// The machine's sources store under `HOME=/h` (`h/.blaze/sources` in the simulation).
 fn store(io: &Io, cx: &Cx) -> Dir<ReadWrite> {
     match sources_dir(cx, &env(io, CHECKOUT)) {
         Ok(store) => store,
@@ -243,7 +243,7 @@ fn a_tampered_archive_in_cargos_cache_is_refused_and_named() {
 /// Sources in the home (fetch.md piece 3): two worktrees of one project on one machine
 /// (`one` and `two`, as `git worktree add ../two` makes them), one home. Worktree one's `Fetch`
 /// task adopts `c` from cargo's cache and writes its record in the machine's sources store,
-/// `<home>/.blaze/v2/sources` (`h/.blaze/v2/sources` in the simulation), and nothing under the
+/// `<home>/.blaze/sources` (`h/.blaze/sources` in the simulation), and nothing under the
 /// checkout. Then cargo's archive is deleted, so no place but that store could give `c`, and
 /// worktree two's `Fetch` task answers it held: it fetches and adopts nothing. The record's
 /// place is checked before worktree two runs, so a store under the checkout (the old design)

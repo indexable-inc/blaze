@@ -24,7 +24,7 @@
 //!
 //! Expected line: `UNCHECKED ITEMS: errors-only 1, unchecked-only 4, both 1`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

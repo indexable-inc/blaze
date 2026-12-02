@@ -32,7 +32,7 @@
 //! Expected line: `DOLLAR CRATE THROUGH AN ARGUMENT: found <status> (<n> not checked), missing
 //! <not 0>`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

@@ -6,7 +6,7 @@
 //! - **Miss**: self-compiles the `build.rs` crate and its build-dep closure directly to a signed
 //!   native host executable (`script.bin`) via `blaze-ladder -> blaze-emit -> blaze-export`
 //!   (`native_module_compile::compile_build_script`, zero `rustc`), atomically publishes the
-//!   content-addressed record to `<home>/.blaze/v2/build-script/modules/<key>`, and returns
+//!   content-addressed record to `<home>/.blaze/build-script/modules/<key>`, and returns
 //!   `Did::Done` immediately so wave 1 `Script` tasks execute it in the same command.
 //! - **Unsupported native requirement**: fails with a clear, typed error naming the crate,
 //!   version, features, and cause (rules 1 & 3: no fallback to `rustc`).
@@ -200,7 +200,7 @@ pub(crate) struct Wanted<'w> {
 }
 
 /// One build-script module lookup & on-miss native self-compile: looks up
-/// `<home>/.blaze/v2/build-script/modules/<key>` matching `wanted`, and on a cache miss
+/// `<home>/.blaze/build-script/modules/<key>` matching `wanted`, and on a cache miss
 /// self-compiles the build script directly to a signed native host executable (`script.bin`)
 /// via `blaze-ladder -> blaze-emit -> blaze-export` (zero `rustc`).
 #[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, compile inputs, live slot handle, task, and frame")]

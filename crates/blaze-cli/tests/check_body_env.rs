@@ -29,7 +29,7 @@
 //!
 //! Expected line: `BODY ENV: found 0, missing <not 0>`.
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

@@ -60,7 +60,7 @@
 //! nothing) is for stamps, and no stamp is consulted here.
 //!
 //! **Settled classes** (the toolchain's shelf, the registry sources) have no row to stat: a
-//! source is a record under `<home>/.blaze/v2/sources/<key>` keyed from the lock's text and
+//! source is a record under `<home>/.blaze/sources/<key>` keyed from the lock's text and
 //! checked by its digest when fetched (fetch.rs), the lock is a [`LeafKind::Manifest`] row,
 //! and the toolchain is in the answer's root name (engine_answer.rs `root_name`). So no
 //! dependency or toolchain file is ever statted, and the classes checked are 0.

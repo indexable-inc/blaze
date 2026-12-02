@@ -535,7 +535,7 @@ fn a_constructor_of_an_adt_whose_head_has_an_error_is_not_run() {
 /// `fn main`'s body leaves `Outline::surface()` unchanged; `CrateScope` must record a read of
 /// `definition_cell` for the root's top-level `fn main` (engine_names.rs `finish`, rule 21) and
 /// include expansion record keys in `CrateScope`'s `out` (names.rs `OUT_DOMAIN` 3), so both a
-/// warm run and a run after deleting `.blaze/v2` while keeping the home store print the edited
+/// warm run and a run after deleting `.blaze` while keeping the home store print the edited
 /// output instead of the stale cached `"v1"` expansion.
 #[test]
 #[cfg(target_os = "macos")]
@@ -563,7 +563,7 @@ fn editing_blaze_edition_main_body_rebuilds_warm_and_after_checkout_clean() {
 /// invalidate every `BodyCheck` that previously failed on a head depending on that struct, even
 /// when the functions' own bodies are untouched (rule 21: engine_bodies.rs places failed head
 /// cells via `owners.place` instead of recording an unplaced `head_cell_id`). Tested both warm
-/// and after removing `.blaze/v2` while keeping the `home` store.
+/// and after removing `.blaze` while keeping the `home` store.
 #[test]
 #[cfg(target_os = "macos")]
 fn fixing_syntax_error_in_struct_invalidates_stale_failed_bodies() {

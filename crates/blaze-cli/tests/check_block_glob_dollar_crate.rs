@@ -25,7 +25,7 @@
 //! Expected line: `BLOCK GLOB DOLLAR CRATE: found 3, missing <not 0>` (3: the borrows' notes
 //! leave every check incomplete today, main.rs `BORROWS_ARE_ERRORS`).
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

@@ -5,7 +5,7 @@
 //!
 //! A CHANGE OF BEHAVIOUR (D114, 2026-11-16): before the one store, a command with no `HOME` ran
 //! with the machine store off and kept every record in the checkout's own store
-//! (`.blaze/v2/packs`). Now there is no checkout store: the one store is under the home, so no
+//! (`.blaze/packs`). Now there is no checkout store: the one store is under the home, so no
 //! `HOME` is `StoreFailure::NoHome`, and the command stops.
 
 use blaze_cas::plain::Settings;
@@ -44,7 +44,7 @@ fn command(io: &Io, nonce: u64) -> u32 {
     found
 }
 
-/// The home's `v2/own`, the checkout's `.blaze/v2/packs` and its `.blaze/v2/at` pointer file are
+/// The home's `own`, the checkout's `.blaze/packs` and its `.blaze/at` pointer file are
 /// each said once by name; the next command says nothing (the look is a root); all three are
 /// still there, untouched.
 #[test]

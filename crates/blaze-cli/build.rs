@@ -13,7 +13,7 @@
 //! `docs/v2/plan/design/producer-id.md`, Rule 21) via a single `blaze-producers` workspace walk
 //! mixed with target/debug_assertions build settings, written to `$OUT_DIR/stage_producers.rs`.
 //! Rebuilding `blaze-cli` after editing CLI/TUI/linker glue changes the binary's `LC_UUID`
-//! without invalidating cached compiler records in `~/.blaze/v2`.
+//! without invalidating cached compiler records in `~/.blaze`.
 
 use core::fmt::Write as _;
 use std::fs;

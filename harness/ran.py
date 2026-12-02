@@ -14,10 +14,10 @@ presence of the thing:
 - a test run goes through `tests`: its output is held to a `Tests` expectation (at least N tests
   ran, these named tests ran), and a run that ran less is invalid whatever its exit status.
 
-A library for the harness scripts under harness/v2 (integrate.py), and a script:
+A library for the harness scripts under harness/ (integrate.py), and a script:
 
-    python3 -I harness/v2/ran.py selftest
-    python3 -I harness/v2/ran.py '{"label": "no-op run", "command": {"args": ["blaze", "run", "-q"], "cwd": "/private/tmp/hello", "env": {"PATH": "/usr/bin:/bin", "HOME": "/Users/me"}}, "proof": {"stdout": "hello"}, "n": 30, "warm": 2}'
+    python3 -I harness/ran.py selftest
+    python3 -I harness/ran.py '{"label": "no-op run", "command": {"args": ["blaze", "run", "-q"], "cwd": "/private/tmp/hello", "env": {"PATH": "/usr/bin:/bin", "HOME": "/Users/me"}}, "proof": {"stdout": "hello"}, "n": 30, "warm": 2}'
 
 The script's input is one JSON object (`Input`), unknown fields refused; it prints the row and
 exits 1 when the row is INVALID. `selftest` needs no blaze: it runs each rule on a shell command

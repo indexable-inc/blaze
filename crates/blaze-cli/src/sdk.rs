@@ -47,12 +47,12 @@
 //! switched, and changes made while xcrun runs; its plants drop the link from the list
 //! ([`SdkPlant::SelectLinkUnread`]) and `TOOLCHAINS` from the key ([`SdkPlant::ToolchainsUnkeyed`]).
 //!
-//! The records are files of the home's folder `<HOME>/.blaze/v2/sdk-answers` ([`ANSWERS`]), one
+//! The records are files of the home's folder `<HOME>/.blaze/sdk-answers` ([`ANSWERS`]), one
 //! per key, named by its first 16 bytes in hex ([`record_name`]), form [`MAGIC`], holding the
 //! whole key (a file of this name holding another key is refused as [`Ask::OtherInputs`]).
 //! They are read and published through bstd (a stat, one sized read; a publish, unsynced, by
 //! rename: a reader sees the old record or the new whole). The form before 2026-11-21 was one
-//! file `<HOME>/.blaze/v2/sdk` for every environment; it is never read.
+//! file `<HOME>/.blaze/sdk` for every environment; it is never read.
 
 use core::fmt;
 
@@ -385,7 +385,7 @@ pub(crate) fn record_name(key: ContentId) -> Result<Path, PathError> {
     Path::new(core::str::from_utf8(&name).unwrap_or_default())
 }
 
-/// The folder of xcrun's recorded answers, `<HOME>/.blaze/v2/sdk-answers`, through bstd: a
+/// The folder of xcrun's recorded answers, `<HOME>/.blaze/sdk-answers`, through bstd: a
 /// record read by a stat and one sized read, written by an unsynced publish (a temporary name
 /// renamed over: a reader sees the old record or the new, whole). Two commands writing one key
 /// at once leave either's record; one torn by a crash is not a whole record, refused on read:

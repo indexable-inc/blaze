@@ -14,7 +14,7 @@
 //! Expected (`--test check_refused_attribute_call`): 1 passed, printing
 //! "REFUSED ATTRIBUTE CALL: <the line>".
 //!
-//! Needs the installed toolchain under `$HOME/.blaze/v2/toolchain` (linked into a fresh home).
+//! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
 mod support;
 

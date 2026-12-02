@@ -345,7 +345,7 @@ Second targets:
 The translator is not built on the new layer: its crate went with the old front end, and nothing translates the new layer's bodies to Lean. What is in the tree: `lean/Blaze`
 (the library), the golden models in `lean/BlazeModel` (what the old translator emitted, byte for
 byte), the first proof in `crates/blaze-graph/lean/`, the pinned Lean in `lean/lean-toolchain`
-(4.35.0), `harness/v2/lean_differential.py`, and `lake build` in `lean/` checking all of it
+(4.35.0), `harness/lean_differential.py`, and `lake build` in `lean/` checking all of it
 without blaze in the loop. A rebuilt translator makes the choices below, which the goldens hold.
 
 **Structured MIR.**
@@ -440,7 +440,7 @@ is on a test fixture that reads the function's text from the tree. The proof fil
 index out of bounds, no counter overflow), what it returns is FNV-1a's fold of the seed over
 the bytes, it returns with more fuel than bytes, and the generated statement follows. The
 test `fnv1a_from_is_the_fold_of_its_bytes` states the invariant as proved.
-`harness/v2/lean_differential.py` runs the compiled model against the function blaze built.
+`harness/lean_differential.py` runs the compiled model against the function blaze built.
 
 ## The semantics of MIR (2026-11-10)
 
@@ -536,7 +536,7 @@ and no axiom.
   `State.read_write_other` (a write at a place leaves the read of every place in another
   slot as it was); two places in one slot are not covered.
 
-**The differential harness.** `harness/v2/mir_semantics.py differential` draws programs
+**The differential harness.** `harness/mir_semantics.py differential` draws programs
 (arithmetic with overflow, a struct through a `&mut` parameter, an enum built and matched, a
 loop, an array index, an explicit panic with an early return and a division, shifts) and gets
 three answers per call: the Lean semantics on the body the encoder writes (not built on the

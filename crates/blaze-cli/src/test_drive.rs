@@ -2415,7 +2415,7 @@ pub(crate) struct Launched<'c, 'h, 'a, 'p, 's, 'n> {
     pub roots_cache: &'c RefCell<RootsCache<'a>>,
     /// Encoded `__BLAZE_GRANTS` wire string injected into each spawned test process when grants
     /// are specified or a remote checkout is tested (`None` falls back to deny-all `"1:"` for
-    /// checkouts under `.blaze/v2/remote-checkouts`).
+    /// checkouts under `.blaze/remote-checkouts`).
     pub grants_wire: Option<&'c str>,
 }
 
