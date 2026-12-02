@@ -78,7 +78,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key boundary and
 /// effect checking, 2026-11-29). A stage that starts to check one, or the verdict that removes
 /// one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 66] = {
+pub const KNOWN: [KnownAttr; 67] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -136,6 +136,10 @@ pub const KNOWN: [KnownAttr; 66] = {
         // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
         // `host-target-fact` reads it (rules.rs FILE_MARKS).
         known("host_glue", Effects),
+        // Hot-reloadable state root struct (`#[blaze::hot_state]`): lowered into a deterministic
+        // `HotTypeSchema` record (`blaze-build::hot_schema`) agreeing bit-for-bit with comptime
+        // reflection (`bstd::reflect::type_schema_hash_u128::<T>()`).
+        KnownAttr { name: "hot_state", state: State::Checked(Comptime), planned: Comptime },
         known("invariant", Proofs),
         // Item-grained query function (`#[blaze::item_query]` on fns): checked by
         // `coarse-key-in-item-query` (`blaze-typeck` rules/capability.rs, `TypeAttrs::ITEM_QUERY`)
@@ -284,5 +288,16 @@ mod tests {
                 KnownAttr { name, state: State::Checked(stage), planned: stage },
             );
         }
+    }
+
+    #[test]
+    fn hot_state_is_checked_comptime_attr() {
+        let BlazeAttr::Known(idx) = classify("hot_state") else {
+            panic!("expected `blaze::hot_state` to classify as Known");
+        };
+        assert_eq!(
+            KNOWN[usize::from(idx)],
+            KnownAttr { name: "hot_state", state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
+        );
     }
 }

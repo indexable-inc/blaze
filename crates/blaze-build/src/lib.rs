@@ -212,6 +212,8 @@ pub mod cabi;
 pub mod data;
 pub mod drop_facts;
 mod dyn_tail;
+pub mod hot_schema;
+pub mod hot_sig;
 pub mod imports;
 pub mod instance;
 pub mod intrinsics;
@@ -918,6 +920,14 @@ pub struct Built<A: Allocator> {
     /// leaf by leaf, a switch per enum): the make's size report names it (rule 16). A
     /// coroutine's resume and drop carry the count of the walk they were split from.
     pub copy_insts: u64,
+}
+
+impl<A: Allocator> Built<A> {
+    /// Deterministic 128-bit ABI signature fingerprint of this compiled function, independent of
+    /// its body instructions, stack slots, spans, and non-ABI optimization hints.
+    pub fn fn_sig_hash(&self) -> Result<hot_sig::FnSigHash, hot_sig::HotSigError> {
+        hot_sig::fn_sig_hash_from_lir(self.func.verified())
+    }
 }
 
 /// What a panic does. The Reference, "Panic": "unwind — unwinds the stack and is potentially

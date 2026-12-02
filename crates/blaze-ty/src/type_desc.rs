@@ -43,6 +43,35 @@ pub struct ReflectedFieldMeta<'s> {
     pub ty: Ty,
 }
 
+/// Layout and hot-reload semantic flags resolved for one reflected field of a `#[blaze::hot_state]`
+/// struct (consumed by [`TypeDescArena::eval_hot_fields`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct HotFieldLayout {
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub is_pod: bool,
+    pub has_default: bool,
+    pub needs_drop: bool,
+    pub is_immovable: bool,
+}
+
+/// Complete reflected field metadata emitted by [`TypeDescArena::eval_hot_fields`], pairing
+/// [`ReflectedFieldMeta`] with deterministic layout and hot-reload flags.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HotReflectedField<'s> {
+    pub name: &'s str,
+    pub index: u32,
+    pub ty: Ty,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub is_pod: bool,
+    pub has_default: bool,
+    pub needs_drop: bool,
+    pub is_immovable: bool,
+}
+
 const TUPLE_FIELD_NAMES: [&str; 32] = [
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
     "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
@@ -561,6 +590,49 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         }
         Ok(out)
     }
+
+    /// Evaluates `root` via [`Self::eval_fields_of`] and attaches deterministic layout + hot-reload
+    /// flags (`offset`, `size`, `align`, `is_pod`, `has_default`, `needs_drop`, `is_immovable`)
+    /// from `lookup_field_layout` in declaration order.
+    pub fn eval_hot_fields<'b>(
+        &self,
+        cx: &mut TyCx<'_>,
+        root: DescId,
+        ref_region: Region,
+        lookup_struct_field: impl Fn(Ty, &str) -> Option<Ty>,
+        lookup_struct_fields: impl Fn(Ty, &mut Vec<(&'s str, Ty), Alloc<'b>>),
+        lookup_field_layout: impl Fn(&ReflectedFieldMeta<'s>) -> HotFieldLayout,
+        alloc: Alloc<'b>,
+    ) -> Result<Vec<HotReflectedField<'s>, Alloc<'b>>, TypeDescError<'s>>
+    where
+        's: 'b,
+    {
+        let fields = self.eval_fields_of(
+            cx,
+            root,
+            ref_region,
+            lookup_struct_field,
+            lookup_struct_fields,
+            alloc,
+        )?;
+        let mut out: Vec<HotReflectedField<'s>, Alloc<'b>> = Vec::with_capacity_in(fields.len(), alloc);
+        for f in fields.as_slice() {
+            let layout = lookup_field_layout(f);
+            out.push(HotReflectedField {
+                name: f.name,
+                index: f.index,
+                ty: f.ty,
+                offset: layout.offset,
+                size: layout.size,
+                align: layout.align,
+                is_pod: layout.is_pod,
+                has_default: layout.has_default,
+                needs_drop: layout.needs_drop,
+                is_immovable: layout.is_immovable,
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -836,6 +908,68 @@ mod tests {
             &[
                 ReflectedFieldMeta { name: "a", index: 0, ty: u32_ty },
                 ReflectedFieldMeta { name: "z", index: 1, ty: i64_ty },
+            ]
+        );
+
+        // 5. `eval_hot_fields` enriches reflected fields with deterministic offsets/sizes/aligns/flags.
+        let hot_fields = arena
+            .eval_hot_fields(
+                &mut cx,
+                d_rec,
+                Region::STATIC,
+                lookup_field,
+                lookup_fields,
+                |meta| match meta.name {
+                    "a" => HotFieldLayout {
+                        offset: 0,
+                        size: 4,
+                        align: 4,
+                        is_pod: true,
+                        has_default: true,
+                        needs_drop: false,
+                        is_immovable: false,
+                    },
+                    "z" => HotFieldLayout {
+                        offset: 8,
+                        size: 8,
+                        align: 8,
+                        is_pod: true,
+                        has_default: false,
+                        needs_drop: false,
+                        is_immovable: false,
+                    },
+                    _ => HotFieldLayout::default(),
+                },
+                a,
+            )
+            .unwrap();
+        assert_eq!(
+            hot_fields.as_slice(),
+            &[
+                HotReflectedField {
+                    name: "a",
+                    index: 0,
+                    ty: u32_ty,
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                    is_pod: true,
+                    has_default: true,
+                    needs_drop: false,
+                    is_immovable: false,
+                },
+                HotReflectedField {
+                    name: "z",
+                    index: 1,
+                    ty: i64_ty,
+                    offset: 8,
+                    size: 8,
+                    align: 8,
+                    is_pod: true,
+                    has_default: false,
+                    needs_drop: false,
+                    is_immovable: false,
+                },
             ]
         );
     }

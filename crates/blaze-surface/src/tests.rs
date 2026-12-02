@@ -71,6 +71,7 @@ mod tool_attrs {
                     || (matches!(k.name, "capability" | "coarse_key" | "handle" | "linear" | "consumes" | "holds" | "must_handle" | "provide")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
                     || (k.name == "cost" && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
+                    || (k.name == "hot_state" && k.state == State::Checked(crate::tool_attrs::Stage::Comptime))
                     || (matches!(k.name, "item_query" | "max_state_bytes" | "pure" | "syscalls")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
             }),
