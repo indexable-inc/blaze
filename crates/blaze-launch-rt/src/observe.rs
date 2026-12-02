@@ -86,6 +86,32 @@ impl Counter {
         let cell = unsafe { core::sync::atomic::AtomicU32::from_ptr(queued_ptr) };
         cell.swap(0, core::sync::atomic::Ordering::AcqRel) != 0
     }
+
+    /// Reads how many calls have been counted on `counter` (`threshold - left`), returning
+    /// `threshold` when `queued != 0` (meaning the threshold was already reached).
+    ///
+    /// # Safety
+    ///
+    /// `counter` must point to a live, 16-byte-aligned [`Counter`] in writable data memory that
+    /// remains valid for the duration of the call.
+    pub unsafe fn observed_calls(counter: *mut Counter) -> u32 {
+        // SAFETY: `Counter` is `#[repr(C)]` and 16-byte aligned; `left` (offset 0), `threshold`
+        // (offset 4), and `queued` (offset 8) are 4-byte aligned `u32` fields.
+        let left_ptr = unsafe { core::ptr::addr_of_mut!((*counter).left) };
+        let threshold_ptr = unsafe { core::ptr::addr_of_mut!((*counter).threshold) };
+        let queued_ptr = unsafe { core::ptr::addr_of_mut!((*counter).queued) };
+        let left = unsafe { core::sync::atomic::AtomicU32::from_ptr(left_ptr) }
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let threshold = unsafe { core::sync::atomic::AtomicU32::from_ptr(threshold_ptr) }
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let queued = unsafe { core::sync::atomic::AtomicU32::from_ptr(queued_ptr) }
+            .load(core::sync::atomic::Ordering::Acquire);
+        if queued != 0 {
+            threshold
+        } else {
+            threshold.saturating_sub(left)
+        }
+    }
 }
 
 /// The offset of [`Counter::queued`] in a [`Counter`], which the count stub stores to.

@@ -637,6 +637,30 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         self.channels.tier_up_done.try_recv().ok()
     }
 
+    /// Closes all worker *inboxes* (`compile_inboxes` + `tier_up_inboxes`) while keeping
+    /// `tier_up_done` open so already-dispatched Tier-1 SOTA jobs finish and can be drained
+    /// within a bounded post-exit budget (Rule 18).
+    pub(crate) fn close_inboxes(&self) {
+        for ch in self.channels.compile_inboxes.iter() {
+            ch.close();
+        }
+        for ch in self.channels.tier_up_inboxes.iter() {
+            ch.close();
+        }
+    }
+
+    /// Waits up to `wait` for one completed Tier-1 [`TierUpOutcome`] (Rule 18 bounded).
+    /// Returns `Ok(Some(outcome))` on completion, `Ok(None)` if the slice elapsed, or `Err(())`
+    /// if `tier_up_done` closed.
+    pub(crate) fn recv_tier_up_slice(&self, wait: Duration) -> Result<Option<TierUpOutcome<'t>>, ()> {
+        let slice_cx = self.cx.until(self.clock.deadline_after(wait));
+        match self.channels.tier_up_done.recv(&slice_cx) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(RecvError::Stopped { .. } | RecvError::Empty { .. }) => Ok(None),
+            Err(RecvError::Closed { .. }) => Err(()),
+        }
+    }
+
     /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
     /// of unconsumed messages drained.
     pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {

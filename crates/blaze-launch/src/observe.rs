@@ -379,7 +379,9 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             out.push(ObserveWrite::Slot { slot, to: stub });
 
             // Newly observed: retreat every optimized caller that inlined `slot` back to fast.
-            if !was_observed && !skip_deopt {
+            // Fast path: when no caller has any inlined callees (`self.inlined.is_empty()`),
+            // scanning `0..self.funcs.len()` is guaranteed a no-op (prevents O(N^2) pre-arm!).
+            if !was_observed && !skip_deopt && !self.inlined.is_empty() {
                 for caller_idx in 0..self.funcs.len() {
                     if caller_idx == idx || !self.caller_inlined(caller_idx, slot) {
                         continue;
@@ -420,7 +422,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
                     false
                 }
             };
-            if removed {
+            if removed && !self.inlined.is_empty() {
                 for caller_idx in 0..self.funcs.len() {
                     if caller_idx == idx || !self.caller_inlined(caller_idx, slot) {
                         continue;

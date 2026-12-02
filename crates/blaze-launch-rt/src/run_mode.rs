@@ -111,7 +111,7 @@ pub const MOST_WAITERS: u32 = 1 << 12;
 pub const ASK_BOUND: Nanos = Nanos(300_000_000_000);
 /// The reader thread's wait for the parent's bytes: each one that passes gives the control
 /// thread a tick, so its own wait is bounded by this.
-pub const TICK_MS: i32 = 250;
+pub const TICK_MS: i32 = 5;
 /// Call count threshold at which a `-O0` JIT'd function queues a non-blocking SOTA tier-up.
 pub const TIER_UP_CALL_THRESHOLD: u32 = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
 /// Hard bound on concurrent in-flight background SOTA tier-up requests (Rule 18).
@@ -120,8 +120,8 @@ pub const MAX_INFLIGHT_TIERUP: usize = blaze_launch::wire::tier_up::MAX_INFLIGHT
 const MAX_PENDING_TIERUP: usize = 256;
 /// Hard bound on active count stubs armed for cold functions in one process (Rule 18).
 const MAX_COUNTED_SLOTS: usize = 16_384;
-/// Hard bound on pre-armed count stubs when `TierUpDown::Enable` arrives on a cold boot image.
-const MAX_PREARM_COUNT_STUBS: usize = 512;
+/// Hard bound on pre-armed count stubs when `TierUpDown::Enable` arrives on a boot image.
+const MAX_PREARM_COUNT_STUBS: usize = 16_384;
 
 /// Per-symbol JIT tiering lifecycle state (`Cold -> Queued -> Sota | Skipped`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -367,8 +367,24 @@ pub trait Memory {
     }
     /// Sets the countdown threshold used when emitting new `ObserveKind::Count` stubs.
     fn set_count_threshold(&mut self, _threshold: u32) {}
+    /// Batched pre-arming of `ObserveKind::Count` stubs for `(slot, body)` pairs, appending each
+    /// stub's run-view address into `out_addrs` (1:1 with `slots`). Implementations may batch the
+    /// code allocation and issue a single `flush_range` for the entire slice.
+    fn prearm_count_stubs(
+        &mut self,
+        slots: &[(SlotId, u64)],
+        out_addrs: &mut AVec<'_, u64>,
+    ) -> Result<(), RunModeError> {
+        for &(slot, _) in slots {
+            out_addrs.push(self.ensure_observe_stub(slot, ObserveKind::Count)?);
+        }
+        Ok(())
+    }
     /// Drains slots whose `ObserveKind::Count` stubs hit zero (`Counter::queued != 0`) into `hot`.
     fn drain_hot_counters(&mut self, _hot: &mut AVec<'_, SlotId>) {}
+    /// Drains non-zero observed call counts (`threshold - counter.left > 0`) from all remaining
+    /// `ObserveKind::Count` stubs on child exit so persisted `BPG1` ranks real execution heat.
+    fn drain_call_counts(&mut self, _out: &mut AVec<'_, (SlotId, u32)>) {}
 }
 
 /// Where a static's datum lies (blaze-code datum.rs `Place`): never written, in the code area
@@ -968,8 +984,6 @@ pub struct RunMode<'a> {
     tier_up: TierUpTracker<'a>,
     /// Verified SOTA `CodeRecord` bytes delivered inline via `TierUpDown::Ready`.
     tier_up_records: TierUpRecords<'a>,
-    /// Whether the loaded `BZBI01` image already contains SOTA-promoted functions.
-    boot_image_has_sota: bool,
     alloc: Alloc<'a>,
 }
 
@@ -1013,7 +1027,6 @@ impl<'a> RunMode<'a> {
             received: received::Received::new(alloc),
             tier_up: TierUpTracker::new(alloc),
             tier_up_records: TierUpRecords::new(alloc),
-            boot_image_has_sota: false,
             alloc,
         }
     }
@@ -1460,20 +1473,29 @@ impl<'a> RunMode<'a> {
         if self.tier_up.config_dirty {
             self.tier_up.config_dirty = false;
             memory.set_count_threshold(self.tier_up.threshold);
-            if !self.boot_image_has_sota {
-                let bound_slots = self.observe.len().min(u32::try_from(MAX_PREARM_COUNT_STUBS).unwrap_or(u32::MAX));
-                for idx in 0..bound_slots {
-                    if !self.tier_up.can_arm_counter() {
-                        break;
-                    }
-                    let slot = SlotId(idx);
-                    if self.tier_up.state(slot) == TierState::Cold
-                        && matches!(self.observe.word(Slot(idx)), Slotword::Body(_))
-                    {
-                        self.hook(slot, HookKind::Count, memory)?;
-                        self.tier_up.counted += 1;
-                    }
+            let bound_slots = self.observe.len().min(u32::try_from(MAX_PREARM_COUNT_STUBS).unwrap_or(u32::MAX));
+            let room = MAX_COUNTED_SLOTS.saturating_sub(self.tier_up.counted);
+            let mut batch_slots: AVec<'_, (SlotId, u64)> = Vec::new_in(self.alloc);
+            for idx in 0..bound_slots {
+                if batch_slots.len() >= room {
+                    break;
                 }
+                let slot = SlotId(idx);
+                if self.tier_up.state(slot) == TierState::Cold
+                    && let Slotword::Body(body) = self.observe.word(Slot(idx))
+                {
+                    batch_slots.push((slot, body));
+                }
+            }
+            if !batch_slots.is_empty() {
+                let mut stub_addrs: AVec<'_, u64> = Vec::with_capacity_in(batch_slots.len(), self.alloc);
+                memory.prearm_count_stubs(batch_slots.as_slice(), &mut stub_addrs)?;
+                let mut writes = empty_obs_writes(self.alloc);
+                for (&(slot, _), &stub_addr) in batch_slots.iter().zip(stub_addrs.iter()) {
+                    self.observe.observe(&[Slot(slot.0)], ObserveKind::Count, |_| stub_addr, &mut writes);
+                }
+                apply_observe_writes(memory, &writes)?;
+                self.tier_up.counted += batch_slots.len();
             }
         }
         let mut queued = 0usize;
@@ -1493,6 +1515,42 @@ impl<'a> RunMode<'a> {
             }
         }
         Ok(queued)
+    }
+
+    /// Synchronously flushes any remaining hot counters (`TierUpUp::Request`) and observed
+    /// real per-slot call counts (`threshold - counter.left > 0`, encoded as `TierUpUp::Heat`)
+    /// onto `self.outbox` right before the child process exits.
+    pub fn flush_exit_counters(&mut self, memory: &mut impl Memory) -> Result<(), RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(());
+        }
+        let _ = self.poll_hot_counters(memory)?;
+        let mut counts: AVec<'_, (SlotId, u32)> = Vec::new_in(self.alloc);
+        memory.drain_call_counts(&mut counts);
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let max_entries = blaze_launch::wire::tier_up::MAX_HEAT_ENTRIES;
+        let mut packed: AVec<'_, u8> = Vec::with_capacity_in(counts.len().min(max_entries) * blaze_launch::wire::tier_up::HEAT_ENTRY_LEN, self.alloc);
+        let mut emitted = 0usize;
+        for &(slot, calls) in counts.iter() {
+            if calls == 0 || emitted >= max_entries {
+                continue;
+            }
+            let Some(wire_slot) = self.slots.wire(slot) else {
+                continue;
+            };
+            packed.extend_from_slice(&wire_slot.0.to_le_bytes());
+            packed.extend_from_slice(&calls.to_le_bytes());
+            emitted += 1;
+        }
+        if !packed.is_empty() {
+            let mut frame_buf: AVec<'_, u8> = Vec::new_in(self.alloc);
+            TierUpUp::Heat { entries: packed.as_slice() }.encode(self.next_id, &mut frame_buf)?;
+            self.next_id += 1;
+            self.outbox.extend_from_slice(frame_buf.as_slice());
+        }
+        Ok(())
     }
 
     /// Carries [`Act::Statics`]: every static told since the last one, placed together (the
@@ -2197,9 +2255,11 @@ struct NativeMemory<'a, B: Bind> {
     hook_veneer: u64,
     span_veneer: u64,
     alloc_veneer: u64,
-    /// Emitted observe stubs per `(slot, kind)` with their run-view address (each emitted once;
-    /// its trailing `.quad body` is updated atomically by `store_body_word`).
+    /// Emitted non-Count observe stubs per `(slot, kind)` with their run-view address (each emitted
+    /// once; its trailing `.quad body` is updated atomically by `store_body_word`).
     observe_stubs: AVec<'a, (SlotId, ObserveKind, u64)>,
+    /// O(1) slot-indexed run-view address of emitted `ObserveKind::Count` stubs (`0` when absent).
+    count_stub_at: AVec<'a, u64>,
     /// Active per-slot `ObserveKind::Count` counter addresses in `data_base` (`16`-byte aligned).
     count_counters: AVec<'a, (SlotId, u64)>,
     /// Call threshold used when allocating new `ObserveKind::Count` stubs.
@@ -2305,6 +2365,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             span_veneer,
             alloc_veneer,
             observe_stubs: Vec::new_in(alloc),
+            count_stub_at: Vec::new_in(alloc),
             count_counters: Vec::new_in(alloc),
             tier_up_threshold: TIER_UP_CALL_THRESHOLD,
         })
@@ -2503,7 +2564,13 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn ensure_observe_stub(&mut self, slot: SlotId, kind: ObserveKind) -> Result<u64, RunModeError> {
-        if let Some(&(_, _, addr)) = self.observe_stubs.iter().find(|&&(s, k, _)| s == slot && k == kind) {
+        if kind == ObserveKind::Count {
+            if let Some(&addr) = self.count_stub_at.get(slot.index())
+                && addr != 0
+            {
+                return Ok(addr);
+            }
+        } else if let Some(&(_, _, addr)) = self.observe_stubs.iter().find(|&&(s, k, _)| s == slot && k == kind) {
             return Ok(addr);
         }
         #[cfg(target_arch = "aarch64")]
@@ -2524,7 +2591,10 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
                     self.code.flush_range(off, stub_bytes.len()).map_err(RunModeError::Sys)?;
                     self.count_counters.push((slot, counter_at));
-                    self.observe_stubs.push((slot, kind, at));
+                    if self.count_stub_at.len() <= slot.index() {
+                        self.count_stub_at.resize(slot.index() + 1, 0);
+                    }
+                    self.count_stub_at[slot.index()] = at;
                     Ok(at)
                 }
                 ObserveKind::Hook => {
@@ -2563,9 +2633,83 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         }
     }
 
+    fn prearm_count_stubs(
+        &mut self,
+        slots: &[(SlotId, u64)],
+        out_addrs: &mut AVec<'_, u64>,
+    ) -> Result<(), RunModeError> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if slots.is_empty() {
+                return Ok(());
+            }
+            let mut need_new = 0usize;
+            let mut max_idx = 0usize;
+            for &(slot, _) in slots {
+                max_idx = max_idx.max(slot.index());
+                if self.count_stub_at.get(slot.index()).copied().unwrap_or(0) == 0 {
+                    need_new += 1;
+                }
+            }
+            if self.count_stub_at.len() <= max_idx {
+                self.count_stub_at.resize(max_idx + 1, 0);
+            }
+            if need_new == 0 {
+                for &(slot, _) in slots {
+                    out_addrs.push(self.count_stub_at[slot.index()]);
+                }
+                return Ok(());
+            }
+            let counter_size = core::mem::size_of::<crate::observe::Counter>();
+            let counters_base = self.reserve_data(need_new * counter_size, 16)?;
+            let stubs_base = self.reserve(need_new * crate::observe::COUNT_STUB, 8)?;
+            let stubs_off = self.offset(stubs_base);
+            let initial = crate::observe::Counter::new(self.tier_up_threshold);
+            let mut alloc_i = 0usize;
+            for &(slot, body) in slots {
+                let existing = self.count_stub_at[slot.index()];
+                if existing != 0 {
+                    out_addrs.push(existing);
+                    continue;
+                }
+                let counter_at = counters_base + (alloc_i * counter_size) as u64;
+                let counter_ptr = usize::try_from(counter_at)
+                    .map_err(|_| RunModeError::DataPast { at: counter_at, len: counter_size as u64 })?
+                    as *mut crate::observe::Counter;
+                // SAFETY: `counter_at` is 16-byte aligned inside `data_base..data_base + DATA_BYTES`
+                // allocated via `reserve_data`, unaliased until published below.
+                unsafe { core::ptr::write(counter_ptr, initial) };
+                let at = stubs_base + (alloc_i * crate::observe::COUNT_STUB) as u64;
+                let stub_bytes = crate::observe::count(at, counter_at, body).map_err(RunModeError::Reach)?;
+                let off = stubs_off + alloc_i * crate::observe::COUNT_STUB;
+                self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
+                self.count_counters.push((slot, counter_at));
+                self.count_stub_at[slot.index()] = at;
+                out_addrs.push(at);
+                alloc_i += 1;
+            }
+            // ONE batched icache flush for the entire pre-armed count-stub slab.
+            self.code
+                .flush_range(stubs_off, need_new * crate::observe::COUNT_STUB)
+                .map_err(RunModeError::Sys)?;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (slots, out_addrs);
+            Err(RunModeError::NotBuilt { what: "observe stubs on non-AArch64" })
+        }
+    }
+
     fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
         #[cfg(target_arch = "aarch64")]
         {
+            if let Some(&at) = self.count_stub_at.get(slot.index())
+                && at != 0
+            {
+                let body_off = self.offset(at) + crate::observe::body_offset(crate::observe::Kind::Count);
+                self.code.store(body_off, body).map_err(RunModeError::Sys)?;
+            }
             for i in 0..self.observe_stubs.len() {
                 let (s, k, at) = self.observe_stubs[i];
                 if s == slot {
@@ -2610,6 +2754,21 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             if unsafe { crate::observe::Counter::take_queued(ptr) } {
                 hot.push(slot);
                 let _ = self.count_counters.remove_swap(idx);
+            }
+        }
+    }
+
+    fn drain_call_counts(&mut self, out: &mut AVec<'_, (SlotId, u32)>) {
+        for &(slot, counter_at) in self.count_counters.iter() {
+            let Ok(ptr_addr) = usize::try_from(counter_at) else {
+                continue;
+            };
+            let ptr = ptr_addr as *mut crate::observe::Counter;
+            // SAFETY: every address in `self.count_counters` came from `reserve_data(..., 16)` in
+            // this `NativeMemory` (writable, 16-byte aligned, never unmapped for process lifetime).
+            let calls = unsafe { crate::observe::Counter::observed_calls(ptr) };
+            if calls > 0 {
+                out.push((slot, calls));
             }
         }
     }
@@ -2899,6 +3058,10 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         let exit = call_entry_with(thunk, handed, argc, argv);
         match (exit, end) {
             (EntryExit::Returned(status), End::Exit | End::ExitOrReturnUnwound) => {
+                // Flush hot tier-up counters and real per-slot call-count heat to the parent
+                // socket before `exit(status)` tears down the process, so short CLIs (< 50 ms)
+                // emit `TierUpUp::Request` and `TierUpUp::Heat` reliably (Rule 18 bounded).
+                shared.flush_and_wait(core::time::Duration::from_millis(50));
                 // The main thread stays a mutator to the end: `exit` runs the program's
                 // `atexit` functions and TLS destructors, which are its code and may trigger
                 // demand-compilation through the live control thread.
@@ -2921,6 +3084,8 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
                 crate::observe::abort_process()
             }
             (EntryExit::Returned(status), End::Return) => {
+                // Flush hot counters & real call counts before stopping the control thread.
+                shared.flush_and_wait(core::time::Duration::from_millis(50));
                 // The control thread's loop ends at `Stop` (no code is placed after it: the
                 // program's one thread has returned). The wait "run mode: the control thread
                 // stops" is the join; it is bounded by the loop's next event, at most the
@@ -3232,6 +3397,15 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
             Queued::Thread(_) => {
                 THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
+            }
+            Queued::Flush => {
+                let _ = mode.flush_exit_counters(&mut memory);
+                if !mode.outbox().is_empty() {
+                    let _ = send(fd, mode.outbox());
+                    mode.sent();
+                }
+                shared.mark_flushed();
+                continue;
             }
             Queued::Stop => return,
         };
@@ -3935,19 +4109,22 @@ mod boot_image_rt {
     use super::*;
 
     const MAGIC: [u8; 8] = *b"BZBI01\0\0";
-    const VERSION: u32 = 1;
-    const HEADER_LEN: usize = 176;
+    const VERSION: u32 = 2;
+    const HEADER_LEN: usize = 224;
     const NONE_U32: u32 = u32::MAX;
     const FLAG_HAS_TLS: u32 = 1 << 0;
     const FLAG_CLOSED_PREFIX: u32 = 1 << 1;
     const FLAG_SOTA_PROMOTED: u32 = 1 << 2;
+    const SLOT_FLAG_SOTA: u32 = 1 << 0;
+    const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
+    const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP;
 
     const MOST_IMAGE_BYTES: usize = 512 << 20;
     const MOST_OUTSIDE_TEXT: usize = 4 << 20;
     const MOST_FIXES: usize = 1 << 22;
     const MOST_UNWIND_SPANS: usize = 1 << 20;
 
-    const SLOT_ROW_LEN: usize = 80;
+    const SLOT_ROW_LEN: usize = 88;
     const STATIC_ROW_LEN: usize = 48;
     const OUTSIDE_ROW_LEN: usize = 44;
     const TLS_VAR_ROW_LEN: usize = 48;
@@ -4010,6 +4187,7 @@ mod boot_image_rt {
 
     pub(super) struct ParsedImage<'b> {
         pub(super) flags: u32,
+        pub(super) sota_slot_count: u32,
         pub(super) area_start: usize,
         pub(super) personality_slot: u32,
         pub(super) tls_ender_slot: u32,
@@ -4076,6 +4254,16 @@ mod boot_image_rt {
         let statics = usize::try_from(read_u32(bytes, 164)?).map_err(|_| err("statics overflow"))?;
         let stubs = usize::try_from(read_u32(bytes, 168)?).map_err(|_| err("stubs overflow"))?;
         let thunks = usize::try_from(read_u32(bytes, 172)?).map_err(|_| err("thunks overflow"))?;
+        let sota_slot_count = read_u32(bytes, 176)?;
+        if read_u32(bytes, 180)? != 0 || bytes[216..224] != [0u8; 8] {
+            return Err(err("non-zero reserved BZBI01 header bytes"));
+        }
+        if usize::try_from(sota_slot_count).unwrap_or(usize::MAX) > slot_count {
+            return Err(err("sota_slot_count exceeds slot_count"));
+        }
+        if ((flags & FLAG_SOTA_PROMOTED) != 0) != (sota_slot_count > 0) {
+            return Err(err("FLAG_SOTA_PROMOTED disagrees with sota_slot_count"));
+        }
 
         let expected_area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
         if img_page != page_size
@@ -4159,6 +4347,7 @@ mod boot_image_rt {
 
         Ok(ParsedImage {
             flags,
+            sota_slot_count,
             area_start,
             personality_slot,
             tls_ender_slot,
@@ -4284,6 +4473,7 @@ mod boot_image_rt {
         let slot_count = img.slots.len() / SLOT_ROW_LEN;
         mode.slots.to_local.resize(slot_count, NONE);
         let mut any_stubbed = false;
+        let mut counted_sota_slots = 0u32;
         let mut dos: AVec<'_, Do> = Vec::new_in(mode.alloc);
         let mut obs_writes = empty_obs_writes(mode.alloc);
         for (i, row) in img.slots.chunks_exact(SLOT_ROW_LEN).enumerate() {
@@ -4295,6 +4485,13 @@ mod boot_image_rt {
             let code_len = read_u32(row, 68)?;
             let relro_off = read_u32(row, 72)?;
             let relro_len = read_u32(row, 76)?;
+            let slot_flags = read_u32(row, 80)?;
+            if read_u32(row, 84)? != 0 {
+                return Err(err("non-zero BZBI01 slot row padding"));
+            }
+            if slot_flags & !SLOT_FLAGS_KNOWN != 0 {
+                return Err(err("unknown BZBI01 slot row flags"));
+            }
 
             let slot_u32 = u32::try_from(i).map_err(|_| err("slot index overflow"))?;
             let local = if i == 0 {
@@ -4335,6 +4532,12 @@ mod boot_image_rt {
 
                 obs_writes.clear();
                 mode.observe.publish(Slot(local.0), code_at, &mut obs_writes);
+                if (slot_flags & (SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP)) != 0 {
+                    let _ = mode.tier_up.mark_sota(local);
+                }
+                if (slot_flags & SLOT_FLAG_SOTA) != 0 {
+                    counted_sota_slots = counted_sota_slots.saturating_add(1);
+                }
 
                 memory.note(fault_report::Row::new(
                     fault_report::Kind::Code,
@@ -4359,12 +4562,18 @@ mod boot_image_rt {
                     ));
                 }
             } else {
+                if (slot_flags & SLOT_FLAGS_KNOWN) != 0 {
+                    return Err(err("slot tier-up flag set on stubbed BZBI01 slot"));
+                }
                 any_stubbed = true;
                 let stub_off = memory.layout.stubs + crate::arch::STUB_HEAD + i * crate::arch::STUB;
                 let stub_bytes = crate::arch::stub(local.0).map_err(RunModeError::Reach)?;
                 memory.code.copy_raw(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
                 memory.code.store(memory.layout.words + i * 8, memory.at(stub_off)).map_err(RunModeError::Sys)?;
             }
+        }
+        if counted_sota_slots != img.sota_slot_count {
+            return Err(err("BZBI01 sota_slot_count disagrees with slot rows"));
         }
 
         // 6. Personality routine slot (if present).
@@ -4505,7 +4714,6 @@ mod boot_image_rt {
             // run mode, and spans are validated monotonically disjoint above.
             unsafe { memory.unwind.add(span) }.map_err(RunModeError::Unwinder)?;
         }
-        mode.boot_image_has_sota = (img.flags & FLAG_SOTA_PROMOTED) != 0;
         Ok(())
     }
 }
@@ -4518,7 +4726,7 @@ mod boot_image_rt_tests {
     fn parse_image_refuses_bad_magic_and_geometry_mismatch() {
         let layout = Layout::of(16_384).expect("layout");
         let entry = CodeSymbol([0x11u8; 32]);
-        let bad = [0u8; 176];
+        let bad = [0u8; 224];
         assert!(matches!(
             boot_image_rt::parse_image(&bad, entry, 16_384, &layout),
             Err(RunModeError::BootImage { .. })
@@ -5048,9 +5256,9 @@ mod boot_image_native_tests {
         let to_u32 = |v: usize| u32::try_from(v).expect("u32");
 
         let mut buf = std::vec::Vec::with_capacity(512);
-        // Header (176 bytes).
+        // Header (224 bytes).
         buf.extend_from_slice(b"BZBI01\0\0");
-        buf.extend_from_slice(&1u32.to_le_bytes()); // VERSION
+        buf.extend_from_slice(&2u32.to_le_bytes()); // VERSION
         buf.extend_from_slice(&0u32.to_le_bytes()); // flags
         buf.extend_from_slice(&[0u8; 32]); // digest placeholder (filled below)
         buf.extend_from_slice(&entry_sym);
@@ -5078,7 +5286,11 @@ mod boot_image_native_tests {
         buf.extend_from_slice(&to_u32(layout.statics).to_le_bytes());
         buf.extend_from_slice(&to_u32(layout.stubs).to_le_bytes());
         buf.extend_from_slice(&to_u32(layout.thunks).to_le_bytes());
-        assert_eq!(buf.len(), 176);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // sota_slot_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        buf.extend_from_slice(&[0u8; 32]); // sota_digest
+        buf.extend_from_slice(&[0u8; 8]); // reserved2
+        assert_eq!(buf.len(), 224);
 
         let pad8 = |out: &mut std::vec::Vec<u8>| {
             let padded = out.len().next_multiple_of(8);
@@ -5092,13 +5304,15 @@ mod boot_image_native_tests {
         pad8(&mut buf);
 
         // 2. data_bytes (0 bytes).
-        // 3. slots (1 * 80 bytes): slot 0 = ENTRY_SYM bound at code_off 0..8, relro 8..16.
+        // 3. slots (1 * 88 bytes): slot 0 = ENTRY_SYM bound at code_off 0..8, relro 8..16, flags 0.
         buf.extend_from_slice(&entry_sym);
         buf.extend_from_slice(&[0x99u8; 32]); // record_id
         buf.extend_from_slice(&0u32.to_le_bytes()); // code_off
         buf.extend_from_slice(&8u32.to_le_bytes()); // code_len
         buf.extend_from_slice(&8u32.to_le_bytes()); // relro_off
         buf.extend_from_slice(&8u32.to_le_bytes()); // relro_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pad
         pad8(&mut buf);
 
         // 4. statics (0 bytes).
@@ -5476,7 +5690,9 @@ mod tier_up_tests {
         let mut req_count = 0usize;
         while let Some((item, took)) = split(up).expect("split up") {
             assert!(is_tier_up_frame(item));
-            let (_, TierUpUp::Request(req)) = TierUpUp::decode(item).expect("decode req");
+            let (_, TierUpUp::Request(req)) = TierUpUp::decode(item).expect("decode req") else {
+                panic!("expected TierUpUp::Request");
+            };
             assert_eq!(req.slot, Slot(req_count as u32));
             req_count += 1;
             up = &up[took..];

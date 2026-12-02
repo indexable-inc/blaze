@@ -91,13 +91,13 @@ fn plan_jit_build_pgo_warmup_selects_hot_symbols_and_refuses_corrupt_bpg1() {
     let hot_a = [0xAA; 32];
     let hot_b = [0xBB; 32];
 
-    // Cold-only profile (weight 25 < PGO_SOTA_PROMOTE_THRESHOLD = 400): empty warmup plan.
-    let cold_bpg1 = crate::pgo_store::merge_jit_weighted(None, &[cold_sym], &[], alloc).expect("encode cold BPG1");
+    // Cold-only profile (10 calls -> weight 10 < PGO_SOTA_PROMOTE_THRESHOLD = 400): empty warmup plan.
+    let cold_bpg1 = crate::pgo_store::merge_jit_call_counts(None, &[(cold_sym, 10)], &[], alloc).expect("encode cold BPG1");
     let cold_plan = plan_jit_build_pgo_warmup(cold_bpg1.as_slice(), alloc).expect("plan cold");
     assert!(cold_plan.is_empty(), "cold-only BPG1 should not trigger build pre-warm");
 
     // Profile with hot symbols (weight 1000 >= 400): deterministic (weight DESC, symbol ASC) plan.
-    let hot_bpg1 = crate::pgo_store::merge_jit_weighted(None, &[cold_sym, hot_b, hot_a], &[hot_b, hot_a], alloc)
+    let hot_bpg1 = crate::pgo_store::merge_jit_call_counts(None, &[(cold_sym, 10), (hot_b, 64), (hot_a, 64)], &[hot_b, hot_a], alloc)
         .expect("encode hot BPG1");
     let hot_plan = plan_jit_build_pgo_warmup(hot_bpg1.as_slice(), alloc).expect("plan hot");
     assert_eq!(hot_plan.len(), 2);
