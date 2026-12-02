@@ -369,3 +369,161 @@ fn a_dlopen_refusal_names_the_unbound_symbol() {
     assert!(shown.contains("missing code signature"), "the refusal's cause is cut: {shown}");
     println!("native_load: dlopen's words typed: Unresolved `_missing_fn` (dyld, both forms, and ld.so); other words Refused");
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_fallback() {
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use blaze_native::layout::{Layout, lay};
+    use blaze_native::resolve::{Plan, Resolution};
+    use blaze_native::synthetic::NonsharedStub;
+
+    unsafe extern "C" {
+        fn __cxa_finalize(dso_handle: *mut c_void);
+        fn pthread_atfork(
+            prepare: Option<unsafe extern "C" fn()>,
+            parent: Option<unsafe extern "C" fn()>,
+            child: Option<unsafe extern "C" fn()>,
+        ) -> core::ffi::c_int;
+        fn atexit(func: unsafe extern "C" fn()) -> core::ffi::c_int;
+    }
+
+    // 1. Control: a hand-laid `.so` that does NOT link/export `pthread_atfork` MUST fail
+    //    `native_lib::bind` — proving `DlNatives::lookup` has NO silent fallback to launcher stubs.
+    let plain_folder = filed("nonshared-control");
+    let mut plain_mode = RunMode::new(alloc());
+    told(&mut plain_mode);
+    let mut plain_natives = DlNatives::new(plain_folder.as_os_str().as_encoded_bytes()).expect("folder fits");
+    plain_mode
+        .load_native(&mut plain_natives, &mut SlotsOnly)
+        .unwrap_or_else(|why| panic!("control load: {why}"));
+    let sym = CodeSymbol([0x88; 32]);
+    assert!(
+        matches!(
+            native_lib::bind(Some(&mut plain_natives), LIBRARY, sym, "pthread_atfork", false),
+            Err(RunModeError::Outside { .. })
+        ),
+        "DlNatives::lookup must not silently fall back to launcher stubs when the guest .so lacks them"
+    );
+    let _ = std::fs::remove_dir_all(&plain_folder);
+
+    // 2. Build a REAL guest ELF `.so` through `blaze_native::layout::lay` + `blaze_export::native_so::write`
+    //    containing the synthesized glibc `libc_nonshared.a` stubs bound to this guest `.so`'s own `__dso_handle`.
+    const GUEST_LIB: RecordId = RecordId([0x6d; 32]);
+    const GUEST_IDENT: &str = "6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d";
+    let a = alloc();
+    let mut imports: AVec<'static, &'static [u8]> = Vec::new_in(a);
+    imports.push(b"__cxa_at_quick_exit");
+    imports.push(b"__cxa_atexit");
+    imports.push(b"__register_atfork");
+    imports.push(b"__stack_chk_fail");
+    let mut names: AVec<'static, (&'static [u8], Resolution)> = Vec::new_in(a);
+    names.push((b"__cxa_at_quick_exit", Resolution::Import { index: 0, weak: false }));
+    names.push((b"__cxa_atexit", Resolution::Import { index: 1, weak: false }));
+    names.push((b"__pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    names.push((b"__register_atfork", Resolution::Import { index: 2, weak: false }));
+    names.push((b"__stack_chk_fail", Resolution::Import { index: 3, weak: false }));
+    names.push((b"__stack_chk_fail_local", Resolution::Nonshared { stub: NonsharedStub::StackChkFailLocal }));
+    names.push((b"at_quick_exit", Resolution::Nonshared { stub: NonsharedStub::AtQuickExit }));
+    names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }));
+    names.push((b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
+    libraries.push(lib_system());
+    let plan = Plan {
+        objects: Vec::new_in(a),
+        names,
+        words: Vec::new_in(a),
+        imports,
+        dropped: Vec::new_in(a),
+        libraries,
+    };
+    let laid = lay(&plan, &[], Layout::LINUX_ARM64, a).expect("blaze-native layout::lay with nonshared stubs");
+    let mut file: AVec<'static, u8> = Vec::new_in(a);
+    write(&laid, GUEST_IDENT, &mut file, a).expect("native_so::write");
+
+    let guest_folder = std::env::temp_dir().join(format!("blaze-native-load-{}-guest-nonshared", std::process::id()));
+    std::fs::create_dir_all(&guest_folder).expect("create guest folder");
+    let mut path = [0u8; PATH_MOST];
+    let len = native_lib::record_path(guest_folder.as_os_str().as_encoded_bytes(), GUEST_LIB, &mut path).expect("record path");
+    let at = std::path::PathBuf::from(std::str::from_utf8(&path[..len]).expect("UTF-8 path"));
+    std::fs::write(&at, file.as_slice()).expect("write guest .so");
+
+    let mut guest_natives = DlNatives::open_record(guest_folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
+        .unwrap_or_else(|e| panic!("open guest .so failed: {e}"));
+    let guest_base = native_lib::NativeLoad::start(GUEST_LIB, &[], &mut guest_natives, &mut SlotsOnly)
+        .unwrap_or_else(|e| panic!("NativeLoad::start failed: {e}"))
+        .base;
+
+    // `dlsym(self.handle, ...)` resolves all 5 names directly inside the guest `.so` (NOT the launcher!).
+    let atfork_addr = native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "pthread_atfork", false)
+        .expect("guest `.so` exports `pthread_atfork`");
+    assert_ne!(atfork_addr, pthread_atfork as *const () as usize as u64, "must bind guest `.so` stub, not launcher's");
+    assert_eq!(
+        native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "__pthread_atfork", false),
+        Ok(atfork_addr),
+        "`__pthread_atfork` shares the guest `.so` stub"
+    );
+    assert_eq!(
+        native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "pthread_atfork", true),
+        Ok(atfork_addr),
+        "weak lookup resolves to the guest `.so` stub"
+    );
+    // SAFETY: `atfork_addr` is our AArch64 `pthread_atfork` stub in the loaded guest `.so`.
+    let atfork_fn: unsafe extern "C" fn(
+        Option<unsafe extern "C" fn()>,
+        Option<unsafe extern "C" fn()>,
+        Option<unsafe extern "C" fn()>,
+    ) -> core::ffi::c_int = unsafe { core::mem::transmute(atfork_addr as usize) };
+    assert_eq!(unsafe { atfork_fn(None, None, None) }, 0, "calling guest `.so` `pthread_atfork(NULL, NULL, NULL)` succeeds");
+
+    // Live `__dso_handle` proof: register an `atexit` handler through the guest `.so`'s stub, then
+    // invoke glibc's `__cxa_finalize(guest_base)` to prove the registration used the guest `.so`'s
+    // own `__dso_handle` (ELF header at `guest_base`), NOT the launcher's.
+    static GUEST_ATEXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn on_guest_atexit() {
+        GUEST_ATEXIT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    let atexit_addr = native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "atexit", false)
+        .expect("guest `.so` exports `atexit`");
+    assert_ne!(atexit_addr, atexit as *const () as usize as u64, "must bind guest `.so` `atexit`, not launcher's");
+    // SAFETY: `atexit_addr` is our AArch64 `atexit` stub in the loaded guest `.so`.
+    let atexit_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
+        unsafe { core::mem::transmute(atexit_addr as usize) };
+    assert_eq!(unsafe { atexit_fn(on_guest_atexit) }, 0);
+    assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 0);
+
+    let mut unrelated_dso: u8 = 0;
+    // SAFETY: `__cxa_finalize` with an unrelated non-null DSO handle leaves guest registrations intact.
+    unsafe { __cxa_finalize((&raw mut unrelated_dso).cast()) };
+    assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 0, "unrelated DSO handle must not run guest handler");
+
+    // SAFETY: `guest_base` is the guest `.so`'s own ELF header (`__dso_handle`); calling
+    // `__cxa_finalize` on it runs and unregisters the callback registered via the guest stub.
+    unsafe { __cxa_finalize(guest_base as usize as *mut c_void) };
+    assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 1, "guest `.so` `__dso_handle` must run guest `atexit` handler");
+    unsafe { __cxa_finalize(guest_base as usize as *mut c_void) };
+    assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 1, "handler was cleanly removed on first finalize");
+
+    // `at_quick_exit` and `__stack_chk_fail_local` also resolve inside the guest `.so`.
+    unsafe extern "C" fn noop_quick_exit() {}
+    let quick_addr = native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "at_quick_exit", false)
+        .expect("guest `.so` exports `at_quick_exit`");
+    // SAFETY: `quick_addr` is our AArch64 `at_quick_exit` stub in the loaded guest `.so`.
+    let quick_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
+        unsafe { core::mem::transmute(quick_addr as usize) };
+    assert_eq!(unsafe { quick_fn(noop_quick_exit) }, 0);
+    assert!(native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "__stack_chk_fail_local", false).is_ok());
+
+    // Real libc symbols still resolve through `dlsym`, and unknown symbols still fail strongly / bind 0 weakly.
+    assert!(native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "puts", false).is_ok());
+    assert!(matches!(
+        native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "blaze_no_such_nonshared_symbol", false),
+        Err(RunModeError::Outside { .. })
+    ));
+    assert_eq!(
+        native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "blaze_no_such_nonshared_symbol", true),
+        Ok(0)
+    );
+    let _ = std::fs::remove_dir_all(&guest_folder);
+}

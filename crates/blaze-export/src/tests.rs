@@ -3103,3 +3103,156 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(_))
     ));
 }
+
+#[test]
+fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
+    use blaze_native::Platform as NativePlatform;
+    use blaze_native::image::{FixTo, Region};
+    use blaze_native::layout::{Layout as NativeLayout, lay};
+    use blaze_native::libraries::{Library, LibraryKind, Source, source};
+    use blaze_native::object::{Bind, Def, Object, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol as ObjSym};
+    use blaze_native::resolve::{Input, InputKind, Origin, Plan, Pulled, Resolution};
+    use blaze_native::synthetic::NonsharedStub;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let Ok(Source::Linked(libc_so)) = source(NativePlatform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+        panic!("c resolves on Linux");
+    };
+    // Include one real object whose `.text` starts at `0x10000` (`Layout::LINUX_ARM64.header_reserve`)
+    // and whose `.data` holds an `Abs64` relocation `text_sym - 0x10000`, which evaluates to
+    // untagged image-relative `0` (`FixTo::Rebase { address: 0, high8: 0 }`) — distinct from
+    // `Cell::DsoHandle`'s `FixTo::DsoHandle`!
+    const RET_BYTES: [u8; 4] = 0xd65f_03c0u32.to_le_bytes();
+    const ZERO_BYTES: [u8; 8] = [0u8; 8];
+    let mut sections = Vec::new_in(alloc);
+    sections.push(Section { segment: b"", name: b".text", kind: SectionKind::Code, align_log2: 2, size: 4, bytes: &RET_BYTES, relocs: 0..0 });
+    sections.push(Section { segment: b"", name: b".data", kind: SectionKind::Data, align_log2: 3, size: 8, bytes: &ZERO_BYTES, relocs: 0..1 });
+    let mut symbols = Vec::new_in(alloc);
+    symbols.push(ObjSym { name: b"text_sym", def: Def::In { section: 0, offset: 0 }, bind: Bind::Global, hidden: false });
+    let mut relocs = Vec::new_in(alloc);
+    relocs.push(Reloc {
+        section: 1,
+        offset: 0,
+        kind: RelocKind::Abs64,
+        to: RelocTo::Symbol(0),
+        addend: -(NativeLayout::LINUX_ARM64.header_reserve as i64),
+    });
+    let obj = Object {
+        sections,
+        symbols,
+        relocs,
+        groups: Vec::new_in(alloc),
+        unwind: Vec::new_in(alloc),
+    };
+    let mut objects = Vec::new_in(alloc);
+    objects.push(Pulled { input: 0, member: u32::MAX, name: b"zero_rebase.o", object: obj });
+    let inputs = [Input { from: Origin { package: "t@0.1.0", file: "zero_rebase.o" }, bytes: &[], kind: InputKind::Object }];
+
+    let mut imports = Vec::new_in(alloc);
+    imports.push(b"__cxa_atexit".as_slice());
+    imports.push(b"__register_atfork".as_slice());
+    let mut names = Vec::new_in(alloc);
+    names.push((b"__cxa_atexit".as_slice(), Resolution::Import { index: 0, weak: false }));
+    names.push((b"__register_atfork".as_slice(), Resolution::Import { index: 1, weak: false }));
+    names.push((b"atexit".as_slice(), Resolution::Nonshared { stub: NonsharedStub::Atexit }));
+    names.push((b"pthread_atfork".as_slice(), Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    names.push((b"text_sym".as_slice(), Resolution::Defined { object: 0, symbol: 0 }));
+    let mut libraries = Vec::new_in(alloc);
+    libraries.push(libc_so);
+    let plan = Plan {
+        objects,
+        names,
+        words: Vec::new_in(alloc),
+        imports,
+        dropped: Vec::new_in(alloc),
+        libraries,
+    };
+    let img = lay(&plan, &inputs, NativeLayout::LINUX_ARM64, alloc).expect("lay nonshared stubs");
+    // Locate the GOT cell for `Cell::DsoHandle` (`FixTo::DsoHandle`) AND the ordinary zero-valued
+    // `FixTo::Rebase { address: 0, high8: 0 }` in `.data`.
+    let dso_got_at = img
+        .fixups
+        .iter()
+        .find(|f| matches!(f.to, FixTo::DsoHandle))
+        .expect("nonshared stubs must emit FixTo::DsoHandle for __dso_handle")
+        .at;
+    let zero_rebase_at = img
+        .fixups
+        .iter()
+        .find(|f| matches!(f.to, FixTo::Rebase { address, high8: 0 } if address.get() == 0))
+        .expect("text_sym - 0x10000 must emit an ordinary FixTo::Rebase at address 0")
+        .at;
+    assert_ne!(dso_got_at, zero_rebase_at);
+
+    // Build a real ELF executable via `lay_out` + `merge_elf` + `export` so `shift > 0`.
+    // Two GOT-loaded outside references at byte offsets 0 and 8 (`atexit`, `__dso_handle`).
+    let main_rec = rec(
+        &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
+        &[],
+        &[(8, "atexit"), (20, "__dso_handle")],
+    );
+    let main_view = CodeView::read(&main_rec).expect("main view");
+    let fs = [Function { symbol: sym("main"), record: main_view, tier: Tier::Fast }];
+    let members = [Member { symbol: fs[0].symbol, record: fs[0].record, tier: Some(fs[0].tier) }];
+    let prog = ProgramIn {
+        name: "elf-nonshared-merge",
+        functions: &fs,
+        data: &[],
+        entry: Entry::CMain { main: sym("main") },
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: Some(&img),
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let laid = lay_out(&members, &[], sym("main"), None, elf::plan(), 0, alloc).expect("layout prog");
+    let libs = crate::native_merge::libraries(&img, alloc).expect("libs");
+    let merged = crate::native_merge::merge_elf(&laid, &img, &[], libs, alloc).expect("merge_elf");
+    assert!(merged.shift > 0, "native image must be shifted past the Rust program (shift = {})", merged.shift);
+
+    // 1a. `FixTo::DsoHandle` stays at vaddr 0 (the executable's ELF header, matching `elf.rs`'s
+    //     `__dso_handle`), NOT `0 + shift`.
+    let expected_cell = dso_got_at + merged.shift;
+    assert!(
+        merged.relative.iter().any(|&(at, target)| at == expected_cell && target == 0),
+        "merged __dso_handle GOT cell {expected_cell:#x} must rebase to 0, got {:?}",
+        merged.relative.as_slice()
+    );
+    // 1b. Ordinary `FixTo::Rebase { address: 0, high8: 0 }` moves by `shift` to `0 + shift`!
+    let expected_zero_rebase = zero_rebase_at + merged.shift;
+    assert!(
+        merged.relative.iter().any(|&(at, target)| at == expected_zero_rebase && target == merged.shift),
+        "ordinary zero-valued Rebase at {expected_zero_rebase:#x} must shift to {:#x}, got {:?}",
+        merged.shift,
+        merged.relative.as_slice()
+    );
+
+    // 2. Verify the `pthread_atfork` stub's `adrp x3; ldr x3` at its shifted PC resolves to `expected_cell`!
+    let atfork_img_at = img.exports.iter().find(|&&(n, _)| n == b"pthread_atfork").expect("pthread_atfork export").1;
+    let off = (atfork_img_at - img.file_start) as usize;
+    let adrp = u32::from_le_bytes(merged.bytes[off..off + 4].try_into().expect("adrp"));
+    let ldr = u32::from_le_bytes(merged.bytes[off + 4..off + 8].try_into().expect("ldr"));
+    let immlo = i64::from((adrp >> 29) & 0x3);
+    let immhi = i64::from((adrp >> 5) & 0x7_FFFF);
+    let raw_imm = (immhi << 2) | immlo;
+    let signed_pages = (raw_imm << 43) >> 43;
+    let shifted_pc = atfork_img_at + merged.shift;
+    let page = (shifted_pc & !0xFFF).wrapping_add((signed_pages << 12) as u64);
+    let pageoff = u64::from((ldr >> 10) & 0xFFF) << 3;
+    assert_eq!(
+        page + pageoff,
+        expected_cell,
+        "shifted pthread_atfork stub must load __dso_handle from shifted GOT cell {expected_cell:#x}"
+    );
+    assert_eq!(img.region(Region::Text).expect("Text").len, 4 + 20 + 24);
+
+    // 3. Full ELF export checks cleanly.
+    let mut out = Vec::new_in(alloc);
+    export(&prog, Platform::LinuxArm64, &mut out, alloc).expect("ELF export with nonshared stubs");
+    check::elf(&out).expect("check::elf passes");
+}
