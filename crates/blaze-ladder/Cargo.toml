@@ -137,6 +137,8 @@ blaze-body-eval.workspace = true
 blaze-body-flow.workspace = true
 
 [dev-dependencies]
+# Itself with `testing`, so integration tests in `tests/` can construct `Fixture` / `Maker::new` / `walk_records`.
+blaze-ladder = { workspace = true, features = ["testing"] }
 blaze-lir = { workspace = true, features = ["eval"] }
 # The store the command keeps records in (`plain::Driven`, `plain::Lent`), for the tests that
 # write and read records through it.

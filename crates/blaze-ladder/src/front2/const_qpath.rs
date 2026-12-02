@@ -50,13 +50,14 @@ use blaze_typeck::{PNode, Shape};
 
 use super::anon::prim_name;
 use super::check::{Records, make_for};
-use super::consts::{ConstFail, int_of};
+use super::consts::{ConstFail, Consts, int_of};
 use super::heads::Want;
 use super::keys::{MemberKind, anon_const_key, checker_of};
 use super::source::NamesSource;
-use super::types::{Heads, PRIMS};
+use super::types::{Env, Heads, PRIMS, SelfTy};
 use super::world_items::Fill;
 use crate::resolve::{Kind, ResolveError, Target};
+use blaze_lower::scoped::Prepares;
 
 /// The most segments of a leaf's trait or type path (rule 18); a longer one is left in the
 /// text.
@@ -343,6 +344,20 @@ pub enum QSelf {
     Prim(&'static str, PNode),
     /// A struct, enum or union with no generic arguments.
     Adt(LibKey),
+    /// Ground `Self` naming a non-generic ADT already filed in `Keys`, by checker key.
+    SelfAdt(tc::ItemKey),
+}
+
+/// The ground `Self` of `env` when it is a primitive or a non-generic ADT: what `<Self as
+/// Trait>::NAME` in a head resolves its `Self` to.
+pub fn ground_self(tys: tc::PTys<'_>, env: &Env<'_>) -> Option<QSelf> {
+    let SelfTy::Ty(t, _) = env.self_ else { return None };
+    let node = tys.get(t).copied()?;
+    match node {
+        PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) => prim_name(node).map(|p| QSelf::Prim(p, node)),
+        PNode::Adt(k, args) if args.len == 0 => Some(QSelf::SelfAdt(k)),
+        _ => None,
+    }
 }
 
 /// One leaf the type builder asked for.
@@ -369,6 +384,13 @@ pub fn need_key(trait_: LibKey, self_: QSelf, name: &str, scratch: Alloc<'_>) ->
         QSelf::Prim(written, _) => member.push_str(written),
         QSelf::Adt(k) => {
             for &byte in k.0.0.iter() {
+                member.push(char::from(HEX[usize::from(byte >> 4)]));
+                member.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+        QSelf::SelfAdt(k) => {
+            member.push_str("self:");
+            for &byte in k.0.to_be_bytes().iter() {
                 member.push(char::from(HEX[usize::from(byte >> 4)]));
                 member.push(char::from(HEX[usize::from(byte & 15)]));
             }
@@ -434,6 +456,10 @@ impl Table {
 
     fn at(&self, i: usize) -> Option<(LibKey, LibKey, QSelf, String<Alloc<'static>>)> {
         self.asked.as_slice().get(i).map(|a| (a.need, a.trait_, a.self_, a.name.clone()))
+    }
+
+    fn find(&self, need: LibKey) -> Option<(LibKey, QSelf, String<Alloc<'static>>)> {
+        self.asked.as_slice().iter().find(|a| a.need == need).map(|a| (a.trait_, a.self_, a.name.clone()))
     }
 
     fn is_running(&self, need: LibKey) -> bool {
@@ -570,14 +596,16 @@ pub fn substitute<'a, 'h, H: Heads + ?Sized>(
     text: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop<'h>> {
-    substitute_mapped(heads, resolve, text, alloc, None)
+    substitute_mapped(heads, resolve, None, text, alloc, None)
 }
 
-/// [`substitute`], optionally recording each leaf replacement's byte mapping into `edits`
-/// so head-level anonymous constants keep their enclosing item's block coordinates.
+/// [`substitute`], optionally resolving `Self` against `self_ty` and recording each leaf
+/// replacement's byte mapping into `edits` so head-level anonymous constants keep their enclosing
+/// item's block coordinates.
 pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
     heads: &'h H,
     resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>,
+    self_ty: Option<QSelf>,
     text: &str,
     alloc: Alloc<'a>,
     mut edits: Option<&mut blaze_own::AVec<'static, super::anon::TextEdit>>,
@@ -594,10 +622,16 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
         if tr.kind != Kind::Trait || tr.consumed as usize != tn {
             return Ok(None);
         }
-        let mut ssegs = [""; MOST_SEGS];
-        let Some((sabs, sn)) = segments(leaf.self_ty, &mut ssegs) else { return Ok(None) };
-        let Ok(st) = resolve(sabs, &ssegs[..sn]) else { return Ok(None) };
-        let Some(self_) = self_of(heads, st, sn) else { return Ok(None) };
+        let self_ = if leaf.self_ty == "Self" {
+            let Some(s) = self_ty else { return Ok(None) };
+            s
+        } else {
+            let mut ssegs = [""; MOST_SEGS];
+            let Some((sabs, sn)) = segments(leaf.self_ty, &mut ssegs) else { return Ok(None) };
+            let Ok(st) = resolve(sabs, &ssegs[..sn]) else { return Ok(None) };
+            let Some(s) = self_of(heads, st, sn) else { return Ok(None) };
+            s
+        };
         let need = need_key(tr.key, self_, leaf.name, alloc);
         if let Some(bits) = heads.const_bits(need) {
             let Some(ty) = heads.qpath_ty(need) else { return Ok(None) };
@@ -714,8 +748,9 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     Some(Ok(()))
 }
 
-/// Selects and evaluates one leaf: its value's bits and its type.
-fn eval_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(u128, PNode), ConstFail> {
+/// Prepares the trait head, members, and impl candidates for one qualified leaf, returning
+/// `(declared_const_key, self_node, const_prim_ty)`.
+fn prepare_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(tc::ItemKey, PNode, PNode), ConstFail> {
     let need = checker_of(need_lib);
     let trait_ = r.keys.item(trait_lib).map_err(|clash| ConstFail::QPathKey { need, clash })?;
     let wrap = |error| ConstFail::Check { item: need, error };
@@ -740,14 +775,75 @@ fn eval_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey
             let adt = r.keys.item(lib).map_err(|clash| ConstFail::QPathKey { need, clash })?;
             (Shape::Adt(adt), PNode::Adt(adt, tc::List::EMPTY))
         }
+        QSelf::SelfAdt(adt) => (Shape::Adt(adt), PNode::Adt(adt, tc::List::EMPTY)),
     };
     // The impl candidates of (trait, type): the body check's own fill (check.rs `make_once`,
     // `Fill::Impls`), so the impls `impl_const` scans are the ones a body's goal would see.
     // A constant's value is evaluated at ground arguments: the whole program's impls.
     make_for(r, Fill::Impls(trait_, shape, super::buckets::Seen::Program), need).map_err(wrap)?;
+    Ok((declared, self_node, ty))
+}
+
+/// Selects and evaluates one leaf: its value's bits and its type.
+fn eval_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey, trait_lib: LibKey, self_: QSelf, name: &str) -> Result<(u128, PNode), ConstFail> {
+    let need = checker_of(need_lib);
+    let (declared, self_node, ty) = prepare_one(r, need_lib, trait_lib, self_, name)?;
     let Some((consts, prepared)) = r.consts.take() else { return Err(ConstFail::Nested { item: need, shown: super::check::key_shown(r, need) }) };
     let got = consts.trait_const_value(r, prepared, declared, self_node).map(int_of);
     r.consts = Some((consts, prepared));
     let bits = got?.ok_or(ConstFail::QPathType { constant: declared })?;
     Ok((bits, ty))
+}
+
+/// Answers the qualified leaf `c` while an outer constant evaluation already holds `&mut Consts`
+/// (called from `Consts::first` on `Consts::value_listed`'s work list). `None`: `c` is not an
+/// asked qualified leaf. `Some(Err)`: preparing or evaluating the leaf needs another constant
+/// first (`const_open::needed_first`) or hit an infrastructure head error; the leaf stays
+/// unfiled so the work list evaluates that dependency first and retries `c`.
+pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, c: LibKey) -> Option<Result<(), ConstFail>> {
+    let (trait_, self_, name) = r.store.maps.qpaths.borrow().find(c)?;
+    if r.store.maps.const_bits.contains_key(&c) || r.store.maps.anon_failed.contains_key(&c) {
+        return Some(Ok(()));
+    }
+    let out = if r.store.maps.qpaths.borrow().is_running(c) {
+        Err(ConstFail::QPathCycle { need: checker_of(c) })
+    } else if !r.store.maps.qpaths.borrow_mut().enter(c) {
+        Err(ConstFail::QPathDepth { need: checker_of(c), most: MOST_NESTED as u32 })
+    } else {
+        let prepared_leaf = prepare_one(r, c, trait_, self_, name.as_str());
+        let eval_res = match prepared_leaf {
+            Ok((declared, self_node, ty)) => match consts.eval_trait_const_key(r, prepared, declared, self_node).map(int_of) {
+                Ok(Some(bits)) => Ok((bits, ty)),
+                Ok(None) => Err(ConstFail::QPathType { constant: declared }),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        r.store.maps.qpaths.borrow_mut().leave(c);
+        if let Err(e) = &eval_res
+            && (super::const_open::needed_first(e).is_some() || e.infra_head_error().is_some())
+        {
+            return Some(Err(eval_res.unwrap_err()));
+        }
+        eval_res
+    };
+    if r.store.maps.anon_failed.contains_key(&c) {
+        return Some(Ok(()));
+    }
+    match out {
+        Ok((bits, ty)) => {
+            r.store.maps.file_bits(c, bits);
+            r.store.maps.qpaths.borrow_mut().tys.push((c, ty));
+        }
+        Err(e) => {
+            use core::fmt::Write as _;
+            let mut why = String::new_in(r.store.work_alloc());
+            if write!(why, "{e}").is_err() {
+                why.push_str(" (the rest of this refusal could not be written)");
+            }
+            r.store.maps.noted_const_result(c);
+            r.store.maps.anon_failed.insert(c, why.as_str().into());
+        }
+    }
+    Some(Ok(()))
 }

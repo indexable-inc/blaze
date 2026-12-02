@@ -110,7 +110,7 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// `binds_at_top`) in byte 67 of `MACRO_ROW` (zero row growth); a version-20 record is refused
 /// the same way.
 /// 22: `#[blaze::drop_with]` traits are indexed in `langs` as `"blaze_drop_with"`.
-const VERSION: u32 = 22;
+pub const VERSION: u32 = 22;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;

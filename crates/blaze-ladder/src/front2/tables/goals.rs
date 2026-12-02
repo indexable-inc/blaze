@@ -53,7 +53,12 @@ fn shape_is_body_local(shape: Shape) -> bool {
 fn read_is_body_local(read: &Read) -> bool {
     match read.question {
         Question::Opaque(_) | Question::OpaqueHidden(_) | Question::ConstHolds(..) => true,
-        Question::TraitDef(d) | Question::ImplHeader(d) | Question::Adt(d) | Question::FnSig(d) | Question::IsLocal(d) => is_inner_def(d),
+        Question::TraitDef(d)
+        | Question::ImplHeader(d)
+        | Question::Adt(d)
+        | Question::AdtAlwaysSized(d)
+        | Question::FnSig(d)
+        | Question::IsLocal(d) => is_inner_def(d),
         Question::Impls(d, shape) => is_inner_def(d) || shape_is_body_local(shape),
         Question::Specializes(a, b) => is_inner_def(a) || is_inner_def(b),
         // `assoc_def` hashes into all 128 bits without clearing byte 8's `INNER` bit; a body-local

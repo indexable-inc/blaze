@@ -2565,6 +2565,7 @@ fn fact_kind_has_read(kind: FactKind) -> bool {
             | K::FieldDefaults
             | K::MemberVisible
             | K::MemberUnstable
+            | K::AdtHeader
     )
 }
 

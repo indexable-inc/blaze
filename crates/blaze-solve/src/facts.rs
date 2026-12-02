@@ -53,11 +53,27 @@ pub enum Question {
     /// [`Question::Opaque`], a separate kind so a stall is named only by an opaque whose
     /// hidden type was asked ([`Ask::first_hidden_unknown`]), never by one read for its bounds.
     OpaqueHidden(Def),
+    /// Whether an ADT is syntactically guaranteed `Sized` without lowering its field types
+    /// (`Facts::adt_always_sized`, backed by `AdtHeader::always_sized`).
+    AdtAlwaysSized(Def),
 }
 
 /// The names of [`Question`]'s kinds, in [`Question::kind`]'s order.
-pub const QUESTION_KIND_NAMES: [&str; 12] =
-    ["trait_def", "impls", "impl_header", "adt", "fn_sig", "assoc", "opaque", "lang", "is_local", "const_holds", "specializes", "opaque_hidden"];
+pub const QUESTION_KIND_NAMES: [&str; 13] = [
+    "trait_def",
+    "impls",
+    "impl_header",
+    "adt",
+    "fn_sig",
+    "assoc",
+    "opaque",
+    "lang",
+    "is_local",
+    "const_holds",
+    "specializes",
+    "opaque_hidden",
+    "adt_always_sized",
+];
 
 impl Question {
     /// The question's kind, an index into [`QUESTION_KIND_NAMES`] (a measurement's bucket).
@@ -75,6 +91,7 @@ impl Question {
             Question::ConstHolds(..) => 9,
             Question::Specializes(..) => 10,
             Question::OpaqueHidden(_) => 11,
+            Question::AdtAlwaysSized(_) => 12,
         }
     }
 }
@@ -361,6 +378,11 @@ pub trait Facts {
     fn impls(&self, seal: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>>;
     fn impl_header(&self, seal: Seal, i: Def) -> Fetch<ImplHeader<'_>>;
     fn adt(&self, seal: Seal, d: Def) -> Fetch<AdtDef<'_>>;
+    /// Whether ADT `d` is syntactically guaranteed `Sized` without lowering its field types.
+    /// Defaults to `Ok(false)` so minimal/test `Facts` worlds fall through to `adt(d)`.
+    fn adt_always_sized(&self, _seal: Seal, _d: Def) -> Fetch<bool> {
+        Ok(false)
+    }
     fn fn_sig(&self, seal: Seal, d: Def) -> Fetch<FnSigDef<'_>>;
     fn assoc(&self, seal: Seal, d: Def) -> Fetch<AssocDef>;
     fn opaque(&self, seal: Seal, d: Def) -> Fetch<OpaqueDef<'_>>;
@@ -487,6 +509,19 @@ impl<'f, F: Facts> Ask<'f, F> {
         Self::note(log, Question::Adt(d), got, |a| a.digest)
     }
 
+    pub fn adt_always_sized<L: Log + ?Sized>(&self, log: &mut L, d: Def) -> Result<bool, Stop> {
+        match self.facts.adt_always_sized(Self::seal(), d) {
+            Ok(true) => {
+                log.note(Read { question: Question::AdtAlwaysSized(d), digest: 1 });
+                Ok(true)
+            }
+            // When `false`, `step_sizedness` immediately reads `Question::Adt(d)`, whose digest
+            // covers the ADT's tail field and subsumes `AdtAlwaysSized(d)` with no duplicate read.
+            Ok(false) => Ok(false),
+            Err(Missing) => Err(Stop::Need(Question::AdtAlwaysSized(d))),
+        }
+    }
+
     pub fn fn_sig<L: Log + ?Sized>(&self, log: &mut L, d: Def) -> Result<FnSigDef<'f>, Stop> {
         let got = self.facts.fn_sig(Self::seal(), d);
         Self::note(log, Question::FnSig(d), got, |a| a.digest)
@@ -555,6 +590,7 @@ impl<'f, F: Facts> Ask<'f, F> {
             Question::Impls(t, shape) => self.facts.impls(s(), t, shape).map(|a| a.digest),
             Question::ImplHeader(i) => self.facts.impl_header(s(), i).map(|a| a.digest),
             Question::Adt(d) => self.facts.adt(s(), d).map(|a| a.digest),
+            Question::AdtAlwaysSized(d) => self.facts.adt_always_sized(s(), d).map(u64::from),
             Question::FnSig(d) => self.facts.fn_sig(s(), d).map(|a| a.digest),
             Question::Assoc(d) => self.facts.assoc(s(), d).map(|a| a.digest),
             Question::Opaque(d) | Question::OpaqueHidden(d) => self.facts.opaque(s(), d).map(|a| a.digest),

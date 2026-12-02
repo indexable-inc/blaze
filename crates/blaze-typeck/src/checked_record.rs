@@ -1078,6 +1078,7 @@ fn put_question(p: &mut Put, q: Question) {
         Question::FieldDefaults(k) => key(p, 22, k),
         Question::MemberVisible(k, n) => key_name(p, 23, k, n),
         Question::MemberUnstable(k, n) => key_name(p, 24, k, n),
+        Question::AdtHeader(k) => key(p, 25, k),
     }
 }
 
@@ -1109,6 +1110,7 @@ fn get_question(g: &mut Get<'_>) -> Result<Question, E> {
         22 => Question::FieldDefaults(g.key()?),
         23 => Question::MemberVisible(g.key()?, Name(g.u64()?)),
         24 => Question::MemberUnstable(g.key()?, Name(g.u64()?)),
+        25 => Question::AdtHeader(g.key()?),
         _ => return Err(g.bad(tag)),
     })
 }

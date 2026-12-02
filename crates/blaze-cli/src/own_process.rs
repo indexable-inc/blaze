@@ -2805,16 +2805,7 @@ fn boot_image_needs_sota_rescan<'id, D: Driver>(
             ) {
                 Ok(Some(_)) => return true,
                 Ok(None) => {}
-                Err(err) => {
-                    #[derive(Clone, Copy)]
-                    struct SotaProbeIgnore;
-                    impl bstd::error::Why for SotaProbeIgnore {
-                        fn id(self) -> &'static str {
-                            "sota-cas-probe: best-effort prefetch check; the tier-up worker recomputes on miss"
-                        }
-                    }
-                    bstd::error::ignored(err, SotaProbeIgnore);
-                }
+                Err(error) => bstd::error::ignored(error, Ignore::OptionalSotaCas),
             }
         }
     }
@@ -4131,6 +4122,558 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     }
 }
 
+/// Processes all queued `JitScheduler` effects (including cascading follow-on effects from
+/// `ResumeBlockedDemand`, newly discovered static dependencies, cached pass-through publishes,
+/// and newly discovered callees). Extracted from `drive_tiered` so the 5 loop drain points share
+/// one code path instead of expanding a 450-line macro five times.
+#[expect(clippy::too_many_arguments, reason = "shared effect-drain helper for drive_tiered")]
+fn drain_tiered_effects<'r, 'a, 'm, 't, 'id, C, F, StoreD, P, D, BA>(
+    now_ns: blaze_run::Nanos,
+    run_start: Duration,
+    child: &mut C,
+    bounds: &Bounds,
+    needs: &mut Needs<'a>,
+    lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
+    out: &mut WireOut<Alloc<'a>>,
+    lent: &'m Lent<StoreD, StoreAlloc>,
+    isa: Isa,
+    machine: ExportLtoMachine,
+    jit_config: JitConfig,
+    pool: &mut P,
+    dock: &mut D,
+    shared: SharedAlloc<'static>,
+    tier_table: &mut SymbolTierTable<'id, 't>,
+    brand_alloc: &BrandedAlloc<'id, BA>,
+    sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
+    blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
+    sched: &mut JitScheduler<'a>,
+    open: &mut bool,
+    served: &mut u64,
+    out_flush: &mut OutFlush,
+    tier_up_seq: &mut u64,
+    pending_compile_jobs: &mut ByHash<[u8; 32], run_parent::PooledJob, Alloc<'a>>,
+    pending_tier_up_jobs: &mut ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
+    settle_blocked: &mut ByHash<[u8; 32], [u8; 32], Alloc<'a>>,
+    effects: &mut AVec<'a, JitEffect>,
+    follow_effects: &mut AVec<'a, JitEffect>,
+    new_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
+    new_cached_ready: &mut AVec<'a, [u8; 32]>,
+    alloc: Alloc<'a>,
+) -> Result<(), LoopError>
+where
+    'm: 't,
+    C: RunChild,
+    F: Front,
+    StoreD: Driver,
+    P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
+    D: JitDock,
+    BA: Allocator,
+{
+    let elapsed_ms_of = |at: Duration| u64::try_from(at.saturating_sub(run_start).as_millis()).unwrap_or(u64::MAX);
+    loop {
+        while !effects.is_empty() {
+            follow_effects.clear();
+            for effect in effects.iter().copied() {
+                match effect {
+                    JitEffect::DispatchCompile { worker, symbol, .. } => {
+                        if let Some(job) = pending_compile_jobs.remove(&symbol.0) {
+                            pool.dispatch_compile(worker, job, lazy)?;
+                            let at_ms = elapsed_ms_of(child.now());
+                            if dock.wants_labels() {
+                                let mut lbl = DockLabelBuf::new();
+                                format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
+                            } else {
+                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
+                            }
+                        } else {
+                            // Never silently drop a dispatched compile (rule 3/18): if a
+                            // resumed/re-blocked demand reached `DispatchCompile` without a
+                            // staged job, re-probe `lazy` (clearing any stale in-flight mark
+                            // for `symbol` itself) so the worker is either dispatched or
+                            // released immediately instead of leaking until the 60s timeout.
+                            let probe = match lazy
+                                .begin_pooled_demand(&WireSymbol(symbol.0), shared)
+                                .map_err(LoopError::Parent)?
+                            {
+                                run_parent::PooledLookup::AlreadyInFlight { waiting_on }
+                                    if waiting_on == symbol.0 =>
+                                {
+                                    let _ = lazy
+                                        .abandon_pooled_symbol(symbol.0)
+                                        .map_err(LoopError::Parent)?;
+                                    lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared)
+                                        .map_err(LoopError::Parent)?
+                                }
+                                other => other,
+                            };
+                            match probe {
+                                run_parent::PooledLookup::Begun(job) if job.symbol == symbol.0 => {
+                                    pool.dispatch_compile(worker, job, lazy)?;
+                                    let at_ms = elapsed_ms_of(child.now());
+                                    if dock.wants_labels() {
+                                        let mut lbl = DockLabelBuf::new();
+                                        format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                        dock.begin_worker(
+                                            u16::try_from(worker.0).unwrap_or(0),
+                                            JitTier::Jit,
+                                            lbl.as_str(),
+                                            at_ms,
+                                        );
+                                    } else {
+                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
+                                    }
+                                }
+                                run_parent::PooledLookup::Begun(dep_job) => {
+                                    let dep = dep_job.symbol;
+                                    pending_compile_jobs.insert(dep, dep_job);
+                                    settle_blocked.insert(symbol.0, dep);
+                                    let _ = sched.step(
+                                        JitEvent::CompileFinished {
+                                            worker,
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            ok: true,
+                                            now: now_ns,
+                                        },
+                                        follow_effects,
+                                    );
+                                }
+                                run_parent::PooledLookup::Ready
+                                | run_parent::PooledLookup::Unknown => {
+                                    let _ = sched.step(
+                                        JitEvent::CompileFinished {
+                                            worker,
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            ok: true,
+                                            now: now_ns,
+                                        },
+                                        follow_effects,
+                                    );
+                                }
+                                run_parent::PooledLookup::AlreadyInFlight { waiting_on }
+                                    if waiting_on != symbol.0 =>
+                                {
+                                    settle_blocked.insert(symbol.0, waiting_on);
+                                    let _ = sched.step(
+                                        JitEvent::CompileFinished {
+                                            worker,
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            ok: true,
+                                            now: now_ns,
+                                        },
+                                        follow_effects,
+                                    );
+                                }
+                                run_parent::PooledLookup::AlreadyInFlight { .. } => {
+                                    let _ = sched.step(
+                                        JitEvent::CompileFinished {
+                                            worker,
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            ok: false,
+                                            now: now_ns,
+                                        },
+                                        follow_effects,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    JitEffect::SettleDemand { symbol, .. } => {
+                        match lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared).map_err(LoopError::Parent)? {
+                            run_parent::PooledLookup::Ready | run_parent::PooledLookup::Unknown => {
+                                settle_blocked.remove(&symbol.0);
+                            }
+                            run_parent::PooledLookup::Begun(dep_job) => {
+                                let dep = dep_job.symbol;
+                                pending_compile_jobs.insert(dep, dep_job);
+                                settle_blocked.insert(symbol.0, dep);
+                            }
+                            run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                settle_blocked.insert(symbol.0, waiting_on);
+                            }
+                        }
+                    }
+                    JitEffect::WakeWaiter { symbol, waiter, .. } => {
+                        if let Some(&dep) = settle_blocked.get(&symbol.0) {
+                            let aff = pending_compile_jobs.get(&dep).map(|j| j.order.tabled.0 as u64);
+                            let _ = sched.step_with_affinity(
+                                JitEvent::BlockDemandOn {
+                                    run: TIERED_RUN_ID,
+                                    symbol,
+                                    dep: RunSymbol(dep),
+                                    waiter: Some(waiter),
+                                    now: now_ns,
+                                },
+                                aff,
+                                follow_effects,
+                            );
+                        } else if *open {
+                            out_flush.compact(out);
+                            let need = waiter_need(symbol, waiter);
+                            let answered = needs.answer(need, lazy, out).map_err(LoopError::Parent)?;
+                            if answered {
+                                lazy.note_need_rpc();
+                                lazy.note_need_serve_ns(now_ns.0.saturating_sub(waiter.asked_at.0));
+                                // Flush the Demand answer non-blockingly BEFORE callee
+                                // prefetch so the blocked child thread wakes immediately
+                                // in parallel with coordinator walk/dispatch.
+                                let _ = out_flush.flush(child, out, bounds, open, false)?;
+                                lazy.prefetch_last_served(
+                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                    jit_config.max_speculative_queued,
+                                    shared,
+                                    new_spec_jobs,
+                                    new_cached_ready,
+                                );
+                                *served = served.saturating_add(1);
+                                dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                if !dock.handles_jit_ui() {
+                                    lazy.watch().see(Step::Answers);
+                                }
+                            } else {
+                                // Never silently drop a waiter if `needs.answer` returned
+                                // `Ok(false)` (`Resolved::Waiting`, Rule 3/18): re-probe
+                                // `lazy` to re-queue/block the waiter, or fail explicitly.
+                                match lazy
+                                    .begin_pooled_demand(&WireSymbol(symbol.0), shared)
+                                    .map_err(LoopError::Parent)?
+                                {
+                                    run_parent::PooledLookup::Begun(dep_job) => {
+                                        let dep = dep_job.symbol;
+                                        let aff = Some(dep_job.order.tabled.0 as u64);
+                                        pending_compile_jobs.insert(dep, dep_job);
+                                        if dep == symbol.0 {
+                                            let _ = sched.step_with_affinity(
+                                                JitEvent::DemandTrap {
+                                                    run: TIERED_RUN_ID,
+                                                    symbol,
+                                                    waiter,
+                                                },
+                                                aff,
+                                                follow_effects,
+                                            );
+                                        } else {
+                                            settle_blocked.insert(symbol.0, dep);
+                                            let _ = sched.step_with_affinity(
+                                                JitEvent::BlockDemandOn {
+                                                    run: TIERED_RUN_ID,
+                                                    symbol,
+                                                    dep: RunSymbol(dep),
+                                                    waiter: Some(waiter),
+                                                    now: now_ns,
+                                                },
+                                                aff,
+                                                follow_effects,
+                                            );
+                                        }
+                                    }
+                                    run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                        let aff = pending_compile_jobs
+                                            .get(&waiting_on)
+                                            .map(|j| j.order.tabled.0 as u64);
+                                        if waiting_on == symbol.0 {
+                                            let _ = sched.step_with_affinity(
+                                                JitEvent::DemandTrap {
+                                                    run: TIERED_RUN_ID,
+                                                    symbol,
+                                                    waiter,
+                                                },
+                                                aff,
+                                                follow_effects,
+                                            );
+                                        } else {
+                                            settle_blocked.insert(symbol.0, waiting_on);
+                                            let _ = sched.step_with_affinity(
+                                                JitEvent::BlockDemandOn {
+                                                    run: TIERED_RUN_ID,
+                                                    symbol,
+                                                    dep: RunSymbol(waiting_on),
+                                                    waiter: Some(waiter),
+                                                    now: now_ns,
+                                                },
+                                                aff,
+                                                follow_effects,
+                                            );
+                                        }
+                                    }
+                                    run_parent::PooledLookup::Ready
+                                    | run_parent::PooledLookup::Unknown => {
+                                        return Err(LoopError::Parent(ParentError::NotReady {
+                                            symbol: symbol.0,
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    JitEffect::FailDemand { symbol, waiter, why, .. } => {
+                        match why {
+                            DemandFailWhy::Overran { bound } => {
+                                if *open {
+                                    out_flush.compact(out);
+                                    needs
+                                        .fail_overran(waiter_need(symbol, waiter), bound, out)
+                                        .map_err(LoopError::Parent)?;
+                                    *served = served.saturating_add(1);
+                                }
+                            }
+                            DemandFailWhy::CompileFailed => {}
+                        }
+                    }
+                    JitEffect::FinishSpeculative { symbol, .. } => {
+                        if *open {
+                            out_flush.compact(out);
+                            let published = needs
+                                .publish_unsolicited(SpeculatedSym(WireSymbol(symbol.0)), lazy, out)
+                                .map_err(LoopError::Parent)?;
+                            if published {
+                                *served = served.saturating_add(1);
+                                dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                if !dock.handles_jit_ui() {
+                                    lazy.watch().see(Step::Answers);
+                                }
+                                let weight = tier_table.pgo_weight(&symbol.0);
+                                if weight > 0 {
+                                    maybe_proactive_tier_up(
+                                        symbol.0,
+                                        weight,
+                                        now_ns,
+                                        needs,
+                                        lazy,
+                                        lent,
+                                        pool.blzlir_cache(),
+                                        isa,
+                                        machine,
+                                        shared,
+                                        tier_table,
+                                        brand_alloc,
+                                        sota_cas_keys,
+                                        blzlir_cas_keys,
+                                        pending_tier_up_jobs,
+                                        sched,
+                                        out_flush,
+                                        out,
+                                        tier_up_seq,
+                                        follow_effects,
+                                        alloc,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    JitEffect::AbandonSpeculative { symbol, .. }
+                    | JitEffect::EvictSpeculative { symbol, .. }
+                    | JitEffect::AbandonQueued { symbol, .. } => {
+                        pending_compile_jobs.remove(&symbol.0);
+                        let _ = lazy.abandon_pooled_symbol(symbol.0).map_err(LoopError::Parent)?;
+                    }
+                    JitEffect::ResumeBlockedDemand { symbol, .. } => {
+                        match lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared).map_err(LoopError::Parent)? {
+                            run_parent::PooledLookup::Ready | run_parent::PooledLookup::Unknown => {
+                                settle_blocked.remove(&symbol.0);
+                                sched.settle_resumed_demand(TIERED_RUN_ID, symbol, follow_effects);
+                            }
+                            run_parent::PooledLookup::Begun(job) => {
+                                let dep = job.symbol;
+                                let aff = Some(job.order.tabled.0 as u64);
+                                pending_compile_jobs.insert(dep, job);
+                                if dep == symbol.0 {
+                                    sched.promote_resumed_to_compile_with_affinity(
+                                        TIERED_RUN_ID,
+                                        symbol,
+                                        aff,
+                                        follow_effects,
+                                    );
+                                } else {
+                                    let _ = sched.step_with_affinity(
+                                        JitEvent::BlockDemandOn {
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            dep: RunSymbol(dep),
+                                            waiter: None,
+                                            now: now_ns,
+                                        },
+                                        aff,
+                                        follow_effects,
+                                    );
+                                }
+                            }
+                            run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
+                                let aff = pending_compile_jobs
+                                    .get(&waiting_on)
+                                    .map(|j| j.order.tabled.0 as u64);
+                                if waiting_on == symbol.0 {
+                                    sched.promote_resumed_to_compile_with_affinity(
+                                        TIERED_RUN_ID,
+                                        symbol,
+                                        aff,
+                                        follow_effects,
+                                    );
+                                } else {
+                                    let _ = sched.step_with_affinity(
+                                        JitEvent::BlockDemandOn {
+                                            run: TIERED_RUN_ID,
+                                            symbol,
+                                            dep: RunSymbol(waiting_on),
+                                            waiter: None,
+                                            now: now_ns,
+                                        },
+                                        aff,
+                                        follow_effects,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    JitEffect::DispatchTierUp { worker, symbol, .. } => {
+                        if let Some(dispatch) = pending_tier_up_jobs.remove(&symbol.0) {
+                            if !pool.dispatch_tier_up(worker, dispatch, lazy)? {
+                                let _ = sched.step(
+                                    JitEvent::TierUpFinished {
+                                        worker,
+                                        run: TIERED_RUN_ID,
+                                        symbol,
+                                        ok: false,
+                                        now: now_ns,
+                                    },
+                                    follow_effects,
+                                );
+                            } else {
+                                let at_ms = elapsed_ms_of(child.now());
+                                if dock.wants_labels() {
+                                    let mut lbl = DockLabelBuf::new();
+                                    format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                    dock.begin_worker(
+                                        u16::try_from(worker.0).unwrap_or(0),
+                                        JitTier::Sota,
+                                        lbl.as_str(),
+                                        at_ms,
+                                    );
+                                } else {
+                                    dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, "", at_ms);
+                                }
+                            }
+                        } else {
+                            let _ = sched.step(
+                                JitEvent::TierUpFinished {
+                                    worker,
+                                    run: TIERED_RUN_ID,
+                                    symbol,
+                                    ok: false,
+                                    now: now_ns,
+                                },
+                                follow_effects,
+                            );
+                        }
+                    }
+                    JitEffect::EmitTierUpReady { slot, symbol, .. } => {
+                        if *open
+                            && let Some(prom) = tier_table.promoted_of(&symbol.0)
+                        {
+                            let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
+                            out_flush.compact(out);
+                            if resolve_sota_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
+                                append_tier_up_ready(
+                                    tier_up_seq,
+                                    Slot(slot.0),
+                                    symbol.0,
+                                    prom.record_id,
+                                    prom.code_bytes,
+                                    val_scratch.as_slice(),
+                                    alloc,
+                                    out,
+                                );
+                            } else {
+                                append_tier_up_skip(tier_up_seq, Slot(slot.0), symbol.0, alloc, out);
+                            }
+                        }
+                    }
+                    JitEffect::EmitTierUpSkip { slot, symbol, .. } => {
+                        pending_tier_up_jobs.remove(&symbol.0);
+                        if *open {
+                            out_flush.compact(out);
+                            append_tier_up_skip(tier_up_seq, Slot(slot.0), symbol.0, alloc, out);
+                        }
+                    }
+                }
+            }
+            effects.clear();
+            core::mem::swap(effects, follow_effects);
+        }
+        if !new_cached_ready.is_empty() {
+            for sym in new_cached_ready.drain(..) {
+                if !*open {
+                    continue;
+                }
+                out_flush.compact(out);
+                let published = needs
+                    .publish_unsolicited(SpeculatedSym(WireSymbol(sym)), lazy, out)
+                    .map_err(LoopError::Parent)?;
+                if published {
+                    *served = served.saturating_add(1);
+                    dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                    if !dock.handles_jit_ui() {
+                        lazy.watch().see(Step::Answers);
+                    }
+                    let weight = tier_table.pgo_weight(&sym);
+                    if weight > 0 {
+                        maybe_proactive_tier_up(
+                            sym,
+                            weight,
+                            now_ns,
+                            needs,
+                            lazy,
+                            lent,
+                            pool.blzlir_cache(),
+                            isa,
+                            machine,
+                            shared,
+                            tier_table,
+                            brand_alloc,
+                            sota_cas_keys,
+                            blzlir_cas_keys,
+                            pending_tier_up_jobs,
+                            sched,
+                            out_flush,
+                            out,
+                            tier_up_seq,
+                            effects,
+                            alloc,
+                        );
+                    }
+                }
+            }
+        }
+        if new_spec_jobs.is_empty() && effects.is_empty() {
+            break;
+        }
+        for (job, weight) in new_spec_jobs.drain(..) {
+            let sym = job.symbol;
+            if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym)) {
+                let _ = lazy.abandon_pooled_symbol(sym).map_err(LoopError::Parent)?;
+                continue;
+            }
+            let aff = Some(job.order.tabled.0 as u64);
+            pending_compile_jobs.insert(sym, job);
+            let _ = sched.step_with_affinity(
+                JitEvent::EnqueueSpeculative {
+                    run: TIERED_RUN_ID,
+                    symbol: RunSymbol(sym),
+                    weight,
+                    now: now_ns,
+                },
+                aff,
+                effects,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, TieredPool, and JitDock")]
 fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     mut child: C,
@@ -4184,457 +4727,46 @@ where
     let mut effects: AVec<'a, JitEffect> = Vec::new_in(alloc);
     let mut follow_effects: AVec<'a, JitEffect> = Vec::new_in(alloc);
     let mut new_spec_jobs: AVec<'a, (run_parent::PooledJob, u64)> = Vec::new_in(alloc);
+    let mut new_cached_ready: AVec<'a, [u8; 32]> = Vec::new_in(alloc);
 
     out_flush.queue_ahead(ahead, out)?;
 
-    // Helper macro to process all queued `effects` (including cascading follow-on effects from
-    // `ResumeBlockedDemand`, newly discovered static dependencies, and newly discovered callees).
     macro_rules! drain_effects {
-        ($now_ns:expr) => {{
-            let now_ns = $now_ns;
-            loop {
-                while !effects.is_empty() {
-                    follow_effects.clear();
-                    for effect in effects.iter().copied() {
-                        match effect {
-                            JitEffect::DispatchCompile { worker, symbol, .. } => {
-                                if let Some(job) = pending_compile_jobs.remove(&symbol.0) {
-                                    pool.dispatch_compile(worker, job, lazy)?;
-                                    let at_ms = elapsed_ms_of(child.now());
-                                    if dock.wants_labels() {
-                                        let mut lbl = DockLabelBuf::new();
-                                        format_dock_symbol(lazy, symbol.0, &mut lbl);
-                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
-                                    } else {
-                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
-                                    }
-                                } else {
-                                    // Never silently drop a dispatched compile (rule 3/18): if a
-                                    // resumed/re-blocked demand reached `DispatchCompile` without a
-                                    // staged job, re-probe `lazy` (clearing any stale in-flight mark
-                                    // for `symbol` itself) so the worker is either dispatched or
-                                    // released immediately instead of leaking until the 60s timeout.
-                                    let probe = match lazy
-                                        .begin_pooled_demand(&WireSymbol(symbol.0), shared)
-                                        .map_err(LoopError::Parent)?
-                                    {
-                                        run_parent::PooledLookup::AlreadyInFlight { waiting_on }
-                                            if waiting_on == symbol.0 =>
-                                        {
-                                            let _ = lazy
-                                                .abandon_pooled_symbol(symbol.0)
-                                                .map_err(LoopError::Parent)?;
-                                            lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared)
-                                                .map_err(LoopError::Parent)?
-                                        }
-                                        other => other,
-                                    };
-                                    match probe {
-                                        run_parent::PooledLookup::Begun(job) if job.symbol == symbol.0 => {
-                                            pool.dispatch_compile(worker, job, lazy)?;
-                                            let at_ms = elapsed_ms_of(child.now());
-                                            if dock.wants_labels() {
-                                                let mut lbl = DockLabelBuf::new();
-                                                format_dock_symbol(lazy, symbol.0, &mut lbl);
-                                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
-                                            } else {
-                                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
-                                            }
-                                        }
-                                        run_parent::PooledLookup::Begun(dep_job) => {
-                                            let dep = dep_job.symbol;
-                                            pending_compile_jobs.insert(dep, dep_job);
-                                            settle_blocked.insert(symbol.0, dep);
-                                            let _ = sched.step(
-                                                JitEvent::CompileFinished {
-                                                    worker,
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    ok: true,
-                                                    now: now_ns,
-                                                },
-                                                &mut follow_effects,
-                                            );
-                                        }
-                                        run_parent::PooledLookup::Ready
-                                        | run_parent::PooledLookup::Unknown => {
-                                            let _ = sched.step(
-                                                JitEvent::CompileFinished {
-                                                    worker,
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    ok: true,
-                                                    now: now_ns,
-                                                },
-                                                &mut follow_effects,
-                                            );
-                                        }
-                                        run_parent::PooledLookup::AlreadyInFlight { waiting_on }
-                                            if waiting_on != symbol.0 =>
-                                        {
-                                            settle_blocked.insert(symbol.0, waiting_on);
-                                            let _ = sched.step(
-                                                JitEvent::CompileFinished {
-                                                    worker,
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    ok: true,
-                                                    now: now_ns,
-                                                },
-                                                &mut follow_effects,
-                                            );
-                                        }
-                                        run_parent::PooledLookup::AlreadyInFlight { .. } => {
-                                            let _ = sched.step(
-                                                JitEvent::CompileFinished {
-                                                    worker,
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    ok: false,
-                                                    now: now_ns,
-                                                },
-                                                &mut follow_effects,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            JitEffect::SettleDemand { symbol, .. } => {
-                                match lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared).map_err(LoopError::Parent)? {
-                                    run_parent::PooledLookup::Ready | run_parent::PooledLookup::Unknown => {
-                                        settle_blocked.remove(&symbol.0);
-                                    }
-                                    run_parent::PooledLookup::Begun(dep_job) => {
-                                        let dep = dep_job.symbol;
-                                        pending_compile_jobs.insert(dep, dep_job);
-                                        settle_blocked.insert(symbol.0, dep);
-                                    }
-                                    run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
-                                        settle_blocked.insert(symbol.0, waiting_on);
-                                    }
-                                }
-                            }
-                            JitEffect::WakeWaiter { symbol, waiter, .. } => {
-                                if let Some(&dep) = settle_blocked.get(&symbol.0) {
-                                    let aff = pending_compile_jobs.get(&dep).map(|j| j.order.tabled.0 as u64);
-                                    let _ = sched.step_with_affinity(
-                                        JitEvent::BlockDemandOn {
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            dep: RunSymbol(dep),
-                                            waiter: Some(waiter),
-                                            now: now_ns,
-                                        },
-                                        aff,
-                                        &mut follow_effects,
-                                    );
-                                } else if open {
-                                    out_flush.compact(out);
-                                    let need = waiter_need(symbol, waiter);
-                                    let answered = needs.answer(need, lazy, out).map_err(LoopError::Parent)?;
-                                    if answered {
-                                        lazy.note_need_rpc();
-                                        lazy.note_need_serve_ns(now_ns.0.saturating_sub(waiter.asked_at.0));
-                                        lazy.prefetch_last_served(
-                                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
-                                            jit_config.max_speculative_queued,
-                                            shared,
-                                            &mut new_spec_jobs,
-                                        );
-                                        served = served.saturating_add(1);
-                                        dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
-                                        if !dock.handles_jit_ui() {
-                                            lazy.watch().see(Step::Answers);
-                                        }
-                                    } else {
-                                        // Never silently drop a waiter if `needs.answer` returned
-                                        // `Ok(false)` (`Resolved::Waiting`, Rule 3/18): re-probe
-                                        // `lazy` to re-queue/block the waiter, or fail explicitly.
-                                        match lazy
-                                            .begin_pooled_demand(&WireSymbol(symbol.0), shared)
-                                            .map_err(LoopError::Parent)?
-                                        {
-                                            run_parent::PooledLookup::Begun(dep_job) => {
-                                                let dep = dep_job.symbol;
-                                                let aff = Some(dep_job.order.tabled.0 as u64);
-                                                pending_compile_jobs.insert(dep, dep_job);
-                                                if dep == symbol.0 {
-                                                    let _ = sched.step_with_affinity(
-                                                        JitEvent::DemandTrap {
-                                                            run: TIERED_RUN_ID,
-                                                            symbol,
-                                                            waiter,
-                                                        },
-                                                        aff,
-                                                        &mut follow_effects,
-                                                    );
-                                                } else {
-                                                    settle_blocked.insert(symbol.0, dep);
-                                                    let _ = sched.step_with_affinity(
-                                                        JitEvent::BlockDemandOn {
-                                                            run: TIERED_RUN_ID,
-                                                            symbol,
-                                                            dep: RunSymbol(dep),
-                                                            waiter: Some(waiter),
-                                                            now: now_ns,
-                                                        },
-                                                        aff,
-                                                        &mut follow_effects,
-                                                    );
-                                                }
-                                            }
-                                            run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
-                                                let aff = pending_compile_jobs
-                                                    .get(&waiting_on)
-                                                    .map(|j| j.order.tabled.0 as u64);
-                                                if waiting_on == symbol.0 {
-                                                    let _ = sched.step_with_affinity(
-                                                        JitEvent::DemandTrap {
-                                                            run: TIERED_RUN_ID,
-                                                            symbol,
-                                                            waiter,
-                                                        },
-                                                        aff,
-                                                        &mut follow_effects,
-                                                    );
-                                                } else {
-                                                    settle_blocked.insert(symbol.0, waiting_on);
-                                                    let _ = sched.step_with_affinity(
-                                                        JitEvent::BlockDemandOn {
-                                                            run: TIERED_RUN_ID,
-                                                            symbol,
-                                                            dep: RunSymbol(waiting_on),
-                                                            waiter: Some(waiter),
-                                                            now: now_ns,
-                                                        },
-                                                        aff,
-                                                        &mut follow_effects,
-                                                    );
-                                                }
-                                            }
-                                            run_parent::PooledLookup::Ready
-                                            | run_parent::PooledLookup::Unknown => {
-                                                return Err(LoopError::Parent(ParentError::NotReady {
-                                                    symbol: symbol.0,
-                                                }));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            JitEffect::FailDemand { symbol, waiter, why, .. } => {
-                                match why {
-                                    DemandFailWhy::Overran { bound } => {
-                                        if open {
-                                            out_flush.compact(out);
-                                            needs
-                                                .fail_overran(waiter_need(symbol, waiter), bound, out)
-                                                .map_err(LoopError::Parent)?;
-                                            served = served.saturating_add(1);
-                                        }
-                                    }
-                                    DemandFailWhy::CompileFailed => {}
-                                }
-                            }
-                            JitEffect::FinishSpeculative { symbol, .. } => {
-                                if open {
-                                    out_flush.compact(out);
-                                    let published = needs
-                                        .publish_unsolicited(SpeculatedSym(WireSymbol(symbol.0)), lazy, out)
-                                        .map_err(LoopError::Parent)?;
-                                    if published {
-                                        served = served.saturating_add(1);
-                                        dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
-                                        if !dock.handles_jit_ui() {
-                                            lazy.watch().see(Step::Answers);
-                                        }
-                                        let weight = tier_table.pgo_weight(&symbol.0);
-                                        if weight > 0 {
-                                            maybe_proactive_tier_up(
-                                                symbol.0,
-                                                weight,
-                                                now_ns,
-                                                needs,
-                                                lazy,
-                                                lent,
-                                                pool.blzlir_cache(),
-                                                isa,
-                                                machine,
-                                                shared,
-                                                tier_table,
-                                                brand_alloc,
-                                                sota_cas_keys,
-                                                blzlir_cas_keys,
-                                                &mut pending_tier_up_jobs,
-                                                &mut sched,
-                                                &mut out_flush,
-                                                out,
-                                                &mut tier_up_seq,
-                                                &mut follow_effects,
-                                                alloc,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            JitEffect::AbandonSpeculative { symbol, .. }
-                            | JitEffect::EvictSpeculative { symbol, .. }
-                            | JitEffect::AbandonQueued { symbol, .. } => {
-                                pending_compile_jobs.remove(&symbol.0);
-                                let _ = lazy.abandon_pooled_symbol(symbol.0).map_err(LoopError::Parent)?;
-                            }
-                            JitEffect::ResumeBlockedDemand { symbol, .. } => {
-                                match lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared).map_err(LoopError::Parent)? {
-                                    run_parent::PooledLookup::Ready | run_parent::PooledLookup::Unknown => {
-                                        settle_blocked.remove(&symbol.0);
-                                        sched.settle_resumed_demand(TIERED_RUN_ID, symbol, &mut follow_effects);
-                                    }
-                                    run_parent::PooledLookup::Begun(job) => {
-                                        let dep = job.symbol;
-                                        let aff = Some(job.order.tabled.0 as u64);
-                                        pending_compile_jobs.insert(dep, job);
-                                        if dep == symbol.0 {
-                                            sched.promote_resumed_to_compile_with_affinity(
-                                                TIERED_RUN_ID,
-                                                symbol,
-                                                aff,
-                                                &mut follow_effects,
-                                            );
-                                        } else {
-                                            let _ = sched.step_with_affinity(
-                                                JitEvent::BlockDemandOn {
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    dep: RunSymbol(dep),
-                                                    waiter: None,
-                                                    now: now_ns,
-                                                },
-                                                aff,
-                                                &mut follow_effects,
-                                            );
-                                        }
-                                    }
-                                    run_parent::PooledLookup::AlreadyInFlight { waiting_on } => {
-                                        let aff = pending_compile_jobs
-                                            .get(&waiting_on)
-                                            .map(|j| j.order.tabled.0 as u64);
-                                        if waiting_on == symbol.0 {
-                                            sched.promote_resumed_to_compile_with_affinity(
-                                                TIERED_RUN_ID,
-                                                symbol,
-                                                aff,
-                                                &mut follow_effects,
-                                            );
-                                        } else {
-                                            let _ = sched.step_with_affinity(
-                                                JitEvent::BlockDemandOn {
-                                                    run: TIERED_RUN_ID,
-                                                    symbol,
-                                                    dep: RunSymbol(waiting_on),
-                                                    waiter: None,
-                                                    now: now_ns,
-                                                },
-                                                aff,
-                                                &mut follow_effects,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            JitEffect::DispatchTierUp { worker, symbol, .. } => {
-                                if let Some(dispatch) = pending_tier_up_jobs.remove(&symbol.0) {
-                                    if !pool.dispatch_tier_up(worker, dispatch, lazy)? {
-                                        let _ = sched.step(
-                                            JitEvent::TierUpFinished {
-                                                worker,
-                                                run: TIERED_RUN_ID,
-                                                symbol,
-                                                ok: false,
-                                                now: now_ns,
-                                            },
-                                            &mut follow_effects,
-                                        );
-                                    } else {
-                                        let at_ms = elapsed_ms_of(child.now());
-                                        if dock.wants_labels() {
-                                            let mut lbl = DockLabelBuf::new();
-                                            format_dock_symbol(lazy, symbol.0, &mut lbl);
-                                            dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, lbl.as_str(), at_ms);
-                                        } else {
-                                            dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, "", at_ms);
-                                        }
-                                    }
-                                } else {
-                                    let _ = sched.step(
-                                        JitEvent::TierUpFinished {
-                                            worker,
-                                            run: TIERED_RUN_ID,
-                                            symbol,
-                                            ok: false,
-                                            now: now_ns,
-                                        },
-                                        &mut follow_effects,
-                                    );
-                                }
-                            }
-                            JitEffect::EmitTierUpReady { slot, symbol, .. } => {
-                                if open
-                                    && let Some(prom) = tier_table.promoted_of(&symbol.0)
-                                {
-                                    let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
-                                    out_flush.compact(out);
-                                    if resolve_sota_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
-                                        append_tier_up_ready(
-                                            &mut tier_up_seq,
-                                            Slot(slot.0),
-                                            symbol.0,
-                                            prom.record_id,
-                                            prom.code_bytes,
-                                            val_scratch.as_slice(),
-                                            alloc,
-                                            out,
-                                        );
-                                    } else {
-                                        append_tier_up_skip(&mut tier_up_seq, Slot(slot.0), symbol.0, alloc, out);
-                                    }
-                                }
-                            }
-                            JitEffect::EmitTierUpSkip { slot, symbol, .. } => {
-                                pending_tier_up_jobs.remove(&symbol.0);
-                                if open {
-                                    out_flush.compact(out);
-                                    append_tier_up_skip(&mut tier_up_seq, Slot(slot.0), symbol.0, alloc, out);
-                                }
-                            }
-                        }
-                    }
-                    effects.clear();
-                    core::mem::swap(&mut effects, &mut follow_effects);
-                }
-                if new_spec_jobs.is_empty() {
-                    break;
-                }
-                for (job, weight) in new_spec_jobs.drain(..) {
-                    let sym = job.symbol;
-                    if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym)) {
-                        let _ = lazy.abandon_pooled_symbol(sym).map_err(LoopError::Parent)?;
-                        continue;
-                    }
-                    let aff = Some(job.order.tabled.0 as u64);
-                    pending_compile_jobs.insert(sym, job);
-                    let _ = sched.step_with_affinity(
-                        JitEvent::EnqueueSpeculative {
-                            run: TIERED_RUN_ID,
-                            symbol: RunSymbol(sym),
-                            weight,
-                            now: now_ns,
-                        },
-                        aff,
-                        &mut effects,
-                    );
-                }
-            }
-        }};
+        ($now_ns:expr) => {
+            drain_tiered_effects(
+                $now_ns,
+                run_start,
+                &mut child,
+                bounds,
+                needs,
+                lazy,
+                out,
+                lent,
+                isa,
+                machine,
+                jit_config,
+                pool,
+                dock,
+                shared,
+                tier_table,
+                brand_alloc,
+                sota_cas_keys,
+                blzlir_cas_keys,
+                &mut sched,
+                &mut open,
+                &mut served,
+                &mut out_flush,
+                &mut tier_up_seq,
+                &mut pending_compile_jobs,
+                &mut pending_tier_up_jobs,
+                &mut settle_blocked,
+                &mut effects,
+                &mut follow_effects,
+                &mut new_spec_jobs,
+                &mut new_cached_ready,
+                alloc,
+            )?;
+        };
     }
 
     // 1. Enqueue PGO-weighted startup speculative pre-warm jobs immediately while the child boots.
@@ -4727,6 +4859,7 @@ where
                             jit_config.max_speculative_queued,
                             shared,
                             &mut new_spec_jobs,
+                            &mut new_cached_ready,
                         )
                         .map_err(LoopError::Parent)?;
                     let _ = finished;
@@ -4907,18 +5040,40 @@ where
                                                 continue;
                                             }
                                             if let Some(sym) = needs.slot_symbol(slot) {
-                                                let _ = needs
+                                                if needs
                                                     .mark_executed(ExecutedSym(sym))
-                                                    .map_err(LoopError::Parent)?;
+                                                    .map_err(LoopError::Parent)?
+                                                {
+                                                    lazy.note_executed_speculative();
+                                                    lazy.prefetch_executed_symbol(
+                                                        sym.0,
+                                                        tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                        jit_config.max_speculative_queued,
+                                                        shared,
+                                                        &mut new_spec_jobs,
+                                                        &mut new_cached_ready,
+                                                    );
+                                                }
                                                 tier_table.record_heat(brand_alloc, sym.0, calls);
                                             }
                                         }
                                     }
                                     TierUpUp::Request(req) => {
                                         let sym = req.symbol.0;
-                                        let _ = needs
+                                        if needs
                                             .mark_executed(ExecutedSym(req.symbol))
-                                            .map_err(LoopError::Parent)?;
+                                            .map_err(LoopError::Parent)?
+                                        {
+                                            lazy.note_executed_speculative();
+                                            lazy.prefetch_executed_symbol(
+                                                sym,
+                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                jit_config.max_speculative_queued,
+                                                shared,
+                                                &mut new_spec_jobs,
+                                                &mut new_cached_ready,
+                                            );
+                                        }
                                         tier_table.record_heat(brand_alloc, sym, TIER_UP_CALL_THRESHOLD);
                                         let priority = {
                                             let w = tier_table.pgo_weight(&sym);
@@ -5050,6 +5205,15 @@ where
                                         let sym = needs.decode_symbol(need).map_err(LoopError::Parent)?;
                                         if needs.try_answer_settled(need, out).map_err(LoopError::Parent)? {
                                             lazy.note_need_rpc();
+                                            let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
+                                            lazy.prefetch_executed_symbol(
+                                                sym.0,
+                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
+                                                jit_config.max_speculative_queued,
+                                                shared,
+                                                &mut new_spec_jobs,
+                                                &mut new_cached_ready,
+                                            );
                                             served = served.saturating_add(1);
                                             dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
                                             if !dock.handles_jit_ui() {
@@ -5067,6 +5231,7 @@ where
                                                 asked_at: msg_now_ns,
                                             };
                                             if sched.is_compile_active(TIERED_RUN_ID, RunSymbol(sym.0)) {
+                                                lazy.upgrade_in_flight_to_demand(sym.0);
                                                 let _ = sched.step(
                                                     JitEvent::DemandTrap {
                                                         run: TIERED_RUN_ID,
@@ -5098,11 +5263,13 @@ where
                                                         }
                                                         if answered {
                                                             lazy.note_need_rpc();
+                                                            let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                                                             lazy.prefetch_last_served(
                                                                 tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                                                                 jit_config.max_speculative_queued,
                                                                 shared,
                                                                 &mut new_spec_jobs,
+                                                                &mut new_cached_ready,
                                                             );
                                                             served = served.saturating_add(1);
                                                             dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
@@ -5741,7 +5908,10 @@ mod tests {
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"tier-up-blzlir-test").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
-        let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa).expect("builder");
+        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
+            Ok(b) => b,
+            Err(e) => panic!("builder: {e:?}"),
+        };
 
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
@@ -6178,7 +6348,10 @@ mod tests {
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"drive-tiered-dst").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
-        let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa).expect("builder");
+        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
+            Ok(b) => b,
+            Err(e) => panic!("builder: {e:?}"),
+        };
 
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
@@ -6239,9 +6412,9 @@ mod tests {
             );
             cfg.liveness = Liveness::Reached;
             let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+                Ok(l) => l,
+                Err(e) => panic!("open store: {e:?}"),
+            };
 
             let mut code_store = MemoryStore::new_in(alloc);
             let front = TierUpFront::new(DstFront, &lent, isa, machine, producer_bytes, alloc);
@@ -6949,7 +7122,10 @@ mod tests {
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"finish-spec-push-dst").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
-        let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa).expect("builder");
+        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
+            Ok(b) => b,
+            Err(e) => panic!("builder: {e:?}"),
+        };
 
         let leaf_encoded = test_leaf_blzlir(alloc);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
@@ -6986,9 +7162,9 @@ mod tests {
             );
             cfg.liveness = Liveness::Reached;
             let lent = match open(sim, cfg, alloc) {
-            Ok(v) => v,
-            Err(err) => panic!("open store: {err:?}"),
-        };
+                Ok(l) => l,
+                Err(e) => panic!("open store: {e:?}"),
+            };
 
             let mut code_store = MemoryStore::new_in(alloc);
             let front = TierUpFront::new(PushFront, &lent, isa, machine, producer_bytes, alloc);
@@ -7072,6 +7248,389 @@ mod tests {
             assert!(promoted_hot, "seed {seed}: M_HOT must chain proactive SOTA promotion");
             assert!(!promoted_warm, "seed {seed}: M_WARM below threshold must stay Tier-0");
             assert_eq!(pool.tier_up_dispatches, 1, "seed {seed}: exactly M_HOT dispatched to Tier-1");
+        }
+    }
+
+    #[test]
+    fn drive_tiered_cold_wavefront_saturates_workers_passes_through_cached_and_bounds_depth() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ids::producer::{CodeBuilder, Producers};
+        use blaze_ladder::body_ids::{BodyId, DeclaredList, Make, Read};
+        use blaze_ladder::code_records::MemoryStore;
+        use blaze_ladder::run::special::{EntryLine, SpecialMade, StartHead};
+        use blaze_ladder::run::{OverflowChecks, Panic, RunError as LadderRunError};
+        use blaze_launch::Thread;
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::procs::{Act, ProcId, Scripted, SimChild};
+        use crate::run_ids::{Checked, NotRunnable, Runnable};
+        use crate::run_parent::{COLD_DEPTH2_MAX_TEXT_BYTES, COLD_SPEC_MAX_TEXT_BYTES, Gate, Start, builder_for};
+        use crate::store::plain_place::{Facts, config, open};
+
+        const C_MAIN: u128 = 0x7100;
+        const C_D1_BASE: u128 = 0x7110; // 6 depth-1 callees (0 is 12 KiB > 4 KiB, <= 32 KiB)
+        const C_D1_COUNT: usize = 6;
+        const C_GIANT: u128 = 0x7120; // > 32 KiB: must wait until demanded
+        const C_CACHED: u128 = 0x7130; // pre-cached in HomeCodeStore
+        const C_BEHIND_0: u128 = 0x7131; // uncached callee behind C_CACHED
+        const C_BEHIND_1: u128 = 0x7132; // uncached callee behind C_CACHED
+        const C_D2_0: u128 = 0x7140; // small depth-2 callee of C_D1_BASE
+        const C_D2_1: u128 = 0x7141; // small depth-2 callee of C_D1_BASE
+        const C_D2_BIG: u128 = 0x7142; // 8 KiB depth-2 callee (> 4 KiB): must NOT prefetch at depth 2
+        const C_D3: u128 = 0x7150; // depth-3 callee of C_D2_0: must wait until C_D2_0 executes
+        const FACT: [u8; 32] = [0xaa; 32];
+        const DIGEST: [u8; 32] = [0xbb; 32];
+
+        fn name_of(item: u128) -> [u8; 20] {
+            let mut n = [0u8; 20];
+            n[..16].copy_from_slice(&item.to_le_bytes());
+            n
+        }
+        fn sym_of(item: u128) -> [u8; 32] {
+            blaze_ladder::symbols::fn_symbol_of_name(&name_of(item)).0
+        }
+        fn make_entry(item: u128, alloc: SharedAlloc<'static>) -> Vec<u8, SharedAlloc<'static>> {
+            let mut out = Vec::new_in(alloc);
+            out.extend_from_slice(&item.to_le_bytes());
+            out
+        }
+
+        struct ColdForm;
+        impl Form for ColdForm {
+            fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+                let raw: [u8; 16] = entry
+                    .get(..16)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(EntryError::Truncated { what: "item" })?;
+                match u128::from_le_bytes(raw) {
+                    C_MAIN => {
+                        for i in 0..C_D1_COUNT {
+                            let id = C_D1_BASE + (i as u128);
+                            out.push(ItemKey(id), &name_of(id));
+                        }
+                        out.push(ItemKey(C_GIANT), &name_of(C_GIANT));
+                        out.push(ItemKey(C_CACHED), &name_of(C_CACHED));
+                    }
+                    C_CACHED => {
+                        out.push(ItemKey(C_BEHIND_0), &name_of(C_BEHIND_0));
+                        out.push(ItemKey(C_BEHIND_1), &name_of(C_BEHIND_1));
+                    }
+                    C_D1_BASE => {
+                        out.push(ItemKey(C_D2_BIG), &name_of(C_D2_BIG));
+                        out.push(ItemKey(C_D2_0), &name_of(C_D2_0));
+                        out.push(ItemKey(C_D2_1), &name_of(C_D2_1));
+                    }
+                    C_D2_0 => {
+                        out.push(ItemKey(C_D3), &name_of(C_D3));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        static COLD_FORM: ColdForm = ColdForm;
+
+        struct ColdStart;
+        impl Start for ColdStart {
+            fn head(&self) -> StartHead {
+                StartHead {
+                    line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(sym_of(C_MAIN)) },
+                    personality: None,
+                }
+            }
+            fn root_count(&self) -> usize { 1 }
+            fn root_row(&self, _i: usize) -> (ItemKey, &[u8]) {
+                static MAIN_NAME: [u8; 20] = [
+                    0x00, 0x71, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ];
+                (ItemKey(C_MAIN), &MAIN_NAME)
+            }
+            fn maker_entry(&self) -> Option<ItemKey> { Some(ItemKey(C_MAIN)) }
+            fn special(
+                &self,
+                _: &CodeSymbol,
+                _: &Builder,
+                _: &mut dyn CodeStore,
+                _: Alloc<'_>,
+            ) -> Result<Option<SpecialMade>, ParentError> {
+                Ok(None)
+            }
+        }
+
+        struct ColdIds { reads: [Read; 1] }
+        impl BodyIds for ColdIds {
+            fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+                Some(BodyId { key: ContentId::of("cold wavefront dst", &item.0.to_le_bytes()), reads: &self.reads })
+            }
+            fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+                (*fact == FACT).then_some(DIGEST)
+            }
+            fn crate_fact(&self, _: ItemKey) -> Option<Read> { Some(self.reads[0]) }
+        }
+        impl Gate for ColdIds {
+            fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+                Checked::Clean.runs(item)
+            }
+        }
+
+        struct NoSerialMaker;
+        impl Make for NoSerialMaker {
+            type Error = LadderRunError;
+            type Grant = crate::code_pool::PoolGrant<Runnable>;
+            fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("cold wavefront DST must not compile on main thread")
+            }
+            fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("cold wavefront DST must not compile statics on main thread")
+            }
+            fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
+                panic!("cold wavefront DST must not compile TLS on main thread")
+            }
+            fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, LadderRunError> {
+                Ok(None)
+            }
+        }
+
+        struct ColdFront;
+        impl Publication for ColdFront {
+            fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+                Ok(false)
+            }
+        }
+        impl Front for ColdFront {
+            type Start = ColdStart;
+            type Ids = ColdIds;
+            type Maker = NoSerialMaker;
+            fn start(&mut self) -> Result<ColdStart, ParentError> { Ok(ColdStart) }
+            fn ids(&mut self) -> Result<ColdIds, ParentError> { Ok(ColdIds { reads: [Read { fact: FACT, digest: DIGEST }] }) }
+            fn maker(&mut self, _: &ColdStart, _: &ColdIds) -> Result<NoSerialMaker, ParentError> { Ok(NoSerialMaker) }
+            fn form(&self) -> &dyn Form { &COLD_FORM }
+            fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> { Ok(entry) }
+            fn statics_named(&self, _: &[u8], _: &mut AVec<'_, WireSymbol>) -> Result<(), EntryError> { Ok(()) }
+            fn each_vtable(
+                &self,
+                _: [u8; 32],
+                _: &[u8],
+                _: &mut dyn FnMut(WireSymbol, &[u8]) -> Result<(), ParentError>,
+            ) -> Result<(), ParentError> {
+                Ok(())
+            }
+            fn item_text_bytes(&mut self, item: ItemKey) -> Option<usize> {
+                match item.0 {
+                    C_D1_BASE => Some(12_000), // > 4 KiB old cap, <= 32 KiB depth-1 cap
+                    C_GIANT => Some(COLD_SPEC_MAX_TEXT_BYTES + 1024), // > 32 KiB: skipped
+                    C_D2_BIG => Some(COLD_DEPTH2_MAX_TEXT_BYTES + 1024), // > 4 KiB depth-2 cap: skipped
+                    _ => Some(256),
+                }
+            }
+        }
+
+        struct ColdPool<'a> {
+            seed: u64,
+            shared: SharedAlloc<'static>,
+            in_flight: AVec<'a, (JitWorkerId, run_parent::PooledJob, u8)>,
+            compile_counts: ByHash<[u8; 32], usize, Alloc<'a>>,
+            peak_in_flight: usize,
+        }
+
+        impl<'r, 'a, 'm, 't, StoreD: Driver> TieredPool<'r, 'a, 'm, 't, ColdFront, StoreD> for ColdPool<'a> {
+            fn serve_procs(&mut self) -> Result<(), LoopError> { Ok(()) }
+            fn dispatch_compile(
+                &mut self,
+                worker: JitWorkerId,
+                job: run_parent::PooledJob,
+                _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, ColdFront, StoreD>, Chosen<'r, 'a>>,
+            ) -> Result<(), LoopError> {
+                *self.compile_counts.entry(job.symbol).or_insert(0) += 1;
+                let delay = (((self.seed.wrapping_mul(13) ^ u64::from(job.symbol[0]) ^ u64::from(worker.0)) % 3) + 2) as u8;
+                self.in_flight.push((worker, job, delay));
+                if self.in_flight.len() > self.peak_in_flight {
+                    self.peak_in_flight = self.in_flight.len();
+                }
+                Ok(())
+            }
+            fn try_recv_compile(&mut self) -> Result<Option<CompileDone>, LoopError> {
+                for i in 0..self.in_flight.len() {
+                    if self.in_flight[i].2 > 0 {
+                        self.in_flight[i].2 -= 1;
+                    }
+                    if self.in_flight[i].2 == 0 {
+                        let (worker, job, _) = self.in_flight.remove_swap(i);
+                        let entry = make_entry(job.order.tabled.0, self.shared);
+                        return Ok(Some(CompileDone {
+                            worker,
+                            symbol: job.symbol,
+                            result: Ok(CompileMade { entry, lir: None, make_ns: 50, sizes: None }),
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            fn dispatch_tier_up(
+                &mut self,
+                _: TierUpWorkerId,
+                _: TierUpDispatch<'t>,
+                _: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, ColdFront, StoreD>, Chosen<'r, 'a>>,
+            ) -> Result<bool, LoopError> {
+                Ok(false)
+            }
+            fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>> { None }
+        }
+
+        let jit_config = JitConfig::for_cores(18, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let isa = Isa { os: Os::MacOs, lse: true };
+        let machine = export_machine(isa);
+        let producer = Producers::for_tests(b"cold-wavefront-dst").get::<CodeBuilder>();
+        let producer_bytes = producer.id().0;
+        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
+            Ok(b) => b,
+            Err(e) => panic!("builder: {e:?}"),
+        };
+
+        let mut m_main = std::vec::Vec::new();
+        Up::Need { need: Needed::Symbol(WireSymbol(sym_of(C_MAIN))), thread: Thread(1) }
+            .encode(1, &mut m_main)
+            .expect("encode Up::Need");
+        let ms = Duration::from_millis;
+
+        // Pre-compute the exact CodeKey of C_CACHED via `body_ids::instance_key` (Rule 30) so we
+        // can pre-populate `code_store` (simulating a cached std/core combinator wrapper).
+        let seed_ids = ColdIds { reads: [Read { fact: FACT, digest: DIGEST }] };
+        let cached_key = blaze_ladder::body_ids::instance_key(
+            CodeSymbol(sym_of(C_CACHED)),
+            ItemKey(C_CACHED),
+            &name_of(C_CACHED),
+            &seed_ids,
+            &builder,
+            &builder.producer,
+            alloc,
+        )
+        .expect("cached_key");
+        let cached_entry = make_entry(C_CACHED, shared);
+
+        for seed in 0..8u64 {
+            let io = Io::simulated(SimWorld::new(seed + 700, Limits::USUAL));
+            let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+            let fs = io.need_fs().expect("fs");
+            let root_dir = fs.root();
+            let sim = Sim::new(seed + 800, Faults::default());
+            let mut cfg = config(
+                FileName::new("store").expect("dir"),
+                &StoreSettings::default(),
+                Facts { boot: Some(1), nonce: seed + 20 },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            let lent = match open(sim, cfg, alloc) {
+                Ok(l) => l,
+                Err(e) => panic!("open store: {e:?}"),
+            };
+
+            let mut code_store = MemoryStore::new_in(alloc);
+            code_store
+                .put(blaze_ladder::code_records::CodeClass::Toolchain, cached_key, cached_entry.as_slice())
+                .expect("seed C_CACHED");
+
+            let front = TierUpFront::new(ColdFront, &lent, isa, machine, producer_bytes, alloc);
+            let folder = Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &root_dir }, alloc);
+            let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
+            lazy.make_by(run_parent::Codes::Pooled);
+
+            let mut needs = Needs::new(alloc);
+            let mut inbox = Vec::new_in(alloc);
+            let mut out = wire_out(alloc);
+            let mut signals = Scripted::new(&[]);
+            let mut startup_spec = Vec::new_in(alloc);
+            let mut sota_cas_keys = Vec::new_in(alloc);
+            let mut blzlir_cas_keys = Vec::new_in(alloc);
+
+            let mut pool = ColdPool {
+                seed,
+                shared,
+                in_flight: Vec::new_in(alloc),
+                compile_counts: ByHash::new_in(alloc),
+                peak_in_flight: 0,
+            };
+            let bounds = Bounds {
+                tick: Duration::from_millis(20),
+                write: run_parent::WRITE_BOUND,
+                until: Deadline::at(Duration::from_secs(30)),
+                grace: Duration::from_secs(2),
+            };
+
+            // Child demands ONLY C_MAIN and waits for the full cold 2-hop wavefront
+            // (12 published code records: MAIN + C_CACHED + 6 D1 + 2 BEHIND + 2 D2, plus Declare frames).
+            let acts = [
+                Act::Send { after: ms(1), message: &m_main },
+                Act::Await { answers: 15 },
+                Act::Exit { after: ms(5), status: 0 },
+            ];
+            let mut child = SimChild::new(&acts, seed, ProcId(300));
+            let ran = with_brand(|brand| {
+                let brand_alloc = BrandedAlloc::new(alloc, brand);
+                let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                    t.drop_with(&brand_alloc);
+                });
+                drive_tiered(
+                    &mut child,
+                    &mut needs,
+                    &mut lazy,
+                    &[],
+                    &bounds,
+                    &mut signals,
+                    &mut inbox,
+                    &mut out,
+                    &lent,
+                    isa,
+                    machine,
+                    jit_config,
+                    &mut pool,
+                    &mut crate::split_pane_driver::NoopJitDock,
+                    shared,
+                    &mut startup_spec,
+                    &mut tier_table,
+                    &brand_alloc,
+                    &mut sota_cas_keys,
+                    &mut blzlir_cas_keys,
+                    alloc,
+                )
+                .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"))
+            });
+
+            assert_eq!(ran.status, 0, "seed {seed}: clean exit");
+            assert!(
+                pool.peak_in_flight >= 8,
+                "seed {seed}: 18-core cold wavefront must fan out past 4 onto workers (peak_in_flight={})",
+                pool.peak_in_flight
+            );
+            // C_CACHED must be published unsolicited with ZERO compile worker invocations,
+            // AND pass-through must discover and compile both C_BEHIND_0 and C_BEHIND_1!
+            assert!(needs.symbol_slot_key(&sym_of(C_CACHED)).is_some(), "seed {seed}: C_CACHED published unsolicited");
+            assert_eq!(pool.compile_counts.get(&sym_of(C_CACHED)).copied().unwrap_or(0), 0, "seed {seed}: C_CACHED must hit HomeCodeStore");
+            for id in [C_MAIN, C_D1_BASE, C_D1_BASE + 1, C_D1_BASE + 5, C_BEHIND_0, C_BEHIND_1, C_D2_0, C_D2_1] {
+                assert_eq!(
+                    pool.compile_counts.get(&sym_of(id)).copied().unwrap_or(0),
+                    1,
+                    "seed {seed}: expected singleflight compile for {id:#x}"
+                );
+            }
+            // Giant depth-1 (>32 KiB), >4 KiB depth-2, and depth-3 C_D3 must NOT compile!
+            for skipped in [C_GIANT, C_D2_BIG, C_D3] {
+                assert_eq!(
+                    pool.compile_counts.get(&sym_of(skipped)).copied().unwrap_or(0),
+                    0,
+                    "seed {seed}: {skipped:#x} must NOT be speculatively compiled"
+                );
+            }
+            // start_list must remain strictly clean: ONLY demanded C_MAIN!
+            assert_eq!(needs.first().len(), 1, "seed {seed}: start_list must contain only demanded C_MAIN");
+            assert!(needs.is_executed(&sym_of(C_MAIN)));
+            assert!(!needs.is_executed(&sym_of(C_CACHED)));
+            assert!(!needs.is_executed(&sym_of(C_D2_0)));
         }
     }
 
@@ -7248,7 +7807,10 @@ mod tests {
         let machine = export_machine(isa);
         let producer = Producers::for_tests(b"sota-identical-test").get::<CodeBuilder>();
         let producer_bytes = producer.id().0;
-        let builder = builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa).expect("builder");
+        let builder = match builder_for("2024", OverflowChecks::Off, Panic::Abort, producer, isa) {
+            Ok(b) => b,
+            Err(e) => panic!("builder: {e:?}"),
+        };
 
         let io = Io::simulated(SimWorld::new(901, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");

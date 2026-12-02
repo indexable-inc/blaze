@@ -422,6 +422,9 @@ enum Ignore {
     /// Reading the previous outline or resplit sidecar from the snapshot failed while attempting
     /// incremental resplit: returning `None` falls through to a fresh full outline of the file.
     ResplitSnapshot,
+    /// Reading a standing member crate's snapshot record during speculative pipelined Heads/Bodies
+    /// readiness failed; the member stays deferred until the standard non-pipelined stage runs.
+    PipelinedHeldScan,
 }
 
 impl bstd::error::Why for Ignore {
@@ -431,6 +434,7 @@ impl bstd::error::Why for Ignore {
             Ignore::UnderStartPage => "under-start-page: the start's graph page was refused and that refusal (StartPage, naming the row) is returned; the start ran without the row, so its own error follows from the refusal",
             Ignore::Recovered => "recovered: the attempt's base named a record no longer in the store; the check starts again from another base or none, counted on the profile's base line (rule 78)",
             Ignore::ResplitSnapshot => "resplit-snapshot: reading the prior outline or resplit sidecar from the snapshot failed; returning None falls through to outlining the file freshly",
+            Ignore::PipelinedHeldScan => "pipelined-held-scan: reading a standing member's snapshot record during pipelined Heads/Bodies readiness failed; the member waits for the standard stage",
         }
     }
 }
@@ -463,7 +467,28 @@ pub(crate) fn run(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    match serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, None) {
+    run_with_toolchain(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, blaze_toolchain::PINNED)
+}
+
+/// Like [`run`], using an explicit [`blaze_toolchain::ToolchainId`] (for deterministic `SimWorld`
+/// tests using `blaze_world::fixture::shelf` alongside the production pinned toolchain).
+#[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
+pub(crate) fn run_with_toolchain(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    toolchain: blaze_toolchain::ToolchainId,
+) -> Result<Status, CliError> {
+    match serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, None, toolchain) {
         // Its words are on stderr and in the profile already: the status a shell gives a
         // process the signal ended (128 and its number).
         Err(CliError::EngineCheck(EngineCheckError::Stopped { by, .. })) => Ok(Status(128 + by.number())),
@@ -553,7 +578,7 @@ pub(crate) fn why(
         Some(target) => WhyMode::Target(work::held_str(target, cx.frame())),
         None => WhyMode::Summary,
     };
-    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode))
+    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED)
 }
 
 const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
@@ -757,6 +782,7 @@ fn serve(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     why: Option<WhyMode<'_>>,
+    toolchain: blaze_toolchain::ToolchainId,
 ) -> Result<Status, CliError> {
     let request = request_frame()?;
     let mut raw_packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&request);
@@ -797,6 +823,7 @@ fn serve(
             let scoped_opts = || {
                 let mut o = opts();
                 o.scope = check_scope;
+                o.toolchain = toolchain;
                 o
             };
             let checked = match flags.fix {
@@ -3721,7 +3748,7 @@ fn try_test_target_selection_from_stored<'f>(
             };
             let hit = match unit.kind {
                 ScannedKind::Test { bin: None } => {
-                    if filter.lib {
+                    if filter.lib || filter.doc {
                         matched_lib = true;
                         true
                     } else {
@@ -3768,7 +3795,7 @@ fn try_test_target_selection_from_stored<'f>(
                 matched_pkgs.push((pkg_str, dir));
             }
         }
-        if (filter.lib && !matched_lib)
+        if ((filter.lib || filter.doc) && !matched_lib)
             || matched_tests.iter().any(|&ok| !ok)
             || matched_bins.iter().any(|&ok| !ok)
             || matched_roots.is_empty()
@@ -3914,7 +3941,7 @@ fn resolve_test_target_selection<'f>(
             continue;
         }
         let mut member_matched = false;
-        if filter.lib
+        if (filter.lib || filter.doc)
             && let Some(lib) = &member.lib
         {
             matched_lib = true;
@@ -3948,9 +3975,10 @@ fn resolve_test_target_selection<'f>(
         }
     }
 
-    if filter.lib && !matched_lib {
+    if (filter.lib || filter.doc) && !matched_lib {
+        let flag = if filter.lib { "--lib" } else { "--doc" };
         return Err(refused(&format_args!(
-            "`blaze test --lib`: none of the selected package(s) has a library target"
+            "`blaze test {flag}`: none of the selected package(s) has a library target"
         )));
     }
     for (idx, &ok) in matched_tests.iter().enumerate() {
@@ -4383,6 +4411,7 @@ fn check_and_open<R>(
                 };
                 let target_filter = crate::test_args::TestTargetFilter {
                     lib: flags.test_lib,
+                    doc: flags.test_doc,
                     tests: flags.test_targets.as_slice(),
                     bins: filter_bins,
                 };
@@ -5082,6 +5111,7 @@ enum BoardSlot<'b, 'f> {
         slot: &'b mut Option<blaze_own::Box<crate::engine_status::Board<'f>, blaze_own::Alloc<'static>>>,
         asking: crate::engine_status::Asking<'f>,
         began: core::time::Duration,
+        workers: u16,
     },
 }
 
@@ -5089,7 +5119,7 @@ impl<'b, 'f> BoardSlot<'b, 'f> {
     fn get_or_init(self, heap: &'static blaze_own::Heap) -> &'b crate::engine_status::Board<'f> {
         match self {
             BoardSlot::Ready(board) => board,
-            BoardSlot::Lazy { slot, asking, began } => slot.get_or_insert_with(|| board_in(heap, &asking, began)),
+            BoardSlot::Lazy { slot, asking, began, workers } => slot.get_or_insert_with(|| board_in(heap, &asking, began, workers)),
         }
     }
 }
@@ -5172,9 +5202,10 @@ fn check_live<'f, 's: 'f>(
     let asking = opts.status;
     let clock = phases.clock().clone();
     let heap = opts.heap;
+    let total_workers = u16::try_from(cx.workers()).unwrap_or(u16::MAX);
     let eager_watch = asking.every.is_some() || live.is_some();
     let mut board: Option<blaze_own::Box<crate::engine_status::Board<'_>, blaze_own::Alloc<'static>>> =
-        eager_watch.then(|| board_in(heap, &asking, phases.now().since_start()));
+        eager_watch.then(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
     let mut active = None;
     let mut printed = false;
     #[cfg(test)]
@@ -5250,7 +5281,7 @@ fn check_live<'f, 's: 'f>(
                         phases,
                         out,
                         err,
-                        BoardSlot::Lazy { slot: &mut board, asking, began },
+                        BoardSlot::Lazy { slot: &mut board, asking, began, workers: total_workers },
                         &mut active,
                         live,
                         lazy_sdk,
@@ -5295,7 +5326,7 @@ fn check_live<'f, 's: 'f>(
         }
         recoveries += 1;
         first_missing.get_or_insert(unreadable.kind());
-        board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start()));
+        board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
         active = None;
         recovery = next;
         prior_unreadable = Some(unreadable);
@@ -5314,7 +5345,7 @@ fn check_live<'f, 's: 'f>(
         Ok(Err(error)) => error,
         Err(work::Panicked) => CliError::Panicked { command: "engine-check" },
     };
-    let board: &crate::engine_status::Board<'_> = board.get_or_insert_with(|| board_in(heap, &asking, phases.now().since_start()));
+    let board: &crate::engine_status::Board<'_> = board.get_or_insert_with(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
     // The scope has joined. Its live counts include the phase that failed before merge.
     // Use the caller's heap here: a full request frame can itself be the reason for the stop.
     use core::fmt::Write as _;
@@ -5352,8 +5383,15 @@ fn failed_profile(cx: &Cx, root: &Dir<ReadWrite>, err: &Out, text: &[u8]) -> Res
 /// value). A box, not the request's frame: the board's largest bodies own their labels, so its
 /// drop must run.
 #[inline(never)]
-fn board_in<'f>(heap: &'static blaze_own::Heap, asking: &crate::engine_status::Asking<'f>, began: core::time::Duration) -> blaze_own::Box<crate::engine_status::Board<'f>, blaze_own::Alloc<'static>> {
-    blaze_own::Box::new_in(crate::engine_status::Board::new(asking, began), heap.alloc())
+fn board_in<'f>(
+    heap: &'static blaze_own::Heap,
+    asking: &crate::engine_status::Asking<'f>,
+    began: core::time::Duration,
+    workers: u16,
+) -> blaze_own::Box<crate::engine_status::Board<'f>, blaze_own::Alloc<'static>> {
+    let board = blaze_own::Box::new_in(crate::engine_status::Board::new(asking, began), heap.alloc());
+    board.set_workers(workers);
+    board
 }
 
 /// What [`checking`] hands back through [`check`]'s wrappers (the unwind guard, the status
@@ -9113,19 +9151,28 @@ impl PipelinedDag {
         let Some(input) = crate::engine_names::NamesInputs::ran(stage).input_of(scope_name) else {
             return;
         };
-        if snap_cache.is_none()
-            && let Ok(Some(snap)) = crate::store::Store::snapshot(store)
-        {
-            *snap_cache = Some(snap);
+        if snap_cache.is_none() {
+            match crate::store::Store::snapshot(store) {
+                Ok(Some(snap)) => *snap_cache = Some(snap),
+                Ok(None) => {}
+                Err(error) => bstd::error::ignored(error, Ignore::PipelinedHeldScan),
+            }
         }
-        if let Some(snapshot) = snap_cache.as_ref()
-            && let Ok(Some(bytes)) = snapshot.get(input.at)
-            && let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(bytes)
-        {
-            for (read, out) in view.reads() {
-                if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
-                    self.held_files.insert(Name::new(Kind::FileItems, read.subject));
-                }
+        if let Some(snapshot) = snap_cache.as_ref() {
+            match snapshot.get(input.at) {
+                Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
+                    Ok(blaze_drive::record::Stored::Whole(view)) => {
+                        for (read, out) in view.reads() {
+                            if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
+                                self.held_files.insert(Name::new(Kind::FileItems, read.subject));
+                            }
+                        }
+                    }
+                    Ok(blaze_drive::record::Stored::Shape(_)) => {}
+                    Err(error) => bstd::error::ignored(error, Ignore::PipelinedHeldScan),
+                },
+                Ok(None) => {}
+                Err(error) => bstd::error::ignored(error, Ignore::PipelinedHeldScan),
             }
         }
     }
@@ -13370,7 +13417,7 @@ impl Want<'_> {
         if self.text_only_outline {
             return source_with_edition;
         }
-        crate::engine_tasks::outline_source(source_with_edition, flags)
+        crate::engine_tasks::outline_source(source_with_edition, flags, self.external)
     }
 }
 
@@ -16219,7 +16266,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: true, tests: &[], bins: &[] },
+            TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
         )
         .expect("--lib selection");
@@ -16230,7 +16277,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: false, tests: &["it_ok"], bins: &[] },
+            TestTargetFilter { lib: false, doc: false, tests: &["it_ok"], bins: &[] },
             &frame,
         )
         .expect("--test it_ok selection");
@@ -16240,7 +16287,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: false, tests: &[], bins: &["tool"] },
+            TestTargetFilter { lib: false, doc: false, tests: &[], bins: &["tool"] },
             &frame,
         )
         .expect("--bin tool selection");
@@ -16251,7 +16298,7 @@ mod r4_tests {
             &cx,
             &root,
             pkg_select,
-            TestTargetFilter { lib: false, tests: &["nonexistent"], bins: &[] },
+            TestTargetFilter { lib: false, doc: false, tests: &["nonexistent"], bins: &[] },
             &frame,
         )
         .expect_err("missing --test must fail");
@@ -16262,7 +16309,7 @@ mod r4_tests {
             &cx,
             &root,
             binonly_select,
-            TestTargetFilter { lib: true, tests: &[], bins: &[] },
+            TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] },
             &frame,
         )
         .expect_err("--lib on bin-only package must fail");

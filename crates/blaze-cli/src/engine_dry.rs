@@ -290,11 +290,18 @@ impl<'d, 'a> Dry<'d, 'a> {
         None
     }
 
-    /// The edition byte the stored row was outlined under: the one that makes its source from
-    /// the stored leaf's id and flags (engine_check.rs `Kept::stood`'s comparison, inverted over
-    /// the 256 bytes). The stored answer keeps no file's edition by itself: a lookup missing.
-    fn edition_of(id: ContentId, flags: u8, source: ContentId) -> Option<u8> {
-        (0..=u8::MAX).find(|&edition| crate::engine_tasks::outline_source(crate::engine_tasks::edition_source(id, edition), flags) == source)
+    /// The edition byte and external flag the stored row was outlined under: the pair that makes
+    /// its source from the stored leaf's id and flags (engine_check.rs `Kept::stood`'s comparison,
+    /// inverted over the 256 edition bytes x `{false, true}`).
+    fn edition_of(id: ContentId, flags: u8, source: ContentId) -> Option<(u8, bool)> {
+        for external in [false, true] {
+            if let Some(edition) = (0..=u8::MAX).find(|&edition| {
+                crate::engine_tasks::outline_source(crate::engine_tasks::edition_source(id, edition), flags, external) == source
+            }) {
+                return Some((edition, external));
+            }
+        }
+        None
     }
 
     fn run(&self, store: &mut dyn crate::store::Store<'_>, phases: &mut Phases, path: &'d str, text: &mut blaze_own::String<&Frame>) -> Result<Result<(), DryRefused<'d>>, CliError> {
@@ -306,7 +313,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         let (t, before) = (phases.now(), stored.pages_read_line());
         let Some(row_page) = page_for(stored, file, Ask::Row)? else { return Ok(Err(DryRefused::NoRow { slot })) };
         let Some(row) = stored.row_on(row_page, file).map_err(crate::engine_answer::page_error)? else { return Ok(Err(DryRefused::NoRow { slot })) };
-        let Some(edition) = Self::edition_of(old_id, old_flags, row.facts.source) else { return Ok(Err(DryRefused::NoEdition { slot })) };
+        let Some((edition, external)) = Self::edition_of(old_id, old_flags, row.facts.source) else { return Ok(Err(DryRefused::NoEdition { slot })) };
         let (flags, _, id) = sweep::probe_slot(cx, self.root, &FromMeta::now(phases.clock()), slot, old_flags & sweep::MODULE != 0, frame)?;
         if flags & sweep::ABSENT != 0 {
             return Ok(Err(DryRefused::Absent { slot }));
@@ -318,12 +325,13 @@ impl<'d, 'a> Dry<'d, 'a> {
             edition,
             expect: id,
             // The rule set `check` lints with (lints.rs `of_root`): the outline lists its lint
-            // units keyed for it, as the check's outline does (work.rs `Job::lints`).
-            lints: Some(crate::lints::of_root(cx, self.root, frame)?.rules),
+            // units keyed for it, as the check's outline does (work.rs `Job::lints`), omitted for
+            // external non-member files just as `outline_one_extra` does.
+            lints: if external { None } else { Some(crate::lints::of_root(cx, self.root, frame)?.rules) },
         };
         let made = work::outline_file(cx, self.root, &job, frame, alloc)?;
         let source = crate::engine_tasks::edition_source(id, edition);
-        let outline_source = crate::engine_tasks::outline_source(source, flags);
+        let outline_source = crate::engine_tasks::outline_source(source, flags, external);
         let mut real = SVec::new_in(alloc);
         real.extend_from_slice(&sweep::real_path(slot, flags, frame));
         let outlined = [Outlined { name: file, path: real, source, outline_source, edition, made }];

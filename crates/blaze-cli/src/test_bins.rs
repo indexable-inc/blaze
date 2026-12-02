@@ -966,7 +966,15 @@ impl<'a, 'h, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'p, 's, 'n> 
                 why: BinServeWhy::Protocol("invalid binary id"),
             });
         };
-        let asker = self.pool.map(|bp| bp.pool.asker(bp.child_of(slot)));
+        let asker = match self.pool {
+            Some(bp) => Some(bp.pool.asker(bp.child_of(slot)).map_err(|err| BinServeError {
+                owner,
+                package: owned_text(bin.package, self.tables),
+                bin: owned_text(bin.bin_name, self.tables),
+                why: BinServeWhy::Pool(err),
+            })?),
+            None => None,
+        };
         let mut session = RealSession {
             slot,
             needs: Needs::new(self.alloc),
@@ -3177,5 +3185,198 @@ mod dst_tests {
         assert_eq!(mode & 0o777, 0o600, "socket permissions must be locked to 0o600");
         drop(listener);
         drop(sock_dir_guard);
+    }
+
+    /// Reproduces the `ripgrep/rg` `D194: child 507 ended and was told again` crash class at the
+    /// `BinProtocol` + `PoolRelay` seam: 4 bounded slots at `child_base = 507` serve 64 sequential
+    /// and concurrent peers (some completing asks, some disconnecting while a worker make is still
+    /// in flight, some dying before handshake), verifying zero `ExitedChild` faults and clean drain.
+    #[test]
+    fn bin_protocol_reused_slots_reopen_relay_cleanly_across_peer_churn() {
+        use blaze_engine::SVec;
+        use blaze_engine::code_pool::{Affinity, CodeKey as EngineCodeKey, Time};
+        use blaze_engine::code_pool::relay::{Options as RelayOptions, Relay as PoolRelay};
+        use blaze_id::ContentId;
+
+        const CHILD_BASE: usize = 507;
+        const SLOTS: usize = 4;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let opts = RelayOptions {
+            alloc: shared,
+            hash_seed: 77,
+            children: CHILD_BASE + SLOTS,
+            workers: 2,
+            asks: 1024,
+            deadline: Time(1 << 40),
+            code_wait: 1 << 30,
+            most_bytes: 1 << 20,
+        };
+        let mut relay: PoolRelay<'static, u32, ()> = PoolRelay::new(Time(0), opts).expect("relay");
+        for c in 0..CHILD_BASE + SLOTS {
+            relay.exited(Time(0), Child(c)).expect("init idle");
+        }
+
+        struct RelaySession {
+            slot: usize,
+            asked: bool,
+        }
+        struct RelayBackend<'r> {
+            relay: &'r mut PoolRelay<'static, u32, ()>,
+            now: u64,
+            tables: Alloc<'static>,
+        }
+        impl<'a> BinBackend<'a> for RelayBackend<'_> {
+            type Session = RelaySession;
+            fn bin_count(&self) -> usize { 1 }
+            fn bin_names(&self, _: usize) -> (&str, &str) { ("ripgrep", "rg") }
+            fn on_handshake(
+                &mut self,
+                slot: usize,
+                _bin_id: usize,
+                owner: Option<(u32, u32)>,
+                _keep: &mut Result<(), NotKept>,
+                _outbox: &mut WireOut<Alloc<'a>>,
+                _out_at: usize,
+                _max_outbox: usize,
+            ) -> Result<Self::Session, BinServeError> {
+                self.now += 1;
+                self.relay
+                    .reopen(Time(self.now), Child(CHILD_BASE + slot))
+                    .map_err(|err| BinServeError {
+                        owner,
+                        package: owned_text("ripgrep", self.tables),
+                        bin: owned_text("rg", self.tables),
+                        why: BinServeWhy::Pool(MultiSuiteError::Relay(err)),
+                    })?;
+                Ok(RelaySession { slot, asked: false })
+            }
+            fn serve_frame(
+                &mut self,
+                _bin_id: usize,
+                owner: Option<(u32, u32)>,
+                session: &mut Self::Session,
+                inbox: &[u8],
+                _outbox: &mut WireOut<Alloc<'a>>,
+                _out_at: usize,
+                _max_outbox: usize,
+                _keep: &mut Result<(), NotKept>,
+                _entered_fns: &mut AVec<'a, EnteredFn<'a>>,
+            ) -> Result<(usize, bool), BinServeError> {
+                if session.asked || inbox.is_empty() {
+                    return Ok((0, true));
+                }
+                let tag = inbox[0];
+                let key = (tag % 3 != 0).then(|| EngineCodeKey(ContentId::of("rg-test-sym", &[tag % 5])));
+                self.now += 1;
+                self.relay
+                    .ask(Time(self.now), Child(CHILD_BASE + session.slot), key, Affinity(0), u32::from(tag))
+                    .map_err(|err| BinServeError {
+                        owner,
+                        package: owned_text("ripgrep", self.tables),
+                        bin: owned_text("rg", self.tables),
+                        why: BinServeWhy::Pool(MultiSuiteError::Relay(err)),
+                    })?;
+                session.asked = true;
+                Ok((1, true))
+            }
+        }
+
+        let mut proto: BinProtocol<'static, RelaySession, ()> =
+            BinProtocol::new(SLOTS, 256, 256, alloc, alloc);
+        let mut backend = RelayBackend { relay: &mut relay, now: 1, tables: alloc };
+        let mut inflight: AVec<'static, (blaze_engine::code_pool::Worker, u32)> = Vec::new_in(alloc);
+
+        for peer_num in 0..64u32 {
+            // Fill up to SLOTS concurrent peers.
+            assert!(proto.accept(true, ()).is_some(), "slot available");
+            let idx = proto.conns().len() - 1;
+            if peer_num % 7 == 0 {
+                // Peer disconnects before handshake completes: never opens or exits relay slot.
+                proto.on_eof(idx);
+            } else {
+                let mut hs = Vec::new_in(alloc);
+                encode_handshake(0, Some((0, peer_num)), &mut hs);
+                hs.push((peer_num & 0xff) as u8);
+                proto
+                    .feed_bytes(idx, hs.as_slice(), &mut backend)
+                    .expect("handshake + ask must succeed across reused slots");
+                while let Some((worker, _, tag)) = backend.relay.job() {
+                    inflight.push((worker, tag));
+                }
+                // Half the peers disconnect BEFORE their in-flight make completes.
+                if peer_num % 2 == 0 {
+                    proto.on_eof(idx);
+                }
+            }
+
+            // Reap dead peers -> withdraws their relay Child slot so the next peer can reopen it.
+            let relay_ref = &mut *backend.relay;
+            let now_ref = &mut backend.now;
+            proto.reap_dead_with(|_, session| {
+                *now_ref += 1;
+                relay_ref
+                    .exited(Time(*now_ref), Child(CHILD_BASE + session.slot))
+                    .expect("reaped peer exits relay slot cleanly");
+            });
+
+            // Complete one in-flight worker job (may correspond to an already-reaped or reused slot!).
+            if let Some((worker, tag)) = inflight.pop() {
+                backend.now += 1;
+                let mut bytes = SVec::new_in(shared);
+                bytes.extend_from_slice(&[tag as u8; 8]);
+                backend.relay.made(Time(backend.now), worker, bytes).expect("worker made");
+                while let Some((w, _, t)) = backend.relay.job() {
+                    inflight.push((w, t));
+                }
+            }
+
+            // Consume ready answers for live peers and close them so slots churn continuously.
+            for i in 0..proto.conns().len() {
+                let Some(slot) = proto.conn(i).and_then(|c| c.session.as_ref().map(|s| s.slot)) else {
+                    continue;
+                };
+                if backend.relay.ready(Child(CHILD_BASE + slot)) {
+                    let got = backend
+                        .relay
+                        .answer(Child(CHILD_BASE + slot), |r| matches!(r, Reply::Made(_)))
+                        .expect("answer");
+                    assert_eq!(got, Some(true));
+                    proto.on_eof(i);
+                }
+            }
+            let relay_ref = &mut *backend.relay;
+            let now_ref = &mut backend.now;
+            proto.reap_dead_with(|_, session| {
+                *now_ref += 1;
+                relay_ref
+                    .exited(Time(*now_ref), Child(CHILD_BASE + session.slot))
+                    .expect("completed peer exits relay slot cleanly");
+            });
+        }
+
+        // Drain any remaining peers and in-flight jobs cleanly.
+        for i in 0..proto.conns().len() {
+            proto.on_eof(i);
+        }
+        let relay_ref = &mut *backend.relay;
+        let now_ref = &mut backend.now;
+        proto.reap_dead_with(|_, session| {
+            *now_ref += 1;
+            relay_ref
+                .exited(Time(*now_ref), Child(CHILD_BASE + session.slot))
+                .expect("final reap exits cleanly");
+        });
+        while let Some((worker, tag)) = inflight.pop() {
+            backend.now += 1;
+            let mut bytes = SVec::new_in(shared);
+            bytes.extend_from_slice(&[tag as u8; 8]);
+            backend.relay.made(Time(backend.now), worker, bytes).expect("final drain made");
+            while let Some((w, _, t)) = backend.relay.job() {
+                inflight.push((w, t));
+            }
+        }
+        assert_eq!(backend.relay.next_wait(), None, "zero leaked child slots or waits");
     }
 }

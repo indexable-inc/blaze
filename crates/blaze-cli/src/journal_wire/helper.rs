@@ -761,7 +761,7 @@ mod tests {
     use blaze_own::{Inline, format_in};
     use blaze_sim::{Broke, Config, Tape, check, control};
 
-    use super::{self as helper, AskAnswer, AskNext, AskPlant, Asking, CheckoutKey, Hello, Helper, HelperPlant, JournalAt, NotAsked, Version};
+    use crate::journal_wire::helper::{self, AskAnswer, AskNext, AskPlant, Asking, CheckoutKey, Hello, Helper, HelperPlant, JournalAt, NotAsked, Version};
     use crate::journal_wire::since::{self, Answer, AskId, CannotVouch, Place, SincePlant, Step};
     use crate::journal_wire::{Nanos, harness, oracle};
 

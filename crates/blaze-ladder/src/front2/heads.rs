@@ -1151,10 +1151,40 @@ impl Unstable {
 }
 
 /// Facts of the nominal declaration that are already known before any field type is built.
-#[derive(Clone, Copy)]
 pub struct AdtDeclaration {
+    pub kind: tc::AdtKind,
+    pub generics: u32,
     pub lifetimes: u32,
     pub marks: CoherenceMarks,
+    /// True when the ADT is guaranteed `Sized` without lowering field types (enum, union,
+    /// empty struct, or struct whose tail field is an array, ref, raw ptr, fn ptr, `!`, or `()`).
+    pub always_sized: bool,
+    /// Variant names for enums (empty for structs and unions), known from `Want::Head` without
+    /// lowering field types.
+    pub variant_names: blaze_own::Vec<Name, Alloc<'static>>,
+}
+
+/// Whether `detail`/`v` is syntactically guaranteed `Sized` without lowering any field types.
+/// Computed once in `adt_head` and carried verbatim on [`AdtRow::always_sized`] so unfrozen
+/// `Want::Head`, `Want::Adt`, and frozen `Head::Adt` records agree bit-for-bit.
+fn is_always_sized_tail(v: &View<'_>, detail: ItemDetail) -> Result<bool, Why> {
+    if !matches!(detail, ItemDetail::Struct) {
+        return Ok(true);
+    }
+    let rows = v.rows(v.list(head::FIELDS))?;
+    let Some(&last) = rows.last() else {
+        return Ok(true);
+    };
+    let field = lf::Field::decode(last)?;
+    Ok(match v.ty(field.ty)? {
+        lf::TypeRef::Array { .. }
+        | lf::TypeRef::Ref { .. }
+        | lf::TypeRef::Ptr { .. }
+        | lf::TypeRef::FnPtr { .. }
+        | lf::TypeRef::Never => true,
+        lf::TypeRef::Tuple(list) => list.len == 0,
+        _ => false,
+    })
 }
 
 /// A struct, enum or union: the checker's `Adt` parts.
@@ -1162,6 +1192,9 @@ pub struct AdtRow {
     pub kind: tc::AdtKind,
     pub generics: u32,
     pub marks: CoherenceMarks,
+    /// Syntactic `Sized` guarantee from `adt_head` (`is_always_sized_tail`), persisted in
+    /// `Head::Adt` so frozen `AdtHeader` queries agree bit-for-bit with unfrozen `Want::Head`.
+    pub always_sized: bool,
     /// Declared lifetime parameters, in declaration order, separate from type and const parameters.
     pub lifetimes: u32,
     /// One region row per field in variant order, shared with the borrow checker.
@@ -5010,7 +5043,7 @@ impl<'n> Store<'n> {
         let v = frame.low.view();
         let got = match (want, detail) {
             (Want::Head(_), ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => {
-                self.adt_head(names, key, module, &v)
+                self.adt_head(names, key, module, &v, detail)
             }
             (Want::Head(_), ItemDetail::Trait) if supers_only => self.trait_members(names, keys, key, module, &v, true),
             (Want::Head(_), ItemDetail::Trait) => self.trait_head(names, keys, key, module, &v, text),
@@ -5279,7 +5312,14 @@ impl<'n> Store<'n> {
             self.maps.fieldless_enums.insert(ck, n);
         }
         self.maps.generics.insert(key, (row.generics, defaults));
-        self.adt_declarations.insert(ck, AdtDeclaration { lifetimes: row.lifetimes, marks: row.marks });
+        let mut variant_names = blaze_own::Vec::new_in(self.tys.alloc());
+        if row.kind == tc::AdtKind::Enum {
+            variant_names.reserve(row.variants.len());
+            for var in row.variants.iter() {
+                variant_names.push(var.name);
+            }
+        }
+        self.adt_declarations.insert(ck, AdtDeclaration { kind: row.kind, generics: row.generics, lifetimes: row.lifetimes, marks: row.marks, always_sized: row.always_sized, variant_names });
         self.maps.const_params.insert(key, const_params);
         self.field_defaults.insert(ck, field_defaults);
         if let Some(p) = preds {
@@ -5852,7 +5892,7 @@ impl<'n> Store<'n> {
 
     /// A struct's, enum's or union's head: its type parameter count and each one's default,
     /// lowered over the parameters before it (`struct Vec<T, A: Allocator = Global>`).
-    fn adt_head<S: NamesSource<'n>>(&mut self, names: S, key: LibKey, module: LibKey, v: &View<'_>) -> Result<(), Why> {
+    fn adt_head<S: NamesSource<'n>>(&mut self, names: S, key: LibKey, module: LibKey, v: &View<'_>, detail: ItemDetail) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(alloc);
         let mut cs = blaze_own::Vec::new_in(alloc);
@@ -5873,7 +5913,24 @@ impl<'n> Store<'n> {
             coherence.attribute(v.text_at(v.attr(attr)?.path)?.trim());
         }
         let lifetimes = super::borrows::declared_lifetimes(v)?;
-        self.adt_declarations.insert(checker_of(key), AdtDeclaration { lifetimes, marks: coherence });
+        let kind = match detail {
+            ItemDetail::Enum => tc::AdtKind::Enum,
+            ItemDetail::Union => tc::AdtKind::Union,
+            _ => tc::AdtKind::Struct,
+        };
+        let always_sized = is_always_sized_tail(v, detail)?;
+        let mut variant_names = blaze_own::Vec::new_in(alloc);
+        if kind == tc::AdtKind::Enum {
+            let rows = v.rows(v.list(head::FIELDS))?;
+            variant_names.reserve(rows.len());
+            for &row in rows {
+                let var = lf::Variant::decode(row)?;
+                let name = v.name_text(var.name)?;
+                let name = name.strip_prefix("r#").unwrap_or(name);
+                variant_names.push(Name::of(name));
+            }
+        }
+        self.adt_declarations.insert(checker_of(key), AdtDeclaration { kind, generics: g, lifetimes, marks: coherence, always_sized, variant_names });
         // L1b: heads_regions call point (an ADT head: `adt_regions`, its fields' columns and
         // clauses, filed under `checker_of(key)`).
         self.maps.generics.insert(key, (g, defaults));
@@ -6885,7 +6942,9 @@ impl<'n> Store<'n> {
         let mut sans_io = false;
         let mut coarse_key = false;
         let mut linear = LinearMarks::default();
-        let coherence = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?.marks;
+        let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
+        let coherence = decl.marks;
+        let always_sized = decl.always_sized;
         let attrs = v.list(head::ATTRS);
         for (i, &n) in v.rows(attrs)?.iter().enumerate() {
             let a = v.attr(n)?;
@@ -6919,7 +6978,7 @@ impl<'n> Store<'n> {
         // Linear and must-handle types are never `Copy` (linear.md rule 9): exclude from `AUTO_COPY_PUB`.
         let auto_copy = !linear.linear() && !linear.must_handle() && is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks: coherence, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks: coherence, always_sized, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }
@@ -6927,6 +6986,11 @@ impl<'n> Store<'n> {
     /// Current depth of `active_consts` so callers can truncate cleanly on exit.
     pub(super) fn active_consts_len(&self) -> usize {
         self.active_consts.borrow().len()
+    }
+
+    /// Whether `key` is currently on the active constant evaluation stack.
+    pub(super) fn has_active_const(&self, key: LibKey) -> bool {
+        self.active_consts.borrow().iter().any(|&k| k == key)
     }
 
     /// Pushes `key` onto `active_consts` while that constant is actively being evaluated.

@@ -20,8 +20,8 @@ and execution at the hardware's floor.
   parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels,
   Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
-  ALL crates `#![no_std]` sans-IO on `bstd` + branded allocs (0 `<A: Allocator>` ADTs). **Not now:**
-  `blaze watch`, Buck/Bazel, remote runs.
+  ALL crates `#![no_std]` sans-IO on `bstd` + `using alloc: Alloc<'_>` containers (0
+  `Unmanaged*`/`Frame*`/`A*`/`<A>` duplicates). **Not now:** `blaze watch`, Buck/Bazel, remote runs.
 - **Autonomy (LLM era = infinite time):** NEVER reject the true SOTA end-state over effort; graduate
   proven PoC primitives into `bstd`. On suboptimal, WET, or drifted code, diagnose **why** it was
   written that way, fix at the highest rung (**language/`#[comptime]` or `bstd` primitive ->
@@ -49,9 +49,9 @@ versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merg
 the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
-- **11. bump-allocate**: Use bstd::arena/brand (Frame*/Unmanaged* + BrandedAlloc/DropWith); no <A: Allocator> ADTs/std/leak.
+- **11. bump-allocate**: Unified bstd containers (using alloc + region/DropWith); no Frame*/Unmanaged*/A*/<A>/std/leak.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
-- **95. soa-for-parallel-vecs**: Pack parallel cols/buckets/ragged rows: UnmanagedSoa/FrameSoa+BrandedIdx, Buckets, Lists, BitCol.
+- **95. soa-for-parallel-vecs**: Pack parallel cols/buckets/ragged rows: Soa+BrandedIdx, Buckets, Lists, BitCol, packed_flags!.
 
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.

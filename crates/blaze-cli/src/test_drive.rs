@@ -2697,9 +2697,12 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         }
         let mut codes_guard = FlushCodes { codes: HomeCodeStore::new(self.lent), suite_cache: self.suite_cache };
         let codes = &mut codes_guard.codes;
-        // Its place in the relay, told its end however the run ends (D194).
+        // Its place in the relay, opened for this run and told its end however the run ends (D194).
         let child = Child(self.child_base + usize::try_from(row).unwrap_or(0));
-        let _asking = self.codes.map(|code| code.asker(child));
+        let _asking = match self.codes {
+            Some(code) => Some(code.asker(child).map_err(multi_suite_one_error)?),
+            None => None,
+        };
         let code_mode = if self.codes.is_some() { Codes::Pooled } else { Codes::Serial };
         let mut needs = Needs::new(alloc);
         let mut child_sent = ChildSent::new(alloc);
@@ -6048,5 +6051,160 @@ mod zero_spawn_tests {
             assert!(dirty.is_suite_dirty(1), "NotKept::Clock suite 1 must still rerun");
             assert_eq!(dirty.pending_count(), 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod doctest_drive_tests {
+    use bstd::fs::{Content, Durable};
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::TASK_FRAME;
+    use bstd::out::Out;
+    use bstd::path::Path;
+    use bstd::test::BUDGET;
+
+    const TEST_CFG: &[(&str, Option<&str>)] = &[("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
+
+    struct BufSink {
+        buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+    }
+
+    impl bstd::out::OutSink for BufSink {
+        fn write_chunk(&self, _cx: &bstd::Cx, bytes: &[u8]) -> Result<(), &'static str> {
+            let mut g = self.buf.lock().map_err(|_| "buf sink poisoned")?;
+            g.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn setup_sim_world(seed: u64, manifest: &str, lib_rs: &str) -> (Io, blaze_toolchain::ToolchainId) {
+        let mut world = SimWorld::new(seed, Limits::USUAL);
+        world.env = vec![("HOME".into(), "/h".into())];
+        let io = Io::simulated(world);
+        let heap = blaze_own::testing::heap();
+        let (toolchain, files) = blaze_world::fixture::shelf(
+            crate::graph::TRIPLE,
+            blaze_world::fixture::STD,
+            TEST_CFG,
+            heap.alloc(),
+        );
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        for (name, bytes) in files {
+            let p = Path::new(&format!("h/{}/{name}", crate::toolchain::SHELF)).expect("shelf path");
+            fs.root().publish(&cx, &p, Content::bytes(&bytes), Durable::No).expect("write shelf");
+        }
+        fs.root()
+            .publish(&cx, &Path::new("ws/Cargo.toml").expect("manifest"), Content::bytes(manifest.as_bytes()), Durable::No)
+            .expect("write manifest");
+        fs.root()
+            .publish(&cx, &Path::new("ws/src/lib.rs").expect("lib"), Content::bytes(lib_rs.as_bytes()), Durable::No)
+            .expect("write lib");
+        (io, toolchain)
+    }
+
+    fn run_sim_doctests(
+        io: &Io,
+        toolchain: blaze_toolchain::ToolchainId,
+        pkg: &str,
+    ) -> (crate::doctest::DoctestSummary, std::string::String) {
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let env = io.env();
+        let host = io.need_host().expect("host");
+        let clock = io.need_clock().expect("clock");
+        let mut rng = io.need_rng().expect("rng");
+        let heap = blaze_own::testing::heap();
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+        let out = Out::with_sink_in(
+            bstd::out::Stream::Out,
+            bstd::term::Tty::NotTerminal,
+            BufSink { buf: std::sync::Arc::clone(&out_buf) },
+            heap.shared(),
+        );
+        let err = Out::with_sink_in(
+            bstd::out::Stream::Err,
+            bstd::term::Tty::NotTerminal,
+            BufSink { buf: std::sync::Arc::clone(&err_buf) },
+            heap.shared(),
+        );
+        let mut phases = std::boxed::Box::new(crate::Phases::new(clock.clone()));
+        let mut flags = crate::Flags::empty();
+        flags.dir = Some("ws");
+        flags.workers = core::num::NonZeroU32::new(1);
+        flags.driver = Some(crate::engine_ready_edit::Driver::Phases);
+        let summary = match crate::doctest::run_doctests_for_checkout_with_toolchain(
+            &cx, &fs, env.as_ref(), None, &host, &clock, &mut rng, &out, &err, &mut phases, heap, &flags, &[pkg], false, toolchain,
+        ) {
+            Ok(summary) => summary,
+            Err(error) => panic!("run_doctests_for_checkout failed: {error}"),
+        };
+        let text = out_buf
+            .lock()
+            .map(|g| std::string::String::from_utf8_lossy(&g).into_owned())
+            .unwrap_or_default();
+        (summary, text)
+    }
+
+    /// Issue #2917 regression: a `compile_fail` doctest that unexpectedly compiles MUST FAIL
+    /// loudly and NEVER be silently reported green, while a genuinely failing `compile_fail`,
+    /// a valid `no_run` calling the library crate, an `ignore` doctest, and `[lib] doctest = false`
+    /// all behave accurately through Blaze's own check pipeline (zero `rustdoc`, zero `rustc`).
+    #[test]
+    fn failing_compile_fail_doctest_is_never_silently_reported_green() {
+        let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+        // 1. Exact Issue #2917 repro: `compile_fail` doctest that compiles cleanly -> MUST FAIL!
+        let bad_lib = "\
+/// ```compile_fail
+/// let x: u32 = 1; // compiles, so this doctest must FAIL
+/// ```
+pub fn f() {}
+#[test]
+fn unit() {}
+";
+        let (io_bad, tc_bad) = setup_sim_world(29171, manifest, bad_lib);
+        let (summary_bad, output_bad) = run_sim_doctests(&io_bad, tc_bad, "demo");
+        assert_eq!(summary_bad.total, 1, "must extract the compile_fail doctest");
+        assert_eq!(summary_bad.passed, 0, "unexpectedly-compiling compile_fail must not pass: {output_bad}");
+        assert_eq!(summary_bad.failed, 1, "unexpectedly-compiling compile_fail must FAIL: {output_bad}");
+        assert_eq!(summary_bad.not_run, 0, "must actually check, not skip: {output_bad}");
+        assert!(!summary_bad.ok(), "summary must fail (never false green)");
+        assert!(output_bad.contains("FAILED doctest demo::src/lib.rs:1"), "{output_bad}");
+        assert!(output_bad.contains("compile_fail doctest compiled unexpectedly"), "{output_bad}");
+
+        // 2. Control: a genuinely failing `compile_fail` + valid `no_run` calling `demo::add` + `ignore`.
+        let good_lib = "\
+/// ```compile_fail
+/// let x: u32 = \"not a u32\";
+/// ```
+///
+/// ```no_run
+/// let sum: u32 = demo::add(1, 2);
+/// let _ = sum;
+/// ```
+///
+/// ```ignore
+/// this_is_ignored();
+/// ```
+pub fn add(a: u32, b: u32) -> u32 { a + b }
+";
+        let (io_good, tc_good) = setup_sim_world(29172, manifest, good_lib);
+        let (summary_good, output_good) = run_sim_doctests(&io_good, tc_good, "demo");
+        assert_eq!(summary_good.total, 3, "{output_good}");
+        assert_eq!(summary_good.passed, 2, "compile_fail + no_run must pass: {output_good}");
+        assert_eq!(summary_good.failed, 0, "expected 0 failures: {output_good}");
+        assert_eq!(summary_good.ignored, 1, "expected 1 ignored: {output_good}");
+        assert_eq!(summary_good.not_run, 0, "expected 0 not_run: {output_good}");
+        assert!(summary_good.ok(), "{output_good}");
+
+        // 3. Opt-out: `[lib] doctest = false` skips doctest extraction completely.
+        let opt_out_manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ndoctest = false\n";
+        let (io_opt_out, tc_opt_out) = setup_sim_world(29173, opt_out_manifest, bad_lib);
+        let (summary_opt_out, output_opt_out) = run_sim_doctests(&io_opt_out, tc_opt_out, "demo");
+        assert_eq!(summary_opt_out.total, 0, "doctest = false must skip extraction: {output_opt_out}");
+        assert!(summary_opt_out.ok());
+        assert!(output_opt_out.is_empty(), "0 doctests must print nothing extra: {output_opt_out}");
     }
 }

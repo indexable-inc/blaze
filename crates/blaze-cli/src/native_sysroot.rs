@@ -2456,13 +2456,12 @@ fn resolve_missing_sysroot_crates<'tc>(
         let scope = cx.scope();
         let helpers = dag_workers.saturating_sub(1);
         let mut handles = OwnVec::with_capacity_in(helpers, shared);
-        let run_worker_ref = &run_worker;
         for _ in 0..helpers {
             handles.push(scope.may_overlap(
                 "native sysroot: resolve worker",
                 2 << 20,
-                move |worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
-                    run_worker_ref(worker_cx);
+                |worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
+                    run_worker(worker_cx);
                     Ok(())
                 },
             ));
@@ -2493,9 +2492,11 @@ fn resolve_missing_sysroot_crates<'tc>(
 // Public Entry Points for `native_module_compile.rs`
 // ============================================================================
 
-/// Opens the pinned host toolchain via [`blaze_world::toolchain::Toolchain::open`] (Rule 30: exact
-/// same `CrateItemKey`, `edition`, `implicit`, `cfg` incl. `backtrace_in_libstd`, and `deps` as
-/// `Stage::Names`).
+/// Opens the pinned host toolchain via [`blaze_world::toolchain::Toolchain::open_without_std_backtrace`]
+/// (Rule 30: `core`/`alloc`/etc. keep the exact same `CrateItemKey`, `edition`, `implicit`, `cfg`,
+/// and `deps` as `Stage::Names` while `std` omits its optional DWARF `backtrace` symbolizer so
+/// host proc-macro `.dylib`s and `build.rs` executables — which carry zero DWARF info — do not
+/// compile `gimli`/`object`/`addr2line`/`miniz_oxide`).
 pub(crate) fn open_host_toolchain<'tc>(
     store: &Path,
     tc_id: ToolchainId,
@@ -2506,7 +2507,7 @@ pub(crate) fn open_host_toolchain<'tc>(
     let shelf_path = store.join("toolchain");
     let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
     let needs = Needs { std: true, bstd: needs_bstd, proc_macro: true, test: false };
-    Toolchain::open(&mut shelf, tc_id, host_triple, needs, bump)
+    Toolchain::open_without_std_backtrace(&mut shelf, tc_id, host_triple, needs, bump)
         .map_err(|e| std::format!("open host toolchain {tc_id} for `{host_triple}`: {e}"))
 }
 
@@ -2575,14 +2576,18 @@ pub(crate) fn resolve_or_load_host_sysroot<'tc>(
             .map_err(|e| std::format!("reserve sysroot dir name frame: {e:?}"))?;
         let name_erased = Erased::new(&name_frame);
         let dir_name = native_sysroot_dir_name(host_triple, tc_id, producers, name_erased.handle());
-        let sysroot_dir = store.join("native-sysroot-v1").join(dir_name.as_str());
+        let mut sysroot_dir = store.join("native-sysroot-v1").join(dir_name.as_str());
 
         let target_cfg = load_host_target_cfg(store, tc_id, host_triple, shared)?;
 
         // Ensure the active command bridge also knows `sysroot_dir` and all host toolchain keys.
+        // If `Stage::Names` or `native_module_compile` already established a `sysroot_dir` on the
+        // command bridge, reuse it so probe checking hits the exact same disk cache (Rule 51).
         if let Some(bridge) = active_bridge() {
             let mut guard = bridge.inner.lock();
-            if guard.sysroot_dir.is_none() {
+            if let Some(existing) = guard.sysroot_dir.clone() {
+                sysroot_dir = existing;
+            } else {
                 guard.sysroot_dir = Some(sysroot_dir.clone());
             }
             for c in tc.crates() {
@@ -2619,6 +2624,57 @@ pub(crate) fn resolve_or_load_host_sysroot<'tc>(
         Some(sf) => sf.get_or_resolve(cx, clock, (dir_key, needs_bstd), resolve_fn),
         None => Ok(OwnArc::new_in(resolve_fn()?, shared)),
     }
+}
+
+/// Test-only helper: loads an already-verified `<store>/native-sysroot-v1/<tc_id_16>-*` snapshot
+/// matching every `CrateItemKey` in `tc.crates()` (checking every header via
+/// `load_sysroot_crate_from_disk`) so unit tests run against the real pinned `core`/`alloc`/`std`
+/// in milliseconds without re-resolving 1,500+ stdlib files under unoptimized baseline JIT.
+#[cfg(test)]
+pub(crate) fn load_verified_sysroot_from_store<'tc>(
+    store: &Path,
+    host_triple: &str,
+    tc_id: ToolchainId,
+    tc: &Toolchain<'tc, ShelfFile>,
+    heap: &'static Heap,
+) -> Option<OwnArc<ResolvedHostSysroot, SharedAlloc<'static>>> {
+    let shared = heap.shared();
+    let target_cfg = load_host_target_cfg(store, tc_id, host_triple, shared).ok()?;
+    let tc_hex_buf = hex_bytes_buf(&tc_id.0);
+    let tc_prefix = core::str::from_utf8(&tc_hex_buf[..16]).ok()?;
+    let root = store.join("native-sysroot-v1");
+    let entries = std::fs::read_dir(&root).ok()?;
+    let mut dirs: std::vec::Vec<std::path::PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            if s.starts_with(tc_prefix) && e.file_type().ok()?.is_dir() {
+                Some(e.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort();
+    let tc_crates = tc.crates();
+    for dir in dirs {
+        let mut loaded = std::vec::Vec::with_capacity(tc_crates.len());
+        let mut all_ok = true;
+        for c in tc_crates {
+            if let Some(item) = load_sysroot_crate_from_disk(&dir, c.key) {
+                loaded.push(item);
+            } else {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            let crates = OwnArc::from_slice_in(&loaded, shared);
+            return Some(OwnArc::new_in(ResolvedHostSysroot { crates, target_cfg }, shared));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

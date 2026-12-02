@@ -162,7 +162,7 @@ mod tests {
         at(v, path).and_then(Value::as_f64)
     }
 
-    /// The refinement: a world call does to the live world what its words say. A token written is read back with only
+    /// Property: a world call does to the live world what its words say. A token written is read back with only
     /// the named members changed and reaches what the scene made from it; a component set on an entity is that
     /// entity's value; a query finds it; what cannot be done is refused naming it.
     #[test]

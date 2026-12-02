@@ -2867,15 +2867,19 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         place: DataPlace::ReadOnly,
     }];
 
-    let build_funcs = |recs: &[AVec<'static, u8>]| -> AVec<'static, Function<'_>> {
-        let mut out: AVec<'static, Function<'_>> = Vec::with_capacity_in(recs.len(), alloc);
+    fn build_funcs<'a>(
+        syms: &[Symbol],
+        recs: &'a [AVec<'static, u8>],
+        alloc: Alloc<'static>,
+    ) -> AVec<'static, Function<'a>> {
+        let mut out: AVec<'static, Function<'a>> = Vec::with_capacity_in(recs.len(), alloc);
         for (&s, b) in syms.iter().zip(recs.iter()) {
             out.push(Function { symbol: s, record: CodeView::read(b.as_slice()).unwrap(), tier: Tier::Fast });
         }
         out
-    };
+    }
 
-    let base_fns = build_funcs(base_recs.as_slice());
+    let base_fns = build_funcs(syms.as_slice(), base_recs.as_slice(), alloc);
     let base_prog = ProgramIn {
         name: "delta-live",
         functions: base_fns.as_slice(),
@@ -2941,7 +2945,7 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         }
         edited_recs.push(copy);
     }
-    let edited_fns = build_funcs(edited_recs.as_slice());
+    let edited_fns = build_funcs(syms.as_slice(), edited_recs.as_slice(), alloc);
     let edited_prog = ProgramIn { functions: edited_fns.as_slice(), ..base_prog };
     let mut full_bin = Vec::new_in(alloc);
     let full_exp = export(&edited_prog, Platform::MacosArm64, &mut full_bin, alloc).expect("full edited export");

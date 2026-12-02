@@ -1373,7 +1373,7 @@ mod tests {
         Str::from_str_in(s, a())
     }
 
-    /// The invariant: missing, zero and reported context occupy identical columns; zero never paints a usage arc.
+    /// Property: missing, zero and reported context occupy identical columns; zero never paints a usage arc.
     /// Activity and optional effort must not push the model controls away from the row's trailing edge.
     #[test]
     fn a_models_line_splits_into_its_version_and_the_rest() {

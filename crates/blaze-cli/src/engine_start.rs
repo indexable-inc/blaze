@@ -318,8 +318,8 @@ pub(crate) fn command(
     if flags.jit || flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
-    if command != Command::Test && (flags.test_lib || !flags.test_targets.is_empty()) {
-        return Err(CliError::Usage("--lib and --test are `blaze test`'s"));
+    if command != Command::Test && (flags.test_lib || flags.test_doc || !flags.test_targets.is_empty()) {
+        return Err(CliError::Usage("--lib, --doc and --test are `blaze test`'s"));
     }
     if !flags.quiet {
         match command {
@@ -332,6 +332,22 @@ pub(crate) fn command(
         Command::Test => run_package::Select { test_packages: packages.as_slice(), bin: flags.select.bin, ..run_package::Select::NONE },
         Command::Run | Command::Check => run_package::Select { test_packages: packages.as_slice(), ..flags.select },
     };
+    let sel_bin_one: [&str; 1] = [select.bin.unwrap_or("")];
+    let filter_bins: &[&str] = if !flags.test_bins.is_empty() {
+        flags.test_bins.as_slice()
+    } else if select.bin.is_some() {
+        &sel_bin_one[..]
+    } else {
+        &[]
+    };
+    let test_target_filter = crate::test_args::TestTargetFilter {
+        lib: flags.test_lib,
+        doc: flags.test_doc,
+        tests: flags.test_targets.as_slice(),
+        bins: filter_bins,
+    };
+    let include_doctests = command == Command::Test && test_target_filter.include_doctests();
+    let doc_only = command == Command::Test && test_target_filter.doc_only();
     let launch = program::Launch {
         fs,
         env,
@@ -366,12 +382,15 @@ pub(crate) fn command(
         Command::Check => return Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
     };
     let checking_label = checking_target(&flags, env, cx.frame());
+    let mut doctest_pkgs: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    let mut check_errors: u32 = 0;
     let lined = crate::run_line::watched_run(cx, err, clock, line, status_opts, |watch, bg, status_out| {
         status_out.checking(checking_label.as_str());
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
         let bg_live = if line.live { Some(bg) } else { None };
         check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, |standing, phases, rng| {
             let (root, frame) = (standing.checkout, standing.frame);
+            check_errors = standing.errors;
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
@@ -379,10 +398,27 @@ pub(crate) fn command(
                     Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
                     None => run_package::pick(cx, root, select, frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
                 },
-                Command::Test => match standing.test_packages {
-                    Some(packages) => run_tests(cx, standing, packages, select.bin, &launch, clock, rng, phases, watch),
-                    None => run_package::test_packages(cx, root, select, frame).and_then(|packages| run_tests(cx, standing, &packages, select.bin, &launch, clock, rng, phases, watch)),
-                },
+                Command::Test => {
+                    let resolved_pkgs = match standing.test_packages {
+                        Some(packages) => Ok(packages.to_vec()),
+                        None => run_package::test_packages(cx, root, select, frame).map(|p| p.to_vec()),
+                    };
+                    match resolved_pkgs {
+                        Ok(pkgs) => {
+                            if include_doctests {
+                                for &pkg in &pkgs {
+                                    doctest_pkgs.push(pkg.to_owned());
+                                }
+                            }
+                            if doc_only {
+                                Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
+                            } else {
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 Command::Check => Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
             };
             // A profile that cannot be written fails the command; the run's own error, when it
@@ -399,7 +435,17 @@ pub(crate) fn command(
             started
         })
     });
-    lined.map_err(CliError::RunLine)?
+    let status = lined.map_err(CliError::RunLine)??;
+    if include_doctests && check_errors == 0 {
+        let pkg_refs: std::vec::Vec<&str> = doctest_pkgs.iter().map(std::string::String::as_str).collect();
+        let doc_summary = crate::doctest::run_doctests_for_checkout(
+            cx, fs, env, net, host, clock, rng, out, err, phases, heap, &flags, pkg_refs.as_slice(), doc_only,
+        )?;
+        if !doc_summary.ok() {
+            return Ok(Status::FAILED);
+        }
+    }
+    Ok(status)
 }
 
 /// Concise label shown on `blaze run`'s initial `    Checking <label>` status line using only

@@ -4618,7 +4618,7 @@ mod tests {
         assert_eq!(head.iter().map(Row::prefab).collect::<Vec<_>>(), ["hn.ChatProse"]);
     }
 
-    /// The invariant: a mention is one thing. The caret steps over it, erasing back takes it whole, typing before it
+    /// Property: a mention is one thing. The caret steps over it, erasing back takes it whole, typing before it
     /// moves it, it is sent and saved as `@<path>` and comes back an atom, and the painter sets the composer's words
     /// as the draft's own text, so a caret's units mean the same place in both.
     #[test]

@@ -24,10 +24,10 @@ fn shown(broke: &Broke) -> String {
 fn broke_writes_its_parts_as_format_did() {
     let (len, model) = (3usize, 4usize);
     let pair = (1u8, "a");
-    assert_eq!(crate::broke!(oracle: "len ", len, " against ", model), Broke::Oracle(format!("len {len} against {model}")));
-    assert_eq!(crate::broke!(harness: "the pair ", Dbg(&pair), " named two"), Broke::Harness(format!("the pair {pair:?} named two")));
-    assert_eq!(crate::broke!(oracle: "plain words"), Broke::Oracle(String::from("plain words")));
-    assert_ne!(crate::broke!(oracle: "len ", len, " against "), Broke::Oracle(format!("len {len} against {model}")));
+    assert_eq!(broke!(oracle: "len ", len, " against ", model), Broke::Oracle(format!("len {len} against {model}")));
+    assert_eq!(broke!(harness: "the pair ", Dbg(&pair), " named two"), Broke::Harness(format!("the pair {pair:?} named two")));
+    assert_eq!(broke!(oracle: "plain words"), Broke::Oracle(String::from("plain words")));
+    assert_ne!(broke!(oracle: "len ", len, " against "), Broke::Oracle(format!("len {len} against {model}")));
 }
 
 /// `Show` and the `Display` bridge say the same, each variant named; `Display` before this
@@ -50,6 +50,6 @@ fn broke_evaluates_each_part_once_in_order() {
         calls.set(calls.get() + 1);
         calls.get()
     };
-    assert_eq!(crate::broke!(oracle: next(), ",", next()), Broke::Oracle(String::from("1,2")));
+    assert_eq!(broke!(oracle: next(), ",", next()), Broke::Oracle(String::from("1,2")));
     assert_eq!(calls.get(), 2);
 }

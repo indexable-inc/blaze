@@ -100,6 +100,9 @@ pub enum Event<'r> {
     Finished { worker: Worker, key: CodeKey, result: Finished<'r> },
     Produced { key: CodeKey, producer: Producer, result: Result<(), ContentId> },
     Exited(Child),
+    /// Reopens an exited child slot for a new child incarnation, clearing per-child slot state
+    /// so bounded slot pools can serve unbounded sequential children.
+    Reopen(Child),
     Free(Worker),
     Tick,
 }
@@ -138,6 +141,7 @@ pub enum Error {
     NoWorkers,
     UnknownChild(Child),
     ExitedChild(Child),
+    ChildAlreadyLive(Child),
     WorkerNotAvailable(Worker),
     UnexpectedLookup(CodeKey),
     NotOwner { key: CodeKey, worker: Worker },
@@ -153,6 +157,7 @@ impl core::fmt::Display for Error {
             Self::NoWorkers => f.write_str("the Code pool requires at least one worker"),
             Self::UnknownChild(child) => write!(f, "child {} is outside this Code pool", child.0),
             Self::ExitedChild(child) => write!(f, "child {} has already exited", child.0),
+            Self::ChildAlreadyLive(child) => write!(f, "child {} is already live", child.0),
             Self::WorkerNotAvailable(worker) => write!(f, "unexpected free notification for worker {}", worker.0),
             Self::UnexpectedLookup(key) => write!(f, "no lookup outstanding for {key}"),
             Self::NotOwner { key, worker } => write!(f, "worker {} does not own {key}", worker.0),
@@ -357,6 +362,7 @@ impl<'a> CodePool<'a> {
         match event {
             Event::Demand { child, thread, key, affinity } => self.demand(child, thread, key, affinity, out)?,
             Event::Exited(child) => self.exit(child, out)?,
+            Event::Reopen(child) => self.reopen(child)?,
             Event::Free(worker) => match self.workers.get_mut(worker.0) {
                 Some(state @ WorkerState::Unavailable { .. }) => {
                     let warm = matches!(*state, WorkerState::Unavailable { warm: true });
@@ -682,6 +688,7 @@ impl<'a> CodePool<'a> {
                 self.rows[id].callers.retain(|&c| c != child);
             }
         }
+        self.children[child.0].slots.clear();
         #[cfg(test)]
         if self.plant == Plant::KeepOrphans {
             return Ok(());
@@ -702,6 +709,17 @@ impl<'a> CodePool<'a> {
             // An issued lookup/subscription keeps its permit until its answer arrives.
             true
         });
+        Ok(())
+    }
+
+    fn reopen(&mut self, child: Child) -> Result<(), Error> {
+        let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
+        if state.live {
+            return Err(Error::ChildAlreadyLive(child));
+        }
+        state.slots.clear();
+        state.pending.clear();
+        state.live = true;
         Ok(())
     }
 }

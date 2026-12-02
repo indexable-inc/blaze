@@ -534,6 +534,7 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
 
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
+    FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in tests", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },

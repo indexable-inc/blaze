@@ -50,7 +50,7 @@ impl fmt::Display for EvalError {
 impl core::error::Error for EvalError {}
 
 /// Typed result of evaluating a [`QueryExpr`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum QueryResult<A: Allocator> {
     Packages(Vec<PkgHit<A>, A>),
     Sigs(Vec<SigHit<A>, A>),
@@ -59,6 +59,22 @@ pub enum QueryResult<A: Allocator> {
     Callers(Vec<CallerHit<A>, A>),
     Tests(Vec<TestHit<A>, A>),
 }
+
+impl<A: Allocator> PartialEq for QueryResult<A> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (QueryResult::Packages(a), QueryResult::Packages(b)) => a.as_slice() == b.as_slice(),
+            (QueryResult::Sigs(a), QueryResult::Sigs(b)) => a.as_slice() == b.as_slice(),
+            (QueryResult::Fields(a), QueryResult::Fields(b)) => a.as_slice() == b.as_slice(),
+            (QueryResult::Items(a), QueryResult::Items(b)) => a.as_slice() == b.as_slice(),
+            (QueryResult::Callers(a), QueryResult::Callers(b)) => a.as_slice() == b.as_slice(),
+            (QueryResult::Tests(a), QueryResult::Tests(b)) => a.as_slice() == b.as_slice(),
+            _ => false,
+        }
+    }
+}
+
+impl<A: Allocator> Eq for QueryResult<A> {}
 
 impl<A: Allocator> QueryResult<A> {
     pub const fn kind_name(&self) -> &'static str {

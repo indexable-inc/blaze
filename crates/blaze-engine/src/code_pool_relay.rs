@@ -93,6 +93,8 @@ pub enum RelayError {
     UnknownChild(Child),
     /// The child ended ([`Relay::exited`]) and asked, or ended again.
     ExitedChild(Child),
+    /// The child is already live (or late and not yet ended) and was reopened before ending.
+    ChildAlreadyLive(Child),
     /// The child asked while its ask of `asked` is unanswered or its answer not taken.
     TwoAsks { child: Child, asked: CodeKey },
     /// An answer of `key` for `child`, which is not asking it (or ended).
@@ -116,6 +118,7 @@ impl core::fmt::Display for RelayError {
             Self::Pool(why) => write!(f, "{rule}: {why}"),
             Self::UnknownChild(child) => write!(f, "{rule}: child {} is outside the relay", child.0),
             Self::ExitedChild(child) => write!(f, "{rule}: child {} ended and was told again", child.0),
+            Self::ChildAlreadyLive(child) => write!(f, "{rule}: child {} is already live and cannot be reopened before it ends", child.0),
             Self::TwoAsks { child, asked } => write!(f, "{rule}: child {} asked again while its ask of {asked} is open", child.0),
             Self::NotAsking { child, key } => write!(f, "{rule}: an answer of {key} for child {}, which is not asking it (an answer to an ended child is refused)", child.0),
             Self::NotOwner { worker } => write!(f, "{rule}: a result from worker {}, which was given no make", worker.0),
@@ -351,6 +354,25 @@ impl<'a, J, E> Relay<'a, J, E> {
         }
     }
 
+    /// Reopens an exited `child` slot for a new child incarnation, so a bounded slot pool
+    /// (such as `test_bins`'s `MAX_CONNS` helper-binary peers) can serve unbounded sequential
+    /// children without leaking per-child state or silently tolerating duplicate exits.
+    pub fn reopen(&mut self, now: Time, child: Child) -> Result<(), RelayError> {
+        self.expire(now)?;
+        let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
+        if asker.end != End::Exited {
+            return Err(RelayError::ChildAlreadyLive(child));
+        }
+        #[cfg(test)]
+        if self.plant == Plant::NoReopen {
+            return Ok(());
+        }
+        asker.end = End::Live;
+        asker.asked = None;
+        asker.got = None;
+        self.feed(now, Event::Reopen(child))
+    }
+
     /// `child`'s answer, handed to `with` once; `None`: none has come.
     pub fn answer<R>(&mut self, child: Child, with: impl FnOnce(Reply<'_, E>) -> R) -> Result<Option<R>, RelayError> {
         let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
@@ -509,6 +531,8 @@ pub(crate) enum Plant {
     PublishExited,
     /// Each keyed ask gets a key of its own, so one key is made once per asker.
     MakeTwice,
+    /// Reopening an exited child slot is a no-op (reproduces the D194 `ExitedChild` crash on slot reuse).
+    NoReopen,
 }
 
 /// The marker blaze-sim's `Plant` extends (blaze_own `planted`): the relay simulation's

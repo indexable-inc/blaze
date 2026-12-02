@@ -93,6 +93,15 @@ pub fn want_of<'n, S: super::source::NamesSource<'n>>(names: S, keys: &Keys, q: 
         | Question::FieldDefaults(k)
         | Question::MemberVisible(k, _)
         | Question::MemberUnstable(k, _) => want_of_key(names, keys, k),
+        Question::AdtHeader(k) => {
+            if let Some(lib) = keys.library_in(names, k)
+                && matches!(names.detail_of(lib), Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union))
+            {
+                Ok(Want::Head(lib))
+            } else {
+                want_of_key(names, keys, k)
+            }
+        }
         _ => Err(FillError::NotAHead(q)),
     }
 }

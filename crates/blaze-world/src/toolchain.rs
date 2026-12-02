@@ -57,6 +57,11 @@ fn std_script_cfg<'w>(triple: &'w str) -> Result<&'static [&'static str], WorldE
     STD_SCRIPT_CFG.iter().find(|(t, _)| *t == triple).map(|(_, atoms)| *atoms).ok_or(WorldError::NoStdScriptCfg { triple })
 }
 
+#[cfg(test)]
+pub(crate) fn std_script_cfg_for_test(triple: &str) -> Option<&'static [&'static str]> {
+    STD_SCRIPT_CFG.iter().find(|(t, _)| *t == triple).map(|(_, atoms)| *atoms)
+}
+
 /// Which toolchain crates the PROGRAM's own units need beyond core and alloc
 /// ([`crate::needs`]): Rust's std for a unit given it, bstd for a blaze-edition one,
 /// `proc_macro` for a proc macro. A toolchain crate's own need is its row's edges
@@ -110,21 +115,39 @@ fn edition_of(written: &str) -> Option<Edition> {
     })
 }
 
+/// Optional `std` features and dependencies exclusively enabling DWARF/Mach-O/ELF backtrace
+/// symbolization (`library/std/Cargo.toml` `backtrace = [...]`). Host proc-macro `.dylib`s and
+/// `build.rs` executables carry zero DWARF debug info, so omitting these selects Rust `std`'s
+/// built-in `backtrace_rs::symbolize::noop` without changing `std`'s public API while keeping
+/// `core`/`alloc`/`libc`/etc. crate keys identical to normal `Stage::Names`.
+const STD_BACKTRACE_FEATURES: &[&str] = &["backtrace", "addr2line", "object", "miniz_oxide"];
+const STD_BACKTRACE_DEPS: &[&str] = &["addr2line", "object", "miniz_oxide"];
+
 impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
     /// Opens toolchain `id`'s manifest on `shelf` and reads the pack of every unit `needs`
     /// reaches for `triple`.
     pub fn open<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, true, alloc)
+        Self::open_inner(shelf, id, triple, needs, true, true, alloc)
+    }
+
+    /// Opens toolchain `id`'s manifest on `shelf` with `std`'s optional `backtrace` DWARF
+    /// symbolizer feature and its optional dependencies (`addr2line`, `object`, `miniz_oxide`,
+    /// `gimli`, `adler2`) omitted. Intended for host-native proc-macro `.dylib`s and `build.rs`
+    /// executables that emit zero DWARF info; `core`/`alloc`/etc. keep the exact same
+    /// [`CrateItemKey`]s as [`Toolchain::open`] while `std` (and crates depending on it) receive
+    /// distinct content-addressed keys (Rule 21).
+    pub fn open_without_std_backtrace<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
+        Self::open_inner(shelf, id, triple, needs, true, false, alloc)
     }
 
     /// Opens toolchain `id`'s manifest on `shelf` and computes every kept toolchain crate's
     /// metadata and key identically to [`Toolchain::open`], without reading or hashing any
     /// toolchain pack from the shelf. Packs are opened on demand through `SyncLazyTrees`.
     pub fn open_manifest_only<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, false, alloc)
+        Self::open_inner(shelf, id, triple, needs, false, true, alloc)
     }
 
-    fn open_inner<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
+    fn open_inner<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, std_backtrace: bool, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
         let bump = alloc;
         let alloc = bump.alloc();
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(WorldError::Toolchain)?;
@@ -162,7 +185,13 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             keep_unit[u] = true;
             if all[u].kind != UnitKind::ProcMacro {
-                todo.extend(all[u].deps().map(|(_, d)| d as usize));
+                let drop_bt_deps = !std_backtrace && u == sys.std.0 as usize;
+                todo.extend(
+                    all[u]
+                        .deps()
+                        .filter(|(dep_name, _)| !drop_bt_deps || !STD_BACKTRACE_DEPS.contains(dep_name))
+                        .map(|(_, d)| d as usize),
+                );
             }
         }
         let mut at: AVec<'w, usize> = AVec::with_capacity_in(all.len(), alloc);
@@ -209,8 +238,13 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             } else {
                 join(&join(&base, krate.dir, alloc), row.root, alloc)
             };
+            let strip_bt = !std_backtrace && krate.role == Role::Std;
             let mut features: BVec<'w, &'w str> = BVec::new_in(bump);
-            features.extend(row.features().map(|f| &*bump.alloc_str(f)));
+            features.extend(
+                row.features()
+                    .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
+                    .map(|f| &*bump.alloc_str(f)),
+            );
             let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(cfg_target.len() + features.len() + 1, bump);
             cfg.extend_from_slice(&cfg_target);
             cfg.extend_from_slice(PROFILE);
@@ -226,7 +260,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             cfg.extend(script.iter().map(|atom| (*atom, None)));
             let mut key_bytes: AVec<'w, u8> = AVec::new_in(alloc);
             key_bytes.extend_from_slice(&krate.pack);
-            for f in row.features() {
+            for f in row.features().filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f)) {
                 key_bytes.extend_from_slice(f.as_bytes());
                 key_bytes.push(0);
             }
@@ -237,7 +271,11 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             let mut deps: BVec<'w, (&'w str, usize)> = BVec::new_in(bump);
             if !proc_macro {
-                deps.extend(row.deps().map(|(n, d)| (&*bump.alloc_str(n), d as usize)));
+                deps.extend(
+                    row.deps()
+                        .filter(|(n, _)| !strip_bt || !STD_BACKTRACE_DEPS.contains(n))
+                        .map(|(n, d)| (&*bump.alloc_str(n), d as usize)),
+                );
             }
             raw_deps.push(deps);
             at[u] = index;

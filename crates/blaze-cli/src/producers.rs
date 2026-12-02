@@ -82,6 +82,21 @@ mod tests {
         "crates/blaze-cli/src/front_load.rs",
         "crates/blaze-cli/src/sweep.rs",
     ];
+    const FILE_ITEMS_DOMAIN: &str = "blaze-cli file-items cfg 1";
+    const FILE_ITEMS_ROOTS: [&str; 4] = ["blaze-file-items", "blaze-drive", "blaze-lex", "blaze-lint"];
+    const FILE_ITEMS_CLI_FILES: [&str; 11] = [
+        "crates/blaze-cli/src/body_types.rs",
+        "crates/blaze-cli/src/data_include.rs",
+        "crates/blaze-cli/src/engine_bodies.rs",
+        "crates/blaze-cli/src/engine_check.rs",
+        "crates/blaze-cli/src/engine_heads.rs",
+        "crates/blaze-cli/src/engine_tasks.rs",
+        "crates/blaze-cli/src/front_load.rs",
+        "crates/blaze-cli/src/lints.rs",
+        "crates/blaze-cli/src/signature.rs",
+        "crates/blaze-cli/src/sweep.rs",
+        "crates/blaze-cli/src/work.rs",
+    ];
 
     fn drive_walk_with_override(
         workspace_root: &Path,
@@ -123,7 +138,10 @@ mod tests {
             for entry in dir {
                 let entry = entry.expect("dir entry");
                 let Ok(name) = entry.file_name().into_string() else { continue };
-                let is_dir = std::fs::metadata(entry.path()).expect("metadata").is_dir();
+                let is_dir = entry
+                    .file_type()
+                    .unwrap_or_else(|e| panic!("file_type {}: {e}", entry.path().display()))
+                    .is_dir();
                 names.push((name, is_dir));
             }
             let entries: Vec<Entry<'_>> =
@@ -232,9 +250,17 @@ mod tests {
         assert_ne!(c1.get::<Whole>(), c2.get::<Whole>());
     }
 
+    fn workspace_root() -> std::path::PathBuf {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        manifest
+            .parent()
+            .and_then(Path::parent)
+            .map_or_else(|| manifest.join("../.."), Path::to_path_buf)
+    }
+
     #[test]
     fn code_builder_changes_on_codegen_edit_and_ignores_export_and_cli_edits() {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workspace_root = workspace_root();
         for (row, domain, expected) in [
             (Row::Expander, EXPANDER_DOMAIN, EXPANDER_SOURCE),
             (Row::Lowering, LOWERING_DOMAIN, LOWERING_SOURCE),
@@ -313,7 +339,7 @@ mod tests {
             "PACK_FILE_ITEMS_SOURCE must be a dedicated producer distinct from CODE_BUILDER_SOURCE"
         );
 
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workspace_root = workspace_root();
         let live = walk_workspace_pack_file_items(&workspace_root, None);
         assert_eq!(
             live, PACK_FILE_ITEMS_SOURCE,
@@ -437,6 +463,63 @@ mod tests {
             assert!(
                 !text.contains("blaze_export"),
                 "{rel} references `blaze_export` while `blaze-export` is excluded from `code-builder` (Rule 21)"
+            );
+        }
+    }
+
+    fn walk_workspace_file_items(
+        workspace_root: &Path,
+        override_file: Option<(&str, &[u8])>,
+    ) -> [u8; 32] {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut walk = Walk::for_crates(&FILE_ITEMS_ROOTS, alloc).expect("for_crates file-items");
+        drive_walk_with_override(workspace_root, &mut walk, override_file);
+        let finished = walk.finish_crates("file-items").expect("finish_crates");
+        let closure_digest = match finished.digest {
+            Digest::Source(bytes) => bytes,
+            Digest::Refused(why) => panic!("file-items closure refused: {why}"),
+        };
+        let mut hasher = Hasher::new(FILE_ITEMS_DOMAIN);
+        hasher.part(&closure_digest);
+        for rel in FILE_ITEMS_CLI_FILES {
+            let bytes = match override_file {
+                Some((ov_path, ov_bytes)) if ov_path == rel => ov_bytes.to_vec(),
+                _ => std::fs::read(workspace_root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}")),
+            };
+            hasher.part(rel.as_bytes()).part(&bytes);
+        }
+        hasher
+            .part(std::env::consts::ARCH.as_bytes())
+            .part(std::env::consts::OS.as_bytes())
+            .part(CODE_BUILDER_TARGET_ENV.as_bytes())
+            .part(&[u8::from(cfg!(debug_assertions))]);
+        hasher.finish().0
+    }
+
+    /// Rule 21 proof for `FILE_ITEMS_SOURCE`: every crate and `blaze-cli` module that shapes a
+    /// `Kind::FileItems` CAS record (`blaze-lint`, `lints.rs`, `engine_check.rs`, `engine_heads.rs`,
+    /// `engine_tasks.rs`, `body_types.rs`, `work.rs`) invalidates `FILE_ITEMS_SOURCE`.
+    #[test]
+    fn file_items_producer_covers_lints_and_outline_pipeline() {
+        let workspace_root = workspace_root();
+        let live = walk_workspace_file_items(&workspace_root, None);
+        assert_eq!(live, FILE_ITEMS_SOURCE, "build.rs FILE_ITEMS_SOURCE must match deterministic workspace walk");
+        for rel in [
+            "crates/blaze-lint/src/engine.rs",
+            "crates/blaze-cli/src/lints.rs",
+            "crates/blaze-cli/src/engine_check.rs",
+            "crates/blaze-cli/src/engine_heads.rs",
+            "crates/blaze-cli/src/engine_tasks.rs",
+            "crates/blaze-cli/src/body_types.rs",
+            "crates/blaze-cli/src/work.rs",
+        ] {
+            let edited = walk_workspace_file_items(
+                &workspace_root,
+                Some((rel, b"// simulated file-items path edit\n")),
+            );
+            assert_ne!(
+                edited, FILE_ITEMS_SOURCE,
+                "editing {rel} MUST invalidate FILE_ITEMS_SOURCE (Rule 21)"
             );
         }
     }

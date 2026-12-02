@@ -37,29 +37,42 @@ use blaze_run::zygote::{self, PoolError};
 /// A test's bound when `--deadline` is not given (test.md, "One process per test": 60 s).
 pub(crate) const DEFAULT_DEADLINE: Nanos = Nanos(60_000_000_000);
 
-/// Target-level filter for `blaze test` before `--` (`--lib`, `--test <name>`, `--bin <name>`).
-/// Empty (`!lib && tests.is_empty() && bins.is_empty()`) selects every test target of the chosen
-/// package(s); non-empty selects ONLY the union of the named target(s) so unchecked sibling
-/// targets in the same package are never checked, walked, or built.
+/// Target-level filter for `blaze test` before `--` (`--lib`, `--doc`, `--test <name>`, `--bin <name>`).
+/// Empty (`!lib && !doc && tests.is_empty() && bins.is_empty()`) selects every test target and
+/// library doctest of the chosen package(s); non-empty selects ONLY the union of the named
+/// target(s) so unchecked sibling targets in the same package are never checked, walked, or built.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct TestTargetFilter<'w> {
     pub lib: bool,
+    pub doc: bool,
     pub tests: &'w [&'w str],
     pub bins: &'w [&'w str],
 }
 
 impl<'w> TestTargetFilter<'w> {
-    pub(crate) const ALL: TestTargetFilter<'static> = TestTargetFilter { lib: false, tests: &[], bins: &[] };
+    pub(crate) const ALL: TestTargetFilter<'static> = TestTargetFilter { lib: false, doc: false, tests: &[], bins: &[] };
 
     pub(crate) const fn is_empty(self) -> bool {
-        !self.lib && self.tests.is_empty() && self.bins.is_empty()
+        !self.lib && !self.doc && self.tests.is_empty() && self.bins.is_empty()
+    }
+
+    /// Whether doctests for selected library crates should run: true by default (when no explicit
+    /// target flag narrows the run) or whenever `--doc` is passed. Explicitly passing `--lib`,
+    /// `--test <name>`, or `--bin <name>` without `--doc` excludes doctests.
+    pub(crate) const fn include_doctests(self) -> bool {
+        self.is_empty() || self.doc
+    }
+
+    /// Whether ONLY doctests were requested (`--doc` without `--lib`, `--test`, or `--bin`).
+    pub(crate) const fn doc_only(self) -> bool {
+        self.doc && !self.lib && self.tests.is_empty() && self.bins.is_empty()
     }
 
     /// Single `--bin <name>` tag preserved for `CheckScope::Test::bin` when only one binary target
-    /// is asked (no `--lib`, no `--test`, one `--bin`); `None` otherwise (where `bin_roots` carries
-    /// the exact sorted target root paths).
+    /// is asked (no `--lib`, no `--doc`, no `--test`, one `--bin`); `None` otherwise (where
+    /// `bin_roots` carries the exact sorted target root paths).
     pub(crate) const fn single_bin(self) -> Option<&'w str> {
-        if !self.lib && self.tests.is_empty() && self.bins.len() == 1 {
+        if !self.lib && !self.doc && self.tests.is_empty() && self.bins.len() == 1 {
             Some(self.bins[0])
         } else {
             None
@@ -73,7 +86,7 @@ impl<'w> TestTargetFilter<'w> {
             return true;
         }
         match kind {
-            "lib" => self.lib,
+            "lib" => self.lib || self.doc,
             "test" => self.tests.contains(&name),
             "bin" => self.bins.contains(&name),
             _ => false,
@@ -497,10 +510,13 @@ mod tests {
 
         let filter = TestTargetFilter {
             lib: parsed.test_lib,
+            doc: parsed.test_doc,
             tests: parsed.test_targets.as_slice(),
             bins: parsed.test_bins.as_slice(),
         };
         assert!(!filter.is_empty());
+        assert!(!filter.include_doctests());
+        assert!(!filter.doc_only());
         assert_eq!(filter.single_bin(), None);
         assert!(filter.matches_target("lib", ""));
         assert!(filter.matches_target("test", "it_a"));
@@ -510,18 +526,30 @@ mod tests {
         assert!(!filter.matches_target("bin", "other"));
         assert!(!filter.matches_target("example", "ex"));
 
-        let only_lib = TestTargetFilter { lib: true, tests: &[], bins: &[] };
+        let only_lib = TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] };
         assert!(only_lib.matches_target("lib", ""));
         assert!(!only_lib.matches_target("test", "it_a"));
         assert!(!only_lib.matches_target("bin", "tool"));
+        assert!(!only_lib.include_doctests());
+        assert!(!only_lib.doc_only());
         assert_eq!(only_lib.single_bin(), None);
 
-        let only_bin = TestTargetFilter { lib: false, tests: &[], bins: &["tool"] };
+        let only_doc = TestTargetFilter { lib: false, doc: true, tests: &[], bins: &[] };
+        assert!(only_doc.matches_target("lib", ""));
+        assert!(!only_doc.matches_target("test", "it_a"));
+        assert!(!only_doc.matches_target("bin", "tool"));
+        assert!(only_doc.include_doctests());
+        assert!(only_doc.doc_only());
+
+        let only_bin = TestTargetFilter { lib: false, doc: false, tests: &[], bins: &["tool"] };
         assert_eq!(only_bin.single_bin(), Some("tool"));
         assert!(only_bin.matches_target("bin", "tool"));
         assert!(!only_bin.matches_target("lib", ""));
+        assert!(!only_bin.include_doctests());
 
         assert!(TestTargetFilter::ALL.is_empty());
+        assert!(TestTargetFilter::ALL.include_doctests());
+        assert!(!TestTargetFilter::ALL.doc_only());
         assert!(TestTargetFilter::ALL.matches_target("lib", ""));
         assert!(TestTargetFilter::ALL.matches_target("test", "anything"));
         assert!(TestTargetFilter::ALL.matches_target("example", "ex"));

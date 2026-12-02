@@ -385,6 +385,138 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         s.fns.keys().chain(s.adts.keys()).chain(s.impls.keys()).chain(s.trait_defs.keys()).chain(s.ctors.keys()).for_each(|k| f(k.0));
     }
 
+    /// Each library item directly referenced by the own-crate items in `own` (their supertraits,
+    /// type aliases, ADT fields, impl headers, and fn/member signatures), plus any sysroot type
+    /// or trait alias expanded while building those heads. Unlike [`Self::each_held_head`], this
+    /// excludes compiler-synthesized lang-item supertraits (e.g. `MetaSized`/`PointeeSized`
+    /// implied by `Sized`) unless an item in `own` names them directly.
+    pub fn each_own_referenced_lib_item(
+        &self,
+        own: &[LibKey],
+        alloc: Alloc<'_>,
+        f: &mut dyn FnMut(LibKey),
+    ) {
+        use blaze_typeck::{ItemKey as Ck, PNode, PTy};
+
+        let s = &self.store;
+        let view = s.tys.view();
+        let mut work: AVec<'_, PTy> = AVec::new_in(alloc);
+        let emit_ck = |ck: Ck, out: &mut dyn FnMut(LibKey)| {
+            if let Some(super::keys::Origin::Item(lib)) = self.front.keys.origin(ck) {
+                out(*lib);
+            }
+        };
+        let push_list = |list: blaze_typeck::List, work: &mut AVec<'_, PTy>| {
+            if let Ok(items) = view.list(list) {
+                for &t in items {
+                    work.push(t);
+                }
+            }
+        };
+        let push_fn = |ck: Ck, work: &mut AVec<'_, PTy>| {
+            if let Some(sig) = s.fns.get(&ck) {
+                for &t in sig.inputs.iter() {
+                    work.push(t);
+                }
+                work.push(sig.output);
+            }
+        };
+
+        for &lib in own {
+            let ck = checker_of(lib);
+            if let Some(supers) = s.maps.supers.get(&lib) {
+                for &(sup_lib, args) in supers.iter() {
+                    f(sup_lib);
+                    push_list(args, &mut work);
+                }
+            }
+            if let Some(Some((_, ty))) = s.maps.aliases.get(&lib).copied() {
+                work.push(ty);
+            }
+            if let Some(adt) = s.adts.get(&ck) {
+                for field in adt.fields.iter() {
+                    work.push(field.ty);
+                }
+            }
+            if let Some(imp) = s.impls.get(&ck) {
+                if let Some(tr) = imp.trait_ {
+                    emit_ck(tr, f);
+                }
+                work.push(imp.self_ty);
+                push_list(imp.trait_args.list(), &mut work);
+                for &(_, mk) in imp.fns.iter() {
+                    push_fn(mk, &mut work);
+                }
+            }
+            if let Some(tr) = s.maps.traits.get(&lib) {
+                for &(_, mk) in tr.fns.iter() {
+                    push_fn(mk, &mut work);
+                }
+            }
+            push_fn(ck, &mut work);
+        }
+
+        // Include any expanded type/trait aliases (aliases expand away into their target `PTy`).
+        for &alias_lib in s.maps.aliases.keys().chain(s.maps.trait_aliases.keys()) {
+            f(alias_lib);
+        }
+
+        // Bounded iterative walk over collected `PTy` nodes (Rule 18).
+        let mut steps = 0usize;
+        while let Some(ty) = work.pop() {
+            steps += 1;
+            if steps > 4096 {
+                break;
+            }
+            let Ok(node) = view.node(ty) else { continue };
+            match node {
+                PNode::Adt(ck, args)
+                | PNode::FnDef(ck, args)
+                | PNode::Opaque(ck, args)
+                | PNode::ExTrait(ck, args)
+                | PNode::Alias { trait_: ck, args, .. } => {
+                    emit_ck(ck, f);
+                    push_list(args, &mut work);
+                }
+                PNode::ExProj { trait_: ck, args, term, .. } => {
+                    emit_ck(ck, f);
+                    push_list(args, &mut work);
+                    work.push(term);
+                }
+                PNode::ExAuto(ck) | PNode::Foreign(ck) => emit_ck(ck, f),
+                PNode::Tuple(l)
+                | PNode::Record(_, l)
+                | PNode::Union(l)
+                | PNode::FnPtr(l, _)
+                | PNode::Dynamic(l)
+                | PNode::Closure { args: l, .. }
+                | PNode::Coroutine { args: l, .. } => push_list(l, &mut work),
+                PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                    work.push(t);
+                }
+                PNode::Array(a, b) | PNode::Future(_, a, b) => {
+                    work.push(a);
+                    work.push(b);
+                }
+                PNode::Pat(t, l) => {
+                    work.push(t);
+                    push_list(l, &mut work);
+                }
+                PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Param(_)
+                | PNode::Infer
+                | PNode::Error
+                | PNode::ConstParam(_) => {}
+            }
+        }
+    }
+
     /// Why the store's last seed failed, taken.
     pub fn take_seed_error(&mut self) -> Option<super::tables::seeds::SeedError> {
         self.store.seed_error.take()

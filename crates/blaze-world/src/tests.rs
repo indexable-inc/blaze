@@ -375,6 +375,115 @@ fn std_carries_its_build_script_cfg() {
     assert!(std.cfg.contains(&("backtrace_in_libstd", None)), "std's cfg: {:?}", std.cfg);
     let core = &tc.crates()[tc.core().unwrap_or_else(|| panic!("no core"))];
     assert!(!core.cfg.contains(&("backtrace_in_libstd", None)), "core's cfg: {:?}", core.cfg);
+    // All three supported native host targets carry `backtrace_in_libstd` for std.
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        assert_eq!(crate::toolchain::std_script_cfg_for_test(triple), Some(&["backtrace_in_libstd"][..]), "missing STD_SCRIPT_CFG row for {triple}");
+    }
+}
+
+#[test]
+fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
+    use blaze_toolchain::ImplicitSysroot;
+    use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let library = pack(
+        &[
+            ("core/src/lib.rs", crate::fixture::CORE),
+            ("alloc/src/lib.rs", "#![no_std]\npub mod vec {}"),
+            ("std/src/lib.rs", crate::fixture::STD),
+            ("proc_macro/src/lib.rs", "#![no_std]\npub struct TokenStream;"),
+            ("bstd/src/lib.rs", "#![no_std]\npub mod prelude { pub mod blaze_2026_11 {} }"),
+            ("addr2line/src/lib.rs", "#![no_std]"),
+            ("gimli/src/lib.rs", "#![no_std]"),
+            ("object/src/lib.rs", "#![no_std]"),
+            ("miniz_oxide/src/lib.rs", "#![no_std]"),
+            ("rustc_demangle/src/lib.rs", "#![no_std]"),
+        ],
+        alloc,
+    );
+    let digest = blaze_toolchain::shelf::pack_digest(&library).expect("pack footer");
+    let row = |name: &'static str, dir: &'static str, role: Role| CrateIn {
+        name,
+        version: "1.0.0",
+        edition: "2024",
+        lib: name,
+        root: "src/lib.rs",
+        dir,
+        role,
+        pack_kind: 3,
+        pack_len: library.len() as u64,
+        pack: digest,
+    };
+    let crates = [
+        row("core", "core", Role::Core),
+        row("alloc", "alloc", Role::Alloc),
+        row("std", "std", Role::Std),
+        row("proc_macro", "proc_macro", Role::ProcMacro),
+        row("bstd", "bstd", Role::Bstd),
+        row("addr2line", "addr2line", Role::Library),
+        row("gimli", "gimli", Role::Library),
+        row("object", "object", Role::Library),
+        row("miniz_oxide", "miniz_oxide", Role::Library),
+        row("rustc_demangle", "rustc_demangle", Role::Library),
+    ];
+    let units = [
+        UnitIn { krate: 0, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot: ImplicitSysroot::None },
+        UnitIn { krate: 1, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0)], sysroot: ImplicitSysroot::Core },
+        UnitIn {
+            krate: 2,
+            kind: blaze_toolchain::UnitKind::Lib,
+            for_host: false,
+            root: "src/lib.rs",
+            features: &["backtrace", "addr2line", "object", "miniz_oxide", "panic-unwind"],
+            deps: &[("alloc", 1), ("core", 0), ("addr2line", 5), ("object", 7), ("miniz_oxide", 8), ("rustc_demangle", 9)],
+            sysroot: ImplicitSysroot::Core,
+        },
+        UnitIn { krate: 3, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0), ("std", 2)], sysroot: ImplicitSysroot::Core },
+        UnitIn { krate: 4, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("alloc", 1), ("core", 0)], sysroot: ImplicitSysroot::Core },
+        UnitIn { krate: 5, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0), ("gimli", 6)], sysroot: ImplicitSysroot::Core },
+        UnitIn { krate: 6, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0)], sysroot: ImplicitSysroot::Core },
+        UnitIn { krate: 7, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0)], sysroot: ImplicitSysroot::Core },
+        UnitIn { krate: 8, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0)], sysroot: ImplicitSysroot::Core },
+        UnitIn { krate: 9, kind: blaze_toolchain::UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[("core", 0)], sysroot: ImplicitSysroot::Core },
+    ];
+    let target = TargetIn { triple: TRIPLE, cfg: &[("target_os", Some("macos")), ("unix", None)], units: &units };
+    let manifest = record::write(&crates, &[target], alloc).expect("manifest").to_vec();
+    let id = blaze_toolchain::ToolchainView::id_of_bytes(&manifest);
+    let mut files = StdMap::new();
+    files.insert(blaze_toolchain::Hex::of(&id.0).as_str().to_string(), manifest);
+    files.insert(blaze_toolchain::Hex::of(&digest).as_str().to_string(), library);
+
+    let needs = crate::Needs { std: true, bstd: false, proc_macro: true, test: false };
+    let full = Toolchain::open(&mut Memory(files.clone()), id, TRIPLE, needs, b()).expect("open full");
+    let lean = Toolchain::open_without_std_backtrace(&mut Memory(files), id, TRIPLE, needs, b()).expect("open lean");
+
+    let full_names: StdVec<&str> = full.crates().iter().map(|c| c.name).collect();
+    let lean_names: StdVec<&str> = lean.crates().iter().map(|c| c.name).collect();
+    assert!(full_names.contains(&"gimli") && full_names.contains(&"addr2line") && full_names.contains(&"object"));
+    assert!(!lean_names.contains(&"gimli"), "lean std must omit gimli: {lean_names:?}");
+    assert!(!lean_names.contains(&"addr2line"), "lean std must omit addr2line: {lean_names:?}");
+    assert!(!lean_names.contains(&"object"), "lean std must omit object: {lean_names:?}");
+    assert!(!lean_names.contains(&"miniz_oxide"), "lean std must omit miniz_oxide: {lean_names:?}");
+    assert!(lean_names.contains(&"rustc_demangle"), "non-optional rustc_demangle stays: {lean_names:?}");
+
+    let full_std = &full.crates()[full.std().expect("full std")];
+    let lean_std = &lean.crates()[lean.std().expect("lean std")];
+    assert!(lean_std.cfg.contains(&("backtrace_in_libstd", None)), "backtrace_in_libstd must stay set so symbolize selects mod noop");
+    assert!(lean_std.features.contains(&"panic-unwind"), "panic-unwind must stay enabled");
+    assert!(!lean_std.features.contains(&"backtrace"), "backtrace feature must be stripped");
+    assert!(!lean_std.cfg.contains(&("feature", Some("backtrace"))));
+    assert_ne!(full_std.key, lean_std.key, "lean std must get a distinct CrateItemKey (Rule 21)");
+    assert_eq!(
+        full.crates()[full.core().expect("full core")].key,
+        lean.crates()[lean.core().expect("lean core")].key,
+        "core key must remain identical for Stage::Names sharing"
+    );
+    assert_eq!(
+        full.crates()[full.alloc().expect("full alloc")].key,
+        lean.crates()[lean.alloc().expect("lean alloc")].key,
+        "alloc key must remain identical for Stage::Names sharing"
+    );
 }
 
 /// D115 (B): a script's outputs are a READ of the crate's task (its `Script` record and out in

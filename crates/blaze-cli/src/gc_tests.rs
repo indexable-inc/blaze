@@ -1128,6 +1128,11 @@ mod runs_dst {
     /// Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
     #[test]
     fn a_gc_never_removes_a_live_or_unread_run_entry() {
+        blaze_sim::check(Config::cases(96), |tape| life(tape, RunsPlant::None));
+    }
+
+    #[test]
+    fn the_oracle_catches_runs_plant_bugs() {
         blaze_sim::controls(Config::cases(96), life);
     }
 }

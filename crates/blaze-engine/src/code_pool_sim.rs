@@ -639,3 +639,54 @@ fn multi_suite_demands_route_by_suite_affinity_with_bounded_skip() {
     step(&mut single, Event::Free(Worker(0)), &mut out);
     assert_eq!(build(&out), Some((Worker(0), waiting_s1)), "head Suite 1 must run once MAX_AFFINITY_SKIPS is reached");
 }
+
+#[test]
+fn reopen_exited_child_resets_slots_and_rejects_live_reopen() {
+    let deadline = Time(100);
+    let mut pool = CodePool::new(Options {
+        alloc: alloc(),
+        hash_seed: 29,
+        children: 1,
+        workers: 1,
+        frontier: 0,
+        demands: 16,
+        deadline,
+    })
+    .unwrap();
+    let mut out = SVec::new_in(alloc());
+    pool.step(Time(1), Event::Free(Worker(0)), &mut out).unwrap();
+
+    // Reopening a live child must fail loudly.
+    out.clear();
+    assert_eq!(pool.step(Time(2), Event::Reopen(Child(0)), &mut out), Err(Error::ChildAlreadyLive(Child(0))));
+
+    // Incarnation 1 asks k0 (Slot(0)), k1 (Slot(1)), then exits.
+    let (k0, k1) = (key(1), key(2));
+    for (t, k) in [(3u64, k0), (4u64, k1)] {
+        out.clear();
+        pool.step(Time(t), Event::Demand { child: Child(0), thread: Thread(0), key: k, affinity: Affinity(0) }, &mut out).unwrap();
+        out.clear();
+        pool.step(Time(t), Event::Looked { key: k, result: Ok(Some(Record { identity: k.0, direct: &[] })) }, &mut out).unwrap();
+    }
+    out.clear();
+    pool.step(Time(5), Event::Exited(Child(0)), &mut out).unwrap();
+    assert_eq!(pool.next_wait(), None);
+
+    // Double exit without reopen still fails loudly.
+    out.clear();
+    assert_eq!(pool.step(Time(6), Event::Exited(Child(0)), &mut out), Err(Error::ExitedChild(Child(0))));
+
+    // Reopen Child(0): incarnation 2 asks k1 FIRST and must receive fresh Slot(0), not stale Slot(1).
+    out.clear();
+    pool.step(Time(7), Event::Reopen(Child(0)), &mut out).unwrap();
+    out.clear();
+    pool.step(Time(8), Event::Demand { child: Child(0), thread: Thread(0), key: k1, affinity: Affinity(0) }, &mut out).unwrap();
+    let published_slot = out.iter().find_map(|a| match *a {
+        Action::Publish { demand, .. } => Some(demand.slot),
+        _ => None,
+    });
+    assert_eq!(published_slot, Some(Slot(0)), "reopened child must start with fresh Slot(0) ordinals");
+    out.clear();
+    pool.step(Time(9), Event::Exited(Child(0)), &mut out).unwrap();
+    assert_eq!(pool.next_wait(), None);
+}

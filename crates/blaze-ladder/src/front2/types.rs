@@ -1227,7 +1227,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
         let scratch = blaze_own::Erased::new(frame);
         let mut qpath_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
-        let with_values = match super::const_qpath::substitute_mapped(self.heads, &resolve_ty, text, scratch.handle(), qpath_edits.as_mut()) {
+        let with_values = match super::const_qpath::substitute_mapped(self.heads, &resolve_ty, None, text, scratch.handle(), qpath_edits.as_mut()) {
             Ok(done) => done,
             Err(super::const_qpath::Stop::Need(need)) => return Err(Why::NeedConst(need, r)),
             Err(super::const_qpath::Stop::Failed { start, end, why }) => {
@@ -1359,13 +1359,17 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // very length; the expression goes on with each leaf's value in its place.
         let inherent_resolve = |abs: bool, segs: &[&str]| self.resolver.path(env.module, abs, segs, Ns::Type);
         let self_adt = super::const_inherent::ground_self_adt(tys.view(), env);
+        let impl_trait = match env.self_ {
+            SelfTy::Ty(_, Some((tr, _))) => Some(tr),
+            _ => None,
+        };
         let orig_text = text;
         let orig_owner = self.head_owner_of(orig_text);
         let active_marks = self.marks_for_slice(orig_text);
         let need_edits = orig_owner.is_some() || active_marks.is_some();
         let mut inherent_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
         // The substituted text is kept in the allocator of the type table this call holds.
-        let substituted = match super::const_inherent::substitute_mapped(self.heads, &inherent_resolve, self_adt, text, tys.alloc(), inherent_edits.as_mut()) {
+        let substituted = match super::const_inherent::substitute_mapped(self.heads, &inherent_resolve, self_adt, env.module, impl_trait, text, tys.alloc(), inherent_edits.as_mut()) {
             Ok(done) => done,
             Err(super::const_inherent::Stop::Need(need)) => return Err(Why::NeedConst(need, r)),
             Err(super::const_inherent::Stop::Failed { start, end, need }) => {
@@ -1390,6 +1394,36 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         };
         if let Some(done) = &substituted {
             text = done.as_str();
+        }
+        // Also resolve qualified `<Self as Trait>::NAME` / `<T as Trait>::NAME` leaves before
+        // `ground_self` hands the expression to an anonymous constant (so `<Self as Port>::LEN`
+        // in a struct field is selected and evaluated directly without cycling on the struct).
+        let self_qself = super::const_qpath::ground_self(tys.view(), env);
+        let mut qpath_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
+        let qpath_substituted = match super::const_qpath::substitute_mapped(self.heads, &inherent_resolve, self_qself, text, tys.alloc(), qpath_edits.as_mut()) {
+            Ok(done) => done,
+            Err(super::const_qpath::Stop::Need(need)) => return Err(Why::NeedConst(need, r)),
+            Err(super::const_qpath::Stop::Failed { start, end, why }) => {
+                let leaf = text.get(start..end).unwrap_or(text);
+                return Err(Why::ConstPath(format!("{leaf}: {why}").into_boxed_str(), r));
+            }
+        };
+        if let Some(done) = &qpath_substituted {
+            text = done.as_str();
+            if let Some(alloc) = self.heads.mark_alloc() {
+                inherent_edits = match (inherent_edits, qpath_edits) {
+                    (Some(first_edits), Some(second_edits)) if !second_edits.is_empty() => {
+                        if first_edits.is_empty() {
+                            Some(second_edits)
+                        } else {
+                            let mut merged = blaze_own::AVec::with_capacity_in(first_edits.len() + second_edits.len(), alloc);
+                            super::anon::compose_edits(&first_edits, &second_edits, &mut merged).map(|()| merged)
+                        }
+                    }
+                    (None, Some(second_edits)) => Some(second_edits),
+                    (first_edits, _) => first_edits,
+                };
+            }
         }
         // A literal is one token, `-` before it for a signed one: `1usize << 0` is an
         // expression, never a literal with the suffix `usize << 0`.

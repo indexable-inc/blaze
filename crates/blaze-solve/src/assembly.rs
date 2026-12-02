@@ -665,6 +665,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         self.ask.adt(self.reads, d)
     }
 
+    pub fn adt_always_sized(&mut self, d: Def) -> Result<bool, Stop> {
+        self.ask.adt_always_sized(self.reads, d)
+    }
+
     pub fn fn_sig(&mut self, d: Def) -> Result<FnSigDef<'c>, Stop> {
         self.ask.fn_sig(self.reads, d)
     }

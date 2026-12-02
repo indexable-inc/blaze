@@ -140,7 +140,7 @@ impl Category {
 }
 
 /// One ranked, actionable optimization recommendation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Advice<A: Allocator> {
     pub severity: Severity,
     pub category: Category,
@@ -150,6 +150,19 @@ pub struct Advice<A: Allocator> {
     pub summary: String<A>,
     pub suggestion: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<Advice<B>> for Advice<A> {
+    fn eq(&self, other: &Advice<B>) -> bool {
+        self.severity == other.severity
+            && self.category == other.category
+            && self.subject == other.subject
+            && self.impact_pct == other.impact_pct
+            && self.summary == other.summary
+            && self.suggestion == other.suggestion
+    }
+}
+
+impl<A: Allocator> Eq for Advice<A> {}
 
 impl<A: Allocator> Advice<A> {
     /// Deep copy into `alloc`.
@@ -166,13 +179,24 @@ impl<A: Allocator> Advice<A> {
 }
 
 /// Portable summary of one span path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SpanSummary<A: Allocator> {
     pub path: String<A>,
     pub count: u64,
     pub wall_ns: u64,
     pub wall_most_ns: u64,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<SpanSummary<B>> for SpanSummary<A> {
+    fn eq(&self, other: &SpanSummary<B>) -> bool {
+        self.path == other.path
+            && self.count == other.count
+            && self.wall_ns == other.wall_ns
+            && self.wall_most_ns == other.wall_most_ns
+    }
+}
+
+impl<A: Allocator> Eq for SpanSummary<A> {}
 
 impl<A: Allocator> SpanSummary<A> {
     pub fn clone_in<B: Allocator>(&self, alloc: B) -> SpanSummary<B> {
@@ -186,7 +210,7 @@ impl<A: Allocator> SpanSummary<A> {
 }
 
 /// Portable summary of one wait site.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct WaitSummary<A: Allocator> {
     pub name: String<A>,
     pub count: u64,
@@ -195,6 +219,19 @@ pub struct WaitSummary<A: Allocator> {
     pub p99_ns: u64,
     pub max_ns: u64,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<WaitSummary<B>> for WaitSummary<A> {
+    fn eq(&self, other: &WaitSummary<B>) -> bool {
+        self.name == other.name
+            && self.count == other.count
+            && self.total_ns == other.total_ns
+            && self.p50_ns == other.p50_ns
+            && self.p99_ns == other.p99_ns
+            && self.max_ns == other.max_ns
+    }
+}
+
+impl<A: Allocator> Eq for WaitSummary<A> {}
 
 impl<A: Allocator> WaitSummary<A> {
     pub fn clone_in<B: Allocator>(&self, alloc: B) -> WaitSummary<B> {
@@ -210,7 +247,7 @@ impl<A: Allocator> WaitSummary<A> {
 }
 
 /// Portable summary of one I/O or OS effect kind.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct EffectSummary<A: Allocator> {
     pub kind: String<A>,
     pub is_sync: bool,
@@ -219,6 +256,19 @@ pub struct EffectSummary<A: Allocator> {
     pub total_ns: u64,
     pub max_ns: u64,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<EffectSummary<B>> for EffectSummary<A> {
+    fn eq(&self, other: &EffectSummary<B>) -> bool {
+        self.kind == other.kind
+            && self.is_sync == other.is_sync
+            && self.calls == other.calls
+            && self.bytes == other.bytes
+            && self.total_ns == other.total_ns
+            && self.max_ns == other.max_ns
+    }
+}
+
+impl<A: Allocator> Eq for EffectSummary<A> {}
 
 impl<A: Allocator> EffectSummary<A> {
     pub fn clone_in<B: Allocator>(&self, alloc: B) -> EffectSummary<B> {
@@ -234,12 +284,20 @@ impl<A: Allocator> EffectSummary<A> {
 }
 
 /// Portable summary of one allocation site.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SiteSummary<A: Allocator> {
     pub site: String<A>,
     pub allocs: u64,
     pub bytes: u64,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<SiteSummary<B>> for SiteSummary<A> {
+    fn eq(&self, other: &SiteSummary<B>) -> bool {
+        self.site == other.site && self.allocs == other.allocs && self.bytes == other.bytes
+    }
+}
+
+impl<A: Allocator> Eq for SiteSummary<A> {}
 
 impl<A: Allocator> SiteSummary<A> {
     pub fn clone_in<B: Allocator>(&self, alloc: B) -> SiteSummary<B> {
@@ -249,7 +307,7 @@ impl<A: Allocator> SiteSummary<A> {
 
 /// Portable profile summary shared across live reports, historical CBOR snapshots, and standalone
 /// custom-instrumented runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ProfileSummary<A: Allocator> {
     pub wall_ns: u64,
     pub cpu_ns: u64,
@@ -261,6 +319,22 @@ pub struct ProfileSummary<A: Allocator> {
     pub jit: Option<JitStats>,
     pub custom: CustomSnapshot<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<ProfileSummary<B>> for ProfileSummary<A> {
+    fn eq(&self, other: &ProfileSummary<B>) -> bool {
+        self.wall_ns == other.wall_ns
+            && self.cpu_ns == other.cpu_ns
+            && self.workers == other.workers
+            && self.top_spans.as_slice() == other.top_spans.as_slice()
+            && self.top_waits.as_slice() == other.top_waits.as_slice()
+            && self.effects.as_slice() == other.effects.as_slice()
+            && self.top_sites.as_slice() == other.top_sites.as_slice()
+            && self.jit == other.jit
+            && self.custom == other.custom
+    }
+}
+
+impl<A: Allocator> Eq for ProfileSummary<A> {}
 
 fn bracket_mid(b: Bracket) -> u64 {
     b.low + (b.high - b.low) / 2

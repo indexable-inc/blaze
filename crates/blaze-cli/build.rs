@@ -43,14 +43,19 @@ const PACK_FILE_ITEMS_CLI_FILES: [&str; 3] = [
     "crates/blaze-cli/src/front_load.rs",
     "crates/blaze-cli/src/sweep.rs",
 ];
-const FILE_ITEMS_ROOTS: [&str; 3] = ["blaze-file-items", "blaze-drive", "blaze-lex"];
-const FILE_ITEMS_CLI_FILES: [&str; 6] = [
+const FILE_ITEMS_ROOTS: [&str; 4] = ["blaze-file-items", "blaze-drive", "blaze-lex", "blaze-lint"];
+const FILE_ITEMS_CLI_FILES: [&str; 11] = [
+    "crates/blaze-cli/src/body_types.rs",
+    "crates/blaze-cli/src/data_include.rs",
     "crates/blaze-cli/src/engine_bodies.rs",
+    "crates/blaze-cli/src/engine_check.rs",
+    "crates/blaze-cli/src/engine_heads.rs",
+    "crates/blaze-cli/src/engine_tasks.rs",
     "crates/blaze-cli/src/front_load.rs",
+    "crates/blaze-cli/src/lints.rs",
+    "crates/blaze-cli/src/signature.rs",
     "crates/blaze-cli/src/sweep.rs",
     "crates/blaze-cli/src/work.rs",
-    "crates/blaze-cli/src/data_include.rs",
-    "crates/blaze-cli/src/signature.rs",
 ];
 const HEADS_CLI_FILES: [&str; 6] = [
     "crates/blaze-cli/src/engine_heads.rs",

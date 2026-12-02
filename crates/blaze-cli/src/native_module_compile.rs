@@ -119,16 +119,26 @@ impl NativeCodePartition {
 
 type SharedEntryBytes = OwnArc<[u8], SharedAlloc<'static>>;
 
+/// Binary magic and safety caps for persisted `<store>/native-code-v1/<key>.bin` pure
+/// host-toolchain code caches (Rule 18, Rule 21, Rule 51, Rule 74).
+const NATIVE_CODE_CACHE_MAGIC: [u8; 8] = *b"BZNCOD01";
+const NATIVE_CODE_CACHE_DOMAIN: &str = "blaze-cli native host code cache 1";
+const MAX_NATIVE_CODE_CACHE_ENTRIES: usize = 65_536;
+const MAX_NATIVE_CODE_CACHE_ENTRY_BYTES: usize = 16 << 20;
+const MAX_NATIVE_CODE_CACHE_FILE_BYTES: usize = 256 << 20;
+
 struct SharedNativeCodeInner {
     entries: Map<CodeKey, SharedEntryBytes, FixedState, SharedAlloc<'static>>,
     pointers: Map<CodeKey, CodeKey, FixedState, SharedAlloc<'static>>,
     verified: Set<(CodeKey, CodeKey), FixedState, SharedAlloc<'static>>,
+    loaded_from_disk: bool,
+    dirty: bool,
 }
 
 /// Thread-safe, wave-scoped cache of host-toolchain (`core`/`alloc`/`std`/`proc_macro`)
 /// compiled [`CodeRecord`] entries shared across all build scripts or proc macros in the same
-/// [`NativeCodePartition`] within a command wave (dropped when the wave ends; zero cross-command
-/// state, Rule 51).
+/// [`NativeCodePartition`] within a command wave, persisted as content-addressed verified records
+/// under `<store>/native-code-v1/` across commands (Rule 21, Rule 51, Rule 74).
 struct SharedNativeCodeCache {
     inner: BlazeLock<SharedNativeCodeInner>,
     shared: SharedAlloc<'static>,
@@ -143,6 +153,8 @@ impl SharedNativeCodeCache {
                     entries: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
                     pointers: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
                     verified: Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: None }),
+                    loaded_from_disk: false,
+                    dirty: false,
                 },
             ),
             shared,
@@ -175,14 +187,223 @@ impl SharedNativeCodeCache {
         }
         let stored = OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(bytes, self.shared);
         guard.entries.insert(key, stored);
+        guard.dirty = true;
         Ok(())
     }
 
     fn point(&self, key: CodeKey, content: CodeKey) {
         let mut guard = self.inner.lock();
-        guard.pointers.insert(key, content);
+        let prev = guard.pointers.insert(key, content);
+        if prev != Some(content) {
+            guard.dirty = true;
+        }
         guard.verified.insert((key, content));
     }
+
+    /// Loads verified persisted host-toolchain [`CodeRecord`] entries from `path` at most once
+    /// per wave. Returns `true` iff at least one verified pointer/entry was loaded from disk.
+    fn load_from_disk_once(&self, path: &Path) -> bool {
+        {
+            let mut guard = self.inner.lock();
+            if guard.loaded_from_disk {
+                return !guard.pointers.is_empty();
+            }
+            guard.loaded_from_disk = true;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Some((decoded_entries, decoded_pointers)) =
+            decode_native_code_cache(bytes.as_slice(), self.shared)
+        else {
+            return false;
+        };
+        if decoded_entries.is_empty() || decoded_pointers.is_empty() {
+            return false;
+        }
+        let mut guard = self.inner.lock();
+        for (key, payload) in decoded_entries {
+            if !guard.entries.contains_key(&key) {
+                guard.entries.insert(key, payload);
+            }
+        }
+        for (key, content) in decoded_pointers {
+            if guard.entries.contains_key(&content) {
+                guard.pointers.entry(key).or_insert(content);
+                guard.verified.insert((key, content));
+            }
+        }
+        !guard.pointers.is_empty()
+    }
+
+    /// Atomically persists this partition's pure host-toolchain [`CodeRecord`] cache to `path`
+    /// when new entries or pointers were recorded during this wave (Rule 51).
+    fn save_to_disk_if_dirty(&self, path: &Path) {
+        let (entries, pointers) = {
+            let mut guard = self.inner.lock();
+            if !guard.dirty || guard.entries.is_empty() || guard.pointers.is_empty() {
+                return;
+            }
+            if guard.entries.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
+                || guard.pointers.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
+            {
+                return;
+            }
+            let mut entries = std::vec::Vec::with_capacity(guard.entries.len());
+            for (&k, v) in guard.entries.iter() {
+                entries.push((k, OwnArc::clone(v)));
+            }
+            let mut pointers = std::vec::Vec::with_capacity(guard.pointers.len());
+            for (&k, &c) in guard.pointers.iter() {
+                pointers.push((k, c));
+            }
+            guard.dirty = false;
+            (entries, pointers)
+        };
+        let Some(blob) = encode_native_code_cache(&entries, &pointers) else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let seq = next_stage_seq();
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("native-code.bin");
+        let tmp = path.with_file_name(std::format!(
+            ".{file_name}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp, &blob).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn encode_native_code_cache(
+    entries: &[(CodeKey, SharedEntryBytes)],
+    pointers: &[(CodeKey, CodeKey)],
+) -> Option<std::vec::Vec<u8>> {
+    if entries.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
+        || pointers.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
+    {
+        return None;
+    }
+    let mut sorted_entries: std::vec::Vec<(CodeKey, &SharedEntryBytes)> =
+        entries.iter().map(|(k, v)| (*k, v)).collect();
+    sorted_entries.sort_unstable_by_key(|(k, _)| k.0.0);
+    let mut sorted_pointers: std::vec::Vec<(CodeKey, CodeKey)> = pointers.to_vec();
+    sorted_pointers.sort_unstable_by_key(|(k, _)| k.0.0);
+
+    let mut total = 16usize + 32;
+    for (_, payload) in &sorted_entries {
+        if payload.len() > MAX_NATIVE_CODE_CACHE_ENTRY_BYTES {
+            return None;
+        }
+        total = total.checked_add(36)?.checked_add(payload.len())?;
+    }
+    total = total.checked_add(sorted_pointers.len().checked_mul(64)?)?;
+    if total > MAX_NATIVE_CODE_CACHE_FILE_BYTES {
+        return None;
+    }
+
+    let mut out = std::vec::Vec::with_capacity(total);
+    out.extend_from_slice(&NATIVE_CODE_CACHE_MAGIC);
+    out.extend_from_slice(&u32::try_from(sorted_entries.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(sorted_pointers.len()).ok()?.to_le_bytes());
+    for (key, payload) in sorted_entries {
+        out.extend_from_slice(&key.0.0);
+        out.extend_from_slice(&u32::try_from(payload.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(payload.as_ref());
+    }
+    for (key, content) in sorted_pointers {
+        out.extend_from_slice(&key.0.0);
+        out.extend_from_slice(&content.0.0);
+    }
+    let digest = blaze_blake3::hash(&out);
+    out.extend_from_slice(&digest);
+    Some(out)
+}
+
+fn decode_native_code_cache(
+    bytes: &[u8],
+    shared: SharedAlloc<'static>,
+) -> Option<(std::vec::Vec<(CodeKey, SharedEntryBytes)>, std::vec::Vec<(CodeKey, CodeKey)>)> {
+    if bytes.len() < 16 + 32 || bytes.len() > MAX_NATIVE_CODE_CACHE_FILE_BYTES {
+        return None;
+    }
+    let body_len = bytes.len().checked_sub(32)?;
+    let (body, trailer) = bytes.split_at(body_len);
+    if body.get(..8)? != &NATIVE_CODE_CACHE_MAGIC {
+        return None;
+    }
+    // Verify full payload BLAKE3 checksum ONCE before decoding any entry (Rule 74 & Trust rule).
+    let expected = blaze_blake3::hash(body);
+    if trailer != expected.as_slice() {
+        return None;
+    }
+    let entry_count = usize::try_from(u32::from_le_bytes(body.get(8..12)?.try_into().ok()?)).ok()?;
+    let pointer_count = usize::try_from(u32::from_le_bytes(body.get(12..16)?.try_into().ok()?)).ok()?;
+    if entry_count > MAX_NATIVE_CODE_CACHE_ENTRIES || pointer_count > MAX_NATIVE_CODE_CACHE_ENTRIES {
+        return None;
+    }
+    let mut pos = 16usize;
+    let mut entries = std::vec::Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        let key_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
+        pos = pos.checked_add(32)?;
+        let len = usize::try_from(u32::from_le_bytes(body.get(pos..pos.checked_add(4)?)?.try_into().ok()?)).ok()?;
+        pos = pos.checked_add(4)?;
+        if len > MAX_NATIVE_CODE_CACHE_ENTRY_BYTES {
+            return None;
+        }
+        let payload = body.get(pos..pos.checked_add(len)?)?;
+        pos = pos.checked_add(len)?;
+        let arc = OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(payload, shared);
+        entries.push((CodeKey(ContentId(key_bytes)), arc));
+    }
+    let mut pointers = std::vec::Vec::with_capacity(pointer_count);
+    for _ in 0..pointer_count {
+        let key_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
+        pos = pos.checked_add(32)?;
+        let content_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
+        pos = pos.checked_add(32)?;
+        pointers.push((CodeKey(ContentId(key_bytes)), CodeKey(ContentId(content_bytes))));
+    }
+    if pos != body.len() {
+        return None;
+    }
+    Some((entries, pointers))
+}
+
+fn native_code_cache_path(
+    store: &Path,
+    producers_digest: &ContentId,
+    partition: NativeCodePartition,
+    keys: &[CrateItemKey],
+    lang_crates: &[usize],
+) -> PathBuf {
+    let mut h = blaze_ids::Hasher::new(NATIVE_CODE_CACHE_DOMAIN);
+    h.id(producers_digest);
+    h.part(&[partition.mode as u8, u8::from(partition.is_verified_safe)]);
+    for &idx in lang_crates {
+        if let Some(k) = keys.get(idx) {
+            h.id(&k.0);
+        }
+    }
+    if partition.mode == CompileMode::ProcMacro {
+        h.part(&blaze_blake3::hash(NATIVE_PROC_MACRO_SHIM.as_bytes()));
+    }
+    let digest = h.finish();
+    let hex = Hex64::from_bytes(digest.0);
+    store.join("native-code-v1").join(std::format!("{}.bin", hex.as_str()))
 }
 
 /// Bounded wait cap for followers awaiting an in-flight `ModuleSingleflight` leader (Rule 18).
@@ -482,6 +703,27 @@ impl CompileGate {
         (total / steady_max).clamp(1, crate::code_pool::MAX_WORKERS)
     }
 
+    /// Marks `partition` as already warmed (e.g. after loading verified persisted host-toolchain
+    /// `CodeRecord`s from `<store>/native-code-v1/`) and wakes any waiting followers.
+    fn mark_partition_warmed(&self, partition: NativeCodePartition) {
+        let to_wake = {
+            let mut inner = self.state.lock();
+            let idx = partition.index();
+            if inner.warmed[idx] {
+                return;
+            }
+            inner.warmed[idx] = true;
+            let mut out = OwnVec::with_capacity_in(inner.waiters.len(), self.shared);
+            while let Some(w) = inner.waiters.pop() {
+                out.push(w);
+            }
+            out
+        };
+        for waiter in to_wake {
+            waiter.unpark();
+        }
+    }
+
     fn acquire<'a>(
         &'a self,
         cx: &bstd::cx::Cx,
@@ -507,13 +749,22 @@ impl CompileGate {
             {
                 let mut inner = self.state.lock();
                 if !inner.warmed[idx] {
-                    if !inner.warming[idx] && inner.active_workers == 0 {
+                    // Allow a partition's warmup leader to start as soon as at least
+                    // `steady_budget` workers are free (or all workers are idle), preventing
+                    // cross-partition starvation (e.g. `serde_derive` waiting 16s for unrelated
+                    // `build.rs` steady compiles to drain) while still preventing duplicate
+                    // same-partition warmup leaders (`!inner.warming[idx]`) and never
+                    // oversubscribing `total`.
+                    if !inner.warming[idx]
+                        && (inner.active_workers == 0 || inner.active_workers + steady_budget <= total)
+                    {
+                        let budget = total.saturating_sub(inner.active_workers).max(1);
                         inner.warming[idx] = true;
-                        inner.active_workers = total;
+                        inner.active_workers += budget;
                         return Ok(CompileGateGuard {
                             gate: self,
                             partition,
-                            worker_budget: total,
+                            worker_budget: budget,
                             is_warmup_leader: true,
                             mark_warmed: false,
                         });
@@ -698,15 +949,18 @@ fn acquire_wave_cache(
     created
 }
 
-/// Tighter worker epoch budget for nested `native_module_compile` runs (Rule 18).
+/// Bounded worker epoch budget for nested `native_module_compile` runs (Rule 18): matches
+/// `WorkerEpochBudget::EXPORT_DEFAULT` body/type limits while keeping a 512 MiB per-worker frame
+/// cap so large proc macros (`serde_derive`) do not thrash `LazyProgram` / `BucketIndex` rebuilds
+/// every 512 bodies.
 const NATIVE_COMPILE_EPOCH_BUDGET: WorkerEpochBudget = WorkerEpochBudget {
-    frame_headroom: 64 << 20,
-    frame_hard_reset_at: 128 << 20,
-    frame_keep: 8 << 20,
-    soft_live_bodies: 512,
-    hard_live_bodies: 1024,
-    soft_store_tys: 262_144,
-    hard_store_tys: 524_288,
+    frame_headroom: 256 << 20,
+    frame_hard_reset_at: 512 << 20,
+    frame_keep: 32 << 20,
+    soft_live_bodies: 2048,
+    hard_live_bodies: 4096,
+    soft_store_tys: 1_048_576,
+    hard_store_tys: 2_097_152,
 };
 
 /// Stack-allocated 64-byte lowercase ASCII hex digest (zero heap allocation).
@@ -2959,11 +3213,18 @@ fn run_dep_build_script(
     } else {
         deps_digest
     };
-    let (c_probes, spawn_setting) = match dep_probes.shared {
+    let (c_probes, rustc_probes, spawn_setting) = match dep_probes.shared {
         Some(shared) => {
             let cp = shared.c_probes(cx).map_err(|e| {
                 SelfCompileError::Failed(
                     bstd::mem::format_in!(&frame, "dep build-script C probes for {}: {e}", unit.name.as_str())
+                        .as_str()
+                        .into(),
+                )
+            })?;
+            let rp = shared.rustc_probes(cx, Some(producers)).map_err(|e| {
+                SelfCompileError::Failed(
+                    bstd::mem::format_in!(&frame, "dep build-script rustc probes for {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
                 )
@@ -2975,16 +3236,16 @@ fn run_dep_build_script(
                         .into(),
                 )
             })?;
-            (cp, dep_script_spawn_setting(Some(sp)))
+            (cp, rp, dep_script_spawn_setting(Some(sp)))
         }
-        None => (None, SpawnSetting::off()),
+        None => (None, None, SpawnSetting::off()),
     };
     let setting = Setting {
         store,
         target: host,
         host,
         table: Arc::new(table),
-        probes: None,
+        probes: rustc_probes,
         c_probes: c_probes.map(|cp| cp.with_cx(cx)),
         c_mode: CMode::Deferred,
         mode: Mode::Check,
@@ -4541,6 +4802,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let bytes = emit_native_from_records(
         cx,
         clock,
+        store,
         records,
         keys_slice,
         crate_names_slice,
@@ -5664,6 +5926,7 @@ impl NativeWalkRunner for LocalCodePoolRunner {
 fn emit_native_from_records<'a, 'p>(
     cx: &bstd::cx::Cx,
     clock: &bstd::clock::Clock,
+    store: &Path,
     records: &'a Records<'a>,
     keys: &'a [CrateItemKey],
     crate_names: &'a [&'a str],
@@ -5877,6 +6140,19 @@ fn emit_native_from_records<'a, 'p>(
         heap,
     };
 
+    let cache_path = native_code_cache_path(
+        store,
+        &ids.producers_digest,
+        partition,
+        keys,
+        lang_crates,
+    );
+    if let Some(w) = wave
+        && w.shared_code_for(partition).load_from_disk_once(&cache_path)
+    {
+        w.compile_gate().mark_partition_warmed(partition);
+    }
+
     let mut next_row = 0usize;
     let effective_worker_budget = {
         let mut gate_guard = match wave {
@@ -5903,6 +6179,9 @@ fn emit_native_from_records<'a, 'p>(
         }
         walk_workers
     };
+    if let Some(w) = wave {
+        w.shared_code_for(partition).save_to_disk_if_dirty(&cache_path);
+    }
     let worker_budget = effective_worker_budget;
 
     let results = host.results;
@@ -6907,5 +7186,82 @@ mod tests {
             alloc,
         );
         assert_eq!(env.get("DEP_META_VERSION"), Some("1"), "DEP_META_VERSION must propagate into reader build.rs");
+    }
+
+    #[test]
+    fn compile_gate_allows_cross_partition_warmup_without_starvation() {
+        use super::CompileGate;
+
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let gate = CompileGate::new_in(shared);
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(9, bstd::io::Limits::USUAL));
+        let clock = io.clock().expect("simulated clock");
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+        let bs = NativeCodePartition { mode: CompileMode::BuildScript, is_verified_safe: false };
+        let pm = NativeCodePartition { mode: CompileMode::ProcMacro, is_verified_safe: false };
+
+        // BuildScript partition is already warmed and holding 1 steady compile (6 of 18 workers).
+        gate.mark_partition_warmed(bs);
+        let bs_guard = gate.acquire(&cx, &clock, bs, 18, shared).expect("bs steady");
+        assert_eq!(bs_guard.worker_budget(), 6);
+
+        // ProcMacro warmup leader must NOT starve waiting for active_workers == 0: it claims the
+        // remaining 12 workers immediately without oversubscribing 18.
+        let mut pm_leader = gate.acquire(&cx, &clock, pm, 18, shared).expect("pm warmup leader");
+        assert_eq!(pm_leader.worker_budget(), 12);
+        pm_leader.mark_warmed();
+        drop(pm_leader);
+        drop(bs_guard);
+    }
+
+    #[test]
+    fn native_code_cache_roundtrip_and_corruption_rejected() {
+        use super::SharedNativeCodeCache;
+
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let tmp = std::env::temp_dir().join(std::format!(
+            "blaze-native-code-cache-test-{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let key = CodeKey(ContentId::of("test native code cache key", b"ptr"));
+        let content = CodeKey(ContentId::of("test native code cache content", b"val"));
+        let payload = b"compiled-toolchain-code-record-bytes";
+
+        let writer = SharedNativeCodeCache::new_in(shared);
+        writer.put(content, payload).expect("put entry");
+        writer.point(key, content);
+        writer.save_to_disk_if_dirty(&tmp);
+        assert!(tmp.is_file(), "cache file should be written atomically");
+
+        let reader = SharedNativeCodeCache::new_in(shared);
+        assert!(reader.load_from_disk_once(&tmp), "valid cache must load");
+        assert_eq!(reader.pointed(key), Some(content));
+        assert!(reader.is_verified(key, content));
+        assert_eq!(
+            reader.get_entry(content).as_deref(),
+            Some(payload.as_slice())
+        );
+
+        // Flip 1 byte in the payload -> BLAKE3 checksum verification must reject the whole file.
+        let mut bad = std::fs::read(&tmp).expect("read written cache");
+        bad[20] ^= 0xff;
+        std::fs::write(&tmp, &bad).expect("write corrupted cache");
+        let corrupted_reader = SharedNativeCodeCache::new_in(shared);
+        assert!(
+            !corrupted_reader.load_from_disk_once(&tmp),
+            "corrupted cache file must be rejected by BLAKE3 verification"
+        );
+        assert_eq!(corrupted_reader.pointed(key), None);
+
+        // Truncated file must also be rejected cleanly.
+        std::fs::write(&tmp, &bad[..24]).expect("write truncated cache");
+        let truncated_reader = SharedNativeCodeCache::new_in(shared);
+        assert!(!truncated_reader.load_from_disk_once(&tmp));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

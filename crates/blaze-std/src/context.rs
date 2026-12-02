@@ -367,14 +367,56 @@ impl<A, B: NotEmptySlot, C: NotEmptySlot, D> ExtendContext<D> for CxBundle<A, B,
 macro_rules! using_fn {
     (
         $(#[$meta:meta])*
-        $vis:vis fn $name:ident $(< $($gen:tt)* >)? ( $($arg:ident : $aty:ty),* $(,)? ) $($tail:tt)+
+        $vis:vis fn $name:ident < $($lt:lifetime),+ $(,)? > ( $($arg:ident : $aty:ty),* $(,)? ) $($tail:tt)+
     ) => {
         $crate::__blaze_using_ret! {
             meta: [$(#[$meta])*]
             vis: [$vis]
             name: $name
             args: [$($arg : $aty,)*]
-            gen: [$($($gen)*)?]
+            gen: [$($lt),+]
+            ret: []
+            tail: [$($tail)+]
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident < $($lt:lifetime),+ , $($tp:ident),+ $(,)? > ( $($arg:ident : $aty:ty),* $(,)? ) $($tail:tt)+
+    ) => {
+        $crate::__blaze_using_ret! {
+            meta: [$(#[$meta])*]
+            vis: [$vis]
+            name: $name
+            args: [$($arg : $aty,)*]
+            gen: [$($lt),+ , $($tp),+]
+            ret: []
+            tail: [$($tail)+]
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident < $($tp:ident),+ $(,)? > ( $($arg:ident : $aty:ty),* $(,)? ) $($tail:tt)+
+    ) => {
+        $crate::__blaze_using_ret! {
+            meta: [$(#[$meta])*]
+            vis: [$vis]
+            name: $name
+            args: [$($arg : $aty,)*]
+            gen: [$($tp),+]
+            ret: []
+            tail: [$($tail)+]
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident ( $($arg:ident : $aty:ty),* $(,)? ) $($tail:tt)+
+    ) => {
+        $crate::__blaze_using_ret! {
+            meta: [$(#[$meta])*]
+            vis: [$vis]
+            name: $name
+            args: [$($arg : $aty,)*]
+            gen: []
             ret: []
             tail: [$($tail)+]
         }

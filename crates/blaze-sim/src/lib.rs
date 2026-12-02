@@ -77,6 +77,7 @@ pub mod kind;
 pub mod limits;
 pub mod observe;
 pub mod scaling;
+#[macro_use]
 pub mod search;
 pub mod shape;
 pub mod shrink;

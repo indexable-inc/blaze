@@ -45,6 +45,7 @@ mod launcher_stub;
 mod lints;
 mod macro_files;
 mod macros;
+mod probe_checker;
 mod proc_callers;
 mod proc_env;
 #[cfg(test)]
@@ -120,6 +121,7 @@ mod journal_wire;
 // Resident daemon removed; cold-process commands use the lightweight `journal-helper`.
 mod graph;
 mod graph_payload;
+mod doctest;
 mod test_args;
 mod test_bins;
 mod test_cache;
@@ -539,6 +541,8 @@ pub(crate) struct Flags<'a> {
     select: run_package::Select<'a>,
     /// `--lib`: check and run only library unit tests (`blaze test`).
     pub(crate) test_lib: bool,
+    /// `--doc`: check and run only library documentation tests (`blaze test`).
+    pub(crate) test_doc: bool,
     /// `--test <name>`: integration test target(s) to check and run (`blaze test`, repeatable).
     pub(crate) test_targets: std::vec::Vec<&'a str>,
     /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
@@ -602,6 +606,7 @@ impl<'a> Flags<'a> {
             status_every: None,
             select: run_package::Select::NONE,
             test_lib: false,
+            test_doc: false,
             test_targets: std::vec::Vec::new(),
             test_bins: std::vec::Vec::new(),
             open: blaze_run::viewer::OpenExplore::No,
@@ -724,6 +729,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("lib") {
         flags.test_lib = true;
+    }
+    if parsed.flag("doc") {
+        flags.test_doc = true;
     }
     for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
         flags.test_targets.push(name);
@@ -974,6 +982,8 @@ fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
 enum Ignore {
     /// A command's error, written on stderr as its answer.
     SaidOnStderr,
+    /// A command's error, written as a structured JSON-RPC error response as its answer.
+    SaidInRpc,
     /// A failed stderr write, met while saying an error that is returned instead.
     ErrorReturned,
 }
@@ -982,6 +992,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
+            Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
         }
     }
@@ -1883,7 +1894,9 @@ fn rpc_execute_json(
         }
         Err(error) => {
             let msg = bstd::mem::format_in!(frame, "{error}");
-            emit_rpc_error(cx, out, rpc_error_code(&error), msg.as_str(), None, diagnostics, alloc)
+            let code = rpc_error_code(&error);
+            bstd::error::ignored(error, Ignore::SaidInRpc);
+            emit_rpc_error(cx, out, code, msg.as_str(), None, diagnostics, alloc)
         }
     }
 }

@@ -1297,7 +1297,11 @@ impl PidCheck for OsPidCheck {
             match blaze_sys::posix::signal::kill(pid_i32, 0) {
                 Ok(()) | Err(blaze_sys::Errno::Perm) => PidLiveness::Alive,
                 Err(blaze_sys::Errno::Srch) => PidLiveness::Dead,
-                Err(_) => PidLiveness::Unknown,
+                Err(other) => {
+                    // Any errno other than EPERM/ESRCH (e.g. EINVAL) leaves liveness indeterminate.
+                    let _: blaze_sys::Errno = other;
+                    PidLiveness::Unknown
+                }
             }
         }
         #[cfg(not(unix))]

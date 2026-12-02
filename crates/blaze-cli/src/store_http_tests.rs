@@ -165,6 +165,7 @@ fn through(cx: &Cx, io: &Io, folder: &Dir<ReadWrite>, signer: &Signer, keys: &[C
     let mut served = Served { origin: HttpOrigin::new(&cx, &at, &clock), listener: &mut listener, folder, lies, served: 0, failed: None };
     let fetched = fetch(&mut by_http, &mut served, &mut now, keys, global.handle());
     let (requests, failed) = (served.served, served.failed.take());
+    drop(served);
     let _ = listener.close(&cx);
     fetched.expect("a batch");
     assert_eq!(failed, None, "the test's server");

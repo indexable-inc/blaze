@@ -1759,6 +1759,7 @@ fn ahead_of_closed_places_only_verified_closed_groups_with_fresh_head() {
     out2.clear();
     needs2.serve(&mut lazy, &need(Needed::Symbol(symbol_of(A))), &mut out2).expect("placed A served");
     assert_eq!(calls.get(), 0, "placed closed group A must not recompile");
+    drop(lazy);
 
     // Control 2 (invalidation): when VerifiedClosedContents is empty (closed_crates_digest moved),
     // ZERO groups are placed from Held::Other.
@@ -1809,8 +1810,9 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     pgo.insert(symbol_of(A).0, 50);
     pgo.insert(symbol_of(B).0, 1000);
     let mut callees = Vec::new_in(alloc);
+    let mut cached_ready = Vec::new_in(alloc);
     assert!(
-        lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), 64, shared, &mut callees)
+        lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), 64, shared, &mut callees, &mut cached_ready)
             .expect("finish MAIN")
     );
     assert_eq!(callees.len(), 2, "MAIN declares both B and A");
@@ -1837,8 +1839,9 @@ fn multi_demand_lazy_supports_concurrent_in_flight_pgo_ranking_and_held_speculat
     let mut b_entry = Vec::new_in(alloc);
     b_job.order.make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(b_job.proof), b_job.name.as_slice(), &mut b_entry).expect("make B");
     let mut b_callees = Vec::new_in(alloc);
+    let mut b_cached_ready = Vec::new_in(alloc);
     assert!(
-        lazy.finish_pooled_symbol(b_sym.0, b_entry.as_slice(), None, Some(&pgo), 64, shared, &mut b_callees)
+        lazy.finish_pooled_symbol(b_sym.0, b_entry.as_slice(), None, Some(&pgo), 64, shared, &mut b_callees, &mut b_cached_ready)
             .expect("finish B")
     );
     assert!(matches!(lazy.begin_pooled_demand(&b_sym, shared).expect("B ready"), PooledLookup::Ready));
@@ -2169,8 +2172,9 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
             );
         }
         let mut callees = Vec::new_in(alloc);
+        let mut cached_ready = Vec::new_in(alloc);
         assert!(
-            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, Some(&pgo), FAN_COUNT, shared, &mut callees)
+            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, Some(&pgo), FAN_COUNT, shared, &mut callees, &mut cached_ready)
                 .expect("finish root")
         );
         assert_eq!(callees.len(), FAN_COUNT, "hot PGO-weighted spec_limit=24 must prefetch all 24 callees (past old cap of 16)");
@@ -2204,6 +2208,13 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
     }
 }
 
+fn must_ok<T>(r: Result<T, ParentError>, msg: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("{msg}: {e:?}"),
+    }
+}
+
 #[test]
 fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees() {
     let io = Io::simulated(SimWorld::new(29, Limits::USUAL));
@@ -2214,42 +2225,170 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
 
-    // 1. Cold run (`pgo_weights = None`): Demand `MAIN` prefetches direct callees `A` and `B`
-    //    as `Speculative`, but finishing `Speculative` `A` MUST NOT recursively prefetch `LEAF`.
+    // 1. Cold run (`pgo_weights = None`): bounded 2-hop wavefront (`COLD_SPEC_MAX_DEPTH = 2`):
+    //    - Demand `MAIN` (depth 0) prefetches direct callees `A` and `B` at depth 1;
+    //    - Finishing depth-1 speculative `A` prefetches small depth-2 `LEAF`;
+    //    - Finishing depth-2 speculative `LEAF` MUST NOT prefetch depth-3 `DEEP` (zero unbounded
+    //      snowball); and a cached wrapper in `HomeCodeStore` passes through to `out_cached_ready`
+    //      while still discovering uncached callees behind it.
     {
+        const D0: u128 = 0x9100;
+        const D1: u128 = 0x9101;
+        const D2: u128 = 0x9102;
+        const D3: u128 = 0x9103;
+        const D2_BIG: u128 = 0x9104;
+
+        struct ChainForm;
+        impl Form for ChainForm {
+            fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+                let mut at = 0;
+                while at + 20 <= entry.len() {
+                    let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
+                    let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                    out.push(ItemKey(item), &entry[at + 20..at + 20 + len]);
+                    at += 20 + len;
+                }
+                Ok(())
+            }
+        }
+        static CHAIN_FORM: ChainForm = ChainForm;
+
+        struct ChainStart {
+            root: (u128, [u8; 20]),
+        }
+        impl Start for ChainStart {
+            fn head(&self) -> StartHead {
+                StartHead { line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(symbol_of(D0).0) }, personality: None }
+            }
+            fn root_count(&self) -> usize { 1 }
+            fn root_row(&self, _: usize) -> (ItemKey, &[u8]) { (ItemKey(self.root.0), &self.root.1) }
+            fn maker_entry(&self) -> Option<ItemKey> { Some(ItemKey(D0)) }
+            fn special(&self, _: &CodeSymbol, _: &Builder, _: &mut dyn CodeStore, _: Alloc<'_>) -> Result<Option<SpecialMade>, ParentError> { Ok(None) }
+        }
+
+        struct ChainIds { reads: [Read; 1] }
+        impl BodyIds for ChainIds {
+            fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+                Some(BodyId { key: blaze_ids::ContentId::of("chain depth body", &item.0.to_le_bytes()), reads: &self.reads })
+            }
+            fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> { (*fact == FACT).then_some(DIGEST) }
+            fn crate_fact(&self, _: ItemKey) -> Option<Read> { Some(self.reads[0]) }
+        }
+        impl Gate for ChainIds {
+            fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> { Checked::Clean.runs(item) }
+        }
+
+        struct ChainMaker;
+        impl Make for ChainMaker {
+            type Error = RunError;
+            type Grant = crate::code_pool::PoolGrant<Runnable>;
+            fn make(&mut self, _: &Self::Grant, tabled: ItemKey, _: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+                let push_callee = |c: u128, buf: &mut AVec<'_, u8>| {
+                    let n = name_of(c);
+                    buf.extend_from_slice(&c.to_le_bytes());
+                    buf.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&n);
+                };
+                match tabled.0 {
+                    D0 => push_callee(D1, entry),
+                    D1 => {
+                        push_callee(D2_BIG, entry);
+                        push_callee(D2, entry);
+                    }
+                    D2 => push_callee(D3, entry),
+                    _ => {}
+                }
+                entry.extend_from_slice(&tabled.0.to_le_bytes());
+                Ok(())
+            }
+            fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), RunError> { Ok(()) }
+            fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), RunError> { Ok(()) }
+            fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, RunError> { Ok(None) }
+        }
+
+        struct ChainFront;
+        impl Publication for ChainFront {
+            fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> { Ok(false) }
+        }
+        impl Front for ChainFront {
+            type Start = ChainStart;
+            type Ids = ChainIds;
+            type Maker = ChainMaker;
+            fn start(&mut self) -> Result<ChainStart, ParentError> { Ok(ChainStart { root: (D0, name_of(D0)) }) }
+            fn ids(&mut self) -> Result<ChainIds, ParentError> { Ok(ChainIds { reads: [Read { fact: FACT, digest: DIGEST }] }) }
+            fn maker(&mut self, _: &ChainStart, _: &ChainIds) -> Result<ChainMaker, ParentError> { Ok(ChainMaker) }
+            fn form(&self) -> &dyn Form { &CHAIN_FORM }
+            fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> { Ok(entry) }
+            fn statics_named(&self, _: &[u8], _: &mut AVec<'_, Symbol>) -> Result<(), EntryError> { Ok(()) }
+            fn each_vtable(&self, _: [u8; 32], _: &[u8], _: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> { Ok(()) }
+            fn item_text_bytes(&mut self, item: ItemKey) -> Option<usize> {
+                if item.0 == D2_BIG { Some(COLD_DEPTH2_MAX_TEXT_BYTES + 1) } else { Some(256) }
+            }
+        }
+
         let mut store = MemoryStore::new_in(alloc);
         let mut folder = ToyFolder::default();
-        let (calls, starts) = (Cell::new(0), Cell::new(0));
-        let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
-        lazy.make_by(Codes::Pooled);
+        {
+            let mut lazy = Lazy::new(&cx, ChainFront, &mut folder, &mut store, builder(), alloc);
+            lazy.make_by(Codes::Pooled);
 
-        let main_sym = symbol_of(MAIN);
-        let PooledLookup::Begun(main_job) = lazy.begin_pooled_demand(&main_sym, shared).expect("begin MAIN") else {
-            panic!("expected Begun(MAIN)");
-        };
-        let worker_calls = Cell::new(0);
-        let mut worker_maker = ToyMaker { calls: &worker_calls, typed: true };
-        let mut main_entry = Vec::new_in(alloc);
-        main_job.order.make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(main_job.proof), main_job.name.as_slice(), &mut main_entry).expect("make MAIN");
-        let mut callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, None, 136, shared, &mut callees)
-                .expect("finish MAIN")
-        );
-        assert_eq!(callees.len(), 2, "Demand MAIN must prefetch its direct callees A and B");
-        let a_pos = callees.iter().position(|(j, _)| j.symbol == symbol_of(A).0).expect("A prefetched");
-        let a_job = callees.remove_shift(a_pos).0;
+            let mut worker = ChainMaker;
+            let PooledLookup::Begun(d0_job) = must_ok(lazy.begin_pooled_demand(&symbol_of(D0), shared), "begin D0") else {
+                panic!("expected Begun(D0)");
+            };
+            let mut d0_entry = Vec::new_in(alloc);
+            d0_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(d0_job.proof), d0_job.name.as_slice(), &mut d0_entry).expect("make D0");
+            let mut d0_callees = Vec::new_in(alloc);
+            let mut cached_ready = Vec::new_in(alloc);
+            assert!(must_ok(lazy.finish_pooled_symbol(d0_job.symbol, d0_entry.as_slice(), None, None, 136, shared, &mut d0_callees, &mut cached_ready), "finish D0"));
+            assert_eq!(d0_callees.len(), 1, "Demand D0 (depth 0) must prefetch depth-1 D1");
+            let d1_job = d0_callees.remove_shift(0).0;
+            assert_eq!(d1_job.symbol, symbol_of(D1).0);
 
-        let mut a_entry = Vec::new_in(alloc);
-        a_job.order.make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(a_job.proof), a_job.name.as_slice(), &mut a_entry).expect("make A");
-        let mut a_callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(a_job.symbol, a_entry.as_slice(), None, None, 136, shared, &mut a_callees)
-                .expect("finish speculative A")
-        );
-        assert!(a_callees.is_empty(), "cold speculative completion must not recursively prefetch unweighted LEAF");
-        assert!(!lazy.has_in_flight(symbol_of(LEAF).0), "LEAF must not be started speculatively");
-        lazy.withdraw_all_in_flight().expect("withdraw");
+            // Finishing depth-1 speculative D1 prefetches small depth-2 D2, while skipping >4 KiB D2_BIG.
+            let mut d1_entry = Vec::new_in(alloc);
+            d1_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(d1_job.proof), d1_job.name.as_slice(), &mut d1_entry).expect("make D1");
+            let mut d1_callees = Vec::new_in(alloc);
+            assert!(must_ok(lazy.finish_pooled_symbol(d1_job.symbol, d1_entry.as_slice(), None, None, 136, shared, &mut d1_callees, &mut cached_ready), "finish D1"));
+            assert_eq!(d1_callees.len(), 1, "depth-1 cold speculative D1 must prefetch small depth-2 D2 only");
+            let d2_job = d1_callees.remove_shift(0).0;
+            assert_eq!(d2_job.symbol, symbol_of(D2).0);
+            assert!(!lazy.has_in_flight(symbol_of(D2_BIG).0), "depth-2 > 4 KiB callee must be skipped");
+
+            // Finishing depth-2 speculative D2 MUST NOT prefetch depth-3 D3 (bounded at COLD_SPEC_MAX_DEPTH = 2).
+            let mut d2_entry = Vec::new_in(alloc);
+            d2_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(d2_job.proof), d2_job.name.as_slice(), &mut d2_entry).expect("make D2");
+            let mut d2_callees = Vec::new_in(alloc);
+            assert!(must_ok(lazy.finish_pooled_symbol(d2_job.symbol, d2_entry.as_slice(), None, None, 136, shared, &mut d2_callees, &mut cached_ready), "finish D2"));
+            assert!(d2_callees.is_empty(), "depth-2 cold speculative completion must NOT prefetch depth-3 D3");
+            assert!(!lazy.has_in_flight(symbol_of(D3).0), "D3 must not be started speculatively");
+
+            // Once D2 is confirmed executed (`prefetch_executed_symbol`), depth resets to 0 and D3 prefetches!
+            lazy.note_executed_speculative();
+            lazy.prefetch_executed_symbol(symbol_of(D2).0, None, 136, shared, &mut d2_callees, &mut cached_ready);
+            assert_eq!(d2_callees.len(), 1, "confirmed-executed D2 resets depth to 0 and prefetches D3");
+            assert_eq!(d2_callees[0].0.symbol, symbol_of(D3).0);
+            must_ok(lazy.withdraw_all_in_flight(), "withdraw");
+        }
+
+        // Second fresh Lazy over the same store where D1 and D2 are now cached, D3 is uncached:
+        // finishing D0 must pass through cached D1 & D2 into `cached_ready` AND discover uncached D3!
+        {
+            let mut lazy2 = Lazy::new(&cx, ChainFront, &mut folder, &mut store, builder(), alloc);
+            lazy2.make_by(Codes::Pooled);
+            let mut out_jobs = Vec::new_in(alloc);
+            let mut out_cached = Vec::new_in(alloc);
+            assert!(matches!(must_ok(lazy2.begin_pooled_demand(&symbol_of(D0), shared), "D0 cached"), PooledLookup::Ready));
+            let mut needs2 = Needs::new(alloc);
+            let mut wire2 = wire_out(alloc);
+            assert!(must_ok(needs2.answer(Needed::Symbol(symbol_of(D0)), &mut lazy2, &mut wire2), "answer D0"));
+            lazy2.prefetch_last_served(None, 136, shared, &mut out_jobs, &mut out_cached);
+            assert_eq!(out_cached.as_slice(), &[symbol_of(D1).0, symbol_of(D2).0], "cached wrapper callees must emit to out_cached_ready");
+            assert_eq!(out_jobs.len(), 2, "pass-through across cached D1->D2 must uncover uncached D2_BIG (<= 32 KiB) and D3");
+            assert_eq!(out_jobs[0].0.symbol, symbol_of(D2_BIG).0);
+            assert_eq!(out_jobs[1].0.symbol, symbol_of(D3).0);
+            must_ok(lazy2.withdraw_all_in_flight(), "withdraw2");
+        }
     }
 
     // 2. Partial PGO map (`pgo_weights = Some`): finishing speculative `A` skips unweighted `LEAF`
@@ -2271,7 +2410,7 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
         }
 
         let main_sym = symbol_of(MAIN);
-        let PooledLookup::Begun(main_job) = lazy.begin_pooled_demand(&main_sym, shared).expect("begin MAIN") else {
+        let PooledLookup::Begun(main_job) = must_ok(lazy.begin_pooled_demand(&main_sym, shared), "begin MAIN") else {
             panic!("expected Begun(MAIN)");
         };
         let worker_calls = Cell::new(0);
@@ -2279,20 +2418,21 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
         let mut main_entry = Vec::new_in(alloc);
         main_job.order.make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(main_job.proof), main_job.name.as_slice(), &mut main_entry).expect("make MAIN");
         let mut callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), 136, shared, &mut callees)
-                .expect("finish MAIN")
-        );
+        let mut cached_ready = Vec::new_in(alloc);
+        assert!(must_ok(
+            lazy.finish_pooled_symbol(main_sym.0, main_entry.as_slice(), None, Some(&pgo), 136, shared, &mut callees, &mut cached_ready),
+            "finish MAIN",
+        ));
         let a_pos = callees.iter().position(|(j, _)| j.symbol == symbol_of(A).0).expect("A prefetched");
         let a_job = callees.remove_shift(a_pos).0;
 
         let mut a_entry = Vec::new_in(alloc);
         a_job.order.make(&mut worker_maker, &crate::code_pool::PoolGrant::for_tests(a_job.proof), a_job.name.as_slice(), &mut a_entry).expect("make A");
         let mut a_callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(a_job.symbol, a_entry.as_slice(), None, Some(&pgo), 136, shared, &mut a_callees)
-                .expect("finish speculative A")
-        );
+        assert!(must_ok(
+            lazy.finish_pooled_symbol(a_job.symbol, a_entry.as_slice(), None, Some(&pgo), 136, shared, &mut a_callees, &mut cached_ready),
+            "finish speculative A",
+        ));
         if leaf_weight < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD {
             assert!(
                 a_callees.is_empty(),
@@ -2304,7 +2444,7 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
             assert_eq!(a_callees[0].0.symbol, symbol_of(LEAF).0);
             assert_eq!(a_callees[0].1, leaf_weight);
         }
-        lazy.withdraw_all_in_flight().expect("withdraw");
+        must_ok(lazy.withdraw_all_in_flight(), "withdraw");
     }
 }
 
@@ -2482,7 +2622,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         lazy.make_by(Codes::Pooled);
 
         let root_sym = symbol_of(ROOT);
-        let PooledLookup::Begun(root_job) = lazy.begin_pooled_demand(&root_sym, shared).expect("begin ROOT") else {
+        let PooledLookup::Begun(root_job) = must_ok(lazy.begin_pooled_demand(&root_sym, shared), "begin ROOT") else {
             panic!("expected Begun(ROOT)");
         };
         let mut worker = SizedMaker;
@@ -2490,11 +2630,12 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         root_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(root_job.proof), root_job.name.as_slice(), &mut root_entry).expect("make ROOT");
 
         let mut callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, None, 32, shared, &mut callees)
-                .expect("finish ROOT")
-        );
-        assert_eq!(callees.len(), COLD_PREFETCH_FANOUT, "cold demand prefetch must cap fanout at 4");
+        let mut cached_ready = Vec::new_in(alloc);
+        assert!(must_ok(
+            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, None, 32, shared, &mut callees, &mut cached_ready),
+            "finish ROOT",
+        ));
+        assert_eq!(callees.len(), COLD_PREFETCH_FANOUT, "cold demand prefetch must cap fanout at cold_spec_limit(32)=4");
         let got: std::vec::Vec<[u8; 32]> = callees.iter().map(|(j, _)| j.symbol).collect();
         let expected = [
             symbol_of(BASE + 2).0,
@@ -2502,29 +2643,55 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
             symbol_of(BASE + 4).0,
             symbol_of(BASE + 5).0,
         ];
-        assert_eq!(got.as_slice(), &expected, "giant items (> 4096B) must be skipped while boundary 4096B + 3 small items prefetch");
+        assert_eq!(got.as_slice(), &expected, "giant items (> COLD_SPEC_MAX_TEXT_BYTES) must be skipped while boundary + 3 small items prefetch");
         assert!(!lazy.has_in_flight(symbol_of(BASE).0), "giant callee 0 must wait until demanded");
         assert!(!lazy.has_in_flight(symbol_of(BASE + 1).0), "giant callee 1 must wait until demanded");
 
         // With 4 cold speculative jobs already in flight and `cold_spec_limit(32) == 4`,
         // finishing a second Demand must not add any further cold speculative jobs!
         let second_sym = symbol_of(SECOND_ROOT);
-        let PooledLookup::Begun(second_job) = lazy.begin_pooled_demand(&second_sym, shared).expect("begin SECOND_ROOT") else {
+        let PooledLookup::Begun(second_job) = must_ok(lazy.begin_pooled_demand(&second_sym, shared), "begin SECOND_ROOT") else {
             panic!("expected Begun(SECOND_ROOT)");
         };
         let mut second_entry = Vec::new_in(alloc);
         second_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(second_job.proof), second_job.name.as_slice(), &mut second_entry).expect("make SECOND_ROOT");
         let mut second_callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(second_sym.0, second_entry.as_slice(), None, None, 32, shared, &mut second_callees)
-                .expect("finish SECOND_ROOT")
-        );
+        assert!(must_ok(
+            lazy.finish_pooled_symbol(second_sym.0, second_entry.as_slice(), None, None, 32, shared, &mut second_callees, &mut cached_ready),
+            "finish SECOND_ROOT",
+        ));
         assert!(second_callees.is_empty(), "total cold in-flight speculative jobs must respect cold_spec_limit");
-        lazy.withdraw_all_in_flight().expect("withdraw");
+        must_ok(lazy.withdraw_all_in_flight(), "withdraw");
+    }
+
+    // 1b. On an 18-core Mac (`spec_limit = 136`, `cold_spec_limit = 17`), a cold Demand fans out
+    //     past 4 up to `cold_spec_limit` (all 8 non-giant callees in this fixture) to feed idle workers!
+    {
+        let mut store = MemoryStore::new_in(alloc);
+        let mut folder = ToyFolder::default();
+        let mut lazy = Lazy::new(&cx, SizedFront, &mut folder, &mut store, builder(), alloc);
+        lazy.make_by(Codes::Pooled);
+
+        let root_sym = symbol_of(ROOT);
+        let PooledLookup::Begun(root_job) = must_ok(lazy.begin_pooled_demand(&root_sym, shared), "begin ROOT") else {
+            panic!("expected Begun(ROOT)");
+        };
+        let mut worker = SizedMaker;
+        let mut root_entry = Vec::new_in(alloc);
+        root_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(root_job.proof), root_job.name.as_slice(), &mut root_entry).expect("make ROOT");
+
+        let mut callees = Vec::new_in(alloc);
+        let mut cached_ready = Vec::new_in(alloc);
+        assert!(must_ok(
+            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, None, 136, shared, &mut callees, &mut cached_ready),
+            "finish ROOT 18-core",
+        ));
+        assert_eq!(callees.len(), TOTAL_CALLEES - 2, "18-core cold Demand must fan out up to cold_spec_limit(136)=17, skipping only giant callees 0 & 1");
+        must_ok(lazy.withdraw_all_in_flight(), "withdraw");
     }
 
     // 2. PGO-weighted run (`pgo_weights = Some`): hot giant callee 0 (`5000 >= threshold`)
-    //    bypasses the 4096-byte cold size gate, whereas cold giant callee 1 (`100 < threshold`)
+    //    bypasses the cold size gate, whereas cold giant callee 1 (`100 < threshold`)
     //    stays gated by `COLD_SPEC_MAX_TEXT_BYTES`!
     {
         let mut store = MemoryStore::new_in(alloc);
@@ -2543,7 +2710,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         }
 
         let root_sym = symbol_of(ROOT);
-        let PooledLookup::Begun(root_job) = lazy.begin_pooled_demand(&root_sym, shared).expect("begin ROOT") else {
+        let PooledLookup::Begun(root_job) = must_ok(lazy.begin_pooled_demand(&root_sym, shared), "begin ROOT") else {
             panic!("expected Begun(ROOT)");
         };
         let mut worker = SizedMaker;
@@ -2551,10 +2718,11 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         root_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(root_job.proof), root_job.name.as_slice(), &mut root_entry).expect("make ROOT");
 
         let mut callees = Vec::new_in(alloc);
-        assert!(
-            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, Some(&pgo), 136, shared, &mut callees)
-                .expect("finish ROOT with PGO")
-        );
+        let mut cached_ready = Vec::new_in(alloc);
+        assert!(must_ok(
+            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, Some(&pgo), 136, shared, &mut callees, &mut cached_ready),
+            "finish ROOT with PGO",
+        ));
         assert_eq!(callees.len(), TOTAL_CALLEES - 1, "hot PGO callees bypass cold cap while cold giant callee 1 is skipped");
         assert_eq!(callees[0].0.symbol, symbol_of(BASE).0, "highest-PGO giant callee 0 must be ranked #1");
         assert_eq!(callees[0].1, 5000);
@@ -2562,7 +2730,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
             !callees.iter().any(|(j, _)| j.symbol == symbol_of(BASE + 1).0),
             "cold-weight (< PGO_SOTA_PROMOTE_THRESHOLD) giant callee 1 must remain gated by COLD_SPEC_MAX_TEXT_BYTES"
         );
-        lazy.withdraw_all_in_flight().expect("withdraw");
+        must_ok(lazy.withdraw_all_in_flight(), "withdraw");
     }
 }
 
@@ -2933,7 +3101,10 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
         alloc,
     );
     cfg.liveness = Liveness::Reached;
-    let lent = open(sim, cfg, alloc).expect("open store");
+    let lent = match open(sim, cfg, alloc) {
+        Ok(l) => l,
+        Err(e) => panic!("open store: {e:?}"),
+    };
     let pgo_ptr = crate::pgo_store::pgo_ptr_key(blaze_ids::ContentId::of("snowball test", b"shape"));
 
     let mut code_store = MemoryStore::new_in(alloc);
@@ -2946,9 +3117,14 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
         lazy.make_by(Codes::Pooled);
 
         // Load persisted BPG1 weights from previous runs.
-        let pgo: Option<ByHash<[u8; 32], u64, Alloc<'_>>> = crate::pgo_store::load_pgo(&lent, &pgo_ptr)
-            .expect("load pgo")
-            .map(|(_, bytes)| crate::pgo_store::hot_symbols_in(bytes, alloc).expect("decode pgo"));
+        let pgo: Option<ByHash<[u8; 32], u64, Alloc<'_>>> = match crate::pgo_store::load_pgo(&lent, &pgo_ptr) {
+            Ok(Some((_, bytes))) => match crate::pgo_store::hot_symbols_in(bytes, alloc) {
+                Ok(m) => Some(m),
+                Err(e) => panic!("decode pgo: {e:?}"),
+            },
+            Ok(None) => None,
+            Err(e) => panic!("load pgo: {e:?}"),
+        };
 
         let mut needs = Needs::new(alloc);
         let mut out = wire_out(alloc);
@@ -2957,8 +3133,10 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
         // Replay prior start_list if present (proving static S precedes A with zero StaticUnsent!).
         if let Some(ref sl_bytes) = saved_start_list {
             let today = today_rows(sl_bytes.as_slice(), alloc);
-            let _head = ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut out)
-                .unwrap_or_else(|e| panic!("run {run_idx}: ahead_of replay failed: {e:?}"));
+            let _head = match ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut out) {
+                Ok(h) => h,
+                Err(e) => panic!("run {run_idx}: ahead_of replay failed: {e:?}"),
+            };
         }
 
         // Run startup PGO prewarm + publish settled speculative items unsolicited.
@@ -2967,7 +3145,7 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
         let mut cached_ready = Vec::new_in(alloc);
         let _ = lazy.prewarm_pgo_frontier(None, &[], pgo_ref, spec_limit, shared, &mut pre_jobs, &mut cached_ready);
         for &(sym, _) in cached_ready.iter() {
-            let _ = needs.publish_unsolicited(SpeculatedSym(Symbol(sym)), &mut lazy, &mut out).expect("pub prewarm");
+            let _ = must_ok(needs.publish_unsolicited(SpeculatedSym(Symbol(sym)), &mut lazy, &mut out), "pub prewarm");
         }
 
         let mut worker = SnowMaker;
@@ -2982,21 +3160,24 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
                 }
                 RowKind::ThreadLocal => {}
             }
-            lazy.finish_pooled_symbol(job.symbol, entry.as_slice(), None, pgo_ref, spec_limit, shared, out_callees)
-                .expect("finish pooled");
+            let mut cached_ready = Vec::new_in(alloc);
+            let _ = must_ok(
+                lazy.finish_pooled_symbol(job.symbol, entry.as_slice(), None, pgo_ref, spec_limit, shared, out_callees, &mut cached_ready),
+                "finish pooled",
+            );
         };
 
         // Run 0: demand MAIN -> speculatively finishes B (which emits static S FIRST!) and A,
         // publishes B unsolicited, then child executes A (which shares static S!).
         let mut need_rpcs = 0usize;
-        if !needs.try_answer_settled(Needed::Symbol(symbol_of(S_MAIN)), &mut out).expect("try MAIN") {
+        if !must_ok(needs.try_answer_settled(Needed::Symbol(symbol_of(S_MAIN)), &mut out), "try MAIN") {
             need_rpcs += 1;
-            let PooledLookup::Begun(main_job) = lazy.begin_pooled_demand(&symbol_of(S_MAIN), shared).expect("begin MAIN") else {
+            let PooledLookup::Begun(main_job) = must_ok(lazy.begin_pooled_demand(&symbol_of(S_MAIN), shared), "begin MAIN") else {
                 panic!("run {run_idx}: expected Begun(MAIN)");
             };
             let mut callees = Vec::new_in(alloc);
             finish_job(main_job, &mut lazy, &mut callees);
-            assert!(needs.answer(Needed::Symbol(symbol_of(S_MAIN)), &mut lazy, &mut out).expect("answer MAIN"));
+            assert!(must_ok(needs.answer(Needed::Symbol(symbol_of(S_MAIN)), &mut lazy, &mut out), "answer MAIN"));
 
             // Complete B BEFORE A, including static S, and publish B unsolicited!
             let b_idx = callees.iter().position(|(j, _)| j.symbol == symbol_of(S_B).0).expect("B prefetched");
@@ -3005,12 +3186,12 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
             finish_job(b_job, &mut lazy, &mut b_callees);
             // Make static S (discovered by demanding B's readiness) so B can publish unsolicited
             // (sending S on the wire first, BEFORE A!).
-            while let PooledLookup::Begun(dep_job) = lazy.begin_pooled_demand(&symbol_of(S_B), shared).expect("begin B dep") {
+            while let PooledLookup::Begun(dep_job) = must_ok(lazy.begin_pooled_demand(&symbol_of(S_B), shared), "begin B dep") {
                 let mut dep_callees = Vec::new_in(alloc);
                 finish_job(dep_job, &mut lazy, &mut dep_callees);
             }
             assert!(
-                needs.publish_unsolicited(SpeculatedSym(symbol_of(S_B)), &mut lazy, &mut out).expect("pub B unsolicited"),
+                must_ok(needs.publish_unsolicited(SpeculatedSym(symbol_of(S_B)), &mut lazy, &mut out), "pub B unsolicited"),
                 "run {run_idx}: B publishes unsolicited with static S"
             );
             assert!(!needs.is_executed(&symbol_of(S_B).0), "run {run_idx}: unsolicited B must NOT be executed");
@@ -3021,10 +3202,10 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
                 let mut a_callees = Vec::new_in(alloc);
                 finish_job(a_job, &mut lazy, &mut a_callees);
             }
-            let _ = needs.publish_unsolicited(SpeculatedSym(symbol_of(S_A)), &mut lazy, &mut out).expect("pub A unsolicited");
+            let _ = must_ok(needs.publish_unsolicited(SpeculatedSym(symbol_of(S_A)), &mut lazy, &mut out), "pub A unsolicited");
             assert!(!needs.is_executed(&symbol_of(S_A).0));
             // Child executes A (simulated via demand or TierUpUp::Heat -> mark_executed).
-            assert!(needs.mark_executed(ExecutedSym(symbol_of(S_A))).expect("mark A"));
+            assert!(must_ok(needs.mark_executed(ExecutedSym(symbol_of(S_A))), "mark A"));
         }
 
         // Verify speculative compile budget invariant.
@@ -3062,19 +3243,24 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
 
         // Persist BPG1 using ONLY `needs.first()` (executed symbols) — identical to `own_process.rs`.
         let executed_for_pgo: std::vec::Vec<([u8; 32], u32)> = code_syms.iter().map(|&s| (s, 1)).collect();
-        let _ = crate::pgo_store::record_jit_pgo_call_counts(&lent, &pgo_ptr, executed_for_pgo.as_slice(), &[], alloc)
-            .expect("record pgo");
-        let pgo_after = crate::pgo_store::hot_symbols_in(
-            crate::pgo_store::load_pgo(&lent, &pgo_ptr).expect("reload pgo").expect("present").1,
-            alloc,
-        )
-        .expect("decode pgo");
+        if let Err(e) = crate::pgo_store::record_jit_pgo_call_counts(&lent, &pgo_ptr, executed_for_pgo.as_slice(), &[], alloc) {
+            panic!("record pgo: {e:?}");
+        }
+        let pgo_bytes = match crate::pgo_store::load_pgo(&lent, &pgo_ptr) {
+            Ok(Some((_, b))) => b,
+            Ok(None) => panic!("reload pgo: missing"),
+            Err(e) => panic!("reload pgo: {e:?}"),
+        };
+        let pgo_after = match crate::pgo_store::hot_symbols_in(pgo_bytes, alloc) {
+            Ok(m) => m,
+            Err(e) => panic!("decode pgo: {e:?}"),
+        };
         assert_eq!(pgo_after.len(), 2, "run {run_idx}: BPG1 must stay flat at 2 executed symbols");
         assert!(pgo_after.contains_key(&symbol_of(S_MAIN).0));
         assert!(pgo_after.contains_key(&symbol_of(S_A).0));
         assert!(!pgo_after.contains_key(&symbol_of(S_B).0), "run {run_idx}: unexecuted B must NEVER enter BPG1");
         assert!(!pgo_after.contains_key(&symbol_of(S_LEAF).0), "run {run_idx}: unexecuted LEAF must NEVER enter BPG1");
 
-        lazy.withdraw_all_in_flight().expect("withdraw");
+        must_ok(lazy.withdraw_all_in_flight(), "withdraw");
     }
 }
