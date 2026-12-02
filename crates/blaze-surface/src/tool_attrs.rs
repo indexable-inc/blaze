@@ -78,7 +78,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key boundary and
 /// effect checking, 2026-11-29). A stage that starts to check one, or the verdict that removes
 /// one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 65] = {
+pub const KNOWN: [KnownAttr; 66] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -164,6 +164,8 @@ pub const KNOWN: [KnownAttr; 65] = {
         known("pattern_types", Syntax),
         known("policy", Effects),
         known("program_lifetime", Effects),
+        // `#[blaze::provide]` on `Provide<C>`: capability coercion trait supplying `using` params.
+        KnownAttr { name: "provide", state: State::Checked(Ownership), planned: Ownership },
         // Pure function (`#[blaze::pure]` on fns): checked by effect analysis (`TypeAttrs::PURE`).
         KnownAttr { name: "pure", state: State::Checked(Effects), planned: Effects },
         known("query", Proofs),

@@ -397,9 +397,10 @@ struct Made<'n> {
 /// each looked up once in [`Front2Program::make`], a refusal stopping the program by the item's
 /// name there, so those answers never meet a lookup that fails. `Clone`: its `clone`, the
 /// builtin clone's (blaze-ladder clone_shim.rs).
-const SEAM_LANGS: [LangItem; 12] = [
+const SEAM_LANGS: [LangItem; 13] = [
     LangItem::Drop,
     LangItem::DropWith,
+    LangItem::Provide,
     LangItem::Deref,
     LangItem::DerefMut,
     LangItem::Fn,

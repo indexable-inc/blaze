@@ -149,6 +149,7 @@ mod diag_node;
 mod undecided_origin;
 mod fn_ptr_fn_traits;
 mod closure_supertrait_sig;
+mod using_regions;
 
 pub(crate) fn clauses(cs: &[PClause]) -> Vec<PClause> {
     cs.to_vec()

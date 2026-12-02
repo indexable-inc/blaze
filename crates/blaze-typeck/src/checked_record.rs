@@ -67,7 +67,8 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// lowered via `StmtKind::Assume` → `Op::Assume`).
 /// 10: `Col::CallUsingArgs` (resolved implicit `using` capability arguments) and
 /// `Col::LocalRegionOwners` (`T in r` / unique-region owning binding map).
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd10";
+/// 11: `UsingPassMode::Convert { fn_key, reborrow }` in `Col::CallUsingArgs` (row width 33).
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd11";
 
 /// The record's columns, in the order the header and the body lay them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +185,7 @@ impl Col {
             Col::TyRecordSchemas => 8 + 8,
             Col::TyRecordNames => 8,
             Col::UnionPats => 4 + 1 + 4,
-            Col::CallUsingArgs => 4 + 4 + 4 + 1 + 4,
+            Col::CallUsingArgs => 4 + 4 + 4 + 1 + 4 + 16,
             Col::LocalRegionOwners => 4 + 4,
         }
     }
@@ -1430,15 +1431,18 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         p.u32(a.call.0);
         p.u32(a.ordinal);
         p.u32(a.binding.0);
-        let tag = match a.pass {
-            UsingPassMode::CopyLocal => 0,
-            UsingPassMode::Borrow { mutbl: Mutbl::Not } => 1,
-            UsingPassMode::Borrow { mutbl: Mutbl::Mut } => 2,
-            UsingPassMode::Reborrow { mutbl: Mutbl::Not } => 3,
-            UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => 4,
+        let (tag, fn_key) = match a.pass {
+            UsingPassMode::CopyLocal => (0, ItemKey(0)),
+            UsingPassMode::Borrow { mutbl: Mutbl::Not } => (1, ItemKey(0)),
+            UsingPassMode::Borrow { mutbl: Mutbl::Mut } => (2, ItemKey(0)),
+            UsingPassMode::Reborrow { mutbl: Mutbl::Not } => (3, ItemKey(0)),
+            UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => (4, ItemKey(0)),
+            UsingPassMode::Convert { fn_key, reborrow: false } => (5, fn_key),
+            UsingPassMode::Convert { fn_key, reborrow: true } => (6, fn_key),
         };
         p.u8(tag);
         p.ty(a.target_ty);
+        p.key(fn_key);
     })?;
     w.column(Col::LocalRegionOwners, c.local_region_owners.iter(), |p, &(pat, owner)| {
         p.u32(pat.0);
@@ -1867,15 +1871,18 @@ impl<'r> CheckedRecord<'r> {
             let ordinal = g.u32()?;
             let binding = PatId(g.u32()?);
             let tag = g.u8()?;
+            let target_ty = b.ty(g, u32::MAX)?;
+            let fn_key = g.key()?;
             let pass = match tag {
                 0 => UsingPassMode::CopyLocal,
                 1 => UsingPassMode::Borrow { mutbl: Mutbl::Not },
                 2 => UsingPassMode::Borrow { mutbl: Mutbl::Mut },
                 3 => UsingPassMode::Reborrow { mutbl: Mutbl::Not },
                 4 => UsingPassMode::Reborrow { mutbl: Mutbl::Mut },
+                5 => UsingPassMode::Convert { fn_key, reborrow: false },
+                6 => UsingPassMode::Convert { fn_key, reborrow: true },
                 t => return Err(E::Tag { column: Col::CallUsingArgs.name(), row: cu_row, tag: t }),
             };
-            let target_ty = b.ty(g, u32::MAX)?;
             call_using_args.push(ResolvedUsingArg { call, ordinal, binding, pass, target_ty });
             cu_row = cu_row.saturating_add(1);
             Ok(())
