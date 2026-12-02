@@ -538,9 +538,9 @@ pub struct TypeckBody<'a> {
     pub inline_fors: AVec<'a, InlineForSite>,
 }
 
-/// Whether an `inline for` iterates over one aggregate, lockstep-zips two (`zip_fields(lhs, rhs)`),
-/// iterates over the variants of an enum type (`variants::<T>()`), or iterates over the fields of
-/// a struct/tuple/record type (`fields::<T>()`).
+/// Whether an `inline for` / `for const` iterates over one aggregate, lockstep-zips two
+/// (`zip_fields(lhs, rhs)`), iterates over the variants of an enum type (`variants::<T>()`), or
+/// iterates over the fields of a struct/tuple/record type (`fields::<T>()` / `fields_of::<T>()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineForKind {
     /// `inline for pat in iter { body }`.
@@ -549,7 +549,7 @@ pub enum InlineForKind {
     Zip { lhs: ExprId, rhs: ExprId },
     /// `inline for pat in variants::<T>() { body }`.
     Variants { ty: PTy, ty_arg: TypeId },
-    /// `inline for pat in fields::<T>() { body }`.
+    /// `inline for pat in fields::<T>() { body }` / `for const pat in fields_of::<T>() { body }`.
     Fields { ty: PTy, ty_arg: TypeId },
 }
 
@@ -892,6 +892,9 @@ struct Conv<'v, 't, 'x, 'y, 'a> {
     /// Per pattern: it is a slice's `..` (or the `..` under its `x @ ..`), the one `..` that is
     /// in a list and so has a type, the subslice's.
     slice_rest: Vec<bool, Alloc<'a>>,
+    /// Set when any `Expr::ReflectedField` (`x.[f]`) appeared in the body so post-`wire_inline_fors`
+    /// verification can refuse any `x.[f]` left outside a `for const` / `inline for` loop.
+    has_reflected_field: bool,
 }
 
 impl Conv<'_, '_, '_, '_, '_> {
@@ -1662,6 +1665,10 @@ impl Conv<'_, '_, '_, '_, '_> {
                 tc::Expr::Record { fields: List { start, len: fields.len }, base }
             }
             Expr::Index { base, index } => tc::Expr::Index { base, index },
+            Expr::ReflectedField { base, field } => {
+                self.has_reflected_field = true;
+                tc::Expr::Index { base, index: field }
+            }
             Expr::Closure { row } => {
                 let c = Closure::decode(self.v.row(row)?)?;
                 let is_async = match (c.kind, c.source) {
@@ -2109,7 +2116,7 @@ pub fn to_typeck<'a>(
             }
         }
     }
-    let mut c = Conv { v: view, tys, types, out, slice_rest };
+    let mut c = Conv { v: view, tys, types, out, slice_rest, has_reflected_field: false };
     // An async fn's body: checked against its written return type, `()` when none is written.
     if view.head[head::FLAGS] & crate::machine::sig::ASYNC != 0 {
         let output = match unopt(view.head[head::TY]) {
@@ -2172,6 +2179,16 @@ pub fn to_typeck<'a>(
     c.out.closure_param_regions.sort_unstable();
     if !c.out.inline_fors.is_empty() {
         wire_inline_fors(&mut c.out, alloc);
+    }
+    if c.has_reflected_field {
+        for i in 0..view.exprs.len() {
+            if matches!(view.expr(ExprId(len(i)))?, Expr::ReflectedField { .. })
+                && !matches!(c.out.exprs.get(i), Some(tc::Expr::Missing))
+            {
+                let r = view.expr_range(ExprId(len(i)))?;
+                return c.refuse("a reflected field access `x.[f]` outside a `for const` / `inline for` loop", r);
+            }
+        }
     }
     Ok(c.out)
 }
@@ -2249,9 +2266,73 @@ fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> 
     type_iter_call(v, iter, "variants")
 }
 
-/// Recognizes `fields::<T>()` as an `inline for` iterable, returning `T`.
+/// Recognizes `fields::<T>()`, `fields_of::<T>()`, and qualified `..::reflect::fields_of::<T>()`
+/// (such as `bstd::reflect::fields_of::<T>()` and `core::reflect::fields_of::<T>()`) as an
+/// `inline for` / `for const` iterable, returning `T`.
 fn fields_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
-    type_iter_call(v, iter, "fields")
+    let Expr::Call { callee, args } = v.expr(iter)? else {
+        return Ok(None);
+    };
+    if args.len != 0 {
+        return Ok(None);
+    }
+    let Expr::Path(p) = v.expr(callee)? else {
+        return Ok(None);
+    };
+    let path = v.path(p)?;
+    if path.lang.is_some() {
+        return Ok(None);
+    }
+    let segs = v.segments(path)?;
+    let Some((last_raw, prefix)) = segs.split_last() else {
+        return Ok(None);
+    };
+    let last = Segment::decode(*last_raw)?;
+    if last.kind != SegKind::Ident || !last.has_args || last.parenthesized {
+        return Ok(None);
+    }
+    let Some(last_name) = last.name else {
+        return Ok(None);
+    };
+    let last_text = v.name_text(last_name)?;
+    if prefix.is_empty() {
+        if path.absolute || !matches!(last_text, "fields" | "fields_of") {
+            return Ok(None);
+        }
+    } else {
+        if last_text != "fields_of" {
+            return Ok(None);
+        }
+        let Some(prev_raw) = prefix.last() else {
+            return Ok(None);
+        };
+        let prev = Segment::decode(*prev_raw)?;
+        let Some(prev_name) = prev.name else {
+            return Ok(None);
+        };
+        if prev.kind != SegKind::Ident || prev.has_args || prev.parenthesized || v.name_text(prev_name)? != "reflect" {
+            return Ok(None);
+        }
+        for &seg_raw in prefix {
+            let seg = Segment::decode(seg_raw)?;
+            if seg.has_args
+                || seg.parenthesized
+                || !matches!(
+                    seg.kind,
+                    SegKind::Ident | SegKind::Crate | SegKind::Super | SegKind::SelfMod | SegKind::DollarCrate
+                )
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let [arg_row] = *v.rows(last.args)? else {
+        return Ok(None);
+    };
+    let GenericArg::Type(ty_arg) = GenericArg::decode(arg_row)? else {
+        return Ok(None);
+    };
+    Ok(Some(ty_arg))
 }
 
 /// Prepares unexpanded `inline for pat in iter { body }` sites for the pre-unroll typeck pass:

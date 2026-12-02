@@ -1197,6 +1197,87 @@ fn inline_for_lowers_without_into_iter_desugaring() {
 }
 
 #[test]
+fn for_const_fields_of_and_reflected_field_lower_distinct_from_index() {
+    let h = blaze_own::testing::heap();
+    let alloc = h.alloc();
+    let src = "fn demo<T>(x: &mut T, y: &(T, u32), arr: &[u32; 2]) {
+    for const f in fields_of::<T>() {
+        let _ = x.[f];
+        let _ = &mut x.[f];
+        let _ = y.0.[f];
+        let _ = arr[0];
+    }
+    for const f in bstd::reflect::fields_of::<T>() { let _ = f; }
+    for const f in ::core::reflect::fields_of::<T>() { let _ = f; }
+    for const f in fields::<T>() { let _ = f; }
+}";
+    let lowered = crate::lower_body(src, Edition::E2024, &mut Unix, &mut crate::NoModule, alloc)
+        .expect("for const + x.[f] lowers");
+    let v = lowered.view();
+    assert!(v.unhandled.is_empty(), "unhandled:\n{}", dump_of(&lowered));
+    assert!(v.diags.is_empty(), "diags:\n{}", dump_of(&lowered));
+    assert_eq!(v.langs().count(), 0, "for const must not desugar to IntoIterator");
+    let inline_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::InlineFor { .. })))
+        .count();
+    let reflected_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::ReflectedField { .. })))
+        .count();
+    let index_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::Index { .. })))
+        .count();
+    assert_eq!(inline_count, 4, "expected 4 Expr::InlineFor nodes:\n{}", dump_of(&lowered));
+    assert_eq!(reflected_count, 3, "expected 3 Expr::ReflectedField nodes (including y.0.[f]):\n{}", dump_of(&lowered));
+    assert_eq!(index_count, 1, "expected 1 plain Expr::Index node (`arr[0]`):\n{}", dump_of(&lowered));
+
+    struct DummyTypes;
+    impl crate::typeck::Types for DummyTypes {
+        fn ty(
+            &mut self,
+            _view: &View<'_>,
+            _t: TypeId,
+            tys: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
+            tys.intern(blaze_typeck::PNode::Param(0)).map_err(crate::typeck::Refused::Check)
+        }
+        fn repeat_len(&mut self, _view: &View<'_>, _len: ExprId) -> Result<u64, crate::typeck::Refused> {
+            Ok(0)
+        }
+        fn const_arg(
+            &mut self,
+            view: &View<'_>,
+            c: crate::ConstIdx,
+            _tys: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
+            Err(crate::typeck::no_const_arg(view, c))
+        }
+    }
+
+    let mut tys = blaze_typeck::PortableTys::new_in(alloc);
+    let mut dt = DummyTypes;
+    let tb = crate::typeck::to_typeck(&v, blaze_typeck::ItemKey(1), &mut tys, &mut dt, alloc)
+        .expect("to_typeck accepts for const + fields_of + x.[f]");
+    assert_eq!(tb.inline_fors.len(), 4);
+    for site in tb.inline_fors.iter() {
+        assert!(
+            matches!(site.kind, crate::typeck::InlineForKind::Fields { .. }),
+            "expected InlineForKind::Fields, got {:?}",
+            site.kind
+        );
+    }
+
+    // Stray `x.[f]` outside any `for const` / `inline for` loop is explicitly refused.
+    let bad_src = "fn stray(x: u32, f: u32) { let _ = x.[f]; }";
+    let bad_lowered = crate::lower_body(bad_src, Edition::E2024, &mut Unix, &mut crate::NoModule, alloc)
+        .expect("stray x.[f] lowers to ReflectedField");
+    let bad_v = bad_lowered.view();
+    let mut bad_tys = blaze_typeck::PortableTys::new_in(alloc);
+    let mut bad_dt = DummyTypes;
+    let err = crate::typeck::to_typeck(&bad_v, blaze_typeck::ItemKey(2), &mut bad_tys, &mut bad_dt, alloc);
+    assert!(err.is_err(), "stray x.[f] outside for const must be refused");
+}
+
+#[test]
 fn error_unions_and_typed_binding_patterns_lower_cleanly() {
     let h = blaze_own::testing::heap();
     let alloc = h.alloc();

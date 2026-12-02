@@ -861,6 +861,9 @@ pub enum Expr {
     /// `fields` rows of [`FieldInit`].
     Struct { path: PathIdx, fields: List, base: StructBase },
     Index { base: ExprId, index: ExprId },
+    /// Comptime reflected field projection (`x.[f]`): rewritten to direct field access
+    /// `x.<field>` during `for const` / `inline for` expansion.
+    ReflectedField { base: ExprId, field: ExprId },
     /// A closure or a coroutine (an `async` block, an `async` closure), a row of [`Closure`].
     Closure { row: RowIdx },
     /// `format_args!`'s builtin form, one node, its template parsed: a row of [`FormatArgs`].
@@ -1027,6 +1030,7 @@ impl Expr {
             E::InlineFor { pat, iter, body } => Node { a: pat.0, b: iter.0, c: body.0, ..n(38) },
             E::Do(e) => Node { a: e.0, ..n(39) },
             E::Defer(e) => Node { a: e.0, ..n(40) },
+            E::ReflectedField { base, field } => Node { a: base.0, b: field.0, ..n(41) },
         }
     }
 
@@ -1134,6 +1138,7 @@ impl Expr {
             38 => E::InlineFor { pat: PatId(n.a), iter: ExprId(n.b), body: ExprId(n.c) },
             39 => E::Do(ExprId(n.a)),
             40 => E::Defer(ExprId(n.a)),
+            41 => E::ReflectedField { base: ExprId(n.a), field: ExprId(n.b) },
             _ => return Err(err),
         })
     }

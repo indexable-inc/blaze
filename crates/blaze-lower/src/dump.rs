@@ -463,6 +463,9 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
             StructBase::Defaults => node(p, work, "record", &[W::Rows(fields), W::S("..")]),
         },
         Expr::Index { base, index } => node(p, work, "index", &[W::Expr(base), W::Expr(index)]),
+        Expr::ReflectedField { base, field } => {
+            node(p, work, "reflected-field", &[W::Expr(base), W::Expr(field)])
+        }
         Expr::Closure { row } | Expr::FormatArgs { row } | Expr::MacroCall { row } => {
             work.push(W::Row(row));
             Ok(())
