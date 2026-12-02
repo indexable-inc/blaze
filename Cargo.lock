@@ -355,6 +355,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-c-front"
+version = "0.0.0"
+dependencies = [
+ "blaze-c",
+ "blaze-hash",
+ "blaze-ids",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-cas"
 version = "0.0.0"
 dependencies = [

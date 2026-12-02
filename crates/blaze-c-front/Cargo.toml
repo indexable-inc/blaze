@@ -1,0 +1,27 @@
+[package]
+name = "blaze-c-front"
+description = "Pure-Rust Aro-style C11/C23/GNU (with C++ token support) lexer, sans-IO preprocessor, source map, and compact branded SoA AST — `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero stored allocators"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-c.workspace = true
+blaze-hash.workspace = true
+blaze-ids.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

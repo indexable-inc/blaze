@@ -1,0 +1,1306 @@
+//! Zero-copy C11/C23/GNU lexer with cleanly gated C++ token support (`Lang::Cxx`).
+//!
+//! Operates directly over a Phase 1–2 spliced byte slice (`&'src [u8]`) with **zero allocations**
+//! and **zero stored allocators**. Preprocessing tokens keep identifiers as [`TokenKind::Ident`]
+//! (matching C11/C23 Translation Phases 3–4, where keywords may still be `#define`d as macros),
+//! while [`Keyword::from_bytes`] classifies C11/C23/GNU (and gated C++) keywords for Phase 7.
+
+#![blaze::sans_io]
+
+use blaze_c::CDialect;
+
+/// Source language mode: C (default) or C++ (enables `::`, `->*`, `.*`, `<=>`, and C++ keywords).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Lang {
+    C,
+    Cxx,
+}
+
+/// Bitflags attached to every lexed or preprocessed token (`1 B`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TokenFlags(pub u8);
+
+impl TokenFlags {
+    pub const NONE: TokenFlags = TokenFlags(0);
+    /// Preceded by horizontal whitespace or a comment.
+    pub const LEADING_SPACE: TokenFlags = TokenFlags(1 << 0);
+    /// First non-whitespace token on its logical line (required for `#` directives).
+    pub const START_OF_LINE: TokenFlags = TokenFlags(1 << 1);
+    /// Produced by macro expansion.
+    pub const EXPANDED: TokenFlags = TokenFlags(1 << 2);
+    /// Blue-painted token: must not trigger further macro expansion of its identifier.
+    pub const DISABLE_EXPAND: TokenFlags = TokenFlags(1 << 3);
+    /// Identifier or literal contains a universal character name (`\uXXXX` / `\UXXXXXXXX`).
+    pub const HAS_UCN: TokenFlags = TokenFlags(1 << 4);
+    /// Numeric literal contains C23 digit separators (`'`).
+    pub const HAS_DIGIT_SEP: TokenFlags = TokenFlags(1 << 5);
+
+    #[inline]
+    pub const fn contains(self, flag: TokenFlags) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    #[inline]
+    pub const fn with(self, flag: TokenFlags) -> TokenFlags {
+        TokenFlags(self.0 | flag.0)
+    }
+
+    #[inline]
+    pub const fn without(self, flag: TokenFlags) -> TokenFlags {
+        TokenFlags(self.0 & !flag.0)
+    }
+}
+
+/// Encoding prefix for character and string literals.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum LiteralPrefix {
+    None = 0,
+    Utf8 = 1,
+    Utf16 = 2,
+    Utf32 = 3,
+    Wide = 4,
+}
+
+/// Preprocessing / lexical token kind (`1 B`, `#[repr(u8)]`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum TokenKind {
+    Eof = 0,
+    Newline = 1,
+
+    // Identifiers and literals
+    Ident = 2,
+    /// Preprocessing number (integer or floating-point, including `0b`, `0x`, digit separators `'`).
+    Number = 3,
+    StrLit = 4,
+    U8StrLit = 5,
+    U16StrLit = 6,
+    U32StrLit = 7,
+    WideStrLit = 8,
+    CharLit = 9,
+    U8CharLit = 10,
+    U16CharLit = 11,
+    U32CharLit = 12,
+    WideCharLit = 13,
+    /// `<header.h>` lexed in `#include` / `#include_next` / `__has_include` context.
+    HeaderNameAngle = 14,
+    /// `"header.h"` lexed in `#include` / `#include_next` / `__has_include` context.
+    HeaderNameQuote = 15,
+
+    // Delimiters
+    LParen = 20,
+    RParen = 21,
+    LBracket = 22,
+    RBracket = 23,
+    LBrace = 24,
+    RBrace = 25,
+
+    // Punctuators (C11/C23)
+    Dot = 30,
+    Ellipsis = 31,
+    Arrow = 32,
+    Comma = 33,
+    Semi = 34,
+    Colon = 35,
+    Question = 36,
+    Tilde = 37,
+    Bang = 38,
+    BangEq = 39,
+    Plus = 40,
+    PlusPlus = 41,
+    PlusEq = 42,
+    Minus = 43,
+    MinusMinus = 44,
+    MinusEq = 45,
+    Star = 46,
+    StarEq = 47,
+    Slash = 48,
+    SlashEq = 49,
+    Percent = 50,
+    PercentEq = 51,
+    Amp = 52,
+    AmpAmp = 53,
+    AmpEq = 54,
+    Pipe = 55,
+    PipePipe = 56,
+    PipeEq = 57,
+    Caret = 58,
+    CaretEq = 59,
+    Eq = 60,
+    EqEq = 61,
+    Lt = 62,
+    LtEq = 63,
+    LtLt = 64,
+    LtLtEq = 65,
+    Gt = 66,
+    GtEq = 67,
+    GtGt = 68,
+    GtGtEq = 69,
+    Hash = 70,
+    HashHash = 71,
+
+    // C++ punctuators (only emitted when `Lang::Cxx`)
+    ColonColon = 80,
+    ArrowStar = 81,
+    DotStar = 82,
+    Spaceship = 83,
+
+    /// Unterminated literal, stray byte, or invalid UCN.
+    Invalid = 255,
+}
+
+impl TokenKind {
+    /// True for any string literal variant (`"..."`, `u8"..."`, `u"..."`, `U"..."`, `L"..."`).
+    #[inline]
+    pub const fn is_string_lit(self) -> bool {
+        matches!(
+            self,
+            TokenKind::StrLit
+                | TokenKind::U8StrLit
+                | TokenKind::U16StrLit
+                | TokenKind::U32StrLit
+                | TokenKind::WideStrLit
+        )
+    }
+
+    /// True for any character literal variant (`'...'`, `u8'...'`, `u'...'`, `U'...'`, `L'...'`).
+    #[inline]
+    pub const fn is_char_lit(self) -> bool {
+        matches!(
+            self,
+            TokenKind::CharLit
+                | TokenKind::U8CharLit
+                | TokenKind::U16CharLit
+                | TokenKind::U32CharLit
+                | TokenKind::WideCharLit
+        )
+    }
+
+    /// Returns the encoding prefix for string/character literals.
+    #[inline]
+    pub const fn literal_prefix(self) -> Option<LiteralPrefix> {
+        match self {
+            TokenKind::StrLit | TokenKind::CharLit => Some(LiteralPrefix::None),
+            TokenKind::U8StrLit | TokenKind::U8CharLit => Some(LiteralPrefix::Utf8),
+            TokenKind::U16StrLit | TokenKind::U16CharLit => Some(LiteralPrefix::Utf16),
+            TokenKind::U32StrLit | TokenKind::U32CharLit => Some(LiteralPrefix::Utf32),
+            TokenKind::WideStrLit | TokenKind::WideCharLit => Some(LiteralPrefix::Wide),
+            _ => None,
+        }
+    }
+
+    /// Canonical spelling for fixed punctuators, or `None` for identifiers/literals/sentinels.
+    pub const fn punct_str(self) -> Option<&'static str> {
+        match self {
+            TokenKind::LParen => Some("("),
+            TokenKind::RParen => Some(")"),
+            TokenKind::LBracket => Some("["),
+            TokenKind::RBracket => Some("]"),
+            TokenKind::LBrace => Some("{"),
+            TokenKind::RBrace => Some("}"),
+            TokenKind::Dot => Some("."),
+            TokenKind::Ellipsis => Some("..."),
+            TokenKind::Arrow => Some("->"),
+            TokenKind::Comma => Some(","),
+            TokenKind::Semi => Some(";"),
+            TokenKind::Colon => Some(":"),
+            TokenKind::Question => Some("?"),
+            TokenKind::Tilde => Some("~"),
+            TokenKind::Bang => Some("!"),
+            TokenKind::BangEq => Some("!="),
+            TokenKind::Plus => Some("+"),
+            TokenKind::PlusPlus => Some("++"),
+            TokenKind::PlusEq => Some("+="),
+            TokenKind::Minus => Some("-"),
+            TokenKind::MinusMinus => Some("--"),
+            TokenKind::MinusEq => Some("-="),
+            TokenKind::Star => Some("*"),
+            TokenKind::StarEq => Some("*="),
+            TokenKind::Slash => Some("/"),
+            TokenKind::SlashEq => Some("/="),
+            TokenKind::Percent => Some("%"),
+            TokenKind::PercentEq => Some("%="),
+            TokenKind::Amp => Some("&"),
+            TokenKind::AmpAmp => Some("&&"),
+            TokenKind::AmpEq => Some("&="),
+            TokenKind::Pipe => Some("|"),
+            TokenKind::PipePipe => Some("||"),
+            TokenKind::PipeEq => Some("|="),
+            TokenKind::Caret => Some("^"),
+            TokenKind::CaretEq => Some("^="),
+            TokenKind::Eq => Some("="),
+            TokenKind::EqEq => Some("=="),
+            TokenKind::Lt => Some("<"),
+            TokenKind::LtEq => Some("<="),
+            TokenKind::LtLt => Some("<<"),
+            TokenKind::LtLtEq => Some("<<="),
+            TokenKind::Gt => Some(">"),
+            TokenKind::GtEq => Some(">="),
+            TokenKind::GtGt => Some(">>"),
+            TokenKind::GtGtEq => Some(">>="),
+            TokenKind::Hash => Some("#"),
+            TokenKind::HashHash => Some("##"),
+            TokenKind::ColonColon => Some("::"),
+            TokenKind::ArrowStar => Some("->*"),
+            TokenKind::DotStar => Some(".*"),
+            TokenKind::Spaceship => Some("<=>"),
+            _ => None,
+        }
+    }
+}
+
+/// C11, C23, GNU, and gated C++ keywords (Phase 7 classification of [`TokenKind::Ident`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum Keyword {
+    // C89 / C99 / C11
+    Auto,
+    Break,
+    Case,
+    Char,
+    Const,
+    Continue,
+    Default,
+    Do,
+    Double,
+    Else,
+    Enum,
+    Extern,
+    Float,
+    For,
+    Goto,
+    If,
+    Inline,
+    Int,
+    Long,
+    Register,
+    Restrict,
+    Return,
+    Short,
+    Signed,
+    Sizeof,
+    Static,
+    Struct,
+    Switch,
+    Typedef,
+    Union,
+    Unsigned,
+    Void,
+    Volatile,
+    While,
+    Alignas,
+    Alignof,
+    Atomic,
+    Bool,
+    Complex,
+    Generic,
+    Imaginary,
+    Noreturn,
+    StaticAssert,
+    ThreadLocal,
+
+    // C23
+    BitInt,
+    Constexpr,
+    False,
+    Nullptr,
+    True,
+    Typeof,
+    TypeofUnqual,
+
+    // GNU / Apple / Clang extensions
+    Extension,
+    Attribute,
+    Asm,
+    AutoType,
+    Int128,
+    Float16,
+    Float128,
+    Nonnull,
+    Nullable,
+    NullUnspecified,
+
+    // C++ keywords (only returned when `Lang::Cxx`)
+    Class,
+    Namespace,
+    Template,
+    Typename,
+    Public,
+    Private,
+    Protected,
+    Virtual,
+    Override,
+    Final,
+    Using,
+    Noexcept,
+    Operator,
+    Friend,
+    Explicit,
+    Mutable,
+    New,
+    Delete,
+    This,
+    Throw,
+    Try,
+    Catch,
+    Decltype,
+    ConstCast,
+    DynamicCast,
+    ReinterpretCast,
+    StaticCast,
+    WcharT,
+    Char8T,
+    Char16T,
+    Char32T,
+}
+
+impl Keyword {
+    /// Classifies an identifier spelling according to `dialect` and `lang`.
+    pub fn from_bytes(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<Keyword> {
+        let is_c23 = matches!(dialect, CDialect::Gnu23);
+        let is_cxx = matches!(lang, Lang::Cxx);
+        match bytes {
+            b"auto" => Some(Keyword::Auto),
+            b"break" => Some(Keyword::Break),
+            b"case" => Some(Keyword::Case),
+            b"char" => Some(Keyword::Char),
+            b"const" | b"__const" | b"__const__" => Some(Keyword::Const),
+            b"continue" => Some(Keyword::Continue),
+            b"default" => Some(Keyword::Default),
+            b"do" => Some(Keyword::Do),
+            b"double" => Some(Keyword::Double),
+            b"else" => Some(Keyword::Else),
+            b"enum" => Some(Keyword::Enum),
+            b"extern" => Some(Keyword::Extern),
+            b"float" => Some(Keyword::Float),
+            b"for" => Some(Keyword::For),
+            b"goto" => Some(Keyword::Goto),
+            b"if" => Some(Keyword::If),
+            b"inline" | b"__inline" | b"__inline__" => Some(Keyword::Inline),
+            b"int" => Some(Keyword::Int),
+            b"long" => Some(Keyword::Long),
+            b"register" => Some(Keyword::Register),
+            b"restrict" | b"__restrict" | b"__restrict__" => Some(Keyword::Restrict),
+            b"return" => Some(Keyword::Return),
+            b"short" => Some(Keyword::Short),
+            b"signed" | b"__signed" | b"__signed__" => Some(Keyword::Signed),
+            b"sizeof" => Some(Keyword::Sizeof),
+            b"static" => Some(Keyword::Static),
+            b"struct" => Some(Keyword::Struct),
+            b"switch" => Some(Keyword::Switch),
+            b"typedef" => Some(Keyword::Typedef),
+            b"union" => Some(Keyword::Union),
+            b"unsigned" => Some(Keyword::Unsigned),
+            b"void" => Some(Keyword::Void),
+            b"volatile" | b"__volatile" | b"__volatile__" => Some(Keyword::Volatile),
+            b"while" => Some(Keyword::While),
+            b"_Alignas" => Some(Keyword::Alignas),
+            b"_Alignof" | b"__alignof" | b"__alignof__" => Some(Keyword::Alignof),
+            b"_Atomic" => Some(Keyword::Atomic),
+            b"_Bool" => Some(Keyword::Bool),
+            b"_Complex" | b"__complex" | b"__complex__" => Some(Keyword::Complex),
+            b"_Generic" => Some(Keyword::Generic),
+            b"_Imaginary" => Some(Keyword::Imaginary),
+            b"_Noreturn" => Some(Keyword::Noreturn),
+            b"_Static_assert" => Some(Keyword::StaticAssert),
+            b"_Thread_local" | b"__thread" => Some(Keyword::ThreadLocal),
+            b"_BitInt" => Some(Keyword::BitInt),
+
+            // GNU extensions (always recognized in Gnu11/Gnu17/Gnu23)
+            b"__extension__" => Some(Keyword::Extension),
+            b"__attribute" | b"__attribute__" => Some(Keyword::Attribute),
+            b"asm" | b"__asm" | b"__asm__" => Some(Keyword::Asm),
+            b"typeof" | b"__typeof" | b"__typeof__" => Some(Keyword::Typeof),
+            b"typeof_unqual" | b"__typeof_unqual__" => Some(Keyword::TypeofUnqual),
+            b"__auto_type" => Some(Keyword::AutoType),
+            b"__int128" | b"__int128_t" => Some(Keyword::Int128),
+            b"_Float16" | b"__fp16" => Some(Keyword::Float16),
+            b"_Float128" | b"__float128" => Some(Keyword::Float128),
+            b"_Nonnull" => Some(Keyword::Nonnull),
+            b"_Nullable" => Some(Keyword::Nullable),
+            b"_Null_unspecified" => Some(Keyword::NullUnspecified),
+
+            // C23 / C++ shared keywords
+            b"alignas" if is_c23 || is_cxx => Some(Keyword::Alignas),
+            b"alignof" if is_c23 || is_cxx => Some(Keyword::Alignof),
+            b"bool" if is_c23 || is_cxx => Some(Keyword::Bool),
+            b"constexpr" if is_c23 || is_cxx => Some(Keyword::Constexpr),
+            b"false" if is_c23 || is_cxx => Some(Keyword::False),
+            b"nullptr" if is_c23 || is_cxx => Some(Keyword::Nullptr),
+            b"static_assert" if is_c23 || is_cxx => Some(Keyword::StaticAssert),
+            b"thread_local" if is_c23 || is_cxx => Some(Keyword::ThreadLocal),
+            b"true" if is_c23 || is_cxx => Some(Keyword::True),
+
+            // C++-only keywords
+            b"class" if is_cxx => Some(Keyword::Class),
+            b"namespace" if is_cxx => Some(Keyword::Namespace),
+            b"template" if is_cxx => Some(Keyword::Template),
+            b"typename" if is_cxx => Some(Keyword::Typename),
+            b"public" if is_cxx => Some(Keyword::Public),
+            b"private" if is_cxx => Some(Keyword::Private),
+            b"protected" if is_cxx => Some(Keyword::Protected),
+            b"virtual" if is_cxx => Some(Keyword::Virtual),
+            b"override" if is_cxx => Some(Keyword::Override),
+            b"final" if is_cxx => Some(Keyword::Final),
+            b"using" if is_cxx => Some(Keyword::Using),
+            b"noexcept" if is_cxx => Some(Keyword::Noexcept),
+            b"operator" if is_cxx => Some(Keyword::Operator),
+            b"friend" if is_cxx => Some(Keyword::Friend),
+            b"explicit" if is_cxx => Some(Keyword::Explicit),
+            b"mutable" if is_cxx => Some(Keyword::Mutable),
+            b"new" if is_cxx => Some(Keyword::New),
+            b"delete" if is_cxx => Some(Keyword::Delete),
+            b"this" if is_cxx => Some(Keyword::This),
+            b"throw" if is_cxx => Some(Keyword::Throw),
+            b"try" if is_cxx => Some(Keyword::Try),
+            b"catch" if is_cxx => Some(Keyword::Catch),
+            b"decltype" if is_cxx => Some(Keyword::Decltype),
+            b"const_cast" if is_cxx => Some(Keyword::ConstCast),
+            b"dynamic_cast" if is_cxx => Some(Keyword::DynamicCast),
+            b"reinterpret_cast" if is_cxx => Some(Keyword::ReinterpretCast),
+            b"static_cast" if is_cxx => Some(Keyword::StaticCast),
+            b"wchar_t" if is_cxx => Some(Keyword::WcharT),
+            b"char8_t" if is_cxx => Some(Keyword::Char8T),
+            b"char16_t" if is_cxx => Some(Keyword::Char16T),
+            b"char32_t" if is_cxx => Some(Keyword::Char32T),
+
+            _ => None,
+        }
+    }
+}
+
+/// A compact `12 B` zero-copy token referencing a logical byte range inside the lexer's input.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RawToken {
+    pub start: u32,
+    pub len: u32,
+    pub kind: TokenKind,
+    pub flags: TokenFlags,
+}
+
+impl RawToken {
+    /// Exclusive logical end offset.
+    #[inline]
+    pub const fn end(self) -> u32 {
+        self.start.saturating_add(self.len)
+    }
+
+    /// Slices the token's text out of the lexer's input buffer.
+    #[inline]
+    pub fn bytes<'src>(self, src: &'src [u8]) -> &'src [u8] {
+        let s = self.start as usize;
+        let e = (self.start as usize).saturating_add(self.len as usize);
+        src.get(s..e).unwrap_or(b"")
+    }
+}
+
+/// Zero-copy, zero-allocation C11/C23/GNU/C++ lexer over a spliced byte slice (`24 B`).
+#[derive(Clone, Copy, Debug)]
+pub struct Lexer<'src> {
+    src: &'src [u8],
+    pos: u32,
+    dialect: CDialect,
+    lang: Lang,
+    at_line_start: bool,
+}
+
+impl<'src> Lexer<'src> {
+    /// Creates a new lexer at offset 0 of a Phase 1–2 spliced buffer.
+    #[inline]
+    pub const fn new(src: &'src [u8], dialect: CDialect, lang: Lang) -> Lexer<'src> {
+        Lexer { src, pos: 0, dialect, lang, at_line_start: true }
+    }
+
+    /// Current logical byte offset.
+    #[inline]
+    pub const fn offset(&self) -> u32 {
+        self.pos
+    }
+
+    /// Underlying spliced source slice.
+    #[inline]
+    pub const fn source(&self) -> &'src [u8] {
+        self.src
+    }
+
+    /// Dialect configured for this lexer.
+    #[inline]
+    pub const fn dialect(&self) -> CDialect {
+        self.dialect
+    }
+
+    /// Language (`C` or `Cxx`) configured for this lexer.
+    #[inline]
+    pub const fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos as usize).copied()
+    }
+
+    #[inline]
+    fn peek_at(&self, delta: usize) -> Option<u8> {
+        self.src.get((self.pos as usize).checked_add(delta)?).copied()
+    }
+
+    #[inline]
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    /// Skips horizontal whitespace (` `, `\t`, `\x0B`, `\x0C`) and comments (`//...`, `/*...*/`).
+    /// Does NOT consume `\n` (newlines are returned as [`TokenKind::Newline`] for `#` directives).
+    /// Returns `true` if any whitespace or comment was skipped.
+    fn skip_ws_and_comments(&mut self) -> bool {
+        let mut skipped = false;
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | 0x0B | 0x0C) => {
+                    self.pos += 1;
+                    skipped = true;
+                }
+                Some(b'/') if self.peek_at(1) == Some(b'/') => {
+                    self.pos += 2;
+                    while let Some(b) = self.peek() {
+                        if b == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    skipped = true;
+                }
+                Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    self.pos += 2;
+                    while let Some(b) = self.bump() {
+                        if b == b'*' && self.peek() == Some(b'/') {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                    skipped = true;
+                }
+                _ => break,
+            }
+        }
+        skipped
+    }
+
+    /// Lexes a header name (`<...>` or `"..."`) after `#include` / `#include_next` / `__has_include(`.
+    ///
+    /// If the next token does not begin with `<` or `"`, falls back to normal [`Self::next_token`]
+    /// so computed includes (`#include MACRO_NAME`) can be macro-expanded.
+    pub fn next_header_name(&mut self) -> RawToken {
+        let leading_space = self.skip_ws_and_comments();
+        let mut flags = TokenFlags::NONE;
+        if leading_space {
+            flags = flags.with(TokenFlags::LEADING_SPACE);
+        }
+        if self.at_line_start {
+            flags = flags.with(TokenFlags::START_OF_LINE);
+        }
+        let start = self.pos;
+        match self.peek() {
+            Some(b'<') => {
+                self.pos += 1;
+                self.at_line_start = false;
+                while let Some(b) = self.peek() {
+                    if b == b'\n' {
+                        return RawToken {
+                            start,
+                            len: self.pos - start,
+                            kind: TokenKind::Invalid,
+                            flags,
+                        };
+                    }
+                    self.pos += 1;
+                    if b == b'>' {
+                        return RawToken {
+                            start,
+                            len: self.pos - start,
+                            kind: TokenKind::HeaderNameAngle,
+                            flags,
+                        };
+                    }
+                }
+                RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
+            }
+            Some(b'"') => {
+                self.pos += 1;
+                self.at_line_start = false;
+                while let Some(b) = self.peek() {
+                    if b == b'\n' {
+                        return RawToken {
+                            start,
+                            len: self.pos - start,
+                            kind: TokenKind::Invalid,
+                            flags,
+                        };
+                    }
+                    self.pos += 1;
+                    if b == b'"' {
+                        return RawToken {
+                            start,
+                            len: self.pos - start,
+                            kind: TokenKind::HeaderNameQuote,
+                            flags,
+                        };
+                    }
+                }
+                RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
+            }
+            _ => {
+                // Rewind nothing; reuse `leading_space` by lexing the next regular token.
+                let mut tok = self.next_token_after_ws(leading_space);
+                if leading_space {
+                    tok.flags = tok.flags.with(TokenFlags::LEADING_SPACE);
+                }
+                tok
+            }
+        }
+    }
+
+    /// Returns the next preprocessing token (emitting [`TokenKind::Newline`] at line endings and
+    /// [`TokenKind::Eof`] at the end of input).
+    pub fn next_token(&mut self) -> RawToken {
+        let leading_space = self.skip_ws_and_comments();
+        self.next_token_after_ws(leading_space)
+    }
+
+    fn next_token_after_ws(&mut self, leading_space: bool) -> RawToken {
+        let mut flags = TokenFlags::NONE;
+        if leading_space {
+            flags = flags.with(TokenFlags::LEADING_SPACE);
+        }
+        if self.at_line_start {
+            flags = flags.with(TokenFlags::START_OF_LINE);
+        }
+
+        let start = self.pos;
+        let Some(b) = self.peek() else {
+            return RawToken { start, len: 0, kind: TokenKind::Eof, flags };
+        };
+
+        if b == b'\n' {
+            self.pos += 1;
+            self.at_line_start = true;
+            return RawToken { start, len: 1, kind: TokenKind::Newline, flags };
+        }
+        self.at_line_start = false;
+
+        // Prefixed string / char literals: `u8"..."`, `u8'...'`, `u"..."`, `u'...'`, `U"..."`, `U'...'`, `L"..."`, `L'...'`
+        if b == b'u' && self.peek_at(1) == Some(b'8') {
+            match self.peek_at(2) {
+                Some(b'"') => {
+                    self.pos += 2;
+                    return self.lex_quoted(start, b'"', TokenKind::U8StrLit, flags);
+                }
+                Some(b'\'') => {
+                    self.pos += 2;
+                    return self.lex_quoted(start, b'\'', TokenKind::U8CharLit, flags);
+                }
+                _ => {}
+            }
+        }
+        if matches!(b, b'u' | b'U' | b'L') {
+            match self.peek_at(1) {
+                Some(b'"') => {
+                    let kind = match b {
+                        b'u' => TokenKind::U16StrLit,
+                        b'U' => TokenKind::U32StrLit,
+                        _ => TokenKind::WideStrLit,
+                    };
+                    self.pos += 1;
+                    return self.lex_quoted(start, b'"', kind, flags);
+                }
+                Some(b'\'') => {
+                    let kind = match b {
+                        b'u' => TokenKind::U16CharLit,
+                        b'U' => TokenKind::U32CharLit,
+                        _ => TokenKind::WideCharLit,
+                    };
+                    self.pos += 1;
+                    return self.lex_quoted(start, b'\'', kind, flags);
+                }
+                _ => {}
+            }
+        }
+
+        // Plain string or char literals
+        if b == b'"' {
+            return self.lex_quoted(start, b'"', TokenKind::StrLit, flags);
+        }
+        if b == b'\'' {
+            return self.lex_quoted(start, b'\'', TokenKind::CharLit, flags);
+        }
+
+        // Identifiers (ASCII, `$`, non-ASCII UTF-8, or leading `\u`/`\U` UCN)
+        if is_ident_start(b) || (b == b'\\' && matches!(self.peek_at(1), Some(b'u' | b'U'))) {
+            return self.lex_ident(start, flags);
+        }
+
+        // Preprocessing numbers: `[0-9]` or `.` followed by `[0-9]`
+        if b.is_ascii_digit() || (b == b'.' && self.peek_at(1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            return self.lex_pp_number(start, flags);
+        }
+
+        // Punctuators
+        self.lex_punct(start, b, flags)
+    }
+
+    fn lex_ident(&mut self, start: u32, mut flags: TokenFlags) -> RawToken {
+        while let Some(b) = self.peek() {
+            if is_ident_continue(b) {
+                self.pos += 1;
+            } else if b == b'\\' && matches!(self.peek_at(1), Some(b'u' | b'U')) {
+                let Some(consumed) = scan_ucn(self.src, self.pos as usize) else {
+                    if self.pos == start {
+                        self.pos += 1;
+                        return RawToken {
+                            start,
+                            len: self.pos - start,
+                            kind: TokenKind::Invalid,
+                            flags,
+                        };
+                    }
+                    break;
+                };
+                self.pos += consumed as u32;
+                flags = flags.with(TokenFlags::HAS_UCN);
+            } else {
+                break;
+            }
+        }
+        RawToken { start, len: self.pos - start, kind: TokenKind::Ident, flags }
+    }
+
+    fn lex_pp_number(&mut self, start: u32, mut flags: TokenFlags) -> RawToken {
+        // Consume leading `.` if present, then the first digit.
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+        }
+        if self.peek().is_some() {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            match b {
+                b'e' | b'E' | b'p' | b'P' => {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(b'+' | b'-')) {
+                        self.pos += 1;
+                    }
+                }
+                b'\'' => {
+                    // C23 / C++14 digit separator: `'` followed by a digit or nondigit.
+                    if self.peek_at(1).is_some_and(|n| n.is_ascii_alphanumeric() || n == b'_') {
+                        self.pos += 2;
+                        flags = flags.with(TokenFlags::HAS_DIGIT_SEP);
+                    } else {
+                        break;
+                    }
+                }
+                b'.' => {
+                    self.pos += 1;
+                }
+                _ if is_ident_continue(b) => {
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        RawToken { start, len: self.pos - start, kind: TokenKind::Number, flags }
+    }
+
+    fn lex_quoted(
+        &mut self,
+        start: u32,
+        quote: u8,
+        kind: TokenKind,
+        mut flags: TokenFlags,
+    ) -> RawToken {
+        // Consume opening quote.
+        self.pos += 1;
+        while let Some(b) = self.peek() {
+            if b == b'\n' {
+                return RawToken {
+                    start,
+                    len: self.pos - start,
+                    kind: TokenKind::Invalid,
+                    flags,
+                };
+            }
+            self.pos += 1;
+            if b == quote {
+                return RawToken { start, len: self.pos - start, kind, flags };
+            }
+            if b == b'\\' {
+                if let Some(esc) = self.peek() {
+                    if esc == b'\n' {
+                        return RawToken {
+                            start,
+                            len: self.pos - start,
+                            kind: TokenKind::Invalid,
+                            flags,
+                        };
+                    }
+                    if matches!(esc, b'u' | b'U') {
+                        flags = flags.with(TokenFlags::HAS_UCN);
+                    }
+                    self.pos += 1;
+                } else {
+                    return RawToken {
+                        start,
+                        len: self.pos - start,
+                        kind: TokenKind::Invalid,
+                        flags,
+                    };
+                }
+            }
+        }
+        RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
+    }
+
+    fn lex_punct(&mut self, start: u32, b: u8, flags: TokenFlags) -> RawToken {
+        let is_cxx = matches!(self.lang, Lang::Cxx);
+        self.pos += 1;
+        let next = self.peek();
+        let next2 = self.peek_at(1);
+        let kind = match b {
+            b'(' => TokenKind::LParen,
+            b')' => TokenKind::RParen,
+            b'[' => TokenKind::LBracket,
+            b']' => TokenKind::RBracket,
+            b'{' => TokenKind::LBrace,
+            b'}' => TokenKind::RBrace,
+            b',' => TokenKind::Comma,
+            b';' => TokenKind::Semi,
+            b'?' => TokenKind::Question,
+            b'~' => TokenKind::Tilde,
+            b'.' => match (next, next2) {
+                (Some(b'.'), Some(b'.')) => {
+                    self.pos += 2;
+                    TokenKind::Ellipsis
+                }
+                (Some(b'*'), _) if is_cxx => {
+                    self.pos += 1;
+                    TokenKind::DotStar
+                }
+                _ => TokenKind::Dot,
+            },
+            b':' => match next {
+                Some(b':') if is_cxx => {
+                    self.pos += 1;
+                    TokenKind::ColonColon
+                }
+                // Digraph `:>` -> `]`
+                Some(b'>') => {
+                    self.pos += 1;
+                    TokenKind::RBracket
+                }
+                _ => TokenKind::Colon,
+            },
+            b'!' => {
+                if next == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::BangEq
+                } else {
+                    TokenKind::Bang
+                }
+            }
+            b'+' => match next {
+                Some(b'+') => {
+                    self.pos += 1;
+                    TokenKind::PlusPlus
+                }
+                Some(b'=') => {
+                    self.pos += 1;
+                    TokenKind::PlusEq
+                }
+                _ => TokenKind::Plus,
+            },
+            b'-' => match (next, next2) {
+                (Some(b'>'), Some(b'*')) if is_cxx => {
+                    self.pos += 2;
+                    TokenKind::ArrowStar
+                }
+                (Some(b'>'), _) => {
+                    self.pos += 1;
+                    TokenKind::Arrow
+                }
+                (Some(b'-'), _) => {
+                    self.pos += 1;
+                    TokenKind::MinusMinus
+                }
+                (Some(b'='), _) => {
+                    self.pos += 1;
+                    TokenKind::MinusEq
+                }
+                _ => TokenKind::Minus,
+            },
+            b'*' => {
+                if next == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                }
+            }
+            b'/' => {
+                if next == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            b'%' => match (next, next2) {
+                (Some(b'='), _) => {
+                    self.pos += 1;
+                    TokenKind::PercentEq
+                }
+                // Digraph `%>` -> `}`
+                (Some(b'>'), _) => {
+                    self.pos += 1;
+                    TokenKind::RBrace
+                }
+                // Digraph `%:%:` -> `##`
+                (Some(b':'), Some(b'%')) if self.peek_at(2) == Some(b':') => {
+                    self.pos += 3;
+                    TokenKind::HashHash
+                }
+                // Digraph `%:` -> `#`
+                (Some(b':'), _) => {
+                    self.pos += 1;
+                    TokenKind::Hash
+                }
+                _ => TokenKind::Percent,
+            },
+            b'&' => match next {
+                Some(b'&') => {
+                    self.pos += 1;
+                    TokenKind::AmpAmp
+                }
+                Some(b'=') => {
+                    self.pos += 1;
+                    TokenKind::AmpEq
+                }
+                _ => TokenKind::Amp,
+            },
+            b'|' => match next {
+                Some(b'|') => {
+                    self.pos += 1;
+                    TokenKind::PipePipe
+                }
+                Some(b'=') => {
+                    self.pos += 1;
+                    TokenKind::PipeEq
+                }
+                _ => TokenKind::Pipe,
+            },
+            b'^' => {
+                if next == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::CaretEq
+                } else {
+                    TokenKind::Caret
+                }
+            }
+            b'=' => {
+                if next == Some(b'=') {
+                    self.pos += 1;
+                    TokenKind::EqEq
+                } else {
+                    TokenKind::Eq
+                }
+            }
+            b'<' => match (next, next2) {
+                (Some(b'<'), Some(b'=')) => {
+                    self.pos += 2;
+                    TokenKind::LtLtEq
+                }
+                (Some(b'<'), _) => {
+                    self.pos += 1;
+                    TokenKind::LtLt
+                }
+                (Some(b'='), Some(b'>')) if is_cxx => {
+                    self.pos += 2;
+                    TokenKind::Spaceship
+                }
+                (Some(b'='), _) => {
+                    self.pos += 1;
+                    TokenKind::LtEq
+                }
+                // Digraph `<:` -> `[` (in C++ `<::` is `<` followed by `::`, not `[` `:`, unless `<:::` or `<::>`)
+                (Some(b':'), _)
+                    if !(is_cxx
+                        && next2 == Some(b':')
+                        && !matches!(self.peek_at(2), Some(b':' | b'>'))) =>
+                {
+                    self.pos += 1;
+                    TokenKind::LBracket
+                }
+                // Digraph `<%` -> `{`
+                (Some(b'%'), _) => {
+                    self.pos += 1;
+                    TokenKind::LBrace
+                }
+                _ => TokenKind::Lt,
+            },
+            b'>' => match (next, next2) {
+                (Some(b'>'), Some(b'=')) => {
+                    self.pos += 2;
+                    TokenKind::GtGtEq
+                }
+                (Some(b'>'), _) => {
+                    self.pos += 1;
+                    TokenKind::GtGt
+                }
+                (Some(b'='), _) => {
+                    self.pos += 1;
+                    TokenKind::GtEq
+                }
+                _ => TokenKind::Gt,
+            },
+            b'#' => {
+                if next == Some(b'#') {
+                    self.pos += 1;
+                    TokenKind::HashHash
+                } else {
+                    TokenKind::Hash
+                }
+            }
+            _ => TokenKind::Invalid,
+        };
+
+        RawToken { start, len: self.pos - start, kind, flags }
+    }
+}
+
+/// Parses an integer preprocessing-number literal (supporting decimal, `0x` hex, `0b` binary,
+/// `0` octal, C23 `'` digit separators, and `u`/`U`/`l`/`L`/`ll`/`LL`/`wb`/`WB` suffixes) into
+/// `(value: u64, unsigned: bool)`. Returns `None` for floating-point or invalid integer literals.
+pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let radix: u32;
+    if bytes[0] == b'0' && bytes.len() >= 2 {
+        match bytes[1] {
+            b'x' | b'X' => {
+                radix = 16;
+                i = 2;
+            }
+            b'b' | b'B' => {
+                radix = 2;
+                i = 2;
+            }
+            b'0'..=b'7' | b'\'' => {
+                radix = 8;
+                i = 1;
+            }
+            b'u' | b'U' | b'l' | b'L' | b'w' | b'W' => {
+                radix = 10;
+            }
+            b'.' | b'e' | b'E' | b'p' | b'P' => return None,
+            _ => return None,
+        }
+    } else {
+        radix = 10;
+    }
+
+    let mut value: u64 = 0;
+    let mut saw_digit = radix == 8; // leading `0` itself is a digit for octal `0`
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            continue;
+        }
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' if radix == 16 => (b - b'a' + 10) as u32,
+            b'A'..=b'F' if radix == 16 => (b - b'A' + 10) as u32,
+            _ => break,
+        };
+        if digit >= radix {
+            return None;
+        }
+        saw_digit = true;
+        value = value.wrapping_mul(radix as u64).wrapping_add(digit as u64);
+        i += 1;
+    }
+
+    if !saw_digit {
+        return None;
+    }
+
+    // Parse optional integer suffix (`u`/`U`, `l`/`L`, `ll`/`LL`, `wb`/`WB`).
+    let suffix = &bytes[i..];
+    let mut unsigned = false;
+    let mut j = 0;
+    let mut seen_u = false;
+    let mut seen_l = false;
+    let mut seen_wb = false;
+    while j < suffix.len() {
+        match suffix[j] {
+            b'u' | b'U' if !seen_u => {
+                seen_u = true;
+                unsigned = true;
+                j += 1;
+            }
+            b'l' | b'L' if !seen_l && !seen_wb => {
+                seen_l = true;
+                if j + 1 < suffix.len() && suffix[j + 1] == suffix[j] {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            b'w' | b'W'
+                if !seen_wb
+                    && !seen_l
+                    && j + 1 < suffix.len()
+                    && matches!(suffix[j + 1], b'b' | b'B') =>
+            {
+                seen_wb = true;
+                j += 2;
+            }
+            _ => return None,
+        }
+    }
+
+    // In C `#if`, values without `U` suffix that exceed `i64::MAX` promote to unsigned `uintmax_t`
+    // for hex/octal/binary literals (and on 64-bit targets for decimal overflow).
+    if !unsigned && radix != 10 && value > i64::MAX as u64 {
+        unsigned = true;
+    }
+
+    Some((value, unsigned))
+}
+
+/// Evaluates a C character literal token (e.g. `'a'`, `'\n'`, `'\x41'`, `L'x'`) to its integer value.
+pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
+    let start_quote = bytes.iter().position(|&b| b == b'\'')?;
+    let body = bytes.get(start_quote + 1..bytes.len().checked_sub(1)?)?;
+    if body.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut acc: u64 = 0;
+    while i < body.len() {
+        let ch: u32 = if body[i] == b'\\' {
+            i += 1;
+            if i >= body.len() {
+                return None;
+            }
+            let esc = body[i];
+            i += 1;
+            match esc {
+                b'\'' => b'\'' as u32,
+                b'"' => b'"' as u32,
+                b'?' => b'?' as u32,
+                b'\\' => b'\\' as u32,
+                b'a' => 0x07,
+                b'b' => 0x08,
+                b'e' => 0x1B, // GNU escape
+                b'f' => 0x0C,
+                b'n' => b'\n' as u32,
+                b'r' => b'\r' as u32,
+                b't' => b'\t' as u32,
+                b'v' => 0x0B,
+                b'0'..=b'7' => {
+                    let mut val = (esc - b'0') as u32;
+                    let mut count = 1;
+                    while count < 3 && i < body.len() && matches!(body[i], b'0'..=b'7') {
+                        val = (val << 3) | (body[i] - b'0') as u32;
+                        i += 1;
+                        count += 1;
+                    }
+                    val
+                }
+                b'x' => {
+                    let mut val: u32 = 0;
+                    let mut saw = false;
+                    while i < body.len() {
+                        let Some(d) = hex_digit(body[i]) else { break };
+                        val = val.wrapping_mul(16).wrapping_add(d);
+                        i += 1;
+                        saw = true;
+                    }
+                    if !saw {
+                        return None;
+                    }
+                    val
+                }
+                b'u' | b'U' => {
+                    let need = if esc == b'u' { 4 } else { 8 };
+                    let mut val: u32 = 0;
+                    for _ in 0..need {
+                        if i >= body.len() {
+                            return None;
+                        }
+                        let d = hex_digit(body[i])?;
+                        val = (val << 4) | d;
+                        i += 1;
+                    }
+                    val
+                }
+                other => other as u32,
+            }
+        } else {
+            let v = body[i] as u32;
+            i += 1;
+            v
+        };
+        acc = (acc << 8) | (ch as u64 & 0xFFFF_FFFF);
+    }
+    Some(acc as i64)
+}
+
+#[inline]
+pub(crate) const fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+#[inline]
+pub(crate) const fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+#[inline]
+fn hex_digit(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+/// Checks for `\uXXXX` (6 bytes) or `\UXXXXXXXX` (10 bytes) starting at `src[pos] == b'\\'`.
+fn scan_ucn(src: &[u8], pos: usize) -> Option<usize> {
+    if src.get(pos) != Some(&b'\\') {
+        return None;
+    }
+    let need = match src.get(pos + 1) {
+        Some(b'u') => 4usize,
+        Some(b'U') => 8usize,
+        _ => return None,
+    };
+    let end = pos + 2 + need;
+    if end > src.len() {
+        return None;
+    }
+    for &b in &src[pos + 2..end] {
+        if !b.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    Some(2 + need)
+}
