@@ -568,39 +568,41 @@ struct ParsedManifest {
 }
 
 fn parse_crate_manifest(_path: &str, text: &str, alloc: Alloc<'_>) -> Option<ParsedManifest> {
-    let doc = Document::parse_in(text, Limits::CARGO, alloc).ok()?;
-    let root = doc.root();
-    let pkg = root.get("package")?;
-    let name = pkg.get("name")?.as_str()?.to_owned();
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let root = doc.root();
+        let pkg = root.get("package")?;
+        let name = pkg.get("name")?.as_str()?.to_owned();
 
-    let is_proc_macro = root
-        .get("lib")
-        .and_then(|lib| lib.get("proc-macro"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        let is_proc_macro = root
+            .get("lib")
+            .and_then(|lib| lib.get("proc-macro"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
-    let mut deps = Vec::new();
-    for (sec_key, section) in [
-        ("dependencies", DepSection::Normal),
-        ("dev-dependencies", DepSection::Dev),
-        ("build-dependencies", DepSection::Build),
-    ] {
-        if let Some(table) = root.get(sec_key) {
-            for val in table.children() {
-                let k = val.key();
-                let pkg_name = val
-                    .get("package")
-                    .and_then(|p| p.as_str())
-                    .unwrap_or(k)
-                    .to_owned();
-                let is_local = val.get("path").is_some()
-                    || val.get("workspace").and_then(|w| w.as_bool()).unwrap_or(false);
-                deps.push((pkg_name, section, is_local));
+        let mut deps = Vec::new();
+        for (sec_key, section) in [
+            ("dependencies", DepSection::Normal),
+            ("dev-dependencies", DepSection::Dev),
+            ("build-dependencies", DepSection::Build),
+        ] {
+            if let Some(table) = root.get(sec_key) {
+                for val in table.children() {
+                    let k = val.key();
+                    let pkg_name = val
+                        .get("package")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or(k)
+                        .to_owned();
+                    let is_local = val.get("path").is_some()
+                        || val.get("workspace").and_then(|w| w.as_bool()).unwrap_or(false);
+                    deps.push((pkg_name, section, is_local));
+                }
             }
         }
-    }
 
-    Some(ParsedManifest { name, is_proc_macro, deps })
+        Some(ParsedManifest { name, is_proc_macro, deps })
+    })
+    .ok()?
 }
 
 fn parent_dir(path: &str) -> String {

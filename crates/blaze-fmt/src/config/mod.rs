@@ -525,26 +525,27 @@ impl Config {
         version: Option<Version>,
         alloc: Alloc<'_>,
     ) -> Result<Config, ConfigError> {
-        let doc = blaze_toml::Document::parse_in(toml, blaze_toml::Limits::CARGO, alloc)
-            .map_err(|error| {
-                let (line, column) = error.line_col(toml);
-                ConfigError::Toml {
+        let parsed_config = blaze_toml::Document::with_parsed(toml, blaze_toml::Limits::CARGO, alloc, |doc| {
+            let root = doc.root();
+            let refused = refused_options(root, toml);
+            if !refused.is_empty() {
+                return Err(ConfigError::Refused {
                     file: file_path.to_owned(),
-                    line,
-                    column,
-                    error,
-                }
-            })?;
-        let root = doc.root();
-        let refused = refused_options(root, toml);
-        if !refused.is_empty() {
-            return Err(ConfigError::Refused {
-                file: file_path.to_owned(),
-                options: refused,
-            });
-        }
+                    options: refused,
+                });
+            }
 
-        let parsed_config = PartialConfig::read_toml(root, toml, file_path)?;
+            PartialConfig::read_toml(root, toml, file_path)
+        })
+        .map_err(|error| {
+            let (line, column) = error.line_col(toml);
+            ConfigError::Toml {
+                file: file_path.to_owned(),
+                line,
+                column,
+                error,
+            }
+        })??;
         let dir = file_path.parent().ok_or_else(|| ConfigError::NoParent {
             file: file_path.to_owned(),
         })?;
@@ -555,8 +556,8 @@ impl Config {
 /// The options of a rustfmt.toml that blaze fmt refuses, each with why and its line: a name
 /// that is none of rustfmt 1.11.0's options (the pinned nightly's), and a non-empty `ignore`,
 /// whose gitignore matching is not ported (`ignore_path`).
-fn refused_options<A: core::alloc::Allocator>(
-    table: blaze_toml::Item<'_, '_, A>,
+fn refused_options(
+    table: blaze_toml::Item<'_, '_, '_>,
     text: &str,
 ) -> Vec<String> {
     let mut refused = Vec::new(); // alloc: the refused options of one config file, for its error

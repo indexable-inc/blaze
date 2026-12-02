@@ -177,12 +177,16 @@ fn read_file(root: &Path, path: &str) -> Result<Option<String>, ReadError> {
     }
 }
 
-/// The TOML text `text` of the file `file` (named in errors), as a document.
-fn read_toml<'t>(file: &str, text: &'t str) -> Result<toml::Doc<'t>, ReadError> {
-    toml::read(text).map_err(|e| {
+/// The TOML text `text` of the file `file` (named in errors), parsed and passed to `f`.
+fn with_toml<'t, R>(
+    file: &str,
+    text: &'t str,
+    f: impl for<'id> FnOnce(&toml::Doc<'t, 'id>) -> Result<R, ReadError>,
+) -> Result<R, ReadError> {
+    toml::with_read(text, f).map_err(|e| {
         let (line, col) = e.line_col(text);
         ReadError::Toml { file: file.to_owned(), line, col, what: e.what }
-    })
+    })?
 }
 
 /// `rel` from the directory `dir` (both from the root; `""` is the root), lexically; `None` when
@@ -269,7 +273,7 @@ fn member_dirs_of(root: &Path, ws_dir: &str, ws_text: &str) -> Result<BTreeSet<S
 
 /// The directory the dependency `value` (of the manifest `file` in `dir`) names by `path`, or
 /// `None` for a registry or git package. Not for `workspace = true`: [`dep_dir`] resolves that.
-fn path_dir(dir: &str, file: &str, value: toml::Node<'_, '_>) -> Result<Option<String>, ReadError> {
+fn path_dir(dir: &str, file: &str, value: toml::Node<'_, '_, '_>) -> Result<Option<String>, ReadError> {
     let line = value.line_col().0;
     let Some(path) = value.get("path") else { return Ok(None) };
     let Some(path) = path.as_str() else {
@@ -280,7 +284,7 @@ fn path_dir(dir: &str, file: &str, value: toml::Node<'_, '_>) -> Result<Option<S
 
 /// The directory the dependency `value` resolves to: its own `path`, or for `workspace = true`
 /// its workspace root's entry's; `None` for a registry or git package.
-fn dep_dir(dir: &str, file: &str, value: toml::Node<'_, '_>, ws_dir: &str, ws_file: &str, ws_deps: Option<toml::Node<'_, '_>>) -> Result<Option<String>, ReadError> {
+fn dep_dir(dir: &str, file: &str, value: toml::Node<'_, '_, '_>, ws_dir: &str, ws_file: &str, ws_deps: Option<toml::Node<'_, '_, '_>>) -> Result<Option<String>, ReadError> {
     if !value.is_table() {
         // A version string: a registry package.
         return Ok(None);
@@ -298,57 +302,49 @@ fn dep_dir(dir: &str, file: &str, value: toml::Node<'_, '_>, ws_dir: &str, ws_fi
 }
 
 /// The package of the directory `dir`.
-fn package_of(root: &Path, dir: &str, member: bool, ws_dir: &str, ws_file: &str, ws_deps: Option<toml::Node<'_, '_>>) -> Result<Package, ReadError> {
+fn package_of(root: &Path, dir: &str, member: bool, ws_dir: &str, ws_file: &str, ws_deps: Option<toml::Node<'_, '_, '_>>) -> Result<Package, ReadError> {
     let file = format!("{dir}/Cargo.toml");
     let Some(text) = read_file(root, &file)? else { return Err(ReadError::Missing { path: file, what: "the manifest of a package the workspace reaches" }) };
-    let doc = read_toml(&file, &text)?;
-    let table = doc.root();
-    let description = table.get("package").and_then(|it| it.get("description")).and_then(|it| it.as_str()).map(str::to_owned);
-    let on_disk = root.join(dir);
-    let binary = table.get("bin").is_some() || on_disk.join("src/main.rs").is_file() || on_disk.join("src/bin").is_dir();
-    let mut tables = Vec::new();
-    for name in DEP_TABLES {
-        tables.extend(table.get(name));
-    }
-    if let Some(targets) = table.get("target") {
-        for target in targets.children() {
-            for name in DEP_TABLES {
-                tables.extend(target.get(name));
-            }
+    with_toml(&file, &text, |doc| {
+        let table = doc.root();
+        let description = table.get("package").and_then(|it| it.get("description")).and_then(|it| it.as_str()).map(str::to_owned);
+        let on_disk = root.join(dir);
+        let binary = table.get("bin").is_some() || on_disk.join("src/main.rs").is_file() || on_disk.join("src/bin").is_dir();
+        let mut tables = Vec::new();
+        for name in DEP_TABLES {
+            tables.extend(table.get(name));
         }
-    }
-    let mut uses = BTreeSet::new();
-    for deps in tables {
-        if !deps.is_table() {
-            return Err(ReadError::Shape { file: file.clone(), line: deps.line_col().0, key: deps.key().to_owned(), want: "a table" });
-        }
-        for value in deps.children() {
-            if let Some(used) = dep_dir(dir, &file, value, ws_dir, ws_file, ws_deps)? {
-                if used != dir {
-                    uses.insert(used);
+        if let Some(targets) = table.get("target") {
+            for target in targets.children() {
+                for name in DEP_TABLES {
+                    tables.extend(target.get(name));
                 }
             }
         }
-    }
-    Ok(Package { member, binary, description, uses })
+        let mut uses = BTreeSet::new();
+        for deps in tables {
+            if !deps.is_table() {
+                return Err(ReadError::Shape { file: file.clone(), line: deps.line_col().0, key: deps.key().to_owned(), want: "a table" });
+            }
+            for value in deps.children() {
+                if let Some(used) = dep_dir(dir, &file, value, ws_dir, ws_file, ws_deps)? {
+                    if used != dir {
+                        uses.insert(used);
+                    }
+                }
+            }
+        }
+        Ok(Package { member, binary, description, uses })
+    })
 }
 
-/// Every package the workspaces at `root` reach (W1 `Cargo.toml` + W2 `apps/Cargo.toml` when
-/// present): all members, and what their normal and build dependencies reach by path.
-fn graph(root: &Path) -> Result<Graph, ReadError> {
-    let Some(text) = read_file(root, ROOT)? else { return Err(ReadError::Missing { path: ROOT.to_owned(), what: "the root manifest" }) };
-    let doc = read_toml(ROOT, &text)?;
-    let root_deps = doc.root().get("workspace").and_then(|it| it.get("dependencies"));
-    let w1_members = member_dirs_of(root, "", &text)?;
-
-    let apps_text = read_file(root, "apps/Cargo.toml")?;
-    let apps_doc = apps_text.as_deref().map(|t| read_toml("apps/Cargo.toml", t)).transpose()?;
-    let apps_deps = apps_doc.as_ref().and_then(|d| d.root().get("workspace")).and_then(|it| it.get("dependencies"));
-    let w2_members = match apps_text.as_deref() {
-        Some(t) => member_dirs_of(root, "apps", t)?,
-        None => BTreeSet::new(),
-    };
-
+fn graph_from(
+    root: &Path,
+    w1_members: &BTreeSet<String>,
+    w2_members: &BTreeSet<String>,
+    root_deps: Option<toml::Node<'_, '_, '_>>,
+    apps_deps: Option<toml::Node<'_, '_, '_>>,
+) -> Result<Graph, ReadError> {
     let mut all_members = w1_members.clone();
     all_members.extend(w2_members.iter().cloned());
     let mut todo: Vec<(String, bool)> = Vec::new();
@@ -365,12 +361,11 @@ fn graph(root: &Path) -> Result<Graph, ReadError> {
             continue;
         }
         let is_w2 = in_w2 || w2_members.contains(&dir);
-        let (ws_dir, ws_file, ws_deps) = if is_w2 {
-            ("apps", "apps/Cargo.toml", apps_deps)
+        let package = if is_w2 {
+            package_of(root, &dir, all_members.contains(&dir), "apps", "apps/Cargo.toml", apps_deps)?
         } else {
-            ("", ROOT, root_deps)
+            package_of(root, &dir, all_members.contains(&dir), "", ROOT, root_deps)?
         };
-        let package = package_of(root, &dir, all_members.contains(&dir), ws_dir, ws_file, ws_deps)?;
         for used in &package.uses {
             if !packages.contains_key(used) {
                 todo.push((used.clone(), w2_members.contains(used)));
@@ -379,6 +374,29 @@ fn graph(root: &Path) -> Result<Graph, ReadError> {
         packages.insert(dir, package);
     }
     Ok(Graph { packages })
+}
+
+/// Every package the workspaces at `root` reach (W1 `Cargo.toml` + W2 `apps/Cargo.toml` when
+/// present): all members, and what their normal and build dependencies reach by path.
+fn graph(root: &Path) -> Result<Graph, ReadError> {
+    let Some(text) = read_file(root, ROOT)? else { return Err(ReadError::Missing { path: ROOT.to_owned(), what: "the root manifest" }) };
+    with_toml(ROOT, &text, |doc| {
+        let root_deps = doc.root().get("workspace").and_then(|it| it.get("dependencies"));
+        let w1_members = member_dirs_of(root, "", &text)?;
+
+        let apps_text = read_file(root, "apps/Cargo.toml")?;
+        let w2_members = match apps_text.as_deref() {
+            Some(t) => member_dirs_of(root, "apps", t)?,
+            None => BTreeSet::new(),
+        };
+        match apps_text.as_deref() {
+            Some(t) => with_toml("apps/Cargo.toml", t, |apps_doc| {
+                let apps_deps = apps_doc.root().get("workspace").and_then(|it| it.get("dependencies"));
+                graph_from(root, &w1_members, &w2_members, root_deps, apps_deps)
+            }),
+            None => graph_from(root, &w1_members, &w2_members, root_deps, None),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

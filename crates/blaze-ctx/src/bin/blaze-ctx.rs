@@ -535,17 +535,18 @@ impl Run<'_> {
         }
         let bytes = self.read(frame, &root_toml)?;
         let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CtxError::NotUtf8(root_toml))?;
-        let doc = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, self.alloc)
-            .map_err(CtxError::Workspace)?;
-        if let Some(ws) = doc.root().get("workspace")
-            && let Some(exc) = ws.get("exclude")
-        {
-            for item in exc.children() {
-                if let Some(s) = item.as_str() {
-                    excluded.push(AString::from_str_in(s, self.alloc));
+        blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, self.alloc, |doc| {
+            if let Some(ws) = doc.root().get("workspace")
+                && let Some(exc) = ws.get("exclude")
+            {
+                for item in exc.children() {
+                    if let Some(s) = item.as_str() {
+                        excluded.push(AString::from_str_in(s, self.alloc));
+                    }
                 }
             }
-        }
+        })
+        .map_err(CtxError::Workspace)?;
         Ok(excluded)
     }
 

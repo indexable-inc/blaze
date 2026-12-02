@@ -312,8 +312,8 @@ pub enum Rule {
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
     /// Three or more adjacent `Vec`/`AVec`/`StdVec` local declarations or struct fields where a
-    /// single-allocation `blaze_own::Soa` / `blaze_own::soa!` shares one length, capacity, and
-    /// backing block. The lint `blaze::parallel_vecs`.
+    /// single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!`
+    /// shares one length, capacity, and backing block. The lint `blaze::parallel_vecs`.
     ParallelVecs = 46,
     /// Violation of an opt-in `#[blaze::cost(...)]` complexity contract (time, space, or sync):
     /// a TYPED rule, decided by the body check (blaze-typeck rules/cost.rs), never by this
@@ -1484,7 +1484,7 @@ pub enum Owner {
     Deque = 1,
     /// `blaze_own::FixedVec`.
     Fixed = 2,
-    /// `blaze_own::Soa`, `ASoa`.
+    /// `blaze_own::UnmanagedSoa`, `blaze_own::FrameSoa`.
     Soa = 3,
 }
 

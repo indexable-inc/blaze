@@ -32,9 +32,8 @@ fn version_req(text: &str) -> VersionReq {
 
 /// `text` read as TOML and lowered, as a manifest's table is handed to [`Settings::parse`].
 fn toml_value(text: &str) -> blaze_data::Value<Global> {
-    blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, Global)
+    blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, Global, |doc| doc.to_value_in(Global))
         .unwrap_or_else(|why| panic!("`{text}` is TOML: {}", why.display(text)))
-        .to_value_in(Global)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -567,19 +566,23 @@ fn pins_read_back_what_they_render_and_refuse_sha1() {
     pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "b".repeat(40))), tree: tree_of("db") });
     let mut text = String::new();
     pins.render(&mut text);
-    let doc = blaze_toml::Document::parse_in(&text, blaze_toml::Limits::CARGO, Global).unwrap();
     let mut again = SourcePins::default();
     let bad = |why: String| why;
-    again.parse_git(doc.root().get("git").unwrap(), &bad).unwrap();
-    again.parse_advisories(doc.root().get("advisories").unwrap(), &bad).unwrap();
+    blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, Global, |doc| {
+        again.parse_git(doc.root().get("git").unwrap(), &bad).unwrap();
+        again.parse_advisories(doc.root().get("advisories").unwrap(), &bad).unwrap();
+    })
+    .unwrap();
     assert_eq!(again, pins);
     let mut twice = String::new();
     again.render(&mut twice);
     assert_eq!(twice, text, "a render is a fixed point");
 
     let weak = format!("[git.\"{FORK}\"]\n{COMMIT} = \"sha1:{}\"\n", "0".repeat(40));
-    let doc = blaze_toml::Document::parse_in(&weak, blaze_toml::Limits::CARGO, Global).unwrap();
-    let said = SourcePins::default().parse_git(doc.root().get("git").unwrap(), &bad).unwrap_err();
+    let said = blaze_toml::Document::with_parsed(&weak, blaze_toml::Limits::CARGO, Global, |doc| {
+        SourcePins::default().parse_git(doc.root().get("git").unwrap(), &bad).unwrap_err()
+    })
+    .unwrap();
     assert!(said.contains("sha1") || said.contains("SHA-1"), "{said}");
 }
 

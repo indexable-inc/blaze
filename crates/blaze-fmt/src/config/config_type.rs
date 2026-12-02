@@ -1,6 +1,5 @@
 // Follows `src/tools/rustfmt/src/config/config_type.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use core::alloc::Allocator;
 use std::collections::HashSet;
 use core::fmt;
 use std::path::PathBuf;
@@ -30,7 +29,7 @@ pub(crate) trait ConfigType: Sized {
 
     /// The option's value as a rustfmt.toml writes it, read from its TOML item; a value of
     /// another shape is refused, naming where in the item.
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal>;
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal>;
 
     /// The option's value as TOML in `alloc`, for `--print-config`.
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm>;
@@ -47,7 +46,7 @@ pub struct OptionRefusal {
 }
 
 impl OptionRefusal {
-    fn new<A: Allocator>(item: Item<'_, '_, A>, what: Refusal) -> OptionRefusal {
+    fn new(item: Item<'_, '_, '_>, what: Refusal) -> OptionRefusal {
         OptionRefusal {
             at: item.span().start,
             below: String::new(),
@@ -55,7 +54,7 @@ impl OptionRefusal {
         }
     }
 
-    fn expected<A: Allocator>(item: Item<'_, '_, A>, expected: &'static str) -> OptionRefusal {
+    fn expected(item: Item<'_, '_, '_>, expected: &'static str) -> OptionRefusal {
         OptionRefusal::new(
             item,
             Refusal::Expected {
@@ -148,8 +147,8 @@ pub(crate) fn toml_text<'a>(text: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
 }
 
 /// The strings of a TOML array, each refused by its index when it is not one.
-fn toml_strings<'d, A: Allocator>(
-    item: Item<'d, '_, A>,
+fn toml_strings<'d>(
+    item: Item<'d, '_, '_>,
 ) -> Result<Vec<&'d str>, OptionRefusal> {
     if !item.is_array() {
         return Err(OptionRefusal::expected(item, "an array of strings"));
@@ -178,7 +177,7 @@ impl ConfigType for bool {
         String::from("<boolean>")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         item.as_bool()
             .ok_or_else(|| OptionRefusal::expected(item, "a boolean"))
     }
@@ -193,7 +192,7 @@ impl ConfigType for usize {
         String::from("<unsigned integer>")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         let n = item
             .as_integer()
             .ok_or_else(|| OptionRefusal::expected(item, "an unsigned integer"))?;
@@ -210,7 +209,7 @@ impl ConfigType for isize {
         String::from("<signed integer>")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         let n = item
             .as_integer()
             .ok_or_else(|| OptionRefusal::expected(item, "a signed integer"))?;
@@ -227,7 +226,7 @@ impl ConfigType for String {
         String::from("<string>")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         item.as_str()
             .map(str::to_owned)
             .ok_or_else(|| OptionRefusal::expected(item, "a string"))
@@ -243,7 +242,7 @@ impl ConfigType for FileLines {
         String::from("<json>")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         Err(OptionRefusal::new(item, Refusal::CliOnly))
     }
 
@@ -257,7 +256,7 @@ impl ConfigType for MacroSelectors {
         String::from("[<string>, ...]")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         let selectors = toml_strings(item)?
             .into_iter()
             .map(|name| {
@@ -279,7 +278,7 @@ impl ConfigType for WidthHeuristics {
         String::new()
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         if !item.is_table() {
             return Err(OptionRefusal::expected(item, "a table"));
         }
@@ -351,7 +350,7 @@ impl ConfigType for IgnoreList {
         String::from("[<string>,..]")
     }
 
-    fn from_toml<A: Allocator>(item: Item<'_, '_, A>) -> Result<Self, OptionRefusal> {
+    fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal> {
         let paths: HashSet<PathBuf> = toml_strings(item)?
             .into_iter()
             .map(PathBuf::from)
@@ -413,8 +412,8 @@ macro_rules! create_config {
             /// The options of the rustfmt.toml `file`, whose text `text` is and whose root table
             /// `root` is, each read by its type's `ConfigType::from_toml`. Every key is an option:
             /// `refused_options` refuses the file otherwise, before this runs.
-            fn read_toml<A: ::core::alloc::Allocator>(
-                root: ::blaze_toml::Item<'_, '_, A>,
+            fn read_toml(
+                root: ::blaze_toml::Item<'_, '_, '_>,
                 text: &str,
                 file: &Path,
             ) -> Result<PartialConfig, ConfigError> {

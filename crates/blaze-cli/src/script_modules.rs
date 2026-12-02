@@ -454,9 +454,11 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let read_allowlist = |toml_text: &str| {
-            let doc = blaze_toml::Document::parse_in(toml_text, blaze_toml::Limits::CARGO, alloc)
-                .expect("parse manifest");
-            UnsafeScriptAllowlist::read(&doc, alloc).expect("read unsafe-scripts")
+            blaze_toml::Document::with_parsed(toml_text, blaze_toml::Limits::CARGO, alloc, |doc| {
+                UnsafeScriptAllowlist::read(doc, alloc)
+            })
+            .expect("parse manifest")
+            .expect("read unsafe-scripts")
         };
 
         let none = read_allowlist("[workspace]\nmembers = []\n");

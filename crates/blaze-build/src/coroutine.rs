@@ -309,7 +309,7 @@ pub(super) fn own_block(types: PTys<'_>, t: PTy) -> Option<ExprId> {
 
 use super::signature_error as co_err;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The ground type of `async` block `e` of this body: its identity at this instance's
     /// arguments ([`identity`]). Its output is the world's fact of that identity
     /// ([`Self::coroutine_parts`]).
@@ -1288,14 +1288,25 @@ pub fn build_do_machine_body<A: Allocator + Copy>(
     if usize::try_from(generics).ok() != Some(subst.args.len()) {
         return Err(BuildError::Malformed { what: "an instance whose argument count is not its fn's generic count" });
     }
-    let mut w = Walk::new(body, checked, subst, adts, alloc);
-    w.scan_flags()?;
-    let shape = w.run_do_machine(sig, grace_max_steps)?;
-    let func = w.b.finish().map_err(|error| match error {
-        blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
-        other => BuildError::Lir(other),
-    })?;
-    Ok((func, shape))
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.scan_flags()?;
+        let shape = w.run_do_machine(sig, grace_max_steps)?;
+        let Walk { b, pat_state, expr_state, .. } = LinearGuard::dismiss(w);
+        {
+            let _g = LinearGuard::new(expr_state, move |e| e.free(&balloc));
+            pat_state.free(&balloc);
+        }
+        let func = b.finish().map_err(|error| match error {
+            blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
+            other => BuildError::Lir(other),
+        })?;
+        Ok((func, shape))
+    })
 }
 
 /// Builds a type-checked one-shot lexical `.do` body and feeds it directly into
@@ -1371,16 +1382,24 @@ pub(crate) fn build<A: Allocator + Copy>(
         blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
         other => BuildError::Lir(other),
     };
-    let (func, shape, refs, statics, thread_locals, vtables, names, copy_insts) = {
-        let mut w = Walk::new(&view, checked, &mut *subst, adts, alloc);
+    let (func, shape, refs, statics, thread_locals, vtables, names, copy_insts) = with_brand(|brand| -> Result<_, BuildError> {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&view, checked, &mut *subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
         w.names = plan.map(|p| super::state_names::Names::new(p.names, p.plant, root, alloc));
         w.scan_flags()?;
         let shape = w.run_coroutine(block)?;
         // `poll` on a finished state: the library's two panics, when it declares them.
         let panics = w.coroutine_panics()?;
-        let Walk { b, refs, statics, thread_locals, vtables, names, copy_insts, .. } = w;
-        (b.finish().map_err(lir)?, (shape, panics), refs, statics, thread_locals, vtables, names, copy_insts)
-    };
+        let Walk { b, refs, statics, thread_locals, vtables, names, copy_insts, pat_state, expr_state, .. } = LinearGuard::dismiss(w);
+        {
+            let _g = LinearGuard::new(expr_state, move |e| e.free(&balloc));
+            pat_state.free(&balloc);
+        }
+        Ok((b.finish().map_err(lir)?, (shape, panics), refs, statics, thread_locals, vtables, names, copy_insts))
+    })?;
     let (shape, panics) = shape;
     let split = match (plan, &names) {
         (Some(p), Some(n)) => {
@@ -1403,11 +1422,15 @@ pub(crate) fn build<A: Allocator + Copy>(
         Some(p) => (p.laid.shape, p.laid.niche),
         None => (StateShape::of(&split.layout), crate::niche_of(&split.layout)),
     };
-    let poll = {
-        let mut w = Walk::new(&view, checked, &mut *subst, adts, alloc);
+    let poll = with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&view, checked, &mut *subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
         w.run_poll_entry(block)?;
-        w.into_built()?
-    };
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })?;
     // The split's functions are blaze-lir's rewrite of the walk's: its `unreachable`s are not
     // the walk's one for one, so they carry no trap table (a fault there names no construct).
     // The split's two functions verified here, once (D163): blaze-lir's split checks its output

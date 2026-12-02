@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use blaze_format::Aligned;
-use blaze_own::{AVec, Vec as Own};
+use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -81,17 +81,20 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 registry.plant = plant;
                 let listing: Vec<(Name, &[u8])> =
                     directory.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
-                let mut live = Entries::new_in(blaze_own::testing::heap().alloc());
-                registry.read(&listing, &table, &mut live, &mut effects).map_err(harness)?;
-                for entry in live.iter() {
-                    oracle(table.start_of(entry.name.pid) == Some(entry.name.start), || {
-                        format!(
-                            "a read listed run {}-{}, a dead run",
-                            entry.name.pid.0, entry.name.start.0
-                        )
-                    })?;
-                }
-                let listed = live.len();
+                let listed = with_brand(|brand| -> Result<usize, Broke> {
+                    let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+                    let mut live = LinearGuard::new(Entries::new(), |entries| entries.free(&alloc));
+                    registry.read(&listing, &table, &mut live, &alloc, &mut effects).map_err(harness)?;
+                    for entry in live.iter() {
+                        oracle(table.start_of(entry.name.pid) == Some(entry.name.start), || {
+                            format!(
+                                "a read listed run {}-{}, a dead run",
+                                entry.name.pid.0, entry.name.start.0
+                            )
+                        })?;
+                    }
+                    Ok(live.len())
+                })?;
                 apply(&mut effects, &mut directory);
                 oracle(directory.len() == listed, || {
                     format!("a read listed {listed} runs and left {} entries", directory.len())

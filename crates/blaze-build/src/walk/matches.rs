@@ -76,7 +76,7 @@ pub(super) struct At {
 /// failure.
 type Test = (PatId, At, Block, Block, Block);
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether the switch takes the match on `scrutinee` (held as `srepr`) with arms `arms`:
     /// an integer, a `bool` or an enum (through references, with variant patterns), and each
     /// arm's pattern flat (a literal, a path, `_`, a plain binding, an or of literals and

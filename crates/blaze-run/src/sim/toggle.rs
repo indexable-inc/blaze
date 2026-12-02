@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use blaze_own::Vec as Own;
+use blaze_own::{BrandedAlloc, LinearGuard, Vec as Own, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::key;
@@ -31,101 +31,107 @@ fn refused(error: crate::parent::Error) -> Broke {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let functions: Vec<_> = functions().into_iter().take(FUNCTIONS as usize).collect();
-    let config = ParentConfig { workers: 2, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
-    let mut parent = Parent::new(&functions, config, blaze_own::testing::heap().alloc()).map_err(refused)?;
-    parent.plant = plant;
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
-    parent.start(&[], &[], Nanos(0), &mut out).map_err(refused)?;
-    let mut wanted = [Hooks::NONE; FUNCTIONS as usize];
-    let mut told = [Hooks::NONE; FUNCTIONS as usize];
-    let mut words: [Option<CodeRef>; FUNCTIONS as usize] = [None; FUNCTIONS as usize];
-    let mut lookups: Vec<SlotId> = Vec::new();
-    let mut compiles: Vec<SlotId> = Vec::new();
-    let mut waiting: BTreeMap<ThreadId, SlotId> = BTreeMap::new();
-    let steps = tape.range(1..100, "steps");
-    let mut step = 0;
-    let mut toggled = false;
-    loop {
-        for effect in out.drain(..) {
-            match effect {
-                Effect::Lookup { slot, .. } | Effect::Compile { slot, .. } if toggled => {
-                    return Err(Broke::Oracle(format!("a toggle looked up or compiled slot {}", slot.0)));
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let functions: Vec<_> = functions().into_iter().take(FUNCTIONS as usize).collect();
+        let config = ParentConfig { workers: 2, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
+        let mut parent = LinearGuard::new(
+            Parent::new(&functions, config, &alloc).map_err(refused)?,
+            |p| p.free(&alloc),
+        );
+        parent.plant = plant;
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+        parent.start(&[], &[], Nanos(0), &mut out).map_err(refused)?;
+        let mut wanted = [Hooks::NONE; FUNCTIONS as usize];
+        let mut told = [Hooks::NONE; FUNCTIONS as usize];
+        let mut words: [Option<CodeRef>; FUNCTIONS as usize] = [None; FUNCTIONS as usize];
+        let mut lookups: Vec<SlotId> = Vec::new();
+        let mut compiles: Vec<SlotId> = Vec::new();
+        let mut waiting: BTreeMap<ThreadId, SlotId> = BTreeMap::new();
+        let steps = tape.range(1..100, "steps");
+        let mut step = 0;
+        let mut toggled = false;
+        loop {
+            for effect in out.drain(..) {
+                match effect {
+                    Effect::Lookup { slot, .. } | Effect::Compile { slot, .. } if toggled => {
+                        return Err(Broke::Oracle(format!("a toggle looked up or compiled slot {}", slot.0)));
+                    }
+                    Effect::Lookup { slot, .. } => lookups.push(slot),
+                    Effect::Compile { slot, .. } => compiles.push(slot),
+                    Effect::Publish { slot, code, .. } => {
+                        oracle(code == code_of(slot), || format!("slot {} was given code not its own", slot.0))?;
+                        oracle(words[slot.index()] != Some(code), || {
+                            format!("slot {} was given the code it runs again", slot.0)
+                        })?;
+                        words[slot.index()] = Some(code);
+                    }
+                    Effect::Hooks { slot, hooks } => told[slot.index()] = hooks,
+                    Effect::Answer { thread, .. } => {
+                        waiting.remove(&thread);
+                    }
+                    Effect::Make { .. } | Effect::NoStart(_) | Effect::Stop(_) => {
+                        return Err(Broke::Harness(format!("{effect:?} with no failure and nothing lacking")));
+                    }
+                    Effect::Begin | Effect::Say(_) | Effect::WriteImage => {}
+                    Effect::Declare { .. } | Effect::Unresolved { .. } => {
+                        return Err(Broke::Harness(format!("{effect:?} from a parent asked by slot alone")));
+                    }
                 }
-                Effect::Lookup { slot, .. } => lookups.push(slot),
-                Effect::Compile { slot, .. } => compiles.push(slot),
-                Effect::Publish { slot, code, .. } => {
-                    oracle(code == code_of(slot), || format!("slot {} was given code not its own", slot.0))?;
-                    oracle(words[slot.index()] != Some(code), || {
-                        format!("slot {} was given the code it runs again", slot.0)
-                    })?;
-                    words[slot.index()] = Some(code);
+            }
+            for at in 0..FUNCTIONS as usize {
+                let (want, got) = (wanted[at], told[at]);
+                if want.is_none() {
+                    oracle(got.is_none(), || format!("off did not return slot {at} to no hooks: {:#x}", got.0))?;
+                } else {
+                    oracle(got == want, || format!("slot {at} runs hooks {:#x}, not the {:#x} asked", got.0, want.0))?;
                 }
-                Effect::Hooks { slot, hooks } => told[slot.index()] = hooks,
-                Effect::Answer { thread, .. } => {
-                    waiting.remove(&thread);
+            }
+            toggled = false;
+            step += 1;
+            if step >= steps && lookups.is_empty() && compiles.is_empty() {
+                break;
+            }
+            let action = if step < steps { tape.below(5, "action") } else { 2 + step % 2 };
+            match action {
+                0 => {
+                    let thread = ThreadId(tape.below(4, "thread"));
+                    if waiting.contains_key(&thread) {
+                        continue;
+                    }
+                    let slot = SlotId(tape.below(u64::from(FUNCTIONS), "called") as u32);
+                    // A call reaches the parent only through a stub.
+                    if words[slot.index()].is_some() {
+                        continue;
+                    }
+                    waiting.insert(thread, slot);
+                    parent.need(thread, slot, Nanos(step), &mut out).map_err(refused)?;
                 }
-                Effect::Make { .. } | Effect::NoStart(_) | Effect::Stop(_) => {
-                    return Err(Broke::Harness(format!("{effect:?} with no failure and nothing lacking")));
+                1 => {
+                    let hooks = HOOKS[tape.index(HOOKS.len(), "hook")];
+                    let on = tape.coin("on");
+                    let set: Vec<SlotId> = (0..FUNCTIONS).filter(|_| tape.coin("in the set")).map(SlotId).collect();
+                    for slot in &set {
+                        wanted[slot.index()] = wanted[slot.index()].with(hooks, on);
+                    }
+                    parent.toggle(&set, hooks, on, &mut out).map_err(refused)?;
+                    toggled = true;
                 }
-                Effect::Begin | Effect::Say(_) | Effect::WriteImage => {}
-                Effect::Declare { .. } | Effect::Unresolved { .. } => {
-                    return Err(Broke::Harness(format!("{effect:?} from a parent asked by slot alone")));
+                2 if !lookups.is_empty() => {
+                    let slot = lookups.remove(tape.index(lookups.len(), "lookup"));
+                    let found = tape.coin("in the store").then(|| Found { fast: code_of(slot), callees: &[], optimized: None });
+                    parent.looked(slot, found, &mut out).map_err(refused)?;
                 }
+                3 if !compiles.is_empty() => {
+                    let slot = compiles.remove(tape.index(compiles.len(), "compile"));
+                    let record = FastRecord { code: code_of(slot), callees: Own::new_in(blaze_own::testing::heap().alloc()), reads: Own::new_in(blaze_own::testing::heap().alloc()) };
+                    parent.compiled(slot, Compiled::Record(&record), Nanos(step), &mut out).map_err(refused)?;
+                }
+                _ => continue,
             }
         }
-        for at in 0..FUNCTIONS as usize {
-            let (want, got) = (wanted[at], told[at]);
-            if want.is_none() {
-                oracle(got.is_none(), || format!("off did not return slot {at} to no hooks: {:#x}", got.0))?;
-            } else {
-                oracle(got == want, || format!("slot {at} runs hooks {:#x}, not the {:#x} asked", got.0, want.0))?;
-            }
-        }
-        toggled = false;
-        step += 1;
-        if step >= steps && lookups.is_empty() && compiles.is_empty() {
-            break;
-        }
-        let action = if step < steps { tape.below(5, "action") } else { 2 + step % 2 };
-        match action {
-            0 => {
-                let thread = ThreadId(tape.below(4, "thread"));
-                if waiting.contains_key(&thread) {
-                    continue;
-                }
-                let slot = SlotId(tape.below(u64::from(FUNCTIONS), "called") as u32);
-                // A call reaches the parent only through a stub.
-                if words[slot.index()].is_some() {
-                    continue;
-                }
-                waiting.insert(thread, slot);
-                parent.need(thread, slot, Nanos(step), &mut out).map_err(refused)?;
-            }
-            1 => {
-                let hooks = HOOKS[tape.index(HOOKS.len(), "hook")];
-                let on = tape.coin("on");
-                let set: Vec<SlotId> = (0..FUNCTIONS).filter(|_| tape.coin("in the set")).map(SlotId).collect();
-                for slot in &set {
-                    wanted[slot.index()] = wanted[slot.index()].with(hooks, on);
-                }
-                parent.toggle(&set, hooks, on, &mut out).map_err(refused)?;
-                toggled = true;
-            }
-            2 if !lookups.is_empty() => {
-                let slot = lookups.remove(tape.index(lookups.len(), "lookup"));
-                let found = tape.coin("in the store").then(|| Found { fast: code_of(slot), callees: &[], optimized: None });
-                parent.looked(slot, found, &mut out).map_err(refused)?;
-            }
-            3 if !compiles.is_empty() => {
-                let slot = compiles.remove(tape.index(compiles.len(), "compile"));
-                let record = FastRecord { code: code_of(slot), callees: Own::new_in(blaze_own::testing::heap().alloc()), reads: Own::new_in(blaze_own::testing::heap().alloc()) };
-                parent.compiled(slot, Compiled::Record(&record), Nanos(step), &mut out).map_err(refused)?;
-            }
-            _ => continue,
-        }
-    }
-    oracle(waiting.is_empty(), || format!("{} calls were never answered", waiting.len()))
+        oracle(waiting.is_empty(), || format!("{} calls were never answered", waiting.len()))
+    })
 }
 
 /// The invariant: toggling hooks compiles and looks up nothing and leaves every slot's active hooks equal to the exact set currently turned on.

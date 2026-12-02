@@ -1052,7 +1052,7 @@ fn parse_crate<'a>(
 
     if let Ok(toml_text) = core::str::from_utf8(snap.cargo_toml) {
         extract_doc_paths_from_text(toml_text, &mut design_docs, alloc);
-        if let Ok(doc) = blaze_toml::Document::parse_in(toml_text, blaze_toml::Limits::CARGO, alloc) {
+        let _ = blaze_toml::Document::with_parsed(toml_text, blaze_toml::Limits::CARGO, alloc, |doc| {
             let root = doc.root();
             if let Some(pkg) = root.get("package") {
                 if let Some(n) = pkg.get("name").and_then(|v| v.as_str()) {
@@ -1070,7 +1070,7 @@ fn parse_crate<'a>(
                     }
                 }
             }
-        }
+        });
     }
 
     let is_excluded = excluded_paths.iter().any(|&p| p == snap.dir);

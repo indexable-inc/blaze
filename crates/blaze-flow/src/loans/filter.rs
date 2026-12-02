@@ -5,7 +5,7 @@
 //! point where that holder is dead.
 #![blaze::sans_io]
 
-use blaze_own::{Soa, Vec};
+use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
 use core::alloc::Allocator;
 
 use super::solver::{Exhausted, Meter};
@@ -134,8 +134,16 @@ pub(super) fn candidates<A: Allocator + Copy>(
         (&forward, &backward)
     };
     // Single SoA slab for all per-origin scratch columns: `(seen, visit_epoch, dead_at, flags)`.
-    let mut origin_state: Soa<(usize, u64, u32, u8), A> =
-        Soa::from_elem_in((usize::MAX, 0u64, u32::MAX, 0u8), count, alloc);
+    with_brand(|brand| -> Result<Candidates<A>, Exhausted> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut origin_state = LinearGuard::new(
+        UnmanagedSoa::<(usize, u64, u32, u8)>::from_elem_in(
+            &balloc,
+            (usize::MAX, 0u64, u32::MAX, 0u8),
+            count,
+        ),
+        move |s| s.free(&balloc),
+    );
     let (seen, visit_epoch, dead_at, origin_flags) = origin_state.columns_mut();
     let mut walk = Walk { stack: Vec::with_capacity_in(count, alloc) };
 
@@ -439,4 +447,5 @@ pub(super) fn candidates<A: Allocator + Copy>(
         }
     }
     Ok(Candidates { origins, loans, places, check_placeholders })
+    })
 }

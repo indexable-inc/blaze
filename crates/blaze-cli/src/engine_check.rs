@@ -3576,10 +3576,12 @@ fn try_test_target_selection_from_stored<'f>(
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
                 return Ok(None);
             };
-            let Ok(doc) = blaze_toml::Document::parse_in(root_text, blaze_toml::Limits::CARGO, frame) else {
+            let Ok(has_defaults) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                doc.root().get("workspace").and_then(|w| w.get("default-members")).is_some()
+            }) else {
                 return Ok(None);
             };
-            if doc.root().get("workspace").and_then(|w| w.get("default-members")).is_some() {
+            if has_defaults {
                 return Ok(None);
             }
             selected.push(root_member);
@@ -3591,10 +3593,12 @@ fn try_test_target_selection_from_stored<'f>(
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
                 return Ok(None);
             };
-            let Ok(doc) = blaze_toml::Document::parse_in(root_text, blaze_toml::Limits::CARGO, frame) else {
+            let Ok(has_defaults) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                doc.root().get("workspace").and_then(|w| w.get("default-members")).is_some()
+            }) else {
                 return Ok(None);
             };
-            if doc.root().get("workspace").and_then(|w| w.get("default-members")).is_some() {
+            if has_defaults {
                 return Ok(None);
             }
             need_all_manifests = true;
@@ -4072,10 +4076,12 @@ fn try_bin_selection_from_stored<'f>(
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
                 return Ok(None);
             };
-            let Ok(doc) = blaze_toml::Document::parse_in(root_text, blaze_toml::Limits::CARGO, frame) else {
+            let Ok(has_defaults) = blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
+                doc.root().get("workspace").and_then(|w| w.get("default-members")).is_some()
+            }) else {
                 return Ok(None);
             };
-            if doc.root().get("workspace").and_then(|w| w.get("default-members")).is_some() {
+            if has_defaults {
                 return Ok(None);
             }
             need_all_manifests = true;

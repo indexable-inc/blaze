@@ -14,7 +14,7 @@
 
 use super::*;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The ctor of variant `variant` (a struct's is 0) of the ADT `sig` returns, at the ADT's
     /// arguments (`self.args`): the Rust ABI's parameters, one a field (lib.rs, "Rust ABI").
     fn run_ctor_fn(&mut self, variant: u32, sig: &FnSig<'_>) -> Result<(), BuildError> {
@@ -97,7 +97,13 @@ pub(crate) fn build_ctor_fn<A: Allocator + Copy>(
     }
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(ctor, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_ctor_fn(variant, sig)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_ctor_fn(variant, sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }

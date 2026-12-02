@@ -8,7 +8,7 @@ use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, ParamFactsRec, RefId, RefKind, SlotId, SlotKind};
 use blaze_lir::{Block, Builder, Flags, Full, IntCond, Op, Ty, Value};
 use blaze_code::record::{SUBJECT_SHOWN, Subject, TrapKind, TrapSource};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp, BodyView, Checked, CtorKind, Def, Edition, Expr, ExprId, FnSig, IntTy, ItemKey, LangItem, List, Lit, Mutbl,
     Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Stmt, StmtId, UintTy, UnOp,
@@ -522,6 +522,7 @@ const PAT_INIT: u8 = 1 << 3;
 const PAT_BODY_BOUND: u8 = 1 << 4;
 
 blaze_own::soa! {
+    unmanaged
     /// Per-pattern walk state packed into one single-slab SoA (4 columns replacing 8 `Vec`s).
     #[derive(Clone, Copy)]
     struct PatStateRow, PatStateSoa, PatStateRef {
@@ -537,6 +538,7 @@ const EXPR_BREAK_TARGET: u8 = 1 << 0;
 const EXPR_PARENT_COND: u8 = 1 << 1;
 
 blaze_own::soa! {
+    unmanaged
     /// Per-expression walk state packed into one single-slab SoA (`parent`, `temp_here`, flags).
     #[derive(Clone, Copy)]
     struct ExprStateRow, ExprStateSoa, ExprStateRef {
@@ -556,7 +558,8 @@ struct DestSlot {
     repr: Repr,
 }
 
-struct Walk<'x, 'c, 't, A: Allocator + Copy> {
+#[blaze::linear]
+struct Walk<'x, 'c, 't, 'id, A: Allocator + Copy> {
     body: &'x BodyView<'x>,
     checked: &'x Checked<'c>,
     /// The record's types: generic, read only to be grounded (and for the shape of a node,
@@ -602,7 +605,7 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     unsized_tails: Vec<u32, A>,
     /// Per pattern: `slots`, `owned`, `ssa_locals`, and packed `flags` (`PAT_NEEDS_FLAG`,
     /// `PAT_PARTIAL`, `PAT_ASSIGNED`, `PAT_INIT`, `PAT_BODY_BOUND`) in one SoA slab.
-    pat_state: PatStateSoa<A>,
+    pat_state: PatStateSoa<'id>,
     /// Pending in-place destination slots for fresh aggregate initializers (LIFO stack, keyed by
     /// the exact `ExprId` of the constructor expression).
     dest_slots: blaze_own::Vec<DestSlot, A>,
@@ -615,7 +618,7 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     is_naked: bool,
     /// Per expression: `parent`, `temp_here`, and packed `flags` (`EXPR_BREAK_TARGET`,
     /// `EXPR_PARENT_COND`) in one SoA slab.
-    expr_state: ExprStateSoa<A>,
+    expr_state: ExprStateSoa<'id>,
     /// Whether `scan_flags` has populated `expr_state`'s parent links.
     expr_parent_scanned: bool,
     work: Vec<Task, A>,
@@ -807,26 +810,32 @@ pub(crate) fn build<A: Allocator + Copy>(
     kind: Kind,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    let mut w = Walk::new(body, checked, subst, adts, alloc);
-    match kind {
-        Kind::Body => {
-            w.scan_flags()?;
-            w.run(sig, kind)?;
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        match kind {
+            Kind::Body => {
+                w.scan_flags()?;
+                w.run(sig, kind)?;
+            }
+            Kind::DropGlue => w.run(sig, kind)?,
+            Kind::Closure(closure, which) => {
+                w.scan_flags()?;
+                w.run_closure(closure, which)?;
+            }
         }
-        Kind::DropGlue => w.run(sig, kind)?,
-        Kind::Closure(closure, which) => {
-            w.scan_flags()?;
-            w.run_closure(closure, which)?;
-        }
-    }
-    w.into_built()
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// One `unreachable` a walk wrote to end a construct: its instruction, kind, site and subject
 /// (the enum an enum copy's switch read the discriminant of).
 type TrapMark = (u32, TrapKind, Option<(u128, u32)>, Option<Subject>);
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<'id, A: Allocator + Copy> Walk<'_, '_, '_, 'id, A> {
     /// An `unreachable` ending the construct of `kind` at expression `at`, and its row of the
     /// trap table: its site is `at`'s first byte from its item's (`Adts::caller_site`, for one
     /// in a macro's expansion its outermost call's; rule 71), `None` when the world does not
@@ -873,9 +882,22 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.trap_marks.push((inst, kind, site, subject));
     }
 
+    /// Consumes the walk and frees its linear SoA slabs (`pat_state`, `expr_state`).
+    #[blaze::consumes]
+    pub(crate) fn free(self, balloc: &BrandedAlloc<'id, A>) {
+        let Walk { pat_state, expr_state, .. } = self;
+        let _g = LinearGuard::new(expr_state, |e| e.free(balloc));
+        pat_state.free(balloc);
+    }
+
     /// The walk's function, finished and verified, with its tables: every walk ends here.
-    pub(crate) fn into_built(self) -> Result<Built<A>, BuildError> {
-        let Walk { b, refs, statics, thread_locals, vtables, trap_marks, alloc, copy_insts, .. } = self;
+    #[blaze::consumes]
+    pub(crate) fn into_built(self, balloc: &BrandedAlloc<'id, A>) -> Result<Built<A>, BuildError> {
+        let Walk { b, refs, statics, thread_locals, vtables, trap_marks, alloc, copy_insts, pat_state, expr_state, .. } = self;
+        {
+            let _g = LinearGuard::new(expr_state, |e| e.free(balloc));
+            pat_state.free(balloc);
+        }
         let func = b.finish().map_err(|error| match error {
             blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
             other => BuildError::Lir(other),
@@ -885,6 +907,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         // emitter, which takes it and checks nothing again (D163).
         let func = blaze_lir::VerifiedFunc::new(func).map_err(BuildError::Verify)?;
         Ok(Built { func, refs, statics, thread_locals, vtables, traps, copy_insts })
+    }
+}
+
+impl<'a, 'id, A: Allocator + Copy> DropWith<&'a BrandedAlloc<'id, A>> for Walk<'_, '_, '_, 'id, A> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }
 
@@ -934,19 +964,35 @@ pub(crate) fn object_reads<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<ObjectRead, A>, BuildError> {
     let mut out = Vec::new_in(alloc);
-    let mut w = Walk::new(body, checked, subst, adts, alloc);
-    w.object_reads(&mut out)?;
-    Ok(out)
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.object_reads(&mut out)?;
+        Ok(out)
+    })
 }
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
-    fn new(body: &'x BodyView<'x>, checked: &'x Checked<'c>, subst: &'x mut Subst<'_, 't>, adts: &'x dyn Adts, alloc: A) -> Self {
+impl<'x, 'c, 't, 'id, A: Allocator + Copy> Walk<'x, 'c, 't, 'id, A> {
+    fn new(
+        body: &'x BodyView<'x>,
+        checked: &'x Checked<'c>,
+        subst: &'x mut Subst<'_, 't>,
+        adts: &'x dyn Adts,
+        alloc: A,
+        balloc: &BrandedAlloc<'id, A>,
+    ) -> Self {
     let mut grounded = Vec::with_capacity_in(checked.types.len(), alloc);
     grounded.resize(checked.types.len(), UNGROUNDED);
-    let mut expr_state = ExprStateSoa::from_elem_in(
-        ExprStateRow { parent: NO_EXPR, temp_here: temps::NOT_SCOPE, flags: 0 },
-        body.exprs.len(),
-        alloc,
+    let mut expr_state = LinearGuard::new(
+        ExprStateSoa::from_elem_in(
+            balloc,
+            ExprStateRow { parent: NO_EXPR, temp_here: temps::NOT_SCOPE, flags: 0 },
+            body.exprs.len(),
+        ),
+        |e| e.free(balloc),
     );
     for e in body.exprs {
         if let Expr::Break { target, .. } = *e
@@ -956,10 +1002,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             *flag |= EXPR_BREAK_TARGET;
         }
     }
-    let pat_state = PatStateSoa::from_elem_in(
-        PatStateRow { slot: None, owned: LocalOwn::None, ssa: None, flags: 0 },
-        body.pats.len(),
-        alloc,
+    let pat_state = LinearGuard::new(
+        PatStateSoa::from_elem_in(
+            balloc,
+            PatStateRow { slot: None, owned: LocalOwn::None, ssa: None, flags: 0 },
+            body.pats.len(),
+        ),
+        |p| p.free(balloc),
     );
     let du_words = body.pats.len().div_ceil(64);
     let mut definitely_uninit = blaze_own::Vec::with_capacity_in(du_words, alloc);
@@ -988,12 +1037,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         layout_field_tys: Vec::new_in(alloc),
         layout_variants: Vec::new_in(alloc),
         unsized_tails: Vec::new_in(alloc),
-        pat_state,
+        pat_state: LinearGuard::dismiss(pat_state),
         dest_slots: blaze_own::Vec::new_in(alloc),
         reached: Vec::new_in(alloc),
         live: true,
         is_naked: false,
-        expr_state,
+        expr_state: LinearGuard::dismiss(expr_state),
         expr_parent_scanned: false,
         work: Vec::new_in(alloc),
         vals: Vec::new_in(alloc),
@@ -1110,7 +1159,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     }
 }
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
+impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     // Types.
 
     /// `t` of table `from` (a signature's, a struct's), grounded at the instance's arguments.

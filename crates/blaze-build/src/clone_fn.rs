@@ -21,7 +21,7 @@
 
 use super::*;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The builtin `clone` of `Self` (`self.args[0]`), `clone` the trait's method its fields'
     /// clones call: one parameter, `&self`, the Rust ABI's; its result `Self`.
     fn run_builtin_clone(&mut self, clone: ItemKey, copy: bool) -> Result<(), BuildError> {
@@ -467,9 +467,15 @@ pub(crate) fn build_builtin_clone<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(clone, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_builtin_clone(clone, copy)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_builtin_clone(clone, copy)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// Builds the builtin `From::from` shim for structural error unions (`subst.args = [Dst, Src]`).
@@ -481,9 +487,15 @@ pub(crate) fn build_builtin_from<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(from, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_builtin_from()?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_builtin_from()?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// Builds a builtin `FnPtr` trait method shim (`addr`, `as_ptr`, `from_ptr`) for a fn pointer `Self`.
@@ -496,7 +508,13 @@ pub(crate) fn build_builtin_fn_ptr<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(method, checked.types.view());
-    let mut w = Walk::new(&body, &checked, subst, adts, alloc);
-    w.run_builtin_fn_ptr(sig)?;
-    w.into_built()
+    with_brand(|brand| {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.run_builtin_fn_ptr(sig)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }

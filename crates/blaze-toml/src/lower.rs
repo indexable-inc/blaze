@@ -13,7 +13,7 @@ use blaze_own::String;
 
 use crate::doc::{Document, Item, Kind, NONE, widen};
 
-impl<A: Allocator> Document<'_, A> {
+impl Document<'_, '_> {
     /// The whole document as a map in `alloc`.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
         self.root().to_value_in(alloc)
@@ -28,7 +28,7 @@ impl<A: Allocator> Document<'_, A> {
     }
 }
 
-impl<A: Allocator> Item<'_, '_, A> {
+impl Item<'_, '_, '_> {
     /// This node and all under it as a value in `alloc`; the walk's stack is in `alloc` too.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
         let nodes = &self.doc.nodes;
@@ -85,7 +85,7 @@ impl<A: Allocator> Item<'_, '_, A> {
 }
 
 /// A node that is no table or array as a value in `alloc`.
-fn leaf<A: Allocator, B: Allocator + Clone>(item: Item<'_, '_, A>, alloc: B) -> Value<B> {
+fn leaf<B: Allocator + Clone>(item: Item<'_, '_, '_>, alloc: B) -> Value<B> {
     match item.kind() {
         Kind::String => match item.as_str() {
             Some(text) => Value::Text(String::from_str_in(text, alloc)),

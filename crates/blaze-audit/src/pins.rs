@@ -24,7 +24,7 @@
 #![deny(blaze::sans_io_core)]
 
 use alloc::{borrow::ToOwned, format, string::{String, ToString}, vec::Vec};
-use alloc::{alloc::Allocator, alloc::Global};
+use alloc::alloc::Global;
 use core::fmt::Write as _;
 
 use blaze_data::Value;
@@ -74,7 +74,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// ` (line L, column C)`: where `item` is in `blaze.lock`.
-fn place<A: Allocator>(item: &Item<'_, '_, A>) -> String {
+fn place(item: &Item<'_, '_, '_>) -> String {
     let (line, col) = item.line_col();
     format!(" (line {line}, column {col})")
 }
@@ -104,7 +104,7 @@ impl SourcePins {
 
     /// The `[git]` table of `blaze.lock` at `path` (for errors): every value a strong digest
     /// under a whole commit. `bad` makes an error of what is wrong, naming the file and fix.
-    pub fn parse_git<A: Allocator>(&mut self, value: Item<'_, '_, A>, bad: &impl Fn(String) -> String) -> Result<(), String> {
+    pub fn parse_git(&mut self, value: Item<'_, '_, '_>, bad: &impl Fn(String) -> String) -> Result<(), String> {
         if !value.is_table() {
             return Err(bad(format!("has `git`, which is not a table{}", place(&value))));
         }
@@ -134,7 +134,7 @@ impl SourcePins {
     }
 
     /// The `[advisories]` table of `blaze.lock`.
-    pub fn parse_advisories<A: Allocator>(&mut self, value: Item<'_, '_, A>, bad: &impl Fn(String) -> String) -> Result<(), String> {
+    pub fn parse_advisories(&mut self, value: Item<'_, '_, '_>, bad: &impl Fn(String) -> String) -> Result<(), String> {
         if !value.is_table() {
             return Err(bad(format!("has `advisories`, which is not a table{}", place(&value))));
         }

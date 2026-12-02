@@ -13,9 +13,10 @@
 
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, soa};
+use blaze_own::{AVec, BrandedAlloc, soa};
 
 use crate::{CheckoutKey, InstanceKey, Nanos, Plant, TestId};
 
@@ -37,6 +38,7 @@ pub struct Name {
 }
 
 soa! {
+    unmanaged
     /// One live run, as its file holds it: its name, the checkout it is of, the program's entry
     /// instance and when it began, on the run's own clock. A read lists them as [`Entries`], by
     /// columns: a viewer picks runs by checkout or program, scanning that column alone.
@@ -217,11 +219,12 @@ impl Registry {
 
     /// The directory as listed: the live runs pushed to `live`, which is then sorted by name;
     /// each entry of a dead process removed.
-    pub fn read<P: Processes>(
+    pub fn read<'id, P: Processes, A: Allocator>(
         &self,
         listing: &[(Name, &[u8])],
         processes: &P,
-        live: &mut Entries<Alloc<'_>>,
+        live: &mut Entries<'id>,
+        alloc: &BrandedAlloc<'id, A>,
         out: &mut AVec<'_, Effect>,
     ) -> Result<(), Error> {
         for (file, bytes) in listing {
@@ -235,12 +238,12 @@ impl Registry {
                 _ => now == Some(entry.name.start),
             };
             if alive {
-                live.push(entry);
+                live.push(alloc, entry);
             } else {
                 out.push(Effect::Remove { name: entry.name });
             }
         }
-        live.sort_by_key(|entry| *entry.name);
+        live.sort_by_key(alloc, |entry| *entry.name);
         Ok(())
     }
 }

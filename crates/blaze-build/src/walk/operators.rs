@@ -118,7 +118,7 @@ enum Operand {
 const NO_ROW: &str = "the check recorded no callee for it (`Checked::callees`) and the operand types are not this \
                       operator's builtin scalar types, so it is neither the builtin operator nor a call the build can name";
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The check recorded a callee on `e`.
     fn has_callee(&self, e: ExprId) -> bool {
         self.checked.callees.column::<0>().contains(&e)

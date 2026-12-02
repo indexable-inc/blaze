@@ -16,7 +16,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
     SimplifyError,
@@ -1829,9 +1829,9 @@ fn refine_val_fact_from_rels(
 
 /// Evaluates `icmp(cond, a, b)` at `block` by combining [`ValueInfo`] (`KnownBits`, unsigned
 /// `ConstRange`, dominator branch refinements) with active `Op::Assume`/branch `RelFact`s.
-fn eval_icmp_with_value_info<A: Allocator>(
+fn eval_icmp_with_value_info(
     view: &View<'_>,
-    value_info: &ValueInfo<A>,
+    value_info: &ValueInfo<'_>,
     block: Block,
     facts: &[RelFact],
     cond: IntCond,
@@ -1892,7 +1892,6 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
         cfg: &cfg_analysis,
         inst_block: &inst_block,
     };
-    let value_info = ValueInfo::analyze(view, alloc);
 
     // Compute per-block dominating relational and boolean facts down the dominator tree:
     // - `block_facts[b]` / `bool_facts[b]`: valid at ENTRY of block `b`.
@@ -2519,6 +2518,9 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
     let mut local_facts: Vec<RelFact, A> = Vec::new_in(alloc);
     let mut local_bools: Vec<(u32, bool), A> = Vec::new_in(alloc);
 
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let value_info = LinearGuard::new(ValueInfo::analyze(view, &balloc), |v| v.free(&balloc));
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         let blk = Block(b_u32);
@@ -2625,6 +2627,7 @@ pub fn eliminate_redundant_checks<A: Allocator + Copy>(
             }
         }
     }
+    });
 
     // Jump Threading: detect branch-only merge blocks `m` whose terminating `Br` depends solely on
     // one block parameter compared against a constant (e.g. `Option`/`Result` enum discriminant

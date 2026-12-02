@@ -194,11 +194,12 @@ impl<'a> UserConfig<'a> {
 
     /// Parse a TOML document into [`UserConfig`] using `blaze-toml` and explicit `alloc`.
     pub fn parse_in(toml_src: &str, alloc: Alloc<'a>) -> Self {
-        let Ok(doc) = blaze_toml::Document::parse_in(toml_src, blaze_toml::Limits::SHIPPED, alloc)
+        let Ok(val) = blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+            doc.to_value_in(alloc)
+        })
         else {
             return Self::empty_in(alloc);
         };
-        let val = doc.to_value_in(alloc);
         let DataValue::Map(ref root) = val else {
             return Self::empty_in(alloc);
         };

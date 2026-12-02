@@ -442,9 +442,12 @@ fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>, alloc: Alloc
             .map_err(|why| SourceError::Refused { package: own(package, alloc), version: own(version.as_str(), alloc), why })?;
         let text = core::str::from_utf8(bytes.as_slice())
             .map_err(|_| SourceError::NotUtf8 { package: own(package, alloc), path: own(entry.path, alloc) })?;
-        let Ok(doc) = blaze_toml::Document::parse_in(text, blaze_toml::Limits::CARGO, alloc) else { continue };
-        let Some(name) = doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) else { continue };
-        out.push((own(name, alloc), own(dir, alloc)));
+        let Ok(Some(name)) = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
+            doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(|name| own(name, alloc))
+        }) else {
+            continue;
+        };
+        out.push((name, own(dir, alloc)));
     }
     out.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
     Ok(out)

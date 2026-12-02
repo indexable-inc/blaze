@@ -512,7 +512,7 @@ fn field_bits_words(bits: super::moves::FieldBits) -> [u64; REST_WORDS] {
     words
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether cleanup suffix sharing is permitted in the body currently being built.
     ///
     /// Disabled inside coroutine and `.do` machine bodies so `coroutine_unwind.rs` never merges

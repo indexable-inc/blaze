@@ -57,7 +57,7 @@ pub(in super::super) type Choice = (PatId, u32, u32);
 /// The word an expansion's number is kept in.
 const WORD: Repr = Repr::Int { ty: Ty::I32, signed: false };
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether pattern `root` holds an or-pattern, by a work list.
     pub(in super::super) fn has_or(&self, root: PatId) -> Result<bool, BuildError> {
         let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);

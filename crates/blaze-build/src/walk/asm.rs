@@ -164,7 +164,7 @@ pub(super) fn asm_kids<A: Allocator>(body: &BodyView<'_>, operands: List, kids: 
     Ok(())
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `asm!` `e`: its operands' values and places, in operand order, then `Task::Asm`.
     pub(super) fn asm_operands(&mut self, e: ExprId) -> Result<(), BuildError> {
         let Expr::Asm { operands, arch, .. } = self.expr(e)? else { return Err(malformed("an `asm!`'s walk on another expression")) };

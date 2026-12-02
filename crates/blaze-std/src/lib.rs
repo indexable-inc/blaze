@@ -518,7 +518,7 @@ pub mod rows {
 }
 
 /// Struct-of-arrays and length-branded zero-bounds-check indexing (blaze-own's
-/// [`soa::UnmanagedSoa`], [`soa::FrameSoa`], [`soa::Soa`], [`soa!`](soa::soa!), and
+/// [`soa::UnmanagedSoa`], [`soa::FrameSoa`], [`soa!`](soa::soa!), and
 /// [`soa::BrandedIdx`] / [`soa::with_soa_branded`] / [`soa::with_soa_cols!`]).
 ///
 /// | form | reach for it instead of | cost |
@@ -531,9 +531,9 @@ pub mod soa {
         BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
         BrandedColMut, BrandedColumns, BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange,
         BrandedSoa, BrandedSoaMut, FrameBitCol, FrameSmallTagCol, FrameSoa, LenMismatch,
-        LenOverflow, Soa, SoaView, SoaViewMut, UnmanagedBitCol, UnmanagedSmallTagCol,
-        UnmanagedSoa, soa, try_with_shared_len, with_shared_len, with_soa_branded,
-        with_soa_branded_mut, with_soa_cols,
+        LenOverflow, SoaView, SoaViewMut, UnmanagedBitCol, UnmanagedSmallTagCol, UnmanagedSoa, soa,
+        try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
+        with_soa_cols,
     };
 }
 

@@ -121,7 +121,7 @@ fn path_error(e: ExprId, error: PathError) -> BuildError {
     }
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The offset of field `field` of variant `variant` of a value of ground type `g`, its row,
     /// and whether `g` implements `Drop`: walk.rs `decl_field`, the one lookup by declaration
     /// index (closure.rs `field_offset` is it too). Refused: a union's field and an enum

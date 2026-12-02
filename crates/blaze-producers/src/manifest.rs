@@ -67,13 +67,19 @@ const VALUE_DOMAIN: &str = "blaze producers manifest value 1";
 /// spelling, still accepted.
 const DEP_TABLES: [&str; 3] = ["dependencies", "build-dependencies", "build_dependencies"];
 
-fn parse<'t, 'a>(path: &str, source: &'t str, alloc: Alloc<'a>) -> Result<Document<'t, Alloc<'a>>, Refused<'a>> {
-    Document::parse_in(source, Limits::CARGO, alloc).map_err(|error| Refused::Toml { path: text(path, alloc), error })
+fn with_parsed<'t, 'a, R>(
+    path: &str,
+    source: &'t str,
+    alloc: Alloc<'a>,
+    f: impl for<'id> FnOnce(&Document<'t, 'id>) -> Result<R, Refused<'a>>,
+) -> Result<R, Refused<'a>> {
+    Document::with_parsed(source, Limits::CARGO, alloc, f)
+        .map_err(|error| Refused::Toml { path: text(path, alloc), error })?
 }
 
 fn strings<'a>(
     path: &str,
-    item: Option<Item<'_, '_, Alloc<'a>>>,
+    item: Option<Item<'_, '_, '_>>,
     what: &'static str,
     alloc: Alloc<'a>,
 ) -> Result<Vec<Text<'a>, Alloc<'a>>, Refused<'a>> {
@@ -92,130 +98,132 @@ fn strings<'a>(
 /// The root manifest at `Cargo.toml`.
 pub(crate) fn root<'a>(source: &str, alloc: Alloc<'a>) -> Result<Root<'a>, Refused<'a>> {
     const PATH: &str = "Cargo.toml";
-    let doc = parse(PATH, source, alloc)?;
-    let Some(workspace) = doc.root().get("workspace") else {
-        return Err(Refused::Shape { path: text(PATH, alloc), what: "a root manifest with no `[workspace]`" });
-    };
-    let members = strings(PATH, workspace.get("members"), "`workspace.members` as an array of strings", alloc)?;
-    let exclude = strings(PATH, workspace.get("exclude"), "`workspace.exclude` as an array of strings", alloc)?;
-    let edition = workspace
-        .get("package")
-        .and_then(|package| package.get("edition"))
-        .map(|item| value_digest(source, item, alloc));
-    let mut deps = Vec::new_in(alloc);
-    if let Some(table) = workspace.get("dependencies") {
-        for entry in table.children() {
-            let key = entry.key();
-            let target = match entry.kind() {
-                Kind::String => Target::Outside(text(key, alloc)),
-                Kind::Table => match entry.get("path").and_then(|p| p.as_str()) {
-                    Some(dir) => Target::Path(join("", dir, PATH, key, alloc)?),
-                    None => Target::Outside(text(entry.get("package").and_then(|p| p.as_str()).unwrap_or(key), alloc)),
-                },
-                _ => {
-                    return Err(Refused::Shape {
-                        path: text(PATH, alloc),
-                        what: "a `[workspace.dependencies]` entry that is neither a version string nor a table",
-                    });
-                }
-            };
-            deps.push(WsDep { key: text(key, alloc), digest: value_digest(source, entry, alloc), target });
+    with_parsed(PATH, source, alloc, |doc| {
+        let Some(workspace) = doc.root().get("workspace") else {
+            return Err(Refused::Shape { path: text(PATH, alloc), what: "a root manifest with no `[workspace]`" });
+        };
+        let members = strings(PATH, workspace.get("members"), "`workspace.members` as an array of strings", alloc)?;
+        let exclude = strings(PATH, workspace.get("exclude"), "`workspace.exclude` as an array of strings", alloc)?;
+        let edition = workspace
+            .get("package")
+            .and_then(|package| package.get("edition"))
+            .map(|item| value_digest(source, item, alloc));
+        let mut deps = Vec::new_in(alloc);
+        if let Some(table) = workspace.get("dependencies") {
+            for entry in table.children() {
+                let key = entry.key();
+                let target = match entry.kind() {
+                    Kind::String => Target::Outside(text(key, alloc)),
+                    Kind::Table => match entry.get("path").and_then(|p| p.as_str()) {
+                        Some(dir) => Target::Path(join("", dir, PATH, key, alloc)?),
+                        None => Target::Outside(text(entry.get("package").and_then(|p| p.as_str()).unwrap_or(key), alloc)),
+                    },
+                    _ => {
+                        return Err(Refused::Shape {
+                            path: text(PATH, alloc),
+                            what: "a `[workspace.dependencies]` entry that is neither a version string nor a table",
+                        });
+                    }
+                };
+                deps.push(WsDep { key: text(key, alloc), digest: value_digest(source, entry, alloc), target });
+            }
         }
-    }
-    deps.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
-    // A patch by git or version keeps a lock row with a source: an outside crate as any other.
-    let mut patches = Vec::new_in(alloc);
-    if let Some(patch) = doc.root().get("patch") {
-        for source in patch.children() {
-            for entry in source.children() {
-                if let Some(dir) = entry.get("path").and_then(|p| p.as_str()) {
-                    patches.push(join("", dir, PATH, entry.key(), alloc)?);
+        deps.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+        // A patch by git or version keeps a lock row with a source: an outside crate as any other.
+        let mut patches = Vec::new_in(alloc);
+        if let Some(patch) = doc.root().get("patch") {
+            for source in patch.children() {
+                for entry in source.children() {
+                    if let Some(dir) = entry.get("path").and_then(|p| p.as_str()) {
+                        patches.push(join("", dir, PATH, entry.key(), alloc)?);
+                    }
                 }
             }
         }
-    }
-    patches.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    patches.dedup();
-    Ok(Root { members, exclude, deps, edition, patches })
+        patches.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        patches.dedup();
+        Ok(Root { members, exclude, deps, edition, patches })
+    })
 }
 
 /// The manifest of the crate at `dir` (relative to the root), read from `path`.
 pub(crate) fn member<'a>(dir: &str, path: &str, source: &str, alloc: Alloc<'a>) -> Result<Member<'a>, Refused<'a>> {
-    let doc = parse(path, source, alloc)?;
-    let root = doc.root();
-    let Some(name) = root.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) else {
-        return Err(Refused::Shape { path: text(path, alloc), what: "a crate manifest with no `[package] name` string" });
-    };
-    let blaze = root.get("package").and_then(|p| p.get("metadata")).and_then(|m| m.get("blaze"));
-    let producer = rows(path, blaze.and_then(|b| b.get("producer")), alloc)?;
-    let excludes = row_excludes(path, blaze.and_then(|b| b.get("producer-exclude")), alloc)?;
-    // A crate's own files without its closure cover less than the code its producing function
-    // runs (rule 21): the list is refused by name, never read as a narrower row.
-    if blaze.and_then(|b| b.get("producer-own")).is_some() {
-        return Err(Refused::OwnFilesOnly { path: text(path, alloc) });
-    }
-    let mut deps = Vec::new_in(alloc);
-    let mut tables = Vec::new_in(alloc);
-    for name in DEP_TABLES {
-        if let Some(table) = root.get(name) {
-            tables.push(table);
+    with_parsed(path, source, alloc, |doc| {
+        let root = doc.root();
+        let Some(name) = root.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) else {
+            return Err(Refused::Shape { path: text(path, alloc), what: "a crate manifest with no `[package] name` string" });
+        };
+        let blaze = root.get("package").and_then(|p| p.get("metadata")).and_then(|m| m.get("blaze"));
+        let producer = rows(path, blaze.and_then(|b| b.get("producer")), alloc)?;
+        let excludes = row_excludes(path, blaze.and_then(|b| b.get("producer-exclude")), alloc)?;
+        // A crate's own files without its closure cover less than the code its producing function
+        // runs (rule 21): the list is refused by name, never read as a narrower row.
+        if blaze.and_then(|b| b.get("producer-own")).is_some() {
+            return Err(Refused::OwnFilesOnly { path: text(path, alloc) });
         }
-    }
-    // Every target's tables, whatever its `cfg`: a dependency of another host's build is a
-    // needless miss here, never a stale answer.
-    if let Some(targets) = root.get("target") {
-        for target in targets.children() {
-            for name in DEP_TABLES {
-                if let Some(table) = target.get(name) {
-                    tables.push(table);
+        let mut deps = Vec::new_in(alloc);
+        let mut tables = Vec::new_in(alloc);
+        for name in DEP_TABLES {
+            if let Some(table) = root.get(name) {
+                tables.push(table);
+            }
+        }
+        // Every target's tables, whatever its `cfg`: a dependency of another host's build is a
+        // needless miss here, never a stale answer.
+        if let Some(targets) = root.get("target") {
+            for target in targets.children() {
+                for name in DEP_TABLES {
+                    if let Some(table) = target.get(name) {
+                        tables.push(table);
+                    }
                 }
             }
         }
-    }
-    for table in tables.iter() {
-        if table.kind() != Kind::Table {
-            return Err(Refused::Shape { path: text(path, alloc), what: "a dependency table that is not a table" });
-        }
-        for entry in table.children() {
-            let key = entry.key();
-            let dep = match entry.kind() {
-                Kind::String => Dep::Outside(text(key, alloc)),
-                Kind::Table => {
-                    if entry.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
-                        Dep::Workspace(text(key, alloc))
-                    } else if let Some(rel) = entry.get("path").and_then(|p| p.as_str()) {
-                        Dep::Path(join(dir, rel, path, key, alloc)?)
-                    } else {
-                        Dep::Outside(text(entry.get("package").and_then(|p| p.as_str()).unwrap_or(key), alloc))
+        for table in tables.iter() {
+            if table.kind() != Kind::Table {
+                return Err(Refused::Shape { path: text(path, alloc), what: "a dependency table that is not a table" });
+            }
+            for entry in table.children() {
+                let key = entry.key();
+                let dep = match entry.kind() {
+                    Kind::String => Dep::Outside(text(key, alloc)),
+                    Kind::Table => {
+                        if entry.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
+                            Dep::Workspace(text(key, alloc))
+                        } else if let Some(rel) = entry.get("path").and_then(|p| p.as_str()) {
+                            Dep::Path(join(dir, rel, path, key, alloc)?)
+                        } else {
+                            Dep::Outside(text(entry.get("package").and_then(|p| p.as_str()).unwrap_or(key), alloc))
+                        }
                     }
-                }
-                _ => {
-                    return Err(Refused::Shape {
-                        path: text(path, alloc),
-                        what: "a dependency that is neither a version string nor a table",
-                    });
-                }
-            };
-            // An optional dependency no feature turns on is in no lock: the plan tells it apart.
-            let optional = entry.kind() == Kind::Table && entry.get("optional").and_then(|o| o.as_bool()) == Some(true);
-            deps.push((text(key, alloc), dep, optional));
+                    _ => {
+                        return Err(Refused::Shape {
+                            path: text(path, alloc),
+                            what: "a dependency that is neither a version string nor a table",
+                        });
+                    }
+                };
+                // An optional dependency no feature turns on is in no lock: the plan tells it apart.
+                let optional = entry.kind() == Kind::Table && entry.get("optional").and_then(|o| o.as_bool()) == Some(true);
+                deps.push((text(key, alloc), dep, optional));
+            }
         }
-    }
-    // Every excluded dependency key must match an actual declared dependency of this crate so a
-    // typo or stale exclude is refused immediately (Rule 3, Rule 21).
-    for (_, dep_key) in excludes.iter() {
-        if !deps.iter().any(|(k, _, _)| k.as_str() == dep_key.as_str()) {
-            return Err(Refused::UnknownExclude { path: text(path, alloc), dep: dep_key.clone() });
+        // Every excluded dependency key must match an actual declared dependency of this crate so a
+        // typo or stale exclude is refused immediately (Rule 3, Rule 21).
+        for (_, dep_key) in excludes.iter() {
+            if !deps.iter().any(|(k, _, _)| k.as_str() == dep_key.as_str()) {
+                return Err(Refused::UnknownExclude { path: text(path, alloc), dep: dep_key.clone() });
+            }
         }
-    }
-    Ok(Member { name: text(name, alloc), producer, excludes, deps })
+        Ok(Member { name: text(name, alloc), producer, excludes, deps })
+    })
 }
 
 /// `[package.metadata.blaze.producer-exclude]` as `(row, dep_key)` pairs; unknown row names or
 /// `whole` are refused by name.
 fn row_excludes<'a>(
     path: &str,
-    item: Option<Item<'_, '_, Alloc<'a>>>,
+    item: Option<Item<'_, '_, '_>>,
     alloc: Alloc<'a>,
 ) -> Result<Vec<(Row, Text<'a>), Alloc<'a>>, Refused<'a>> {
     let mut out = Vec::new_in(alloc);
@@ -247,7 +255,7 @@ fn row_excludes<'a>(
 
 /// A `producer` list as row bits; a name that is no row, or `whole` (which
 /// is the build's, never a source's), is refused by name.
-fn rows<'a>(path: &str, item: Option<Item<'_, '_, Alloc<'a>>>, alloc: Alloc<'a>) -> Result<u8, Refused<'a>> {
+fn rows<'a>(path: &str, item: Option<Item<'_, '_, '_>>, alloc: Alloc<'a>) -> Result<u8, Refused<'a>> {
     let mut bits = 0u8;
     for name in strings(path, item, "`[package.metadata.blaze] producer` as an array of strings", alloc)?.iter() {
         match Row::named(name.as_str()) {
@@ -292,7 +300,7 @@ pub(crate) fn join<'a>(base: &str, rel: &str, manifest: &str, dep: &str, alloc: 
 /// children or (a scalar) its text as written, breadth first by a work list (no recursion). The
 /// text as written, not the decoded value: a change of spelling is a (needless) miss, never a
 /// stale answer.
-fn value_digest<'a>(source: &str, item: Item<'_, '_, Alloc<'a>>, alloc: Alloc<'a>) -> ContentId {
+fn value_digest<'a>(source: &str, item: Item<'_, '_, '_>, alloc: Alloc<'a>) -> ContentId {
     let mut hasher = Hasher::new(VALUE_DOMAIN);
     let mut work = VecDeque::new_in(alloc);
     work.push_back(item);

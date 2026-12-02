@@ -24,8 +24,10 @@
 
 #![blaze::sans_io]
 
+use core::alloc::Allocator;
+
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, BrandedAlloc, Vec};
 
 use super::{Compiled, Config, Effect, Error, FastRecord, Function, Parent, Row, State};
 use crate::first_call::Symbol;
@@ -85,11 +87,16 @@ impl<'a> Names<'a> {
     }
 }
 
-impl<'a> Parent<'a> {
+impl<'id, 'a> Parent<'id, 'a> {
     /// The parent of a program whose slots are made as symbols appear: `functions` (the run
     /// record's, or none) in slots `0..`, then each new instance [`Parent::declare`]d, up to
     /// `most_slots`, the slots the program's reservation holds.
-    pub fn growing(functions: &[Function], config: Config, most_slots: u32, alloc: Alloc<'a>) -> Result<Parent<'a>, Error> {
+    pub fn growing(
+        functions: &[Function],
+        config: Config,
+        most_slots: u32,
+        alloc: &BrandedAlloc<'id, Alloc<'a>>,
+    ) -> Result<Parent<'id, 'a>, Error> {
         if (most_slots as usize) < functions.len() {
             return Err(Error::Config {
                 what: "a reservation of fewer slots than the functions it starts with",
@@ -109,7 +116,11 @@ impl<'a> Parent<'a> {
     /// `function`'s slot: the next one the first time its instance is declared, the same one
     /// every time after. Idempotent per instance; the new slot is `Unasked` and wanted by no one
     /// until a need, a start or a publish's callees name it.
-    pub fn declare(&mut self, function: Function) -> Result<SlotId, Error> {
+    pub fn declare<A: Allocator>(
+        &mut self,
+        function: Function,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<SlotId, Error> {
         let known = match self.plant {
             Plant::DeclareTwice => None,
             _ => self.names.by_instance.get(&function.instance).copied(),
@@ -124,7 +135,7 @@ impl<'a> Parent<'a> {
             return Err(Error::Full { most: self.names.most });
         }
         let slot = SlotId(self.slots());
-        self.table.push(Row { function, state: State::Unasked, hooks: Hooks::NONE });
+        self.table.push(alloc, Row { function, state: State::Unasked, hooks: Hooks::NONE });
         self.ids.insert(function.instance, function.code);
         self.names.by_instance.insert(function.instance, slot);
         Ok(slot)
@@ -132,16 +143,17 @@ impl<'a> Parent<'a> {
 
     /// `symbol`'s slot, declared if its instance is new; the pair goes into `told` the first time
     /// the program is to learn it. `Ok(Err(symbol))` when the manifest does not resolve it.
-    fn name(
+    fn name<A: Allocator>(
         &mut self,
         symbol: Symbol,
         resolve: &impl Resolve,
+        alloc: &BrandedAlloc<'id, A>,
         told: &mut AVec<'_, Effect>,
     ) -> Result<Result<SlotId, Symbol>, Error> {
         let Some(function) = resolve.resolve(symbol) else {
             return Ok(Err(symbol));
         };
-        let slot = self.declare(function)?;
+        let slot = self.declare(function, alloc)?;
         if self.names.told.get(&symbol) != Some(&slot) {
             self.names.told.insert(symbol, slot);
             told.push(Effect::Declare { symbol, slot });
@@ -151,15 +163,16 @@ impl<'a> Parent<'a> {
 
     /// Names each of `targets` into `callees`, the new pairs into `told`; the first symbol the
     /// manifest does not resolve stops it.
-    fn name_all(
+    fn name_all<A: Allocator>(
         &mut self,
         targets: &[Symbol],
         resolve: &impl Resolve,
+        alloc: &BrandedAlloc<'id, A>,
         callees: &mut AVec<'_, SlotId>,
         told: &mut AVec<'_, Effect>,
     ) -> Result<Result<(), Symbol>, Error> {
         for target in targets {
-            match self.name(*target, resolve, told)? {
+            match self.name(*target, resolve, alloc, told)? {
                 Ok(slot) => callees.push(slot),
                 Err(symbol) => return Ok(Err(symbol)),
             }
@@ -171,15 +184,16 @@ impl<'a> Parent<'a> {
     /// told (one [`Effect::Declare`] before anything else about it), then needed as
     /// [`Parent::need`] needs a slot. A symbol the manifest does not resolve is answered
     /// [`Effect::Unresolved`] and changes nothing.
-    pub fn need_symbol(
+    pub fn need_symbol<A: Allocator>(
         &mut self,
         thread: ThreadId,
         symbol: Symbol,
         resolve: &impl Resolve,
         now: Nanos,
+        alloc: &BrandedAlloc<'id, A>,
         out: &mut AVec<'_, Effect>,
     ) -> Result<(), Error> {
-        match self.name(symbol, resolve, out)? {
+        match self.name(symbol, resolve, alloc, out)? {
             Ok(slot) => self.need(thread, slot, now, out),
             Err(symbol) => {
                 out.push(Effect::Unresolved { thread, symbol });
@@ -190,11 +204,12 @@ impl<'a> Parent<'a> {
 
     /// [`Parent::looked`] for a store whose records name their targets by symbol: the record
     /// about to be published has each target declared and each new pair told first.
-    pub fn looked_named(
+    pub fn looked_named<A: Allocator>(
         &mut self,
         slot: SlotId,
         found: Option<Named<'_>>,
         resolve: &impl Resolve,
+        alloc: &BrandedAlloc<'id, A>,
         out: &mut AVec<'_, Effect>,
     ) -> Result<(), Error> {
         self.check(slot)?;
@@ -211,7 +226,7 @@ impl<'a> Parent<'a> {
         };
         let mut callees = Vec::with_capacity_in(targets.len(), self.alloc);
         let mut told = Vec::new_in(self.alloc);
-        if let Err(symbol) = self.name_all(targets, resolve, &mut callees, &mut told)? {
+        if let Err(symbol) = self.name_all(targets, resolve, alloc, &mut callees, &mut told)? {
             out.extend_from_slice(&told);
             let error = CompileError { function: self.instance(slot), slot, why: Why::Unresolved { symbol } };
             self.fail(slot, error, out);
@@ -232,12 +247,13 @@ impl<'a> Parent<'a> {
 
     /// [`Parent::compiled`] for a compiler whose records name their targets by symbol: a record
     /// has each target declared and each new pair told before it is published.
-    pub fn compiled_named(
+    pub fn compiled_named<A: Allocator>(
         &mut self,
         slot: SlotId,
         ended: CompiledNamed<'_>,
         now: Nanos,
         resolve: &impl Resolve,
+        alloc: &BrandedAlloc<'id, A>,
         out: &mut AVec<'_, Effect>,
     ) -> Result<(), Error> {
         let (code, targets) = match ended {
@@ -252,7 +268,7 @@ impl<'a> Parent<'a> {
         }
         let mut callees = Vec::with_capacity_in(targets.len(), self.alloc);
         let mut told = Vec::new_in(self.alloc);
-        if let Err(symbol) = self.name_all(targets, resolve, &mut callees, &mut told)? {
+        if let Err(symbol) = self.name_all(targets, resolve, alloc, &mut callees, &mut told)? {
             out.extend_from_slice(&told);
             return self.compiled(slot, Compiled::Failed(Why::Unresolved { symbol }), now, out);
         }

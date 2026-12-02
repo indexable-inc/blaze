@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::format;
 
-use blaze_own::{AVec, Vec as Own};
+use blaze_own::{AVec, BrandedAlloc, LinearGuard, Vec as Own, with_brand};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -33,94 +33,100 @@ fn fast(slot: SlotId) -> CodeRef {
 }
 
 fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let mut promote = Promote::new(SLOTS, HeatConfig { bound: BOUND }, HOT, blaze_own::testing::heap().alloc()).map_err(harness)?;
-    promote.plant = plant;
-    let mut slots = Slots::new(SLOTS, 64, blaze_own::testing::heap().alloc()).map_err(harness)?;
-    let mut writes: AVec<'_, Write> = Own::new_in(blaze_own::testing::heap().alloc());
-    // Every slot runs fast code first, its slot word naming the fast body.
-    for at in 0..SLOTS {
-        slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), &mut writes).map_err(harness)?;
-    }
-    writes.clear();
-    let mut hot: AVec<'_, SlotId> = Own::new_in(blaze_own::testing::heap().alloc());
-    let mut optimizing: Vec<SlotId> = Vec::new();
-    let mut made = BTreeSet::new();
-    let mut laid: BTreeSet<SlotId> = BTreeSet::new();
-    let mut spans: Vec<(u64, u64)> = Vec::new();
-    let mut placements: AVec<'_, Placement> = Own::new_in(blaze_own::testing::heap().alloc());
-    let steps = tape.range(1..120, "steps");
-    let mut step = 0;
-    while step < steps || !optimizing.is_empty() || !made.is_empty() {
-        step += 1;
-        if step > steps + 1000 {
-            return Err(Broke::Oracle(format!("never settled: made {made:?}, optimizing {optimizing:?}")));
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut promote = Promote::new(SLOTS, HeatConfig { bound: BOUND }, HOT, blaze_own::testing::heap().alloc()).map_err(harness)?;
+        promote.plant = plant;
+        let mut slots = LinearGuard::new(
+            Slots::new(SLOTS, 64, &alloc).map_err(harness)?,
+            |s| s.free(&alloc),
+        );
+        let mut writes: AVec<'_, Write> = Own::new_in(blaze_own::testing::heap().alloc());
+        // Every slot runs fast code first, its slot word naming the fast body.
+        for at in 0..SLOTS {
+            slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), &alloc, &mut writes).map_err(harness)?;
         }
-        let action = if step < steps { tape.below(3, "action") } else if !optimizing.is_empty() { 1 } else { 2 };
-        match action {
-            0 => {
-                let mut rows = Vec::new();
-                let mut edges = Vec::new();
-                for at in 0..SLOTS {
-                    if tape.coin("sampled") {
-                        rows.push(SlotSamples { slot: SlotId(at), samples: tape.below(12, "samples") as u32 });
-                    }
-                }
-                for _ in 0..tape.below(4, "edges") {
-                    let caller = SlotId(tape.below(u64::from(SLOTS), "caller") as u32);
-                    let callee = SlotId(tape.below(u64::from(SLOTS), "callee") as u32);
-                    edges.push(SlotEdge { caller, callee, samples: tape.below(12, "edge samples") as u32 });
-                }
-                promote.sampled(&rows, &edges, &mut hot).map_err(harness)?;
-                for slot in hot.drain(..) {
-                    let samples = promote.samples(slot).unwrap_or(0);
-                    oracle(samples >= u64::from(BOUND), || {
-                        format!("slot {} was made hot with {samples} samples, under the bound", slot.0)
-                    })?;
-                    oracle(!optimizing.contains(&slot) && !made.contains(&slot) && !laid.contains(&slot), || {
-                        format!("slot {} was made hot twice: promoted twice", slot.0)
-                    })?;
-                    optimizing.push(slot);
-                }
+        writes.clear();
+        let mut hot: AVec<'_, SlotId> = Own::new_in(blaze_own::testing::heap().alloc());
+        let mut optimizing: Vec<SlotId> = Vec::new();
+        let mut made = BTreeSet::new();
+        let mut laid: BTreeSet<SlotId> = BTreeSet::new();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut placements: AVec<'_, Placement> = Own::new_in(blaze_own::testing::heap().alloc());
+        let steps = tape.range(1..120, "steps");
+        let mut step = 0;
+        while step < steps || !optimizing.is_empty() || !made.is_empty() {
+            step += 1;
+            if step > steps + 1000 {
+                return Err(Broke::Oracle(format!("never settled: made {made:?}, optimizing {optimizing:?}")));
             }
-            1 if !optimizing.is_empty() => {
-                let slot = optimizing.remove(tape.index(optimizing.len(), "ended"));
-                let len = 4 * tape.range(1..200, "words");
-                promote.ready(slot, optimized(slot), len).map_err(harness)?;
-                made.insert(slot);
-            }
-            2 => {
-                promote.place(&mut placements).map_err(harness)?;
-                for placement in placements.drain(..) {
-                    let slot = placement.slot;
-                    oracle(laid.insert(slot), || format!("slot {} was laid out again: promoted twice", slot.0))?;
-                    oracle(made.remove(&slot), || format!("slot {} was laid out with no record made", slot.0))?;
-                    let end = placement.at + placement.len;
-                    oracle(placement.at % HOT.align == 0 && end <= HOT.hot_bytes, || {
-                        format!("slot {} at {}..{end}: unaligned or past the region", slot.0, placement.at)
-                    })?;
-                    for &(low, high) in &spans {
-                        oracle(end <= low || placement.at >= high, || {
-                            format!("slot {} at {}..{end} overlaps {low}..{high}", slot.0, placement.at)
-                        })?;
-                    }
-                    spans.push((placement.at, end));
-                    slots.publish(slot, Tier::Optimized, placement.code, &mut writes).map_err(harness)?;
-                    let stores: Vec<Write> =
-                        writes.drain(..).filter(|write| matches!(write, Write::Slot { .. })).collect();
-                    let one = match stores[..] {
-                        [Write::Slot { slot: at, word }] => {
-                            at == slot && matches!(word.names(), Names::Code { tier: Tier::Optimized, .. })
+            let action = if step < steps { tape.below(3, "action") } else if !optimizing.is_empty() { 1 } else { 2 };
+            match action {
+                0 => {
+                    let mut rows = Vec::new();
+                    let mut edges = Vec::new();
+                    for at in 0..SLOTS {
+                        if tape.coin("sampled") {
+                            rows.push(SlotSamples { slot: SlotId(at), samples: tape.below(12, "samples") as u32 });
                         }
-                        _ => false,
-                    };
-                    oracle(one, || format!("slot {}'s promotion stored {stores:?}, not one slot word", slot.0))?;
+                    }
+                    for _ in 0..tape.below(4, "edges") {
+                        let caller = SlotId(tape.below(u64::from(SLOTS), "caller") as u32);
+                        let callee = SlotId(tape.below(u64::from(SLOTS), "callee") as u32);
+                        edges.push(SlotEdge { caller, callee, samples: tape.below(12, "edge samples") as u32 });
+                    }
+                    promote.sampled(&rows, &edges, &mut hot).map_err(harness)?;
+                    for slot in hot.drain(..) {
+                        let samples = promote.samples(slot).unwrap_or(0);
+                        oracle(samples >= u64::from(BOUND), || {
+                            format!("slot {} was made hot with {samples} samples, under the bound", slot.0)
+                        })?;
+                        oracle(!optimizing.contains(&slot) && !made.contains(&slot) && !laid.contains(&slot), || {
+                            format!("slot {} was made hot twice: promoted twice", slot.0)
+                        })?;
+                        optimizing.push(slot);
+                    }
                 }
+                1 if !optimizing.is_empty() => {
+                    let slot = optimizing.remove(tape.index(optimizing.len(), "ended"));
+                    let len = 4 * tape.range(1..200, "words");
+                    promote.ready(slot, optimized(slot), len).map_err(harness)?;
+                    made.insert(slot);
+                }
+                2 => {
+                    promote.place(&mut placements).map_err(harness)?;
+                    for placement in placements.drain(..) {
+                        let slot = placement.slot;
+                        oracle(laid.insert(slot), || format!("slot {} was laid out again: promoted twice", slot.0))?;
+                        oracle(made.remove(&slot), || format!("slot {} was laid out with no record made", slot.0))?;
+                        let end = placement.at + placement.len;
+                        oracle(placement.at % HOT.align == 0 && end <= HOT.hot_bytes, || {
+                            format!("slot {} at {}..{end}: unaligned or past the region", slot.0, placement.at)
+                        })?;
+                        for &(low, high) in &spans {
+                            oracle(end <= low || placement.at >= high, || {
+                                format!("slot {} at {}..{end} overlaps {low}..{high}", slot.0, placement.at)
+                            })?;
+                        }
+                        spans.push((placement.at, end));
+                        slots.publish(slot, Tier::Optimized, placement.code, &alloc, &mut writes).map_err(harness)?;
+                        let stores: Vec<Write> =
+                            writes.drain(..).filter(|write| matches!(write, Write::Slot { .. })).collect();
+                        let one = match stores[..] {
+                            [Write::Slot { slot: at, word }] => {
+                                at == slot && matches!(word.names(), Names::Code { tier: Tier::Optimized, .. })
+                            }
+                            _ => false,
+                        };
+                        oracle(one, || format!("slot {}'s promotion stored {stores:?}, not one slot word", slot.0))?;
+                    }
+                }
+                _ => continue,
             }
-            _ => continue,
         }
-    }
-    oracle(made.is_empty(), || format!("records made and never laid out: {made:?}"))?;
-    Ok(())
+        oracle(made.is_empty(), || format!("records made and never laid out: {made:?}"))?;
+        Ok(())
+    })
 }
 
 /// The invariant: a sampled hot slot is promoted into the hot region at most once, with aligned non-overlapping placement inside the region.

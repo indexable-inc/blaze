@@ -143,18 +143,18 @@ fn is_package(name: &str) -> bool {
 const FRONT_LINE: usize = 1;
 
 /// ` (line L, column C)`: where `item` is in the advisory's file.
-fn place(item: &Item<'_, '_, Global>) -> String {
+fn place(item: &Item<'_, '_, '_>) -> String {
     let (line, col) = item.line_col();
     format!(" (line {}, column {col})", line + FRONT_LINE)
 }
 
-struct Fields<'a, 'd, 't> {
+struct Fields<'a, 'd, 't, 'id> {
     file: &'a str,
-    table: Item<'d, 't, Global>,
+    table: Item<'d, 't, 'id>,
     part: &'a str,
 }
 
-impl<'a, 'd, 't> Fields<'a, 'd, 't> {
+impl<'a, 'd, 't, 'id> Fields<'a, 'd, 't, 'id> {
     fn bad(&self, why: String) -> AdvisoryRefused {
         AdvisoryRefused::Bad { file: self.file.to_owned(), why }
     }
@@ -260,11 +260,11 @@ fn put(table: &mut Map<Global>, key: &str, value: Option<Value<Global>>) {
     }
 }
 
-fn table_of<'d, 't>(
-    doc: Item<'d, 't, Global>,
+fn table_of<'d, 't, 'id>(
+    doc: Item<'d, 't, 'id>,
     key: &str,
     file: &str,
-) -> Result<Option<Item<'d, 't, Global>>, AdvisoryRefused> {
+) -> Result<Option<Item<'d, 't, 'id>>, AdvisoryRefused> {
     match doc.get(key) {
         None => Ok(None),
         Some(it) if it.is_table() => Ok(Some(it)),
@@ -287,111 +287,113 @@ impl Advisory {
         let rest = text.strip_prefix(FENCE).ok_or_else(|| bad("does not open with a ```toml fence".to_owned()))?;
         let end = rest.find(FENCE_END).ok_or_else(|| bad("has no end to its ```toml fence".to_owned()))?;
         let (front, body) = (&rest[..end + 1], &rest[end + FENCE_END.len()..]);
-        let doc = blaze_toml::Document::parse_in(front, blaze_toml::Limits::CARGO, Global).map_err(|why| {
-            let (line, col) = why.line_col(front);
-            bad(format!("has front matter that is not TOML: line {}, column {col}: {}", line + FRONT_LINE, why.what))
-        })?;
-        let doc = doc.root();
-        if let Some(item) = doc.children().find(|it| !["advisory", "affected", "versions"].contains(&it.key())) {
-            return Err(bad(format!(
-                "has `[{}]`, which is not a table of the format (`advisory`, `affected`, `versions` are){}",
-                item.key(),
-                place(&item)
-            )));
-        }
-        let head = table_of(doc, "advisory", file)?.ok_or_else(|| bad("has no `[advisory]`".to_owned()))?;
-        let head = Fields { file, table: head, part: "advisory" };
-        head.only(&[
-            "id", "package", "date", "url", "references", "categories", "keywords", "aliases", "related", "cvss",
-            "license", "source", "informational", "withdrawn",
-        ])?;
-        let id = head.need("id")?;
-        let package = head.need("package")?;
-        if !is_id(&id) {
-            return Err(bad(format!("has the id `{id}`, which is no RUSTSEC-YYYY-NNNN")));
-        }
-        if !is_package(&package) {
-            return Err(bad(format!("names the package `{package}`, which is no crate name")));
-        }
-        let want = format!("crates/{package}/{id}.md");
-        if file != want {
-            return Err(bad(format!("is advisory `{id}` of `{package}`, which belongs at `{want}`")));
-        }
-        let date = head.date("date")?.ok_or_else(|| bad("has no `advisory.date`".to_owned()))?;
-        let informational = match head.text("informational")?.as_deref() {
-            None => None,
-            Some("unmaintained") => Some(Informational::Unmaintained),
-            Some("unsound") => Some(Informational::Unsound),
-            Some("notice") => Some(Informational::Notice),
-            Some(other) => {
+        blaze_toml::Document::with_parsed(front, blaze_toml::Limits::CARGO, Global, |doc| {
+            let doc = doc.root();
+            if let Some(item) = doc.children().find(|it| !["advisory", "affected", "versions"].contains(&it.key())) {
                 return Err(bad(format!(
-                    "has `advisory.informational` = `{other}`, which is not known (`unmaintained`, `unsound` and `notice` are)"
+                    "has `[{}]`, which is not a table of the format (`advisory`, `affected`, `versions` are){}",
+                    item.key(),
+                    place(&item)
                 )));
             }
-        };
-        let mut functions = Vec::new_in(Global);
-        let (mut arch, mut os) = (Vec::new_in(Global), Vec::new_in(Global));
-        if let Some(affected) = table_of(doc, "affected", file)? {
-            let affected = Fields { file, table: affected, part: "affected" };
-            affected.only(&["functions", "arch", "os"])?;
-            arch = affected.list("arch")?;
-            os = affected.list("os")?;
-            if let Some(found) = table_of(affected.table, "functions", file)? {
-                let found = Fields { file, table: found, part: "affected.functions" };
-                for item in found.table.children() {
-                    let path = item.key();
-                    let ranges = found.list(path)?;
-                    reqs(file, &format!("affected.functions.{path}"), &ranges)?;
-                    functions.push((path.to_owned(), ranges));
+            let head = table_of(doc, "advisory", file)?.ok_or_else(|| bad("has no `[advisory]`".to_owned()))?;
+            let head = Fields { file, table: head, part: "advisory" };
+            head.only(&[
+                "id", "package", "date", "url", "references", "categories", "keywords", "aliases", "related", "cvss",
+                "license", "source", "informational", "withdrawn",
+            ])?;
+            let id = head.need("id")?;
+            let package = head.need("package")?;
+            if !is_id(&id) {
+                return Err(bad(format!("has the id `{id}`, which is no RUSTSEC-YYYY-NNNN")));
+            }
+            if !is_package(&package) {
+                return Err(bad(format!("names the package `{package}`, which is no crate name")));
+            }
+            let want = format!("crates/{package}/{id}.md");
+            if file != want {
+                return Err(bad(format!("is advisory `{id}` of `{package}`, which belongs at `{want}`")));
+            }
+            let date = head.date("date")?.ok_or_else(|| bad("has no `advisory.date`".to_owned()))?;
+            let informational = match head.text("informational")?.as_deref() {
+                None => None,
+                Some("unmaintained") => Some(Informational::Unmaintained),
+                Some("unsound") => Some(Informational::Unsound),
+                Some("notice") => Some(Informational::Notice),
+                Some(other) => {
+                    return Err(bad(format!(
+                        "has `advisory.informational` = `{other}`, which is not known (`unmaintained`, `unsound` and `notice` are)"
+                    )));
                 }
-                // Sorted by path, whatever order the file names them in.
-                functions.sort_by(|a: &(String, Vec<String, Global>), b| a.0.cmp(&b.0));
+            };
+            let mut functions = Vec::new_in(Global);
+            let (mut arch, mut os) = (Vec::new_in(Global), Vec::new_in(Global));
+            if let Some(affected) = table_of(doc, "affected", file)? {
+                let affected = Fields { file, table: affected, part: "affected" };
+                affected.only(&["functions", "arch", "os"])?;
+                arch = affected.list("arch")?;
+                os = affected.list("os")?;
+                if let Some(found) = table_of(affected.table, "functions", file)? {
+                    let found = Fields { file, table: found, part: "affected.functions" };
+                    for item in found.table.children() {
+                        let path = item.key();
+                        let ranges = found.list(path)?;
+                        reqs(file, &format!("affected.functions.{path}"), &ranges)?;
+                        functions.push((path.to_owned(), ranges));
+                    }
+                    // Sorted by path, whatever order the file names them in.
+                    functions.sort_by(|a: &(String, Vec<String, Global>), b| a.0.cmp(&b.0));
+                }
             }
-        }
-        let (mut patched, mut unaffected) = (Vec::new_in(Global), Vec::new_in(Global));
-        if let Some(versions) = table_of(doc, "versions", file)? {
-            let versions = Fields { file, table: versions, part: "versions" };
-            versions.only(&["patched", "unaffected"])?;
-            patched = versions.list("patched")?;
-            unaffected = versions.list("unaffected")?;
-        } else if informational.is_none() {
-            return Err(bad("has no `[versions]`, which an advisory that is not informational needs".to_owned()));
-        }
-        let patched_reqs = reqs(file, "versions.patched", &patched)?;
-        let unaffected_reqs = reqs(file, "versions.unaffected", &unaffected)?;
-        let body = body.trim_start_matches('\n');
-        let (title, description) = match body.strip_prefix("# ") {
-            Some(rest) => {
-                let (title, description) = rest.split_once('\n').unwrap_or((rest, ""));
-                (title.trim().to_owned(), description.trim().to_owned())
+            let (mut patched, mut unaffected) = (Vec::new_in(Global), Vec::new_in(Global));
+            if let Some(versions) = table_of(doc, "versions", file)? {
+                let versions = Fields { file, table: versions, part: "versions" };
+                versions.only(&["patched", "unaffected"])?;
+                patched = versions.list("patched")?;
+                unaffected = versions.list("unaffected")?;
+            } else if informational.is_none() {
+                return Err(bad("has no `[versions]`, which an advisory that is not informational needs".to_owned()));
             }
-            None => return Err(bad("has no `# Title` after its front matter".to_owned())),
-        };
-        Ok(Advisory {
-            id,
-            package,
-            date,
-            title,
-            description,
-            url: head.text("url")?,
-            references: head.list("references")?,
-            categories: head.list("categories")?,
-            keywords: head.list("keywords")?,
-            aliases: head.list("aliases")?,
-            related: head.list("related")?,
-            cvss: head.text("cvss")?,
-            license: head.text("license")?,
-            source: head.text("source")?,
-            informational,
-            withdrawn: head.date("withdrawn")?,
-            functions,
-            arch,
-            os,
-            patched,
-            unaffected,
-            patched_reqs,
-            unaffected_reqs,
+            let patched_reqs = reqs(file, "versions.patched", &patched)?;
+            let unaffected_reqs = reqs(file, "versions.unaffected", &unaffected)?;
+            let body = body.trim_start_matches('\n');
+            let (title, description) = match body.strip_prefix("# ") {
+                Some(rest) => {
+                    let (title, description) = rest.split_once('\n').unwrap_or((rest, ""));
+                    (title.trim().to_owned(), description.trim().to_owned())
+                }
+                None => return Err(bad("has no `# Title` after its front matter".to_owned())),
+            };
+            Ok(Advisory {
+                id,
+                package,
+                date,
+                title,
+                description,
+                url: head.text("url")?,
+                references: head.list("references")?,
+                categories: head.list("categories")?,
+                keywords: head.list("keywords")?,
+                aliases: head.list("aliases")?,
+                related: head.list("related")?,
+                cvss: head.text("cvss")?,
+                license: head.text("license")?,
+                source: head.text("source")?,
+                informational,
+                withdrawn: head.date("withdrawn")?,
+                functions,
+                arch,
+                os,
+                patched,
+                unaffected,
+                patched_reqs,
+                unaffected_reqs,
+            })
         })
+        .map_err(|why| {
+            let (line, col) = why.line_col(front);
+            bad(format!("has front matter that is not TOML: line {}, column {col}: {}", line + FRONT_LINE, why.what))
+        })?
     }
 
     /// The advisory as a file of the format, with sorted keys: [`Advisory::parse`] of it is

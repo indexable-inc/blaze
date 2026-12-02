@@ -1186,49 +1186,49 @@ fn parse_root_workspace_policies<'f>(
     heap_alloc: Alloc<'static>,
     frame: &'f Frame,
 ) -> (StdPolicy<'f>, blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist<'static>) {
-    let empty_unsafe = blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc);
-    let doc = match blaze_toml::Document::parse_in(manifest, blaze_toml::Limits::CARGO, frame) {
-        Ok(doc) => doc,
+    match blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, frame, |doc| {
+        let Some(blaze) = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze")) else {
+            return (StdPolicy::rust(frame), blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc));
+        };
+        if !blaze.is_table() {
+            root_made.find(UNREAD, span_u32(blaze.span()), &["`[workspace.metadata.blaze]` is not a table"]);
+            return (StdPolicy::rust(frame), blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc));
+        }
+        let mut require_bstd = false;
+        if let Some(item) = blaze.get("std") {
+            let at = span_u32(item.span());
+            match item.as_str() {
+                Some("bstd") => require_bstd = true,
+                Some("rust") => require_bstd = false,
+                Some(other) => {
+                    let words = bstd::mem::format_in!(frame, "`[workspace.metadata.blaze] std` is `{other}`, which is not valid: name `\"bstd\"` or `\"rust\"`");
+                    root_made.find(UNREAD, at, &[words.as_str()]);
+                }
+                None => {
+                    root_made.find(UNREAD, at, &["`[workspace.metadata.blaze] std` is not a string: name `\"bstd\"` or `\"rust\"`"]);
+                }
+            }
+        }
+        let allow_rust = member_names(&blaze, "std-allow-rust", root_made, frame);
+        let vendored_upstream = member_names(&blaze, "std-vendored-upstream", root_made, frame);
+        let unsafe_scripts = match blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(doc, heap_alloc) {
+            Ok(allowlist) => allowlist,
+            Err(refused) => {
+                let words = bstd::mem::format_in!(frame, "{refused}");
+                root_made.find(UNREAD, span_u32(refused.span), &[words.as_str()]);
+                blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc)
+            }
+        };
+        (StdPolicy { require_bstd, allow_rust, vendored_upstream }, unsafe_scripts)
+    }) {
+        Ok(result) => result,
         Err(error) => {
             let words = bstd::mem::format_in!(frame, "the root `Cargo.toml` could not be read for `[workspace.metadata.blaze]`: {error}");
             let at = u32::try_from(error.at).unwrap_or(u32::MAX);
             root_made.find(UNREAD, (at, at), &[words.as_str()]);
-            return (StdPolicy::rust(frame), empty_unsafe);
-        }
-    };
-    let Some(blaze) = doc.root().get("workspace").and_then(|it| it.get("metadata")).and_then(|it| it.get("blaze")) else {
-        return (StdPolicy::rust(frame), empty_unsafe);
-    };
-    if !blaze.is_table() {
-        root_made.find(UNREAD, span_u32(blaze.span()), &["`[workspace.metadata.blaze]` is not a table"]);
-        return (StdPolicy::rust(frame), empty_unsafe);
-    }
-    let mut require_bstd = false;
-    if let Some(item) = blaze.get("std") {
-        let at = span_u32(item.span());
-        match item.as_str() {
-            Some("bstd") => require_bstd = true,
-            Some("rust") => require_bstd = false,
-            Some(other) => {
-                let words = bstd::mem::format_in!(frame, "`[workspace.metadata.blaze] std` is `{other}`, which is not valid: name `\"bstd\"` or `\"rust\"`");
-                root_made.find(UNREAD, at, &[words.as_str()]);
-            }
-            None => {
-                root_made.find(UNREAD, at, &["`[workspace.metadata.blaze] std` is not a string: name `\"bstd\"` or `\"rust\"`"]);
-            }
+            (StdPolicy::rust(frame), blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::empty_in(heap_alloc))
         }
     }
-    let allow_rust = member_names(&blaze, "std-allow-rust", root_made, frame);
-    let vendored_upstream = member_names(&blaze, "std-vendored-upstream", root_made, frame);
-    let unsafe_scripts = match blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(&doc, heap_alloc) {
-        Ok(allowlist) => allowlist,
-        Err(refused) => {
-            let words = bstd::mem::format_in!(frame, "{refused}");
-            root_made.find(UNREAD, span_u32(refused.span), &[words.as_str()]);
-            empty_unsafe
-        }
-    };
-    (StdPolicy { require_bstd, allow_rust, vendored_upstream }, unsafe_scripts)
 }
 
 /// Reads `[workspace.metadata.blaze.unsafe-scripts]` from raw root `Cargo.toml` text into `alloc`.
@@ -1236,17 +1236,18 @@ pub(crate) fn read_unsafe_scripts_manifest<'a>(
     manifest: &str,
     alloc: Alloc<'a>,
 ) -> Result<blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist<'a>, std::string::String> {
-    let doc = blaze_toml::Document::parse_in(manifest, blaze_toml::Limits::CARGO, alloc)
-        .map_err(|error| std::format!("the root `Cargo.toml` could not be read for `[workspace.metadata.blaze.unsafe-scripts]`: {error}"))?;
-    blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(&doc, alloc)
-        .map_err(|refused| std::format!("{refused}"))
+    blaze_toml::Document::with_parsed(manifest, blaze_toml::Limits::CARGO, alloc, |doc| {
+        blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(doc, alloc)
+            .map_err(|refused| std::format!("{refused}"))
+    })
+    .map_err(|error| std::format!("the root `Cargo.toml` could not be read for `[workspace.metadata.blaze.unsafe-scripts]`: {error}"))?
 }
 
 /// The member package names of the array `key` in `[workspace.metadata.blaze]` (`std-allow-rust`,
 /// `std-vendored-upstream`), empty when absent. A value that is not an array, or an entry that is
 /// not a string, emits a hard [`UNREAD`] finding at its span (rule 3).
-fn member_names<'f, A: core::alloc::Allocator>(
-    blaze: &blaze_toml::Item<'_, '_, A>,
+fn member_names<'f>(
+    blaze: &blaze_toml::Item<'_, '_, '_>,
     key: &str,
     root_made: &mut Made<'f>,
     frame: &'f Frame,

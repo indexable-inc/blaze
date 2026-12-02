@@ -263,7 +263,7 @@ type Seen = (PatId, PTy, u32, Option<Step>, bool);
 
 const MOVE_OUT: &str = "a binding by value of a part that needs drop, in a match by tests (a move out)";
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Before match `m` by tests (`e`, on `scrutinee`, its value `s` held as `srepr`) tests its
     /// arms: a scrutinee that needs drop is owned. A local (walk/matches.rs `tested_place`
     /// takes its place) moves by its field flags; a temporary joins its statement's

@@ -25,7 +25,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
     SimplifyError,
@@ -873,7 +873,7 @@ fn try_collapse_terminator<A: Allocator>(
     block: Block,
     inst: usize,
     facts: &Facts<'_, A>,
-    vi: Option<&ValueInfo<A>>,
+    vi: Option<&ValueInfo<'_>>,
     jump: &mut [u32],
     any_jump: &mut bool,
     work: &mut u64,
@@ -921,7 +921,7 @@ fn try_collapse_terminator<A: Allocator>(
 }
 
 #[inline]
-fn fact_at_vi<A: Allocator>(vi: &ValueInfo<A>, block: Block, inst: usize, work: &mut u64) -> ValFact {
+fn fact_at_vi(vi: &ValueInfo<'_>, block: Block, inst: usize, work: &mut u64) -> ValFact {
     #[cfg(test)]
     {
         vi.fact_at_counted(block, inst, work)
@@ -1013,7 +1013,9 @@ fn fold_value_info_facts<A: Allocator + Copy>(
         return false;
     }
 
-    let vi = ValueInfo::analyze(*view, alloc);
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let vi = LinearGuard::new(ValueInfo::analyze(*view, &balloc), |v| v.free(&balloc));
     #[cfg(test)]
     {
         *work = work.saturating_add(vi.analyze_work());
@@ -1137,11 +1139,12 @@ fn fold_value_info_facts<A: Allocator + Copy>(
                     );
                 }
             } else if matches!(op, Op::Switch | Op::Br) {
-                try_collapse_terminator(view, block, inst, facts, Some(&vi), jump, any_jump, work);
+                try_collapse_terminator(view, block, inst, facts, Some(&*vi), jump, any_jump, work);
             }
         }
     }
     changed
+    })
 }
 
 #[cfg(test)]
