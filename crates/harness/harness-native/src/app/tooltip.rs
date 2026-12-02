@@ -14,7 +14,7 @@ pub(super) struct HoverHelp {
     shown: Option<(u64, u64)>,
 }
 
-/// The invariant: only an unchanged source under a resting pointer may open, after DWELL. A stale
+/// Contract: only an unchanged source under a resting pointer may open, after DWELL. A stale
 /// one-shot can never open a replacement source; a click, key or blur suppresses help until movement.
 /// No timers or clocks are owned here: frames supply elapsed seconds and a driver supplies expiry.
 #[derive(Default)]
@@ -172,7 +172,7 @@ mod tests {
     use harness_native_ui_look_api::TextStyle;
     use harness_native_ui_node_api::{Node, Windowed};
 
-    /// The invariant: a resting source opens once after its deadline; movement, replacement,
+    /// Property: a resting source opens once after its deadline; movement, replacement,
     /// click/key/blur and obsolete callbacks cannot open it early or resurrect dismissed help.
     #[test]
     fn hover_help_dwell_and_stale_deadlines() {
@@ -205,7 +205,7 @@ mod tests {
         }
     }
 
-    /// The invariant: help uses the app's wrapping typography and never becomes an input target;
+    /// Property: help uses the app's wrapping typography and never becomes an input target;
     /// its actual scene layout flips and clamps against the screen, or the viewport without one.
     #[test]
     fn hover_help_scene_places_without_intercepting_the_source() {

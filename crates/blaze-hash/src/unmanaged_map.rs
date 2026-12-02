@@ -296,7 +296,10 @@ impl<'id, K: Eq, V, S: KeyHash<K>> UnmanagedMap<'id, K, V, S> {
         hasher: S,
     ) -> Result<UnmanagedMap<'id, K, V, S>, AllocFailure> {
         let mut map = UnmanagedMap::with_hasher(hasher);
-        map.try_reserve(alloc, capacity)?;
+        if let Err(err) = map.try_reserve(alloc, capacity) {
+            map.free(alloc);
+            return Err(err);
+        }
         Ok(map)
     }
 

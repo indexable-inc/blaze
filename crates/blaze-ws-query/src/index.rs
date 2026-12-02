@@ -21,18 +21,34 @@ const MAX_GRAPH_NODES: usize = 4096;
 // ---------------------------------------------------------------------------
 
 /// A single package in a Cargo/Blaze workspace.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct WorkspacePkg<A: Allocator> {
     pub name: String<A>,
     pub dir: String<A>,
     pub deps: Vec<String<A>, A>,
 }
 
+impl<A: Allocator, B: Allocator> PartialEq<WorkspacePkg<B>> for WorkspacePkg<A> {
+    fn eq(&self, other: &WorkspacePkg<B>) -> bool {
+        self.name == other.name && self.dir == other.dir && self.deps.as_slice() == other.deps.as_slice()
+    }
+}
+
+impl<A: Allocator> Eq for WorkspacePkg<A> {}
+
 /// Workspace package dependency graph built purely from parsed `Cargo.toml` text slices.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct WorkspaceGraph<A: Allocator> {
     pub packages: Vec<WorkspacePkg<A>, A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<WorkspaceGraph<B>> for WorkspaceGraph<A> {
+    fn eq(&self, other: &WorkspaceGraph<B>) -> bool {
+        self.packages.as_slice() == other.packages.as_slice()
+    }
+}
+
+impl<A: Allocator> Eq for WorkspaceGraph<A> {}
 
 impl<A: Allocator> WorkspaceGraph<A> {
     pub const fn new_in(alloc: A) -> WorkspaceGraph<A> {
@@ -540,12 +556,20 @@ pub struct SourceFile<'a> {
 }
 
 /// Result row for `pkg(...)`, `deps(...)`, `rdeps(...)`, `changed()`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct PkgHit<A: Allocator> {
     pub name: String<A>,
     pub dir: String<A>,
     pub dep_count: usize,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<PkgHit<B>> for PkgHit<A> {
+    fn eq(&self, other: &PkgHit<B>) -> bool {
+        self.name == other.name && self.dir == other.dir && self.dep_count == other.dep_count
+    }
+}
+
+impl<A: Allocator> Eq for PkgHit<A> {}
 
 impl<A: Allocator> PkgHit<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> PkgHit<B> {
@@ -558,7 +582,7 @@ impl<A: Allocator> PkgHit<A> {
 }
 
 /// Result row for `sigs(<TypeOrMod>)`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct SigHit<A: Allocator> {
     pub krate: String<A>,
     pub path: String<A>,
@@ -568,6 +592,20 @@ pub struct SigHit<A: Allocator> {
     pub signature: String<A>,
     pub doc: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<SigHit<B>> for SigHit<A> {
+    fn eq(&self, other: &SigHit<B>) -> bool {
+        self.krate == other.krate
+            && self.path == other.path
+            && self.line == other.line
+            && self.owner == other.owner
+            && self.name == other.name
+            && self.signature == other.signature
+            && self.doc == other.doc
+    }
+}
+
+impl<A: Allocator> Eq for SigHit<A> {}
 
 impl<A: Allocator> SigHit<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> SigHit<B> {
@@ -584,7 +622,7 @@ impl<A: Allocator> SigHit<A> {
 }
 
 /// Result row for `fields(<Type>)` (struct field or enum variant).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct FieldHit<A: Allocator> {
     pub krate: String<A>,
     pub path: String<A>,
@@ -596,6 +634,22 @@ pub struct FieldHit<A: Allocator> {
     pub vis: String<A>,
     pub doc: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<FieldHit<B>> for FieldHit<A> {
+    fn eq(&self, other: &FieldHit<B>) -> bool {
+        self.krate == other.krate
+            && self.path == other.path
+            && self.line == other.line
+            && self.owner == other.owner
+            && self.owner_kind == other.owner_kind
+            && self.name == other.name
+            && self.ty == other.ty
+            && self.vis == other.vis
+            && self.doc == other.doc
+    }
+}
+
+impl<A: Allocator> Eq for FieldHit<A> {}
 
 impl<A: Allocator> FieldHit<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> FieldHit<B> {
@@ -614,7 +668,7 @@ impl<A: Allocator> FieldHit<A> {
 }
 
 /// Result row for `item(<NameOrPath>)`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ItemHit<A: Allocator> {
     pub krate: String<A>,
     pub path: String<A>,
@@ -625,6 +679,21 @@ pub struct ItemHit<A: Allocator> {
     pub end_line: u32,
     pub source: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<ItemHit<B>> for ItemHit<A> {
+    fn eq(&self, other: &ItemHit<B>) -> bool {
+        self.krate == other.krate
+            && self.path == other.path
+            && self.kind == other.kind
+            && self.owner == other.owner
+            && self.name == other.name
+            && self.start_line == other.start_line
+            && self.end_line == other.end_line
+            && self.source == other.source
+    }
+}
+
+impl<A: Allocator> Eq for ItemHit<A> {}
 
 impl<A: Allocator> ItemHit<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> ItemHit<B> {
@@ -642,7 +711,7 @@ impl<A: Allocator> ItemHit<A> {
 }
 
 /// Result row for `callers(<ident>)`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CallerHit<A: Allocator> {
     pub krate: String<A>,
     pub path: String<A>,
@@ -650,6 +719,18 @@ pub struct CallerHit<A: Allocator> {
     pub enclosing: String<A>,
     pub snippet: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<CallerHit<B>> for CallerHit<A> {
+    fn eq(&self, other: &CallerHit<B>) -> bool {
+        self.krate == other.krate
+            && self.path == other.path
+            && self.line == other.line
+            && self.enclosing == other.enclosing
+            && self.snippet == other.snippet
+    }
+}
+
+impl<A: Allocator> Eq for CallerHit<A> {}
 
 impl<A: Allocator> CallerHit<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> CallerHit<B> {
@@ -691,7 +772,7 @@ impl TestKind {
 }
 
 /// Result row for `tests(...)`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct TestHit<A: Allocator> {
     pub krate: String<A>,
     pub path: String<A>,
@@ -700,6 +781,19 @@ pub struct TestHit<A: Allocator> {
     pub kind: TestKind,
     pub reason: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<TestHit<B>> for TestHit<A> {
+    fn eq(&self, other: &TestHit<B>) -> bool {
+        self.krate == other.krate
+            && self.path == other.path
+            && self.line == other.line
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.reason == other.reason
+    }
+}
+
+impl<A: Allocator> Eq for TestHit<A> {}
 
 impl<A: Allocator> TestHit<A> {
     pub fn clone_in<B: Allocator + Copy>(&self, alloc: B) -> TestHit<B> {

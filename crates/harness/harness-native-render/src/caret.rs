@@ -145,7 +145,7 @@ impl Carets {
 mod tests {
     use super::*;
 
-    /// The invariant: only a visible blinking caret keeps the frame clock alive; no owner-specific field list is needed.
+    /// Property: only a visible blinking caret keeps the frame clock alive; no owner-specific field list is needed.
     #[test]
     fn visible_carets_own_their_frame_activity() {
         let mut carets = Carets::default();

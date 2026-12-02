@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-273 invariants, 51 refinements, 13 reference models.
-By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
+271 invariants, 50 refinements, 13 reference models.
+By level: 224 tested, 81 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -32,6 +32,8 @@ By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `every_arena_plant`, `an_open_that_keeps_a_root_with_a_hole`.
 - **`a_thousand_commands_keep_what_roots_reach_wait_on_no_cleanup_and_hold_twice_the_live_bytes`** *simulated* (`crates/blaze-cas/src/plain/cleanup_tests.rs`): concurrent commands folding cleanup slices without a lock keep every record reached by an unexpired root, never wait on cleanup, expire dead holders' leases, and keep segment bytes bounded. Prints `cleanup: 1000 commands, 3 at a time: S slices folded into commits, 0 waits on cleanup, C records carried forward under a slice, 0 refused; segments B bytes for L live (ratio X, N segments); every rooted record read back; the dead holder's lease and records gone; the short root gone`.
   Controls: `a_skipped_root_a_lease_that_never_expires_and_cleanup_under_the_lock`.
+- **`concurrent_writers_compaction_and_crashes_keep_every_rooted_record`** *simulated* (`crates/blaze-cas/src/plain/concurrent_compact_tests.rs`): under concurrent multi-writer indexed-root updates, stale openers, concurrent compaction slices, clock-boundary fate rescues, brand-new tier-0 merges, monotonic root unions, and crashes, EVERY key transitively reachable from EVERY unexpired root in the active manifest reads back byte-for-byte intact from an active non-retired segment (0 dangling pointers ever), brand-new `< WINDOW` segments are never pruned by under-budget tier merges, and concurrent `root_through_union` writers never silently drop each other's indexes.
+  Controls: `every_concurrent_compact_plant`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
 - **`a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`** *simulated* (`crates/blaze-cas/src/plain/snapshot_tests.rs`): through commits, compactions that replace the segments a live snapshot lists, process deaths and power cuts (one inside a commit), every key committed before a snapshot reads its exact bytes through it and every other key is absent; a new snapshot after a commit and a compaction reads everything committed.
@@ -48,6 +50,7 @@ By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`worker_order_preserves_answer_bytes`** *tested* (`crates/blaze-cli/src/engine_answer_rows.rs`): rows-answer bytes are independent of worker completion arrival order.
   Controls: `arrival_order_ids`.
 - **`a_gc_never_removes_a_live_or_unread_run_entry`** *tested* (`crates/blaze-cli/src/gc_tests.rs`): a gc of `v2/runs/` interleaved with runs starting, writing their `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid probes answering unknown, never removes a live run's file; removes a dead or unowned run's file only past its keep age, and a summary only expired or ranked past the newest `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts each failed call once in `AuxSummary::unread`; and ends within five calls per listed file. The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and an unread entry not counted (`runs_unread`). Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+  Controls: `runs_plant_bugs`.
 - **`every_command_is_told_every_change_since_its_place_by_the_helper_or_its_own_replay`** *simulated* (`crates/blaze-cli/src/journal_wire/helper.rs`): every command learns every change since its saved place (via the helper or journal replay) respecting flush cookies, event-id barriers, binary changes, queue caps, and deadlines.
   Controls: `a_helper_that_answers_before_its_flush_cookie`, `an_event_id_barrier_answered_before_the_pending_batch`, `a_helper_that_survives_a_binary_change`, `a_cap_that_drops_names_silently`, `a_helper_that_vouches_past_dropped_events`, `an_ask_with_no_deadline`.
 - **`the_helper_names_every_change_since_a_place_or_cannot_vouch`** *tested* (`crates/blaze-cli/src/journal_wire/since.rs`): the change watcher names every change since a valid saved place after a flush barrier or refuses to vouch on overflow, dead instance, or forgotten place.
@@ -281,6 +284,11 @@ By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_manifest_key_that_leaves_out_late_inputs`, `a_dropped_read`, `a_dropped_absence`, `a_shared_cache_hit_that_does_not_replay_its_reads`, `a_made_fact_not_asked`, `a_dictionary_that_misses_a_fact`, `a_maker_settled_after_its_reader`, `an_overcommitted_pool`, `a_manifest_filed_before_its_records`, `a_stale_resident_entry`, `a_lookup_under_a_held_mark`, `a_late_table_of_another_unit`, `a_body_of_a_unit_not_asked`, `a_demanded_makers_fact_answered_absent`, `a_demanded_makers_rows_filed_in_its_unit`, `a_run_before_its_units_lookups`, `a_cold_run_before_the_request_is_quiet`, `kept_rows_trusting_a_mark_after_a_kill`, `a_kept_manifest_filed_again_with_no_row_moved`, `a_place_before_the_kept_manifest`, `a_certified_answer_that_does_not_place`, `an_image_named_by_its_content`, `a_plan_kept_after_a_layout_it_read_moved`, `code_found_after_a_body_it_took_in_moved`, `a_link_step_not_given_a_row_that_moved`, `a_demanded_body_not_rerun_when_its_text_moved`, `a_plan_served_a_body_made_before_its_text_moved`, `a_span_table_found_after_its_files_bases_moved`, `a_link_step_skipped_when_only_span_tables_moved`.
 - **`an_untrusted_machine_files_everything_locally`** *simulated* (`crates/blaze-keyed/src/tests.rs`): on a machine that is no trusted writer every package is filed in the machine's own namespace, whatever its origin: a fully local private build names no shared namespace. On a trusted writer, registry and toolchain packages are public and the rest the organisation's.
   Controls: `a_manifest_key_that_leaves_out_late_inputs`, `a_dropped_read`, `a_dropped_absence`, `a_shared_cache_hit_that_does_not_replay_its_reads`, `a_made_fact_not_asked`, `a_dictionary_that_misses_a_fact`, `a_maker_settled_after_its_reader`, `an_overcommitted_pool`, `a_manifest_filed_before_its_records`, `a_stale_resident_entry`, `a_lookup_under_a_held_mark`, `a_late_table_of_another_unit`, `a_body_of_a_unit_not_asked`, `a_demanded_makers_fact_answered_absent`, `a_demanded_makers_rows_filed_in_its_unit`, `a_run_before_its_units_lookups`, `a_cold_run_before_the_request_is_quiet`, `kept_rows_trusting_a_mark_after_a_kill`, `a_kept_manifest_filed_again_with_no_row_moved`, `a_place_before_the_kept_manifest`, `a_certified_answer_that_does_not_place`, `an_image_named_by_its_content`, `a_plan_kept_after_a_layout_it_read_moved`, `code_found_after_a_body_it_took_in_moved`, `a_link_step_not_given_a_row_that_moved`, `a_demanded_body_not_rerun_when_its_text_moved`, `a_plan_served_a_body_made_before_its_text_moved`, `a_span_table_found_after_its_files_bases_moved`, `a_link_step_skipped_when_only_span_tables_moved`.
+
+### blaze-kit
+
+- **`timer_wheel_matches_a_list_of_deadlines`** *tested* (`crates/blaze-kit/src/tests/heaps.rs`): every timer fired by the wheel matches a plain list of deadlines, with no missed or late cascade and zero leaked slots.
+  Controls: `a_cascade_that_skips_slots`.
 
 ### blaze-launch
 
@@ -626,6 +634,18 @@ By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`property_zstd_round_trip_and_hostile_bytes_never_panic`** *tested* (`crates/blaze-zstd/src/tests.rs`): RFC 8878 Zstandard compression and decompression round-trip across arbitrary inputs and hostile bytes never panic.
   Controls: `skipped_checksum`.
 
+### harness
+
+- **`every_event_reaches_the_newest_live_listener_or_is_refused`** *tested* (`crates/harness/harness/src/ui_feed.rs`): every event reaches only the newest live listener of its REPL, or is refused when no listener is live.
+  Controls: `a_hang_up_that_forgets_the_newer_listener`.
+
+### harness-browser
+
+- **`every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered`** *tested* (`crates/harness/harness-browser/src/cdp_ids/dst.rs`): every CDP answer reaches only its asker once, every live request is answered, and a dropped connection's ids are never freed prematurely.
+  Controls: `a_dropped_connections_ids_freed_at_once`.
+- **`the_host_never_writes_a_slot_the_app_may_sample_and_the_app_ends_on_the_newest_picture`** *tested* (`crates/harness/harness-browser/src/slots/tests.rs`): the host never writes a slot the app may sample, and the app ends on the newest published picture.
+  Controls: `the_old_neither_latched_nor_newest_rule`, `a_latch_that_frees_frames_sent_after_it`, `a_dropped_paint_never_asked_again`.
+
 ### harness-chat-library
 
 - **`a_failed_source_does_not_hide_other_chats_or_serve_stale_text`** *tested* (`crates/harness/harness-chat-library/src/index/tests.rs`): one unreadable source is reported and loses its old searchable contents, while other source updates commit and remain searchable. The schedule chooses which source fails; all IO is injected.
@@ -635,20 +655,10 @@ By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
 
 ### harness-native
 
-- **`device_header_fold_hides_agents_and_restores_the_group`** *tested* (`crates/harness/harness-native/src/app.rs`): a device fold hides every descendant, including a selected agent, without changing runtime, selection or individual session folds. Restoring the device restores the exact row list; devices are independent.
-- **`a_mention_is_one_atom`** *tested* (`crates/harness/harness-native/src/app/chat.rs`): a mention is one thing. The caret steps over it, erasing back takes it whole, typing before it moves it, it is sent and saved as `@<path>` and comes back an atom, and the painter sets the composer's words as the draft's own text, so a caret's units mean the same place in both.
-- **`a_models_line_splits_into_its_version_and_the_rest`** *tested* (`crates/harness/harness-native/src/app/chat/pick.rs`): missing, zero and reported context occupy identical columns; zero never paints a usage arc. Activity and optional effort must not push the model controls away from the row's trailing edge.
 - **`cues_after`** *tested* (`crates/harness/harness-native/src/app/emotion.rs`): only entering a distinct negative state signals; repeating a mood, including with a new reason, is silent.
   Controls: `a_sound_on_every_negative_report`.
-- **`Dwell`** *tested* (`crates/harness/harness-native/src/app/tooltip.rs`): only an unchanged source under a resting pointer may open, after DWELL. A stale one-shot can never open a replacement source; a click, key or blur suppresses help until movement. No timers or clocks are owned here: frames supply elapsed seconds and a driver supplies expiry.
-- **`hover_help_dwell_and_stale_deadlines`** *tested* (`crates/harness/harness-native/src/app/tooltip.rs`): a resting source opens once after its deadline; movement, replacement, click/key/blur and obsolete callbacks cannot open it early or resurrect dismissed help.
-- **`hover_help_scene_places_without_intercepting_the_source`** *tested* (`crates/harness/harness-native/src/app/tooltip.rs`): help uses the app's wrapping typography and never becomes an input target; its actual scene layout flips and clamps against the screen, or the viewport without one.
 - **`completion_tracks_sessions_through_navigation_and_disappearance`** *tested* (`crates/harness/harness-native/src/audio/completion.rs`): only an observed busy-to-idle transition of the same present session emits a cue; pane changes, first snapshots, repeated snapshots and disappearance do not. Concurrent endings coalesce with failure priority.
   Controls: `focus_based_completion`.
-
-### harness-native-render
-
-- **`visible_carets_own_their_frame_activity`** *tested* (`crates/harness/harness-native-render/src/caret.rs`): only a visible blinking caret keeps the frame clock alive; no owner-specific field list is needed.
 
 ### parser
 
@@ -849,10 +859,6 @@ By level: 228 tested, 80 simulated, 1 model-checked, 15 proved.
 - **`an_overlay_reads_as_the_copy`** *tested* (`crates/blaze-typeck/src/overlay_tests.rs`): a body type table overlay answers every read identically to a full copy of the base table and never reads IDs added to the base after the overlay was created.
   Controls: `a_later_base_id`.
 
-### harness-native
-
-- **`world_calls_read_and_edit_the_live_world`** *tested* (`crates/harness/harness-native/src/app/world.rs`): a world call does to the live world what its words say. A token written is read back with only the named members changed and reaches what the scene made from it; a component set on an entity is that entity's value; a query finds it; what cannot be done is refused naming it.
-
 ### parser
 
 - **`crlf_lexes_as_its_lf_form`** *tested* (`crates/parser/src/line_break/tests.rs`): any source with CRLF line breaks (including line continuations and block doc comments) lexes to the exact same tokens, errors, and values as its LF form with mapped offsets.
@@ -910,7 +916,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5345 claims. By level: 32 none, 481 unverified, 391 obligation, 4387 checked, 14 tested, 2 simulated, 0 model-checked, 38 proved.
+5349 claims. By level: 32 none, 481 unverified, 395 obligation, 4387 checked, 14 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -929,7 +935,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-fixed | 0 | 8 | 1 | 8 | 0 | 0 | 0 | 0 |
 | blaze-format-core | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | blaze-graph | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
-| blaze-hash | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| blaze-hash | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
 | blaze-inproc | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
@@ -971,7 +977,7 @@ A checked attribute and an obligation are counted, not listed.
 | hyperion-ecs | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | intern | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
 | orders | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
-| parser | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| parser | 0 | 0 | 7 | 0 | 0 | 0 | 0 | 0 |
 | queue | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 3 |
 | ranges | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 2 |
 | syntax-tree | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |

@@ -1238,13 +1238,14 @@ fn a_remote_action_is_byte_identical_to_a_local_one() {
     for n in 0..8u8 {
         records.insert(rref(1, n), vec_in![alloc; n; 1 + usize::from(n)]);
     }
-    let task: exec::Task<'_, '_> = &|inputs, alloc| {
+    fn run_task<'a>(inputs: &exec::Inputs<'_, 'a>, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, exec::NotAnInput> {
         let mut out = Vec::new_in(alloc);
         for n in 0..3u8 {
             out.extend_from_slice(inputs.read(rref(1, n))?);
         }
         Ok(out)
-    };
+    }
+    let task: exec::Task<'_, '_> = &run_task;
     let sent_of = |made: RecordRef, inputs: Vec<RecordRef, Alloc<'static>>| Sent { made, inputs: Bounded::new(inputs).expect("within") };
     let batch = Batch::new(
         Namespace::PUBLIC,

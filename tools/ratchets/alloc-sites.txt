@@ -18,7 +18,7 @@ blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
 blaze-cas	8	0	36	60
 blaze-check	54	0	0	37
-blaze-cli	1	0	306	130
+blaze-cli	1	0	312	134
 blaze-columns	0	0	0	3
 blaze-consteval	0	0	0	3
 blaze-core	799	0	236	231
@@ -54,7 +54,7 @@ blaze-mem	2	0	0	1
 blaze-native	0	0	5	0
 blaze-new	0	0	13	7
 blaze-own	0	0	45	21
-blaze-proc-macro	0	0	31	205
+blaze-proc-macro	0	0	31	209
 blaze-queue	0	0	8	0
 blaze-radix	1	0	0	6
 blaze-real	0	0	0	52
@@ -92,8 +92,8 @@ harness/harness-video	0	0	0	2
 harness/vendor/hyperion-ecs	0	0	0	13
 harness/vendor/hyperion-manifest-types	0	0	0	3
 intern	8	0	0	0
-parser	32	0	0	23
+parser	32	0	0	22
 paths	0	0	0	1
-syntax	21	0	0	64
-syntax-tree	48	0	0	27
+syntax	23	0	0	64
+syntax-tree	48	0	0	29
 test-utils	0	0	0	20

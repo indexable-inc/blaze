@@ -1163,6 +1163,7 @@ dependencies = [
  "blaze-ids",
  "blaze-impls",
  "blaze-inproc",
+ "blaze-ladder",
  "blaze-launch",
  "blaze-launch-rt",
  "blaze-lir",

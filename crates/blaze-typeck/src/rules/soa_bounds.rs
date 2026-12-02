@@ -859,125 +859,175 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Computes `(size, align, is_bool, needs_drop)` for a field type when building a
-    /// [`SoaLayoutPlan`] inside `blaze-typeck` (bounded depth, zero unbounded recursion).
-    fn soa_field_layout(&mut self, ty: Ty, depth: u32) -> Result<(u32, u32, bool, bool), Stop> {
-        if depth >= 16 {
-            return Ok((8, 8, false, true));
+    /// [`SoaLayoutPlan`] inside `blaze-typeck` (explicit worklist stack, bounded depth, zero recursion).
+    fn soa_field_layout(&mut self, root_ty: Ty) -> Result<(u32, u32, bool, bool), Stop> {
+        enum Frame {
+            Array { count: u32 },
+            Agg { start: usize, end: usize, next: usize, child_depth: u32, offset: u32, max_align: u32, any_drop: bool },
         }
-        let ty = self.ty.shallow_resolve(ty);
-        Ok(match self.view(ty) {
-            TyView::Bool => (1, 1, true, false),
-            TyView::Char => (4, 4, false, false),
-            TyView::Int(IntTy::I8) | TyView::Uint(UintTy::U8) => (1, 1, false, false),
-            TyView::Int(IntTy::I16) | TyView::Uint(UintTy::U16) | TyView::Float(FloatTy::F16) => (2, 2, false, false),
-            TyView::Int(IntTy::I32) | TyView::Uint(UintTy::U32) | TyView::Float(FloatTy::F32) => (4, 4, false, false),
-            TyView::Int(IntTy::I64 | IntTy::Isize)
-            | TyView::Uint(UintTy::U64 | UintTy::Usize)
-            | TyView::Float(FloatTy::F64) => (8, 8, false, false),
-            TyView::Int(IntTy::I128) | TyView::Uint(UintTy::U128) | TyView::Float(FloatTy::F128) => (16, 16, false, false),
-            TyView::Never => (0, 1, false, false),
-            TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
-                if self.is_unsized_tail(inner)? {
-                    (16, 8, false, false)
-                } else {
-                    (8, 8, false, false)
-                }
-            }
-            TyView::FnPtr(..) => (8, 8, false, false),
-            TyView::Pat(base, _) => self.soa_field_layout(base, depth + 1)?,
-            TyView::Tuple(l) => {
-                let n = self.ty.list_len(l);
-                if n == 0 {
-                    return Ok((0, 1, false, false));
-                }
-                let mut offset = 0u32;
-                let mut max_align = 1u32;
-                let mut any_drop = false;
-                for i in 0..n {
-                    let elem = self.ty.list_get(l, i);
-                    let (sz, al, _, dr) = self.soa_field_layout(elem, depth + 1)?;
-                    if al > max_align {
-                        max_align = al;
+
+        let mut stack: Vec<Frame, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut pending: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut cur = (root_ty, 0u32);
+        let mut resolved: Option<(u32, u32, bool, bool)> = None;
+
+        loop {
+            if let Some(val) = resolved.take() {
+                let Some(top) = stack.last_mut() else {
+                    return Ok(val);
+                };
+                match top {
+                    Frame::Array { count } => {
+                        let count = *count;
+                        stack.pop();
+                        let (es, ea, _, ed) = val;
+                        resolved = Some(if es == 0 || count == 0 {
+                            (0, ea, false, ed)
+                        } else {
+                            (es.saturating_mul(count), ea, false, ed)
+                        });
                     }
-                    if dr {
-                        any_drop = true;
-                    }
-                    if sz > 0 {
-                        let rem = offset % al;
-                        if rem != 0 {
-                            offset = offset.saturating_add(al - rem);
+                    Frame::Agg { start, end, next, child_depth, offset, max_align, any_drop } => {
+                        let (sz, al, _, dr) = val;
+                        if al > *max_align {
+                            *max_align = al;
                         }
-                        offset = offset.saturating_add(sz);
-                    }
-                }
-                if offset > 0 {
-                    let rem = offset % max_align;
-                    if rem != 0 {
-                        offset = offset.saturating_add(max_align - rem);
-                    }
-                }
-                (offset, max_align, false, any_drop)
-            }
-            TyView::Array(elem, len_ty) => {
-                let (es, ea, _, ed) = self.soa_field_layout(elem, depth + 1)?;
-                let resolved_len = self.ty.shallow_resolve(len_ty);
-                let count = match self.view(resolved_len) {
-                    TyView::ConstValue { bits, .. } => u32::try_from(bits).unwrap_or(1),
-                    _ => 1,
-                };
-                if es == 0 || count == 0 {
-                    (0, ea, false, ed)
-                } else {
-                    (es.saturating_mul(count), ea, false, ed)
-                }
-            }
-            TyView::Adt(k, args) => {
-                if self.lang(LangItem::PhantomData)? == Some(k) {
-                    return Ok((0, 1, false, false));
-                }
-                let Some(adt) = self.reads.adt(k)? else {
-                    return Ok((8, 8, false, true));
-                };
-                if adt.kind != AdtKind::Struct {
-                    return Ok((8, 8, false, true));
-                }
-                let Some(v) = adt.variants.first() else {
-                    return Ok((0, 1, false, false));
-                };
-                let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-                if fields.is_empty() {
-                    return Ok((0, 1, false, false));
-                }
-                let mut offset = 0u32;
-                let mut max_align = 1u32;
-                let mut any_drop = false;
-                for &field in fields {
-                    let fty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?;
-                    let (sz, al, _, dr) = self.soa_field_layout(fty, depth + 1)?;
-                    if al > max_align {
-                        max_align = al;
-                    }
-                    if dr {
-                        any_drop = true;
-                    }
-                    if sz > 0 {
-                        let rem = offset % al;
-                        if rem != 0 {
-                            offset = offset.saturating_add(al - rem);
+                        if dr {
+                            *any_drop = true;
                         }
-                        offset = offset.saturating_add(sz);
+                        if sz > 0 {
+                            let rem = *offset % al;
+                            if rem != 0 {
+                                *offset = offset.saturating_add(al - rem);
+                            }
+                            *offset = offset.saturating_add(sz);
+                        }
+                        if let Some(&child_ty) = (*next < *end).then(|| pending.get(*next)).flatten() {
+                            *next += 1;
+                            cur = (child_ty, *child_depth);
+                        } else {
+                            let mut off = *offset;
+                            let ma = *max_align;
+                            let drop_flag = *any_drop;
+                            let base = *start;
+                            stack.pop();
+                            pending.truncate(base);
+                            if off > 0 {
+                                let rem = off % ma;
+                                if rem != 0 {
+                                    off = off.saturating_add(ma - rem);
+                                }
+                            }
+                            resolved = Some((off, ma, false, drop_flag));
+                        }
                     }
                 }
-                if offset > 0 {
-                    let rem = offset % max_align;
-                    if rem != 0 {
-                        offset = offset.saturating_add(max_align - rem);
-                    }
-                }
-                (offset, max_align, false, any_drop)
+                continue;
             }
-            _ => (8, 8, false, false),
-        })
+
+            let (mut ty, mut depth) = cur;
+            loop {
+                if depth >= 16 {
+                    resolved = Some((8, 8, false, true));
+                    break;
+                }
+                ty = self.ty.shallow_resolve(ty);
+                if let TyView::Pat(base, _) = self.view(ty) {
+                    ty = base;
+                    depth += 1;
+                    continue;
+                }
+                break;
+            }
+            if resolved.is_some() {
+                continue;
+            }
+
+            match self.view(ty) {
+                TyView::Bool => resolved = Some((1, 1, true, false)),
+                TyView::Char => resolved = Some((4, 4, false, false)),
+                TyView::Int(IntTy::I8) | TyView::Uint(UintTy::U8) => resolved = Some((1, 1, false, false)),
+                TyView::Int(IntTy::I16) | TyView::Uint(UintTy::U16) | TyView::Float(FloatTy::F16) => {
+                    resolved = Some((2, 2, false, false));
+                }
+                TyView::Int(IntTy::I32) | TyView::Uint(UintTy::U32) | TyView::Float(FloatTy::F32) => {
+                    resolved = Some((4, 4, false, false));
+                }
+                TyView::Int(IntTy::I64 | IntTy::Isize)
+                | TyView::Uint(UintTy::U64 | UintTy::Usize)
+                | TyView::Float(FloatTy::F64) => resolved = Some((8, 8, false, false)),
+                TyView::Int(IntTy::I128) | TyView::Uint(UintTy::U128) | TyView::Float(FloatTy::F128) => {
+                    resolved = Some((16, 16, false, false));
+                }
+                TyView::Never => resolved = Some((0, 1, false, false)),
+                TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
+                    resolved = Some(if self.is_unsized_tail(inner)? { (16, 8, false, false) } else { (8, 8, false, false) });
+                }
+                TyView::FnPtr(..) => resolved = Some((8, 8, false, false)),
+                TyView::Tuple(l) => {
+                    let n = self.ty.list_len(l);
+                    if n == 0 {
+                        resolved = Some((0, 1, false, false));
+                    } else {
+                        let start = pending.len();
+                        for i in 0..n {
+                            pending.push(self.ty.list_get(l, i));
+                        }
+                        let end = pending.len();
+                        if let Some(&first) = pending.get(start) {
+                            stack.push(Frame::Agg { start, end, next: start + 1, child_depth: depth + 1, offset: 0, max_align: 1, any_drop: false });
+                            cur = (first, depth + 1);
+                        } else {
+                            resolved = Some((0, 1, false, false));
+                        }
+                    }
+                }
+                TyView::Array(elem, len_ty) => {
+                    let resolved_len = self.ty.shallow_resolve(len_ty);
+                    let count = match self.view(resolved_len) {
+                        TyView::ConstValue { bits, .. } => u32::try_from(bits).unwrap_or(1),
+                        _ => 1,
+                    };
+                    stack.push(Frame::Array { count });
+                    cur = (elem, depth + 1);
+                }
+                TyView::Adt(k, args) => {
+                    if self.lang(LangItem::PhantomData)? == Some(k) {
+                        resolved = Some((0, 1, false, false));
+                        continue;
+                    }
+                    let Some(adt) = self.reads.adt(k)? else {
+                        resolved = Some((8, 8, false, true));
+                        continue;
+                    };
+                    if adt.kind != AdtKind::Struct {
+                        resolved = Some((8, 8, false, true));
+                        continue;
+                    }
+                    let Some(v) = adt.variants.first() else {
+                        resolved = Some((0, 1, false, false));
+                        continue;
+                    };
+                    let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+                    if fields.is_empty() {
+                        resolved = Some((0, 1, false, false));
+                        continue;
+                    }
+                    let start = pending.len();
+                    for &field in fields {
+                        pending.push(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?);
+                    }
+                    let end = pending.len();
+                    if let Some(&first) = pending.get(start) {
+                        stack.push(Frame::Agg { start, end, next: start + 1, child_depth: depth + 1, offset: 0, max_align: 1, any_drop: false });
+                        cur = (first, depth + 1);
+                    } else {
+                        resolved = Some((0, 1, false, false));
+                    }
+                }
+                _ => resolved = Some((8, 8, false, false)),
+            }
+        }
     }
 
     /// Reads `reads.adt(k)` fields (arbitrary arity, including `> 12`) and computes a
@@ -1008,7 +1058,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(None);
             };
             let fty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?;
-            let (size, align, is_bool, needs_drop) = self.soa_field_layout(fty, 0)?;
+            let (size, align, is_bool, needs_drop) = self.soa_field_layout(fty)?;
             descs.push(SoaFieldDesc::new(field_id, size, align, is_bool, needs_drop));
             info.push((field.name, fty));
         }
@@ -1446,51 +1496,51 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Narrows index locals in `soa_len_env` from an `if cond` condition (`if idx < c.len()` or
-    /// `if 0 <= idx && idx < c.len()`), bounded in depth (`rules/control.rs` `expr_if`).
-    pub(crate) fn narrow_if_cond_for_soa(&mut self, cond: ExprId) -> Result<(), Stop> {
-        self.narrow_if_cond_inner(cond, 0)
-    }
-
-    fn narrow_if_cond_inner(&mut self, mut cond: ExprId, depth: u32) -> Result<(), Stop> {
-        if depth >= 8 {
-            return Ok(());
-        }
-        for _ in 0..8 {
-            if let Expr::Paren(inner) = self.body.expr(cond)? {
-                cond = inner;
-            } else {
-                break;
+    /// `if 0 <= idx && idx < c.len()`), iteratively with bounded depth (`rules/control.rs` `expr_if`).
+    pub(crate) fn narrow_if_cond_for_soa(&mut self, root_cond: ExprId) -> Result<(), Stop> {
+        let mut stack: Vec<(ExprId, u32), Alloc<'a>> = Vec::new_in(self.alloc);
+        stack.push((root_cond, 0));
+        while let Some((mut cond, depth)) = stack.pop() {
+            if depth >= 8 {
+                continue;
             }
-        }
-        if let Some((idx_pat, cont)) = self.parse_lt_len_cmp(cond)? {
-            let idx_ty = self.local_ty.get(idx_pat.ix()).copied().unwrap_or(self.common.err);
-            if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                let _ = self.soa_len_env.narrow_lt_len(idx_pat, base, cont);
-            }
-            return Ok(());
-        }
-        if let Expr::Binary { op: BinOp::And, lhs, rhs } = self.body.expr(cond)? {
-            // `0 <= idx && idx < c.len()` or `idx < c.len() && 0 <= idx`
-            if let (Some(ge_pat), Some((lt_pat, cont))) = (self.parse_ge_zero_cmp(lhs)?, self.parse_lt_len_cmp(rhs)?)
-                && ge_pat == lt_pat
-            {
-                let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
-                if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                    let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+            for _ in 0..8 {
+                if let Expr::Paren(inner) = self.body.expr(cond)? {
+                    cond = inner;
+                } else {
+                    break;
                 }
-                return Ok(());
             }
-            if let (Some((lt_pat, cont)), Some(ge_pat)) = (self.parse_lt_len_cmp(lhs)?, self.parse_ge_zero_cmp(rhs)?)
-                && ge_pat == lt_pat
-            {
-                let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+            if let Some((idx_pat, cont)) = self.parse_lt_len_cmp(cond)? {
+                let idx_ty = self.local_ty.get(idx_pat.ix()).copied().unwrap_or(self.common.err);
                 if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                    let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                    let _ = self.soa_len_env.narrow_lt_len(idx_pat, base, cont);
                 }
-                return Ok(());
+                continue;
             }
-            self.narrow_if_cond_inner(lhs, depth + 1)?;
-            self.narrow_if_cond_inner(rhs, depth + 1)?;
+            if let Expr::Binary { op: BinOp::And, lhs, rhs } = self.body.expr(cond)? {
+                // `0 <= idx && idx < c.len()` or `idx < c.len() && 0 <= idx`
+                if let (Some(ge_pat), Some((lt_pat, cont))) = (self.parse_ge_zero_cmp(lhs)?, self.parse_lt_len_cmp(rhs)?)
+                    && ge_pat == lt_pat
+                {
+                    let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+                    if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                        let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                    }
+                    continue;
+                }
+                if let (Some((lt_pat, cont)), Some(ge_pat)) = (self.parse_lt_len_cmp(lhs)?, self.parse_ge_zero_cmp(rhs)?)
+                    && ge_pat == lt_pat
+                {
+                    let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
+                    if let Some(base) = self.idx_int_ty_of(idx_ty) {
+                        let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                    }
+                    continue;
+                }
+                stack.push((rhs, depth + 1));
+                stack.push((lhs, depth + 1));
+            }
         }
         Ok(())
     }

@@ -71,6 +71,8 @@ fn wheel_case(tape: &Tape) -> Result<(), Broke> {
     no_leaks(&alloc)
 }
 
+/// The invariant: every timer fired by the wheel matches a plain list of deadlines, with no
+/// missed or late cascade and zero leaked slots.
 #[test]
 fn timer_wheel_matches_a_list_of_deadlines() {
     blaze_sim::check(Config::cases(400), wheel_case);

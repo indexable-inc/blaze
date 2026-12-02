@@ -91,7 +91,7 @@ impl MetricKind {
 }
 
 /// One aggregated user-defined metric.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CustomMetric<A: Allocator> {
     pub name: String<A>,
     pub unit: String<A>,
@@ -105,6 +105,24 @@ pub struct CustomMetric<A: Allocator> {
     pub total: u64,
     pub dist: Option<Dist>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<CustomMetric<B>> for CustomMetric<A> {
+    fn eq(&self, other: &CustomMetric<B>) -> bool {
+        self.name == other.name
+            && self.unit == other.unit
+            && self.kind == other.kind
+            && self.count == other.count
+            && self.sum == other.sum
+            && self.min == other.min
+            && self.max == other.max
+            && self.last == other.last
+            && self.hits == other.hits
+            && self.total == other.total
+            && self.dist == other.dist
+    }
+}
+
+impl<A: Allocator> Eq for CustomMetric<A> {}
 
 impl<A: Allocator> CustomMetric<A> {
     /// Mean value for counters, histograms, and timers (`None` when `count == 0`).
@@ -140,12 +158,20 @@ impl<A: Allocator> CustomMetric<A> {
 }
 
 /// One timestamped timeline annotation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Mark<A: Allocator> {
     pub at_ns: u64,
     pub tag: String<A>,
     pub note: String<A>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<Mark<B>> for Mark<A> {
+    fn eq(&self, other: &Mark<B>) -> bool {
+        self.at_ns == other.at_ns && self.tag == other.tag && self.note == other.note
+    }
+}
+
+impl<A: Allocator> Eq for Mark<A> {}
 
 impl<A: Allocator> Mark<A> {
     /// Deep copy into `alloc`.
@@ -167,7 +193,7 @@ pub struct JitStats {
 }
 
 /// Portable, deterministic snapshot of a [`CustomRecorder`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CustomSnapshot<A: Allocator> {
     pub metrics: Vec<CustomMetric<A>, A>,
     pub marks: Vec<Mark<A>, A>,
@@ -175,6 +201,18 @@ pub struct CustomSnapshot<A: Allocator> {
     pub overflow_metrics: u64,
     pub jit: Option<JitStats>,
 }
+
+impl<A: Allocator, B: Allocator> PartialEq<CustomSnapshot<B>> for CustomSnapshot<A> {
+    fn eq(&self, other: &CustomSnapshot<B>) -> bool {
+        self.metrics.as_slice() == other.metrics.as_slice()
+            && self.marks.as_slice() == other.marks.as_slice()
+            && self.dropped_marks == other.dropped_marks
+            && self.overflow_metrics == other.overflow_metrics
+            && self.jit == other.jit
+    }
+}
+
+impl<A: Allocator> Eq for CustomSnapshot<A> {}
 
 impl<A: Allocator> CustomSnapshot<A> {
     /// An empty snapshot in `alloc`.

@@ -826,8 +826,14 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         } else {
             None
         };
-        let _ = inner.puts.try_reserve(items.len());
-        let _ = inner.order.try_reserve(items.len());
+        inner
+            .puts
+            .try_reserve(items.len())
+            .map_err(|_| (0, LentError::Arena { bytes: items.len().saturating_mul(core::mem::size_of::<([u8; 32], PutAt)>()) }))?;
+        inner
+            .order
+            .try_reserve(items.len())
+            .map_err(|_| (0, LentError::Arena { bytes: items.len().saturating_mul(core::mem::size_of::<ContentId>()) }))?;
         for (idx, &(key, tag, bytes, crc)) in items.iter().enumerate() {
             inner.counts.puts += 1;
             if let Some(at) = inner.puts.get(&key.0.0).copied() {

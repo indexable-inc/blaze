@@ -678,7 +678,8 @@ mod tests {
     use blaze_own::{FixedString, FixedVec, Inline};
     use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
-    use super::{self as since, Answer, AskId, CannotVouch, Fault, Place, SincePlant, Step, Watcher};
+    use super as since;
+    use super::{Answer, AskId, CannotVouch, Fault, Place, SincePlant, Step, Watcher};
     use crate::journal_wire::{Nanos, harness};
 
     /// A path of the model checkout: at most three folders deep, one letter a part.

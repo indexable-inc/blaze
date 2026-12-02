@@ -9,6 +9,9 @@ name: release
 on:
   push:
     tags: ["v[0-9]*"]
+  schedule:
+    # Daily bleeding-edge canary build (v0.YYYYMMDD.N, promote_stable=false) so releases never go stale.
+    - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
       tag:
@@ -22,7 +25,7 @@ on:
         type: boolean
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -34,7 +37,7 @@ env:
 jobs:
   prepare:
     name: prepare release
-    runs-on: [ix, arm64]
+    runs-on: [ix, arm64, ix-cpu-64, blaze]
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -44,14 +47,32 @@ jobs:
       - uses: actions/checkout@v7
       - id: meta
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_STABLE: ${{ inputs.promote_stable }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
+          set -euo pipefail
           if [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
             PROMOTE="true"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            today="$(date -u +%Y%m%d)"
+            TAG=""
+            for n in 0 1 2 3 4 5 6 7 8 9; do
+              cand="v0.${today}.${n}"
+              if ! gh release view "$cand" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                TAG="$cand"
+                break
+              fi
+            done
+            if [ -z "$TAG" ]; then
+              echo "::error::exhausted daily canary tags v0.${today}.0..9" >&2
+              exit 1
+            fi
+            PROMOTE="false"
           else
             TAG="$INPUT_TAG"
             PROMOTE="${INPUT_STABLE:-true}"
@@ -85,7 +106,7 @@ jobs:
           if [ -d "$HOME/.blaze/sources" ]; then
             sources="$HOME/.blaze/sources"
           fi
-          timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
+          timeout -k 30 300 "$BLAZE_SCRIPTS/toolchain_cut" "{\"tree\": \".\", \"targets\": [\"aarch64-apple-darwin\", \"aarch64-unknown-linux-gnu\", \"x86_64-unknown-linux-gnu\", \"wasm64-blaze-wasip1\"], \"registry\": \"$RUNNER_TEMP/crate-cache\", \"sources\": \"$sources\", \"shelf\": \"$shelf\", \"write_pin\": false, \"check\": false, \"macro_side\": true, \"fetch\": true}"
           if [ ! -f "$shelf/$pinned" ]; then
             echo "::error::crates/blaze-toolchain/PINNED ($pinned) does not match toolchain_cut output in $shelf" >&2
             exit 1
@@ -135,9 +156,14 @@ jobs:
               "$@"
             fi
           }
-          run_bounded 9000 blaze build --release -p blaze-cli --bin blaze -o target/release/blaze
-          run_bounded 1800 blaze build --release -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
-          run_bounded 1800 blaze build --release -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+          if blaze build --help 2>&1 | grep -q -- '--aot-experimental'; then
+            aot_flag="--aot-experimental"
+          else
+            aot_flag="--release"
+          fi
+          run_bounded 9000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
+          run_bounded 1800 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
+          run_bounded 1800 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
       - name: Archive and checksum
         run: |
           set -euo pipefail
