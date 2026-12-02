@@ -5,12 +5,15 @@
 //! use **zero-stored-allocator branded collections** — never store `<A: Allocator>`, `Vec<T, A>`,
 //! `String<A>`, `AVec`, `AString`, `ABox`, or `Alloc<'a>` inside structs/enums:
 //!
-//! - **Bump/frame lifetimes (`bstd::arena`):** [`FrameVec`], [`FrameString`], [`FrameBox`],
-//!   [`FrameDeque`], [`FrameSortedMap`], [`FrameSortedSet`], [`FrameTexts`], [`FrameLists`], and
+//! - **Bump/frame lifetimes (`bstd::arena`):** [`FrameVec`], [`FrameString`], [`FrameSoa`],
+//!   [`FrameLists`], [`FrameBuckets`], [`FrameBitCol`], [`FrameSmallTagCol`], [`FrameBox`],
+//!   [`FrameDeque`], [`FrameSortedMap`], [`FrameSortedSet`], [`FrameTexts`], and
 //!   `blaze_hash::{FrameMap, FrameSet}` — pass `&Arena<'a>` to mutating calls (O(1) bulk reclaim).
-//! - **Heap/linear lifetimes (`bstd::brand`):** [`UnmanagedVec`] (`Small*`/`Large*`) and
-//!   [`UnmanagedString`] (`Small*`/`Large*`) paired with [`Brand`]/[`with_brand`] and
-//!   `&BrandedAlloc<'id, A>` + [`DropWith`] (canonical pattern: `crates/blaze-item-merkle`).
+//! - **Heap/linear lifetimes (`bstd::brand`):** [`UnmanagedVec`] (`Small*`/`Large*`),
+//!   [`UnmanagedString`] (`Small*`/`Large*`), [`UnmanagedSoa`], [`UnmanagedLists`],
+//!   [`UnmanagedBuckets`], [`UnmanagedBitCol`], and [`UnmanagedSmallTagCol`] paired with
+//!   [`Brand`]/[`with_brand`] and `&BrandedAlloc<'id, A>` + [`DropWith`] (canonical pattern:
+//!   `crates/blaze-item-merkle`).
 //!
 //! The lower-level stored-allocator containers below ([`Vec<T, A>`], [`Box<T, A>`], [`String<A>`],
 //! [`AVec`], [`AString`]) take their allocator with no default (`Vec::new_in(a)`, `Box::new_in(x, a)`)
@@ -147,6 +150,7 @@ pub mod bit_col;
 pub mod boxed;
 pub mod brand;
 pub mod btree;
+pub mod buckets;
 pub mod byte_cursor;
 pub mod cow;
 pub mod deque;
@@ -196,6 +200,8 @@ pub mod text;
 pub mod texts;
 pub mod thin_arc;
 pub mod thin_vec;
+pub mod unmanaged_lists;
+pub mod unmanaged_soa;
 pub mod unmanaged_str;
 pub mod vec;
 pub mod xxhash;
@@ -219,7 +225,14 @@ pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
-pub use bit_col::{BitCol, OnesIter, SmallTagCol};
+pub use bit_col::{
+    BitCol, FrameBitCol, FrameSmallTagCol, OnesIter, SmallTagCol, UnmanagedBitCol,
+    UnmanagedSmallTagCol,
+};
+pub use buckets::{
+    BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets,
+    UnmanagedBucketWriter, UnmanagedBuckets,
+};
 pub use boxed::{Box, CallOnce};
 pub use brand::{
     Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
@@ -255,10 +268,10 @@ pub use error::AllocFailure;
 pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow, TextHead};
 pub use heap4::{Heap4, Heap4Plant};
 pub use indexed_soa::{
-    BindCol, BrandedBitCol, BrandedBitColMut, BrandedCol, BrandedColMut, BrandedColumns,
-    BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange, BrandedSoa, BrandedSoaMut,
-    LenMismatch, LenOverflow, try_with_shared_len, with_shared_len, with_soa_branded,
-    with_soa_branded_mut,
+    BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
+    BrandedColMut, BrandedColumns, BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange,
+    BrandedSoa, BrandedSoaMut, LenMismatch, LenOverflow, SoaView, SoaViewMut,
+    try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
 };
 pub use make::{CloneIn, DefaultIn, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn, Share};
 pub use os_str::{EnvView, HostPath, NotRooted, NotUtf8, OsStr, RootedPath};
@@ -274,8 +287,10 @@ pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
 pub use thin_arc::{ThinArc, ThinArcSlice, ThinStr};
 pub use thin_vec::ThinVec;
+pub use unmanaged_lists::{UnmanagedLists, UnmanagedOpenRow};
+pub use unmanaged_soa::{FrameSoa, UnmanagedSoa};
 pub use unmanaged_str::{
-    LargeUnmanagedString, SmallUnmanagedString, UnmanagedString,
+    LargeUnmanagedString, SmallUnmanagedString, UnmanagedSink, UnmanagedString, UnmanagedStringIdx,
 };
 pub use vec::{CollectIn, Refused, Vec};
 pub use xxhash::{Xxh64, xxh64, xxhash64_slice, xxhash64_stripes};

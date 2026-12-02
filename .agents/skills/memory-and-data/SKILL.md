@@ -1,6 +1,6 @@
 ---
 name: memory-and-data
-description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and zero-stored-allocator branded collections where one is (`bstd::arena::{Arena, FrameVec, FrameString, FrameMap}` for bump lifetimes; `bstd::brand::{BrandedAlloc, DropWith, UnmanagedVec, UnmanagedString}` for heap lifetimes — never introduce stored-allocator `<A: Allocator>` / `AVec` / `AString` ADTs); `Soa` + `BrandedIdx`/bitflags for parallel `Vec` columns; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
+description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and zero-stored-allocator branded collections where one is (`bstd::arena::{Arena, FrameVec, FrameString, FrameSoa, FrameLists, FrameBuckets, FrameBitCol, FrameSmallTagCol, FrameMap}` for bump lifetimes; `bstd::brand::{BrandedAlloc, DropWith, UnmanagedVec, UnmanagedString, UnmanagedSoa, UnmanagedLists, UnmanagedBuckets, UnmanagedBitCol, UnmanagedSmallTagCol}` for heap lifetimes — never introduce stored-allocator `<A: Allocator>` / `AVec` / `AString` ADTs); `UnmanagedSoa`/`FrameSoa` + `BrandedIdx`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `packed_flags!`, and `archetypal!` for parallel columns/partitions/flags; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
 ---
 
 # Memory and durable data
@@ -14,12 +14,13 @@ internals) MUST be `#![no_std]` on `bstd` and `blaze-own` with `#![deny(blaze::s
 `#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every library core; only the
 thinnest OS/GPU host driver boundary touches OS APIs, and even there collections still prefer
 `bstd`/`blaze-own`. **Zero-stored-allocator branded collections are mandatory for all ADTs:** (1)
-for bump/frame lifetimes, use `bstd::arena::{Arena, FrameVec, FrameString, FrameMap, FrameSet,
-FrameBox, FrameDeque, FrameSortedMap, FrameTexts, FrameLists}` and pass `&Arena<'a>` to mutating
-methods (O(1) bulk reclaim, zero stored allocator); (2) for heap/linear lifetimes, use
-`bstd::brand::{Brand, with_brand, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec,
-SmallUnmanagedVec, LargeUnmanagedVec, UnmanagedString, SmallUnmanagedString, LargeUnmanagedString}`
-and pass `&BrandedAlloc<'id, A>` to mutating/teardown methods (`crates/blaze-item-merkle` is the
+for bump/frame lifetimes, use `bstd::arena::{Arena, FrameVec, FrameString, FrameSoa, FrameLists,
+FrameBuckets, FrameBitCol, FrameSmallTagCol, FrameMap, FrameSet, FrameBox, FrameDeque,
+FrameSortedMap, FrameTexts}` and pass `&Arena<'a>` to mutating methods (O(1) bulk reclaim, zero
+stored allocator); (2) for heap/linear lifetimes, use `bstd::brand::{Brand, with_brand,
+BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, UnmanagedString, UnmanagedSoa, UnmanagedLists,
+UnmanagedBuckets, UnmanagedBitCol, UnmanagedSmallTagCol}` (plus `Small*`/`Large*` width aliases) and
+pass `&BrandedAlloc<'id, A>` to mutating/teardown methods (`crates/blaze-item-merkle` is the
 canonical gold-standard pattern). **NEVER introduce new stored-allocator `<A: Allocator>` ADTs
 (`struct Foo<A: Allocator>`, `String<A>`, `Vec<T, A>`, `AVec`, `AString`, `ABox`, `Alloc<'a>`
 fields)** — enforced structurally by `stored_alloc_adts` in `scripts/src/bin/ambient/sansio.rs`
@@ -183,15 +184,22 @@ See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md
 
 ## soa-for-parallel-vecs (rule 95)
 
-Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
-indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
-parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
-power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
-columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
-`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
-`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
-append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
-(`narrow-collection-views`).
+Never pass or store bundles of three or more equal-length parallel
+`Vec`/`UnmanagedVec`/`FrameVec`/`AVec` columns indexed by the same entity/node/block/row id, nor `K`
+separate same-type vectors for fixed-`K` partitions, nor `Vec<Vec<T>>`, nor parallel
+`Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate `(ptr, len, cap)` headers,
+multiply allocator traffic and power-of-two doubling waste, and repeat bounds checks on every column
+access. Reach for the zero-stored-allocator data-oriented primitives in `bstd::brand` (heap/linear
+with `DropWith`) and `bstd::arena` (bump/frame): (1) **`bstd::brand::UnmanagedSoa` /
+`bstd::arena::FrameSoa`** (+ `soa! { unmanaged ... }` / `soa! { frame ... }` + `BrandedIdx<'len>` /
+`with_soa_branded` / `with_soa_cols!`) — 16 B header, 1 alignment-sorted slab, single length proof;
+(2) **`UnmanagedBuckets` / `FrameBuckets`** (`BucketCounts` / `BucketBuilder`) — 1 contiguous
+backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3) **`UnmanagedLists` /
+`FrameLists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`UnmanagedBitCol` / `FrameBitCol` /
+`UnmanagedSmallTagCol` / `FrameSmallTagCol`** (wired into `BrandedBitCol`),
+**`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous enum tables. Keep
+separate vectors only for genuinely different-length append logs, and wrap those in narrow
+push-only/drain-only views (`narrow-collection-views`).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

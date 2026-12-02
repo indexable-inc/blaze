@@ -9,10 +9,12 @@
 //!
 //! Zero `unsafe` code; all allocation lives inside [`Vec<u64, A>`](crate::Vec).
 
-use core::{alloc::Allocator, fmt, iter::FusedIterator};
+use core::{alloc::Allocator, fmt, iter::FusedIterator, mem::size_of};
 
 use crate::{
-    error::{AllocFailure, fail},
+    brand::{BrandedAlloc, BrandedBump, DropWith},
+    error::{AllocFailure, fail, fail_in},
+    frame_vec::{FrameVec, UnmanagedVec},
     make::CloneIn,
     vec::Vec,
 };
@@ -25,6 +27,54 @@ const SMALL_TAG_COL_WHAT: &str = "SmallTagCol";
 const fn low_bits_mask(rem: usize) -> u64 {
     debug_assert!(rem > 0 && rem < 64);
     (1u64 << rem) - 1
+}
+
+#[inline]
+fn bit_get_in(words: &[u64], len: usize, i: usize) -> Option<bool> {
+    if i >= len {
+        return None;
+    }
+    Some(((words[i >> 6] >> (i & 63)) & 1) != 0)
+}
+
+#[track_caller]
+#[inline]
+fn bit_set_in(words: &mut [u64], len: usize, i: usize, val: bool, who: &'static str) {
+    assert!(i < len, "{who}::set: index {i} out of bounds for len {len}");
+    let word = &mut words[i >> 6];
+    let mask = 1u64 << (i & 63);
+    if val {
+        *word |= mask;
+    } else {
+        *word &= !mask;
+    }
+}
+
+#[inline]
+fn bit_count_ones_in(words: &[u64]) -> usize {
+    let mut total = 0usize;
+    for &w in words {
+        total += w.count_ones() as usize;
+    }
+    total
+}
+
+#[track_caller]
+#[inline]
+fn bit_and_in(dst: &mut [u64], dst_len: usize, src: &[u64], src_len: usize, who: &'static str) {
+    assert_eq!(dst_len, src_len, "{who}::and_with: length mismatch ({dst_len} vs {src_len})");
+    for (a, &b) in dst.iter_mut().zip(src) {
+        *a &= b;
+    }
+}
+
+#[track_caller]
+#[inline]
+fn bit_or_in(dst: &mut [u64], dst_len: usize, src: &[u64], src_len: usize, who: &'static str) {
+    assert_eq!(dst_len, src_len, "{who}::or_with: length mismatch ({dst_len} vs {src_len})");
+    for (a, &b) in dst.iter_mut().zip(src) {
+        *a |= b;
+    }
 }
 
 /// A bit-packed `bool` column backed by `Vec<u64, A>` (1 bit per row, 8x smaller than `Vec<bool>`).
@@ -119,6 +169,11 @@ impl<A: Allocator> BitCol<A> {
     #[inline]
     pub fn words(&self) -> &[u64] {
         self.words.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
+        self.words.as_mut_slice()
     }
 
     /// Appends a single bit to the end of the column.
@@ -652,6 +707,1048 @@ impl<const BITS: u32, A: Allocator> fmt::Debug for SmallTagCol<BITS, A> {
             .finish()
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Zero-stored-allocator branded bit & small-tag columns (`Unmanaged*` + `Frame*`).
+
+/// Branded, linear, zero-stored-allocator bit-packed `bool` column (**24 bytes**).
+///
+/// Packs 1 bit per row into a single [`UnmanagedVec<'id, u64>`] (8x smaller than `Vec<bool>`),
+/// keeping unused high bits in the final partial word zeroed. Consume via
+/// [`UnmanagedBitCol::free`] or [`DropWith::drop_with`] with `&BrandedAlloc<'id, A>`.
+#[blaze::linear]
+pub struct UnmanagedBitCol<'id> {
+    words: UnmanagedVec<'id, u64>,
+    len: u32,
+}
+
+impl<'id> UnmanagedBitCol<'id> {
+    /// Creates an empty `UnmanagedBitCol` with zero allocations.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { words: UnmanagedVec::new(), len: 0 }
+    }
+
+    /// Creates an empty `UnmanagedBitCol` with room for at least `bits` rows.
+    #[inline]
+    pub fn try_with_capacity_in<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        bits: usize,
+    ) -> Result<Self, AllocFailure> {
+        if bits > u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: BIT_COL_WHAT,
+                len: 0,
+                additional: bits,
+            });
+        }
+        let words = UnmanagedVec::try_with_capacity_in(alloc, bits.div_ceil(64))?;
+        Ok(Self { words, len: 0 })
+    }
+
+    /// [`UnmanagedBitCol::try_with_capacity_in`], panicking with [`AllocFailure`] on overflow/OOM.
+    #[track_caller]
+    #[inline]
+    pub fn with_capacity_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, bits: usize) -> Self {
+        match Self::try_with_capacity_in(alloc, bits) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    /// Creates an `UnmanagedBitCol` of `len` rows initialized to `val` in `O(len / 64)` time.
+    pub fn try_from_elem_in<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        val: bool,
+        len: usize,
+    ) -> Result<Self, AllocFailure> {
+        let len_u32 = u32::try_from(len).map_err(|_| AllocFailure::CapacityOverflow {
+            what: BIT_COL_WHAT,
+            len: 0,
+            additional: len,
+        })?;
+        let word_count = len.div_ceil(64);
+        let fill = if val { !0u64 } else { 0u64 };
+        let mut words = UnmanagedVec::try_from_elem_in(alloc, fill, word_count)?;
+        let rem = len & 63;
+        if val && rem != 0 {
+            if let Some(last) = words.last_mut() {
+                *last = low_bits_mask(rem);
+            }
+        }
+        Ok(Self { words, len: len_u32 })
+    }
+
+    /// [`UnmanagedBitCol::try_from_elem_in`], panicking with [`AllocFailure`] on overflow/OOM.
+    #[track_caller]
+    #[inline]
+    pub fn from_elem_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, val: bool, len: usize) -> Self {
+        match Self::try_from_elem_in(alloc, val, len) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.words.capacity().saturating_mul(64).min(u32::MAX as usize)
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.words.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
+        self.words.as_mut_slice()
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[inline]
+    pub fn try_push<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        val: bool,
+    ) -> Result<(), AllocFailure> {
+        let Some(next_len) = self.len.checked_add(1) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: BIT_COL_WHAT,
+                len: self.len as usize,
+                additional: 1,
+            });
+        };
+        let len = self.len as usize;
+        let bit = len & 63;
+        if bit == 0 {
+            self.words.try_push(alloc, u64::from(val)).map_err(|r| r.why)?;
+        } else if val {
+            self.words[len >> 6] |= 1u64 << bit;
+        }
+        self.len = next_len;
+        Ok(())
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn push<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        val: bool,
+    ) {
+        if let Err(failure) = self.try_push(alloc, val) {
+            fail_in(failure, alloc.alloc());
+        }
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn pop(#[blaze::consumes] &mut self) -> Option<bool> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let idx = self.len as usize;
+        let word_idx = idx >> 6;
+        let bit = idx & 63;
+        let mask = 1u64 << bit;
+        let val = (self.words[word_idx] & mask) != 0;
+        if bit == 0 {
+            self.words.pop();
+        } else {
+            self.words[word_idx] &= !mask;
+        }
+        Some(val)
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<bool> {
+        bit_get_in(self.words.as_slice(), self.len as usize, i)
+    }
+
+    #[blaze::cost(O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn set(#[blaze::consumes] &mut self, i: usize, val: bool) {
+        bit_set_in(self.words.as_mut_slice(), self.len as usize, i, val, "UnmanagedBitCol");
+    }
+
+    #[inline]
+    pub fn clear(#[blaze::consumes] &mut self) {
+        self.words.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn truncate(#[blaze::consumes] &mut self, new_len: usize) {
+        if new_len >= self.len as usize {
+            return;
+        }
+        let new_words = new_len.div_ceil(64);
+        self.words.truncate(new_words);
+        let rem = new_len & 63;
+        if rem != 0 {
+            self.words[new_words - 1] &= low_bits_mask(rem);
+        }
+        self.len = new_len as u32;
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        bit_count_ones_in(self.words.as_slice())
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[inline]
+    pub fn count_zeros(&self) -> usize {
+        self.len as usize - self.count_ones()
+    }
+
+    #[inline]
+    pub fn iter_ones(&self) -> OnesIter<'_> {
+        OnesIter { words: self.words.as_slice(), next_word: 0, current: 0 }
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn and_with(#[blaze::consumes] &mut self, other: &UnmanagedBitCol<'_>) {
+        bit_and_in(
+            self.words.as_mut_slice(),
+            self.len as usize,
+            other.words.as_slice(),
+            other.len as usize,
+            "UnmanagedBitCol",
+        );
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn or_with(#[blaze::consumes] &mut self, other: &UnmanagedBitCol<'_>) {
+        bit_or_in(
+            self.words.as_mut_slice(),
+            self.len as usize,
+            other.words.as_slice(),
+            other.len as usize,
+            "UnmanagedBitCol",
+        );
+    }
+
+    pub fn try_clone_in<A: Allocator>(
+        &self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, AllocFailure> {
+        let words = self.words.try_clone_in(alloc)?;
+        Ok(Self { words, len: self.len })
+    }
+
+    #[track_caller]
+    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+        match self.try_clone_in(alloc) {
+            Ok(copy) => copy,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    /// Consumes the bit column and frees its single `u64` backing array in `alloc`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.words.free(alloc);
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for UnmanagedBitCol<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
+impl PartialEq<UnmanagedBitCol<'_>> for UnmanagedBitCol<'_> {
+    #[inline]
+    fn eq(&self, other: &UnmanagedBitCol<'_>) -> bool {
+        self.len == other.len && self.words.as_slice() == other.words.as_slice()
+    }
+}
+
+impl Eq for UnmanagedBitCol<'_> {}
+
+impl fmt::Debug for UnmanagedBitCol<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnmanagedBitCol")
+            .field("len", &self.len)
+            .field("ones", &self.count_ones())
+            .finish()
+    }
+}
+
+/// Branded, zero-stored-allocator bump-arena bit-packed `bool` column (**24 bytes**).
+pub struct FrameBitCol<'a> {
+    words: FrameVec<'a, u64>,
+    len: u32,
+}
+
+impl<'a> FrameBitCol<'a> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { words: FrameVec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub fn try_with_capacity_in<A: Allocator>(
+        arena: &BrandedBump<'a, A>,
+        bits: usize,
+    ) -> Result<Self, AllocFailure> {
+        if bits > u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: BIT_COL_WHAT,
+                len: 0,
+                additional: bits,
+            });
+        }
+        let words = FrameVec::try_with_capacity_in(arena, bits.div_ceil(64))?;
+        Ok(Self { words, len: 0 })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn with_capacity_in<A: Allocator>(arena: &BrandedBump<'a, A>, bits: usize) -> Self {
+        match Self::try_with_capacity_in(arena, bits) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    pub fn try_from_elem_in<A: Allocator>(
+        arena: &BrandedBump<'a, A>,
+        val: bool,
+        len: usize,
+    ) -> Result<Self, AllocFailure> {
+        let len_u32 = u32::try_from(len).map_err(|_| AllocFailure::CapacityOverflow {
+            what: BIT_COL_WHAT,
+            len: 0,
+            additional: len,
+        })?;
+        let word_count = len.div_ceil(64);
+        let fill = if val { !0u64 } else { 0u64 };
+        let mut words = FrameVec::try_from_elem_in(arena, fill, word_count)?;
+        let rem = len & 63;
+        if val && rem != 0 {
+            if let Some(last) = words.last_mut() {
+                *last = low_bits_mask(rem);
+            }
+        }
+        Ok(Self { words, len: len_u32 })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn from_elem_in<A: Allocator>(arena: &BrandedBump<'a, A>, val: bool, len: usize) -> Self {
+        match Self::try_from_elem_in(arena, val, len) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.words.capacity().saturating_mul(64).min(u32::MAX as usize)
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.words.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn words_mut(&mut self) -> &mut [u64] {
+        self.words.as_mut_slice()
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[inline]
+    pub fn try_push<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        val: bool,
+    ) -> Result<(), AllocFailure> {
+        let Some(next_len) = self.len.checked_add(1) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: BIT_COL_WHAT,
+                len: self.len as usize,
+                additional: 1,
+            });
+        };
+        let len = self.len as usize;
+        let bit = len & 63;
+        if bit == 0 {
+            self.words.try_push(arena, u64::from(val)).map_err(|r| r.why)?;
+        } else if val {
+            self.words[len >> 6] |= 1u64 << bit;
+        }
+        self.len = next_len;
+        Ok(())
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn push<A: Allocator>(&mut self, arena: &BrandedBump<'a, A>, val: bool) {
+        if let Err(failure) = self.try_push(arena, val) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn pop(&mut self) -> Option<bool> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let idx = self.len as usize;
+        let word_idx = idx >> 6;
+        let bit = idx & 63;
+        let mask = 1u64 << bit;
+        let val = (self.words[word_idx] & mask) != 0;
+        if bit == 0 {
+            self.words.pop();
+        } else {
+            self.words[word_idx] &= !mask;
+        }
+        Some(val)
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<bool> {
+        bit_get_in(self.words.as_slice(), self.len as usize, i)
+    }
+
+    #[blaze::cost(O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn set(&mut self, i: usize, val: bool) {
+        bit_set_in(self.words.as_mut_slice(), self.len as usize, i, val, "FrameBitCol");
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len as usize {
+            return;
+        }
+        let new_words = new_len.div_ceil(64);
+        self.words.truncate(new_words);
+        let rem = new_len & 63;
+        if rem != 0 {
+            self.words[new_words - 1] &= low_bits_mask(rem);
+        }
+        self.len = new_len as u32;
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        bit_count_ones_in(self.words.as_slice())
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[inline]
+    pub fn count_zeros(&self) -> usize {
+        self.len as usize - self.count_ones()
+    }
+
+    #[inline]
+    pub fn iter_ones(&self) -> OnesIter<'_> {
+        OnesIter { words: self.words.as_slice(), next_word: 0, current: 0 }
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn and_with(&mut self, other: &FrameBitCol<'_>) {
+        bit_and_in(
+            self.words.as_mut_slice(),
+            self.len as usize,
+            other.words.as_slice(),
+            other.len as usize,
+            "FrameBitCol",
+        );
+    }
+
+    #[blaze::cost(O(n), space = O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn or_with(&mut self, other: &FrameBitCol<'_>) {
+        bit_or_in(
+            self.words.as_mut_slice(),
+            self.len as usize,
+            other.words.as_slice(),
+            other.len as usize,
+            "FrameBitCol",
+        );
+    }
+}
+
+impl Default for FrameBitCol<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq<FrameBitCol<'_>> for FrameBitCol<'_> {
+    #[inline]
+    fn eq(&self, other: &FrameBitCol<'_>) -> bool {
+        self.len == other.len && self.words.as_slice() == other.words.as_slice()
+    }
+}
+
+impl Eq for FrameBitCol<'_> {}
+
+impl fmt::Debug for FrameBitCol<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBitCol")
+            .field("len", &self.len)
+            .field("ones", &self.count_ones())
+            .finish()
+    }
+}
+
+/// Branded, linear, zero-stored-allocator 1/2/4-bit packed tag column (**24 bytes**).
+///
+/// Packs `BITS` (`1`, `2`, or `4`) bits per row into a single [`UnmanagedVec<'id, u64>`].
+/// Consume via [`UnmanagedSmallTagCol::free`] or [`DropWith::drop_with`] with
+/// `&BrandedAlloc<'id, A>`.
+#[blaze::linear]
+pub struct UnmanagedSmallTagCol<'id, const BITS: u32> {
+    words: UnmanagedVec<'id, u64>,
+    len: u32,
+}
+
+impl<'id, const BITS: u32> UnmanagedSmallTagCol<'id, BITS> {
+    const VALID_BITS: () = assert!(
+        BITS == 1 || BITS == 2 || BITS == 4,
+        "UnmanagedSmallTagCol: BITS must be 1, 2, or 4"
+    );
+
+    pub const TAGS_PER_WORD: usize = {
+        let () = Self::VALID_BITS;
+        (64 / BITS) as usize
+    };
+
+    pub const MAX_TAG: u8 = {
+        let () = Self::VALID_BITS;
+        (1u8 << BITS) - 1
+    };
+
+    const TAG_MASK: u64 = {
+        let () = Self::VALID_BITS;
+        (1u64 << BITS) - 1
+    };
+
+    const SHIFT_PER_WORD: u32 = Self::TAGS_PER_WORD.trailing_zeros();
+    const INDEX_MASK: usize = Self::TAGS_PER_WORD - 1;
+
+    #[inline]
+    pub const fn new() -> Self {
+        let () = Self::VALID_BITS;
+        Self { words: UnmanagedVec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub fn try_with_capacity_in<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        tags: usize,
+    ) -> Result<Self, AllocFailure> {
+        let () = Self::VALID_BITS;
+        if tags > u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: SMALL_TAG_COL_WHAT,
+                len: 0,
+                additional: tags,
+            });
+        }
+        let words = UnmanagedVec::try_with_capacity_in(alloc, tags.div_ceil(Self::TAGS_PER_WORD))?;
+        Ok(Self { words, len: 0 })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn with_capacity_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, tags: usize) -> Self {
+        match Self::try_with_capacity_in(alloc, tags) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.words.capacity().saturating_mul(Self::TAGS_PER_WORD).min(u32::MAX as usize)
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.words.as_slice()
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn try_push<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        tag: u8,
+    ) -> Result<(), AllocFailure> {
+        let () = Self::VALID_BITS;
+        assert!(
+            tag <= Self::MAX_TAG,
+            "UnmanagedSmallTagCol<{BITS}>::push: tag {tag} out of range 0..={}",
+            Self::MAX_TAG
+        );
+        let Some(next_len) = self.len.checked_add(1) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: SMALL_TAG_COL_WHAT,
+                len: self.len as usize,
+                additional: 1,
+            });
+        };
+        let len = self.len as usize;
+        let lane = len & Self::INDEX_MASK;
+        if lane == 0 {
+            self.words.try_push(alloc, u64::from(tag)).map_err(|r| r.why)?;
+        } else {
+            let word_idx = len >> Self::SHIFT_PER_WORD;
+            let shift = (lane as u32) * BITS;
+            self.words[word_idx] |= u64::from(tag) << shift;
+        }
+        self.len = next_len;
+        Ok(())
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn push<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        tag: u8,
+    ) {
+        if let Err(failure) = self.try_push(alloc, tag) {
+            fail_in(failure, alloc.alloc());
+        }
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn pop(#[blaze::consumes] &mut self) -> Option<u8> {
+        let () = Self::VALID_BITS;
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let idx = self.len as usize;
+        let word_idx = idx >> Self::SHIFT_PER_WORD;
+        let lane = idx & Self::INDEX_MASK;
+        let shift = (lane as u32) * BITS;
+        let val = ((self.words[word_idx] >> shift) & Self::TAG_MASK) as u8;
+        if lane == 0 {
+            self.words.pop();
+        } else {
+            self.words[word_idx] &= !(Self::TAG_MASK << shift);
+        }
+        Some(val)
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<u8> {
+        let () = Self::VALID_BITS;
+        if i >= self.len as usize {
+            return None;
+        }
+        let word_idx = i >> Self::SHIFT_PER_WORD;
+        let shift = ((i & Self::INDEX_MASK) as u32) * BITS;
+        Some(((self.words[word_idx] >> shift) & Self::TAG_MASK) as u8)
+    }
+
+    #[blaze::cost(O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn set(#[blaze::consumes] &mut self, i: usize, tag: u8) {
+        let () = Self::VALID_BITS;
+        assert!(
+            i < self.len as usize,
+            "UnmanagedSmallTagCol<{BITS}>::set: index {i} out of bounds for len {}",
+            self.len
+        );
+        assert!(
+            tag <= Self::MAX_TAG,
+            "UnmanagedSmallTagCol<{BITS}>::set: tag {tag} out of range 0..={}",
+            Self::MAX_TAG
+        );
+        let word_idx = i >> Self::SHIFT_PER_WORD;
+        let shift = ((i & Self::INDEX_MASK) as u32) * BITS;
+        let word = &mut self.words[word_idx];
+        *word = (*word & !(Self::TAG_MASK << shift)) | (u64::from(tag) << shift);
+    }
+
+    #[inline]
+    pub fn clear(#[blaze::consumes] &mut self) {
+        self.words.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn truncate(#[blaze::consumes] &mut self, new_len: usize) {
+        let () = Self::VALID_BITS;
+        if new_len >= self.len as usize {
+            return;
+        }
+        let new_words = new_len.div_ceil(Self::TAGS_PER_WORD);
+        self.words.truncate(new_words);
+        let rem_lanes = new_len & Self::INDEX_MASK;
+        if rem_lanes != 0 {
+            let rem_bits = rem_lanes * (BITS as usize);
+            self.words[new_words - 1] &= low_bits_mask(rem_bits);
+        }
+        self.len = new_len as u32;
+    }
+
+    pub fn try_clone_in<A: Allocator>(
+        &self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, AllocFailure> {
+        let () = Self::VALID_BITS;
+        let words = self.words.try_clone_in(alloc)?;
+        Ok(Self { words, len: self.len })
+    }
+
+    #[track_caller]
+    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+        match self.try_clone_in(alloc) {
+            Ok(copy) => copy,
+            Err(failure) => fail_in(failure, alloc.alloc()),
+        }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.words.free(alloc);
+    }
+}
+
+impl<'a, 'id, const BITS: u32, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
+    for UnmanagedSmallTagCol<'id, BITS>
+{
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
+impl<const BITS: u32> PartialEq<UnmanagedSmallTagCol<'_, BITS>>
+    for UnmanagedSmallTagCol<'_, BITS>
+{
+    #[inline]
+    fn eq(&self, other: &UnmanagedSmallTagCol<'_, BITS>) -> bool {
+        self.len == other.len && self.words.as_slice() == other.words.as_slice()
+    }
+}
+
+impl<const BITS: u32> Eq for UnmanagedSmallTagCol<'_, BITS> {}
+
+impl<const BITS: u32> fmt::Debug for UnmanagedSmallTagCol<'_, BITS> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnmanagedSmallTagCol")
+            .field("bits", &BITS)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+/// Branded, zero-stored-allocator bump-arena 1/2/4-bit packed tag column (**24 bytes**).
+pub struct FrameSmallTagCol<'a, const BITS: u32> {
+    words: FrameVec<'a, u64>,
+    len: u32,
+}
+
+impl<'a, const BITS: u32> FrameSmallTagCol<'a, BITS> {
+    const VALID_BITS: () = assert!(
+        BITS == 1 || BITS == 2 || BITS == 4,
+        "FrameSmallTagCol: BITS must be 1, 2, or 4"
+    );
+
+    pub const TAGS_PER_WORD: usize = {
+        let () = Self::VALID_BITS;
+        (64 / BITS) as usize
+    };
+
+    pub const MAX_TAG: u8 = {
+        let () = Self::VALID_BITS;
+        (1u8 << BITS) - 1
+    };
+
+    const TAG_MASK: u64 = {
+        let () = Self::VALID_BITS;
+        (1u64 << BITS) - 1
+    };
+
+    const SHIFT_PER_WORD: u32 = Self::TAGS_PER_WORD.trailing_zeros();
+    const INDEX_MASK: usize = Self::TAGS_PER_WORD - 1;
+
+    #[inline]
+    pub const fn new() -> Self {
+        let () = Self::VALID_BITS;
+        Self { words: FrameVec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub fn try_with_capacity_in<A: Allocator>(
+        arena: &BrandedBump<'a, A>,
+        tags: usize,
+    ) -> Result<Self, AllocFailure> {
+        let () = Self::VALID_BITS;
+        if tags > u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: SMALL_TAG_COL_WHAT,
+                len: 0,
+                additional: tags,
+            });
+        }
+        let words = FrameVec::try_with_capacity_in(arena, tags.div_ceil(Self::TAGS_PER_WORD))?;
+        Ok(Self { words, len: 0 })
+    }
+
+    #[track_caller]
+    #[inline]
+    pub fn with_capacity_in<A: Allocator>(arena: &BrandedBump<'a, A>, tags: usize) -> Self {
+        match Self::try_with_capacity_in(arena, tags) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.words.capacity().saturating_mul(Self::TAGS_PER_WORD).min(u32::MAX as usize)
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.words.as_slice()
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn try_push<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'a, A>,
+        tag: u8,
+    ) -> Result<(), AllocFailure> {
+        let () = Self::VALID_BITS;
+        assert!(
+            tag <= Self::MAX_TAG,
+            "FrameSmallTagCol<{BITS}>::push: tag {tag} out of range 0..={}",
+            Self::MAX_TAG
+        );
+        let Some(next_len) = self.len.checked_add(1) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: SMALL_TAG_COL_WHAT,
+                len: self.len as usize,
+                additional: 1,
+            });
+        };
+        let len = self.len as usize;
+        let lane = len & Self::INDEX_MASK;
+        if lane == 0 {
+            self.words.try_push(arena, u64::from(tag)).map_err(|r| r.why)?;
+        } else {
+            let word_idx = len >> Self::SHIFT_PER_WORD;
+            let shift = (lane as u32) * BITS;
+            self.words[word_idx] |= u64::from(tag) << shift;
+        }
+        self.len = next_len;
+        Ok(())
+    }
+
+    #[blaze::cost(amortized O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn push<A: Allocator>(&mut self, arena: &BrandedBump<'a, A>, tag: u8) {
+        if let Err(failure) = self.try_push(arena, tag) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn pop(&mut self) -> Option<u8> {
+        let () = Self::VALID_BITS;
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let idx = self.len as usize;
+        let word_idx = idx >> Self::SHIFT_PER_WORD;
+        let lane = idx & Self::INDEX_MASK;
+        let shift = (lane as u32) * BITS;
+        let val = ((self.words[word_idx] >> shift) & Self::TAG_MASK) as u8;
+        if lane == 0 {
+            self.words.pop();
+        } else {
+            self.words[word_idx] &= !(Self::TAG_MASK << shift);
+        }
+        Some(val)
+    }
+
+    #[blaze::cost(O(1))]
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<u8> {
+        let () = Self::VALID_BITS;
+        if i >= self.len as usize {
+            return None;
+        }
+        let word_idx = i >> Self::SHIFT_PER_WORD;
+        let shift = ((i & Self::INDEX_MASK) as u32) * BITS;
+        Some(((self.words[word_idx] >> shift) & Self::TAG_MASK) as u8)
+    }
+
+    #[blaze::cost(O(1))]
+    #[track_caller]
+    #[inline]
+    pub fn set(&mut self, i: usize, tag: u8) {
+        let () = Self::VALID_BITS;
+        assert!(
+            i < self.len as usize,
+            "FrameSmallTagCol<{BITS}>::set: index {i} out of bounds for len {}",
+            self.len
+        );
+        assert!(
+            tag <= Self::MAX_TAG,
+            "FrameSmallTagCol<{BITS}>::set: tag {tag} out of range 0..={}",
+            Self::MAX_TAG
+        );
+        let word_idx = i >> Self::SHIFT_PER_WORD;
+        let shift = ((i & Self::INDEX_MASK) as u32) * BITS;
+        let word = &mut self.words[word_idx];
+        *word = (*word & !(Self::TAG_MASK << shift)) | (u64::from(tag) << shift);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        let () = Self::VALID_BITS;
+        if new_len >= self.len as usize {
+            return;
+        }
+        let new_words = new_len.div_ceil(Self::TAGS_PER_WORD);
+        self.words.truncate(new_words);
+        let rem_lanes = new_len & Self::INDEX_MASK;
+        if rem_lanes != 0 {
+            let rem_bits = rem_lanes * (BITS as usize);
+            self.words[new_words - 1] &= low_bits_mask(rem_bits);
+        }
+        self.len = new_len as u32;
+    }
+}
+
+impl<const BITS: u32> Default for FrameSmallTagCol<'_, BITS> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const BITS: u32> PartialEq<FrameSmallTagCol<'_, BITS>> for FrameSmallTagCol<'_, BITS> {
+    #[inline]
+    fn eq(&self, other: &FrameSmallTagCol<'_, BITS>) -> bool {
+        self.len == other.len && self.words.as_slice() == other.words.as_slice()
+    }
+}
+
+impl<const BITS: u32> Eq for FrameSmallTagCol<'_, BITS> {}
+
+impl<const BITS: u32> fmt::Debug for FrameSmallTagCol<'_, BITS> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameSmallTagCol")
+            .field("bits", &BITS)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<UnmanagedBitCol<'_>>() == 24);
+    assert!(size_of::<Option<UnmanagedBitCol<'_>>>() == 24);
+    assert!(size_of::<FrameBitCol<'_>>() == 24);
+    assert!(size_of::<Option<FrameBitCol<'_>>>() == 24);
+    assert!(size_of::<UnmanagedSmallTagCol<'_, 2>>() == 24);
+    assert!(size_of::<Option<UnmanagedSmallTagCol<'_, 2>>>() == 24);
+    assert!(size_of::<FrameSmallTagCol<'_, 2>>() == 24);
+    assert!(size_of::<Option<FrameSmallTagCol<'_, 2>>>() == 24);
+};
 
 #[cfg(test)]
 mod tests {

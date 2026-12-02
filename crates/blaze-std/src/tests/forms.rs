@@ -525,3 +525,112 @@ fn batteries_are_exposed_and_work_in_a_frame() {
     assert_eq!(crate::digest::xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
     assert_eq!(crate::digest::crc32c(b"123456789"), 0xE306_9283);
 }
+
+#[test]
+fn bstd_brand_arena_and_soa_unmanaged_primitives_round_trip() {
+    use core::fmt::Write as _;
+    use crate::arena::{
+        Arena, FrameBitCol, FrameBuckets, FrameLists, FrameSmallTagCol, FrameSoa,
+    };
+    use crate::brand::{
+        BrandedAlloc, BucketBuilder, BucketCounts, DropWith, UnmanagedBitCol, UnmanagedBuckets,
+        UnmanagedLists, UnmanagedSmallTagCol, UnmanagedSoa, UnmanagedString, UnmanagedVec,
+        with_brand,
+    };
+    use crate::soa::{with_soa_branded, with_soa_cols};
+
+    let inline = blaze_own::Inline::<16384>::new();
+    let erased = Erased::new(&inline);
+    let arena = Arena::of_frame(&erased);
+
+    // Arena tier: FrameSoa, FrameLists, FrameBuckets, FrameBitCol, FrameSmallTagCol.
+    let mut fsoa: FrameSoa<'_, (u32, u8)> = FrameSoa::new();
+    fsoa.push(&arena, (10, 1));
+    fsoa.push(&arena, (20, 2));
+    let mut fbits = FrameBitCol::from_elem_in(&arena, false, 2);
+    fbits.set(1, true);
+    let mut ftags = FrameSmallTagCol::<2>::new();
+    ftags.push(&arena, 3);
+    assert_eq!(ftags.get(0), Some(3));
+
+    let fsum = with_soa_cols!(
+        |len|
+        fs = &fsoa,
+        fb = &fbits
+        => {
+            let (xs, ys) = fs.columns();
+            let mut acc = 0u32;
+            for i in len.iter() {
+                if fb.get(i) {
+                    acc += xs[i] + u32::from(ys[i]);
+                }
+            }
+            acc
+        }
+    );
+    assert_eq!(fsum, Ok(22));
+
+    let mut flists: FrameLists<'_, u32> = FrameLists::new();
+    flists.push_slice(&arena, &[1, 2]);
+    assert_eq!(flists.row(0), &[1, 2]);
+
+    let mut fbuilder: BucketBuilder<'_, u32, 3> = BucketBuilder::new();
+    fbuilder.push(&arena, 2, 99);
+    fbuilder.push(&arena, 0, 7);
+    let fbuckets: FrameBuckets<'_, u32, 3> = fbuilder.finish_frame(&arena);
+    assert_eq!((fbuckets.bucket(0), fbuckets.bucket(1), fbuckets.bucket(2)), (&[7][..], &[][..], &[99][..]));
+
+    // Branded heap tier: UnmanagedSoa, UnmanagedLists, UnmanagedBuckets, UnmanagedBitCol,
+    // UnmanagedSmallTagCol, UnmanagedString (with inference + sink), UnmanagedVec helpers.
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut usoa: UnmanagedSoa<'_, (u64, u32)> = UnmanagedSoa::new();
+        usoa.push(&alloc, (100, 1));
+        usoa.push(&alloc, (200, 2));
+        let sum = with_soa_branded(&usoa, |len, cols| {
+            let (a, b) = cols.columns();
+            let mut acc = 0u64;
+            for i in len.iter() {
+                acc += a[i] + u64::from(b[i]);
+            }
+            acc
+        });
+        assert_eq!(sum, 303);
+        usoa.drop_with(&alloc);
+
+        let mut ulists: UnmanagedLists<'_, u16> = UnmanagedLists::new();
+        ulists.push_slice(&alloc, &[4, 5, 6]);
+        assert_eq!(ulists.row(0), &[4, 5, 6]);
+        ulists.drop_with(&alloc);
+
+        let mut counts = BucketCounts::<2>::new();
+        counts.inc(0);
+        counts.inc(1);
+        let mut w = counts.begin_unmanaged::<u32, _>(&alloc);
+        w.push(1, 88);
+        w.push(0, 11);
+        let ubuckets: UnmanagedBuckets<'_, u32, 2> = w.finish(&alloc);
+        assert_eq!((ubuckets.bucket(0), ubuckets.bucket(1)), (&[11][..], &[88][..]));
+        ubuckets.drop_with(&alloc);
+
+        let mut ubits = UnmanagedBitCol::from_elem_in(&alloc, true, 3);
+        ubits.set(1, false);
+        assert_eq!(ubits.count_ones(), 2);
+        ubits.drop_with(&alloc);
+
+        let mut utags = UnmanagedSmallTagCol::<4>::new();
+        utags.push(&alloc, 15);
+        assert_eq!(utags.get(0), Some(15));
+        utags.drop_with(&alloc);
+
+        let mut s = UnmanagedString::new();
+        write!(s.sink(&alloc), "ok={}", 1u32).unwrap();
+        assert_eq!(s.as_str(), "ok=1");
+        let mut v = UnmanagedVec::new();
+        v.push(&alloc, s);
+        v.clear_elements_with(&alloc, |st, a| st.free(a));
+        v.drop_with(&alloc);
+    });
+    counting.assert_empty();
+}
