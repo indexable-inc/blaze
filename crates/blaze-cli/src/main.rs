@@ -45,6 +45,7 @@ mod launcher_stub;
 mod lints;
 mod macro_files;
 mod macros;
+mod probe_checker;
 mod proc_callers;
 mod proc_env;
 #[cfg(test)]

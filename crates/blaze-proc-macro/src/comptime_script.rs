@@ -52,6 +52,7 @@ use blaze_roots::{Checked, Digest, Mount, Mounts, MountsError, Root, RootId, Roo
 
 use crate::{
     script::ScriptRun,
+    script_probes::{self, ScriptProbes},
     script_sandbox::{
         Node, Read, ScriptRoot, Tree, TreeFault, TreeRead, answer_digest,
         dep_mount::DepViews,
@@ -160,6 +161,8 @@ pub struct TracedScript<'a> {
     pub pins: Option<&'a FactPins>,
     /// Pinned `rustc` probe answer table.
     pub table: &'a [Row],
+    /// Front-end `rustc` probe checker + CAS store for probes not answered by `table` (Issue #2909).
+    pub probes: Option<&'a ScriptProbes>,
     /// Output / `OUT_DIR` limits.
     pub limits: RunLimits,
     /// Wall-clock deadline for the run (Rule 18).
@@ -438,6 +441,7 @@ pub struct TracedDriver<'s, P: Planted<ComptimePlant> = NoPlant> {
     pub c_mode: CMode,
     pub pins: Option<&'s FactPins>,
     pub table: &'s [Row],
+    pub probes: Option<&'s ScriptProbes>,
     pub spawn_reads: Vec<Read>,
     pub spawns: u32,
     pub plant: P,
@@ -456,6 +460,7 @@ impl<'s> TracedDriver<'s, NoPlant> {
             c_mode: script.c_mode,
             pins: script.pins,
             table: script.table,
+            probes: script.probes,
             spawn_reads: Vec::new(),
             spawns: 0,
             plant: NoPlant,
@@ -503,10 +508,17 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             c_mode,
             pins,
             table,
+            probes: None,
             spawn_reads: Vec::new(),
             spawns: 0,
             plant,
         }
+    }
+
+    /// Attaches the front-end `rustc` probe checker + CAS store to this driver.
+    pub fn with_probes(mut self, probes: Option<&'s ScriptProbes>) -> Self {
+        self.probes = probes;
+        self
     }
 
     fn record_spawn_read(&mut self, subject: String, digest: Option<ContentId>) {
@@ -564,7 +576,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         &mut self,
         program_bytes: &[u8],
         args_words: Words<'_>,
-        _env_words: Words<'_>,
+        env_words: Words<'_>,
         cwd_bytes: &[u8],
         alloc: Alloc<'_>,
     ) -> Result<SpawnReply, ComptimeScriptError> {
@@ -615,58 +627,104 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                 stdout: probe::cargo_version(alloc).as_bytes().to_vec(),
                 stderr: Vec::new(),
             }),
-            Route::Rustc => match probe_ask::classify(&args_refs, alloc) {
-                Err(why) => Err(refused(format!("rustc args refused at {}: {:?}", why.at, why.why))),
-                Ok(Ask::Version { verbose }) => Ok(SpawnReply {
-                    status: 0,
-                    stdout: probe::version(verbose, self.host, alloc).as_bytes().to_vec(),
-                    stderr: Vec::new(),
-                }),
-                Ok(Ask::Print { what, target }) => {
-                    let mut env_refs: AVec<'_, (&str, &str)> = OwnVec::with_capacity_in(self.env.vars.len(), alloc);
-                    for (k, v) in self.env.vars.iter() {
-                        env_refs.push((k.as_str(), v.as_str()));
-                    }
-                    match crate::script::answer_rustc_print(
-                        what,
-                        target,
-                        self.host,
-                        self.target,
-                        &env_refs,
-                        &args_refs,
-                    ) {
-                        Ok(text) => Ok(SpawnReply { status: 0, stdout: text.into_bytes(), stderr: Vec::new() }),
-                        Err(why) => Err(refused(format!("rustc --print={what} is not answered for traced build scripts ({why})"))),
+            Route::Rustc => {
+                // Collect child environment from `env_words` (`KEY=VAL`), falling back to the
+                // script's own environment when the guest sent no explicit `envp`.
+                let mut child_env_owned: Vec<(String, String)> = Vec::new();
+                for word in env_words.iter() {
+                    if let Ok(entry) = core::str::from_utf8(word)
+                        && let Some((k, v)) = entry.split_once('=')
+                    {
+                        child_env_owned.push((k.to_owned(), v.to_owned()));
                     }
                 }
-                Ok(Ask::Compile(compile)) => {
-                    let bytes: Vec<u8> = match compile.input {
-                        Snippet::Stdin => Vec::new(),
-                        Snippet::File(path) => {
-                            let rel = self.resolve_tree_path(cwd, path).ok_or_else(|| {
-                                refused(format!("rustc probe file `{path}` is outside the served tree"))
-                            })?;
-                            match self.tree.node(&rel) {
-                                Ok(Some(Node::File(bytes))) => bytes.into_owned(),
-                                _ => return Err(refused(format!("rustc probe file `{path}` not found in served tree"))),
+                let child_env_refs: Vec<(&str, &str)> = if !child_env_owned.is_empty() {
+                    child_env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+                } else {
+                    self.env.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+                };
+                let bootstrap_gated = child_env_refs.iter().any(|(k, v)| *k == "RUSTC_BOOTSTRAP" && *v == "-1");
+                match probe_ask::classify(&args_refs, alloc) {
+                    Err(why) => Err(refused(format!("rustc args refused at {}: {:?}", why.at, why.why))),
+                    Ok(Ask::Version { verbose }) => Ok(SpawnReply {
+                        status: 0,
+                        stdout: probe::version(verbose, self.host, alloc).as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    Ok(Ask::Print { what, target }) => {
+                        match crate::script::answer_rustc_print(
+                            what,
+                            target,
+                            self.host,
+                            self.target,
+                            &child_env_refs,
+                            &args_refs,
+                        ) {
+                            Ok(text) => Ok(SpawnReply { status: 0, stdout: text.into_bytes(), stderr: Vec::new() }),
+                            Err(why) => {
+                                if let Some(probes) = self.probes {
+                                    match script_probes::answer_probe(probes, &args_refs, &[], self.host, &child_env_refs, false) {
+                                        Ok(reply) => Ok(SpawnReply {
+                                            status: reply.code,
+                                            stdout: reply.stdout,
+                                            stderr: reply.stderr,
+                                        }),
+                                        Err(err) => Err(refused(err.to_string())),
+                                    }
+                                } else {
+                                    Err(refused(format!("rustc --print={what} is not answered for traced build scripts ({why})")))
+                                }
                             }
                         }
-                    };
-                    let answered = probe_ask::answer(&compile, self.host, &bytes, &Table { rows: self.table });
-                    match answered.verdict {
-                        Verdict::Accepted(_) => Ok(SpawnReply { status: 0, stdout: Vec::new(), stderr: Vec::new() }),
-                        Verdict::Rejected(rejection) => Ok(SpawnReply {
-                            status: 1,
-                            stdout: Vec::new(),
-                            stderr: rejection.stderr(&compile, &bytes, alloc).as_bytes().to_vec(),
-                        }),
-                        Verdict::Unanswered(_) => Err(refused(format!(
-                            "rustc probe `{}` for `{}` is not in the pinned probe table",
-                            answered.key, answered.target
-                        ))),
+                    }
+                    Ok(Ask::Compile(compile)) => {
+                        let bytes: Vec<u8> = match compile.input {
+                            Snippet::Stdin => Vec::new(),
+                            Snippet::File(path) => {
+                                let rel = self.resolve_tree_path(cwd, path).ok_or_else(|| {
+                                    refused(format!("rustc probe file `{path}` is outside the served tree"))
+                                })?;
+                                match self.tree.node(&rel) {
+                                    Ok(Some(Node::File(bytes))) => bytes.into_owned(),
+                                    _ => return Err(refused(format!("rustc probe file `{path}` not found in served tree"))),
+                                }
+                            }
+                        };
+                        if bootstrap_gated && let Some(probes) = self.probes {
+                            return match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, false) {
+                                Ok(reply) => Ok(SpawnReply { status: reply.code, stdout: reply.stdout, stderr: reply.stderr }),
+                                Err(err) => Err(refused(err.to_string())),
+                            };
+                        }
+                        let answered = probe_ask::answer(&compile, self.host, &bytes, &Table { rows: self.table });
+                        match answered.verdict {
+                            Verdict::Accepted(_) => Ok(SpawnReply { status: 0, stdout: Vec::new(), stderr: Vec::new() }),
+                            Verdict::Rejected(rejection) => Ok(SpawnReply {
+                                status: 1,
+                                stdout: Vec::new(),
+                                stderr: rejection.stderr(&compile, &bytes, alloc).as_bytes().to_vec(),
+                            }),
+                            Verdict::Unanswered(_) => {
+                                if let Some(probes) = self.probes {
+                                    match script_probes::answer_probe(probes, &args_refs, &bytes, self.host, &child_env_refs, false) {
+                                        Ok(reply) => Ok(SpawnReply {
+                                            status: reply.code,
+                                            stdout: reply.stdout,
+                                            stderr: reply.stderr,
+                                        }),
+                                        Err(err) => Err(refused(err.to_string())),
+                                    }
+                                } else {
+                                    Err(refused(format!(
+                                        "rustc probe `{}` for `{}` is not in the pinned probe table",
+                                        answered.key, answered.target
+                                    )))
+                                }
+                            }
+                        }
                     }
                 }
-            },
+            }
             Route::Git => {
                 let Some(owned_words) = git_words(name, &args_refs) else {
                     return Err(refused("git shell command cannot be parsed into plain git words".to_owned()));
@@ -1397,7 +1455,8 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
         script.pins,
         script.table,
         plant,
-    );
+    )
+    .with_probes(script.probes);
 
     let started_at = Instant::now();
     let (call_result, host_error) = {

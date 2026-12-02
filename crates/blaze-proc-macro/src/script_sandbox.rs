@@ -1418,62 +1418,77 @@ impl ScriptSandbox {
             crate::spawn_route::Route::NotFound => {
                 return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NotFoundUnasked { program: program.clone(), args: owned() })));
             }
-            crate::spawn_route::Route::Rustc if self.script.probes.is_some() => {
-                let probes = self.script.probes.as_ref().map(blaze_own::Share::share).expect("the arm's guard: the checker is on");
-                self.checked_probe(&probes, &args_text, &spawned, args)?
+            crate::spawn_route::Route::Rustc => {
+                let env = crate::spawn_route::child_env(&self.script.env, &spawned);
+                let bootstrap_gated = env.iter().any(|(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
+                if bootstrap_gated && let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                    self.checked_probe(&probes, &args_text, &spawned, args)?
+                } else {
+                    match probe_ask::classify(&args_text, alloc) {
+                        Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
+                        Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
+                        Ok(Ask::Print { what, target }) => {
+                            let env_refs: Vec<(&str, &str)> =
+                                self.script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            match crate::script::answer_rustc_print(
+                                what,
+                                target,
+                                &self.script.host,
+                                &self.script.target,
+                                &env_refs,
+                                &args_text,
+                            ) {
+                                Ok(text) => (0, text.into_bytes(), Vec::new()),
+                                Err(_) => {
+                                    if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                    } else {
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ask::Compile(compile)) => {
+                            let script_cwd;
+                            let cwd = match spawned.cwd.as_deref() {
+                                Some(cwd) => cwd,
+                                None => {
+                                    script_cwd = self.script.cwd();
+                                    &script_cwd
+                                }
+                            };
+                            let owned_bytes;
+                            let bytes: Option<&[u8]> = match compile.input {
+                                Snippet::Stdin => Some(spawned.stdin.as_slice()),
+                                Snippet::File(path) => {
+                                    owned_bytes = self.snippet_file(cwd, path)?;
+                                    owned_bytes.as_deref()
+                                }
+                            };
+                            let Some(bytes) = bytes else {
+                                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                            };
+                            // Static fast table first (pinned TEMPO + trivial inner-attribute
+                            // decider); any unanswered probe falls through to Blaze's front-end
+                            // `ScriptProbes` checker + CAS store (Issue #2909).
+                            let answered = probe_ask::answer(&compile, &self.script.host, bytes, &Table { rows: &self.script.table });
+                            match answered.verdict {
+                                Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
+                                Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
+                                Verdict::Unanswered(_) => {
+                                    if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                    } else {
+                                        let snippet = String::from_utf8_lossy(bytes).into_owned();
+                                        let (key, target) = (answered.key, answered.target.to_owned());
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: owned(), snippet, target })));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, alloc) {
-                Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
-                Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
-                Ok(Ask::Print { what, target }) => {
-                    let env_refs: Vec<(&str, &str)> =
-                        self.script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                    match crate::script::answer_rustc_print(
-                        what,
-                        target,
-                        &self.script.host,
-                        &self.script.target,
-                        &env_refs,
-                        &args_text,
-                    ) {
-                        Ok(text) => (0, text.into_bytes(), Vec::new()),
-                        Err(_) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() }))),
-                    }
-                }
-                Ok(Ask::Compile(compile)) => {
-                    let script_cwd;
-                    let cwd = match spawned.cwd.as_deref() {
-                        Some(cwd) => cwd,
-                        None => {
-                            script_cwd = self.script.cwd();
-                            &script_cwd
-                        }
-                    };
-                    let owned_bytes;
-                    let bytes: Option<&[u8]> = match compile.input {
-                        Snippet::Stdin => Some(spawned.stdin.as_slice()),
-                        Snippet::File(path) => {
-                            owned_bytes = self.snippet_file(cwd, path)?;
-                            owned_bytes.as_deref()
-                        }
-                    };
-                    let Some(bytes) = bytes else {
-                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
-                    };
-                    // probe_ask.rs: no output file is written; every probe of tempo's reads
-                    // only the status.
-                    let answered = probe_ask::answer(&compile, &self.script.host, bytes, &Table { rows: &self.script.table });
-                    match answered.verdict {
-                        Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
-                        Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
-                        Verdict::Unanswered(_) => {
-                            let snippet = String::from_utf8_lossy(bytes).into_owned();
-                            let (key, target) = (answered.key, answered.target.to_owned());
-                            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: owned(), snippet, target })));
-                        }
-                    }
-                }
-            },
             crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(alloc).as_bytes().to_vec(), Vec::new()),
             crate::spawn_route::Route::Git => {
                 let Some(owned_words) = git_words(name, &args_text) else {

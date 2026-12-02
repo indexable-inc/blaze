@@ -146,6 +146,75 @@ impl ProbeRecords for Records<'_> {
     }
 }
 
+/// Child exit status and outputs returned by [`answer_probe`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProbeReply {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Typed failure from [`answer_probe`]: preserves every line, checker, and store refusal without
+/// ever converting an internal error into a fake compile failure (Rule 3).
+#[derive(Debug)]
+pub enum ProbeRunError {
+    /// No scratch frame could be allocated for answering the probe.
+    NoFrame(String),
+    /// The `rustc` command line is not modeled by `probe_check::read_line` / `probe_check::probe`.
+    Line { at: usize, why: probe_check::Why },
+    /// The front-end checker could not conclusively answer the probe (`ProbeAnswer::Unknown`).
+    Unknown { key: blaze_ids::ContentId, why: String },
+    /// Reading, decoding, or writing the CAS probe record failed.
+    Records { key: blaze_ids::ContentId, why: String },
+}
+
+impl core::fmt::Display for ProbeRunError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ProbeRunError::NoFrame(why) => write!(f, "no frame for the probe's answer: {why}"),
+            ProbeRunError::Line { at, why } => write!(f, "rustc probe line refused at arg {at}: {why}"),
+            ProbeRunError::Unknown { why, .. } => f.write_str(why),
+            ProbeRunError::Records { why, .. } => f.write_str(why),
+        }
+    }
+}
+
+/// Shared front-end probe driver for both `ScriptSandbox` (`script_sandbox.rs`) and `TracedDriver`
+/// (`comptime_script.rs`) (Rule 30: one concept, one home).
+///
+/// Parses `args_text` through `probe_check::read_line`, binds `source` + `host` + `env` through
+/// `probe_check::probe`, and answers via `probe_check::answer` backed by `probes.records` (CAS)
+/// and `probes.checker` (Blaze front end).
+pub fn answer_probe(
+    probes: &ScriptProbes,
+    args_text: &[&str],
+    source: &[u8],
+    host: &str,
+    env: &[(&str, &str)],
+    stdout_read: bool,
+) -> Result<ProbeReply, ProbeRunError> {
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|error| ProbeRunError::NoFrame(error.to_string()))?;
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let line = probe_check::read_line(args_text, alloc).map_err(|refused| ProbeRunError::Line { at: refused.at, why: refused.why })?;
+    let child = Child { host, env, stdout_read };
+    let probe = probe_check::probe(line, args_text, source, &child, alloc)
+        .map_err(|refused| ProbeRunError::Line { at: refused.at, why: refused.why })?;
+    let mut records = Records(&*probes.records);
+    match probe_check::answer(&probe, &*probes.checker, &mut records, alloc) {
+        Ok(exit) => Ok(ProbeReply { code: exit.code, stdout: exit.stdout.to_vec(), stderr: exit.stderr.to_vec() }),
+        Err(stop) => {
+            let why = stop.to_string();
+            match stop {
+                ProbeStop::Unknown { key, .. } => Err(ProbeRunError::Unknown { key: key.0, why }),
+                ProbeStop::Read { key, .. } | ProbeStop::Write { key, .. } | ProbeStop::Malformed { key, .. } => {
+                    Err(ProbeRunError::Records { key: key.0, why })
+                }
+            }
+        }
+    }
+}
+
 impl ScriptSandbox {
     /// The spawn of `rustc` with `args` (`args_text` the same words) answered through
     /// `probes`: the child's exit code and its two outputs, or the script stopped by name.
@@ -188,26 +257,19 @@ impl ScriptSandbox {
         let env = child_env(&self.script.env, spawned);
         let env_refs: Vec<(&str, &str)> = env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
         // Mode 2: the child's standard output is piped to the script, which can read it.
-        let child = Child { host: &self.script.host, env: &env_refs, stdout_read: spawned.modes[0] == 2 };
-        let probe = match probe_check::probe(line, args_text, source, &child, alloc) {
-            Ok(probe) => probe,
-            Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: args.to_vec(), at: refused.at, why: refused.why }))),
-        };
-        let mut records = Records(&*probes.records);
-        match probe_check::answer(&probe, &*probes.checker, &mut records, alloc) {
-            Ok(exit) => Ok((exit.code, exit.stdout.to_vec(), exit.stderr.to_vec())),
-            Err(stop) => {
-                let (key, unknown) = match &stop {
-                    ProbeStop::Unknown { key, .. } => (*key, true),
-                    ProbeStop::Read { key, .. } | ProbeStop::Write { key, .. } | ProbeStop::Malformed { key, .. } => (*key, false),
-                };
-                let why = stop.to_string();
-                let refusal = if unknown {
-                    SpawnRefusal::ProbeUnknown { key: key.0, args: args.to_vec(), why }
-                } else {
-                    SpawnRefusal::ProbeRecords { key: key.0, args: args.to_vec(), why }
-                };
-                Err(self.refuse(Refusal::Spawn(refusal)))
+        match answer_probe(probes, args_text, source, &self.script.host, &env_refs, spawned.modes[0] == 2) {
+            Ok(reply) => Ok((reply.code, reply.stdout, reply.stderr)),
+            Err(ProbeRunError::NoFrame(why)) => {
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::Fact { program: "rustc".to_owned(), args: args.to_vec(), why })))
+            }
+            Err(ProbeRunError::Line { at, why }) => {
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeLine { args: args.to_vec(), at, why })))
+            }
+            Err(ProbeRunError::Unknown { key, why }) => {
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeUnknown { key, args: args.to_vec(), why })))
+            }
+            Err(ProbeRunError::Records { key, why }) => {
+                Err(self.refuse(Refusal::Spawn(SpawnRefusal::ProbeRecords { key, args: args.to_vec(), why })))
             }
         }
     }

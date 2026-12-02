@@ -395,6 +395,13 @@ impl DirStore {
         DirStore::within(cx, boot, store, "build-script/records")
     }
 
+    /// Content-addressed compiler probe answer records (`<store>/probes/`, Rule 21): each record
+    /// is written once, sealed, and keyed by the normalized `ProbeKey` covering probe source,
+    /// target, toolchain digest, edition, and checker identity.
+    pub fn probes(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>) -> DirStore {
+        DirStore::within(cx, boot, store, "probes")
+    }
+
     fn within(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>, at: &'static str) -> DirStore {
         let at = BPath::new(at).expect("a records folder's name is a relative path by construction");
         DirStore::on(OnDir { cx, boot, dir: store.subdir(&at) }, RecordPlant::None)

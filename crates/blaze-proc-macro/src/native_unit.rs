@@ -596,10 +596,18 @@ pub fn native_outputs<'a>(
     };
     let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;
     let parts = NativeKeyParts { compiler, target: setting.host, sysroot: sysroot_key.as_str(), host_tools: &tool_keys };
+    let answers = match &setting.probes {
+        Some(probes) => {
+            let mut h = blaze_ids::Hasher::new("blaze build-script answers with probes 1");
+            h.id(&Table { rows: &setting.table }.id()).id(&probes.id().0);
+            h.finish()
+        }
+        None => Table { rows: &setting.table }.id(),
+    };
     let inputs = KeyInputs {
         module: module_digest,
         env: &env,
-        answers: Table::EMPTY.id(),
+        answers,
         c_mode: CMode::Built,
         limits: RunLimits::STANDARD,
         runner: runner_key(Runner::Native { because }, &parts),
@@ -634,6 +642,7 @@ pub fn native_outputs<'a>(
             c_mode: setting.c_mode,
             pins: setting.spawn_setting.pins.as_ref(),
             table: &setting.table,
+            probes: setting.probes.as_ref(),
             limits: RunLimits::STANDARD,
             deadline: native.deadline,
             fuel: blaze_comptime::Fuel::SCRIPT,

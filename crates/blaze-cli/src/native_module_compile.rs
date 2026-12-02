@@ -2908,11 +2908,18 @@ fn run_dep_build_script(
     } else {
         deps_digest
     };
-    let (c_probes, spawn_setting) = match dep_probes.shared {
+    let (c_probes, rustc_probes, spawn_setting) = match dep_probes.shared {
         Some(shared) => {
             let cp = shared.c_probes(cx).map_err(|e| {
                 SelfCompileError::Failed(
                     bstd::mem::format_in!(&frame, "dep build-script C probes for {}: {e}", unit.name.as_str())
+                        .as_str()
+                        .into(),
+                )
+            })?;
+            let rp = shared.rustc_probes(cx, Some(producers)).map_err(|e| {
+                SelfCompileError::Failed(
+                    bstd::mem::format_in!(&frame, "dep build-script rustc probes for {}: {e}", unit.name.as_str())
                         .as_str()
                         .into(),
                 )
@@ -2924,16 +2931,16 @@ fn run_dep_build_script(
                         .into(),
                 )
             })?;
-            (cp, dep_script_spawn_setting(Some(sp)))
+            (cp, rp, dep_script_spawn_setting(Some(sp)))
         }
-        None => (None, SpawnSetting::off()),
+        None => (None, None, SpawnSetting::off()),
     };
     let setting = Setting {
         store,
         target: host,
         host,
         table: Arc::new(table),
-        probes: None,
+        probes: rustc_probes,
         c_probes: c_probes.map(|cp| cp.with_cx(cx)),
         c_mode: CMode::Deferred,
         mode: Mode::Check,
