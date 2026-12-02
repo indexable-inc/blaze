@@ -900,6 +900,7 @@ fn same_head(a: TyKind, b: TyKind) -> bool {
         }
         (TyKind::Record(s1, _, x), TyKind::Record(s2, _, y)) => s1 == s2 && x.len == y.len,
         (TyKind::Ref(_, _, m), TyKind::Ref(_, _, n)) | (TyKind::RawPtr(_, m), TyKind::RawPtr(_, n)) => m == n,
+        (TyKind::OutRef(..), TyKind::OutRef(..)) => true,
         (TyKind::Array(..), TyKind::Array(..)) | (TyKind::Slice(_), TyKind::Slice(_)) => true,
         (TyKind::Adt(d, x), TyKind::Adt(e, y))
         | (TyKind::FnDef(d, x), TyKind::FnDef(e, y))

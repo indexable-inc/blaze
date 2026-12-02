@@ -241,6 +241,9 @@ pub enum DiagCode {
     /// mutating two bit-packed `bool` fields packed into the same physical word column, or
     /// borrowing the same column mutably twice; `rules/soa_bounds.rs`).
     SoaSplitBorrowConflict,
+    /// Definite-initialization violation on an `&out T` or `&out [T]` parameter
+    /// (`rules/out_init.rs`): uninit read, uninit exit/branch, or uninit escape.
+    OutRefInit,
 }
 
 impl DiagCode {
@@ -335,7 +338,8 @@ impl DiagCode {
             | DiagCode::BecomeOutsideFn
             | DiagCode::BecomeSignature
             | DiagCode::BecomeAbi
-            | DiagCode::DivergentConvergentCall => "E0000",
+            | DiagCode::DivergentConvergentCall
+            | DiagCode::OutRefInit => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
         }

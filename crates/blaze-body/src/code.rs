@@ -255,6 +255,7 @@ pub mod ty_tag {
     pub const FOREIGN: u32 = 31;
     pub const RECORD: u32 = 32;
     pub const UNION: u32 = 33;
+    pub const OUT_REF: u32 = 34;
 }
 
 /// The statement tags. 0 is no form.
@@ -339,7 +340,7 @@ macro_rules! codes {
     };
 }
 
-codes!(BorrowKind { Shared = 0 "shared", Mut = 1 "mut", TwoPhase = 2 "2ph", Shallow = 3 "shallow" });
+codes!(BorrowKind { Shared = 0 "shared", Mut = 1 "mut", TwoPhase = 2 "2ph", Shallow = 3 "shallow", Out = 4 "out" });
 
 codes!(BinOp {
     Add = 0 "add",
@@ -1014,6 +1015,10 @@ pub fn encode_ty(n: PNode) -> TyWords {
                 _ => ty_tag::PTR,
             }
         }
+        PNode::OutRef(t) => {
+            w[0] = t.0;
+            ty_tag::OUT_REF
+        }
         PNode::Array(t, len) => {
             (w[0], w[1]) = (t.0, len.0);
             ty_tag::ARRAY
@@ -1114,6 +1119,7 @@ pub fn decode_ty(r: TyWords) -> Option<PNode> {
         ty_tag::RECORD => PNode::Record(RecordSchema(name_at(w, 0).0), list_at(w, 2)),
         ty_tag::UNION => PNode::Union(list_at(w, 0)),
         ty_tag::REF => PNode::Ref(mutbl_of(w[0])?, PTy(w[1])),
+        ty_tag::OUT_REF => PNode::OutRef(PTy(w[0])),
         ty_tag::PTR => PNode::Ptr(mutbl_of(w[0])?, PTy(w[1])),
         ty_tag::ARRAY => PNode::Array(PTy(w[0]), PTy(w[1])),
         ty_tag::SLICE => PNode::Slice(PTy(w[0])),
@@ -1147,7 +1153,7 @@ pub fn decode_ty(r: TyWords) -> Option<PNode> {
 /// entries): what verify and the builder check against the node's own handle.
 pub fn ty_children(n: PNode, mut ty: impl FnMut(PTy), mut list: impl FnMut(List)) {
     match n {
-        PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => ty(t),
+        PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => ty(t),
         PNode::Array(a, b) | PNode::Future(_, a, b) => {
             ty(a);
             ty(b);
@@ -1210,6 +1216,7 @@ pub fn map_ty_lists(n: PNode, mut f: impl FnMut(List) -> List) -> PNode {
         | PNode::Str
         | PNode::Never
         | PNode::Ref(..)
+        | PNode::OutRef(_)
         | PNode::Ptr(..)
         | PNode::Array(..)
         | PNode::Slice(_)

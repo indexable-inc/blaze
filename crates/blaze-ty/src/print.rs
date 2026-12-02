@@ -162,6 +162,9 @@ impl Printer<'_, '_> {
                 let mt = if m == Mutability::Mut { " mut " } else { " " };
                 self.seq(&[Text("&"), N(r.node()), Text(mt), N(e.node())]);
             }
+            TyKind::OutRef(r, e) => {
+                self.seq(&[Text("&"), N(r.node()), Text(" out "), N(e.node())]);
+            }
             TyKind::FnPtr(sig, h) => {
                 if let Some(effs) = h.declared_effects() {
                     self.push(Item::Effects(effs));

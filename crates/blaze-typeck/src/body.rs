@@ -153,6 +153,8 @@ pub enum Expr {
     OffsetOf { ty: PTy, fields: List },
     /// `&raw const place` / `&raw mut place`: `*const T` / `*mut T`, no reference made.
     RawRef { mutbl: Mutbl, operand: ExprId },
+    /// `&out place`: write-only definite-initialization output reference borrow.
+    OutRef { operand: ExprId },
     /// `const { stmts; tail }`: an inline constant, a block typed in this body's inference (as
     /// rustc types it with its typeck root) that sees no local of the body.
     ConstBlock { stmts: List, tail: Option<ExprId>, scope: ScopeId },
@@ -447,6 +449,13 @@ pub struct BodyView<'b> {
     /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (sorted
     /// ascending by `ExprId`) so `Soa`/`UnmanagedSoa` virtual mutable column accessors resolve.
     pub mut_method_bases: &'b [(ExprId, Name)],
+    /// `requires(...)` precondition boolean expressions checked in parameter scope and lowered to
+    /// `StmtKind::Assume` at function entry.
+    pub requires: &'b [ExprId],
+    /// `ensures(...)` postcondition boolean expressions checked in parameter + return scope.
+    pub ensures: &'b [ExprId],
+    /// Return-value binding pattern for `ensures` (`-> (r: T)` or synthetic `result`), if any.
+    pub ensures_ret: Option<PatId>,
 }
 
 /// A `for pat in col_root.indices() { .. }` loop descriptor preserved by `blaze-lower` so
@@ -728,6 +737,7 @@ impl<'b> BodyView<'b> {
             | Expr::Unary { operand: x, .. }
             | Expr::Ref { operand: x, .. }
             | Expr::RawRef { operand: x, .. }
+            | Expr::OutRef { operand: x }
             | Expr::Cast { operand: x, .. }
             | Expr::AsyncBlock { body: x, .. }
             | Expr::Closure { body: x, .. }

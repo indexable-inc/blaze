@@ -562,7 +562,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for _ in 0..MOST_PEELS {
             match self.view(t) {
                 TyView::FnPtr(_, h) => return Ok(h.safety == Safety::Unsafe),
-                TyView::Ref(_, inner) => t = inner,
+                TyView::Ref(_, inner) | TyView::OutRef(inner) => t = inner,
                 _ => return Ok(false),
             }
         }
@@ -641,7 +641,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn is_union(&mut self, mut t: Ty) -> Result<bool, Stop> {
         for _ in 0..MOST_PEELS {
             match self.view(t) {
-                TyView::Ref(_, inner) => t = inner,
+                TyView::Ref(_, inner) | TyView::OutRef(inner) => t = inner,
                 TyView::Adt(k, _) => return Ok(self.reads.adt(k)?.is_some_and(|a| a.kind == AdtKind::Union)),
                 _ => return Ok(false),
             }
@@ -789,6 +789,9 @@ mod tests {
                 loop_marks: &[],
                 for_indices_loops: &[],
                 mut_method_bases: &[],
+                requires: &[],
+                ensures: &[],
+                ensures_ret: None,
             }
         }
 

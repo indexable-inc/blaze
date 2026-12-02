@@ -328,6 +328,12 @@ fn array_or_slice_type<S: Sink>(p: &mut Parser<'_, S>) {
     m.complete(p, kind);
 }
 
+fn at_out_type<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at_contextual_kw(T![out])
+        && !matches!(p.nth(1), T![<] | T![:] | T![!] | LIFETIME_IDENT)
+        && TYPE_FIRST.contains(p.nth(1))
+}
+
 // test reference_type
 // type A = &();
 // type B = &'static ();
@@ -339,9 +345,14 @@ fn ref_type<S: Sink>(p: &mut Parser<'_, S>) {
     if p.at(LIFETIME_IDENT) {
         lifetime(p);
     }
-    if !p.eat(T![mut]) && uniq::at_type(p) {
-        // `&uniq T`, `&'a uniq T` (`#![blaze::uniq]`): the `mut` of `&mut T`, spelled `uniq`.
-        p.bump_remap(T![mut]);
+    if !p.eat(T![mut]) {
+        if uniq::at_type(p) {
+            // `&uniq T`, `&'a uniq T` (`#![blaze::uniq]`): the `mut` of `&mut T`, spelled `uniq`.
+            p.bump_remap(T![mut]);
+        } else if at_out_type(p) {
+            // `&out T`, `&'a out T`, `&out [T]`: write-only definite-init output reference.
+            p.bump_remap(T![out]);
+        }
     }
     type_no_bounds(p);
     m.complete(p, REF_TYPE);

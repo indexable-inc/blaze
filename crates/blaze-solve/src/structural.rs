@@ -238,7 +238,7 @@ fn step_auto_in<T: Tys, F: Facts>(
             reach.push(Reach::Pointee);
         }
         // A pattern type holds its base's bits (typeck.md "Pattern types").
-        TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) | TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Pat(e, _) => {
+        TyKind::RawPtr(e, _) | TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Pat(e, _) => {
             tys.push(e);
             reach.push(Reach::Pointee);
         }
@@ -427,7 +427,7 @@ fn step_wf_in<T: Tys, F: Facts>(
             }
         }
         // wf.rs: "ty::Ref(r, rty, _) => .. ClauseKind::TypeOutlives(OutlivesPredicate(rty, r))".
-        TyKind::Ref(r, e, _) => {
+        TyKind::Ref(r, e, _) | TyKind::OutRef(r, e) => {
             if !cx.tys.flags(e).has(Flags::HAS_BOUND) {
                 preds.push(Pred::TypeOutlives { ty: e, region: r });
             }

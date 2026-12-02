@@ -94,7 +94,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 list(args, out)
             }
             TyView::Dynamic(l) | TyView::ExTrait(_, l) | TyView::ExProj { args_term: l, .. } => list(l, out),
-            TyView::Ref(_, t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => {
+            TyView::Ref(_, t) | TyView::OutRef(t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => {
                 out.push(t)
             }
             TyView::Future(_, o, i) | TyView::Array(o, i) => {
@@ -310,6 +310,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TyView::Record(s, l) => PNode::Record(s, self.export_list(ex, x_res, l)?),
             TyView::Union(l) => PNode::Union(self.export_list(ex, x_res, l)?),
             TyView::Ref(m, c) => PNode::Ref(m, one(ex, c, self.ty)?),
+            TyView::OutRef(c) => PNode::OutRef(one(ex, c, self.ty)?),
             TyView::Ptr(m, c) => PNode::Ptr(m, one(ex, c, self.ty)?),
             TyView::Array(c, n) => PNode::Array(one(ex, c, self.ty)?, one(ex, n, self.ty)?),
             TyView::Slice(c) => PNode::Slice(one(ex, c, self.ty)?),
@@ -541,6 +542,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             PNode::Ref(m, c) => {
                 let mc = lookup(c)?;
                 if mc == c { cur } else { out.intern(PNode::Ref(m, mc))? }
+            }
+            PNode::OutRef(c) => {
+                let mc = lookup(c)?;
+                if mc == c { cur } else { out.intern(PNode::OutRef(mc))? }
             }
             PNode::Ptr(m, c) => {
                 let mc = lookup(c)?;
@@ -1319,7 +1324,7 @@ fn first_unknown(r: Recs<'_, '_>, alloc: Alloc<'_>) -> Result<Option<crate::erro
             | PNode::ConstParam(_)
             | PNode::ExAuto(_)
             | PNode::Foreign(_) => false,
-            PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::ConstValue { ty: c, .. } => one(c),
+            PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::ConstValue { ty: c, .. } => one(c),
             PNode::Closure { args, .. } | PNode::Coroutine { args, .. } => any(args)?,
             PNode::Array(a, b) | PNode::Future(_, a, b) => one(a) || one(b),
             PNode::Pat(c, l) => one(c) || any(l)?,

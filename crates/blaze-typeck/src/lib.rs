@@ -319,5 +319,7 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     // Item-grained query boundary: no `#[blaze::coarse_key]` parameter in `#[blaze::item_query]` fns.
     m.coarse_key_in_item_query()?;
     // No local borrow held across a `.do` suspension point (rules/do_expr.rs).
-    m.local_borrow_across_do()
+    m.local_borrow_across_do()?;
+    // Definite-initialization verification for `&out T` and `&out [T]` parameters (rules/out_init.rs).
+    m.check_out_refs()
 }

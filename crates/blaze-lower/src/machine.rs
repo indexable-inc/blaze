@@ -263,6 +263,12 @@ pub(crate) enum V {
     StmtList,
     /// `for<F in fields(T)>`: `id` the bound parameter's `NameIdx`, `node.a` the container's `TypeId`.
     ForFields,
+    /// Named return pattern `-> (r: T)` on a function in `Mode::Body`: `id` is `PatId`.
+    RetPat,
+    /// `requires(...)` expression list in `ids`: `id` is start, `node.a` is len.
+    SpecRequires,
+    /// `ensures(...)` expression list in `ids`: `id` is start, `node.a` is len.
+    SpecEnsures,
 }
 
 /// What a placed list holds.
@@ -477,12 +483,14 @@ fn is_type(kind: SyntaxKind) -> bool {
             | SLICE_TYPE
             | TUPLE_TYPE
             | PATTERN_TYPE
+            | RECORD_TYPE
+            | UNION_TYPE
             | UNSAFE_BINDER_TYPE
     )
 }
 
 fn is_binder(kind: SyntaxKind) -> bool {
-    matches!(kind, LET_STMT | MATCH_ARM | PARAM_LIST | FOR_EXPR | LET_EXPR)
+    matches!(kind, LET_STMT | MATCH_ARM | PARAM_LIST | FOR_EXPR | LET_EXPR | RET_TYPE)
 }
 
 fn bin_op(kind: SyntaxKind) -> Option<(BinOp, bool)> {
@@ -1029,6 +1037,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             return;
         }
         self.on_token(kind);
+        if kind == ENSURES_KW
+            && self.mode == Mode::Body
+            && self.frames.last().is_some_and(|f| f.kind == SPEC_CLAUSE)
+        {
+            self.bind_ensures_ret(range);
+        }
         self.vals.push(Val::of(V::Tok(kind), NONE, range));
     }
 
@@ -1235,7 +1249,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.scopes.push(id);
                 self.top_mut().flags |= F_SCOPE | F_LOCALS;
             }
-            MATCH_ARM | IF_EXPR | FOR_EXPR => self.top_mut().flags |= F_LOCALS,
+            MATCH_ARM | IF_EXPR | FOR_EXPR | SPEC_CLAUSE => self.top_mut().flags |= F_LOCALS,
             LOOP_EXPR | WHILE_EXPR => {
                 self.push_entry(Jk::Loop, 0);
                 self.top_mut().flags |= F_LOOP | F_LOCALS;
@@ -1300,18 +1314,28 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let parent_is_root = depth == self.root_depth.wrapping_add(1);
         match self.mode {
             Mode::Signature => {
-                parent_is_root && (kind == BLOCK_EXPR || p.flags & F_EQ != 0 && matches!(p.kind, CONST | STATIC))
+                parent_is_root
+                    && (matches!(kind, BLOCK_EXPR | SPEC_CLAUSE)
+                        || p.flags & F_EQ != 0 && matches!(p.kind, CONST | STATIC))
                     // A `where const { .. }` condition is an anonymous constant, lowered on its own.
                     || p.kind == WHERE_PRED && kind == BLOCK_EXPR
             }
             Mode::Body => {
                 if parent_is_root {
-                    // An async fn's body is checked against its written return type: kept.
-                    if kind == RET_TYPE && p.kind == FN && p.flags & F_ASYNC != 0 {
+                    // Keep `RET_TYPE` on `FN` so `-> (r: T)` named returns and `async fn` return types
+                    // are visible; for non-async fns its inner type node is skipped below.
+                    if kind == RET_TYPE && p.kind == FN {
                         return false;
                     }
                     return matches!(kind, GENERIC_PARAM_LIST | WHERE_CLAUSE | RET_TYPE | VISIBILITY | ABI)
                         || matches!(p.kind, CONST | STATIC) && is_type(kind);
+                }
+                if p.kind == RET_TYPE
+                    && is_type(kind)
+                    && depth == self.root_depth.wrapping_add(2)
+                    && self.frames.get(self.root_depth).is_some_and(|r| r.kind == FN && r.flags & F_ASYNC == 0)
+                {
+                    return true;
                 }
                 depth == self.root_depth.wrapping_add(3)
                     && matches!(p.kind, PARAM | SELF_PARAM)
@@ -1674,9 +1698,33 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             RET_TYPE => {
                 let t = self.first(f, V::Type);
+                let p = self.first(f, V::Pat);
                 self.done(f);
                 if let Some(t) = t {
                     self.push(V::Ret, t.id, r);
+                }
+                if self.mode == Mode::Body
+                    && let Some(p) = p
+                {
+                    self.push(V::RetPat, p.id, p.range);
+                }
+            }
+            SPEC_CLAUSE => {
+                let is_requires = self.has_tok(f, REQUIRES_KW);
+                let is_ensures = self.has_tok(f, ENSURES_KW);
+                let exprs = if self.mode == Mode::Body && (is_requires || is_ensures) {
+                    Some(self.put_ids(f, V::Expr))
+                } else {
+                    None
+                };
+                self.done(f);
+                if let Some(l) = exprs
+                    && l.len > 0
+                {
+                    let mut node = Node::of(0);
+                    node.a = l.len;
+                    let kind = if is_requires { V::SpecRequires } else { V::SpecEnsures };
+                    self.vals.push(Val { v: kind, id: l.start, node, range: r });
                 }
             }
             TYPE_ARG => {
@@ -1706,10 +1754,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             REF_TYPE => {
                 let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
+                let is_out = self.has_tok(f, OUT_KW);
                 let mutbl = if self.has_tok(f, MUT_KW) || self.has_tok(f, UNIQ_KW) { Mutbl::Mut } else { Mutbl::Not };
                 let inner = self.first(f, V::Type);
                 self.done(f);
-                self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner });
+                if is_out {
+                    self.type_of(inner, r, |inner| TypeRef::OutRef { lifetime, inner });
+                } else {
+                    self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner });
+                }
             }
             PTR_TYPE => {
                 let mutbl = if self.has_tok(f, MUT_KW) { Mutbl::Mut } else { Mutbl::Not };
@@ -2339,10 +2392,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             REF_EXPR => {
                 let raw = self.has_tok(f, RAW_KW);
+                let is_out = self.has_tok(f, OUT_KW);
                 let mutbl = if self.has_tok(f, MUT_KW) || self.has_tok(f, UNIQ_KW) { Mutbl::Mut } else { Mutbl::Not };
                 let e = self.first(f, V::Expr);
                 self.done(f);
-                e.map_or(Expr::Missing, |e| Expr::Ref { mutbl, raw, operand: ExprId(e.id) })
+                e.map_or(Expr::Missing, |e| {
+                    if is_out && !raw {
+                        Expr::OutRef { operand: ExprId(e.id) }
+                    } else {
+                        Expr::Ref { mutbl, raw, operand: ExprId(e.id) }
+                    }
+                })
             }
             BIN_EXPR => self.binary(f, r),
             CAST_EXPR => {
@@ -3859,6 +3919,42 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
     }
 
+    /// Binds the return-value name (`r` from `-> (r: T)` or synthetic `result`) inside an
+    /// `ensures` [`SPEC_CLAUSE`]'s temporary local scope.
+    fn bind_ensures_ret(&mut self, range: Range) {
+        let Some(fn_idx) = self.frames.iter().rposition(|f| f.kind == FN) else { return };
+        if fn_idx != self.root_depth {
+            return;
+        }
+        let fn_base = self.frames[fn_idx].base as usize;
+        let existing_ret_pat = self.vals[fn_base..].iter().find_map(|v| (v.v == V::RetPat).then_some(v.id));
+        let (pat_id, name_hash) = if let Some(pid) = existing_ret_pat {
+            self.frames[fn_idx].aux = pid;
+            let key = match Pat::decode(self.out.pats[pid as usize]) {
+                Ok(Pat::Bind { name, .. }) => self.local_key(name),
+                _ => Name::of("result").0,
+            };
+            (pid, key)
+        } else if self.frames[fn_idx].aux != NONE {
+            (self.frames[fn_idx].aux, Name::of("result").0)
+        } else {
+            let name = self.synth_name("result", range);
+            let pat = self.put_pat(
+                Pat::Bind {
+                    ann: BindAnn { by_ref: None, mutable: false },
+                    name,
+                    sub: None,
+                    shadows: None,
+                    ty: None,
+                },
+                Range::new(range.start, range.start),
+            );
+            self.frames[fn_idx].aux = pat.0;
+            (pat.0, Name::of("result").0)
+        };
+        self.push_local(name_hash, pat_id);
+    }
+
     fn body_root(&mut self, f: &Frame, r: Range) {
         self.out.head[head::SYNTAX] = f.kind as u32;
         match f.kind {
@@ -3866,11 +3962,42 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let params = self.list_of(f, L::Params).map(|l| l.0);
                 let body = self.first(f, V::Expr);
                 let ret = self.first(f, V::Ret).map_or(NONE, |v| v.id);
+                let ret_pat = self.first(f, V::RetPat).map_or(NONE, |v| v.id);
+                let mut req_ids: AVec<'_, u32> = Vec::new_in(self.vals.allocator().clone());
+                let mut ens_ids: AVec<'_, u32> = Vec::new_in(self.vals.allocator().clone());
+                for i in f.base as usize..self.vals.len() {
+                    let v = self.vals[i];
+                    if v.v == V::SpecRequires {
+                        let start = v.id as usize;
+                        let end = start + v.node.a as usize;
+                        if let Some(sl) = self.out.ids.get(start..end) {
+                            req_ids.extend_from_slice(sl);
+                        }
+                    } else if v.v == V::SpecEnsures {
+                        let start = v.id as usize;
+                        let end = start + v.node.a as usize;
+                        if let Some(sl) = self.out.ids.get(start..end) {
+                            ens_ids.extend_from_slice(sl);
+                        }
+                    }
+                }
                 self.done(f);
                 if f.flags & F_ASYNC != 0 {
                     self.out.head[head::FLAGS] = sig::ASYNC;
                     self.out.head[head::TY] = ret;
                 }
+                if !req_ids.is_empty() {
+                    let l = self.put_ids_of(&req_ids);
+                    self.out.head[head::REQUIRES] = l.start;
+                    self.out.head[head::REQUIRES + 1] = l.len;
+                }
+                if !ens_ids.is_empty() {
+                    let l = self.put_ids_of(&ens_ids);
+                    self.out.head[head::ENSURES] = l.start;
+                    self.out.head[head::ENSURES + 1] = l.len;
+                }
+                let ensures_ret = if f.aux != NONE { f.aux } else { ret_pat };
+                self.out.head[head::ENSURES_RET] = ensures_ret;
                 let Some(body) = body else { return };
                 let params = params.unwrap_or(List { start: 0, len: 0 });
                 let mut pats: AVec<'_, u32> = Vec::new_in(self.vals.allocator().clone());

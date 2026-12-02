@@ -66,6 +66,7 @@ const T_RECORD: u32 = 35;
 const T_UNION: u32 = 36;
 const T_RE_BOUND: u32 = 37;
 const T_RE_PLACEHOLDER: u32 = 38;
+const T_OUT_REF: u32 = 39;
 
 // Predicate tags.
 const P_TRAIT: u32 = 64;
@@ -337,6 +338,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
             out.push(header(T_REF, 2));
             out.push(mutbl_word(m));
         }
+        TyKind::OutRef(..) => out.push(header(T_OUT_REF, 2)),
         TyKind::RawPtr(_, m) => {
             out.push(header(T_PTR, 1));
             out.push(mutbl_word(m));
@@ -568,6 +570,10 @@ impl<'a> Decode<'a> {
                     i += 1;
                     self.pop_kids(2, at)?;
                     TyKind::Ref(self.kids[0], self.kids[1], word_mutbl(w[at + 1]))
+                }
+                T_OUT_REF => {
+                    self.pop_kids(2, at)?;
+                    TyKind::OutRef(self.kids[0], self.kids[1])
                 }
                 T_PTR => {
                     need(1)?;

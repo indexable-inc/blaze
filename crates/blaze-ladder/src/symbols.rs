@@ -398,6 +398,7 @@ fn head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), SymbolError> {
         }
         PNode::Union(_) => out.push(26),
         PNode::Ref(m, _) => out.extend_from_slice(&[8, m as u8]),
+        PNode::OutRef(_) => out.push(27),
         PNode::Ptr(m, _) => out.extend_from_slice(&[9, m as u8]),
         PNode::Array(..) => out.push(10),
         PNode::Slice(_) => out.push(11),
@@ -602,6 +603,10 @@ fn intern_node(o: Open, kids: &[PTy], ground: &mut PortableTys<'_>) -> Result<PT
         8 => {
             exactly(1)?;
             PNode::Ref(mutbl()?, kids[0])
+        }
+        27 => {
+            exactly(1)?;
+            PNode::OutRef(kids[0])
         }
         9 => {
             exactly(1)?;

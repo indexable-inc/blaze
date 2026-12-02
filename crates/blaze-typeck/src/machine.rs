@@ -2208,7 +2208,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 push(interior, work);
                 push(output, work);
             }
-            TyView::Ref(_, t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => push(t, work),
+            TyView::Ref(_, t) | TyView::OutRef(t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => push(t, work),
             TyView::Future(_, output, interior) | TyView::Array(output, interior) => {
                 push(interior, work);
                 push(output, work);
@@ -2706,6 +2706,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             PNode::Union(l) => TyView::Union(self.lowered_list(memo, types, l)?),
             PNode::Ref(m, t) => TyView::Ref(m, Self::lowered(memo, t)?),
+            PNode::OutRef(t) => TyView::OutRef(Self::lowered(memo, t)?),
             PNode::Ptr(m, t) => TyView::Ptr(m, Self::lowered(memo, t)?),
             // A hole for a length (`[u8; _]`) is a const variable, not the type variable the
             // shared `Infer` node lowered to.
@@ -3213,6 +3214,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             TyView::Record(s, l) => Shape::Record(s.0, self.ty.list_len(l)),
             TyView::Union(l) => Shape::Union(self.ty.list_len(l)),
             TyView::Ref(m, _) => Shape::Ref(m),
+            TyView::OutRef(_) => Shape::OutRef,
             TyView::Ptr(m, _) => Shape::Ptr(m),
             TyView::Array(..) => Shape::Array,
             TyView::Slice(_) => Shape::Slice,
@@ -3253,7 +3255,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         steps.push(Step { ty: cur, overloaded: false });
         for _ in 0..RECURSION_LIMIT {
             let (next, overloaded) = match self.view(cur) {
-                TyView::Ref(_, t) => (t, false),
+                TyView::Ref(_, t) | TyView::OutRef(t) => (t, false),
                 TyView::Ptr(_, t) if raw_ptrs => (t, false),
                 // An object or rigid associated type projection can itself implement Deref, e.g.
                 // `impl Deref for dyn Inspector` or `type Guard<'a, T>: DerefMut<Target = T>`.

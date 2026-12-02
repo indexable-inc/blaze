@@ -156,6 +156,7 @@ impl TestTys {
             TyKind::Record(s, d, l) => TyKind::Record(s, d, list(self, l)?),
             TyKind::Union(l) => TyKind::Union(list(self, l)?),
             TyKind::Ref(r, x, m) => TyKind::Ref(sub(self, r)?, sub(self, x)?, m),
+            TyKind::OutRef(r, x) => TyKind::OutRef(sub(self, r)?, sub(self, x)?),
             TyKind::RawPtr(x, m) => TyKind::RawPtr(sub(self, x)?, m),
             TyKind::Array(x, n) => TyKind::Array(sub(self, x)?, sub(self, n)?),
             TyKind::Slice(x) => TyKind::Slice(sub(self, x)?),

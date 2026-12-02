@@ -56,7 +56,7 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
             if let Value::Borrow { kind, place, .. } = value {
                 f(match kind {
                     BorrowKind::Shared | BorrowKind::TwoPhase => access(place, false, true),
-                    BorrowKind::Mut => access(place, true, true),
+                    BorrowKind::Mut | BorrowKind::Out => access(place, true, true),
                     BorrowKind::Shallow => access(place, false, false),
                 });
             }
@@ -131,7 +131,11 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
         return false;
     }
     let row = flow.loan(l);
-    if !a.write && !(row.kind == BorrowKind::Mut || row.kind == BorrowKind::TwoPhase && activated) {
+    if !a.write
+        && !(row.kind == BorrowKind::Mut
+            || row.kind == BorrowKind::Out
+            || row.kind == BorrowKind::TwoPhase && activated)
+    {
         return false;
     }
     // Prefix checks when the access is a strict prefix of the borrowed place (`a.place` above

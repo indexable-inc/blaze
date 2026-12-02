@@ -1981,6 +1981,9 @@ bb1:
             loop_marks: &[],
             for_indices_loops: &[],
             mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
         }
     }
 

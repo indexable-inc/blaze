@@ -256,7 +256,7 @@ fn intern_from_view(
         if !expanded {
             stack.push((cur, true));
             match node {
-                PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
                     stack.push((t, false));
                 }
                 PNode::Array(e, len) => {
@@ -307,6 +307,10 @@ fn intern_from_view(
             PNode::Ref(m, t) => {
                 let g = lookup(t, done.as_slice())?;
                 ground.intern(PNode::Ref(m, g)).map_err(|_| BuildError::UnsupportedSig { what: "ground table full" })?
+            }
+            PNode::OutRef(t) => {
+                let g = lookup(t, done.as_slice())?;
+                ground.intern(PNode::OutRef(g)).map_err(|_| BuildError::UnsupportedSig { what: "ground table full" })?
             }
             PNode::Ptr(m, t) => {
                 let g = lookup(t, done.as_slice())?;

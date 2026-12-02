@@ -416,6 +416,8 @@ pub enum TyKind {
     Union(List),
     /// Region, pointee.
     Ref(Ty, Ty, Mutbl),
+    /// Region, pointee (`&'r out T` / `&'r out [T]`).
+    OutRef(Ty, Ty),
     RawPtr(Ty, Mutbl),
     /// Element, length (a const).
     Array(Ty, Ty),
@@ -773,6 +775,7 @@ pub enum Shape {
     Record(u64, u32),
     Union(u32),
     Ref(Mutbl),
+    OutRef,
     Ptr(Mutbl),
     Array,
     Slice,
@@ -807,6 +810,7 @@ pub fn shape_of_kind(k: TyKind) -> Option<Shape> {
         TyKind::Record(s, _, l) => Shape::Record(s, l.len),
         TyKind::Union(l) => Shape::Union(l.len),
         TyKind::Ref(_, _, m) => Shape::Ref(m),
+        TyKind::OutRef(_, _) => Shape::OutRef,
         TyKind::RawPtr(_, m) => Shape::Ptr(m),
         TyKind::Array(..) => Shape::Array,
         TyKind::Slice(_) => Shape::Slice,
@@ -882,7 +886,7 @@ pub fn children(k: TyKind) -> Children {
         | TyKind::Coroutine(_, l)
         | TyKind::Alias(_, _, _, l)
         | TyKind::ExTrait(_, l) => Children::List(l),
-        TyKind::Ref(r, t, _) => Children::Two(r, t),
+        TyKind::Ref(r, t, _) | TyKind::OutRef(r, t) => Children::Two(r, t),
         TyKind::Array(t, n) => Children::Two(t, n),
         TyKind::RawPtr(t, _) | TyKind::Slice(t) => Children::One(t),
         TyKind::Dynamic(l, r) => Children::ListThen(l, r),

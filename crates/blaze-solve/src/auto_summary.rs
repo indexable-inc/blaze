@@ -206,7 +206,7 @@ fn walk_field<T: Tys, F: Facts>(
                     return Ok(false);
                 }
             }
-            TyKind::Ref(_, e, _) | TyKind::RawPtr(e, _) | TyKind::Array(e, _) | TyKind::Slice(e) => {
+            TyKind::Ref(_, e, _) | TyKind::OutRef(_, e) | TyKind::RawPtr(e, _) | TyKind::Array(e, _) | TyKind::Slice(e) => {
                 if crate::structural::possible_impl(cx, trait_, shape, None)? {
                     return Ok(false);
                 }

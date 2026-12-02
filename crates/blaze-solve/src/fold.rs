@@ -273,6 +273,7 @@ pub fn rebuild<T: Tys>(tys: &mut T, k: TyKind, kids: &[Ty]) -> Result<Ty, SolveE
         TyKind::Alias(r, a, d, _) => TyKind::Alias(r, a, d, tys.mk_list(kids)?),
         TyKind::ExTrait(d, _) => TyKind::ExTrait(d, tys.mk_list(kids)?),
         TyKind::Ref(_, _, m) => TyKind::Ref(kids[0], kids[1], m),
+        TyKind::OutRef(..) => TyKind::OutRef(kids[0], kids[1]),
         TyKind::Array(..) => TyKind::Array(kids[0], kids[1]),
         TyKind::RawPtr(_, m) => TyKind::RawPtr(kids[0], m),
         TyKind::Slice(_) => TyKind::Slice(kids[0]),

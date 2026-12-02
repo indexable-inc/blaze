@@ -42,7 +42,7 @@ mod tests;
 use core::alloc::Allocator;
 use core::cell::Cell;
 
-use blaze_body::{Block, BlockKind, Body, BodyBuilder, BuildError, FmtTemplateRow, Local, LocalDecl, LocalKind, Loan, NONE, Place, Span, StmtKind};
+use blaze_body::{Block, BlockKind, Body, BodyBuilder, BuildError, FmtTemplateRow, Local, LocalDecl, LocalKind, Loan, NONE, Place, Proj, Span, StmtKind};
 use blaze_flow_lower::{
     AdtCopyArgs, ClosureCopy, ClosureDrop, CopyWalk, CopyWalkError, DropWalk, DropWalkError, Facts, index_rows,
     pty_is_copy, pty_needs_drop,
@@ -469,7 +469,22 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         // ones after it, and its pattern's bindings are dropped before it.
         for &(p, local, place, ty) in args.iter() {
             let drops = self.needs_drop(ty, At::Pat(p))?;
-            self.sched.push(Entry { local, place, drops, storage: false, cleanup: None });
+            self.sched.push(Entry { local, place, drops, unwind_only: false, storage: false, cleanup: None });
+            if let PNode::OutRef(inner) = self.node(ty, At::Pat(p))?
+                && self.needs_drop(inner, At::Pat(p))?
+            {
+                // On normal return, ownership of the initialized `*dst` transfers to the caller.
+                // On unwind after initialization, `*dst` must be dropped to avoid leaking.
+                let deref_place = self.b.project(place, Proj::Deref);
+                self.sched.push(Entry {
+                    local,
+                    place: deref_place,
+                    drops: true,
+                    unwind_only: true,
+                    storage: false,
+                    cleanup: None,
+                });
+            }
             if self.simple_bind(p)? {
                 self.bind(p, place);
                 continue;
@@ -478,6 +493,45 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             self.bind_irrefutable(p, place, ty, &mut out)?;
             self.schedule(&out);
         }
+        self.emit_requires()?;
+        Ok(())
+    }
+
+    /// Lowers `requires(...)` preconditions at function entry as `StmtKind::Assume` facts so the
+    /// LIR optimizer (`bce` / `bce_hoist`) can eliminate dominated bounds checks.
+    pub(crate) fn emit_requires(&mut self) -> Result<(), LowerError> {
+        if self.body.requires.is_empty() {
+            return Ok(());
+        }
+        let m = self.open();
+        let mut last_span = self.span(self.body.root);
+        for &req in self.body.requires {
+            let span = self.span(req);
+            last_span = span;
+            let cond = self.operand(req)?;
+            self.b.push(StmtKind::Assume(cond), span);
+        }
+        self.emit_exit(m, last_span)?;
+        self.pop_scope();
+        Ok(())
+    }
+
+    /// Lowers `ensures(...)` postconditions just before a normal return, binding `ensures_ret`
+    /// (`-> (r: T)` or synthetic `result`) to the return place `_0`.
+    pub(crate) fn emit_ensures(&mut self, span: Span) -> Result<(), LowerError> {
+        if self.body.ensures.is_empty() {
+            return Ok(());
+        }
+        if let Some(ret_pat) = self.body.ensures_ret {
+            self.bind(ret_pat, self.ret);
+        }
+        let m = self.open();
+        for &ens in self.body.ensures {
+            let cond = self.operand(ens)?;
+            self.b.push(StmtKind::Assume(cond), self.span(ens));
+        }
+        self.emit_exit(m, span)?;
+        self.pop_scope();
         Ok(())
     }
 
@@ -495,6 +549,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         let ret = self.ret;
         self.lower_into(ret, root)?;
         let span = self.span(root);
+        self.emit_ensures(span)?;
         self.emit_exit(0, span)?;
         self.b.terminate(StmtKind::Return, span);
         self.fill_cleanups(span);

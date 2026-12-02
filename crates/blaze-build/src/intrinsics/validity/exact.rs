@@ -100,7 +100,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                 }
                 continue;
             }
-            node @ (PNode::Ref(_, pointee) | PNode::Ptr(_, pointee)) => {
+            node @ (PNode::Ref(_, pointee) | PNode::OutRef(pointee) | PNode::Ptr(_, pointee)) => {
                 if !scalars_hold(check, &l) {
                     return Ok(false);
                 }
@@ -109,7 +109,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                 if p.tail == Tail::Dyn {
                     return Ok(false);
                 }
-                if check == Check::Ones && matches!(node, PNode::Ref(..)) {
+                if check == Check::Ones && matches!(node, PNode::Ref(..) | PNode::OutRef(_)) {
                     let empty = match p.tail {
                         Tail::Sized => p.size == 0,
                         Tail::Slice { stride } => p.size == 0 && stride == 0,
@@ -251,6 +251,7 @@ fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut L
             | PNode::Str
             | PNode::Never
             | PNode::Ref(..)
+            | PNode::OutRef(_)
             | PNode::Ptr(..)
             | PNode::Slice(_)
             | PNode::FnDef(..)

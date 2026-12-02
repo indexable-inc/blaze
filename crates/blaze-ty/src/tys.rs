@@ -318,6 +318,8 @@ pub enum TyKind {
     Pat(Ty, List),
     RawPtr(Ty, Mutability),
     Ref(Region, Ty, Mutability),
+    /// `&'r out T` or `&'r out [T]`: write-only definite-initialization output reference.
+    OutRef(Region, Ty),
     FnDef(Def, List),
     /// The signature (inputs, then the output) under the binder, and the header.
     FnPtr(List, FnHeader),
@@ -902,6 +904,7 @@ impl<'a> Tys<'a> {
             ty::PTR_MUT => TyKind::RawPtr(na.ty(), Mutability::Mut),
             ty::REF => TyKind::Ref(nb.region(), na.ty(), Mutability::Not),
             ty::REF_MUT => TyKind::Ref(nb.region(), na.ty(), Mutability::Mut),
+            ty::OUT_REF => TyKind::OutRef(nb.region(), na.ty()),
             ty::FN_DEF => TyKind::FnDef(Def(a), nb.list()),
             ty::FN_PTR => TyKind::FnPtr(na.list(), FnHeader(b)),
             ty::DYNAMIC => TyKind::Dynamic(na.list(), nb.region()),
@@ -1038,6 +1041,11 @@ impl<'a> Tys<'a> {
             Mutability::Mut => ty::REF_MUT,
         };
         self.intern_ty(k, pointee.node().bits(), r.node().bits())
+    }
+
+    /// `&'r out pointee`: write-only definite-initialization output reference.
+    pub fn out_ref(&mut self, r: Region, pointee: Ty) -> Ty {
+        self.intern_ty(ty::OUT_REF, pointee.node().bits(), r.node().bits())
     }
 
     pub fn fn_def(&mut self, def: Def, args: List) -> Ty {

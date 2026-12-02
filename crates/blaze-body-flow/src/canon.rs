@@ -357,6 +357,7 @@ impl<A: Allocator> Printer<'_, A> {
                             BorrowKind::Mut => "&mut ",
                             BorrowKind::TwoPhase => "&2ph ",
                             BorrowKind::Shallow => "&shallow ",
+                            BorrowKind::Out => "&out ",
                         })?;
                         self.place(place, out)?;
                         out.write_str(" [")?;

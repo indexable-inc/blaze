@@ -171,7 +171,7 @@ pub fn read_back<A: Allocator + Clone>(
         let off = i32::try_from(p.off).map_err(|_| refused("a part past 2 GiB from its pointer"))?;
         let node = cx.ground.view().node(p.ty).map_err(|_| refused("a type past the ground table"))?;
         match node {
-            PNode::Ref(_, inner) => {
+            PNode::Ref(_, inner) | PNode::OutRef(inner) => {
                 let addr = b.load(Ty::PTR, Flags::NONE, p.ptr, off, MemAttrs::aligned(3));
                 let host = host_read(p.host, 8);
                 let inner_node = cx.ground.view().node(inner).map_err(|_| refused("a type past the ground table"))?;

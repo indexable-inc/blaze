@@ -670,11 +670,11 @@ impl Layout {
             return Ok(Pass::Ignore);
         }
         let base = ground.node(self.call_ty).map_err(|_| Refusal::Malformed("a call ABI type past the ground table"))?;
-        if let (PNode::Ptr(..) | PNode::Ref(..), Some((_, metadata))) = (base, self.pair) {
+        if let (PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_), Some((_, metadata))) = (base, self.pair) {
             return Ok(Pass::Wide { metadata: crate::intrinsics::lir(metadata.prim).0 });
         }
         match base {
-            PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Bool | PNode::Char
+            PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_) | PNode::FnPtr(..) | PNode::Bool | PNode::Char
             | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => {
                 let s = self.scalar.ok_or(Refusal::Malformed("a scalar ABI field without a scalar layout"))?;
                 let (ty, signed) = crate::intrinsics::lir(s.prim);
@@ -1736,8 +1736,8 @@ impl<A: Allocator + Clone> Layouts<A> {
                     (None, None) => return Err(Refusal::Unsupported("a pattern type over a base that is not a scalar")),
                 }
             }
-            PNode::Ref(_, p) | PNode::Ptr(_, p) => {
-                let is_ref = matches!(node, PNode::Ref(..));
+            PNode::Ref(_, p) | PNode::OutRef(p) | PNode::Ptr(_, p) => {
+                let is_ref = matches!(node, PNode::Ref(..) | PNode::OutRef(_));
                 let addr = Scalar { prim: Prim::Ptr, valid: if is_ref { nonnull.unwrap_or(WrappingRange::full(ptr_bits)) } else { WrappingRange::full(ptr_bits) } };
                 if let Some(tail) = self.pointee_tail(p, cx)? {
                     // The metadata: a length, or a trait object's vtable address (codegen.md,

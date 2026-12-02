@@ -82,6 +82,7 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
         TyKind::Record(s, _, l) => (35, s, u64::from(l.len)),
         TyKind::Union(l) => (36, u64::from(l.len), 0),
         TyKind::Ref(_, _, m) => (9, m as u64, 0),
+        TyKind::OutRef(..) => (39, 0, 0),
         TyKind::RawPtr(_, m) => (10, m as u64, 0),
         TyKind::Array(..) => (11, 0, 0),
         TyKind::Slice(_) => (12, 0, 0),

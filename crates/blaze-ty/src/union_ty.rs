@@ -148,7 +148,7 @@ impl NicheKind {
 pub fn niche_for_ty(tys: &Tys<'_>, ty: Ty) -> NicheKind {
     match tys.ty_kind(ty) {
         TyKind::Bool => NicheKind::Bool,
-        TyKind::Ref(..) | TyKind::FnPtr(..) => NicheKind::NonZero,
+        TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::FnPtr(..) => NicheKind::NonZero,
         _ => NicheKind::None,
     }
 }

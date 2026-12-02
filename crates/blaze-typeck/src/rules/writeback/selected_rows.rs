@@ -1619,7 +1619,7 @@ fn portable_unsize_dyn_pair(tys: PTys<'_>, from: PTy, to: PTy, alloc: Alloc<'_>)
                     }
                 }
             }
-            (PNode::Ref(_, px) | PNode::Ptr(_, px), PNode::Ref(_, py) | PNode::Ptr(_, py)) => {
+            (PNode::Ref(_, px) | PNode::OutRef(px) | PNode::Ptr(_, px), PNode::Ref(_, py) | PNode::OutRef(py) | PNode::Ptr(_, py)) => {
                 work.push((px, py));
             }
             _ => {}
@@ -1767,6 +1767,7 @@ fn head(node: PNode) -> Option<PNode> {
         PNode::Record(s, _) => PNode::Record(s, l),
         PNode::Union(_) => PNode::Union(l),
         PNode::Ref(m, _) => PNode::Ref(m, p),
+        PNode::OutRef(_) => PNode::OutRef(p),
         PNode::Ptr(m, _) => PNode::Ptr(m, p),
         PNode::Array(..) => PNode::Array(p, p),
         PNode::Slice(_) => PNode::Slice(p),
@@ -1854,6 +1855,7 @@ fn rebuild_in(out: &mut PortableTys<'_>, node: PNode, record_defaults_tag: u64, 
         PNode::Record(s, _) => PNode::Record(s, out.intern_list(kids)?),
         PNode::Union(_) => PNode::Union(out.intern_list(kids)?),
         PNode::Ref(m, _) => PNode::Ref(m, kids[0]),
+        PNode::OutRef(_) => PNode::OutRef(kids[0]),
         PNode::Ptr(m, _) => PNode::Ptr(m, kids[0]),
         PNode::Array(..) => PNode::Array(kids[0], kids[1]),
         PNode::Slice(_) => PNode::Slice(kids[0]),

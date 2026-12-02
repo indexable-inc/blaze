@@ -151,7 +151,7 @@ pub fn region_arity<F: Arity + ?Sized>(t: PTy, node: PNode, facts: &F) -> Result
         Count::NotKnown => Err(NotKnown { node: t, what }),
     };
     match node {
-        PNode::Ref(..) | PNode::Dynamic(_) => Ok(1),
+        PNode::Ref(..) | PNode::OutRef(_) | PNode::Dynamic(_) => Ok(1),
         PNode::Adt(k, _) => known(facts.adt_lifetimes(k), Unknown::AdtLifetimes(k)),
         PNode::Opaque(k, _) => known(facts.opaque_captures(k), Unknown::OpaqueCaptures(k)),
         PNode::Alias { trait_, name, .. } => known(facts.alias_lifetimes(trait_, name), Unknown::AliasLifetimes { trait_, name }),

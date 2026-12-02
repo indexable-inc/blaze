@@ -2794,3 +2794,72 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         );
     }
 }
+
+#[test]
+fn out_ref_caller_and_callee_definite_init_moves() {
+    let a = crate::test_alloc();
+
+    // 1. Caller: `let x: T; let r = &out x; init(r); use(x);` — ZERO `UseOfMoved` findings!
+    {
+        let mut b = FlowBuilder::new_in(4, 0, a);
+        let bb0 = b.block();
+        let o = b.origin(false);
+        b.start(bb0);
+        b.stmt(StmtKind::StorageLive(Local(1)), S); // x (uninit)
+        b.stmt(StmtKind::StorageLive(Local(2)), S); // r: &out T
+        b.borrow(Place(2), BorrowKind::Out, Place(1), o, S);
+        b.call(&[Operand::Move(Place(2))], Place(3), S); // init(r) -> x is now definitely initialized!
+        b.stmt(StmtKind::StorageDead(Local(2)), S);
+        b.assign(Place(0), Operand::Move(Place(1)), S); // use(x) succeeds!
+        b.stmt(StmtKind::StorageDead(Local(1)), S);
+        b.ret(S);
+        let flow = b.finish().expect("valid caller flow");
+        let findings = crate::moves::check_moves(&flow, a).expect("move check");
+        assert!(findings.is_empty(), "caller `&out x` init must have zero move findings, got: {findings:?}");
+    }
+
+    // 2. Callee: `fn init(dst: &out T)` — reading `*dst` before write fails; first-write Drop is
+    //    `DropKind::Nothing` (no garbage drop!), second-write Drop is `DropKind::Static`!
+    {
+        let mut b = FlowBuilder::new_in(3, 1, a);
+        b.mark_out_param(Local(1));
+        let star_dst = b.project(Place(1), Proj::Deref);
+        let bb0 = b.block();
+        b.start(bb0);
+        let first_drop = b.stmt(StmtKind::Drop(star_dst), S); // before first write: uninit!
+        b.assign(star_dst, Operand::Const, S); // *dst = v1
+        let second_drop = b.stmt(StmtKind::Drop(star_dst), S); // before overwrite: init!
+        b.assign(star_dst, Operand::Const, S); // *dst = v2
+        b.assign(Place(0), Operand::Const, S);
+        b.ret(S);
+        let flow = b.finish().expect("valid callee flow");
+        let st = crate::moves::inits(&flow, crate::record::Plant::None, a).expect("inits");
+        assert_eq!(
+            crate::moves::drop_kind(&flow, &st, first_drop, star_dst),
+            crate::moves::DropKind::Nothing,
+            "first write to `*dst` must see Uninit (no drop of garbage)"
+        );
+        assert_eq!(
+            crate::moves::drop_kind(&flow, &st, second_drop, star_dst),
+            crate::moves::DropKind::Static,
+            "second overwrite of `*dst` must see Init (drop old value)"
+        );
+    }
+
+    // 3. Callee negative control: reading `*dst` before initialization MUST report `UseOfMoved`.
+    {
+        let mut b = FlowBuilder::new_in(2, 1, a);
+        b.mark_out_param(Local(1));
+        let star_dst = b.project(Place(1), Proj::Deref);
+        let bb0 = b.block();
+        b.start(bb0);
+        b.assign(Place(0), Operand::Copy(star_dst), S);
+        b.ret(S);
+        let flow = b.finish().expect("valid bad callee flow");
+        let findings = crate::moves::check_moves(&flow, a).expect("move check");
+        assert!(
+            findings.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved && f.place == star_dst),
+            "uninit read of `*dst` must report UseOfMoved, got: {findings:?}"
+        );
+    }
+}

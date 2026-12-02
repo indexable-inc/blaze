@@ -141,6 +141,8 @@ pub enum BorrowKind {
     TwoPhase,
     /// A guard's fake borrow: shallow, conflicts only with writes.
     Shallow,
+    /// Write-only definite-initialization borrow (`&out place`).
+    Out,
 }
 
 /// A range of the operand array.
@@ -278,6 +280,9 @@ pub struct Flow<A: Allocator> {
     pub local_no_drop_origins: Vec<(Local, Origin), A>,
     /// Known `from: into` between placeholders (the signature's bounds).
     pub known: Vec<(Origin, Origin), A>,
+    /// Parameters of type `&out T`: the pointer local itself starts initialized, while its
+    /// dereferenced pointee `(*arg)` starts uninitialized at function entry.
+    pub out_params: Vec<Local, A>,
     /// Each local's own place: `Place(l)` for the locals the builder was made with, a later row
     /// for a local added while lowering ([`FlowBuilder::add_local`]).
     pub local_places: Vec<Place, A>,
@@ -291,6 +296,12 @@ impl<A: Allocator> Flow<A> {
     /// The place that is local `l` itself.
     pub fn local_place(&self, l: Local) -> Place {
         self.local_places[l.index()]
+    }
+
+    /// Whether `l` is an `&out T` parameter whose pointee `(*l)` starts uninitialized.
+    #[inline]
+    pub fn is_out_param(&self, l: Local) -> bool {
+        self.out_params.iter().any(|&x| x == l)
     }
 
     pub fn stmt(&self, s: Stmt) -> StmtRow {
@@ -479,6 +490,7 @@ impl<A: Allocator> Flow<A> {
                                     BorrowKind::Mut => "&mut ",
                                     BorrowKind::TwoPhase => "&2ph ",
                                     BorrowKind::Shallow => "&shallow ",
+                                    BorrowKind::Out => "&out ",
                                 };
                                 f.write_str(k)?;
                                 self.write_place(place, f)?;
@@ -588,6 +600,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 local_origins: Vec::new_in(alloc),
                 local_no_drop_origins: Vec::new_in(alloc),
                 known: Vec::new_in(alloc),
+                out_params: Vec::new_in(alloc),
                 local_places,
             },
             filled: Vec::new_in(alloc),
@@ -601,6 +614,13 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 
     pub fn local(&self, l: u32) -> Place {
         self.flow.local_places[l as usize]
+    }
+
+    /// Marks parameter `l` as an `&out T` reference whose pointee `(*l)` starts uninitialized.
+    pub fn mark_out_param(&mut self, l: Local) {
+        if !self.flow.out_params.iter().any(|&x| x == l) {
+            self.flow.out_params.push(l);
+        }
     }
 
     /// The projection that made `p` from its parent; `None` for a local's own place (or a

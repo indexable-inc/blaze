@@ -347,6 +347,7 @@ impl<'a> Terms<'a> {
             TyKind::Pat(b, l) => K::Pat(STy(b.node().bits()), self.slist(l)),
             TyKind::RawPtr(p, m) => K::RawPtr(STy(p.node().bits()), s_mut(m)),
             TyKind::Ref(r, p, m) => K::Ref(STy(r.node().bits()), STy(p.node().bits()), s_mut(m)),
+            TyKind::OutRef(r, p) => K::OutRef(STy(r.node().bits()), STy(p.node().bits())),
             TyKind::FnDef(d, l) => K::FnDef(self.sdef(d), self.slist(l)),
             TyKind::FnPtr(l, h) => K::FnPtr(self.slist(l), s_header(h)),
             TyKind::Dynamic(l, r) => K::Dynamic(self.slist(l), STy(r.node().bits())),
@@ -569,6 +570,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             K::Ref(r, p, m) => {
                 let (r, p) = (self.region(r)?, self.ty(p)?);
                 self.cx.tys.reference(r, p, b_mut(m)).node()
+            }
+            K::OutRef(r, p) => {
+                let (r, p) = (self.region(r)?, self.ty(p)?);
+                self.cx.tys.out_ref(r, p).node()
             }
             K::RawPtr(p, m) => {
                 let p = self.ty(p)?;

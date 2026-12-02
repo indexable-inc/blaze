@@ -108,7 +108,10 @@ impl BodyBuf {
             closure_param_regions: &[],
             loop_marks: &[],
             for_indices_loops: &[],
-        mut_method_bases: &[],
+            mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
         }
     }
 }
@@ -912,6 +915,9 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         loop_marks: &[],
         for_indices_loops: &[],
         mut_method_bases: &[],
+        requires: &[],
+        ensures: &[],
+        ensures_ret: None,
     }
 }
 

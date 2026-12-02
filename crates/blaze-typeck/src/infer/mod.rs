@@ -1075,6 +1075,7 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
             TyKind::Record(s, l) => TyView::Record(RecordSchema(s), list(l)),
             TyKind::Union(l) => TyView::Union(list(l)),
             TyKind::Ref(_, p, m) => TyView::Ref(mutbl(m), ty(p)),
+            TyKind::OutRef(_, p) => TyView::OutRef(ty(p)),
             TyKind::RawPtr(p, m) => TyView::Ptr(mutbl(m), ty(p)),
             TyKind::Array(e, n) => TyView::Array(ty(e), Ty(n.node().bits())),
             TyKind::Slice(e) => TyView::Slice(ty(e)),
@@ -1998,6 +1999,10 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             TyView::Ref(m, t) => {
                 let t = self.bty(t);
                 self.terms.cx.tys.reference(Region::ERASED, t, mutability(m))
+            }
+            TyView::OutRef(t) => {
+                let t = self.bty(t);
+                self.terms.cx.tys.out_ref(Region::ERASED, t)
             }
             TyView::Ptr(m, t) => {
                 let t = self.bty(t);

@@ -274,6 +274,7 @@ fn ty_node<W: Write>(w: &mut W, n: PNode) -> fmt::Result {
             list(w, l)
         }
         PNode::Ref(m, t) => write!(w, "ref {}t{}", if m == Mutbl::Mut { "mut " } else { "" }, t.0),
+        PNode::OutRef(t) => write!(w, "outref t{}", t.0),
         PNode::Ptr(m, t) => write!(w, "ptr {} t{}", if m == Mutbl::Mut { "mut" } else { "const" }, t.0),
         PNode::Array(t, n) => write!(w, "array t{} t{}", t.0, n.0),
         PNode::Slice(t) => write!(w, "slice t{}", t.0),
@@ -923,6 +924,7 @@ impl<A: Allocator + Copy> Parser<A> {
                 };
                 PNode::Ref(m, Self::ty(c)?)
             }
+            "outref" => PNode::OutRef(Self::ty(c)?),
             "ptr" => {
                 let m = match c.word() {
                     "mut" => Mutbl::Mut,

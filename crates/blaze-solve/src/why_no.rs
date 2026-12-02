@@ -106,7 +106,7 @@ impl Reached {
             (Some(Source::Impl(impl_)), Reach::Clause(clause), _) => Reached::ImplClause { impl_, clause },
             (_, Reach::Field(field), Some(TyKind::Adt(adt, _))) => Reached::Field { adt, field },
             (_, Reach::AdtArg(arg), Some(TyKind::Adt(adt, _))) => Reached::AdtArg { adt, arg },
-            (_, Reach::Pointee, Some(TyKind::Ref(..))) => Reached::RefTarget,
+            (_, Reach::Pointee, Some(TyKind::Ref(..) | TyKind::OutRef(..))) => Reached::RefTarget,
             (_, Reach::Pointee, Some(TyKind::RawPtr(..))) => Reached::PtrTarget,
             (_, Reach::Pointee, _) => Reached::Element,
             (_, Reach::Element(index), _) => Reached::TupleElement { index },

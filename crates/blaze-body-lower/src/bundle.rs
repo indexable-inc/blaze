@@ -137,6 +137,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     let ret = l.ret;
     l.lower_into(ret, root_expr)?;
     let span = l.span(root_expr);
+    l.emit_ensures(span)?;
     l.emit_exit(0, span)?;
     l.b.terminate(blaze_body::StmtKind::Return, span);
     l.fill_cleanups(span);

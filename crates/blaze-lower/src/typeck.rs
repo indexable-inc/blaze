@@ -536,6 +536,12 @@ pub struct TypeckBody<'a> {
     /// [`ExprId`]); `front2` uses each site's checked `iter` type to unroll the body before
     /// final checking and codegen.
     pub inline_fors: AVec<'a, InlineForSite>,
+    /// `requires(...)` precondition expression ids for this function body.
+    pub requires: AVec<'a, ExprId>,
+    /// `ensures(...)` postcondition expression ids for this function body.
+    pub ensures: AVec<'a, ExprId>,
+    /// Return-value binding pattern for `ensures`, if any.
+    pub ensures_ret: Option<PatId>,
 }
 
 /// Whether an `inline for` / `for const` iterates over one aggregate, lockstep-zips two
@@ -607,6 +613,9 @@ impl<'a> TypeckBody<'a> {
             loop_marks: &self.loop_marks,
             for_indices_loops: &self.for_indices_loops,
             mut_method_bases: &self.mut_method_bases,
+            requires: &self.requires,
+            ensures: &self.ensures,
+            ensures_ret: self.ensures_ret,
         }
     }
 }
@@ -963,7 +972,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 break;
             }
             match self.v.ty(tid)? {
-                TypeRef::Ref { lifetime, inner, .. } => {
+                TypeRef::Ref { lifetime, inner, .. } | TypeRef::OutRef { lifetime, inner } => {
                     if let Some(nm) = lifetime
                         && let Some(kind) = classify(self.v, nm, &bound, bound_len)?
                     {
@@ -1591,6 +1600,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::AssignOp { op, lhs, rhs } => tc::Expr::AssignOp { op, lhs, rhs },
             Expr::Ref { mutbl, operand, raw: true } => tc::Expr::RawRef { mutbl, operand },
             Expr::Ref { mutbl, operand, raw: false } => tc::Expr::Ref { mutbl, operand },
+            Expr::OutRef { operand } => tc::Expr::OutRef { operand },
             Expr::Cast { operand, ty } => tc::Expr::Cast { operand, ty: self.ty(ty)? },
             Expr::Tuple { elems } => tc::Expr::Tuple { elems: self.exprs(elems)? },
             Expr::Array { elems } => tc::Expr::Array { elems: self.exprs(elems)? },
@@ -1894,9 +1904,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                         self.out.closure_param_regions.truncate(before);
                     }
                 }
-                Expr::Ref { operand, raw: false, .. } => {
+                Expr::Ref { operand, raw: false, .. } | Expr::OutRef { operand } => {
                     let next = match self.v.ty(tid)? {
-                        TypeRef::Ref { inner, .. } if peel.is_empty() => Some((inner, LetPeel::NONE)),
+                        TypeRef::Ref { inner, .. } | TypeRef::OutRef { inner, .. } if peel.is_empty() => {
+                            Some((inner, LetPeel::NONE))
+                        }
                         _ => peel.then(LetLayer::Ref).map(|p| (tid, p)),
                     };
                     if let Some((t, p)) = next
@@ -2098,6 +2110,9 @@ pub fn to_typeck<'a>(
         for_indices_loops: Vec::new_in(alloc),
         mut_method_bases: Vec::new_in(alloc),
         inline_fors: Vec::new_in(alloc),
+        requires: Vec::new_in(alloc),
+        ensures: Vec::new_in(alloc),
+        ensures_ret: view.ensures_ret(),
     };
     let mut slice_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(view.pats.len(), alloc);
     slice_rest.resize(view.pats.len(), false);
@@ -2133,6 +2148,12 @@ pub fn to_typeck<'a>(
             Some(p) => c.out.params.push(PatId(p)),
             None => return Err(Refused::Form { what: "a parameter with no pattern", range: Default::default() }),
         }
+    }
+    for &id in view.requires()? {
+        c.out.requires.push(ExprId(id));
+    }
+    for &id in view.ensures()? {
+        c.out.ensures.push(ExprId(id));
     }
     // Each expression's edition is its first word's (rustc's `expr.span.edition()`): a word a
     // macro wrote is in its defining crate's edition (the mark's), any other the body's;
@@ -2446,6 +2467,7 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
                     | tc::Expr::Unary { operand: x, .. }
                     | tc::Expr::Ref { operand: x, .. }
                     | tc::Expr::RawRef { operand: x, .. }
+                    | tc::Expr::OutRef { operand: x }
                     | tc::Expr::Cast { operand: x, .. }
                     | tc::Expr::Await(x)
                     | tc::Expr::Do(x)

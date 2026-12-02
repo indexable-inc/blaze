@@ -188,10 +188,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             }
         }
         let env_drops = kind == ClosureKind::FnOnce && self.needs_drop(cty, at)?;
-        self.sched.push(Entry { local: env, place: env_place, drops: env_drops, storage: false, cleanup: None });
+        self.sched.push(Entry { local: env, place: env_place, drops: env_drops, unwind_only: false, storage: false, cleanup: None });
         for &(p, local, place, ty) in args.iter() {
             let drops = self.needs_drop(ty, At::Pat(p))?;
-            self.sched.push(Entry { local, place, drops, storage: false, cleanup: None });
+            self.sched.push(Entry { local, place, drops, unwind_only: false, storage: false, cleanup: None });
             if self.simple_bind(p)? {
                 self.bind(p, place);
                 continue;

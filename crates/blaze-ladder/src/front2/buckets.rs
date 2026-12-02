@@ -442,6 +442,7 @@ enum Written {
 fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, t: lf::TypeId) -> Option<Written> {
     let shape = match v.ty(t).ok()? {
         lf::TypeRef::Ref { mutbl, .. } => Some(Shape::Ref(mutbl)),
+        lf::TypeRef::OutRef { .. } => Some(Shape::OutRef),
         lf::TypeRef::Ptr { mutbl, .. } => Some(Shape::Ptr(mutbl)),
         lf::TypeRef::Slice(_) => Some(Shape::Slice),
         lf::TypeRef::Array { .. } => Some(Shape::Array),

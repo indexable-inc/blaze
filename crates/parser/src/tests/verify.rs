@@ -33,3 +33,31 @@ fn a_named_return_type_is_a_pattern_and_a_type() {
     assert_eq!(errors, Vec::<String>::new(), "{tree:#?}");
     assert!(has_run(&tree, &["L_PAREN \"(\"", "PATH_TYPE"]), "{tree:#?}");
 }
+
+#[test]
+fn requires_and_ensures_paren_clauses_parse() {
+    let text = "fn get(xs: &[u64], i: usize) -> u64 requires(i < xs.len()) ensures(result == xs[i]) { xs[i] }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new(), "{tree:#?}");
+    assert!(has_run(&tree, &["SPEC_CLAUSE", "REQUIRES_KW \"requires\""]), "{tree:#?}");
+    assert!(has_run(&tree, &["SPEC_CLAUSE", "ENSURES_KW \"ensures\""]), "{tree:#?}");
+}
+
+#[test]
+fn out_ref_types_and_exprs_parse_without_breaking_out_ident() {
+    let text = "fn init<'a>(a: &out u64, b: &'a out [u8]) { let x: u64; init(&out x, b); }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert_eq!(errors, Vec::<String>::new(), "{tree:#?}");
+    assert!(has_run(&tree, &["REF_TYPE", "AMP \"&\"", "OUT_KW \"out\""]), "{tree:#?}");
+    assert!(has_run(&tree, &["LIFETIME", "LIFETIME_IDENT \"'a\"", "WHITESPACE \" \"", "OUT_KW \"out\""]), "{tree:#?}");
+    assert!(has_run(&tree, &["REF_EXPR", "AMP \"&\"", "OUT_KW \"out\""]), "{tree:#?}");
+
+    // Plain Rust identifiers/types named `out` keep parsing as plain references.
+    for plain in [
+        "fn f(x: &out, y: &out<u8>, z: &out::Foo) -> &out { let out = 1; let _ = &out; let _ = &out + 1; let _ = &out(1); x }",
+    ] {
+        let (tree, errors) = parse_lines(plain, Edition::CURRENT);
+        assert_eq!(errors, Vec::<String>::new(), "{plain}: {tree:#?}");
+        assert!(!tree.iter().any(|it| it.starts_with("OUT_KW")), "{plain}: {tree:#?}");
+    }
+}

@@ -8613,9 +8613,9 @@ fn ptr_facts_for_rust_ty(ground: PTys<'_>, ty: PTy) -> u8 {
         return 0;
     };
     match node {
-        // Every `&mut T` / `&mut [T]` / `&mut dyn Trait` is unique and non-null, even if `T`
-        // contains `UnsafeCell`.
-        PNode::Ref(Mutbl::Mut, _) => ParamFactsRec::NOALIAS | ParamFactsRec::NONNULL,
+        // Every `&mut T` / `&mut [T]` / `&mut dyn Trait` and `&out T` is unique and non-null,
+        // even if `T` contains `UnsafeCell`.
+        PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) => ParamFactsRec::NOALIAS | ParamFactsRec::NONNULL,
         // Every `&T` / `&[T]` / `&str` / `&dyn Trait` is non-null; when the pointee is a plain
         // primitive, `str`, or slice/array of plain primitives (no `UnsafeCell`), it is also
         // `noalias readonly` (matching `rustc_codegen_llvm`).

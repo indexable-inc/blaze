@@ -73,6 +73,8 @@ pub enum TyView {
     Record(RecordSchema, TyList),
     Union(TyList),
     Ref(Mutbl, Ty),
+    /// `&out T` or `&out [T]`: write-only definite-initialization output reference.
+    OutRef(Ty),
     Ptr(Mutbl, Ty),
     /// `[elem; len]`: `len` a const term of type `usize` (`ConstValue`, `ConstParam`,
     /// `ConstInfer`).

@@ -248,6 +248,7 @@ fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
         PNode::Record(s, _) => (25, u128::from(s.0), None),
         PNode::Union(_) => (26, 0, None),
         PNode::Ref(m, _) => (8, m as u128, None),
+        PNode::OutRef(_) => (27, 0, None),
         PNode::Ptr(m, _) => (9, m as u128, None),
         // The length is the second child, a `ConstValue`.
         PNode::Array(..) => (10, 0, None),
@@ -856,6 +857,7 @@ fn map_tree(
             PNode::Record(s, l) => PNode::Record(s, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
             PNode::Union(l) => PNode::Union(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
             PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
+            PNode::OutRef(t) => PNode::OutRef(m(t)?),
             PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
             PNode::Array(t, n) => PNode::Array(m(t)?, m(n)?),
             PNode::Slice(t) => PNode::Slice(m(t)?),
@@ -946,7 +948,7 @@ pub fn each_child(from: PTys<'_>, node: PNode, out: &mut Vec<PTy, Alloc<'_>>) ->
         PNode::Alias { args, .. } | PNode::Closure { args, .. } | PNode::Coroutine { args, .. } => {
             out.extend_from_slice(from.list(args).map_err(malformed)?)
         }
-        PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.push(t),
+        PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.push(t),
         PNode::Future(_, o, i) | PNode::Array(o, i) => {
             out.push(o);
             out.push(i);
