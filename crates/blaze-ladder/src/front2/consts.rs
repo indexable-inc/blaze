@@ -1033,6 +1033,10 @@ impl<'n, S: NamesSource<'n>> blaze_build::type_name::TypeNames for ConstsWorld<'
         super::type_name::item_path(self.names, self.keys, self.store, item, out)
     }
 
+    fn assoc_type_name(&self, trait_: ItemKey, name: blaze_typeck::Name, out: &mut dyn FnMut(&str)) -> bool {
+        super::type_name::assoc_type_name(self.names, self.keys, trait_, name, out)
+    }
+
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         super::type_name::variant_name(self.names, self.keys, adt, variant, out)
     }

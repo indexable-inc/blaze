@@ -1089,6 +1089,18 @@ impl LayoutFacts for World {
     }
 }
 
+impl World {
+    fn lookup_name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        match self.name_texts.iter().find(|(n, _)| *n == name) {
+            Some((_, text)) => {
+                out(text);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// The fixture's names: an item's path is its declared name (the world is one flat module),
 /// a variant's and a named field's text the one [`World::strukt`] or [`World::enum_`] wrote.
 impl blaze_build::type_name::TypeNames for World {
@@ -1102,14 +1114,8 @@ impl blaze_build::type_name::TypeNames for World {
         }
     }
 
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        match self.name_texts.iter().find(|(n, _)| *n == name) {
-            Some((_, text)) => {
-                out(text);
-                true
-            }
-            None => false,
-        }
+    fn assoc_type_name(&self, _trait: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        self.lookup_name_text(name, out)
     }
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
@@ -1119,7 +1125,7 @@ impl blaze_build::type_name::TypeNames for World {
         let Some(v) = row.variants.get(variant as usize) else {
             return false;
         };
-        self.name_text(v.name, out)
+        self.lookup_name_text(v.name, out)
     }
 
     fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
@@ -1138,7 +1144,7 @@ impl blaze_build::type_name::TypeNames for World {
         let Some(f) = row.fields.get((v.fields.start + field) as usize) else {
             return false;
         };
-        self.name_text(f.name, out)
+        self.lookup_name_text(f.name, out)
     }
 }
 

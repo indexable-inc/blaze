@@ -33,10 +33,11 @@ pub trait TypeNames {
     /// `true`; `false` when the item has no path this world can give (`out` not called).
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool;
 
-    /// Gives the text of `name` (an associated type's, in `dyn Iterator<Item = u8>`) to `out`
-    /// and says `true`. The default: `false`, and such a `dyn` type is refused naming the name.
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        let _ = (name, out);
+    /// Gives the text of associated type `name` declared by `trait_` (as in
+    /// `dyn Iterator<Item = u8>`) to `out` and says `true`. The default: `false`, and such a
+    /// `dyn` type is refused naming the trait and name.
+    fn assoc_type_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        let _ = (trait_, name, out);
         false
     }
 
@@ -65,7 +66,7 @@ pub enum TypeNameError {
     /// The names gave no path for this item.
     NoPath { item: ItemKey },
     /// The names gave no text for this associated type's name.
-    NoName { name: Name },
+    NoName { trait_: ItemKey, name: Name },
     /// A node a ground type does not hold (a parameter, an alias, an opaque type, a hole), or a
     /// form not printed (a pattern type, an enum-valued const argument): named.
     NotGround { ty: PTy, what: &'static str },
@@ -92,7 +93,9 @@ impl fmt::Display for TypeNameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TypeNameError::NoPath { item } => write!(f, "the name of a type: item {:#x} has no path to print", item.0),
-            TypeNameError::NoName { name } => write!(f, "the name of a type: associated type name {:#x} has no text to print", name.0),
+            TypeNameError::NoName { trait_, name } => {
+                write!(f, "the name of a type: associated type name {:#x} of trait {:#x} has no text to print", name.0, trait_.0)
+            }
             TypeNameError::NotGround { ty, what } => write!(f, "the name of type {}: {what}", ty.0),
             TypeNameError::PastTable { ty } => write!(f, "the name of a type: type {} is past the ground table", ty.0),
             TypeNameError::TooLong => write!(f, "the name of a type: longer than {MAX_TEXT} bytes"),
@@ -108,7 +111,7 @@ enum Piece {
     Ty(PTy),
     Text(&'static str),
     Path(ItemKey),
-    Name(Name),
+    AssocName(ItemKey, Name),
 }
 
 /// `ty` (of ground table `tys`) printed as `type_name` prints it, in `alloc`.
@@ -126,9 +129,9 @@ pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn T
                     return Err(TypeNameError::NoPath { item });
                 }
             }
-            Piece::Name(name) => {
-                if !names.name_text(name, &mut |p| out.push_str(p)) {
-                    return Err(TypeNameError::NoName { name });
+            Piece::AssocName(trait_, name) => {
+                if !names.assoc_type_name(trait_, name, &mut |p| out.push_str(p)) {
+                    return Err(TypeNameError::NoName { trait_, name });
                 }
             }
             Piece::Ty(t) => {
@@ -280,11 +283,11 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
                             }
                             let mut k = a.len();
                             for &q in preds.iter().skip(1) {
-                                if let Some(PNode::ExProj { name, term, .. }) = tys.get(q) {
+                                if let Some(PNode::ExProj { trait_, name, term, .. }) = tys.get(q) {
                                     if k > 0 {
                                         text(seq, ", ");
                                     }
-                                    seq.push(Piece::Name(*name));
+                                    seq.push(Piece::AssocName(*trait_, *name));
                                     text(seq, " = ");
                                     seq.push(Piece::Ty(*term));
                                     k += 1;
