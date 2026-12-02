@@ -1359,6 +1359,16 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         store.root_through_owned(name, indexes, life_ns, &|key| puts.get(&key.0.0).is_some()).map_err(stopped("setting an indexed root"))
     }
 
+    /// Monotonic union twin of [`Lent::root_through`] (`Plain::root_through_union`): atomically
+    /// preserves indexes added concurrently to `name` by other processes before this commit flips.
+    pub fn root_through_union(&self, name: &str, union: super::core::IndexedRootUnion<'_>, life_ns: u64) -> Result<Key, LentError> {
+        let mut inner = self.inner.borrow_mut();
+        let Inner { store, puts, .. } = &mut *inner;
+        store
+            .root_through_union_owned(name, union, life_ns, &|key| puts.get(&key.0.0).is_some())
+            .map_err(stopped("setting an indexed root union"))
+    }
+
     /// Provides optional probe-order hints to `Plain::reused` (`Plain::hint_replaced_indexes`).
     pub fn hint_replaced_indexes(&self, indexes: &[Key]) {
         self.inner.borrow_mut().store.hint_replaced_indexes(indexes);

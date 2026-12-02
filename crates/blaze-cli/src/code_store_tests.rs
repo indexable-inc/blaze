@@ -428,8 +428,8 @@ fn dst_lease_rearm_manifest_adoption_and_gc_protocol() {
         // Randomized interleaving loop: PutNew (program & toolchain), MidCommit, ConcurrentGc.
         for step in 0..10u32 {
             let choice = next_u64(&mut rng) % 10;
+            let force_gc = step == 1 && gc_runs == 0;
             let force_commit = step == 3 && mid_commits == 0;
-            let force_gc = step == 5 && gc_runs == 0;
             let force_second_commit = step == 8 && mid_commits < 2;
             if force_gc || (!force_commit && !force_second_commit && choice < 3) {
                 next_nonce += 1;

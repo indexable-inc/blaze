@@ -53,8 +53,8 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
-use blaze_keyed::kind::{ReservedTag, TagReach, reach_of};
+use blaze_cas::plain::{IndexedRootUnion, Lent, LentError, ROOT_LIFE_NS, Sliced, beside_key};
+use blaze_keyed::kind::{ReservedTag, Tag, TagReach, reach_of};
 use blaze_core::Driver;
 use blaze_toolchain::ToolchainId;
 
@@ -197,9 +197,12 @@ pub enum RootError {
     Store { class: &'static str, root: RootName, why: LentError },
     /// The start list's keys could not be read back.
     List(start_list::ListError),
+    /// The root named `root` (or one of the index records it names) is absent from the store
+    /// (`Lent::get` returned `Ok(None)`): never masked as a wrong-tag error (rule 3).
+    MissingIndexRecord { class: &'static str, root: RootName, key: CasKey },
     /// The root named `root` holds a record that is not an indexed root's, or names an index
     /// record of another tag: its keys cannot be carried into the renewed root.
-    NotIndexed { class: &'static str, root: RootName, key: CasKey },
+    NotIndexed { class: &'static str, root: RootName, key: CasKey, tag: Tag },
 }
 
 impl fmt::Display for RootError {
@@ -207,8 +210,27 @@ impl fmt::Display for RootError {
         match self {
             RootError::Store { class, root, why } => write!(f, "the root `{}` of {class} was not set: {why}", root.as_str()),
             RootError::List(why) => write!(f, "the program's root: {why}"),
-            RootError::NotIndexed { class, root, key } => {
-                write!(f, "the root `{}` of {class} names {:?}, which is not an indexed root or an index record (blaze-keyed `ReservedTag::IndexedRoot`, `ReservedTag::Index`)", root.as_str(), key.0)
+            RootError::MissingIndexRecord { class, root, key } => {
+                f.write_str("the root `")?;
+                f.write_str(root.as_str())?;
+                f.write_str("` of ")?;
+                f.write_str(class)?;
+                f.write_str(" names missing record ")?;
+                const HEX: [u8; 16] = *b"0123456789abcdef";
+                let mut hex = [0u8; 16];
+                for (pair, &b) in hex.chunks_exact_mut(2).zip(key.0.0.iter()) {
+                    if let [hi, lo] = pair {
+                        *hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'?');
+                        *lo = HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'?');
+                    }
+                }
+                if let Ok(s) = core::str::from_utf8(&hex) {
+                    f.write_str(s)?;
+                }
+                f.write_str(" (absent from the store)")
+            }
+            RootError::NotIndexed { class, root, key, tag } => {
+                write!(f, "the root `{}` of {class} names {:?} with tag {}, which is not an indexed root or an index record (blaze-keyed `ReservedTag::IndexedRoot`, `ReservedTag::Index`)", root.as_str(), key.0, tag.0)
             }
         }
     }
@@ -347,22 +369,30 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
         });
     }
     let store = |why| RootError::Store { class: Toolchain::WHAT, root, why };
-    let not_indexed = |key| RootError::NotIndexed { class: Toolchain::WHAT, root, key };
+    let missing_record = |key| RootError::MissingIndexRecord { class: Toolchain::WHAT, root, key };
+    let not_indexed = |key, tag| RootError::NotIndexed { class: Toolchain::WHAT, root, key, tag };
     let mut indexes: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
-    if let Some(key) = lent.root_named(root.as_str()) {
-        let Some(held) = lent.get(&key).map_err(store)? else { return Err(not_indexed(key)) };
+    let expected_base = lent.root_named(root.as_str());
+    if let Some(key) = expected_base {
+        let Some(held) = lent.get(&key).map_err(store)? else { return Err(missing_record(key)) };
         if reach_of(held.tag) != TagReach::Indexes {
-            return Err(not_indexed(key));
+            return Err(not_indexed(key, held.tag));
         }
         indexes.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
     }
+    let mut added = blaze_own::Vec::with_capacity_in(usize::from(!made.is_empty()).saturating_add(beside.len()), *lent.alloc());
     if !made.is_empty() {
-        indexes.push(lent.index(made).map_err(store)?);
+        let idx = lent.index(made).map_err(store)?;
+        indexes.push(idx);
+        added.push(idx);
     }
     indexes.extend_from_slice(beside);
+    added.extend_from_slice(beside);
     // An equal index made again (the same keys, the same key) is one index (rule 25).
     indexes.sort_unstable();
     indexes.dedup();
+    added.sort_unstable();
+    added.dedup();
     if indexes.is_empty() {
         return Ok(None);
     }
@@ -370,16 +400,24 @@ pub(crate) fn keep_toolchain<D: Driver>(lent: &Lent<D, StoreAlloc>, toolchain: T
         // One index of every key the indexes hold: its cap is the store's refusal.
         let mut keys: std::vec::Vec<CasKey, StoreAlloc> = std::vec::Vec::new_in(*lent.alloc());
         for index in &indexes {
-            let Some(held) = lent.get(index).map_err(store)? else { return Err(not_indexed(*index)) };
+            let Some(held) = lent.get(index).map_err(store)? else { return Err(missing_record(*index)) };
             if reach_of(held.tag) != TagReach::IndexKeys {
-                return Err(not_indexed(*index));
+                return Err(not_indexed(*index, held.tag));
             }
             keys.extend(held.bytes.chunks_exact(32).map(|it| CasKey(blaze_ids::ContentId(it.try_into().expect("32 bytes")))));
         }
+        let folded = lent.index(&keys).map_err(store)?;
         indexes.clear();
-        indexes.push(lent.index(&keys).map_err(store)?);
+        indexes.push(folded);
+        // If another process updated `tool.<id>` concurrently before our commit flips,
+        // `root_through_union` unions the concurrent root's indexes with `folded` (which already
+        // covers every key we observed + added), so neither process loses any key.
+        added.clear();
+        added.push(folded);
     }
-    let at = lent.root_through(root.as_str(), &indexes, TOOLCHAIN_LIFE_NS).map_err(store)?;
+    let at = lent
+        .root_through_union(root.as_str(), IndexedRootUnion { indexes: &indexes, added: &added, expected_base }, TOOLCHAIN_LIFE_NS)
+        .map_err(store)?;
     Ok(Some(Rooted::new(at)))
 }
 
@@ -472,5 +510,222 @@ impl fmt::Display for BeforeCommit {
             "cleanup      before the commit: roots: {} named {} keys ({} through index records); leases {}; the slice and what the commit carried come after this profile (`--stats`)",
             it.roots, it.keys, it.indexed, it.leases,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use blaze_cas::Key as CasKey;
+    use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_core::{Completion, Driver, Effect, FileName, wait::Deadline};
+    use blaze_ids::ContentId;
+    use blaze_keyed::kind::{Namespace, ReservedTag, Tag, TagReach, reach_of};
+    use blaze_toolchain::ToolchainId;
+
+    use super::{RootError, TOOLCHAIN_INDEXES_FOLD, keep_toolchain};
+    use crate::store::plain_place::{Facts, StoreAlloc, config, open};
+
+    /// Shared handle over one simulated filesystem so two concurrent `Lent` processes can race on
+    /// the same store in-process.
+    #[derive(Clone)]
+    struct SharedSim(std::rc::Rc<core::cell::RefCell<Sim>>);
+
+    impl Driver for SharedSim {
+        fn submit(&mut self, effects: &mut std::vec::Vec<Effect>) {
+            self.0.borrow_mut().submit(effects);
+        }
+
+        fn poll(&mut self, out: &mut std::vec::Vec<Completion>, deadline: Deadline) -> usize {
+            self.0.borrow_mut().poll(out, deadline)
+        }
+
+        fn in_flight(&self) -> usize {
+            self.0.borrow().in_flight()
+        }
+
+        fn now(&self) -> Duration {
+            self.0.borrow().now()
+        }
+
+        fn wall_ns(&self) -> u64 {
+            self.0.borrow().wall_ns()
+        }
+
+        fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
+            self.0.borrow().boot()
+        }
+    }
+
+    fn open_shared(sim: &std::rc::Rc<core::cell::RefCell<Sim>>, nonce: u64, alloc: StoreAlloc) -> blaze_cas::plain::Lent<SharedSim, StoreAlloc> {
+        let dir = FileName::new("roots_unit").expect("dir");
+        let mut cfg = config(dir, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
+        cfg.liveness = Liveness::Reached;
+        open(SharedSim(std::rc::Rc::clone(sim)), cfg, alloc).expect("open store")
+    }
+
+    fn key(label: &'static str, n: u32) -> CasKey {
+        CasKey(ContentId::of(label, &n.to_le_bytes()))
+    }
+
+    /// Concurrent `keep_toolchain` across two stale processes MUST monotonically union-merge their
+    /// indexes under the flip lock so neither process's indexes are silently dropped!
+    #[test]
+    fn keep_toolchain_concurrent_stale_processes_union_merge_monotonically() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(77, Faults::default())));
+        let tc = ToolchainId([0x42; 32]);
+
+        // Seed initial `tool.<tc>` with `k_base`.
+        let k_base = key("tc base", 0);
+        {
+            let s = open_shared(&sim, 1, alloc);
+            s.put(&k_base, Namespace::LOCAL, ReservedTag::Code.tag(), b"base-code").expect("put base");
+            keep_toolchain(&s, tc, &[k_base], &[]).expect("seed keep_toolchain");
+            s.release_lease();
+            s.commit().expect("seed commit");
+        }
+
+        // Two concurrent processes open at the SAME generation (`gen=1`).
+        let proc_a = open_shared(&sim, 2, alloc);
+        let proc_b = open_shared(&sim, 3, alloc);
+
+        let k_a = key("tc proc a", 1);
+        proc_a.put(&k_a, Namespace::LOCAL, ReservedTag::Code.tag(), b"code-a").expect("put a");
+        keep_toolchain(&proc_a, tc, &[k_a], &[]).expect("proc_a keep_toolchain");
+        proc_a.release_lease();
+
+        let k_b = key("tc proc b", 2);
+        proc_b.put(&k_b, Namespace::LOCAL, ReservedTag::Code.tag(), b"code-b").expect("put b");
+        keep_toolchain(&proc_b, tc, &[k_b], &[]).expect("proc_b keep_toolchain");
+        proc_b.release_lease();
+
+        // Process A commits first (`gen=2`), then stale Process B commits (`gen=3`).
+        proc_a.commit().expect("proc_a commit");
+        proc_b.commit().expect("proc_b commit");
+        drop(proc_a);
+        drop(proc_b);
+
+        // Run GC compaction past lease/grace and verify ALL THREE keys survive!
+        sim.borrow_mut().advance(Duration::from_secs(3600));
+        let gc = open_shared(&sim, 4, alloc);
+        let _ = gc.compact_foreground(16).expect("gc compact");
+        let root_name = super::RootName::toolchain(tc);
+        let root_key = gc.root_named(root_name.as_str()).expect("tool root live");
+        let root_rec = gc.get(&root_key).expect("get root").expect("root record present");
+        assert_eq!(reach_of(root_rec.tag), TagReach::Indexes);
+        let mut reachable = std::collections::BTreeSet::new();
+        for idx_chunk in root_rec.bytes.chunks_exact(32) {
+            let idx_key = CasKey(ContentId(idx_chunk.try_into().expect("32 bytes")));
+            let idx_rec = gc.get(&idx_key).expect("get idx").expect("index present");
+            assert_eq!(reach_of(idx_rec.tag), TagReach::IndexKeys);
+            for k_chunk in idx_rec.bytes.chunks_exact(32) {
+                reachable.insert(CasKey(ContentId(k_chunk.try_into().expect("32 bytes"))));
+            }
+        }
+        assert!(reachable.contains(&k_base), "base key must remain reachable");
+        assert!(reachable.contains(&k_a), "concurrent proc_a key must NOT be dropped by stale proc_b");
+        assert!(reachable.contains(&k_b), "proc_b key must be reachable");
+        assert_eq!(gc.get(&k_a).expect("get a").expect("a present").bytes, b"code-a");
+        assert_eq!(gc.get(&k_b).expect("get b").expect("b present").bytes, b"code-b");
+    }
+
+    /// Two `keep_toolchain` calls in the SAME process before a single `commit()` also preserve
+    /// both calls' indexes without overwriting the first call.
+    #[test]
+    fn keep_toolchain_twice_before_commit_preserves_both_indexes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(78, Faults::default())));
+        let tc = ToolchainId([0x43; 32]);
+        let s = open_shared(&sim, 1, alloc);
+        let k1 = key("tc same proc", 1);
+        let k2 = key("tc same proc", 2);
+        s.put(&k1, Namespace::LOCAL, ReservedTag::Code.tag(), b"first").expect("put k1");
+        s.put(&k2, Namespace::LOCAL, ReservedTag::Code.tag(), b"second").expect("put k2");
+        keep_toolchain(&s, tc, &[k1], &[]).expect("first keep_toolchain");
+        keep_toolchain(&s, tc, &[k2], &[]).expect("second keep_toolchain");
+        s.release_lease();
+        s.commit().expect("commit");
+        drop(s);
+
+        let reader = open_shared(&sim, 2, alloc);
+        let root_name = super::RootName::toolchain(tc);
+        let root_key = reader.root_named(root_name.as_str()).expect("tool root");
+        let root_rec = reader.get(&root_key).expect("get root").expect("root present");
+        let mut reachable = std::collections::BTreeSet::new();
+        for idx_chunk in root_rec.bytes.chunks_exact(32) {
+            let idx_key = CasKey(ContentId(idx_chunk.try_into().expect("32 bytes")));
+            let idx_rec = reader.get(&idx_key).expect("get idx").expect("idx present");
+            for k_chunk in idx_rec.bytes.chunks_exact(32) {
+                reachable.insert(CasKey(ContentId(k_chunk.try_into().expect("32 bytes"))));
+            }
+        }
+        assert!(reachable.contains(&k1), "first call's key must survive");
+        assert!(reachable.contains(&k2), "second call's key must survive");
+    }
+
+    /// `keep_toolchain` MUST distinguish `RootError::MissingIndexRecord` (`Ok(None)`) from
+    /// `RootError::NotIndexed` (wrong tag) — never masking missing records as wrong-tag errors!
+    #[test]
+    fn keep_toolchain_splits_missing_index_record_from_wrong_tag() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tc_wrong = ToolchainId([0x51; 32]);
+        let tc_missing = ToolchainId([0x52; 32]);
+
+        // Case 1: existing `tool.<tc>` is a plain root (`ReservedTag::Root`), NOT `IndexedRoot`
+        // -> must report `RootError::NotIndexed` with the actual tag!
+        {
+            let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(79, Faults::default())));
+            let s = open_shared(&sim, 1, alloc);
+            let k0 = key("plain root item", 0);
+            s.put(&k0, Namespace::LOCAL, Tag(1), b"plain-item").expect("put");
+            let root_name = super::RootName::toolchain(tc_wrong);
+            s.root_for(root_name.as_str(), &[k0], super::TOOLCHAIN_LIFE_NS).expect("plain root");
+            s.release_lease();
+            s.commit().expect("commit");
+            let k1 = key("new tc item", 1);
+            s.put(&k1, Namespace::LOCAL, ReservedTag::Code.tag(), b"code").expect("put k1");
+            match keep_toolchain(&s, tc_wrong, &[k1], &[]) {
+                Err(RootError::NotIndexed { tag, .. }) => assert_eq!(tag, ReservedTag::Root.tag()),
+                other => panic!("expected RootError::NotIndexed(Root), got {other:?}"),
+            }
+        }
+
+        // Case 2: folding > `TOOLCHAIN_INDEXES_FOLD` indexes where one `beside` index key is
+        // absent from the store -> must report `RootError::MissingIndexRecord`, NOT `NotIndexed`!
+        {
+            let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(80, Faults::default())));
+            let s = open_shared(&sim, 1, alloc);
+            let mut valid_indexes = std::vec::Vec::new();
+            for i in 0..TOOLCHAIN_INDEXES_FOLD {
+                let k = key("fold item", i as u32);
+                s.put(&k, Namespace::LOCAL, ReservedTag::Code.tag(), &i.to_le_bytes()).expect("put");
+                valid_indexes.push(s.index(&[k]).expect("index"));
+            }
+            let root_name = super::RootName::toolchain(tc_missing);
+            s.root_through(root_name.as_str(), &valid_indexes, super::TOOLCHAIN_LIFE_NS).expect("root_through");
+            s.release_lease();
+            s.commit().expect("commit");
+
+            let absent_index = key("missing index record", 999);
+            match keep_toolchain(&s, tc_missing, &[], &[absent_index]) {
+                Err(RootError::MissingIndexRecord { key: k, .. }) => assert_eq!(k, absent_index),
+                other => panic!("expected RootError::MissingIndexRecord({absent_index:?}), got {other:?}"),
+            }
+
+            // Control: an EXISTING record with a non-index tag passed as `beside` during fold
+            // MUST report `RootError::NotIndexed` with its actual tag!
+            let wrong_tag_rec = key("wrong tag record", 1000);
+            s.put(&wrong_tag_rec, Namespace::LOCAL, Tag(42), b"not-an-index").expect("put wrong tag");
+            match keep_toolchain(&s, tc_missing, &[], &[wrong_tag_rec]) {
+                Err(RootError::NotIndexed { key: k, tag, .. }) => {
+                    assert_eq!(k, wrong_tag_rec);
+                    assert_eq!(tag, Tag(42));
+                }
+                other => panic!("expected RootError::NotIndexed(Tag(42)), got {other:?}"),
+            }
+        }
     }
 }
