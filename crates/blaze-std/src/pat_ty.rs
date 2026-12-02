@@ -1,5 +1,5 @@
 //! Zero-cost, `#![forbid(unsafe_code)]`, `#![no_std]` Finite Const Value-Set Pattern Types
-//! (`bstd::pat_ty`, `docs/v2/plan/design/refined-values.md`).
+//! (`bstd::pat_ty`, `docs/plan/design/refined-values.md`).
 //!
 //! # Two-Tier Design
 //! 1. **Compiler-native finite value-set pattern types (`#![blaze::pattern_types]`)**: backed by

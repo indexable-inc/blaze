@@ -1,5 +1,5 @@
 //! blaze-fetch: the sources of a project's dependencies, obtained by blaze itself
-//! (docs/v2/plan/design/fetch.md).
+//! (docs/plan/design/fetch.md).
 //!
 //! ```text
 //! Cargo.lock --plan--> units --Machine--> effects (lookup, HTTPS, put) --> one record a unit

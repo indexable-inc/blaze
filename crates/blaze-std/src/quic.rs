@@ -1,4 +1,4 @@
-//! QUIC as a sans-IO core (docs/v2/plan/design/std.md, `quic`; docs/v2/plan/design/http3-sans-io.md):
+//! QUIC as a sans-IO core (docs/plan/design/std.md, `quic`; docs/plan/design/http3-sans-io.md):
 //! blaze-http's [`Endpoint`], quinn-proto's QUIC under rustls with the HTTP/3 a WebTransport
 //! session needs on top, re-exported. It owns no socket, thread, timer or clock: it takes no
 //! `Cx` and no capability, so it cannot wait or touch the world.

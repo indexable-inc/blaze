@@ -1,5 +1,5 @@
 //! A file read whose length the caller already knows, in ONE trip: [`Dir::read_sized`]
-//! (docs/v2/plan/design/std.md, "End state: efficiency", piece 5).
+//! (docs/plan/design/std.md, "End state: efficiency", piece 5).
 //!
 //! [`Dir::read_all`] is a stat (`found`, so a missing file is `NotFound`) and then a
 //! [`Effect::ReadAll`]: two trips through the effect layer a file. A caller that has the

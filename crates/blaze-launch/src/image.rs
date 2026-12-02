@@ -1,6 +1,6 @@
 //! An image of placed code: what a launcher's first edit leaves in its memory, made once by
 //! the daemon and copied in by every later run of the same build
-//! (docs/v2/plan/design/launcher.md, "Placed code kept across runs").
+//! (docs/plan/design/launcher.md, "Placed code kept across runs").
 //!
 //! A launcher that starts is told its statics and the functions the runs before it called,
 //! each as a record, and places them: it checks every record against its id, lays out its

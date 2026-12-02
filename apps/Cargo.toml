@@ -144,7 +144,7 @@ std-allow-rust = [
 ]
 
 # The CEF binary distribution harness-browser links: fetched, verified against the pin and
-# mounted read-only for cef-dll-sys's build script (docs/v2/plan/design/native-inputs.md, D232).
+# mounted read-only for cef-dll-sys's build script (docs/plan/design/native-inputs.md, D232).
 [workspace.metadata.blaze.native.cef]
 pin = "pins/cef.json"
 env = "CEF_PATH"
@@ -475,7 +475,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
     "cfg(blaze_check)",
     # Set by blaze for every crate it compiles: what needs blaze's extensions (crates/blaze-std;
-    # docs/v2/plan/design/std.md, "Two builders").
+    # docs/plan/design/std.md, "Two builders").
     "cfg(blaze)",
 ] }
 unused_extern_crates = "warn"
@@ -521,7 +521,7 @@ type_complexity = "allow"
 wrong_self_convention = "allow"
 
 ## deny: allocation, dyn and clones are controlled mechanically
-## (docs/v2/plan.md). The lints marked `no baseline yet` were lowered from deny until their
+## (docs/plan.md). The lints marked `no baseline yet` were lowered from deny until their
 ## findings are fixed.
 redundant_clone = "warn" # no baseline yet; back to deny at zero findings
 clone_on_ref_ptr = "warn" # no baseline yet; back to deny at zero findings
@@ -540,7 +540,7 @@ useless_vec = "warn" # no baseline yet; back to deny at zero findings
 useless_borrows_in_formatting = "warn" # no baseline yet; back to deny at zero findings
 
 ## deny: every unsafe block says why it is sound, one operation each
-## (docs/v2/plan/design/unsafe.md)
+## (docs/plan/design/unsafe.md)
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "warn" # no baseline yet; back to deny at zero findings
 

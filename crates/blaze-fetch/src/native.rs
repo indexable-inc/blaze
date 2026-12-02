@@ -1,4 +1,4 @@
-//! A pinned native input's archive (docs/v2/plan/design/native-inputs.md, D232) into a record:
+//! A pinned native input's archive (docs/plan/design/native-inputs.md, D232) into a record:
 //! the pin's size and SHA-256 checked on the whole archive before a byte of it is decoded
 //! ([`verify`], whose [`Verified`] is the only way into [`record_in`], rule 74), then decoded
 //! and read as tar under [`Limits`], every entry placed by the one rule a `.crate`'s are

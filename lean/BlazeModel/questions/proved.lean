@@ -6,7 +6,7 @@ import BlazeModel.questions.widen_keeps_ok_and_converts_err
 
 /-!
 The first proofs over `?` (crates/hir-ty-lean/src/tests.rs, `QUESTIONS`;
-docs/v2/plan/design/proofs-for-sans-io.md, section 3, step b). `x?` is core's own `Try::branch`
+docs/plan/design/proofs-for-sans-io.md, section 3, step b). `x?` is core's own `Try::branch`
 at its instance, a match on the `ControlFlow` it gives, and core's own
 `FromResidual::from_residual` returned in its `Break` arm, its error converted by the `From` impl
 at the instance.

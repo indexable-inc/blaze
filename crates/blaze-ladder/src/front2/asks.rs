@@ -1,4 +1,4 @@
-//! D161 STEP 3 (docs/v2/plan/design/end-state.md, "a task that lacks a fact waits on it; nothing
+//! D161 STEP 3 (docs/plan/design/end-state.md, "a task that lacks a fact waits on it; nothing
 //! starts over"): front2's restart loops moved onto blaze-ask's one ask, each behind ONE seam,
 //! [`AsksMet`] (rule 78: the strategy is chosen at one place; tables/task.rs
 //! [`compare_asks`](super::tables::task::compare_asks) runs a body both ways and asserts equal

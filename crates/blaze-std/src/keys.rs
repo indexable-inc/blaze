@@ -1,4 +1,4 @@
-//! Keys (docs/v2/plan/design/std.md, "The rest of the set", `Keys`): the OS keychain and
+//! Keys (docs/plan/design/std.md, "The rest of the set", `Keys`): the OS keychain and
 //! hardware keys, by [`KeyName`]: sign, verify, decrypt, and fetch a [`Secret`]. Narrowed to
 //! named keys by [`Keys::only`], which never widens. A key in hardware never leaves it: it
 //! signs and decrypts, and a fetch of it is refused.

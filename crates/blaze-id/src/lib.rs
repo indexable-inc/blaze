@@ -1,4 +1,4 @@
-//! An item's identity (docs/v2/plan/design/bottom.md section 3).
+//! An item's identity (docs/plan/design/bottom.md section 3).
 //!
 //! An item is named two ways. An interned id (`FunctionId`, `ImplId`, ...) holds a `Gid`: an
 //! arena, its generation and the slot interning happened to reach the item in. It compares in
@@ -17,7 +17,7 @@
 //! - [`Carried`], a table that outlives a snapshot: it can only be keyed by a `Portable` key.
 //!
 //! It is `no_std` on `core` alone, without `alloc`: its one table is blaze-hash's, in the
-//! allocator its maker names. It is not on bstd (docs/v2/plan/design/std.md) yet:
+//! allocator its maker names. It is not on bstd (docs/plan/design/std.md) yet:
 //! bstd uses syntax only blaze accepts, and while cargo with the pinned nightly builds and
 //! tests blaze in the dev loop (AGENTS.md, `blaze-builds-blaze`; decision D25) a crate that
 //! must be verified now cannot depend on it. It moves to bstd when that rule returns to
@@ -38,7 +38,7 @@ pub use crate::carried::Carried;
 
 /// A value that means the same in every process and after any edit elsewhere in the
 /// workspace, so it may be written to a record or key a table that outlives a snapshot
-/// (docs/v2/plan/design/bottom.md section 3).
+/// (docs/plan/design/bottom.md section 3).
 ///
 /// Keys and the plain values a key is made of are `Portable`: content hashes, integers of a
 /// fixed width, text, and arrays, slices, tuples and options of `Portable` values. An interned

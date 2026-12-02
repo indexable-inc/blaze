@@ -3,7 +3,7 @@
 # root is not `#![no_std]`; lines naming `alloc` so; lines naming a `std` or `alloc`
 # collection or owning pointer (`Vec`, `Box`, `String`, `Rc`, `Arc`, `BTreeMap`, `BTreeSet`,
 # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only
-# shrinks; a crate with no row is held to 0 in every column (docs/v2/plan/design/bottom.md).
+# shrinks; a crate with no row is held to 0 in every column (docs/plan/design/bottom.md).
 # Written by scripts/src/bin/ambient.rs (`{"command": "write"}`), checked in CI.
 # crate	std	is_std	alloc	vec_box
 bgit	53	1	2	362

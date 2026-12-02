@@ -5,7 +5,7 @@
 //!
 //! What a disk allows, and the source: the tree's rule for names is "a name (create, rename,
 //! unlink) is durable only once its directory is synced. A file's sync covers its bytes, never
-//! its name" (docs/v2/plan/design/std.md, the strict name rule, decision D55), and sim.rs's own
+//! its name" (docs/plan/design/std.md, the strict name rule, decision D55), and sim.rs's own
 //! "A name is durable only once its directory is synced, as on a real disk". A `mkdir` is a
 //! create of a name in its parent and an `rmdir` an unlink of one: the same `fsync` of the
 //! parent's descriptor (Linux) or `F_FULLFSYNC` on it (macOS, std.md "The native calls the model

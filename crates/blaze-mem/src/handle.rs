@@ -1,4 +1,4 @@
-//! Generational handles (docs/v2/plan/design/memory.md, "Generational handles"): objects that
+//! Generational handles (docs/plan/design/memory.md, "Generational handles"): objects that
 //! are freed and their slots reused (plane tasks, I/O operations, timers, watch slots,
 //! live-patch sites) are named by `(index, generation)`. A handle to a freed object is
 //! detected, not dereferenced, even after its slot holds another.

@@ -214,8 +214,8 @@ pub enum Included<'a> {
     /// No file at that path, from a host with no [`ReadRoot`].
     Missing,
     /// The file at `path` under the unit's [`ReadRoot`], and its bytes. `path` is the
-    /// segments [`include_target`] gives joined by `/` (D60, docs/v2/plan/decisions.json: "an
-    /// include is bounded by the unit's source root and its digest goes in the read list"), so
+    /// segments [`include_target`] gives joined by `/` (D60, docs/plan/decisions.json: "an
+        /// include is bounded by the unit's source root and its digest goes in the read list"), so
     /// the read list names the file by where it is in the root, never by the machine's folder
     /// or the call's spelling: two calls naming one file from two folders read one subject, and
     /// a changed file finds its readers by its root-relative path. A path that is not
@@ -378,7 +378,7 @@ impl fmt::Display for HostError {
 impl core::error::Error for HostError {}
 
 /// Where a unit's sources came from: what bounds the files its includes may read (decision
-/// D60, docs/v2/plan/decisions.json).
+/// D60, docs/plan/decisions.json).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SourceOrigin {
     /// A workspace member inside a version-control checkout: it reads under the checkout's root.

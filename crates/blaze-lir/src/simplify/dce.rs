@@ -1,4 +1,4 @@
-//! Dead code and trivial branches (docs/v2/plan/design/backend-next.md, D100 point 1: the
+//! Dead code and trivial branches (docs/plan/design/backend-next.md, D100 point 1: the
 //! last pass of the linear simplify stage), and the one rewrite every pass of the stage makes
 //! its output with.
 //!

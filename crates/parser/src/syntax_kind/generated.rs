@@ -348,21 +348,21 @@ pub enum SyntaxKind {
     WRAP_BINDER_KW,
     UNSAFE_BINDER_CAST_EXPR,
     UNSAFE_BINDER_TYPE,
-    // blaze_verify's specification clauses (docs/v2/plan/design/verus.md), after the others too.
+    // blaze_verify's specification clauses (docs/plan/design/verus.md), after the others too.
     DECREASES_KW,
     ENSURES_KW,
     INVARIANT_KW,
     RECOMMENDS_KW,
     REQUIRES_KW,
     SPEC_CLAUSE,
-    // `#![blaze::uniq]`'s `uniq` (docs/v2/plan/design/edition.md, change 10), after the others
+    // `#![blaze::uniq]`'s `uniq` (docs/plan/design/edition.md, change 10), after the others
     // too. Only ever a contextual kind: where the grammar takes it as the keyword it goes in
     // the tree as a `MUT_KW` token, so no tree holds this kind.
     UNIQ_KW,
-    // blaze's error unions (`#![blaze::error_unions]`, docs/v2/plan/design/edition.md), after
+    // blaze's error unions (`#![blaze::error_unions]`, docs/plan/design/edition.md), after
     // the others too.
     UNION_TYPE,
-    // blaze's record types (`#![blaze::records]`, docs/v2/plan/design/records.md), after the
+    // blaze's record types (`#![blaze::records]`, docs/plan/design/records.md), after the
     // others too.
     RECORD_TYPE,
     // An outline lexer's token for a whole `fn` body (`LexedStr::new_outline`), after the
@@ -372,10 +372,10 @@ pub enum SyntaxKind {
     // Contextual `inline` keyword before `for` (`inline for x in expr { ... }`), after the
     // others too so every earlier kind keeps its discriminant.
     INLINE_KW,
-    // Postfix `.do` suspension expression (`expr.do`, docs/v2/plan/design/sans-io-machines.md),
+    // Postfix `.do` suspension expression (`expr.do`, docs/plan/design/sans-io-machines.md),
     // after the others too so every earlier kind keeps its discriminant.
     DO_EXPR,
-    // Lexical `defer { ... }` cleanup expression (`docs/v2/plan/design/sans-io-machines.md`),
+    // Lexical `defer { ... }` cleanup expression (`docs/plan/design/sans-io-machines.md`),
     // after the others too so every earlier kind keeps its discriminant.
     DEFER_EXPR,
     // Contextual `defer` keyword before `{` (`defer { ... }`), after the others too.

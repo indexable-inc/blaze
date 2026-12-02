@@ -413,7 +413,7 @@ impl Run<'_> {
         let Some(&doc_path) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "outline",
-                example: "a document path, e.g. `blaze-ctx outline docs/v2/plan/design/ctx.md`",
+                example: "a document path, e.g. `blaze-ctx outline docs/plan/design/ctx.md`",
             });
         };
         let arena = self.arena()?;

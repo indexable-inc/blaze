@@ -1,4 +1,4 @@
-//! TRIANGLE MESHES for blaze's CAD library (docs/v2/plan/design/end-state.md, D183): the mesher
+//! TRIANGLE MESHES for blaze's CAD library (docs/plan/design/end-state.md, D183): the mesher
 //! that turns the implicit kernel's field into a verified mesh ([`contour`]), and everything a
 //! mesh, from there or anywhere else, needs before a game can use it. Only [`contour`] reads the
 //! kernel (blaze-cad-field); every other module takes a mesh.

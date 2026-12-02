@@ -24,7 +24,7 @@ use rustc_span::{Symbol, sym};
 pub mod visit;
 
 /// blaze: the width of an integer type of the extension `#![blaze::arbitrary_ints]`
-/// (docs/v2/plan/lanes/frontend/arbitrary-ints.md): 1 to 127 bits, never 8, 16, 32 or 64. The
+/// (docs/plan/lanes/frontend/arbitrary-ints.md): 1 to 127 bits, never 8, 16, 32 or 64. The
 /// standard widths are the standard types (`u8` is [`UintTy::U8`], never `Bits` of 8), so
 /// [`IntWidth::new`] refuses them and every type has exactly one spelling.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

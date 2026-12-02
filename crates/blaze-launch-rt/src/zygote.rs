@@ -1,4 +1,4 @@
-//! The thin driver of a suite's zygote and of each test child (docs/v2/plan/design/test.md,
+//! The thin driver of a suite's zygote and of each test child (docs/plan/design/test.md,
 //! "End state", piece 9): the system calls `blaze_run::zygote::Pool` and `blaze_run::child::Child`
 //! ask for, and nothing else. The logic (what to fork, when to kill, how a run ended, what a
 //! report is, what an operation means) is all in those sans-IO machines, simulated in blaze-run.

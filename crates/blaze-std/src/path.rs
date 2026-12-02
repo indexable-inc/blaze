@@ -1,4 +1,4 @@
-//! Relative paths (docs/v2/plan/design/std.md, "Paths are relative"): a [`Path`] cannot hold
+//! Relative paths (docs/plan/design/std.md, "Paths are relative"): a [`Path`] cannot hold
 //! a root or `..`, so every open is beneath the [`crate::fs::Dir`] it is joined to. There is no
 //! current directory. A path is refused as it is made, with a [`PathError`] naming it and why.
 

@@ -1,7 +1,7 @@
 import Blaze.Result
 
 /-!
-Opaque items: step 0 of docs/v2/plan/design/proofs-for-sans-io.md, section 3. A type or function
+Opaque items: step 0 of docs/plan/design/proofs-for-sans-io.md, section 3. A type or function
 of the standard library that a property never looks inside is declared here, or in a generated
 module of its own, with no definition: a theorem about code that merely carries or calls it holds
 for every meaning of it.

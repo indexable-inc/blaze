@@ -571,7 +571,7 @@ fn includes_read_beside_the_calling_file_and_never_leave_the_source_root() {
     assert_eq!(included("fn p() -> &'static str { dep::include_str!(\"/etc/passwd\") }"), want(1, &[]));
 }
 
-/// Decision D60 (docs/v2/plan/decisions.json): "A workspace member may read any file under the
+/// Decision D60 (docs/plan/decisions.json): "A workspace member may read any file under the
 /// workspace's source root ... A fetched unit may read under its fetched root: the whole
 /// checkout for a git source, the package for a registry one", and "A path that leaves the
 /// bound is a typed refusal naming the call, the path and this decision". tempo's shape:

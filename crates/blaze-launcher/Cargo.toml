@@ -1,6 +1,6 @@
 [package]
 name = "blaze-launcher"
-description = "blaze's launcher (docs/v2/plan/design/launcher.md): the process a program runs in under `blaze run` and `blaze test`. The file it runs from is a clone of this binary beside a sidecar naming the program and the socket that serves its code records; it asks for a function's code at its first call"
+description = "blaze's launcher (docs/plan/design/launcher.md): the process a program runs in under `blaze run` and `blaze test`. The file it runs from is a clone of this binary beside a sidecar naming the program and the socket that serves its code records; it asks for a function's code at its first call"
 publish = false
 
 version.workspace = true

@@ -1625,7 +1625,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 // its one reader) is knowable from its text only when it writes every field: no
                 // base. `{ a: 9, ..base }` is the base's record type (state 1); `{ a: 1, .. }`
                 // and `{ .. }` are the EXPECTED record type's, whose unwritten fields take its
-                // defaults (state 3; docs/v2/plan/design/records.md, "Values"). Their names here
+                // defaults (state 3; docs/plan/design/records.md, "Values"). Their names here
                 // are a subset, so a schema filed from them would quietly drop the `..`: none is
                 // filed. With no record type expected such a literal is ill-formed (defaults of
                 // which type?), a user's error for the checker to name at the literal.

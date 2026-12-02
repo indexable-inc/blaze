@@ -1,4 +1,4 @@
-//! `&uniq` and `ref uniq` (`#![blaze::uniq]`, docs/v2/plan/design/edition.md, change 10).
+//! `&uniq` and `ref uniq` (`#![blaze::uniq]`, docs/plan/design/edition.md, change 10).
 //!
 //! In a crate that says `#![blaze::uniq]` ([`crate::Extensions::UNIQ`]), `uniq` is a keyword
 //! in exactly five places and an identifier everywhere else; in every other crate it is always

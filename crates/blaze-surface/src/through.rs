@@ -1,4 +1,4 @@
-//! How a reader of `ModuleScope` records finds a name (docs/v2/plan/design/bottom.md, "Globs
+//! How a reader of `ModuleScope` records finds a name (docs/plan/design/bottom.md, "Globs
 //! are edges, not copies"): who is asking ([`Asker`]) and what each visibility lets it name
 //! ([`SeenFrom`]), and a name through glob edges ([`through`]). The one home of both, for the
 //! resolver and for every reader of the records.

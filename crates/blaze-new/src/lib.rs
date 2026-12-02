@@ -2,7 +2,7 @@
 //! `src/util/vcs.rs` of cargo 1.101.0 (cad07cf8e5). For a package of a Rust edition it writes
 //! what cargo writes, byte for byte: the manifest, the source file, the ignore file, the
 //! repository, and the workspace's `members`. For a package of a blaze edition
-//! (docs/v2/plan/design/std.md, "The blaze edition: opting in") the manifest says
+//! (docs/plan/design/std.md, "The blaze edition: opting in") the manifest says
 //! `edition = "blaze-2026.11"` and the source is on bstd: a `main` that takes `&Cx` and the
 //! one grant it uses, `out: Out` (D104), and writes its line through it. Which it writes when no edition is asked is
 //! [`default_edition`]. cargo runs rustfmt on the source file it writes, which is formatted already;
@@ -31,7 +31,7 @@ use blaze_toml::{Document, EditError, Item, Limits, Origin, write_string};
 const LATEST_STABLE: &str = "2024";
 
 /// Whether this blaze ships bstd with itself and gives it to every crate of a blaze edition
-/// (docs/v2/plan/design/std.md, row S5d). Not yet: a package of the edition names bstd as a
+/// (docs/plan/design/std.md, row S5d). Not yet: a package of the edition names bstd as a
 /// dependency, so `new` can write one only where it is told where bstd is
 /// ([`NewOptions::bstd`]). Turning this to `true` makes the blaze edition what `new` and
 /// `init` write when no edition is asked, with no `bstd` line.
@@ -302,7 +302,7 @@ impl fmt::Display for NewError {
             NewError::NeedsBstd { edition } => write!(
                 f,
                 "a package of the blaze edition `{edition}` needs bstd, which blaze does not ship with \
-                 itself yet (docs/v2/plan/design/std.md, row S5d): say where its package is with \
+                 itself yet (docs/plan/design/std.md, row S5d): say where its package is with \
                  `--bstd <PATH>` (crates/blaze-std of blaze's source)"
             ),
             NewError::NotAString { exclude: true, written } => write!(f, "invalid non-string exclude path `{written}`"),

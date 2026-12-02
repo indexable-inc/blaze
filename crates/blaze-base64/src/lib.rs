@@ -1,4 +1,4 @@
-//! base64 (RFC 4648, sections 4 and 5), in place of the `base64` crate (docs/v2/plan/third-party.md:
+//! base64 (RFC 4648, sections 4 and 5), in place of the `base64` crate (docs/plan/third-party.md:
 //! blaze-http's proxy credentials, blaze-pg's SCRAM).
 //!
 //! An [`Engine`] is an alphabet and a padding rule: [`STANDARD`], [`STANDARD_NO_PAD`],

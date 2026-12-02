@@ -1,8 +1,8 @@
-//! `bstd::vt`: a terminal emulator core, sans-IO (docs/v2/plan/design/vt.md).
+//! `bstd::vt`: a terminal emulator core, sans-IO (docs/plan/design/vt.md).
 //!
 //! Bytes from a PTY go in; a screen, the replies the program asked for and the effects the host
 //! acts on come out as data. Nothing here reads a PTY, a clock or a file. The bar is ghostty's
-//! terminal core: every row of docs/v2/plan/design/vt-inventory.md is accepted with ghostty's
+//! terminal core: every row of docs/plan/design/vt-inventory.md is accepted with ghostty's
 //! effect, and each has a test.
 //!
 //! | module | what | state |

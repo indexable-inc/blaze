@@ -1,4 +1,4 @@
-//! Postfix `.do` suspension expressions (`docs/v2/plan/design/sans-io-machines.md`):
+//! Postfix `.do` suspension expressions (`docs/plan/design/sans-io-machines.md`):
 //! `foo.do`, `dir.open_write(opts).do?.flush().do?`, `a.do.b`, and float recovery `x.0.do`.
 
 use super::{has_run, parse_lines};

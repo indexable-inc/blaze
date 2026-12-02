@@ -1,4 +1,4 @@
-//! Addresses as types (docs/v2/plan/design/std.md, "Names are typed, and authority is
+//! Addresses as types (docs/plan/design/std.md, "Names are typed, and authority is
 //! stored"): a [`Scheme`], an [`Origin`] (a scheme, a host and a port: what bstd's
 //! `requests::Http::only` narrows to) and a [`Url`], each checked as it is made. A `Url` of any
 //! scheme is what bstd's `opener::Opener` hands to the user's default application; one with an

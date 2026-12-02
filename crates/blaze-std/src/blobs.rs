@@ -1,4 +1,4 @@
-//! An object store (docs/v2/plan/design/std.md, "The rest of the set", `Blobs`): bytes kept
+//! An object store (docs/plan/design/std.md, "The rest of the set", `Blobs`): bytes kept
 //! under the BLAKE3 of what they are, a [`BlobId`]. Made from a [`Dir`] ([`Blobs::beneath`]),
 //! over [`Kv`]: a blob is the key that spells its id in hex, so everything [`crate::kv`] says
 //! of durability holds here, with the same three forms of put and delete. A blob put

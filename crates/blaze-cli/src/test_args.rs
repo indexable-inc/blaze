@@ -1,4 +1,4 @@
-//! `blaze test`'s own arguments into the plan's settings (docs/v2/plan/design/test.md, "End
+//! `blaze test`'s own arguments into the plan's settings (docs/plan/design/test.md, "End
 //! state", "Filters"; piece 7): a pure function from the argument list to [`TestArgs`] (which
 //! gives [`blaze_run::plan::Config`]) or a typed [`TestArgsError`] naming the word.
 //!

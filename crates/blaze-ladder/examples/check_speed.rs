@@ -45,7 +45,7 @@ const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
 }
 ";
 const MOST_LENS: u32 = 64;
-/// The no-world rate of docs/v2/plan/design/typeck.md (bstd, every name unknown): the floor.
+/// The no-world rate of docs/plan/design/typeck.md (bstd, every name unknown): the floor.
 const FLOOR_BODIES_PER_S: f64 = 71_747.0;
 
 // Send/Sync probes by inherent-over-trait resolution (the `impls` crate's method): a type's

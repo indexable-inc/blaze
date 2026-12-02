@@ -1,4 +1,4 @@
-//! The launcher's run mode (docs/v2/plan/design/run.md, "End state (corrected 2026-11-16)",
+//! The launcher's run mode (docs/plan/design/run.md, "End state (corrected 2026-11-16)",
 //! piece 5; bottom.md section 11): the program's process under `blaze run`, its parent on the
 //! socket pair at descriptor 3, its code placed one record at a time on first call.
 //!

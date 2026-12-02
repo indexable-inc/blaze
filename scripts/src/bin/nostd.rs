@@ -1,5 +1,5 @@
 //! nostd: the check that bstd and blaze link no Rust std, and its progress meter. The port of `harness/v2/nostd.py`,
-//! deleted once both were run on the same tree and agreed (docs/v2/plan/design/scripts.md,
+//! deleted once both were run on the same tree and agreed (docs/plan/design/scripts.md,
 //! "Ports and their parity"). `DOC` below is what its usage error prints.
 //!
 //!     blaze run -q -p scripts --bin nostd -- '{"command": "check"}'
@@ -11,7 +11,7 @@
 
 /// What the usage error prints: harness/v2/nostd.py's docstring, with this script's commands.
 const DOC: &str = r#"nostd.py: the check of the rule ("bstd is `#![no_std]` with its own sys and runtime; no
-blaze crate links Rust's std"), and its progress meter (docs/v2/plan/design/sys.md, "Migration").
+blaze crate links Rust's std"), and its progress meter (docs/plan/design/sys.md, "Migration").
 
     blaze run -q -p scripts --bin nostd -- '{"command": "check"}'
     blaze run -q -p scripts --bin nostd -- '{"command": "progress"}'

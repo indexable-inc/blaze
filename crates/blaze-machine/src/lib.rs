@@ -1,5 +1,5 @@
 //! Blaze's sans-IO machine and one-shot lexical algebraic effect ABI
-//! (`docs/v2/plan/design/sans-io-machines.md`).
+//! (`docs/plan/design/sans-io-machines.md`).
 //!
 //! Both **explicit state-graph machines** (protocols, durability journals, transport lifecycles)
 //! and **compiled one-shot `suspend` coroutines** lower to this single `#![no_std]`, zero-global-heap,
@@ -694,7 +694,7 @@ impl<R, T> DoStep<R, T> {
     }
 }
 
-/// Compiled one-shot lexical `.do` state machine ABI (`docs/v2/plan/design/sans-io-machines.md`).
+/// Compiled one-shot lexical `.do` state machine ABI (`docs/plan/design/sans-io-machines.md`).
 ///
 /// Every `.do` workflow lowered through `split_do_machine_body_bounded` compiles to a movable
 /// zero-`Pin` state frame (`Self: Sized`), a `step` transition (initial entry when `answer` is

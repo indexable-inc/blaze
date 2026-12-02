@@ -135,9 +135,9 @@ pub(crate) fn build_edges<'a>(
                 add(doc_id.as_str(), c.id.as_str(), EdgeKind::ImplementedIn);
             }
         }
-        // Heuristic naming convention: `crates/blaze-<stem>` <-> `docs/v2/plan/design/<stem>.md`.
+        // Heuristic naming convention: `crates/blaze-<stem>` <-> `docs/plan/design/<stem>.md`.
         if let Some(stem) = c.name.as_str().strip_prefix("blaze-") {
-            let candidate = format_in!(alloc, "docs/v2/plan/design/{stem}.md");
+            let candidate = format_in!(alloc, "docs/plan/design/{stem}.md");
             if let Some(doc_id) = doc_ids.get(candidate.as_str()) {
                 add(c.id.as_str(), doc_id.as_str(), EdgeKind::DesignedBy);
                 add(doc_id.as_str(), c.id.as_str(), EdgeKind::ImplementedIn);

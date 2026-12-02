@@ -1,6 +1,6 @@
 [package]
 name = "blaze-effects"
-description = "The effect summary (docs/v2/plan/design/effect-check.md): one row of effect words (panic, alloc, block, diverge, state) per body instance, read off blaze-body's one body by a reach walk (which memory a pointer reaches, from which parameter, through shared or exclusive hops), settled over the call graph's strongly connected components bottom-up, and the checks on it: a declared `expect(..)` list, the legacy absences (`pure`, `noalloc`, `nopanic`, `nonblocking`) as bounds, and a closure passed to a parameter whose type parameter carries a row"
+description = "The effect summary (docs/plan/design/effect-check.md): one row of effect words (panic, alloc, block, diverge, state) per body instance, read off blaze-body's one body by a reach walk (which memory a pointer reaches, from which parameter, through shared or exclusive hops), settled over the call graph's strongly connected components bottom-up, and the checks on it: a declared `expect(..)` list, the legacy absences (`pure`, `noalloc`, `nopanic`, `nonblocking`) as bounds, and a closure passed to a parameter whose type parameter carries a row"
 publish = false
 
 version.workspace = true

@@ -1,4 +1,4 @@
-//! Turning data into instructions (docs/v2/plan/design/std.md, "The rest of the set", `Code`):
+//! Turning data into instructions (docs/plan/design/std.md, "The rest of the set", `Code`):
 //! make a region of memory executable, and load a module of native code. What live patching
 //! and a JIT hold; nothing else can do either. Narrowed to one module by [`Code::only`], which
 //! never widens: a narrowed one loads that module and makes nothing else executable.

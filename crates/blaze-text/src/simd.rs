@@ -1,4 +1,4 @@
-//! The vector routines, in `core::simd` (docs/v2/plan/design/std.md, "SIMD"), each with its
+//! The vector routines, in `core::simd` (docs/plan/design/std.md, "SIMD"), each with its
 //! scalar twin; the tests hold the two equal on random input at every alignment.
 //!
 //! Digit runs are not here: measured on integers of 1 to 20 digits, a vector compare for the

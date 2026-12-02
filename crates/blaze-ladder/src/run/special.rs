@@ -1,4 +1,4 @@
-//! The run's ROOTS and its SPECIAL RECORDS (docs/v2/plan/design/run.md, "The cut to the lazy
+//! The run's ROOTS and its SPECIAL RECORDS (docs/plan/design/run.md, "The cut to the lazy
 //! parent (D124)", "The entry (ladder)"): the one home of what `blaze run`'s parent needs before
 //! its first `Need` and of every code record it serves that is not an item's instance.
 //!

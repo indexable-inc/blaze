@@ -905,8 +905,8 @@ pub(crate) struct Cells<'a, N> {
     /// the built-in attribute scope of a one-segment attribute call ([`Outcome::Inert`]).
     builtin_attrs: AVec<'a, N>,
     /// The root's `#![blaze::arbitrary_ints]`: `u24`, `i80` are builtin types in this crate's
-    /// language prelude (docs/v2/plan/design/arbitrary-ints.md, "The opt-in").
-    arbitrary_ints: bool,
+    /// language prelude (docs/plan/design/arbitrary-ints.md, "The opt-in").
+        arbitrary_ints: bool,
     /// The crate's effective macro expansion recursion limit (`#![recursion_limit = "N"]`).
     recursion_limit: u32,
     /// The item each call is written on (`MacroCallDecl::item`), by call: a derive's helper

@@ -5,7 +5,7 @@ date: 2026-11-26
 ---
 # Third-party dependencies, to zero
 
-Andrew, 2026-11-15: "we should have 0 third party". `docs/v2/plan/design/bottom.md` ("Also decided
+Andrew, 2026-11-15: "we should have 0 third party". `docs/plan/design/bottom.md` ("Also decided
 on 2026-11-15") makes it a rule: every crate the `blaze` binary links depends only on crates of
 this workspace, a gate ratchet holds the count per crate and lets it only fall, and a new crate
 starts at zero. The ratchet is `scripts/src/bin/thirdparty.rs`, with its lists

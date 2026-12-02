@@ -3,7 +3,7 @@
 //! the link read, the proof's outputs). Unsafe for `mmap` and `MapViewOfFile`; what it hands out
 //! is a `&[u8]`, never a pointer.
 //!
-//! Mapped bytes come from disk and are untrusted (docs/v2/plan/design/unsafe.md): [`Mapped`]
+//! Mapped bytes come from disk and are untrusted (docs/plan/design/unsafe.md): [`Mapped`]
 //! gives bytes, which any bit pattern is, and nothing typed. A reader that views them as more (a
 //! header read in place, a column of an image) checks their content hash and bounds-checks every
 //! offset against the mapping's length first, as `blaze-image` checks its page groups.

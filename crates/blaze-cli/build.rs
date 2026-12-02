@@ -10,7 +10,7 @@
 //!
 //! Also computes all 5 compiler-stage source-closure digests (`EXPANDER_SOURCE`,
 //! `LOWERING_SOURCE`, `BODY_CHECKER_SOURCE`, `NAMES_SOURCE`, `CODE_BUILDER_SOURCE`; D105,
-//! `docs/v2/plan/design/producer-id.md`, Rule 21) via a single `blaze-producers` workspace walk
+//! `docs/plan/design/producer-id.md`, Rule 21) via a single `blaze-producers` workspace walk
 //! mixed with target/debug_assertions build settings, written to `$OUT_DIR/stage_producers.rs`.
 //! Rebuilding `blaze-cli` after editing CLI/TUI/linker glue changes the binary's `LC_UUID`
 //! without invalidating cached compiler records in `~/.blaze`.

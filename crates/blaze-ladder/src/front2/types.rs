@@ -2954,7 +2954,7 @@ pub(super) fn children_into(v: &View<'_>, t: lf::TypeId, out: &mut impl FnMut(lf
 }
 
 // ---------------------------------------------------------------------------------------------
-// Region slots beside the made types (D148, piece L1a; docs/v2/plan/design/flow.md "Lifetimes
+// Region slots beside the made types (D148, piece L1a; docs/plan/design/flow.md "Lifetimes
 // are produced once and carried beside the types"). The walk that interns a written type
 // pushes, for each type it makes, that type's slots in `regions::each_slot_node`'s order: a
 // node's own first, then its children's in order. Nothing reads a signature's text for its

@@ -19,8 +19,8 @@ pub enum PatternKind<I: Interner> {
     Or(I::PatList),
     NotNull,
     /// blaze: the variant of the base enum at `index` (`#![blaze::pattern_types]`,
-    /// docs/v2/plan/design/edition.md, section 8). A set of variants is one `Variant`, or an
-    /// `Or` of several sorted by index with none twice; the set of every variant is never a
+    /// docs/plan/design/edition.md, section 8). A set of variants is one `Variant`, or an
+        /// `Or` of several sorted by index with none twice; the set of every variant is never a
     /// pattern, it is the base type itself. The layout, ABI and code identity of a variant
     /// refinement are its base enum's.
     Variant {

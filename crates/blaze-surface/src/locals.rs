@@ -1,4 +1,4 @@
-//! [`Local`] and [`LocalTable`]: an item as a small number inside one task (docs/v2/plan/design/
+//! [`Local`] and [`LocalTable`]: an item as a small number inside one task (docs/plan/design/
 //! bottom.md, point 3).
 
 use core::cmp::Ordering;

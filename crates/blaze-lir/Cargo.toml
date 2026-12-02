@@ -1,6 +1,6 @@
 [package]
 name = "blaze-lir"
-description = "LIR, blaze's low-level IR: one monomorphized function after layout, the ABI and drop elaboration, as flat columns with Rust's facts as flags and attribute rows; its builder, verifier, text form and blaze-format record (docs/v2/plan/design/lir.md)"
+description = "LIR, blaze's low-level IR: one monomorphized function after layout, the ABI and drop elaboration, as flat columns with Rust's facts as flags and attribute rows; its builder, verifier, text form and blaze-format record (docs/plan/design/lir.md)"
 publish = false
 
 version.workspace = true

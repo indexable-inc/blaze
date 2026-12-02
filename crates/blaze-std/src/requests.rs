@@ -1,4 +1,4 @@
-//! Making requests (docs/v2/plan/design/std.md, "Capabilities are layered, and each has
+//! Making requests (docs/plan/design/std.md, "Capabilities are layered, and each has
 //! providers"): [`Http`], "may make requests to these origins". One type with three providers,
 //! chosen where it is made, so `fn sync(cx: &Cx, http: &Http)` runs natively, in a worker and
 //! in a test unchanged:

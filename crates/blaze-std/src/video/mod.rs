@@ -1,4 +1,4 @@
-//! Video as sans-IO cores (docs/v2/plan/design/std.md, "Gpu, video and images"):
+//! Video as sans-IO cores (docs/plan/design/std.md, "Gpu, video and images"):
 //! an [`Encoder`] takes [`Frame`]s and gives [`Packet`]s, and a [`Muxer`] takes packets and
 //! gives the bytes of a container. Neither takes a capability or reads a clock: a frame's time
 //! is data, in ticks of a timescale the caller picks. Writing the bytes is the caller's: they go

@@ -1,4 +1,4 @@
-//! The head record of a suite (docs/v2/plan/design/test.md, "End state", piece 3): one row per
+//! The head record of a suite (docs/plan/design/test.md, "End state", piece 3): one row per
 //! test with its last outcome, the address its kept pass is filed at, how long its last run took
 //! and the range of its asks in one shared asks table; and the read table, each outside read any
 //! test asked with the digest it answered when the head was written. A `blaze test` request

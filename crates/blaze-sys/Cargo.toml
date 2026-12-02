@@ -1,6 +1,6 @@
 [package]
 name = "blaze-sys"
-description = "blaze's one home for system calls (docs/v2/plan/design/sys.md): `#![no_std]`, no dependency but `core`, typed per operation. Linux by raw system call (no libc), macOS through libSystem's symbols, Windows through ntdll and kernel32; what is not built is a typed refusal naming it"
+description = "blaze's one home for system calls (docs/plan/design/sys.md): `#![no_std]`, no dependency but `core`, typed per operation. Linux by raw system call (no libc), macOS through libSystem's symbols, Windows through ntdll and kernel32; what is not built is a typed refusal naming it"
 publish = false
 
 version.workspace = true

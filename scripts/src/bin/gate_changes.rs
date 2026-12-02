@@ -1,6 +1,6 @@
 //! gate_changes: which tier of blaze.yaml a change runs (its `changes` job). The port of
 //! `.github/scripts/gate_changes.py`, deleted once both were run on the same inputs and agreed
-//! (docs/v2/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what it prints when
+//! (docs/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what it prints when
 //! not given one argument; it says what each path list is.
 //!
 //!     blaze run -q -p scripts --bin gate_changes -- '{"tier": "gate", "repository": "indexable-inc/blaze", "base": SHA, "head": SHA}'

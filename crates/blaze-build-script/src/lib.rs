@@ -1,4 +1,4 @@
-//! A build script's run as blaze keys and keeps it (docs/v2/plan/design/build-scripts.md), sans-IO.
+//! A build script's run as blaze keys and keeps it (docs/plan/design/build-scripts.md), sans-IO.
 //!
 //! A build script is user code: it runs only in the sandbox (rule 9), as a `wasm32-wasip1`
 //! module in crates/blaze-proc-macro's runner, with the environment Cargo documents and nothing

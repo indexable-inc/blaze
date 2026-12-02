@@ -1,5 +1,5 @@
 //! blaze: compile-time reflection in the solver (`#![feature(blaze_comptime)]`,
-//! docs/v2/plan/design/comptime.md, phase 2, and `rustc_type_ir::reflect`).
+//! docs/plan/design/comptime.md, phase 2, and `rustc_type_ir::reflect`).
 //!
 //! - The builtin candidates of `Struct`, `Enum`, `Field<B>`, `Variant<B>`, `FnItem` and
 //!   `MemoPoint`
@@ -116,8 +116,8 @@ where
     }
 
     /// What `self_ty: TypeOf` and `<self_ty as TypeOf>::Type` answer
-    /// (docs/v2/plan/design/type-of.md): for `Described<'a, D, Args>`, `D` is normalized
-    /// first (an anonymous constant is evaluated here, within the evaluator's step limit), then
+    /// (docs/plan/design/type-of.md): for `Described<'a, D, Args>`, `D` is normalized
+        /// first (an anonymous constant is evaluated here, within the evaluator's step limit), then
     /// the interner reads its value tree. Any other self type is refused.
     pub(super) fn type_of_answer(
         &mut self,

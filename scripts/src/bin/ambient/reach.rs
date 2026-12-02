@@ -1,5 +1,5 @@
 //! The reach ratchet (rule 75 "nothing ambient"; decisions D102 and D104,
-//! docs/v2/plan/decisions.json): the heap's sibling. It counts each crate's calls that reach the
+//! docs/plan/decisions.json): the heap's sibling. It counts each crate's calls that reach the
 //! clock, the environment and process facts, randomness, the process's exit or a whole world
 //! with no caller handing the capability, outside test code (the ONE definition of test code:
 //! `walk`, `scan_file`, as the count of `std` reads it), and holds each crate to its row of

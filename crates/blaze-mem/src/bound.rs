@@ -1,4 +1,4 @@
-//! Bounds that are shares of a parent's (docs/v2/plan/design/bounds-have-parents.md, D228).
+//! Bounds that are shares of a parent's (docs/plan/design/bounds-have-parents.md, D228).
 //!
 //! A sub-allocator is made from the allocator whose work it serves, never beside it:
 //! `frame.child(ChildOpts { name, share }, tag)` takes its share out of the frame's bound at

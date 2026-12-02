@@ -3,7 +3,7 @@
 Base: rust-lang/rust `16d1ffac17ad8b739e32483ac2e65fe7e1804977`, nightly-2026-10-27.
 
 `src/` is upstream's `compiler/rustc_type_ir/src` at the base commit with the series below
-applied in order (`docs/v2/plan/design/end-state.md`, D175). `tools/solver_sync.py`
+applied in order (`docs/plan/design/end-state.md`, D175). `tools/solver_sync.py`
 replaces the base on every toolchain bump and replays the series; it stops at the first patch
 that no longer applies, naming it. Each `### NNNN-name` heading is `patches/NNNN-name.patch`, a
 diff of `src/` taken with `a/` and `b/` prefixes. To change the series: edit `src/`, regenerate
@@ -41,8 +41,8 @@ gains a scope:
 - rustc's two asserts are kept, comparing results by value. The file has its own tests.
 
 Why: blaze's database is shared by `&` across worker threads
-(`docs/v2/plan/design/end-state.md`, D179), and solved goals are reused across queries. rustc's cache is one `HashMap` behind one lock for the session.
-Lane db's notes: `docs/v2/plan/lanes/db/trait-solver.md`.
+(`docs/plan/design/end-state.md`, D179), and solved goals are reused across queries. rustc's cache is one `HashMap` behind one lock for the session.
+Lane db's notes: `docs/plan/lanes/db/trait-solver.md`.
 
 ### 0004-unsafe-code-policy
 
@@ -53,7 +53,7 @@ with its `// SAFETY:` argument:
 - the `unsafe impl GenericTypeVisitable` impls of `generic_visit`;
 - the one emitted by `TrivialTypeTraversalImpls!`.
 
-Why: `docs/v2/plan/design/unsafe.md`. `rustc_type_ir_macros`' patch `0001` lets the derive's
+Why: `docs/plan/design/unsafe.md`. `rustc_type_ir_macros`' patch `0001` lets the derive's
 own `unsafe impl` through the `deny`.
 
 ### 0005-simplified-type-ord
@@ -102,7 +102,7 @@ Why: hir-ty's shape table proves auto-trait and one-impl `Copy`/`Clone` goals th
 proves through the search graph. Answered without charging depth, a goal near the recursion
 limit held in blaze where rustc overflows (E0275). An answer that stands for an evaluation now
 fits in, and costs, the depth the search graph would give it
-(`docs/v2/plan/lanes/frontend/fast-trait.md`, "Depth"; `v2/requests/db-ty.md`, "the shape table
+(`docs/plan/lanes/frontend/fast-trait.md`, "Depth"; `v2/requests/db-ty.md`, "the shape table
 charges search-graph depth as rustc does").
 
 ### 0008-def-id-is-local
@@ -127,7 +127,7 @@ What:
   (`SmallVec<[TyOrConstInferVar; 2]>`) and `SubRoots` (`SmallVec<[TyVid; 2]>`), not `ThinVec`s.
   `rustc_next_trait_solver`'s patch `0007-solver-temporaries-kept` builds them.
 
-Why: blaze holds the solver's warm paths to zero allocations (`docs/v2/plan/lanes/mem/db-solver.md`,
+Why: blaze holds the solver's warm paths to zero allocations (`docs/plan/lanes/mem/db-solver.md`,
 items 8 and 10). A `HashSet` allocates on its first insert, so `ValidateBoundVars` (every
 `Binder::bind_with_vars` and `map_bound` with debug assertions), `TypeWalker`, the outlives
 collector and `MaxUniverse` each allocated where rustc's own build, with `nightly`, keeps the
@@ -148,7 +148,7 @@ lock (`WRITER`, `SHARD`). `Cargo.toml` (blaze's) depends on `blaze-mem`, `blaze-
 Why: blaze makes a cache per interner, and drops it when the interner's generation is evicted
 (`hir-ty`'s `next_solver::interner::tls_cache`). In `Box`es a fresh cache made about two dozen
 heap allocations the first time it was used, so re-solving an unchanged body allocated
-(`docs/v2/plan/lanes/mem/db-solver.md`, items 8 and 10). On macOS a `std` mutex boxes a pthread
+(`docs/plan/lanes/mem/db-solver.md`, items 8 and 10). On macOS a `std` mutex boxes a pthread
 mutex the first time it is locked, which cost one more allocation per shard and writer used;
 `parking_lot`'s allocates nothing to make or lock. Blocks come from reserved regions, so a
 fresh cache's tables cost the global allocator nothing, and the blocks of an evicted cache are
@@ -163,7 +163,7 @@ What: `lang_items::SolverTraitLangItem` has `ArbitraryInt`, `ArbitrarySigned`, `
 `IntTryFrom`, the markers of `#[blaze::arbitrary_ints]` (`core::num::arbitrary`).
 `rustc_next_trait_solver`'s patch `0011-int-marker-builtins` answers them.
 
-Why: blaze's integers of any width (`docs/v2/plan/lanes/frontend/arbitrary-ints.md`) get their
+Why: blaze's integers of any width (`docs/plan/lanes/frontend/arbitrary-ints.md`) get their
 trait impls as blanket impls in core over markers the solver answers from the type, which needs
 the solver to know the markers by lang item.
 
@@ -184,7 +184,7 @@ What: `Interner::trait_is_sealed`, a provided method that answers `false`. hir-t
 answers `TraitFlags::SEALED` (`#[blaze::sealed]`). `rustc_next_trait_solver`'s patch
 `0013-sealed-traits-knowable` asks it.
 
-Why: blaze's sealed traits (docs/v2/plan/lanes/frontend/sealed-orphan.md, `hir-ty-coherence`):
+Why: blaze's sealed traits (docs/plan/lanes/frontend/sealed-orphan.md, `hir-ty-coherence`):
 no crate but a sealed trait's own may implement it, so coherence may not assume a downstream
 crate could. A provided method keeps every other interner unchanged; a program with no `#[blaze::sealed]`
 solves exactly as before.
@@ -209,7 +209,7 @@ recorded as one on 2026-11-03 (lane solverkey) so the series replays to `src/`.
 ### 0016-reflected-binders
 
 What: compile-time reflection's field binders (`#![feature(blaze_comptime)]`,
-docs/v2/plan/design/comptime.md, phase 2): `src/reflect.rs` (`ReflectedVar`,
+docs/plan/design/comptime.md, phase 2): `src/reflect.rs` (`ReflectedVar`,
 `ReflectedDomain`, `ReflectContainer` and the helpers that instantiate a reflected variable and
 fold, visit and flag its container); `BoundVariableKind::Reflected`, whose container folds,
 visits and flags with its binder (binder.rs, flags.rs); the `Interner` methods
@@ -261,7 +261,7 @@ different when at least one is an alias: two aliases that are not the same alias
 against a parameter, placeholder or value.
 
 Why: blaze's generic const expressions (`#![feature(blaze_const_exprs)]`,
-docs/v2/plan/design/ownership.md) are anonymous constants with their owner's arguments; two of
+docs/plan/design/ownership.md) are anonymous constants with their owner's arguments; two of
 them that still name generic parameters are one constant when they have one normal form
 (`{ N + M }` and `{ M + N }`), which hir-ty computes (`const_exprs::same_expression`). Without
 an expression on either side the interner answers `false` after two matches, so a crate without

@@ -1,4 +1,4 @@
-//! Budgets (docs/v2/plan/design/std.md, "Budgets ride the same way"): a capability with a
+//! Budgets (docs/plan/design/std.md, "Budgets ride the same way"): a capability with a
 //! limit is narrower than one without, and exceeding it is a typed outcome, never a stall.
 //! [`crate::net::Net::limit`] is a `Net`'s byte limit and [`crate::fs::Dir::quota`] a
 //! directory's; both count in a [`Budget`], bstd's own accounting, and end in an [`Over`].

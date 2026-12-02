@@ -1,4 +1,4 @@
-//! Heat by sampling (docs/v2/plan/design/backend-next.md, D100 point 4): how a running program is
+//! Heat by sampling (docs/plan/design/backend-next.md, D100 point 4): how a running program is
 //! watched so its hot functions are found. A sample is the program counter, the frame pointer and
 //! the link register of one program thread, the return address in its frame record (`[fp + 8]`,
 //! read only after `fp` is checked against that thread's stack bounds), and the code word at the

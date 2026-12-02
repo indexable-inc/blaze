@@ -1,5 +1,5 @@
 //! What a run used and where its time went, for every program on bstd by default (D178,
-//! docs/v2/plan/design/end-state.md): no crate above bstd adds a line for it.
+//! docs/plan/design/end-state.md): no crate above bstd adds a line for it.
 //!
 //! Each worker keeps one [`Cell`]: aggregates, each bounded and allocation-free on the hot path
 //! (every buffer is reserved when the cell is made and never grows). At exit, after the pool

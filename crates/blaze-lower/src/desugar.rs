@@ -239,16 +239,16 @@ impl Machine<'_, '_, '_, '_> {
         self.put_expr(Expr::Await(e), r)
     }
 
-    /// `EXPR.do`: one-shot lexical algebraic effect suspension (`docs/v2/plan/design/sans-io-machines.md`).
-    ///
+    /// `EXPR.do`: one-shot lexical algebraic effect suspension (`docs/plan/design/sans-io-machines.md`).
+        ///
     /// Unlike `.await`, `.do` is legal in any function body without `async`; typeck proves
     /// `T: Request` and projects `<T as Request>::Answer`.
     pub(crate) fn do_op(&mut self, e: ExprId, r: Range) -> ExprId {
         self.put_expr(Expr::Do(e), r)
     }
 
-    /// `defer { body }`: lexical scope-exit cleanup block (`docs/v2/plan/design/sans-io-machines.md`).
-    pub(crate) fn defer_op(&mut self, body: ExprId, r: Range) -> ExprId {
+    /// `defer { body }`: lexical scope-exit cleanup block (`docs/plan/design/sans-io-machines.md`).
+        pub(crate) fn defer_op(&mut self, body: ExprId, r: Range) -> ExprId {
         self.put_expr(Expr::Defer(body), r)
     }
 

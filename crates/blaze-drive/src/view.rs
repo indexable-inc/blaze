@@ -1,4 +1,4 @@
-//! A unit's view of a body (docs/v2/plan/design/test.md, "The order as built (D191)").
+//! A unit's view of a body (docs/plan/design/test.md, "The order as built (D191)").
 //!
 //! A body in a file that several units hold (a package's library and its library compiled for
 //! tests; a library and a binary that both `mod` one file) is CHECKED by every one of them: each

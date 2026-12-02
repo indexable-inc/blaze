@@ -1,4 +1,4 @@
-//! blaze's C toolchain driver (D174; docs/v2/plan/design/c.md "The toolchain side"). The
+//! blaze's C toolchain driver (D174; docs/plan/design/c.md "The toolchain side"). The
 //! pinned clang runs natively, as blaze's own tool, inside blaze-cfront: a small helper linked
 //! to the pinned clang's libraries whose virtual file system has nothing but what blaze serves
 //! it, over one channel, file by file. So blaze learns every lookup, found or missing, and a

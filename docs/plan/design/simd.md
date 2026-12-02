@@ -111,14 +111,14 @@ and set, in order). An edit recompiles each clone of the edited function.
 
 ## 4. The differentiator and GPU kernels
 
-`#[blaze::differentiable(symbolic)]` ([autodiff](../../../future/autodiff.md), layer 2) lifts
+`#[blaze::differentiable(symbolic)]` ([autodiff](../../future/autodiff.md), layer 2) lifts
 `Simd<f32|f64, N>` by scalarizing: a lane-wise `simd_*` intrinsic becomes N scalar nodes, a
 reduction a fold, a swizzle a renaming. No vector sort enters the graph, so the derivative
 rules and the e-graph stay scalar; lowering emits `Simd` again where N isomorphic lane
 expressions remain. Next step: the lift's intrinsic table gains the lane-wise float operations
 (blaze-diff is not on main; commit d12e99d15a holds it).
 
-Kernels ([gpu](../../../future/gpu/plan.md)) use the same types: `vec2/3/4` are
+Kernels ([gpu](../../future/gpu/plan.md)) use the same types: `vec2/3/4` are
 `Simd<f32, 2|3|4>`, masks `Mask<i32, N>`. The SPIR-V lowering maps `Simd<T, N>` for N in 2..=4
 to `OpTypeVector`, lane-wise intrinsics to the vector forms of the scalar opcodes,
 `simd_swizzle!` to `OpVectorShuffle`, `Mask` to a `bool` vector with `select` as `OpSelect`,

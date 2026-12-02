@@ -1,4 +1,4 @@
-//! Spans and events (docs/v2/plan/design/std.md, "Nothing is global"): recorded through the
+//! Spans and events (docs/plan/design/std.md, "Nothing is global"): recorded through the
 //! task's [`crate::Cx`] (`cx.span(..)`, `cx.event(..)`) into the recorder its `Io` owns, which
 //! every context reaches from the root one. There is no global recorder.
 //!

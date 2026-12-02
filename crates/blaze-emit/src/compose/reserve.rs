@@ -1,4 +1,4 @@
-//! The registers no home takes (docs/v2/plan/design/backend-next.md D100 point 5, "homes and
+//! The registers no home takes (docs/plan/design/backend-next.md D100 point 5, "homes and
 //! eviction"): the analysis pass gives a value live across blocks a register for its whole
 //! interval; the emission pass gives a value defined and last used in one block any register no
 //! home holds over its interval, and evicts such a value to its cell when none is free. That

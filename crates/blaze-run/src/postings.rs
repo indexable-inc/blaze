@@ -1,4 +1,4 @@
-//! The postings record of a suite (docs/v2/plan/design/test.md, "End state"): for each ask (a
+//! The postings record of a suite (docs/plan/design/test.md, "End state"): for each ask (a
 //! function a test entered, or an outside read it made), the tests whose kept result asked it.
 //! It is how `blaze test` finds the tests an edit can affect FORWARD from what changed: one binary
 //! search per changed ask, in place, with no graph held in memory and no scan of the tests.

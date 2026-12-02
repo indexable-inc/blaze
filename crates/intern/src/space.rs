@@ -1,5 +1,5 @@
 //! The reserved region every interner of the process keeps its values and probe tables in
-//! (docs/v2/plan/design/memory.md, "tables, interners and columns"): 64 GiB of address space
+//! (docs/plan/design/memory.md, "tables, interners and columns"): 64 GiB of address space
 //! reserved on first use, committed as it fills, never moved, reused or freed, its pages
 //! counted under [`Tag::Intern`] and backed by huge pages where the kernel offers them.
 //!

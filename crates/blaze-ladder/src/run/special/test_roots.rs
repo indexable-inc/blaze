@@ -1,4 +1,4 @@
-//! THE ROOTS OF ONE TEST'S RUN (docs/v2/plan/design/test.md, "End state", "One process per
+//! THE ROOTS OF ONE TEST'S RUN (docs/plan/design/test.md, "End state", "One process per
 //! test", piece 8): `blaze test` enters row n of a unit's tests record in a process of its own,
 //! through the same lazy parent `blaze run` starts a program with (blaze-cli run_parent.rs
 //! `Lazy`, own_process.rs): one builder, work at item grain, a run compiles what is called.

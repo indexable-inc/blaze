@@ -1,6 +1,6 @@
 [package]
 name = "blaze-consteval"
-description = "The constant evaluator (docs/v2/plan/design/consteval.md): `const` items, `static` initialisers, array lengths, enum discriminants, inline `const` blocks and the `const fn` calls in them, interpreted over the checker's typed body form with an explicit stack, step and memory bounds and memory with provenance; each value a record of bytes and relocations"
+description = "The constant evaluator (docs/plan/design/consteval.md): `const` items, `static` initialisers, array lengths, enum discriminants, inline `const` blocks and the `const fn` calls in them, interpreted over the checker's typed body form with an explicit stack, step and memory bounds and memory with provenance; each value a record of bytes and relocations"
 publish = false
 
 version.workspace = true

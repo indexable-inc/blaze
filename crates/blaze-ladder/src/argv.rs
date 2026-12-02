@@ -1,5 +1,5 @@
 //! The program's argument vector: the one source of what a started program is told about its
-//! command line (docs/v2/plan/design/run.md, "What a program is given": the run spec holds "its
+//! command line (docs/plan/design/run.md, "What a program is given": the run spec holds "its
 //! arguments"; bstd's `Args`: "the program's own name first").
 //!
 //! Every start reads this one value (rule 30):

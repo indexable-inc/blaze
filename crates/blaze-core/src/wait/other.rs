@@ -1,5 +1,4 @@
-//! The waits of a target with no kernel waits of its own beside a sleep (WASI, the seed of
-//! docs/future/bootstrap.md).
+//! The waits of a target with no kernel waits of its own beside a sleep (e.g. WASI).
 
 use std::{convert::Infallible, io};
 

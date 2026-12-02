@@ -1,5 +1,5 @@
 //! A `u16` as a [`SyntaxKind`], checked: the crate's one transmute outside the lexer's vector
-//! loads (docs/v2/plan/design/unsafe.md). The safe version is a `match` of every kind or a
+//! loads (docs/plan/design/unsafe.md). The safe version is a `match` of every kind or a
 //! table of them, which `generated.rs` has neither of; a table costs a load per conversion
 //! where this costs the compare it makes anyway.
 

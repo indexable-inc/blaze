@@ -1,6 +1,6 @@
 [package]
 name = "scripts"
-description = "The repository's scripts, one binary each (src/bin/<name>.rs), built and run by the pinned released blaze: `blaze run -p scripts --bin <name> -- '<json>'` (docs/v2/plan/design/scripts.md)"
+description = "The repository's scripts, one binary each (src/bin/<name>.rs), built and run by the pinned released blaze: `blaze run -p scripts --bin <name> -- '<json>'` (docs/plan/design/scripts.md)"
 publish = false
 
 version.workspace = true

@@ -1,4 +1,4 @@
-//! The tape records of a property test (docs/v2/plan/design/test.md, "End state: property,
+//! The tape records of a property test (docs/plan/design/test.md, "End state: property,
 //! differential and end-to-end tests", A "Records", and G. Pieces item 4): the FAILING tape (the
 //! least tape of a failure, replayed first in every later run of that test), the REGRESSION tapes
 //! (failing tapes that later passed, replayed in every foreground run), the CORPUS (tapes the

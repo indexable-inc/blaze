@@ -5,7 +5,7 @@ import BlazeModel.traits.provided_agree
 
 /-!
 The first proof over methods of trait impls (crates/hir-ty-lean/src/tests.rs, `TRAITS`;
-docs/v2/plan/design/proofs-for-sans-io.md, section 3 step b). Each call reaches the impl's
+docs/plan/design/proofs-for-sans-io.md, section 3 step b). Each call reaches the impl's
 method that static dispatch picks, a function named `<type>.<trait>.<method>`: a square and a
 rectangle of the same side have the same size and corners, a default clock is at zero, a
 square added to itself is the square of twice the side, and none of it panics.

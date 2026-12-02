@@ -1,4 +1,4 @@
-//! Name resolution of the item layer, one module at a time (docs/v2/plan/design/bottom.md,
+//! Name resolution of the item layer, one module at a time (docs/plan/design/bottom.md,
 //! "Name resolution without resolving a crate").
 //!
 //! A [`Resolver`] computes one module's scope (a [`ScopeBuilder`], blaze-surface's working form

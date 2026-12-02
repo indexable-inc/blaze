@@ -1,4 +1,4 @@
-//! blaze's one lock home (rule `standard-structures`, docs/v2/plan/design/named-locks.md): a
+//! blaze's one lock home (rule `standard-structures`, docs/plan/design/named-locks.md): a
 //! mutex [`Lock`], a reader-writer lock [`ReadLock`] and a condition [`Signal`], each named at
 //! construction (`Lock::new("store.packs", ..)`) and built on blaze's own word locks
 //! ([`raw`]: a futex word on Linux, the wait on an address on macOS). Every other lock in the
@@ -28,7 +28,7 @@
 //! two halves that never block, so a deterministic simulation drives the same recording code a
 //! real wait runs.
 //!
-//! **Every contended acquire is metered, with or without a probe** (D171, D179; docs/v2/plan/
+//! **Every contended acquire is metered, with or without a probe** (D171, D179; docs/plan/
 //! design/lock-policy.md, "A lock earns its place"): on its way out the waiter hands its lock's
 //! name, how it waited (a reader behind a writer, a writer behind readers), its wait and the
 //! holder it waited behind (the holder's task, [`blaze_meter::doing`], and its hold) to

@@ -1,4 +1,4 @@
-//! An expansion's token record (docs/v2/plan/design/drive.md, D122 "An expansion is its token
+//! An expansion's token record (docs/plan/design/drive.md, D122 "An expansion is its token
 //! record"): what a macro call's output is, written once by its expander and read in place by
 //! every reader, with no text between them.
 //!

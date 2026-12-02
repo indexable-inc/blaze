@@ -1,4 +1,4 @@
-//! A TEST UNIT'S SUITE AS ONE PROGRAM (docs/v2/plan/design/test.md, "End state", pieces 8 and
+//! A TEST UNIT'S SUITE AS ONE PROGRAM (docs/plan/design/test.md, "End state", pieces 8 and
 //! 13; bottom.md section 11: a test run is a program run, nothing writes an executable).
 //!
 //! The suite is [`Front2Program`] made from MANY roots instead of `main`: every row of the unit's

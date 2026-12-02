@@ -1,5 +1,5 @@
 //! Coroutines built, split and run natively (coroutine.rs, "THE EMIT POINTS";
-//! docs/v2/plan/design/coroutines.md, "The builder's two emit points"). Each test's program is
+//! docs/plan/design/coroutines.md, "The builder's two emit points"). Each test's program is
 //! written in its doc with the rule of the Reference it relies on and the line it prints.
 //!
 //! ```text

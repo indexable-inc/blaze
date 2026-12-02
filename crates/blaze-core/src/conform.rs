@@ -9,7 +9,7 @@
 //! value too, the same everywhere or one per platform where systems legitimately differ (a
 //! disk that folds case and one that does not); a case never skips its assert.
 //!
-//! The rule the suite holds (docs/v2/plan/design/sim.md, "A model is held against what it
+//! The rule the suite holds (docs/plan/design/sim.md, "A model is held against what it
 //! models"): a model may be stricter than the real service, never more permissive. Where the
 //! model refuses what a real disk does (a name spelled two ways), the model's expectation is
 //! its own named value; where a real disk refuses what the model did, the model is wrong and

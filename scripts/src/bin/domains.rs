@@ -1,6 +1,6 @@
 //! domains: every hash domain written in blaze's Rust is written once. The port of
 //! `tools/v2/domains.py`, deleted once both were run on the same tree and agreed
-//! (docs/v2/plan/design/scripts.md, "Ports and their parity"). What follows says what a domain
+//! (docs/plan/design/scripts.md, "Ports and their parity"). What follows says what a domain
 //! is and the rule.
 //!
 //!     blaze run -q -p scripts --bin domains -- '{"root": "."}'
@@ -28,7 +28,7 @@
 //! domains had no version number at their end (`"blaze v2 def map pages"`, `"blaze v2 impl
 //! tables"`, `"blaze v2 serve no-op request"`), and the rule above did not see them.
 //!
-//! Two more rules, both against docs/v2/plan/design/caches.md (AGENTS.md `granular-caching`,
+//! Two more rules, both against docs/plan/design/caches.md (AGENTS.md `granular-caching`,
 //! `keys-cover-every-input`, `guard-the-cause`):
 //!
 //! - **Every domain is in the inventory.** Each domain written outside tests, less its version
@@ -289,7 +289,7 @@ fn env_problems(envs: &BTreeMap<String, String>, doc: &str) -> Vec<String> {
 }
 
 /// Where the inventory is, from the root.
-const LEDGER: &str = "docs/v2/plan/design/caches.md";
+const LEDGER: &str = "docs/plan/design/caches.md";
 /// The grains a cache's key may have, and those that have to be argued.
 const GRAINS: [&str; 8] = ["item", "file", "unit", "crate", "program", "checkout", "process", "none"];
 const COARSE: [&str; 4] = ["crate", "program", "checkout", "process"];

@@ -36,8 +36,8 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// Which tokens are a `{` some `}` closes ([`Parser::curly_closes`]), made when first asked.
     closed_curlies: Option<Vec<bool>>,
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
-    /// (`#![blaze::pattern_types]`, docs/v2/plan/design/edition.md, section 8). True for a
-    /// whole file or expansion, where `T is` was never valid; false for a macro fragment
+    /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
+        /// whole file or expansion, where `T is` was never valid; false for a macro fragment
     /// (`$t:ty`), so a `macro_rules!` matcher takes exactly the tokens it took before.
     bare_pattern_types: bool,
     /// Whether a type here may be an error union `A | B` (`#![blaze::error_unions]`): whether
@@ -147,8 +147,8 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether the current token, a `{`, is of a crate that says `#![blaze::records]`: only then
     /// does the grammar read it as a record type, value or pattern
-    /// (docs/v2/plan/design/records.md). A `{` another crate wrote (a macro's own, expanded
-    /// here) is Rust's.
+    /// (docs/plan/design/records.md). A `{` another crate wrote (a macro's own, expanded
+        /// here) is Rust's.
     pub(crate) fn records_gate(&self) -> bool {
         self.inp.extensions_at(self.pos).records()
     }

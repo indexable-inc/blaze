@@ -1,4 +1,4 @@
-//! What a repository script needs, and nothing of blaze's (docs/v2/plan/design/scripts.md,
+//! What a repository script needs, and nothing of blaze's (docs/plan/design/scripts.md,
 //! "Tier 0"): the pinned released blaze builds this crate and the scripts of `scripts/`, so it
 //! depends on no crate of `crates/` and uses no feature that release lacks.
 //!

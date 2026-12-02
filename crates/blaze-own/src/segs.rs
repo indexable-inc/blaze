@@ -1,6 +1,6 @@
 //! An append-only vector of doubling segments: in place of one `Vec` grown to a gigabyte, which
 //! copies every value at each doubling and holds the old and the new buffer at once at the
-//! last one (docs/v2/plan/design/std.md, "What std makes easy to get slow").
+//! last one (docs/plan/design/std.md, "What std makes easy to get slow").
 //!
 //! Segment `s` holds `FIRST << s` values; a segment is allocated when the first value lands in
 //! it and never moves, so nothing is copied on growth, the peak is the values plus the unfilled

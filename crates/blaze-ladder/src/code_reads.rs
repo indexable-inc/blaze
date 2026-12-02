@@ -75,7 +75,7 @@ use crate::code_records::EntryView;
 use crate::symbols::{SymbolError, decode_instance, encode_instance};
 
 /// Every answer's digest: the question's kind ([`KIND`]) and the answer ([`VALUE`]), written by
-/// `blaze_ids::key` (docs/v2/plan/design/key-parts.md), so a refusal, "none" and a value are
+/// `blaze_ids::key` (docs/plan/design/key-parts.md), so a refusal, "none" and a value are
 /// three parts that never meet. Version 2: version 1 fed hand-made parts (a refused question's
 /// `b"refused"` beside `None`'s discriminant), whose bytes these are not. No stored answer of
 /// version 1 is ever compared with one of version 2: a read list lives only in a code entry,

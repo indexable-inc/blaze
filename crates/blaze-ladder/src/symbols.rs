@@ -1,4 +1,4 @@
-//! Symbols: the stable names code records give what they reference (docs/v2/plan/design/run.md,
+//! Symbols: the stable names code records give what they reference (docs/plan/design/run.md,
 //! "End state", "The code record"; pieces 3 and 7).
 //!
 //! A FUNCTION INSTANCE's symbol is the hash of its INSTANCE NAME: the canonical bytes of its

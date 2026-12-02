@@ -1,5 +1,5 @@
 //! The `Script` task: one build script's run, one a (script unit, target) (decision D115;
-//! docs/v2/plan/design/drive.md, "Build scripts in the command").
+//! docs/plan/design/drive.md, "Build scripts in the command").
 //!
 //! - NAMED by the `UnitGraph` record: one `Locate::Source` part per build-script unit
 //!   ([`parts`]), its subject the unit's package, version, the side of the unit it serves and

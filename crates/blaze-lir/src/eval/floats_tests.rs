@@ -1,6 +1,6 @@
 //! The evaluator's floats ([`super::floats`]): IEEE 754 arithmetic, comparisons with NaN,
 //! saturating conversions, an open result refused by name, and the NaN-blind comparison a
-//! harness uses. Each expectation is from LIR's own semantics (docs/v2/plan/design/lir.md and
+//! harness uses. Each expectation is from LIR's own semantics (docs/plan/design/lir.md and
 //! the operation's doc in op.rs), quoted at the test, and IEEE 754 binary64.
 
 use blaze_own::testing::TestHeap;

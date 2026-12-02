@@ -1,4 +1,4 @@
-// The world schema's deterministic CBOR (docs/v2/plan/design/world.md, "The encoding"), for
+// The world schema's deterministic CBOR (docs/plan/design/world.md, "The encoding"), for
 // exactly the subset it uses: unsigned integers up to 2^53 - 1, byte strings of 32 bytes, UTF-8
 // text, arrays, maps keyed by small unsigned integers in ascending order, false and true. Every
 // head is in its shortest form and every length definite; every length is checked against its

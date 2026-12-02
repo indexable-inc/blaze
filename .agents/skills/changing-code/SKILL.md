@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, astlog or `ast-grep`, whole ports of shared signatures with zero aliases or compat names, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), the best long-term design, a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -10,6 +10,54 @@ description: "How a change that spans the tree is made: a type before a lint bef
 ## fix-through-blaze-lints (rule 13)
 
 Merged into rule 72, `edit-rust-by-syntax` (`changing-code` skill).
+
+## sans-io-cores (rule 14)
+
+**Functional-first 85/15 core idiom:** prefer pure functional data transforms (~85% of core logic:
+`using {}` / `using out: Alloc`, `Soa`+`Idx` pipelines, `map`/`filter`/`reduce`/`tabulate`, linear
+FBIP, `bstd::automaton`/Datalog) inside `#![blaze::sans_io]` cores, confining explicit mutation
+(`&self.{mut a}`, `region`, `x.do`) to the ~15% inherently stateful seams (hash tables, rings,
+WAL/CAS, OS drivers). Every core (a scheduler decision, a protocol, a retry or backoff policy, a
+lease, a maintainer's plan) is a synchronous state machine that reads time only from an injected
+clock (`advance_clock(now)`), owns no socket, file, thread, timer or sleep, and hands back decisions
+and deadlines (`take_decisions`, `next_deadline`). Drivers do the IO and stay thin. A test replays a
+transcript with no real clock, and a deterministic simulation test drives the core through
+`blaze_core::sim::Sim` (`testing` skill): a core that does its own IO cannot be simulated, so it
+cannot be proven. Protocol code is a core too: an HTTP client or server, TLS (through rustls's own
+byte-in/byte-out `Connection`, never `tokio-rustls`), the client's wire protocol to a build's helper
+process, a shared-cache or registry client. Its interface is bytes in, bytes and events out, so any
+IO backend can drive it by writing one thin driver, with no change to the core. A dependency that
+ties protocol logic to one runtime (hyper's connectors, hyper-util, reqwest, tokio-rustls) is
+replaced by a core and a driver, not wrapped. Persisted state is a core too: a writer of files that
+must survive a crash (a manifest, a journal, a history, a store) asks for each write, sync, rename,
+delete and lock as a blaze-core `Effect` and takes `Completion`s, so `Sim` sees every one and can
+tear what was not synced; its durability is the order of the effects it emits, never a direct
+`fsync`, `F_FULLFSYNC` or `flock`. Each core module carries `#![blaze::sans_io]` and
+`#![deny(blaze::sans_io_core)]`: the lint walks every call the module makes, through workspace
+functions, and refuses the clock, `std::fs`, `std::thread`, `std::net`, `std::process`, `std::env`,
+OS randomness and `libc`/`rustix`/`nix`. What a core needs of its process beyond IO (its pid,
+whether another process lives, symbols to name a stack) comes through a trait the driver implements,
+passed via `using` / `&dyn` or a strategy parameter: calls through it are the driver's, not the
+core's. Drivers are separate, unmarked modules, so the exemption is by module, never by an allow on
+a line. A core's errors carry the path the driver will report, and a step that waits on no effect is
+a typed error (`bounded-progress`). There is no part of blaze this does not cover: the request loop
+(one command's process), a build's helper process (no `watch`: nothing builds unless asked), the
+build plan and the scheduler, the file watcher, the store, the linker's writes, the launcher, the
+client, the hub. Logic that does its own IO (reads a file, the clock or the environment, starts a
+thread or a process, opens a socket, sleeps) is not finished work, whoever wrote it and however long
+it has been there. When you meet such code in what you are changing, cut the seam in the same change
+without being asked: the decisions go into a core, the IO into a driver that only performs effects
+and returns completions; when it is too large for the change, record a fact/gotcha in
+`agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record a
+decision row if it needs one. One implementation, the real one: the code that ships is the code the
+simulation runs. A fake, mock, stub, test double or second model written because the real code could
+not run in a test (a simulated request loop beside the real one, a toy scheduler in a test, a
+hand-written in-memory store with its own logic) is a duplicate (`one-concept-one-home`) that proves
+nothing about what ships: make the real code sans-IO, drive it with `Sim`, and delete the fake in
+the same change. What stays outside the cores is only the drivers, and a driver holds no decision:
+no branch on state, no retry, no ordering choice; if a driver needs a test of its logic, that logic
+belongs in the core. The same unifying goes for two cores that decide the same thing: merge them and
+ban the removed name.
 
 ## whole-ports (rule 24)
 
@@ -194,7 +242,7 @@ competitor on the same machine is won on every row (`incremental-first` says whi
 A change is not finished at "the micro-benchmark improved"; it is finished when the real targets
 work and the comparison is won, or when what still blocks that is written down with its evidence.
 
-See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
+See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
 ## agents-json (rule 63)
 
@@ -251,7 +299,7 @@ compiler's error list for that crate meanwhile. A change that moves a type, path
 across the code and must keep holding afterward is a ban with a `replacement` in `.clippy.toml`
 (mirrored in the hot crates' `clippy.toml`), enforced by name resolution (imports, renames, globs,
 re-exports), never by text, so the rule keeps holding after the port; blaze's own lints, with fixes,
-are rebuilt on the new item layer (docs/v2/plan/design/bottom.md).
+are rebuilt on the new item layer (docs/plan/design/bottom.md).
 
 ## type-then-lint-then-rule (rule 73)
 
@@ -296,16 +344,18 @@ Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
 
 ## strategy-is-a-type-parameter (rule 78)
 
-Where blaze can do one thing several ways (keep results resident or not, run a task here or on a
-remote worker, an IO backend, how outputs are placed), the choice is a type parameter at one seam
-(`Driver<M: Memo, X: Executor>` is the first use), never a runtime flag, a `dyn` object or a `cfg`:
-it costs nothing per call, and every instantiation is compiled in the one binary and kept building.
-Each instantiation is tested observationally equal to the others: the same requests under the
-simulation give byte-identical records and answers (`Resident` refines `RecordsOnly`), with a
-planted divergence the test catches. The seam is one place, and the code on either side does not
-know which strategy runs. Which instantiation a command uses is chosen once, up front, from stated
-facts and reported (`no-fallback`), never switched mid-run. How: name the trait for the decision,
-not for an implementation, and put the equality test beside it.
+**Generics vs capabilities (`<T>` vs `using`/`&dyn`):** use `<T>` generics for data layout,
+constructors, value types, `comptime`, and static strategy/oracle seams (planted-bug controls,
+equality-tested pairs); use `using` / `&dyn` for runtime capabilities, IO drivers, and dynamic seams
+(`Sota` CHA/PIC devirtualizes hot sites, avoiding monomorphization bloat without paying
+indirect-call overhead on hot paths). Where blaze can do one thing several ways (keep results
+resident or not, run a task here or on a remote worker, how outputs are placed, or a planted-bug
+control), put the choice behind one seam so code on either side does not know which implementation
+runs, choose once up front from stated facts and report it (`no-fallback`, never switch mid-run,
+never a `cfg` split that leaves one side uncompiled), and test every implementation observationally
+equal under simulation: the same requests give byte-identical records and answers (`Resident`
+refines `RecordsOnly`), with a planted divergence the test catches. How: name the trait for the
+decision or capability, not for an implementation, and put the equality test beside it.
 
 ## interfaces-first (rule 79)
 

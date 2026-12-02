@@ -4,7 +4,7 @@ calls and calls no libc function. Written against all-1110's file; this branch (
 does not have the file, so the move is kept here as a patch. Apply it once the branches meet
 (`git apply crates/blaze-core/patches/wait-direct-on-blaze-sys.patch`), then delete this file
 and take `wait/direct.rs` off the ban list in harness/nostd.json.
-Design: docs/v2/plan/design/sys.md, "Migration". Not built or run.
+Design: docs/plan/design/sys.md, "Migration". Not built or run.
 
 --- a/crates/blaze-core/src/wait/direct.rs	2026-11-10 16:29:47
 +++ b/crates/blaze-core/src/wait/direct.rs	2026-11-10 16:29:47
@@ -13,7 +13,7 @@ Design: docs/v2/plan/design/sys.md, "Migration". Not built or run.
  //! chosen once, in `main` ([`super::choose`]), never by trying the ring.
  //!
 +//! The real kernel's calls ([`Kernel`]) are `blaze-sys`'s raw system calls
-+//! (docs/v2/plan/design/sys.md): no `libc` function is called here. `libc`'s types stay only
++//! (docs/plan/design/sys.md): no `libc` function is called here. `libc`'s types stay only
 +//! where this module's callers still name them (`wait.rs`'s `pid_t`, `c_short` and `rusage`),
 +//! until that boundary moves.
 +//!

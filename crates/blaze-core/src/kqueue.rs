@@ -11,7 +11,7 @@
 //! holding another since) is a stale handle, dropped. Changes are made with the next wait, all
 //! in one call, their failures coming back as events.
 //!
-//! Memory (docs/v2/plan/design/memory.md): processes, listens, connects, connections and
+//! Memory (docs/plan/design/memory.md): processes, listens, connects, connections and
 //! watches sit in [`Slab`]s tagged [`MemTag::Io`], named by their handles (a [`Conn`] is one's
 //! bits), with maps from the caller's [`Tag`] to the handle reserved at setup. A file effect
 //! goes to its lane's threads (crate::threads::lanes: a fast lane, and a device lane for what

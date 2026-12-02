@@ -1,7 +1,7 @@
 import Blaze.Result
 
 /-!
-What a run of MIR ends in (docs/v2/plan/design/formal-verification.md, "The semantics of
+What a run of MIR ends in (docs/plan/design/formal-verification.md, "The semantics of
 MIR"): a value, a panic, undefined behaviour, or no answer within the fuel given.
 
 `Blaze.Result` is the same type without `undefined`: the functional models assume a

@@ -121,7 +121,7 @@
 //! enclosing statement, and the `let` lifetime extension, are not built), a `_` part of a
 //! pattern over a part that needs drop, and a zero-sized value that needs drop.
 //!
-//! A `match` by value on an enum that needs drop (docs/v2/plan/design/codegen.md, "A `match`
+//! A `match` by value on an enum that needs drop (docs/plan/design/codegen.md, "A `match`
 //! by value on an enum that needs drop"): a local scrutinee is matched in place, an arm's
 //! by-value binding of a field moves it out and clears its bit in the local's field flags,
 //! and the local's drops drop the live variant's fields still flagged. A temporary's rest is
@@ -431,8 +431,8 @@ pub trait Adts {
         None
     }
 
-    /// Trait `t` as a trait object sees it (docs/v2/plan/design/codegen.md, "Trait objects"):
-    /// its supertraits and its methods in declaration order, whether each method has a slot,
+    /// Trait `t` as a trait object sees it (docs/plan/design/codegen.md, "Trait objects"):
+        /// its supertraits and its methods in declaration order, whether each method has a slot,
     /// and the shape hash every table's key covers. With no answer, a vtable of `t` (or of a
     /// trait below it) is refused by name ([`vtable::VtableError::NoTrait`]).
     fn object_trait(&self, t: ItemKey) -> Option<vtable::ObjectTrait<'_>> {
@@ -1496,7 +1496,7 @@ pub fn build_vtable_shim<A: Allocator + Copy>(
 }
 
 /// Builds the test report shim for a monomorphic `#[test]` fn returning a `T: Termination` other
-/// than `()` (docs/v2/plan/design/test.md, piece 8; named by [`TEST_REPORT_SHIM_ITEM`]): takes C
+/// than `()` (docs/plan/design/test.md, piece 8; named by [`TEST_REPORT_SHIM_ITEM`]): takes C
 /// `main`'s `(argc, argv)` arguments (ignored), calls `test()`, passes its return value to
 /// `<R as Termination>::report` (`report_fn`), and returns the resulting `ExitCode` byte
 /// zero-extended to `i32` (`0` = pass, non-zero = failure).

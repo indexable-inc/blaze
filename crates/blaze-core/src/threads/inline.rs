@@ -1,4 +1,4 @@
-//! File calls made on the asker's own thread (docs/v2/plan/design/std.md, "End state:
+//! File calls made on the asker's own thread (docs/plan/design/std.md, "End state:
 //! efficiency", pieces 7 and 11): a native driver whose file calls are blocking calls on its
 //! threads ([`crate::kqueue::Kqueue`]) hands out an [`Inline`], and its asker makes the call
 //! itself, with no queue, no lock and no thread hop, through the same function the driver's

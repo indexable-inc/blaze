@@ -1,6 +1,6 @@
 [package]
 name = "blaze-surface"
-description = "The item layer's schema and its two traits (docs/v2/plan/design/bottom.md): the records a question about one item reads (file items, module declarations and scopes, module files, crate roots, macro definitions, key index pages, lang items, the crate graph), each written once and read in place, and `Items` and `Source`, everything the type checker may ask"
+description = "The item layer's schema and its two traits (docs/plan/design/bottom.md): the records a question about one item reads (file items, module declarations and scopes, module files, crate roots, macro definitions, key index pages, lang items, the crate graph), each written once and read in place, and `Items` and `Source`, everything the type checker may ask"
 publish = false
 
 version.workspace = true

@@ -1,4 +1,4 @@
-//! blaze's type-check driver for one body, written as the ideal one (docs/v2/plan/design/typeck.md).
+//! blaze's type-check driver for one body, written as the ideal one (docs/plan/design/typeck.md).
 //!
 //! [`check`] is a pure function of the body, the world's answers and the hints: it walks the
 //! body with an explicit work stack in rustc's order of inference, asks the world only through

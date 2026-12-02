@@ -165,7 +165,7 @@ index 0000000..e7b2d95
 +++ b/src/solve/reflect.rs
 @@ -0,0 +1,222 @@
 +//! blaze: compile-time reflection in the solver (`#![feature(blaze_comptime)]`,
-+//! docs/v2/plan/design/comptime.md, phase 2, and `rustc_type_ir::reflect`).
++//! docs/plan/design/comptime.md, phase 2, and `rustc_type_ir::reflect`).
 +//!
 +//! - The builtin candidates of `Struct`, `Enum`, `Field<B>`, `Variant<B>` and `FnItem`
 +//!   ([`reflect_trait_holds`], used by the trait, projection and host-effect goal kinds).

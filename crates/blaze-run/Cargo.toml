@@ -1,6 +1,6 @@
 [package]
 name = "blaze-run"
-description = "`blaze run` and `blaze test` as sans-IO state machines (docs/v2/plan/design/run.md): the parent that answers a running program's needs, the program's slot words and epochs, heat and the optimizing tier, the registry of live runs and its event stream, and the test index that says which tests an edit affects"
+description = "`blaze run` and `blaze test` as sans-IO state machines (docs/plan/design/run.md): the parent that answers a running program's needs, the program's slot words and epochs, heat and the optimizing tier, the registry of live runs and its event stream, and the test index that says which tests an edit affects"
 publish = false
 
 version.workspace = true

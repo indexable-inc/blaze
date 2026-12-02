@@ -1,4 +1,4 @@
-// The world interface's client (docs/v2/plan/design/world.md): a world is a value, the digest of a
+// The world interface's client (docs/plan/design/world.md): a world is a value, the digest of a
 // tree; each call is one request and one response on its own connection (a Unix socket) or HTTP
 // POST, with the same bytes over either. Nothing is kept between calls but the ids the caller
 // holds. Bun APIs only: `Bun.connect` for the socket, `fetch` for HTTP.

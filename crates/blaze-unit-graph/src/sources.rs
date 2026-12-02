@@ -1,5 +1,5 @@
 //! Where a needed package's facts come from: its sources' record in the store, read in place
-//! (docs/v2/plan/design/units.md, "Where manifests come from").
+//! (docs/plan/design/units.md, "Where manifests come from").
 //!
 //! [`Resolution::pass`](crate::Resolution::pass) asks for packages by [`LockId`];
 //! [`StoreSources::package`] answers one from the record blaze-fetch put for it (a crates.io

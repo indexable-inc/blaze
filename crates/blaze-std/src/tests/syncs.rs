@@ -1,5 +1,5 @@
 //! What each file call asks of the device, effect by effect, on the simulated disk: the
-//! contract of each durability (docs/v2/plan/design/std.md, "Files: whether bytes reached the
+//! contract of each durability (docs/plan/design/std.md, "Files: whether bytes reached the
 //! disk is in the type"), as the effects a driver is handed, not as what a crash keeps (that
 //! is [`super::durable`]'s).
 //!

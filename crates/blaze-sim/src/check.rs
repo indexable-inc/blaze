@@ -1,5 +1,5 @@
 //! The driver: runs a [`Search`] over a body, catches what the body panics with, and says the
-//! verdict (docs/v2/plan/design/sim.md, "The driver").
+//! verdict (docs/plan/design/sim.md, "The driver").
 //!
 //! [`search`] reads nothing from outside: its config is all. [`check`] is the one place
 //! blaze-sim reads what the person gave (`BLAZE_SIM_SEED`, `BLAZE_SIM_SEEDS`,

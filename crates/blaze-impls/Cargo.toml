@@ -1,6 +1,6 @@
 [package]
 name = "blaze-impls"
-description = "The impl index, lang items and crate graph records of the item layer (docs/v2/plan/design/bottom.md): pure builders and read-in-place views, so which impls of a trait could apply to a self type, and which item a lang item is, are one or two probes of small records, never a walk of a crate"
+description = "The impl index, lang items and crate graph records of the item layer (docs/plan/design/bottom.md): pure builders and read-in-place views, so which impls of a trait could apply to a self type, and which item a lang item is, are one or two probes of small records, never a walk of a crate"
 publish = false
 
 version.workspace = true

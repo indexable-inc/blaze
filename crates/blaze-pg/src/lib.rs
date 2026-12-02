@@ -1,7 +1,7 @@
 //! blaze's Postgres client, sans-IO: the frontend/backend protocol 3.0 as a synchronous state
 //! machine ([`Connection`]) that owns no socket, thread, timer, clock or randomness, for a
 //! driver to do the IO for (one on bstd's `net` is to be written against the contract below;
-//! none is here). It is blaze-sql's Postgres engine (docs/v2/plan/design/sql.md): a checked
+//! none is here). It is blaze-sql's Postgres engine (docs/plan/design/sql.md): a checked
 //! statement is prepared once per connection and the server's own description of it is held to
 //! the checker's; a statement whose description differs is never executed.
 //!
@@ -68,7 +68,7 @@
 //! 7. **Waits.** Sleep until the socket is readable or writable, an ask comes, or
 //!    [`Connection::next_deadline`], whichever is first. Every query ends by its deadline, so
 //!    no wait of an asker's is open. The waits open no span yet: with `blaze-trace`
-//!    (docs/v2/plan/design/end-state.md, D178) the driver opens one per wait, named by the server
+//!    (docs/plan/design/end-state.md, D178) the driver opens one per wait, named by the server
 //!    and the query (every-wait-says-what).
 //!
 //! # Not here

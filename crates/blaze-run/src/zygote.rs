@@ -1,4 +1,4 @@
-//! The suite's zygote and the parent side of its children (docs/v2/plan/design/test.md, "End
+//! The suite's zygote and the parent side of its children (docs/plan/design/test.md, "End
 //! state", "One process per test"; piece 9). Per suite one zygote: the launcher with the
 //! suite's code placed and its statics initialised, ONE thread, before any test runs. For each
 //! test the plan asks it forks a child (child.rs); the child runs one row and reports once on

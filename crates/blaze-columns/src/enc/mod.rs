@@ -1,4 +1,4 @@
-//! Lightweight column encodings read in place (docs/v2/plan/design/columns.md): a column of
+//! Lightweight column encodings read in place (docs/plan/design/columns.md): a column of
 //! integers or of strings is encoded once into bytes a record holds as a `Slice<u8>`, and is
 //! then read where it lies, one value at a time or a block at a time, with no copy of the
 //! column out first. That is what rule 51 (a record is written once and read in place) asks

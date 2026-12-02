@@ -22,7 +22,7 @@
 //!   `xcrun --show-sdk-version` (a deferred tool) for the `-mmacosx-version-min` of its
 //!   compiles; a compiler probe's row (pins/answers/clang.json) is keyed with it;
 //! - for each pinned native input the root manifest grants the package
-//!   (docs/v2/plan/design/native-inputs.md), its declared variable set to its mount's guest
+//!   (docs/plan/design/native-inputs.md), its declared variable set to its mount's guest
 //!   path, `/native/<name>` ([`Env::give_native`]); never a path of the machine.
 //!
 //! Not set: `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_LINKER`, `PATH`, `HOME`, and every

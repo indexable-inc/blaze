@@ -13,7 +13,7 @@
 //! its own return.
 //!
 //! `.await` (the Reference, "Await expressions", steps 1 to 6, quoted in
-//! docs/v2/plan/design/coroutines.md lines 16-27: "1. Create a future by calling
+//! docs/plan/design/coroutines.md lines 16-27: "1. Create a future by calling
 //! `IntoFuture::into_future` on the future operand. 2. Evaluate the future to a future `tmp`;
 //! 3. Pin `tmp` using `Pin::new_unchecked`; 4. This pinned future is then polled by calling the
 //! `Future::poll` method and passing it the current task context; 5. If the call to `poll`

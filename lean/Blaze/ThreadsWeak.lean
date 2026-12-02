@@ -1,7 +1,7 @@
 import Blaze.Atomic
 
 /-!
-The weak-memory world of `Blaze.Threads` (docs/v2/plan/design/proofs-for-sans-io.md, section 8):
+The weak-memory world of `Blaze.Threads` (docs/plan/design/proofs-for-sans-io.md, section 8):
 release and acquire by views, where a load may read a stale value. It runs the same `Prog`s and
 the same `two` as the sequentially consistent `World`; only what one operation does differs.
 

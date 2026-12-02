@@ -1,5 +1,5 @@
 //! The frame allocator: a bump pointer over a chain of blocks, one frame per task, reset when
-//! the task that used it ends (docs/v2/plan/design/memory.md, "a task").
+//! the task that used it ends (docs/plan/design/memory.md, "a task").
 //!
 //! [`task`] gives the closure a frame of its own, empty, and frees it when the closure returns
 //! (or unwinds); a task inside a task gets another frame, so an inner end never frees what the
@@ -354,8 +354,8 @@ impl Drop for ResetGuard<'_> {
 impl Frame {
     /// A frame for tasks of `tag`, of at most [`FRAME_RESERVE`]: no memory until it is used.
     ///
-    /// A ROOT constructor (docs/v2/plan/design/bounds-have-parents.md), as
-    /// [`Frame::with_reserve`] is.
+    /// A ROOT constructor (docs/plan/design/bounds-have-parents.md), as
+        /// [`Frame::with_reserve`] is.
     #[track_caller]
     pub fn new(tag: Tag) -> Result<Frame, MemError> {
         Frame::with_reserve(FRAME_RESERVE, tag)

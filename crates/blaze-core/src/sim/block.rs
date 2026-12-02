@@ -154,8 +154,8 @@ impl Shape {
 
     /// A shape drawn by `below(n)` (a number under `n`): every field over its whole range, the
     /// device at most `most_blocks` (a test's own cap, at most [`MOST_BLOCKS`]). What the D182
-    /// limits were sized by: see `docs/v2/plan/design/store-next.md`, "D182".
-    pub fn drawn(mut below: impl FnMut(u64) -> u64, most_blocks: u64) -> Shape {
+    /// limits were sized by: see `docs/plan/design/store-next.md`, "D182".
+        pub fn drawn(mut below: impl FnMut(u64) -> u64, most_blocks: u64) -> Shape {
         let logical = 512u32 << below(4); // 512 to 4096: the sizes devices ship.
         let physical = logical << below(4); // up to 8x: 512e drives are 8 (512 over 4096).
         let atomic = 1u32 << below(4); // 1 to 8 blocks: NVMe AWUPF is often 0 (one block).

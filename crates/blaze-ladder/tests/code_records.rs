@@ -1,4 +1,4 @@
-//! The run path's code records (docs/v2/plan/design/run.md, "Pieces" 3 and 7;
+//! The run path's code records (docs/plan/design/run.md, "Pieces" 3 and 7;
 //! crates/blaze-ladder/src/code_records.rs, src/symbols.rs): every instance a program's entry
 //! reaches is built by `run::build_records_new` (the new front end) to one entry in a store
 //! under its full key, computed before the work.

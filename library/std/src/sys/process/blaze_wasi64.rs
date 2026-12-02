@@ -1,4 +1,4 @@
-// blaze's process shim for `wasm64-blaze-wasip1` build scripts (docs/v2/plan/design/build-scripts.md).
+// blaze's process shim for `wasm64-blaze-wasip1` build scripts (docs/plan/design/build-scripts.md).
 //
 // Identical wire protocol to `crates/blaze-proc-macro/guest/script_process.rs`, importing the
 // 64-bit `blaze_build_script_64` host calls (`found`, `spawn`, `reply`) via unique link names

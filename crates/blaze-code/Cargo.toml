@@ -1,6 +1,6 @@
 [package]
 name = "blaze-code"
-description = "Code records, segments and the program image (docs/v2/plan/design/run.md, \"End state\"): one function instance's position-independent code with its targets by symbol, the segment that places records together to be mapped read-only and executable in place, and the image that binds every segment's import words at fixed addresses and patches only the words naming what an edit moved"
+description = "Code records, segments and the program image (docs/plan/design/run.md, \"End state\"): one function instance's position-independent code with its targets by symbol, the segment that places records together to be mapped read-only and executable in place, and the image that binds every segment's import words at fixed addresses and patches only the words naming what an edit moved"
 publish = false
 
 version.workspace = true

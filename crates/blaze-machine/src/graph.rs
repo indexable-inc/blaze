@@ -1,5 +1,5 @@
 //! Unified sans-IO machine state-graph verifier and Lean 4 transition-system emitter
-//! (`docs/v2/plan/design/sans-io-machines.md`).
+//! (`docs/plan/design/sans-io-machines.md`).
 //!
 //! Pure `#![no_std]`, zero global heap, `#![forbid(unsafe_code)]`, strictly bounded iterative
 //! passes (rule 18 `bounded-progress`, no recursion):

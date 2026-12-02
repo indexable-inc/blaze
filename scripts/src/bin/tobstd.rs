@@ -10,7 +10,7 @@
 //!     blaze run -q -p scripts --bin tobstd -- selftest
 //!
 //! Why (2026-11-15): blaze's own code is to use no `std` and no `alloc`
-//! (docs/v2/plan/design/bottom.md), and most of the move is mechanical: tools/std-map.json
+//! (docs/plan/design/bottom.md), and most of the move is mechanical: tools/std-map.json
 //! counts what the tree takes from `std` by class, and the `rename` and `add-arg` rows are a
 //! rewrite plus an allocator threaded down the calls. The threading needs no type checker of
 //! ours: the compiler's E0061 ("this function takes N arguments but N-1 were supplied") names

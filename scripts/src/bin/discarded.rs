@@ -1,5 +1,5 @@
 //! discarded: the errors dropped where nothing says so only go down, per crate
-//! (docs/v2/plan/design/errors-must-be-handled.md, class 1). `DOC` below is what its usage
+//! (docs/plan/design/errors-must-be-handled.md, class 1). `DOC` below is what its usage
 //! error prints.
 //!
 //!     blaze run -q -p scripts --bin discarded -- '{"command": "check", "base": "origin/main"}'

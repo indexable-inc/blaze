@@ -1,5 +1,5 @@
 //! The unit graph: which crates a request compiles, and with which features and cfgs, by
-//! cargo's documented rules, without running cargo (docs/v2/plan/design/units.md).
+//! cargo's documented rules, without running cargo (docs/plan/design/units.md).
 //!
 //! A *unit* is one crate compiled once: a package's library, proc macro, binary, build script or
 //! test harness, for the target or for the host, with one feature set. A package appears once
@@ -13,7 +13,7 @@
 //! on disk, never guessed); at the end, [`Pass::Done`] with the whole graph, or
 //! [`Pass::Partial`] when a manifest it reached was answered `None`: a [`PartialGraph`] names
 //! the missing packages and holds no units, so nothing compiles a graph that lacks a
-//! dependency (docs/v2/plan/design/states.md, 35).
+//! dependency (docs/plan/design/states.md, 35).
 //!
 //! ```compile_fail
 //! // A partial graph has no units to compile.

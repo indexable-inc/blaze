@@ -1,4 +1,4 @@
-//! THE CHECKER'S ONE ASK (docs/v2/plan/design/end-state.md, D161: "a task that lacks a fact waits
+//! THE CHECKER'S ONE ASK (docs/plan/design/end-state.md, D161: "a task that lacks a fact waits
 //! on it; nothing starts over"). The contract the checker's nine restart layers move onto
 //! (audit B2 F1): blaze-typeck's `MAX_FILLS` loop, front2 check.rs's whole re-checks and its
 //! constants' rounds, world_items.rs's `again`, heads.rs's step restart in `ensure_seeded`, and

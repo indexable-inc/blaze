@@ -2,7 +2,7 @@
 //! function must do, by LIR's stated semantics (the crate's "Semantics": every operation
 //! without flags is defined as Cranelift's are, a shift masks its amount, division by zero and
 //! `sdiv` of `MIN` by -1 trap). Backends are compared against it on random programs
-//! (docs/v2/plan/design/backend-next.md, (e)); it is never const eval and never runs in a
+//! (docs/plan/design/backend-next.md, (e)); it is never const eval and never runs in a
 //! build.
 //!
 //! It models scalar integers `i1` to `i128`, their arithmetic, bitwise, shift, rotate,

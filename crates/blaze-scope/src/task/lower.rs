@@ -946,8 +946,8 @@ pub struct Attrs<'t, 'a> {
     pub no_implicit_prelude: bool,
     pub no_std: bool,
     pub no_core: bool,
-    /// `#![blaze::arbitrary_ints]` (docs/v2/plan/design/arbitrary-ints.md).
-    pub arbitrary_ints: bool,
+    /// `#![blaze::arbitrary_ints]` (docs/plan/design/arbitrary-ints.md).
+        pub arbitrary_ints: bool,
     /// `#![recursion_limit = "N"]`: `Ok(limit)` when valid, `Err(content)` when malformed.
     pub recursion_limit: Option<Result<u32, &'t str>>,
     pub tools: AVec<'a, &'t str>,

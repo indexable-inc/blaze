@@ -1,4 +1,4 @@
-//! blaze's own test engine and simulation kit (docs/v2/plan/design/sim.md): a test case is a
+//! blaze's own test engine and simulation kit (docs/plan/design/sim.md): a test case is a
 //! function of one tape of labelled, bounded choices, in which 0 is always the calm choice.
 //!
 //! - [`tape`]: the tape every part of a case draws from. A prefix of given values, then a tail

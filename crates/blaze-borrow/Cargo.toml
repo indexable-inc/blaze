@@ -1,6 +1,6 @@
 [package]
 name = "blaze-borrow"
-description = "The borrow check's one call rule (decision D156, docs/v2/plan/design/end-state.md): the region slots of a type, a callee's signature instantiated at a call, related by variance and its clauses turned into outlives constraints, written against a RegionTypes trait so it runs over D148's columns now and over regions inside the types later"
+description = "The borrow check's one call rule (decision D156, docs/plan/design/end-state.md): the region slots of a type, a callee's signature instantiated at a call, related by variance and its clauses turned into outlives constraints, written against a RegionTypes trait so it runs over D148's columns now and over regions inside the types later"
 publish = false
 
 version.workspace = true

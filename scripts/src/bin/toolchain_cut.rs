@@ -1,4 +1,4 @@
-//! `toolchain_cut <json>`: cuts the toolchain from a blaze tree (docs/v2/plan/design/toolchain.md).
+//! `toolchain_cut <json>`: cuts the toolchain from a blaze tree (docs/plan/design/toolchain.md).
 //! A script, not library code: it runs once at install, so it lives here with the repository's
 //! other tools, beside the reader it writes for (crates/blaze-toolchain, which opens no file).
 //!
@@ -25,7 +25,7 @@
 //!   by type. The triples cut are the targets and the macro side's, sorted, each once; one not
 //!   among the pinned nightly's recorded targets is refused by name before anything is resolved.
 //! - With `cfront`, the path of an unpacked blaze LLVM prefix (`llvm.py fetch`), also puts its
-//!   C toolchain helper on the shelf (D174, docs/v2/plan/design/c.md "The toolchain side"):
+//!   C toolchain helper on the shelf (D174, docs/plan/design/c.md "The toolchain side"):
 //!   `bin/blaze-cfront`, checked against `pins/cfront.json` for the prefix's target, as
 //!   `<shelf>/cfront/<sha256>/blaze-cfront`, beside the clang shelf's `<shelf>/clang/<sha256>/`.
 

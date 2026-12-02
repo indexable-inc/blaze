@@ -4,7 +4,7 @@ use blaze_id::CrateItemKey;
 
 /// That the task holding it holds the text of the crate it names: what every [`crate::Source`]
 /// method takes, so a question that reads text cannot be written where only records may be read
-/// (docs/v2/plan/design/bottom.md, point 4). A task for a dependency holds none, and so asks
+/// (docs/plan/design/bottom.md, point 4). A task for a dependency holds none, and so asks
 /// only [`crate::Items`].
 ///
 /// It names its crate, and a `Source` of another crate refuses it

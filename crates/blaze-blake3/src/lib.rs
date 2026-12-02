@@ -5,7 +5,7 @@
 //! content ID, store key and record blaze has written is BLAKE3 of its content.
 //!
 //! No dependencies, so the bottom of the tree (`blaze-ids`, `blaze-id`) stands on nothing from
-//! outside the workspace (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15").
+//! outside the workspace (docs/plan/design/bottom.md, "Also decided on 2026-11-15").
 //!
 //! How it is fast without assembly of its own:
 //!

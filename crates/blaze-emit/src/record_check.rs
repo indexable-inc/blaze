@@ -1,4 +1,4 @@
-//! The record form's promise, checked from a record's bytes alone (docs/v2/plan/design/run.md,
+//! The record form's promise, checked from a record's bytes alone (docs/plan/design/run.md,
 //! "End state", "The code record"): no instruction of a code record loads a literal word, and
 //! every `adrp` begins a site row of the kind it is written as. [`emit_record_measured`] gives
 //! the count of instruction bytes at the code's start that [`no_address_word`] needs (what

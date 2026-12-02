@@ -1,5 +1,5 @@
 //! What a narrowed capability still reaches: [`Allowed`], the one rule of every `only` here
-//! (docs/v2/plan/design/std.md, "Narrowing never widens"). Narrowing keeps, of the things
+//! (docs/plan/design/std.md, "Narrowing never widens"). Narrowing keeps, of the things
 //! named, those the capability reached already: never one more.
 
 use alloc::{sync::Arc, vec::Vec};

@@ -1,4 +1,4 @@
-//! The record form of the pass (docs/v2/plan/design/run.md, "End state", "The code record"):
+//! The record form of the pass (docs/plan/design/run.md, "End state", "The code record"):
 //! the same forward pass, but no address word is placed after the code. What the code names
 //! outside itself is an import site the segment's layout completes, and data holding an
 //! address goes to the record's relro part.

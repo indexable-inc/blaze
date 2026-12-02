@@ -1,4 +1,4 @@
-# blaze's proofs that need real analysis (docs/v2/plan/design/formal-verification.md,
+# blaze's proofs that need real analysis (docs/plan/design/formal-verification.md,
 # "Derivatives"): a package of its own, so `lean/` stays core Lean only and builds as fast as
 # before. It reuses `lean/`'s library by path (`Blaze.Scalar` is the `i32` of a `powi` exponent)
 # and takes Mathlib at the commit its tag `v4.35.0` names, the Mathlib built for the pinned Lean

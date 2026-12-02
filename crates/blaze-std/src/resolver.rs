@@ -1,4 +1,4 @@
-//! Name lookup alone (docs/v2/plan/design/std.md, "The rest of the set", `Resolver`): for code
+//! Name lookup alone (docs/plan/design/std.md, "The rest of the set", `Resolver`): for code
 //! that should resolve and not connect. Made from a [`Net`] ([`Net::resolver`]) and never
 //! reaching further than it: it resolves only the hosts that `Net` may connect to, and it has
 //! no connect. Narrowed to one host by [`Resolver::only`], which never widens.

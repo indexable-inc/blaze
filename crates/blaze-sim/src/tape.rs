@@ -1,4 +1,4 @@
-//! The tape: the one source of a case's choices (docs/v2/plan/design/sim.md, "The design").
+//! The tape: the one source of a case's choices (docs/plan/design/sim.md, "The design").
 //!
 //! A tape hands out a prefix of given values, then a tail that is calm (zeros) or the stream of
 //! a seed. Every draw goes through one private function, `Tape::draw`, which takes the value

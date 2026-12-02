@@ -1,6 +1,6 @@
 [package]
 name = "blaze-tokens"
-description = "An expansion's token record (docs/v2/plan/design/drive.md, D122 \"An expansion is its token record\"): per token the parser's word, a joined flag, its lexeme by index into the record's own table, its hygiene context and its origin; token ranges, one token digest and one rendering for a person; written once, read in place, and handed to the parser with no lexer"
+description = "An expansion's token record (docs/plan/design/drive.md, D122 \"An expansion is its token record\"): per token the parser's word, a joined flag, its lexeme by index into the record's own table, its hygiene context and its origin; token ranges, one token digest and one rendering for a person; written once, read in place, and handed to the parser with no lexer"
 publish = false
 
 version.workspace = true

@@ -1,5 +1,5 @@
 //! `blaze check` runs a workspace member's build script as a `Script` task and its crate reads
-//! the run (decision D115; docs/v2/plan/design/drive.md "Build scripts in the command").
+//! the run (decision D115; docs/plan/design/drive.md "Build scripts in the command").
 //!
 //! MOVE: /Volumes/Projects/blaze-int-1112-notes/staging/blaze-cli/tests/build_scripts.rs ->
 //! crates/blaze-cli/tests/build_scripts.rs (after the D115 batch: drive/proc-macro/cli d115-1,

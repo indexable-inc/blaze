@@ -7,7 +7,7 @@ import BlazeModel.queue.take_keeps_wf
 
 /-!
 The first state machine over a `Vec` proved (crates/hir-ty-lean/src/tests.rs, `QUEUE`;
-docs/v2/plan/design/proofs-for-sans-io.md, section 3 step d). A queue is well formed when it
+docs/plan/design/proofs-for-sans-io.md, section 3 step d). A queue is well formed when it
 holds at most `limit` items; a new queue is, and `offer` and `take` keep it so, without
 panicking. As every proof about a `Vec`, these trust that each allocation succeeds
 (`Blaze.Vec`).

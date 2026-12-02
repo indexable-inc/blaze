@@ -1,5 +1,5 @@
 //! What a head's lowering says about its lifetimes, and what a reader asks of it (D148,
-//! docs/v2/plan/design/flow.md "Lifetimes are produced once and carried beside the types";
+//! docs/plan/design/flow.md "Lifetimes are produced once and carried beside the types";
 //! piece L2 makes this file exactly the contract written there).
 //!
 //! The producer (front2 heads.rs, heads_regions.rs: pieces L1a, L1b) fills one

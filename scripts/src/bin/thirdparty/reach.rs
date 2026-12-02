@@ -1,6 +1,6 @@
 //! The third-party packages the `blaze` binary and the workspace reach, by cargo's own resolve
 //! (`reach-check`, `reach-write`, `reach-report`; decision D180 in
-//! docs/v2/plan/design/end-state.md). The target is zero, printed on every run. Until it is
+//! docs/plan/design/end-state.md). The target is zero, printed on every run. Until it is
 //! reached the counts are a ratchet in `tools/ratchets/thirdparty.txt` that only falls; once that
 //! file is absent or empty (no pair, both counts 0) the check is a plain refusal of any
 //! third-party package anywhere in the graph, with no ratchet at all.
@@ -58,7 +58,7 @@ const BINARY: &str = "blaze";
 const REACHED: &str = "(reached)";
 const WITH_TESTS: &str = "(with tests)";
 /// What every refusal ends with.
-const RULE: &str = "docs/v2/plan/design/end-state.md, D180: no package from a registry; the count only falls, to 0";
+const RULE: &str = "docs/plan/design/end-state.md, D180: no package from a registry; the count only falls, to 0";
 
 /// How each name D180 lists goes, from its table (2026-11-20). windows-sys: the owner's word of
 /// 2026-11-20 replaces D180's row: blaze-sys gains its own Windows surface.
@@ -442,7 +442,7 @@ pub(super) fn parse_vendored(text: &str) -> Result<BTreeMap<String, String>, Rea
     Ok(out)
 }
 
-const HELD_HEADER: &str = "# The third-party packages the `blaze` binary reaches (docs/v2/plan/design/end-state.md, D180).\n\
+const HELD_HEADER: &str = "# The third-party packages the `blaze` binary reaches (docs/plan/design/end-state.md, D180).\n\
                            # Target 0. `(reached)`: packages with a source (registry or git) reached from blaze-cli's\n\
                            # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev\n\
                            # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours\n\

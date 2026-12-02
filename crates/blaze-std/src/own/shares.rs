@@ -1,5 +1,5 @@
 //! [`Shares`]: a fixed number of owners, known as the crate compiles, with the fraction each
-//! holds in its type and nothing counted at run time (docs/v2/plan/design/ownership.md).
+//! holds in its type and nothing counted at run time (docs/plan/design/ownership.md).
 //!
 //! `Shares<T, K, N, D>` is `N` of the `D` parts of one `T` on the heap: a pointer, nothing
 //! else. A value is cut into `D` parts once ([`Shares::new`]); [`Shares::split`] and

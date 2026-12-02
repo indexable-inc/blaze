@@ -1,4 +1,4 @@
-//! Runs the new item layer (docs/v2/plan/design/bottom.md) end to end on real crates and times
+//! Runs the new item layer (docs/plan/design/bottom.md) end to end on real crates and times
 //! each stage: `pipeline <crate dir>...`, each directory one crate (its `src/lib.rs`, `lib.rs`
 //! or `src/main.rs` the root). The numbers bottom.md section 17 lists as unmeasured come from
 //! here: the whole first fill of a large crate, the sizes of the import cycles, the rounds.

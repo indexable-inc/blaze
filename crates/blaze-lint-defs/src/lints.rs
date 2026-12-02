@@ -25,7 +25,7 @@ pub(super) const BLAZE: &[Lint] = &[
         "detects a `#[blaze::cache]` function whose result depends on more than its arguments",
     ),
     // The cross-configuration reachability lints: one check over every configuration of a
-    // package (its lib, bins, tests, ...), docs/v2/plan/design/conditions.md.
+    // package (its lib, bins, tests, ...), docs/plan/design/conditions.md.
     l("blaze::dead", Warn, "detects an item no configuration of its package that was checked uses (rustc's `dead_code`, over every configuration at once)"),
     l("blaze::test_only", Warn, "detects an item only the tests use, which `#[cfg(test)]` would leave out of every other build"),
     l("blaze::cfg_only", Warn, "detects an item only some configurations use (a feature, a platform, a target), which a `#[cfg]` naming them would leave out of the rest"),
@@ -467,7 +467,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::validated_but_raw", Allow, "detects a function that checks its primitive parameter and returns the same raw value")
         .externally_loaded(),
-    // A promise of a doc comment (docs/v2/plan/design/claims.md).
+    // A promise of a doc comment (docs/plan/design/claims.md).
     l("blaze::claim_contradicts_facts", Allow, "detects a doc comment saying an effect (`never panics`, `does not allocate`) the effect walk refutes, or a `# Panics` section on a function proved not to panic")
         .externally_loaded(),
     l("blaze::claim_is_derivable", Allow, "detects a doc comment saying an effect the effect walk proves, which an attribute would state and check")

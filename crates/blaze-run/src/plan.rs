@@ -1,5 +1,5 @@
 //! [`Plan`]: one `blaze test` request's tests, from what is asked to each test's outcome
-//! (docs/v2/plan/design/test.md, "End state"). It decides which tests are kept, which are looked
+//! (docs/plan/design/test.md, "End state"). It decides which tests are kept, which are looked
 //! up at a new address and which run; it starts at most `width` at once, longest last run first;
 //! it gives every run a deadline and kills a run past it; it judges each run's exit against the
 //! test's `should_panic`; and it says which passes are filed.

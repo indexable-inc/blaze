@@ -1,5 +1,5 @@
 //! The key an expansion is kept under holds the expander's code identity (decision D105,
-//! docs/v2/plan/design/producer-id.md): a call's key says what is asked, `kept_key` adds who
+//! docs/plan/design/producer-id.md): a call's key says what is asked, `kept_key` adds who
 //! answers. The causal test (rule 23): the expander's id moved, the kept key moves; every other
 //! producer moved, it stays; the call's own key never moves with a producer.
 //!

@@ -1,4 +1,4 @@
-//! The run's roots and its special records (run/special.rs, D124: docs/v2/plan/design/run.md,
+//! The run's roots and its special records (run/special.rs, D124: docs/plan/design/run.md,
 //! "The cut to the lazy parent"), and the start rule over the names records.
 //!
 //! What each test asserts:

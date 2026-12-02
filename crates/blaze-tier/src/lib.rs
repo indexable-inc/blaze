@@ -1,4 +1,4 @@
-//! Piece 0 of code generation on the item layer (docs/v2/plan/design/backend-next.md, "End state:
+//! Piece 0 of code generation on the item layer (docs/plan/design/backend-next.md, "End state:
 //! code generation on the item layer", D97, amended by D98, D99 and D100): the types every other
 //! piece is written against, and nothing else (rule 79).
 //!

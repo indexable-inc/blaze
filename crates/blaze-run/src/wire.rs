@@ -1,4 +1,4 @@
-//! What a forked test child tells its zygote on descriptor 3 (docs/v2/plan/design/test.md,
+//! What a forked test child tells its zygote on descriptor 3 (docs/plan/design/test.md,
 //! "End state", piece 10): one [`TestEnded`] when the test's function returned, panicked or was
 //! refused, and, only when the zygote asked for it past the deadline, one [`Stacks`]. Never via
 //! stdout or stderr: those are the test's own output, captured whole.

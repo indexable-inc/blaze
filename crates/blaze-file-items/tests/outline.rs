@@ -942,7 +942,7 @@ fn the_oracle_catches_a_hash_of_file_positions() {
 }
 
 /// The surface is a digest of what a file's entries name, not of their types
-/// (docs/v2/plan/design/read-addressed.md, "End state: what an edit costs", piece 2; the list of
+/// (docs/plan/design/read-addressed.md, "End state: what an edit costs", piece 2; the list of
 /// what the name solver reads is in src/names_digest.rs). A parameter's type, a field's, a
 /// where clause, a body and a comment name nothing: the surface stays equal, while the signature
 /// digest of `fn f(x: u8)` against `fn f(x: u16)` moves. Each edit that can change a name moves

@@ -1,4 +1,4 @@
-//! The one-thread types, and the mark each carries (docs/v2/plan/design/bottom.md, "Fibers and
+//! The one-thread types, and the mark each carries (docs/plan/design/bottom.md, "Fibers and
 //! `Send`"): a value meant for one thread checks, in a debug build, that it ends on the thread
 //! that made it.
 //!

@@ -1,4 +1,4 @@
-//! Power (docs/v2/plan/design/std.md, "The rest of the set", `Power`): read the battery, keep
+//! Power (docs/plan/design/std.md, "The rest of the set", `Power`): read the battery, keep
 //! the machine awake.
 //!
 //! **Finishing.** Keeping the machine awake is a linear guard, [`Awake`]: a hold never let go

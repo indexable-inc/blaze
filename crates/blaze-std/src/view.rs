@@ -1,4 +1,4 @@
-//! Zero-cost, `#![forbid(unsafe_code)]` **View Types** for Rust & `bstd` (`docs/v2/plan/design/edition.md` §3).
+//! Zero-cost, `#![forbid(unsafe_code)]` **View Types** for Rust & `bstd` (`docs/plan/design/edition.md` §3).
 //!
 //! # Two-Tier Design
 //! 1. **Compiler-native view types** ([`blaze_ty::view_ty`]): `&self.{config, mut cache}` with

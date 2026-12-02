@@ -1,5 +1,5 @@
 //! Threads that share atomic words, as a world: two closures run as two real threads, one
-//! atomic operation at a time in the order a schedule gives (docs/v2/plan/design/proofs-for-sans-io.md,
+//! atomic operation at a time in the order a schedule gives (docs/plan/design/proofs-for-sans-io.md,
 //! section 8). Its meaning is `Blaze.Threads.two` (`lean/Blaze/Threads.lean`), with the
 //! operations of `lean/Blaze/Atomic.lean`; this is that model, operation for operation, run.
 //!
@@ -846,7 +846,7 @@ fn ended<T>(exit: Exit<T>, stood: Stood, who: Who) -> Ended<T> {
 /// in one is std's, not a step), and it is [`Ended::Running`] or [`Ended::Asleep`].
 ///
 /// Panics: where a run's threads used an ordering weaker than `SeqCst` and touched more than
-/// one word (not a run this world models; docs/v2/plan/design/proofs-for-sans-io.md, section
+/// one word (not a run this world models; docs/plan/design/proofs-for-sans-io.md, section
 /// 8: state such a run with [`two_weak`]); with a thread's own panic, resumed here (the first
 /// thread's where both panicked) once the schedule is done; where a thread does not come back
 /// to the scheduler within 10 s (it blocks on something that is not a scheduled operation);
@@ -967,7 +967,7 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
              run's threads had touched {cells} words and used an ordering weaker than `SeqCst`: \
              this is not a run the world of threads models (its memory is sequentially \
              consistent only where every operation is `SeqCst` or the threads touch one word: \
-             `World.fits`, docs/v2/plan/design/proofs-for-sans-io.md, section 8); a run with \
+             `World.fits`, docs/plan/design/proofs-for-sans-io.md, section 8); a run with \
              orderings weaker than `SeqCst` over more than one word is stated with `two_weak`, \
              the weak world (lean/Blaze/ThreadsWeak.lean)"
         ),

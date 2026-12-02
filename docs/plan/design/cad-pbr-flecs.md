@@ -5,7 +5,7 @@ date: 2026-11-24
 ---
 # CAD PBR Pipeline, Reusable `blaze-pbr`, SDF Baking, Photoreal GI Previewer, and Flecs v4.2 Prefabs
 
-Extends D183 (`docs/v2/plan/design/end-state.md`) so CAD models export directly into beyond-AAA PBR
+Extends D183 (`docs/plan/design/end-state.md`) so CAD models export directly into beyond-AAA PBR
 workflows (CC0 PBR packs + SDF-driven wear/AO/cavity smart materials + analytic normal maps) and
 Flecs v4.2 ECS worlds without leaving `#![no_std]` sans-IO deterministic Rust. All renderer-agnostic
 PBR math, environments, texture sampling, smart materials, procedural CC0 synthesis, and HDR optical

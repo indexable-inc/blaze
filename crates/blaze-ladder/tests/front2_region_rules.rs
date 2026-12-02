@@ -1,4 +1,4 @@
-//! What the head lowering must lay as a head's regions (D148; docs/v2/plan/design/flow.md,
+//! What the head lowering must lay as a head's regions (D148; docs/plan/design/flow.md,
 //! section L): the rules the flow lowering's tests used to state of the TEXT reader
 //! (`read_signature`, `FnLife`, `ContainerLife`, `AdtLife`), restated of the one producer, the
 //! region record each head files (`store.regions`). The flow lowering's fixtures

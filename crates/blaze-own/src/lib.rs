@@ -1,7 +1,7 @@
-//! blaze's own owning types, in place of Rust's `alloc` crate (docs/v2/plan/design/bottom.md,
+//! blaze's own owning types, in place of Rust's `alloc` crate (docs/plan/design/bottom.md,
 //! "Also decided on 2026-11-15": "no alloc! we should have our own").
 //!
-//! **Preferred default for all `#![blaze::sans_io]` ADTs (rule 11, `docs/v2/plan/design/drop-with.md`):**
+//! **Preferred default for all `#![blaze::sans_io]` ADTs (rule 11, `docs/plan/design/drop-with.md`):**
 //! use **zero-stored-allocator branded collections** — never store `<A: Allocator>`, `Vec<T, A>`,
 //! `String<A>`, `AVec`, `AString`, `ABox`, or `Alloc<'a>` inside structs/enums:
 //!
@@ -42,7 +42,7 @@
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
-//! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/v2/plan/design/drop-with.md`) |
+//! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
 //! | [`FrameVec`], [`UnmanagedVec`], [`UnmanagedString`], [`LenIdx`] | branded unmanaged vectors (aliases of [`FrameVecIdx`]/[`UnmanagedVecIdx`] at a fixed width, so `FrameVec::new()` infers it; `16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) and unmanaged linear UTF-8 strings |
 //! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`, for values that need no drop), a `16 B` string (`sink(&arena)` is its `Put`; `FrameVec<u8>::sink(&arena)` is the bytes' blaze-format `Put`), a `24 B` ring, an owning box whose drop runs the value's destructor and frees nothing (`8 B`, `16 B` for `[T]` and `dyn`); [`FrameSortedMap`]/[`FrameSortedSet`] the ordered ones over one sorted vector (`16 B`); [`FrameTexts`]/[`FrameLists`] many strings or rows in one buffer and `u32` ends (`32 B`); `blaze_hash::FrameMap`/`FrameSet` the hash maps (`UNMANAGED-RULES`) |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |

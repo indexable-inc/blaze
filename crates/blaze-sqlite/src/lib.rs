@@ -1,4 +1,4 @@
-//! blaze's C SQLite driver (docs/v2/plan/design/sql.md): runs a statement `blaze_sql::check`
+//! blaze's C SQLite driver (docs/plan/design/sql.md): runs a statement `blaze_sql::check`
 //! made on the bundled amalgamation, through `libsqlite3-sys`'s raw FFI and nothing of rusqlite.
 //!
 //! The driver holds no decision the checker should make, and trusts none it made: [`prepare`]
@@ -25,7 +25,7 @@
 //! once and carried out, and a statement's names live as long as the statement.
 //!
 //! The waits here are SQLite's own file IO and locks, inside its calls (`sqlite3_step` above
-//! all); they open no span yet. With `blaze-trace` (docs/v2/plan/design/end-state.md, D178),
+//! all); they open no span yet. With `blaze-trace` (docs/plan/design/end-state.md, D178),
 //! each step and prepare opens one named by the statement's text (every-wait-says-what). How a
 //! fiber runs a blocking call into C SQLite is bstd's rule for blocking calls, not decided here.
 //!

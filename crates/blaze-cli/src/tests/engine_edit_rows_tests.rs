@@ -1,4 +1,4 @@
-//! THE PLAN'S EDIT ROWS AS ENGINE TESTS (docs/v2/plan/design/runtime.md, "Floors, and where each
+//! THE PLAN'S EDIT ROWS AS ENGINE TESTS (docs/plan/design/runtime.md, "Floors, and where each
 //! number stands" and the experiments X1, X4): each row is a cold request, one edit, and the
 //! request after it, over a simulated world of three member crates `a` <- `b` <- `c`. Each prints
 //! its measured row ("row <name>: outlines N, names tasks N, heads N, bodies N entered; findings
@@ -401,10 +401,10 @@ pub(super) fn cold(io: &Io, name: &str) -> Answer {
 }
 
 /// The message every floor assertion carries.
-const FLOOR: &str = "the plan's floor (docs/v2/plan/design/runtime.md); if today's tree misses it, pin TODAY's number here with a comment naming this floor, and tighten it back to the floor the day the fix lands";
+const FLOOR: &str = "the plan's floor (docs/plan/design/runtime.md); if today's tree misses it, pin TODAY's number here with a comment naming this floor, and tighten it back to the floor the day the fix lands";
 
 /// The message of an assertion pinned to TODAY's number, which misses the floor named beside it.
-const PINNED: &str = "PINNED to today's number (run 214226-RX5, tree c692e55d84), which misses the floor named in this message; if this fails because the number went DOWN, a fix landed: tighten the assertion toward the floor (docs/v2/plan/design/runtime.md) and say which fix";
+const PINNED: &str = "PINNED to today's number (run 214226-RX5, tree c692e55d84), which misses the floor named in this message; if this fails because the number went DOWN, a fix landed: tighten the assertion toward the floor (docs/plan/design/runtime.md) and say which fix";
 
 /// R1, NOTHING CHANGED (runtime.md row "Nothing changed, no process alive"): the certificate
 /// stood, 0 tasks entered.

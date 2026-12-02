@@ -505,8 +505,8 @@ impl<'a, N: Name> Resolver<'a, N> {
     }
 
     /// Member `f` of this module's group as a source of a walk through globs, by its CURRENT
-    /// facts (docs/v2/plan/design/bottom.md section 6, "one walk"): its own binding if it has
-    /// one, else its resolved glob edges, the walk's least fixpoint joining them with every
+    /// facts (docs/plan/design/bottom.md section 6, "one walk"): its own binding if it has
+        /// one, else its resolved glob edges, the walk's least fixpoint joining them with every
     /// other source, member or finished record alike. A member's facts only grow while it is
     /// solved (a binding is added, never taken back), so the walk is monotone. What may still
     /// add a binding that shadows its globs (a named import, a glob or a call not decided yet,

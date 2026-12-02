@@ -1,4 +1,4 @@
-//! [`Promote`]: from sampled heat to optimized code in the hot region (docs/v2/plan/design/
+//! [`Promote`]: from sampled heat to optimized code in the hot region (docs/plan/design/
 //! backend-next.md, D97 point 3 as decided by D100 points 4 and 13).
 //!
 //! **Heat by samples.** The launcher's sampler and its attribution (blaze-launch-rt

@@ -9,7 +9,7 @@
 //! ([`crate::verify::structure`]), so a reader may index the view it gets without checking.
 //!
 //! Whether to keep LIR in the store, and for which builds, is decided after the switch to LIR,
-//! once measured (docs/v2/plan/design/lir.md, open question 3): this is the record that is kept
+//! once measured (docs/plan/design/lir.md, open question 3): this is the record that is kept
 //! then, and what the round-trip tests hold to its bytes now.
 
 use alloc::vec::Vec;

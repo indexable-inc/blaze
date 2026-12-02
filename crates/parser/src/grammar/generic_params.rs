@@ -321,7 +321,7 @@ fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
             p.error("expected lifetime or type");
         }
         // `where const { COND }` (blaze's `#![feature(blaze_comptime)]`,
-        // docs/v2/plan/design/ownership.md): the predicate is a `const` block, a `bool` over
+        // docs/plan/design/ownership.md): the predicate is a `const` block, a `bool` over
         // the generic parameters that holds when it evaluates to `true`. No Rust program has
         // it: no type starts with `const`, so rustc refuses the token here. Lowering refuses
         // it without the feature.

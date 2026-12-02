@@ -1,4 +1,4 @@
-//! `blaze run`'s parent loop (docs/v2/plan/design/run.md, "Pieces" item 6; bottom.md section
+//! `blaze run`'s parent loop (docs/plan/design/run.md, "Pieces" item 6; bottom.md section
 //! 11): the program started in a process of its own under the launcher's run mode
 //! ([`run_program`]), each first call answered through the [`Resolve`] seam
 //! ([`crate::run_parent::Lazy`]: one step of the record walk, the record filed before it is

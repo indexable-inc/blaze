@@ -1,5 +1,5 @@
 //! The named locks under simulation (`testing` skill, dst-not-review;
-//! docs/v2/plan/design/named-locks.md, section 8).
+//! docs/plan/design/named-locks.md, section 8).
 //!
 //! The convoy DST: workers take a hot lock, run a critical section on the virtual clock that
 //! [`Sim::stall_holders`] stalls once in a while, and let it go; a turn loop must read the

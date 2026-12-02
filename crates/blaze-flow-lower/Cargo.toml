@@ -1,6 +1,6 @@
 [package]
 name = "blaze-flow-lower"
-description = "The lowering from a type-checked body to its flow (docs/v2/plan/design/flow.md, decision D61): typed body in, flow out, or a typed refusal naming the form"
+description = "The lowering from a type-checked body to its flow (docs/plan/design/flow.md, decision D61): typed body in, flow out, or a typed refusal naming the form"
 publish = false
 
 version.workspace = true

@@ -1,7 +1,7 @@
 //! Zero-`Effect`/`Done`-bridge direct stream networking backend seam ([`DirectNetBackend`]),
 //! deterministic in-memory loopback backend ([`InMemoryDirectNet`]), real OS TCP loopback backend
 //! ([`NativeDirectNet`]), and generational-handle handler ([`DirectNetHandler<'io, 'b, B>`])
-//! (`docs/v2/plan/design/sans-io-machines.md`).
+//! (`docs/plan/design/sans-io-machines.md`).
 //!
 //! Mirrors `request/direct.rs` for stream networking:
 //! - Zero `Effect`/`Done` enum translation on both [`InMemoryDirectNet`] and [`NativeDirectNet`].

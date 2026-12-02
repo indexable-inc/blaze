@@ -1,4 +1,4 @@
-//! The `UnitGraph` task (docs/v2/plan/design/units.md, "The record"): which crates a request
+//! The `UnitGraph` task (docs/plan/design/units.md, "The record"): which crates a request
 //! compiles, and with which features and cfgs, as one record (blaze-unit-graph).
 //!
 //! Inputs, all known before the work: the lock's bytes, the workspace members' facts with the

@@ -92,7 +92,7 @@ impl Event {
 }
 
 /// A buffer a parse needs only while it runs, kept per thread at the most it ever held
-/// (`blaze_mem::scratch`, docs/v2/plan/design/memory.md): `scratch::lend` or `scratch::with`
+/// (`blaze_mem::scratch`, docs/plan/design/memory.md): `scratch::lend` or `scratch::with`
 /// hands out the thread's one, empty, and takes it back when done. A parse inside a parse on
 /// the same thread gets a new one, and of two coming back the larger is kept.
 macro_rules! per_thread_buffer {

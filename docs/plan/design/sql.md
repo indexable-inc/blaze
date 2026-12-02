@@ -175,7 +175,7 @@ let rows = db.run(query(template!("select name from person where {recent} order 
 | Row | Piece | State |
 |---|---|---|
 | Q5 | `&'static str` as a const generic argument, end to end | not yet shown on the item layer |
-| Q6 | `field_of!(T, f)` in type position | not parsed (docs/v2/plan/design/consteval.md) |
+| Q6 | `field_of!(T, f)` in type position | not parsed (docs/plan/design/consteval.md) |
 | Q7 | `type_of!(desc)`: a type from const code (comptime phase 3) | design only |
 | Q8 | `template!`: a literal with holes as constant text and a record of captures | designed here |
 | Q9 | fragments: relation, condition, ordering and expression holes | designed here |

@@ -1,5 +1,5 @@
 //! Records in flight: which task is writing the record of a key, who waits for it, and whether a
-//! wait would close a cycle (docs/v2/plan/design/parallel.md, "End state (architect,
+//! wait would close a cycle (docs/plan/design/parallel.md, "End state (architect,
 //! 2026-11-16)", point 3). There is no dependency graph: each slot knows its owner, and each
 //! parked task the one slot it waits on.
 //!
@@ -10,7 +10,7 @@
 //! - **[`ClaimTable::claim`]**: the first asker of a key owns it ([`Claimed::Mine`], holding a
 //!   [`Claim`]) and runs it (inline, help first); a later one finds it [`Claimed::Running`],
 //!   [`Claimed::Done`] or [`Claimed::Abandoned`].
-//! - **A claim is published** (docs/v2/plan/design/states.md, 24): a [`Claim`] is linear
+//! - **A claim is published** (docs/plan/design/states.md, 24): a [`Claim`] is linear
 //!   (`#[blaze::linear]`): the owner ends it only by [`Claim::publish`], which takes it, so a
 //!   claim cannot be published twice, by a task that does not own it, or not at all. A panic
 //!   that unwinds past one (rule 20) runs its drop: the slot is published as ABANDONED, its

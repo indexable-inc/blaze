@@ -1,4 +1,4 @@
-//! The published set on the store's side (docs/v2/plan/design/published.md; blaze-remote
+//! The published set on the store's side (docs/plan/design/published.md; blaze-remote
 //! published.rs and published/set.rs hold the layout, the set's name and the reader's check):
 //!
 //! - THE WALK ([`walk_toolchain`], [`walk_workspace_base`], [`walk_test_receipts`]):

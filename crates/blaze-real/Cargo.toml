@@ -1,6 +1,6 @@
 [package]
 name = "blaze-real"
-description = "blaze's stages on a real checkout (tempo, reth, blaze itself): a harness that calls each stage's public functions and prints what it covered, what stopped it and what it cost (docs/v2/plan/design/tempo.md)"
+description = "blaze's stages on a real checkout (tempo, reth, blaze itself): a harness that calls each stage's public functions and prints what it covered, what stopped it and what it cost (docs/plan/design/tempo.md)"
 publish = false
 
 version.workspace = true

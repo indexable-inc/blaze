@@ -1,4 +1,4 @@
-//! blaze's sans-IO core (docs/v2/plan.md section 3, docs/v2/plan.md).
+//! blaze's sans-IO core (docs/plan.md section 3, docs/plan.md).
 //!
 //! A state machine of blaze's (the build's plane, a journal, the store's index) does no IO,
 //! reads no clock and starts no thread. It asks for IO by pushing [`Effect`]s, each with a
@@ -17,7 +17,7 @@
 //!
 //! On Windows [`iocp::Iocp`]. Each target's is its [`Native`] driver.
 //!
-//! Unsafe code is the kernel's and the mappings' only (docs/v2/plan/design/unsafe.md): each
+//! Unsafe code is the kernel's and the mappings' only (docs/plan/design/unsafe.md): each
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
 //! `process::spawn` and `raw`'s single calls; the rest of the crate, the threads driver and
 //! the simulation with it, is safe Rust.
@@ -1023,8 +1023,8 @@ pub enum Effect {
     /// `file` made (or cut, or grown) to exactly `len` zero bytes and mapped read-write and
     /// shared: completes with [`Done::MappedWrite`], whose [`MappingWrite::bytes_mut`] are the
     /// file's bytes. How a task writes a large record once, straight into the file that will
-    /// hold it (docs/v2/plan/design/fetch.md, "Writing a record in place"; [`reserve`] is the
-    /// protocol over it).
+    /// hold it (docs/plan/design/fetch.md, "Writing a record in place"; [`reserve`] is the
+        /// protocol over it).
     ///
     /// What is written through it is the file's, but durable only once a [`Effect::Sync`] of
     /// the file asked after the mapping is dropped completes; at a crash before that, any of
@@ -1692,7 +1692,7 @@ pub enum Sandbox {
 }
 
 /// What a sandboxed process read, recorded by its sandbox: its result is keyed by exactly
-/// these (docs/v2/plan.md section 6.5), so the paths are as the process named them.
+/// these (docs/plan.md section 6.5), so the paths are as the process named them.
 #[derive(Clone, Default, PartialEq, Eq, Debug)] // clone: kept with a run's record (blaze-usercode, blaze-testsel, blaze-api), once per run
 pub struct Traced {
     /// Each file it opened to read, and the BLAKE3 hash of its bytes then; `None` for a file
@@ -1958,7 +1958,7 @@ impl fmt::Display for Access {
 /// The effects themselves still say it in their names ([`Effect::Write`] and
 /// [`Effect::Rename`] are `Yes`, [`Effect::WriteUnsynced`] and [`Effect::RenameUnsynced`]
 /// `No`, [`Effect::WriteBack`] after either `Started`); one argument on each is bstd's shape
-/// (docs/v2/plan/design/std.md, "Files: whether bytes reached the disk is in the type"), and
+/// (docs/plan/design/std.md, "Files: whether bytes reached the disk is in the type"), and
 /// folding the variants is a port of every constructor in the workspace of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Durable {
@@ -2504,7 +2504,7 @@ pub fn own_footprint() -> Option<(u64, u64)> {
 mod tests;
 
 /// Counts each test thread's allocations, for the allocation-budget tests
-/// (docs/v2/plan.md).
+/// (docs/plan.md).
 #[cfg(test)]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;

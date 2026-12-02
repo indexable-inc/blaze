@@ -1,6 +1,6 @@
 [package]
 name = "blaze-lower"
-description = "Rust source text to signature records and body records, straight from the parser's events with no syntax tree: syntactic types in columns, one task per item, bodies in post-order columns with locals, labels and rustc's desugarings resolved, every position item-relative (docs/v2/plan/design/bottom.md, `Signature`, `Body`)"
+description = "Rust source text to signature records and body records, straight from the parser's events with no syntax tree: syntactic types in columns, one task per item, bodies in post-order columns with locals, labels and rustc's desugarings resolved, every position item-relative (docs/plan/design/bottom.md, `Signature`, `Body`)"
 publish = false
 
 version.workspace = true
@@ -11,7 +11,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 # The producers this crate's code makes values for (decision D105,
-# docs/v2/plan/design/producer-id.md): its source and its workspace dependencies' are the row.
+# docs/plan/design/producer-id.md): its source and its workspace dependencies' are the row.
 [package.metadata.blaze]
 producer = ["lowering"]
 

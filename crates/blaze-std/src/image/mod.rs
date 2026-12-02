@@ -1,4 +1,4 @@
-//! Images are functions (docs/v2/plan/design/std.md, "Gpu, video and images"):
+//! Images are functions (docs/plan/design/std.md, "Gpu, video and images"):
 //! [`decode`] takes bytes, an allocator and [`Limits`] and returns an [`Image`] in that
 //! allocator; [`encode`] takes an image and an allocator and returns the bytes. No capability,
 //! no IO, no clock, no global state: a pure core.

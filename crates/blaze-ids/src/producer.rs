@@ -1,4 +1,4 @@
-//! A producer's identity (decision D105, docs/v2/plan/design/producer-id.md): the code that makes
+//! A producer's identity (decision D105, docs/plan/design/producer-id.md): the code that makes
 //! a kind of value, as a digest the program's entry computes once and hands down. Never a
 //! version string a person bumps: a result filed by a key holds the id of the code that made it
 //! (rule 52), so other code is another key and an older record is never read as a fresh answer
@@ -229,8 +229,8 @@ impl Producers {
 
     /// Every row from `build_id`, except each `(row, source_digest)` override whose producing
     /// function lives inside a crate dependency closure covered by `source_digest` (D105,
-    /// `docs/v2/plan/design/producer-id.md`). [`Row::Whole`] is never overridden and stays keyed
-    /// by `build_id`.
+    /// `docs/plan/design/producer-id.md`). [`Row::Whole`] is never overridden and stays keyed
+        /// by `build_id`.
     pub fn of_build_with_sources(build_id: &[u8], sources: &[(Row, [u8; 32])]) -> Producers {
         let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
         for &(row, digest) in sources {

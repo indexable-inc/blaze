@@ -1,6 +1,6 @@
 //! Zero-`Effect`/`Done`-bridge native `io_uring` SQE planner ([`UringSqePlan`]) and direct
 //! filesystem handler seam ([`DirectFsHandler<'io, 'b, B>`])
-//! (`docs/v2/plan/design/sans-io-machines.md`).
+//! (`docs/plan/design/sans-io-machines.md`).
 //!
 //! This module proves two structural properties without touching the legacy `Effect`/`Done` enum:
 //! 1. [`UringSqePlan`] lowers typed linear requests (`ReadInto`, `WriteFrom`, `Flush`,

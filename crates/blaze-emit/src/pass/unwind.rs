@@ -1,4 +1,4 @@
-//! Unwinding in the record form (docs/v2/plan/design/run.md, "End state", "Panics"): `invoke`,
+//! Unwinding in the record form (docs/plan/design/run.md, "End state", "Panics"): `invoke`,
 //! `resume` and landing blocks lowered, and the record's unwind rows made of them
 //! (blaze-code unwind.rs says what the rows mean).
 //!

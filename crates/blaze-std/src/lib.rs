@@ -1,4 +1,4 @@
-//! bstd, blaze's own standard library, step S1 (docs/v2/plan/design/std.md): the interface,
+//! bstd, blaze's own standard library, step S1 (docs/plan/design/std.md): the interface,
 //! over blaze-core's drivers and its simulation.
 //!
 //! - [`io::Io`] is one concrete handle to the process's driver, the target's
@@ -101,7 +101,7 @@
 //! each with its `// alloc:` line. What bstd hands back to a caller is made in the caller's
 //! allocator ([`mem::Bytes`]).
 
-// `#![no_std]` (S4, docs/v2/plan/design/sys.md): bstd names `core`, `alloc` and blaze's
+// `#![no_std]` (S4, docs/plan/design/sys.md): bstd names `core`, `alloc` and blaze's
 // crates only. What Rust's `std` alone provides is in `rt`, the one module that names it.
 // `alloc` is linked for its types (`Arc`, `Vec<T, A>`, `String`, `Box`): what bstd hands a
 // caller is in the caller's allocator, and each use of the global heap that remains has its
@@ -156,7 +156,7 @@
 )]
 #![register_tool(blaze)]
 
-// Contracts (docs/v2/plan/design/contracts.md): bstd's functions state what they
+// Contracts (docs/plan/design/contracts.md): bstd's functions state what they
 // promise as nightly's `#[core::contracts::ensures(..)]`, which rustc and blaze both read (blaze
 // lowers it as the pinned nightly does: contracts.md, part 0), and which both run under
 // `cfg(contract_checks)` (`-Zcontract-checks`). The native `requires`/`ensures` clauses
@@ -563,7 +563,7 @@ pub mod paths {
     pub use blaze_own::{DirId, PathId, Paths, PathsView, SealedPaths};
 }
 
-/// The maps, one per need (docs/v2/plan/design/std.md, "Collections"); none has a `new()` that
+/// The maps, one per need (docs/plan/design/std.md, "Collections"); none has a `new()` that
 /// takes nothing.
 ///
 /// A hash table names its hasher, in its type and as a value when it is made, as it names its
@@ -680,7 +680,7 @@ pub mod arena {
 }
 
 /// Branded zero-stored-allocator heap collections and contextual teardown (`blaze-own`,
-/// `docs/v2/plan/design/drop-with.md`, rule 11 / rule 95).
+/// `docs/plan/design/drop-with.md`, rule 11 / rule 95).
 ///
 /// Pair an allocator with a unique invariant [`brand::Brand<'id>`] via [`brand::with_brand`] and
 /// [`brand::BrandedAlloc<'id, A>`], store [`brand::UnmanagedVec<'id, T>`],
@@ -745,7 +745,7 @@ pub mod newtype;
 /// Symbolic algebra, DAG differentiation (`diff`, `grad`, `hessian`, `taylor`), bounded e-graph
 /// equality saturation (`simplify`), symbolic equation solving (`solve_for`), `const fn`
 /// compile-time expression graphs (`comptime::ConstGraph`), and CSE Rust SSA emission
-/// (`blaze-algebra`; `docs/v2/plan/design/symbolic-algebra.md`).
+/// (`blaze-algebra`; `docs/plan/design/symbolic-algebra.md`).
 pub mod algebra {
     pub use blaze_algebra::*;
 }
@@ -943,12 +943,12 @@ pub mod http {
 /// Testing. `#[bstd::test]` (the attribute, [`test!`]) is the default test of a bstd program:
 /// a function shaped like `main` run on the simulation under [`test::Seeds`], 256 by default,
 /// with the [`test::Fault`] kinds its parameters can meet on unless it leaves one out by name, a failure saying its
-/// seed and the line that replays it ([`test::granted`]; docs/v2/plan/design/bstd-sim-test.md).
+/// seed and the line that replays it ([`test::granted`]; docs/plan/design/bstd-sim-test.md).
 /// Then blaze-core's seeded simulation itself ([`test::Sim`]: a virtual clock, shuffled
 /// completions, failures, crashes), the model checker for lock-free code ([`test::model`], its
 /// shims in [`test::checked`]), and allocation counting ([`test::Counting`], [`test::measure`]).
 /// A property test over generated inputs is `blaze_sim::check`, a direct dev-dependency
-/// (docs/v2/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
+/// (docs/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
     pub use blaze_check::{Builder, MAX_THREADS, model};
@@ -1017,7 +1017,7 @@ pub mod test {
     }
 }
 
-/// What a crate of the blaze edition has in scope unasked (docs/v2/plan/design/std.md, "The
+/// What a crate of the blaze edition has in scope unasked (docs/plan/design/std.md, "The
 /// blaze edition: opting in"): one module an edition, named for it, as Rust's `std::prelude`
 /// has one a Rust edition.
 pub mod prelude {

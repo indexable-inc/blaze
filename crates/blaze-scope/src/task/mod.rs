@@ -1,4 +1,4 @@
-//! Names as tasks (docs/v2/plan/design/bottom.md, section 6, "Names"): the functions a driver
+//! Names as tasks (docs/plan/design/bottom.md, section 6, "Names"): the functions a driver
 //! runs as its task kinds, and the one in-memory scheduler that runs the same functions to a
 //! fixpoint for the tests and the examples.
 //!
@@ -15,7 +15,7 @@
 //!
 //! The configuration is not read here: it is inside the records the tasks read (a module's
 //! declarations are lowered under one cfg and keyed by it). When a record holds an answer for
-//! every configuration at once (docs/v2/plan/design/conditions.md), [`Records`] answers with
+//! every configuration at once (docs/plan/design/conditions.md), [`Records`] answers with
 //! the entry's condition and [`Own`] carries it: the signatures here do not change.
 
 #![blaze::sans_io]

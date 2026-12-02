@@ -1,4 +1,4 @@
-//! Cells (docs/v2/plan/design/std.md, "Shared mutation"): [`Cell`] as Rust's, [`RawCell`] for
+//! Cells (docs/plan/design/std.md, "Shared mutation"): [`Cell`] as Rust's, [`RawCell`] for
 //! trusted code (Rust's `UnsafeCell`), and token cells.
 //!
 //! A [`TokenCell<T, K>`] holds data; a [`Token<K>`] is the permission to touch every cell of

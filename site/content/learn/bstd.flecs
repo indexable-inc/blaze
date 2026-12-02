@@ -1,4 +1,4 @@
-// Lesson: bstd, blaze's own standard library (crates/blaze-std, library name `bstd`; docs/v2/plan/design/std.md):
+// Lesson: bstd, blaze's own standard library (crates/blaze-std, library name `bstd`; docs/plan/design/std.md):
 // on core and alloc, capabilities and allocators handed to `main` as an `Io`, a `Cx` per task, one sans-IO core over io_uring,
 // kqueue, IOCP or the deterministic simulation. The `fn main(io: Io)` edition and `#![no_std]` are planned; today a
 // crate takes it as an ordinary dependency.
@@ -65,7 +65,7 @@ site {
       }
 
       Step status("Where it stands") {
-        P now("Experimental: drivers and interfaces written; blaze's new crates are moving onto it. Design: [std.md](https://github.com/indexable-inc/blaze/blob/main/docs/v2/plan/design/std.md).")
+        P now("Experimental: drivers and interfaces written; blaze's new crates are moving onto it. Design: [std.md](https://github.com/indexable-inc/blaze/blob/main/docs/plan/design/std.md).")
       }
     }
   }

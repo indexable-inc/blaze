@@ -1,4 +1,4 @@
-//! The watchdog over claims (docs/v2/plan/design/parallel.md, "End state (architect,
+//! The watchdog over claims (docs/plan/design/parallel.md, "End state (architect,
 //! 2026-11-16)", point 3, and its Pieces item 13; decision D79): a claim held past its kind's
 //! deadline is named as [`Hung`] (rule 18: a hang is a typed failure, never waited out).
 //!

@@ -1,5 +1,5 @@
 //! [`ServeLoop`]: how `blaze test` serves its test processes, as one event-driven machine
-//! (docs/v2/plan/design/test-serving.md, piece 2).
+//! (docs/plan/design/test-serving.md, piece 2).
 //!
 //! Each test runs in its own process (a child). At a function's first call a child asks the
 //! parent for its code; the ask goes to a code worker, which walks the records and makes the

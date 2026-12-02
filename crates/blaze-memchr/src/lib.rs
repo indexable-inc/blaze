@@ -7,7 +7,7 @@
 //! | [`Portable`]: `core::simd`'s `Simd<u8, N>`, `simd_eq`, `to_bitmask` | 16 or 32 | 1 | the search, on every target |
 //! | [`Word`]: a `u64` (SWAR), the exact zero-byte test | 8 | 8 | the scalar twin the tests hold the vector to |
 //!
-//! The portable vector is the language's own (docs/v2/plan/design/std.md, "SIMD"): one source,
+//! The portable vector is the language's own (docs/plan/design/std.md, "SIMD"): one source,
 //! from which the compiler makes NEON on aarch64, SSE2 on x86-64 (where `to_bitmask` is
 //! `movemask`) and scalar code on a target with no vectors; no `core::arch` path is left.
 //!

@@ -1,4 +1,4 @@
-//! D175 (docs/v2/plan/design/comptime-native.md, "The proc_macro route", blocker 2): a
+//! D175 (docs/plan/design/comptime-native.md, "The proc_macro route", blocker 2): a
 //! proc-macro crate's harness static. rustc's proc_macro_harness.rs writes, for a crate whose
 //! manifest says `proc-macro = true`, one `#[rustc_proc_macro_decls] static _DECLS:
 //! &[proc_macro::bridge::client::Client]` listing each `#[proc_macro*]` fn of the root in

@@ -1,7 +1,7 @@
 import Blaze.Mir.Run
 
 /-!
-Passes that rewrite each block on its own (docs/v2/plan/design/formal-verification.md, "The
+Passes that rewrite each block on its own (docs/plan/design/formal-verification.md, "The
 first proved transformation"). A pass is a function on programs, written here; it is the
 specification of the Rust pass of the same name in crates/hir-ty-mir/src/mir/optimize.
 

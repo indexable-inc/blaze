@@ -123,7 +123,7 @@ pub(crate) const TLS_VAR_ROW_LEN: usize = 48;
 pub(crate) const FIX_ROW_LEN: usize = 12;
 pub(crate) const UNWIND_ROW_LEN: usize = 24;
 
-/// Cache / key domain strings (also documented in `docs/v2/plan/design/caches.md`).
+/// Cache / key domain strings (also documented in `docs/plan/design/caches.md`).
 pub(crate) const FULL_KEY_DOMAIN: &str = "blaze-cli warm boot image key 1";
 pub(crate) const CLOSED_KEY_DOMAIN: &str = "blaze-cli warm boot closed image key 1";
 pub(crate) const PTR_DOMAIN: &str = "blaze-cli warm boot image ptr 1";

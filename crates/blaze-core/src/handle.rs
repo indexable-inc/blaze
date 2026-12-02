@@ -2,7 +2,7 @@
 //! (`File<'io, Unflushed>` -> `File<'io, Flushed>`, `Dir<'io, Mode>`, `Conn<'io>`, `Child<'io>`),
 //! and the sans-IO [`HandleTable`] with deterministic slot allocation, `u32::MAX` retirement,
 //! task-ownership reclamation, and loud leak detection
-//! (`docs/v2/plan/design/sans-io-machines.md`, section 2).
+//! (`docs/plan/design/sans-io-machines.md`, section 2).
 //!
 //! Layout guarantees:
 //! - [`Handle<'io, K>`] is **8 bytes** (`slot: u32`, `gen: NonZeroU32`, 0-byte `Brand<'io>`).

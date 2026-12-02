@@ -1,4 +1,4 @@
-//! Drop elaboration over the body (docs/v2/plan/design/backend-next.md, "The body", D119 rule 3).
+//! Drop elaboration over the body (docs/plan/design/backend-next.md, "The body", D119 rule 3).
 //!
 //! The lowering writes every drop un-elaborated: `drop P` means "drop `P` if it is initialized"
 //! (the Reference, "Destructors": a variable or temporary is dropped when it goes out of scope

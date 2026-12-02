@@ -31,7 +31,7 @@
 //! it lends the kernel, and what only its submission and end read; its handle is the
 //! `user_data` of its completions. The machinery that asks the kernel and steps completions is
 //! in [`flight`]. A large send on a TCP connection goes from the asker's pages
-//! (`IORING_OP_SEND_ZC`). docs/v2/plan.md has the costs per request and
+//! (`IORING_OP_SEND_ZC`). docs/plan.md has the costs per request and
 //! how they compare with other runtimes.
 //!
 //! Why unsafe: the rings are memory shared with the kernel (`mmap` of the ring's file), read and
@@ -4935,8 +4935,8 @@ mod tests {
     /// The rounds before this one open what is kept and grow what is reused.
     const WARM: u64 = 3;
 
-    /// docs/v2/plan/design/memory.md's budget: a warm sync, stat and read of a file kept
-    /// open allocate the read's bytes and nothing else.
+    /// docs/plan/design/memory.md's budget: a warm sync, stat and read of a file kept
+        /// open allocate the read's bytes and nothing else.
     #[test]
     fn a_warm_cycle_allocates_the_read_alone() {
         let root = dir("uring-warm-file");

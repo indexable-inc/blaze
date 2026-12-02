@@ -40,7 +40,7 @@ blaze-own = { workspace = true }
 "#,
             entry_path: Some("crates/blaze-ty/src/lib.rs"),
             entry_bytes: Some(
-                br#"//! Core type representation (docs/v2/plan/design/refined-values.md).
+                br#"//! Core type representation (docs/plan/design/refined-values.md).
 pub struct RefinedType { pub id: u32 }
 pub enum PredicateKind { Bounds, NonNull }
 pub fn check_refinement_predicate() {}
@@ -95,7 +95,7 @@ description = "Old parked legacy crate kept out of workspace."
 
     let docs = [
         FileSnapshot {
-            path: "docs/v2/plan/design/refined-values.md",
+            path: "docs/plan/design/refined-values.md",
             bytes: br#"---
 status: plan
 phase: partial
@@ -122,7 +122,7 @@ Refined types encode into compact columnar tables. See [bottom.md](bottom.md).
 "#,
         },
         FileSnapshot {
-            path: "docs/v2/plan/design/bottom.md",
+            path: "docs/plan/design/bottom.md",
             bytes: br#"---
 status: current
 summary: "The bottom item layer: keyed records, no in-memory dependency graph, sans-IO cores."
@@ -170,7 +170,7 @@ Superseded refinement serialization notes.
 
     let anchors = [
         ("crates/blaze-ty/src/lib.rs", ANCHOR_TY_LIB_HASH),
-        ("docs/v2/plan/design/refined-values.md", ANCHOR_REFINED_DOC_HASH),
+        ("docs/plan/design/refined-values.md", ANCHOR_REFINED_DOC_HASH),
     ];
 
     let excluded = ["crates/blaze-hvbox", "crates/blaze-parked-old"];
@@ -240,14 +240,14 @@ fn markdown_outline_skips_code_fences_and_computes_exact_line_ranges() {
     // Ensure code-fence comment `# This comment...` was NOT captured as a heading.
     assert!(outline.headings.as_slice().iter().all(|h| !h.heading.as_str().contains("comment")));
     // Verify `ptr` format `path#Lstart-Lend`.
-    assert!(outline.headings[1].ptr.as_str().starts_with("docs/v2/plan/design/refined-values.md#L"));
+    assert!(outline.headings[1].ptr.as_str().starts_with("docs/plan/design/refined-values.md#L"));
 
     // Verify DocNode phase and unbuilt_count front-matter parsing.
     let plan_doc = index
         .docs
         .as_slice()
         .iter()
-        .find(|d| d.path.as_str() == "docs/v2/plan/design/refined-values.md")
+        .find(|d| d.path.as_str() == "docs/plan/design/refined-values.md")
         .unwrap();
     assert_eq!(plan_doc.status, DocStatus::Plan);
     assert_eq!(plan_doc.phase.as_deref(), Some("partial"));
@@ -274,7 +274,7 @@ fn hybrid_bm25_trigram_and_1hop_graph_expansion() {
     // and that stale KB notes do NOT emit graph edges.
     assert!(index.edges.as_slice().iter().any(|e| {
         e.from.as_str() == "crate:blaze-ty"
-            && e.to.as_str() == "doc:docs/v2/plan/design/refined-values.md"
+            && e.to.as_str() == "doc:docs/plan/design/refined-values.md"
             && e.kind == EdgeKind::DesignedBy
     }));
     assert!(index.edges.as_slice().iter().any(|e| {
@@ -302,7 +302,7 @@ fn hybrid_bm25_trigram_and_1hop_graph_expansion() {
     let res = search(&index, &opts, a).expect("search should succeed");
     assert!(!res.hits.is_empty());
     let top_ids: alloc::vec::Vec<&str> = res.hits.as_slice().iter().map(|h| h.id.as_str()).collect();
-    assert!(top_ids.contains(&"doc:docs/v2/plan/design/refined-values.md"));
+    assert!(top_ids.contains(&"doc:docs/plan/design/refined-values.md"));
     assert!(top_ids.contains(&"crate:blaze-ty"));
 
     // Plan doc with `phase: partial` renders `plan:partial` in hits and sections.
@@ -310,25 +310,25 @@ fn hybrid_bm25_trigram_and_1hop_graph_expansion() {
         .hits
         .as_slice()
         .iter()
-        .find(|h| h.id.as_str() == "doc:docs/v2/plan/design/refined-values.md")
+        .find(|h| h.id.as_str() == "doc:docs/plan/design/refined-values.md")
         .unwrap();
     assert_eq!(plan_hit.status.as_str(), "plan:partial");
 
     // Current/plan refined-values.md must outrank superseded old-types.md.
     let pos_plan = top_ids
         .iter()
-        .position(|&id| id == "doc:docs/v2/plan/design/refined-values.md")
+        .position(|&id| id == "doc:docs/plan/design/refined-values.md")
         .unwrap();
     if let Some(pos_sup) = top_ids.iter().position(|&id| id == concat!("doc:docs/", "v2/plan/design/old-types.md")) {
         assert!(pos_plan < pos_sup, "plan doc should outrank superseded doc");
     }
 
     // Query specifically targeting a term only in `bottom.md` ("keyed") should 1-hop expand `refined-values.md`
-    // via `referenced_by(doc:docs/v2/plan/design/bottom.md)`.
+    // via `referenced_by(doc:docs/plan/design/bottom.md)`.
     let hop_opts = QueryOpts::new("BLAKE3 keyed", 2000);
     let hop_res = search(&index, &hop_opts, a).expect("1-hop search should succeed");
     assert!(hop_res.hits.as_slice().iter().any(|h| {
-        h.id.as_str() == "doc:docs/v2/plan/design/refined-values.md" && h.via.is_some()
+        h.id.as_str() == "doc:docs/plan/design/refined-values.md" && h.via.is_some()
     }));
 }
 
@@ -347,7 +347,7 @@ fn dense_embedding_store_cosine_fusion_and_strict_errors() {
     let mut store = EmbeddingStore::new_in(a);
     store.insert("crate:blaze-hvbox", &[0.99, 0.05, 0.0]).unwrap();
     store.insert("crate:blaze-ty", &[0.1, 0.99, 0.0]).unwrap();
-    store.insert("doc:docs/v2/plan/design/refined-values.md", &[0.0, 0.0, 1.0]).unwrap();
+    store.insert("doc:docs/plan/design/refined-values.md", &[0.0, 0.0, 1.0]).unwrap();
     // Dimension mismatch on insert is refused.
     assert_eq!(
         store.insert("crate:blaze-data", &[1.0, 2.0]),
@@ -421,7 +421,7 @@ fn token_budget_truncation_and_blaze_tab_round_trip() {
     let parsed_map = blaze_tab::read(map_tab.as_bytes(), blaze_tab::Limits::SHIPPED, a).unwrap();
     assert_eq!(parsed_map, map_val);
 
-    let outline = doc_outline(&index, "docs/v2/plan/design/refined-values.md", a).unwrap();
+    let outline = doc_outline(&index, "docs/plan/design/refined-values.md", a).unwrap();
     let outline_val = outline_to_value(&outline, a);
     let outline_tab = render_value(&outline_val, OutputFormat::Tab, a).unwrap();
     assert_eq!(blaze_tab::read(outline_tab.as_bytes(), blaze_tab::Limits::SHIPPED, a).unwrap(), outline_val);
@@ -455,7 +455,7 @@ fn incremental_blake3_reuse_and_cbor_round_trip() {
         .docs
         .as_slice()
         .iter()
-        .find(|d| d.path.as_str() == "docs/v2/plan/design/refined-values.md")
+        .find(|d| d.path.as_str() == "docs/plan/design/refined-values.md")
         .unwrap();
     assert_eq!(loaded_plan.phase.as_deref(), Some("partial"));
     assert_eq!(loaded_plan.unbuilt_count, 2);
@@ -474,11 +474,11 @@ fn incremental_blake3_reuse_and_cbor_round_trip() {
     // Incremental update where 1 doc changes and 1 doc is removed should reuse all unchanged nodes.
     let updated_docs = [
         FileSnapshot {
-            path: "docs/v2/plan/design/refined-values.md",
+            path: "docs/plan/design/refined-values.md",
             bytes: b"---\nstatus: current\nsummary: \"Updated refined values spec.\"\n---\n# Refined Values\nUpdated.\n",
         },
         FileSnapshot {
-            path: "docs/v2/plan/design/bottom.md",
+            path: "docs/plan/design/bottom.md",
             bytes: br#"---
 status: current
 summary: "The bottom item layer: keyed records, no in-memory dependency graph, sans-IO cores."
@@ -551,7 +551,7 @@ fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
         .design_docs
         .as_slice()
         .iter()
-        .find(|d| d.path.as_str() == "docs/v2/plan/design/refined-values.md")
+        .find(|d| d.path.as_str() == "docs/plan/design/refined-values.md")
         .unwrap();
     assert_eq!(plan_area_doc.status.as_str(), "plan:partial");
 

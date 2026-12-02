@@ -23,7 +23,7 @@ drive v1's commands (`blaze status`, `stop`, `sandbox`), which v2 lacks.
 | `tests/crashes` | yes, inverted | Each input crashes rustc. blaze may accept or refuse it; it may not panic, hang or crash. |
 | `tests/run-make`, `run-make-cargo`, `build-std` | no | They drive rustc's and cargo's command lines. What has a blaze equivalent worth writing by hand: linking against a C library and being linked from C, symbol visibility of a `cdylib`, reproducible output, `--remap-path-prefix`, and a build of std from source, which every blaze build already is. |
 | `tests/codegen-llvm`, `assembly-llvm` | no | They pin LLVM IR and assembly rustc emits. Interesting when blaze promises a code shape (a niche check elided, a call inlined): then as blaze's own FileCheck-style tests over its LIR. |
-| `tests/mir-opt` | no | They pin rustc's MIR after each of its passes; blaze's body form and passes are its own ([backend-next.md](v2/plan/design/backend-next.md)). |
+| `tests/mir-opt` | no | They pin rustc's MIR after each of its passes; blaze's body form and passes are its own ([backend-next.md](plan/design/backend-next.md)). |
 | `tests/codegen-units` | no | rustc's partitioning into codegen units; blaze compiles a function at a time. |
 | `tests/pretty` | no | rustc's AST printer. `crates/blaze-fmt` has its own tests. |
 | `tests/coverage`, `coverage-run-rustdoc` | no | `-C instrument-coverage`, which blaze does not have. They become the suite to run the day it does: the expectation is which lines ran, not rustc's output. |

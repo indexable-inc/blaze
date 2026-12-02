@@ -1,4 +1,4 @@
-//! A worker's state is a value the pool owns, in typed columns (D171, docs/v2/plan/design/
+//! A worker's state is a value the pool owns, in typed columns (D171, docs/plan/design/
 //! end-state.md).
 //!
 //! What a worker keeps between the tasks it runs (a scratch frame, its meter, its random

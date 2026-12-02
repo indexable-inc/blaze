@@ -6,7 +6,7 @@ import BlazeModel.atomics.weak_message_is_passed
 
 /-!
 The first theorem over shared memory proved (crates/hir-ty-lean/src/tests.rs, `ATOMICS`;
-docs/v2/plan/design/proofs-for-sans-io.md, section 8). A new `AtomicU32` given two
+docs/plan/design/proofs-for-sans-io.md, section 8). A new `AtomicU32` given two
 `fetch_add(1)`s loads 2: the model, a `Threads.Prog` of four operations on the memory, run
 alone from an empty memory (`Threads.Prog.value`), gives `true`. It is closed, so the kernel
 decides it by evaluation.

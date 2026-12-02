@@ -1,5 +1,5 @@
 //! A cargo workspace's crates for [`resolve_crates`](crate::resolve::resolve_crates)
-//! (docs/v2/plan/design/bottom.md, section 6): the units blaze-unit-graph found, and the
+//! (docs/plan/design/bottom.md, section 6): the units blaze-unit-graph found, and the
 //! toolchain's library units their `std`, `core` and `alloc` are, turned into one crate list.
 //! Sans-IO: the caller reads the graph, the lock and the toolchain manifest, and serves the
 //! texts at the paths given here.

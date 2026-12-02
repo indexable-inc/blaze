@@ -1,6 +1,6 @@
 # unmanaged conversion, pass 10: constructors that take the converted allocator.
 #
-# Run ONLY through the driver (docs/v2/plan/design/unmanaged-conversion.md, "Rewriter"): it
+# Run ONLY through the driver (docs/plan/design/unmanaged-conversion.md, "Rewriter"): it
 # replaces `__P__` with the converting function's allocator spellings (`alloc`, `self.alloc`)
 # and adds an `inside:` range per converting function from converted-fns.tsv. Run raw, every
 # rule matches nothing (no expression is spelled `__P__`).

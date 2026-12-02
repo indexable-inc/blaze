@@ -1,4 +1,4 @@
-//! What a world reads and does without its lock (docs/v2/plan/design/std.md, "End state:
+//! What a world reads and does without its lock (docs/plan/design/std.md, "End state:
 //! efficiency", pieces 6, 7 and 11): the native driver's clock, and the file calls the native
 //! driver lets its asker make on the asker's own thread ([`blaze_core::threads::inline`]).
 //!

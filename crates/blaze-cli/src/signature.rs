@@ -326,7 +326,7 @@ fn head_source_parts<'a>(item: &Item, children: impl Iterator<Item = (&'a str, I
 }
 
 /// The tokens of `piece` in `edition` into `h`: their `token_digest`
-/// (docs/v2/plan/design/token-keys.md), so a re-format or a plain comment moves nothing while
+/// (docs/plan/design/token-keys.md), so a re-format or a plain comment moves nothing while
 /// `1 >> 2` and `1 > > 2`, a doc comment's text and the edition do. Lexemes alone, as this was
 /// before, gave those pairs one digest: two programs under one key (rule 21).
 fn tokens(h: &mut Hasher, piece: &str, edition: Edition) {

@@ -15,7 +15,7 @@
 //! table a byte at a time. Every kernel gives the bitmaps the table gives: the tests run each
 //! one the CPU has against [`raw_scalar`] on every length and alignment.
 //!
-//! The crate's unsafe module for the lexer (docs/v2/plan/design/unsafe.md): the vector loads
+//! The crate's unsafe module for the lexer (docs/plan/design/unsafe.md): the vector loads
 //! and the calls of `target_feature` functions. The safe reference is [`raw_scalar`].
 
 /// A [`Block`]'s words.

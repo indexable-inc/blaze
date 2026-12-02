@@ -1,4 +1,4 @@
-//! `query-option` (`blaze::query_option`; docs/v2/plan/design/query-answers.md, class 2 of the
+//! `query-option` (`blaze::query_option`; docs/plan/design/query-answers.md, class 2 of the
 //! 2026-11-27 cleanup): a fact of a `#[blaze::query]` trait answered as `Option<_>` or `bool`.
 //! A query against the world has three answers (have, absent, not made yet) and an `Option` or
 //! a `bool` has two, so one of them says "no" for "not computed yet". The answer is

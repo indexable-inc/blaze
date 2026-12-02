@@ -1,6 +1,6 @@
 [package]
 name = "blaze-tier"
-description = "Piece 0 of code generation on the item layer (docs/v2/plan/design/backend-next.md, D97-D99): the types every tier, table, sampler and optimizer piece is written against: the `Tier` seam, the emitted record's loop map, polls and read list, the template table's format and the trait it is read through, a target's register description, the offer set, the sample ring's entry, the profile and startup records, and the two record keys. Types only: no logic beyond checked constructors."
+description = "Piece 0 of code generation on the item layer (docs/plan/design/backend-next.md, D97-D99): the types every tier, table, sampler and optimizer piece is written against: the `Tier` seam, the emitted record's loop map, polls and read list, the template table's format and the trait it is read through, a target's register description, the offer set, the sample ring's entry, the profile and startup records, and the two record keys. Types only: no logic beyond checked constructors."
 publish = false
 
 version.workspace = true

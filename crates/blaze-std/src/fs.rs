@@ -1,4 +1,4 @@
-//! Files (docs/v2/plan/design/std.md, "Capabilities" and "Files: whether bytes reached the
+//! Files (docs/plan/design/std.md, "Capabilities" and "Files: whether bytes reached the
 //! disk is in the type"): [`Fs`] gives directories, a [`Dir<P>`] gives files beneath it by
 //! relative [`Path`] only, a [`File<P>`] gives positional reads and writes. `P` is
 //! [`ReadOnly`] or [`ReadWrite`]; the methods that change anything are on `Dir<ReadWrite>`
@@ -622,7 +622,7 @@ impl Drop for FileLock {
 }
 
 /// How durable a change must be when its call returns. A required argument: no file call has
-/// a default (docs/v2/plan/design/std.md, "Files").
+/// a default (docs/plan/design/std.md, "Files").
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Durable {
     /// Nothing is asked of the device: derived data, lost or torn by a power failure and
@@ -1533,8 +1533,8 @@ impl<S: Scope> Dir<ReadWrite, S> {
     /// this returns, through its subdirectories and through the files opened from them,
     /// counted by bstd. A write with no room left ends in [`FsKind::OverQuota`], and nothing
     /// of it is written. A quota set on a directory that has one is inside it: both count,
-    /// so it never raises what is left (docs/v2/plan/design/std.md, "Budgets ride the same
-    /// way").
+    /// so it never raises what is left (docs/plan/design/std.md, "Budgets ride the same
+        /// way").
     ///
     /// What it counts is bytes handed to the driver: an append's, a positional write's, a
     /// publish's bytes (a copy's as they are copied, a patch's ranges; a clone hands over

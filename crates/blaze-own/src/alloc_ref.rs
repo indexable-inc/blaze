@@ -1,5 +1,5 @@
 //! The allocator as a value of one type: [`Alloc<'a>`], one machine word, `Copy`, an
-//! [`Allocator`] (docs/v2/plan/design/std.md, "Memory is explicit", "One handle, not a type
+//! [`Allocator`] (docs/plan/design/std.md, "Memory is explicit", "One handle, not a type
 //! parameter").
 //!
 //! A function that allocates takes `alloc: Alloc<'_>`, not `<A: Allocator>(alloc: A)`: it is
@@ -139,7 +139,7 @@ pub struct Parent {
 
 /// An allocator ran out of its bound: `used` of `bound` bytes were in use when `wanted` more
 /// were asked. For a child, its bound is the share its parent gave it, so this is the parent's
-/// budget for it running out (docs/v2/plan/design/bounds-have-parents.md).
+/// budget for it running out (docs/plan/design/bounds-have-parents.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full {
     pub who: Who,
