@@ -280,6 +280,11 @@ pub struct Listed {
 pub fn listed_under(folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
     let failed = |why: std::string::String| NativeScriptError::Files { folder: folder.to_owned(), why };
     let (io, root) = native_world(Path::new(folder)).map_err(|e| failed(e.to_string()))?;
+    listed_under_on(&io, &root, folder)
+}
+
+fn listed_under_on(io: &bstd::io::Io, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
+    let failed = |why: std::string::String| NativeScriptError::Files { folder: folder.to_owned(), why };
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
     // `folder` is one build script's `OUT_DIR` (or a folder of the command's own work): the
     // walk enters every folder of it. The limits fit the largest outputs met (a C library's
@@ -394,6 +399,9 @@ fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
 ///
 /// `out_dir` and `area` are canonical and `area` exists.
 pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: &mut Outputs<'a>, limits: FileLimits, alloc: Alloc<'a>) -> Result<StoredOutputs, NativeScriptError> {
+    if listed.is_empty() {
+        return Ok(StoredOutputs { peak: 0, files: 0, bytes: 0, present: 0 });
+    }
     let failed = |why: std::string::String| NativeScriptError::Files { folder: out_dir.to_owned(), why };
     let top = common_folder(out_dir, area);
     let under = |path: &str| path.get(top.len()..).unwrap_or("").trim_start_matches('/').to_owned();
@@ -1038,7 +1046,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         Some((_, value)) => value.parse::<u64>().map_or(ClockSpec::NeverAsks, |unix_secs| ClockSpec::Fixed { unix_secs }),
         None => ClockSpec::NeverAsks,
     };
-    let (world, _) = native_world(Path::new(c.out_dir)).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: e.to_string() })?;
+    let (world, out_root) = native_world(Path::new(c.out_dir)).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: e.to_string() })?;
     let no_host = |missing: bstd::io::Missing| NativeScriptError::NoHost { program: program(), capability: missing.capability };
     let spawner = world.need_host().and_then(|host| host.spawner()).map_err(no_host)?;
     let driver_clock = world.need_clock().map_err(no_host)?;
@@ -1131,7 +1139,7 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     sysroot_prefix.push('/');
     let mut headers: std::vec::Vec<(std::string::String, [u8; 32])> = std::vec::Vec::new();
     let mut other_reads = 0usize;
-    let listed = listed_under(c.out_dir)?;
+    let listed = listed_under_on(&world, &out_root, c.out_dir)?;
     // clang's `-MD` dependency files (a plain file named `.d`) are read here, each alone, and
     // removed; every other entry is a stored file of the record ([`store_out_dir`]): its
     // bytes are never read whole.
@@ -1139,11 +1147,10 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     let kept: std::vec::Vec<Listed> = kept.into_iter().cloned().collect();
     for depfile in depfiles {
         let name = depfile.name.as_str();
-        let (io, root) = native_world(Path::new(c.out_dir)).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: e.to_string() })?;
-        let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: "its world stopped".to_owned() })?;
+        let dep_cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: "its world stopped".to_owned() })?;
         let path = bstd::path::Path::new(name).map_err(|_| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: not a relative path") })?;
-        let mut bytes = Bytes::new_in(cx.frame(), "a native build script's dependency file");
-        root.read_all(&cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: {e}") })?;
+        let mut bytes = Bytes::new_in(dep_cx.frame(), "a native build script's dependency file");
+        out_root.read_all(&dep_cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: {e}") })?;
         let text = std::string::String::from_utf8_lossy(bytes.as_slice());
         let mut read: AVec<'a, AString<'a>> = Vec::new_in(alloc);
         depfile_reads(&text, &mut read, alloc);
@@ -1154,18 +1161,20 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
                 other_reads += 1;
             }
         }
-        remove(c.out_dir, name)?;
+        out_root.remove(&dep_cx, &path, Durable::No).map_err(|e| NativeScriptError::Files { folder: c.out_dir.to_owned(), why: format!("{name}: {e}") })?;
     }
     store_out_dir(c.out_dir, script.files, &kept, &mut outputs, file_limits, alloc)?;
     headers.sort();
     headers.dedup();
-    for (under, digest) in headers.iter_mut() {
-        let (io, root) = native_world(Path::new(c.sysroot)).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: e.to_string() })?;
-        let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: "its world stopped".to_owned() })?;
-        let path = bstd::path::Path::new(under).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: not a relative path") })?;
-        let mut bytes = Bytes::new_in(cx.frame(), "a sysroot header a native script's compile read");
-        root.read_all(&cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: {e}") })?;
-        *digest = sha256(bytes.as_slice());
+    if !headers.is_empty() {
+        let (sys_io, sys_root) = native_world(Path::new(c.sysroot)).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: e.to_string() })?;
+        for (under, digest) in headers.iter_mut() {
+            let sys_cx = sys_io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: "its world stopped".to_owned() })?;
+            let path = bstd::path::Path::new(under).map_err(|_| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: not a relative path") })?;
+            let mut bytes = Bytes::new_in(sys_cx.frame(), "a sysroot header a native script's compile read");
+            sys_root.read_all(&sys_cx, &path, &mut bytes).map_err(|e| NativeScriptError::Files { folder: c.sysroot.to_owned(), why: format!("{under}: {e}") })?;
+            *digest = sha256(bytes.as_slice());
+        }
     }
     let mut keyed: std::vec::Vec<(&str, [u8; 32])> = headers.iter().map(|(p, d)| (p.as_str(), *d)).collect();
     let digest = headers_digest(&mut keyed);
