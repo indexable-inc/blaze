@@ -1,0 +1,915 @@
+//! Deterministic `#[blaze::hot_state]` schema records (`HotTypeSchema`, `HotFieldSchema`) and
+//! structural migration diffs, sharing [`crate::schema_hash::hash_type_schema`] as the single home
+//! for structural type digests (Rule 30).
+//!
+//! # Comptime Reflection & `blaze-state` Synergy
+//!
+//! - `HotTypeSchema::schema_digest` is computed by [`hash_type_schema`] (the exact same function
+//!   that backs the `blaze_type_schema_hash::<T>()` intrinsic and `bstd::reflect::type_schema_hash`
+//!   / `type_schema_hash_u128`), so user-written `#[comptime]` migration helpers and Blaze's
+//!   runtime hot-reload migrator agree **bit-for-bit**.
+//! - Each [`HotFieldSchema::field_type_hash`] is derived from [`hash_type_schema`] on the field's
+//!   own ground type (independent of its parent struct offset), so reordering fields preserves
+//!   every field's `(name, field_type_hash, field_id)` while updating `offset` and struct
+//!   `schema_hash`; changing a field's type changes `field_type_hash` deterministically.
+//! - [`HotFieldSchema::field_id`] uses the exact same BLAKE3 formula as
+//!   `blaze_state::schema::FieldId::const_from_name` (`SCHEMA_DOMAIN = "blaze v2 schema 1"` with
+//!   length-framed parts `["blaze state field 1", name]`).
+
+#![blaze::sans_io]
+#![forbid(unsafe_code)]
+
+use core::alloc::Allocator;
+use core::fmt;
+
+use blaze_ids::Hasher;
+use blaze_own::{Alloc, String, Vec};
+use blaze_typeck::{AdtKind, ItemKey, PNode, PTy, PTys};
+
+use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema};
+
+/// BLAKE3 derive-key domain for canonical module-qualified type path hashes.
+pub const HOT_TYPE_PATH_DOMAIN: &str = "blaze hot type path 1";
+
+/// Exact `blaze-format-core` / `blaze-state` schema domain (kept in sync with
+/// `blaze_format_core::SCHEMA_DOMAIN` for bit-identical `FieldId` and state struct hashing).
+pub const STATE_SCHEMA_DOMAIN: &str = "blaze v2 schema 1";
+
+/// Exact `blaze-state` field-id domain (kept in sync with `blaze_state::schema::FIELD_ID_DOMAIN`).
+pub const STATE_FIELD_ID_DOMAIN: &str = "blaze state field 1";
+
+/// Maximum number of fields allowed on a single `#[blaze::hot_state]` struct (Rule 18).
+pub const MAX_HOT_FIELDS: usize = 1024;
+
+/// Extract the canonical 128-bit digest from the low 16 bytes of a 32-byte BLAKE3 hash.
+#[inline]
+pub const fn digest_to_u128(digest: [u8; 32]) -> u128 {
+    u128::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+        digest[15],
+    ])
+}
+
+/// Computes the deterministic `u128` hash of a canonical module-qualified item path
+/// (e.g. `"my_game::state::World"`). Never takes host file paths or source spans (Rule 25).
+pub fn hash_type_path(canonical_path: &str) -> u128 {
+    let mut h = Hasher::new(HOT_TYPE_PATH_DOMAIN);
+    h.part(canonical_path.as_bytes());
+    digest_to_u128(h.finish().0)
+}
+
+/// Computes the deterministic 32-bit `blaze-state` [`FieldId`] from a field's declared name,
+/// bit-for-bit identical to `blaze_state::schema::FieldId::const_from_name(name)`.
+pub fn state_field_id(name: &str) -> u32 {
+    let mut h = Hasher::new(STATE_SCHEMA_DOMAIN);
+    h.part(STATE_FIELD_ID_DOMAIN.as_bytes());
+    h.part(name.as_bytes());
+    let d = h.finish().0;
+    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+}
+
+/// Per-field semantic flags recorded in [`HotFieldSchema`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct HotFieldFlags {
+    pub is_pod: bool,
+    pub has_default: bool,
+    pub needs_drop: bool,
+    pub is_immovable: bool,
+}
+
+/// One field of a [`HotTypeSchema`], stored in declaration order.
+#[derive(Debug)]
+pub struct HotFieldSchema<A: Allocator> {
+    /// Declared identifier of the field (`"0"`, `"1"`, ... for tuple structs).
+    pub name: String<A>,
+    /// Stable `blaze-state` field identity derived from `name` via [`state_field_id`].
+    pub field_id: u32,
+    /// Deterministic 128-bit structural type hash of this field's ground type (offset-independent).
+    pub field_type_hash: u128,
+    /// Full 32-byte structural type digest from [`hash_type_schema`] for this field's type.
+    pub field_type_digest: [u8; 32],
+    /// Byte offset of this field from the start of the enclosing struct.
+    pub offset: u32,
+    /// Size of this field's type in bytes.
+    pub size: u32,
+    /// Alignment of this field's type in bytes.
+    pub align: u32,
+    /// Whether this field's type is Plain Old Data (`Pod`: zero padding / any bit pattern valid).
+    pub is_pod: bool,
+    /// Whether this field has a default value (`field: T = expr` or `Default`).
+    pub has_default: bool,
+    /// Whether dropping this field requires running drop glue (`needs_drop::<F>()`).
+    pub needs_drop: bool,
+    /// Whether this field is pinned/immovable (must never be moved by memcpy migration).
+    pub is_immovable: bool,
+}
+
+impl<A: Allocator> PartialEq for HotFieldSchema<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.name.as_str() == other.name.as_str()
+            && self.field_id == other.field_id
+            && self.field_type_hash == other.field_type_hash
+            && self.field_type_digest == other.field_type_digest
+            && self.offset == other.offset
+            && self.size == other.size
+            && self.align == other.align
+            && self.is_pod == other.is_pod
+            && self.has_default == other.has_default
+            && self.needs_drop == other.needs_drop
+            && self.is_immovable == other.is_immovable
+    }
+}
+
+impl<A: Allocator> Eq for HotFieldSchema<A> {}
+
+/// Complete deterministic hot-reload schema record lowered for a `#[blaze::hot_state]` struct
+/// (or a reflected GPU uniform/storage buffer struct).
+#[derive(Debug)]
+pub struct HotTypeSchema<A: Allocator> {
+    /// Canonical module-qualified item path (machine-free, span-free).
+    pub type_path: String<A>,
+    /// Deterministic 128-bit hash of `type_path` ([`hash_type_path`]).
+    pub type_path_hash: u128,
+    /// Deterministic 128-bit structural schema hash (`digest_to_u128(schema_digest)`), matching
+    /// `bstd::reflect::type_schema_hash_u128::<T>()` bit-for-bit.
+    pub schema_hash: u128,
+    /// Full 32-byte structural schema digest from [`hash_type_schema`], matching
+    /// `bstd::reflect::type_schema_hash::<T>()` bit-for-bit.
+    pub schema_digest: [u8; 32],
+    /// State-schema digest under [`STATE_SCHEMA_DOMAIN`] (`"blaze v2 schema 1"`) compatible with
+    /// `blaze_state::schema::SchemaDesc`.
+    pub state_schema_hash: [u8; 32],
+    /// Struct size in bytes.
+    pub size: u32,
+    /// Struct alignment in bytes.
+    pub align: u32,
+    /// Fields in declaration order.
+    pub fields: Vec<HotFieldSchema<A>, A>,
+}
+
+impl<A: Allocator> PartialEq for HotTypeSchema<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.type_path.as_str() == other.type_path.as_str()
+            && self.type_path_hash == other.type_path_hash
+            && self.schema_hash == other.schema_hash
+            && self.schema_digest == other.schema_digest
+            && self.state_schema_hash == other.state_schema_hash
+            && self.size == other.size
+            && self.align == other.align
+            && self.fields.as_slice() == other.fields.as_slice()
+    }
+}
+
+impl<A: Allocator> Eq for HotTypeSchema<A> {}
+
+/// Typed error returned while building or diffing a [`HotTypeSchema`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotSchemaError {
+    /// Target type is not a named ADT struct (e.g. primitive, enum, union, reference).
+    NotAStruct { what: &'static str },
+    /// Struct is missing the `#[blaze::hot_state]` attribute when required.
+    MissingHotStateAttr { adt: ItemKey },
+    /// Struct field count exceeds [`MAX_HOT_FIELDS`] (Rule 18).
+    TooManyFields { count: u32, limit: usize },
+    /// Field byte offset is missing or exceeds `u32::MAX`.
+    InvalidOffset { field: u32 },
+    /// Size or alignment computation failed or overflowed `u32`.
+    LayoutFailed { what: &'static str },
+    /// Underlying structural schema hash failed.
+    Schema(SchemaHashError),
+    /// Allocator refused a buffer.
+    Alloc,
+}
+
+impl fmt::Display for HotSchemaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            HotSchemaError::NotAStruct { what } => {
+                write!(f, "hot_state schema: expected a struct type, got {what}")
+            }
+            HotSchemaError::MissingHotStateAttr { adt } => {
+                write!(f, "hot_state schema: struct {:#x} is missing `#[blaze::hot_state]`", adt.0)
+            }
+            HotSchemaError::TooManyFields { count, limit } => {
+                write!(f, "hot_state schema: struct has {count} fields, exceeding limit of {limit}")
+            }
+            HotSchemaError::InvalidOffset { field } => {
+                write!(f, "hot_state schema: field #{field} has missing or out-of-range byte offset")
+            }
+            HotSchemaError::LayoutFailed { what } => {
+                write!(f, "hot_state schema: layout failed ({what})")
+            }
+            HotSchemaError::Schema(err) => write!(f, "hot_state schema: {err}"),
+            HotSchemaError::Alloc => f.write_str("hot_state schema: allocator refused allocation"),
+        }
+    }
+}
+
+impl core::error::Error for HotSchemaError {}
+
+impl From<SchemaHashError> for HotSchemaError {
+    #[inline]
+    fn from(err: SchemaHashError) -> Self {
+        HotSchemaError::Schema(err)
+    }
+}
+
+/// Sans-IO compiler facts needed to lower a `#[blaze::hot_state]` struct into a [`HotTypeSchema`].
+pub trait HotSchemaFacts: SchemaFacts {
+    /// Returns `true` iff ADT `adt` carries `#[blaze::hot_state]` (or `#[hot_state]`).
+    fn is_hot_state(&self, adt: ItemKey) -> bool;
+
+    /// Returns `(size, align)` in bytes for ground type `ty`.
+    fn type_layout(&self, ty: PTy, tys: PTys<'_>) -> Result<(u32, u32), HotSchemaError>;
+
+    /// Streams the declared field name of field `field` (0-based declaration index) of struct `adt`.
+    fn field_name_str(
+        &self,
+        adt: ItemKey,
+        field: u32,
+        out: &mut dyn FnMut(&str),
+    ) -> Result<(), HotSchemaError>;
+
+    /// Returns semantic hot-reload flags for field `field` of `adt` instantiated at `args`.
+    fn field_flags(
+        &self,
+        adt: ItemKey,
+        args: &[PTy],
+        field: u32,
+        field_ty: PTy,
+        tys: PTys<'_>,
+    ) -> Result<HotFieldFlags, HotSchemaError>;
+}
+
+/// Lowers a `#[blaze::hot_state]` ground struct `root` into a deterministic [`HotTypeSchema`].
+///
+/// Refuses non-struct types and structs without `#[blaze::hot_state]` loudly (Rule 3).
+pub fn build_hot_type_schema<'a, F: HotSchemaFacts>(
+    facts: &F,
+    tys: PTys<'_>,
+    root: PTy,
+    alloc: Alloc<'a>,
+) -> Result<HotTypeSchema<Alloc<'a>>, HotSchemaError> {
+    build_struct_schema_inner(facts, tys, root, true, alloc)
+}
+
+/// Lowers any ground struct `root` (e.g. a GPU uniform buffer or comptime-reflected state struct)
+/// into a deterministic [`HotTypeSchema`] without requiring `#[blaze::hot_state]`.
+pub fn build_reflected_struct_schema<'a, F: HotSchemaFacts>(
+    facts: &F,
+    tys: PTys<'_>,
+    root: PTy,
+    alloc: Alloc<'a>,
+) -> Result<HotTypeSchema<Alloc<'a>>, HotSchemaError> {
+    build_struct_schema_inner(facts, tys, root, false, alloc)
+}
+
+fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
+    facts: &F,
+    tys: PTys<'_>,
+    root: PTy,
+    require_hot_state_attr: bool,
+    alloc: Alloc<'a>,
+) -> Result<HotTypeSchema<Alloc<'a>>, HotSchemaError> {
+    let node = tys.get(root).copied().ok_or(SchemaHashError::FactsFailed {
+        what: "root type handle past type table",
+    })?;
+    let PNode::Adt(adt, args_list) = node else {
+        return Err(HotSchemaError::NotAStruct { what: "non-ADT type" });
+    };
+    let arg_slice = tys.list(args_list).map_err(|_| SchemaHashError::FactsFailed {
+        what: "ADT generic argument list past type table",
+    })?;
+    let adt_info = facts.adt_info(adt, arg_slice)?;
+    if adt_info.kind != AdtKind::Struct {
+        return Err(HotSchemaError::NotAStruct {
+            what: match adt_info.kind {
+                AdtKind::Enum => "enum",
+                AdtKind::Union => "union",
+                AdtKind::Struct => "struct",
+            },
+        });
+    }
+    if require_hot_state_attr && !facts.is_hot_state(adt) {
+        return Err(HotSchemaError::MissingHotStateAttr { adt });
+    }
+
+    let mut type_path = String::new_in(alloc);
+    let mut path_alloc_err = false;
+    facts.item_path(adt, &mut |piece| {
+        if !path_alloc_err && type_path.try_push_str(piece).is_err() {
+            path_alloc_err = true;
+        }
+    })?;
+    if path_alloc_err {
+        return Err(HotSchemaError::Alloc);
+    }
+    let type_path_hash = hash_type_path(type_path.as_str());
+
+    // Canonical structural digest via `schema_hash::hash_type_schema` (identical to
+    // `bstd::reflect::type_schema_hash::<T>()` and `type_schema_hash_u128::<T>()`!).
+    let schema_digest = hash_type_schema(facts, tys, root, alloc)?;
+    let schema_hash = digest_to_u128(schema_digest);
+
+    let (size, align) = facts.type_layout(root, tys)?;
+
+    let vinfo = facts.variant_info(adt, arg_slice, 0)?;
+    let field_count_usize = usize::try_from(vinfo.field_count).unwrap_or(usize::MAX);
+    if field_count_usize > MAX_HOT_FIELDS {
+        return Err(HotSchemaError::TooManyFields {
+            count: vinfo.field_count,
+            limit: MAX_HOT_FIELDS,
+        });
+    }
+
+    let mut fields: Vec<HotFieldSchema<Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
+    fields.try_reserve(field_count_usize).map_err(|_| HotSchemaError::Alloc)?;
+
+    let mut state_hasher = Hasher::new(STATE_SCHEMA_DOMAIN);
+    state_hasher.part(b"state_struct");
+    state_hasher.part(type_path.as_str().as_bytes());
+    state_hasher.part(&1u64.to_le_bytes());
+
+    for f_idx in 0..vinfo.field_count {
+        let finfo = facts.field_info(adt, arg_slice, 0, f_idx)?;
+        let offset_u64 = finfo.offset.ok_or(HotSchemaError::InvalidOffset { field: f_idx })?;
+        let offset = u32::try_from(offset_u64)
+            .map_err(|_| HotSchemaError::InvalidOffset { field: f_idx })?;
+
+        let mut fname = String::new_in(alloc);
+        let mut fname_err = false;
+        facts.field_name_str(adt, f_idx, &mut |piece| {
+            if !fname_err && fname.try_push_str(piece).is_err() {
+                fname_err = true;
+            }
+        })?;
+        if fname_err {
+            return Err(HotSchemaError::Alloc);
+        }
+
+        let field_id = state_field_id(fname.as_str());
+        let field_type_digest = hash_type_schema(facts, tys, finfo.ty, alloc)?;
+        let field_type_hash = digest_to_u128(field_type_digest);
+        let (fsize, falign) = facts.type_layout(finfo.ty, tys)?;
+        let flags = facts.field_flags(adt, arg_slice, f_idx, finfo.ty, tys)?;
+
+        state_hasher.part(fname.as_str().as_bytes());
+        state_hasher.part(&u64::from(field_id).to_le_bytes());
+        state_hasher.part(&field_type_digest);
+
+        fields
+            .try_push(HotFieldSchema {
+                name: fname,
+                field_id,
+                field_type_hash,
+                field_type_digest,
+                offset,
+                size: fsize,
+                align: falign,
+                is_pod: flags.is_pod,
+                has_default: flags.has_default,
+                needs_drop: flags.needs_drop,
+                is_immovable: flags.is_immovable,
+            })
+            .map_err(|_| HotSchemaError::Alloc)?;
+    }
+
+    let state_schema_hash = state_hasher.finish().0;
+
+    Ok(HotTypeSchema {
+        type_path,
+        type_path_hash,
+        schema_hash,
+        schema_digest,
+        state_schema_hash,
+        size,
+        align,
+        fields,
+    })
+}
+
+/// Classification of one field's delta between an old and new [`HotTypeSchema`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotFieldDeltaKind {
+    /// Identical name, type hash, offset, size, align, and flags.
+    Unchanged,
+    /// Same name and type hash, but moved to a different byte offset (e.g. reordered fields).
+    Moved { old_offset: u32, new_offset: u32 },
+    /// Field newly added in `new` schema.
+    Added { has_default: bool, new_offset: u32 },
+    /// Field removed from `old` schema.
+    Removed { old_offset: u32, needs_drop: bool },
+    /// Field kept its name, but its structural `field_type_hash` changed.
+    TypeChanged { old_type_hash: u128, new_type_hash: u128 },
+    /// Field kept its name, type, and offset, but semantic flags changed.
+    FlagsChanged,
+}
+
+/// One per-field entry in a [`HotSchemaDiff`].
+#[derive(Debug)]
+pub struct HotFieldDelta<A: Allocator> {
+    pub name: String<A>,
+    pub field_id: u32,
+    pub kind: HotFieldDeltaKind,
+}
+
+/// High-level migration verdict computed from a [`HotSchemaDiff`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotMigrationVerdict {
+    /// Bit-identical schema: zero migration needed.
+    Identical,
+    /// Safe automatic field-by-field migration (reordered fields, removed non-blocking fields,
+    /// added fields with defaults, no immovable field relocated, no type changes).
+    AutoMigratable,
+    /// Automatic migration refused loudly: incompatible type change, moved immovable field, or
+    /// added field lacking a default.
+    RequiresManualMigration { reason: &'static str },
+}
+
+/// Complete structural diff between two versions of a [`HotTypeSchema`].
+#[derive(Debug)]
+pub struct HotSchemaDiff<A: Allocator> {
+    pub old_schema_hash: u128,
+    pub new_schema_hash: u128,
+    pub old_size: u32,
+    pub new_size: u32,
+    pub old_align: u32,
+    pub new_align: u32,
+    pub verdict: HotMigrationVerdict,
+    pub deltas: Vec<HotFieldDelta<A>, A>,
+}
+
+/// Diffs `old` and `new` [`HotTypeSchema`]s field-by-field by field name (declaration order of
+/// `new`, followed by removed fields from `old`), returning a deterministic [`HotSchemaDiff`].
+pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
+    old: &HotTypeSchema<A1>,
+    new: &HotTypeSchema<A2>,
+    alloc: Alloc<'a>,
+) -> Result<HotSchemaDiff<Alloc<'a>>, HotSchemaError> {
+    let mut deltas: Vec<HotFieldDelta<Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
+    deltas
+        .try_reserve(old.fields.len().saturating_add(new.fields.len()))
+        .map_err(|_| HotSchemaError::Alloc)?;
+
+    let mut manual_reason: Option<&'static str> = None;
+    let mut any_change = old.schema_hash != new.schema_hash
+        || old.size != new.size
+        || old.align != new.align;
+
+    for nf in new.fields.as_slice() {
+        let mut dname = String::new_in(alloc);
+        dname
+            .try_push_str(nf.name.as_str())
+            .map_err(|_| HotSchemaError::Alloc)?;
+
+        if let Some(of) = old.fields.as_slice().iter().find(|f| f.name.as_str() == nf.name.as_str()) {
+            let kind = if of.field_type_hash != nf.field_type_hash {
+                any_change = true;
+                manual_reason.get_or_insert("field type changed");
+                HotFieldDeltaKind::TypeChanged {
+                    old_type_hash: of.field_type_hash,
+                    new_type_hash: nf.field_type_hash,
+                }
+            } else if of.offset != nf.offset {
+                any_change = true;
+                if of.is_immovable || nf.is_immovable {
+                    manual_reason.get_or_insert("immovable field changed offset");
+                }
+                HotFieldDeltaKind::Moved { old_offset: of.offset, new_offset: nf.offset }
+            } else if of.is_pod != nf.is_pod
+                || of.has_default != nf.has_default
+                || of.needs_drop != nf.needs_drop
+                || of.is_immovable != nf.is_immovable
+            {
+                any_change = true;
+                HotFieldDeltaKind::FlagsChanged
+            } else {
+                HotFieldDeltaKind::Unchanged
+            };
+            deltas
+                .try_push(HotFieldDelta { name: dname, field_id: nf.field_id, kind })
+                .map_err(|_| HotSchemaError::Alloc)?;
+        } else {
+            any_change = true;
+            if !nf.has_default {
+                manual_reason.get_or_insert("added field has no default");
+            }
+            deltas
+                .try_push(HotFieldDelta {
+                    name: dname,
+                    field_id: nf.field_id,
+                    kind: HotFieldDeltaKind::Added {
+                        has_default: nf.has_default,
+                        new_offset: nf.offset,
+                    },
+                })
+                .map_err(|_| HotSchemaError::Alloc)?;
+        }
+    }
+
+    for of in old.fields.as_slice() {
+        if !new.fields.as_slice().iter().any(|f| f.name.as_str() == of.name.as_str()) {
+            any_change = true;
+            let mut dname = String::new_in(alloc);
+            dname
+                .try_push_str(of.name.as_str())
+                .map_err(|_| HotSchemaError::Alloc)?;
+            deltas
+                .try_push(HotFieldDelta {
+                    name: dname,
+                    field_id: of.field_id,
+                    kind: HotFieldDeltaKind::Removed {
+                        old_offset: of.offset,
+                        needs_drop: of.needs_drop,
+                    },
+                })
+                .map_err(|_| HotSchemaError::Alloc)?;
+        }
+    }
+
+    let verdict = if !any_change {
+        HotMigrationVerdict::Identical
+    } else if let Some(reason) = manual_reason {
+        HotMigrationVerdict::RequiresManualMigration { reason }
+    } else {
+        HotMigrationVerdict::AutoMigratable
+    };
+
+    Ok(HotSchemaDiff {
+        old_schema_hash: old.schema_hash,
+        new_schema_hash: new.schema_hash,
+        old_size: old.size,
+        new_size: new.size,
+        old_align: old.align,
+        new_align: new.align,
+        verdict,
+        deltas,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::heap;
+    use blaze_typeck::{AdtKind, CtorKind, FloatTy, ItemKey, List, Name, PNode, PTy, PTys, PortableTys, UintTy};
+
+    use super::{
+        HotFieldDeltaKind, HotFieldFlags, HotMigrationVerdict, HotSchemaError, HotSchemaFacts,
+        build_hot_type_schema, diff_hot_schemas, digest_to_u128, state_field_id,
+    };
+    use crate::layout::ReprAttrs;
+    use crate::schema_hash::{
+        AdtSchemaInfo, FieldSchemaInfo, SchemaFacts, SchemaHashError, VariantSchemaInfo,
+        hash_type_schema,
+    };
+
+    const STATE_KEY: ItemKey = ItemKey(0x9001);
+    const ENUM_KEY: ItemKey = ItemKey(0x9002);
+
+    struct TestField {
+        name: &'static str,
+        name_id: Name,
+        offset: u64,
+        ty: PTy,
+        flags: HotFieldFlags,
+    }
+
+    struct TestStructFacts<'a> {
+        adt: ItemKey,
+        kind: AdtKind,
+        path: &'static str,
+        is_hot_state: bool,
+        repr: ReprAttrs,
+        struct_size: u32,
+        struct_align: u32,
+        fields: &'a [TestField],
+        u32_ty: PTy,
+        u64_ty: PTy,
+        f32_ty: PTy,
+    }
+
+    impl SchemaFacts for TestStructFacts<'_> {
+        fn adt_info(&self, adt: ItemKey, _args: &[PTy]) -> Result<AdtSchemaInfo, SchemaHashError> {
+            assert_eq!(adt, self.adt);
+            Ok(AdtSchemaInfo { kind: self.kind, repr: self.repr, variant_count: 1 })
+        }
+
+        fn item_path(&self, adt: ItemKey, out: &mut dyn FnMut(&str)) -> Result<(), SchemaHashError> {
+            assert_eq!(adt, self.adt);
+            out(self.path);
+            Ok(())
+        }
+
+        fn variant_info(
+            &self,
+            _adt: ItemKey,
+            _args: &[PTy],
+            _variant: u32,
+        ) -> Result<VariantSchemaInfo, SchemaHashError> {
+            Ok(VariantSchemaInfo {
+                name: Name(1),
+                ctor: CtorKind::Braces,
+                discriminant: None,
+                field_count: self.fields.len() as u32,
+            })
+        }
+
+        fn field_info(
+            &self,
+            _adt: ItemKey,
+            _args: &[PTy],
+            _variant: u32,
+            field: u32,
+        ) -> Result<FieldSchemaInfo, SchemaHashError> {
+            let f = &self.fields[field as usize];
+            Ok(FieldSchemaInfo { name: f.name_id, offset: Some(f.offset), ty: f.ty })
+        }
+    }
+
+    impl HotSchemaFacts for TestStructFacts<'_> {
+        fn is_hot_state(&self, adt: ItemKey) -> bool {
+            adt == self.adt && self.is_hot_state
+        }
+
+        fn type_layout(&self, ty: PTy, _tys: PTys<'_>) -> Result<(u32, u32), HotSchemaError> {
+            if ty == self.u32_ty || ty == self.f32_ty {
+                Ok((4, 4))
+            } else if ty == self.u64_ty {
+                Ok((8, 8))
+            } else {
+                Ok((self.struct_size, self.struct_align))
+            }
+        }
+
+        fn field_name_str(
+            &self,
+            _adt: ItemKey,
+            field: u32,
+            out: &mut dyn FnMut(&str),
+        ) -> Result<(), HotSchemaError> {
+            out(self.fields[field as usize].name);
+            Ok(())
+        }
+
+        fn field_flags(
+            &self,
+            _adt: ItemKey,
+            _args: &[PTy],
+            field: u32,
+            _field_ty: PTy,
+            _tys: PTys<'_>,
+        ) -> Result<HotFieldFlags, HotSchemaError> {
+            Ok(self.fields[field as usize].flags)
+        }
+    }
+
+    fn repr_c() -> ReprAttrs {
+        ReprAttrs { c: true, ..ReprAttrs::RUST }
+    }
+
+    #[test]
+    fn hot_state_emits_deterministic_schema_and_matches_type_schema_hash() {
+        let h = heap();
+        let a = h.alloc();
+        let mut g = PortableTys::new_in(a);
+        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
+        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+
+        let fields = [
+            TestField {
+                name: "tick",
+                name_id: Name(10),
+                offset: 0,
+                ty: u64_ty,
+                flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+            },
+            TestField {
+                name: "score",
+                name_id: Name(11),
+                offset: 8,
+                ty: u32_ty,
+                flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+            },
+        ];
+        let facts = TestStructFacts {
+            adt: STATE_KEY,
+            kind: AdtKind::Struct,
+            path: "game::AppState",
+            is_hot_state: true,
+            repr: repr_c(),
+            struct_size: 16,
+            struct_align: 8,
+            fields: &fields,
+            u32_ty,
+            u64_ty,
+            f32_ty,
+        };
+
+        let s1 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 1");
+        let s2 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 2");
+        assert_eq!(s1, s2, "HotTypeSchema must be strictly deterministic");
+
+        // Must agree bit-for-bit with `hash_type_schema` (what `bstd::reflect::type_schema_hash` returns).
+        let direct_digest = hash_type_schema(&facts, g.view(), state_ty, a).expect("direct digest");
+        assert_eq!(s1.schema_digest, direct_digest);
+        assert_eq!(s1.schema_hash, digest_to_u128(direct_digest));
+
+        assert_eq!(s1.size, 16);
+        assert_eq!(s1.align, 8);
+        assert_eq!(s1.fields.len(), 2);
+        assert_eq!(s1.fields[0].name.as_str(), "tick");
+        assert_eq!(s1.fields[0].offset, 0);
+        assert_eq!(s1.fields[0].size, 8);
+        assert_eq!(s1.fields[0].align, 8);
+        assert_eq!(s1.fields[0].field_id, state_field_id("tick"));
+        assert!(s1.fields[0].is_pod && s1.fields[0].has_default && !s1.fields[0].needs_drop && !s1.fields[0].is_immovable);
+        assert_eq!(s1.fields[1].name.as_str(), "score");
+        assert_eq!(s1.fields[1].offset, 8);
+        assert_eq!(s1.fields[1].size, 4);
+        assert_eq!(s1.fields[1].align, 4);
+    }
+
+    #[test]
+    fn reordering_fields_preserves_field_type_hash_while_updating_offset_and_schema_hash() {
+        let h = heap();
+        let a = h.alloc();
+        let mut g = PortableTys::new_in(a);
+        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
+        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+
+        let fields_v1 = [
+            TestField {
+                name: "score",
+                name_id: Name(11),
+                offset: 0,
+                ty: u32_ty,
+                flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+            },
+            TestField {
+                name: "tick",
+                name_id: Name(10),
+                offset: 8,
+                ty: u64_ty,
+                flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+            },
+        ];
+        let fields_v2_reordered = [
+            TestField {
+                name: "tick",
+                name_id: Name(10),
+                offset: 0,
+                ty: u64_ty,
+                flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+            },
+            TestField {
+                name: "score",
+                name_id: Name(11),
+                offset: 8,
+                ty: u32_ty,
+                flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+            },
+        ];
+
+        let f1 = TestStructFacts {
+            adt: STATE_KEY,
+            kind: AdtKind::Struct,
+            path: "game::AppState",
+            is_hot_state: true,
+            repr: repr_c(),
+            struct_size: 16,
+            struct_align: 8,
+            fields: &fields_v1,
+            u32_ty,
+            u64_ty,
+            f32_ty,
+        };
+        let f2 = TestStructFacts { fields: &fields_v2_reordered, ..f1 };
+
+        let s1 = build_hot_type_schema(&f1, g.view(), state_ty, a).unwrap();
+        let s2 = build_hot_type_schema(&f2, g.view(), state_ty, a).unwrap();
+
+        assert_eq!(s1.type_path_hash, s2.type_path_hash);
+        assert_ne!(s1.schema_hash, s2.schema_hash, "reordering fields must update schema_hash");
+
+        // Each field preserves `(name, field_type_hash, field_id)` while updating `offset`.
+        assert_eq!(s1.fields[0].name.as_str(), s2.fields[1].name.as_str());
+        assert_eq!(s1.fields[0].field_type_hash, s2.fields[1].field_type_hash);
+        assert_eq!(s1.fields[0].offset, 0);
+        assert_eq!(s2.fields[1].offset, 8);
+
+        assert_eq!(s1.fields[1].name.as_str(), s2.fields[0].name.as_str());
+        assert_eq!(s1.fields[1].field_type_hash, s2.fields[0].field_type_hash);
+        assert_eq!(s1.fields[1].offset, 8);
+        assert_eq!(s2.fields[0].offset, 0);
+
+        let diff = diff_hot_schemas(&s1, &s2, a).unwrap();
+        assert_eq!(diff.verdict, HotMigrationVerdict::AutoMigratable);
+        assert_eq!(
+            diff.deltas[0].kind,
+            HotFieldDeltaKind::Moved { old_offset: 8, new_offset: 0 }
+        );
+        assert_eq!(
+            diff.deltas[1].kind,
+            HotFieldDeltaKind::Moved { old_offset: 0, new_offset: 8 }
+        );
+    }
+
+    #[test]
+    fn changing_field_type_or_moving_immovable_field_is_detected() {
+        let h = heap();
+        let a = h.alloc();
+        let mut g = PortableTys::new_in(a);
+        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
+        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+
+        let fields_v1 = [TestField {
+            name: "health",
+            name_id: Name(20),
+            offset: 0,
+            ty: u32_ty,
+            flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+        }];
+        let fields_v2_type_changed = [TestField {
+            name: "health",
+            name_id: Name(20),
+            offset: 0,
+            ty: f32_ty,
+            flags: HotFieldFlags { is_pod: true, has_default: true, needs_drop: false, is_immovable: false },
+        }];
+
+        let f1 = TestStructFacts {
+            adt: STATE_KEY,
+            kind: AdtKind::Struct,
+            path: "game::Player",
+            is_hot_state: true,
+            repr: repr_c(),
+            struct_size: 4,
+            struct_align: 4,
+            fields: &fields_v1,
+            u32_ty,
+            u64_ty,
+            f32_ty,
+        };
+        let f2 = TestStructFacts { fields: &fields_v2_type_changed, ..f1 };
+
+        let s1 = build_hot_type_schema(&f1, g.view(), state_ty, a).unwrap();
+        let s2 = build_hot_type_schema(&f2, g.view(), state_ty, a).unwrap();
+
+        assert_ne!(s1.fields[0].field_type_hash, s2.fields[0].field_type_hash);
+        assert_ne!(s1.schema_hash, s2.schema_hash);
+        let diff = diff_hot_schemas(&s1, &s2, a).unwrap();
+        assert!(matches!(
+            diff.verdict,
+            HotMigrationVerdict::RequiresManualMigration { reason: "field type changed" }
+        ));
+        assert!(matches!(diff.deltas[0].kind, HotFieldDeltaKind::TypeChanged { .. }));
+    }
+
+    #[test]
+    fn refuses_missing_hot_state_attr_and_non_structs_loudly() {
+        let h = heap();
+        let a = h.alloc();
+        let mut g = PortableTys::new_in(a);
+        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let u64_ty = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let f32_ty = g.intern(PNode::Float(FloatTy::F32)).unwrap();
+        let state_ty = g.intern(PNode::Adt(STATE_KEY, List::EMPTY)).unwrap();
+        let enum_ty = g.intern(PNode::Adt(ENUM_KEY, List::EMPTY)).unwrap();
+
+        let no_attr = TestStructFacts {
+            adt: STATE_KEY,
+            kind: AdtKind::Struct,
+            path: "game::Plain",
+            is_hot_state: false,
+            repr: ReprAttrs::RUST,
+            struct_size: 0,
+            struct_align: 1,
+            fields: &[],
+            u32_ty,
+            u64_ty,
+            f32_ty,
+        };
+        assert_eq!(
+            build_hot_type_schema(&no_attr, g.view(), state_ty, a).unwrap_err(),
+            HotSchemaError::MissingHotStateAttr { adt: STATE_KEY }
+        );
+
+        let enum_facts = TestStructFacts {
+            adt: ENUM_KEY,
+            kind: AdtKind::Enum,
+            path: "game::Mode",
+            is_hot_state: true,
+            ..no_attr
+        };
+        assert_eq!(
+            build_hot_type_schema(&enum_facts, g.view(), enum_ty, a).unwrap_err(),
+            HotSchemaError::NotAStruct { what: "enum" }
+        );
+    }
+}

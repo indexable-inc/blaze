@@ -1397,6 +1397,12 @@ fn is_immovable_attr(path: &str) -> bool {
     is_blaze_attr(path, "immovable")
 }
 
+/// Whether an attribute's path, as written, is `blaze::hot_state` (spaces around `::` allowed) or
+/// bare `hot_state` on a struct marked for comptime-safe hot-reload state migration.
+pub fn is_hot_state_attr(path: &str) -> bool {
+    is_blaze_attr(path, "hot_state") || path.trim() == "hot_state"
+}
+
 /// An enum's discriminant type (the Reference, "Enumerations", "Discriminants": "Under the
 /// default representation, the discriminant is interpreted as an `isize` value"; a primitive
 /// representation `#[repr(u8)]` makes it that integer type), as the checker's `DiscrRepr`.
@@ -3090,6 +3096,9 @@ pub struct Store<'n> {
     /// Each ADT's Blaze-edition automatic `Copy`/`Clone` eligibility (`AdtFlags::AUTO_COPY_PUB`),
     /// kept in a side table so `AdtRow` and `head_record::VERSION` stay untouched.
     pub auto_copy_pub: Rows<ItemKey, bool>,
+    /// Each ADT's `#[blaze::hot_state]` / `#[hot_state]` marker, kept in a side table so `AdtRow`
+    /// and `head_record::VERSION` stay untouched.
+    pub hot_state: Rows<ItemKey, bool>,
     /// Made by `Want::Head`, including when a field type needs its own ADT's inherent constant.
     pub adt_declarations: Rows<ItemKey, AdtDeclaration>,
     /// Each ADT's field defaults (`struct S { a: u8 = 1 }`, RFC 3681), made with its head in
@@ -3831,6 +3840,7 @@ impl<'n> Store<'n> {
             where_const_owners: Rows::new_in(alloc),
             adts: Rows::new_in(alloc),
             auto_copy_pub: Rows::new_in(alloc),
+            hot_state: Rows::new_in(alloc),
             adt_declarations: Rows::new_in(alloc),
             field_defaults: Rows::new_in(alloc),
             impls: Rows::new_in(alloc),
@@ -3915,6 +3925,7 @@ impl<'n> Store<'n> {
             where_const_owners,
             adts,
             auto_copy_pub,
+            hot_state,
             adt_declarations,
             field_defaults,
             impls,
@@ -3996,6 +4007,7 @@ impl<'n> Store<'n> {
         where_const_owners.clear();
         adts.clear();
         auto_copy_pub.clear();
+        hot_state.clear();
         adt_declarations.clear();
         field_defaults.clear();
         impls.clear();
@@ -4073,6 +4085,7 @@ impl<'n> Store<'n> {
         self.where_const_answers = Rows::new_in(work);
         *self.where_const_pending.get_mut() = blaze_own::Vec::new_in(work);
         self.auto_copy_pub = Rows::new_in(work);
+        self.hot_state = Rows::new_in(work);
         self.provisional_impls = Rows::new_in(work);
         *self.provisional_used.get_mut() = blaze_own::Vec::new_in(work);
         *self.active_consts.get_mut() = blaze_own::Vec::new_in(work);
@@ -4150,6 +4163,7 @@ impl<'n> Store<'n> {
         self.where_const_answers = Rows::new_in(heads_alloc);
         *self.where_const_pending.get_mut() = blaze_own::Vec::new_in(heads_alloc);
         self.auto_copy_pub = Rows::new_in(heads_alloc);
+        self.hot_state = Rows::new_in(heads_alloc);
         self.provisional_impls = Rows::new_in(heads_alloc);
         *self.provisional_used.get_mut() = blaze_own::Vec::new_in(heads_alloc);
         *self.active_consts.get_mut() = blaze_own::Vec::new_in(heads_alloc);
@@ -4773,6 +4787,11 @@ impl<'n> Store<'n> {
             }
         }
         false
+    }
+
+    /// Whether ADT `item` carries `#[blaze::hot_state]` (or `#[hot_state]`) on a struct.
+    pub fn is_hot_state(&self, item: ItemKey) -> bool {
+        self.hot_state.get(&item).copied().unwrap_or(false)
     }
 
     /// The resolved return type of `key` in `self.tys`: for a function whose signature wrote `_`
@@ -7059,6 +7078,7 @@ impl<'n> Store<'n> {
         let mut pod = false;
         let mut zeroable = false;
         let mut immovable = false;
+        let mut hot_state = false;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
         let coherence = decl.marks;
@@ -7089,6 +7109,7 @@ impl<'n> Store<'n> {
             pod |= is_pod_attr(path);
             zeroable |= is_zeroable_attr(path);
             immovable |= is_immovable_attr(path);
+            hot_state |= is_hot_state_attr(path);
             linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
@@ -7099,6 +7120,7 @@ impl<'n> Store<'n> {
         // Linear, must-handle, and immovable types are never `Copy`: exclude from `AUTO_COPY_PUB`.
         let auto_copy = !linear.linear() && !linear.must_handle() && !immovable && is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
+        self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct);
         self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, linear, marks: coherence, always_sized, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())

@@ -74,12 +74,13 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
 /// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
 /// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
-/// 2026-11-27), `immovable` (immovable self-referential types, 2026-12-02), `pod` and `zeroable`
-/// (compiler-verified plain-old-data, 2026-12-02), `max_state_bytes` and `syscalls` (sans-IO
-/// machine state budget and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and
-/// `pure` (item-grained key boundary and effect checking, 2026-11-29). A stage that starts to
-/// check one, or the verdict that removes one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 69] = {
+/// 2026-11-27), `hot_state` (comptime-safe hot-reload state root, 2026-12-02), `immovable`
+/// (immovable self-referential types, 2026-12-02), `pod` and `zeroable` (compiler-verified
+/// plain-old-data, 2026-12-02), `max_state_bytes` and `syscalls` (sans-IO machine state budget
+/// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
+/// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
+/// that removes one, changes its `state` here and nowhere else.
+pub const KNOWN: [KnownAttr; 70] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -137,6 +138,10 @@ pub const KNOWN: [KnownAttr; 69] = {
         // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
         // `host-target-fact` reads it (rules.rs FILE_MARKS).
         known("host_glue", Effects),
+        // Hot-reloadable state root struct (`#[blaze::hot_state]`): lowered into a deterministic
+        // `HotTypeSchema` record (`blaze-build::hot_schema`) agreeing bit-for-bit with comptime
+        // reflection (`bstd::reflect::type_schema_hash_u128::<T>()`).
+        KnownAttr { name: "hot_state", state: State::Checked(Comptime), planned: Comptime },
         // `#[blaze::immovable]` on ADTs: address-stable immovable value that may be constructed
         // in place (`let x = ...` or via `&out T`) and borrowed (`&T`/`&mut T`), never moved
         // after initialization (`blaze-typeck` rules/immovable.rs, `AdtFlags::IMMOVABLE`).
@@ -298,5 +303,16 @@ mod tests {
                 KnownAttr { name, state: State::Checked(stage), planned: stage },
             );
         }
+    }
+
+    #[test]
+    fn hot_state_is_checked_comptime_attr() {
+        let BlazeAttr::Known(idx) = classify("hot_state") else {
+            panic!("expected `blaze::hot_state` to classify as Known");
+        };
+        assert_eq!(
+            KNOWN[usize::from(idx)],
+            KnownAttr { name: "hot_state", state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
+        );
     }
 }

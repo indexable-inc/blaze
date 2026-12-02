@@ -247,6 +247,20 @@ pub const fn type_schema_hash<T: 'static>() -> [u8; 32] {
     blaze_type_schema_hash::<T>()
 }
 
+/// Returns the deterministic 128-bit structural schema fingerprint of persistable type `T`,
+/// derived from the low 16 bytes of [`type_schema_hash::<T>()`].
+///
+/// Matches compiler-emitted `blaze_build::hot_schema::HotTypeSchema::schema_hash` bit-for-bit so
+/// user-written `#[comptime]` migration helpers and Blaze's runtime hot-state migrator share one
+/// canonical schema identity.
+pub const fn type_schema_hash_u128<T: 'static>() -> u128 {
+    let d = type_schema_hash::<T>();
+    u128::from_le_bytes([
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+        d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+    ])
+}
+
 /// Returns the deterministic 32-byte code identity of concrete function item or closure `F`.
 ///
 /// Passing a `fn` pointer is refused at compile time.
@@ -457,6 +471,16 @@ mod tests {
         let info = FieldInfo { name: "x", index: 0, offset: 0, ty_name: "u32" };
         assert_eq!(info.name, "x");
         assert_eq!(info.ty_name, "u32");
+    }
+
+    #[test]
+    fn type_schema_hash_u128_matches_low_16_bytes_of_type_schema_hash() {
+        let full = super::type_schema_hash::<u64>();
+        let low = u128::from_le_bytes([
+            full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7],
+            full[8], full[9], full[10], full[11], full[12], full[13], full[14], full[15],
+        ]);
+        assert_eq!(super::type_schema_hash_u128::<u64>(), low);
     }
 
     #[test]

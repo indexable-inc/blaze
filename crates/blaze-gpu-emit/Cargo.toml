@@ -14,6 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# Deterministic `#![no_std]` zero-alloc BLAKE3 hashing for `ShaderId` / `ShaderContentHash` (`hot_gpu`).
+blaze-blake3.workspace = true
 # Planted-bug seam (`Planted`, `NoPlant`, `Plant`) and invariant lifetime `Brand`.
 blaze-fixed.workspace = true
 # Verified columnar SSA LIR + canonical CSR CFG, dominators, post-dominators, and loop analysis.
