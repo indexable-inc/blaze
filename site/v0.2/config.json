@@ -1,0 +1,21 @@
+{
+  "_comment": "Editable headline metrics for the Blaze v0.2 interactive WebGPU walkthrough. Set placeholder=false once final numbers are locked.",
+  "version": "v0.2",
+  "placeholder": true,
+  "placeholderNote": "*placeholder targets — final v0.2 benchmarks at release",
+  "stats": [
+    { "value": "2.4×", "label": "faster cold builds" },
+    { "value": "15 ms", "label": "incremental rebuilds" },
+    { "value": "3.2×", "label": "less memory" },
+    { "value": "4.5×", "label": "less disk" }
+  ],
+  "installCmd": "curl -fsSL https://ix.dev/blaze | sh",
+  "links": {
+    "github": "https://github.com/indexable-inc/blaze",
+    "githubLabel": "github.com/indexable-inc/blaze",
+    "discord": "https://discord.gg/KWnzdyJpZ3",
+    "discordLabel": "discord.gg/KWnzdyJpZ3",
+    "handle": "@andrewgazelka",
+    "handleUrl": "https://x.com/andrewgazelka"
+  }
+}
