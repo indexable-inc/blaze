@@ -1,5 +1,5 @@
 //! Data parallelism over disjoint data (std.md, "Concurrency: what to reach for"): one slice,
-//! or several columns of one table (docs/v2/plan/design/bottom.md, "Layout: columns"), cut
+//! or several columns of one table (docs/plan/design/bottom.md, "Layout: columns"), cut
 //! into chunks that tasks of a [`Scope`] work on at once.
 //!
 //! ```text

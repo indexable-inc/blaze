@@ -1,6 +1,6 @@
 [package]
 name = "blaze-typeck"
-description = "blaze's per-body type-check driver, written new (docs/v2/plan/design/typeck.md): one body in, one record out; every outside fact read through a sealed recorder; an explicit work stack in rustc's order; results and diagnostics in portable columns"
+description = "blaze's per-body type-check driver, written new (docs/plan/design/typeck.md): one body in, one record out; every outside fact read through a sealed recorder; an explicit work stack in rustc's order; results and diagnostics in portable columns"
 publish = false
 
 version.workspace = true

@@ -5,7 +5,7 @@ import BlazeModel.opaques.failed_keeps_its_code
 
 /-!
 The first proofs over opaque items (crates/hir-ty-lean/src/tests.rs, `OPAQUES`;
-docs/v2/plan/design/proofs-for-sans-io.md, section 3, step 0). `std::io::Error` is
+docs/plan/design/proofs-for-sans-io.md, section 3, step 0). `std::io::Error` is
 `core.io.error.Error`, declared in `Blaze.Opaque` with no definition, so each statement holds for
 every meaning of it: the proofs carry its values and never look inside one.
 

@@ -1,7 +1,7 @@
 //! COMPILE-TIME CODE AS BLAZE'S OWN CODE (D175 step 1): WebAssembly is a bridge; a proc macro
 //! or build script runs as native code from blaze's records, in its own confined process, and
 //! reaches the world only through this protocol, answered from its grants alone
-//! (docs/v2/plan/design/comptime-native.md).
+//! (docs/plan/design/comptime-native.md).
 //!
 //! - [`Grants`] (grant.rs): everything one run may reach, with the two constructors
 //!   [`Grants::proc_macro`] and [`Grants::build_script`]; roots and the read list are

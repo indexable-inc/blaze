@@ -1,4 +1,4 @@
-//! The baseline tier (docs/v2/plan/design/backend-next.md): one LIR function to AArch64
+//! The baseline tier (docs/plan/design/backend-next.md): one LIR function to AArch64
 //! machine code in one forward pass, with no optimization. It is the first backend that makes
 //! `blaze run` run a program (crates/blaze-cli/tests/ladder/README.md); it does not replace the
 //! copy-and-patch stencil backend (crates/blaze-stencil, parked), which is the fast tier this
@@ -15,7 +15,7 @@
 //!   lowered signatures (blaze-lir's `Conv`).
 //! - A call of reference `place` loads an 8-byte literal word placed after the code, then:
 //!   for [`Via::Slot`], loads the slot word that literal points at and branches to it (the
-//!   launcher's slot table, docs/v2/plan/design/run.md); for [`Via::Address`], branches to
+//!   launcher's slot table, docs/plan/design/run.md); for [`Via::Address`], branches to
 //!   the literal's value (an outside symbol). Placement fills each word ([`Fixup`]).
 //! - The function's own data (`data_addr` of a `RefKind::Data` reference) is copied after the
 //!   literal words and reached PC-relatively (`adr`): no fixup.
@@ -30,7 +30,7 @@
 //! # The record form
 //!
 //! [`emit_record`] is the same pass with no address word in its output
-//! (docs/v2/plan/design/run.md, "End state"): it makes a `blaze_code::record::CodeRecord`
+//! (docs/plan/design/run.md, "End state"): it makes a `blaze_code::record::CodeRecord`
 //! whose every outside reference is an import site (`adrp; ldr`, and `blr x16` for a call)
 //! naming its target by (space, symbol), and whose data holding an address is in the relro
 //! part. The table of both forms is in pass/sites.rs. [`emit`] (literal words) stays until the

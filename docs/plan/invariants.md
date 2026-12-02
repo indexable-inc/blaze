@@ -873,7 +873,7 @@ By level: 229 tested, 81 simulated, 1 model-checked, 15 proved.
 ## Claims
 
 Every promise of a doc comment or an effect attribute and how it is held
-(docs/v2/plan/design/claims.md): an item of `# Guarantees` or `# Invariants` ending in
+(docs/plan/design/claims.md): an item of `# Guarantees` or `# Invariants` ending in
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 

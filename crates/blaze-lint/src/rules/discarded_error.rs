@@ -1,4 +1,4 @@
-//! `discarded-error` (`blaze::discarded_error`; docs/v2/plan/design/errors-must-be-handled.md,
+//! `discarded-error` (`blaze::discarded_error`; docs/plan/design/errors-must-be-handled.md,
 //! class 1 of the 2026-11-27 cleanup): an error dropped where nothing says so. An error is
 //! propagated (`?`, returned), matched by variant, turned into `None` for named variants only
 //! (`bstd::error::Absent::absent_if`), or given to the one sink, `bstd::error::ignored(err,

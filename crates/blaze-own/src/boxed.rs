@@ -1,7 +1,7 @@
 //! [`Box`]: one value, sized or not, in an allocator the caller names.
 //!
 //! The compiler's own box moves its value out with `*b`; this one moves it out with
-//! [`Box::into_inner`] (docs/v2/plan/design/bottom.md, "Known cost"). It unsizes as std's does
+//! [`Box::into_inner`] (docs/plan/design/bottom.md, "Known cost"). It unsizes as std's does
 //! (`Box<T, A>` to `Box<dyn Trait, A>`, `Box<[T; N], A>` to `Box<[T], A>`, and pinned,
 //! `Pin<Box<T, A>>` to `Pin<Box<dyn Trait, A>>`, when `A` is a `StaticAllocator`), and a `Box<dyn Fn()>`
 //! is called as `b()` through `Deref`.

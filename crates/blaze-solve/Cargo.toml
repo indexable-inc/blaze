@@ -1,6 +1,6 @@
 [package]
 name = "blaze-solve"
-description = "blaze's own trait solver (docs/v2/plan/design/solve.md): Rust's semantics as the pinned nightly's next-generation solver implements them, ported rule by rule from vendor/rustc_next_trait_solver, on a data-oriented engine: goals, obligations and candidates as fixed-size rows in columns, an explicit stack, the reference's search graph for cycles, wake lists for stalled obligations, a ground fast path, a SIMD fingerprint prefilter over impl buckets, and solved goals as records valid by their read lists"
+description = "blaze's own trait solver (docs/plan/design/solve.md): Rust's semantics as the pinned nightly's next-generation solver implements them, ported rule by rule from vendor/rustc_next_trait_solver, on a data-oriented engine: goals, obligations and candidates as fixed-size rows in columns, an explicit stack, the reference's search graph for cycles, wake lists for stalled obligations, a ground fast path, a SIMD fingerprint prefilter over impl buckets, and solved goals as records valid by their read lists"
 publish = false
 
 version.workspace = true

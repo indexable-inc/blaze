@@ -1,4 +1,4 @@
-//! Typing one statement against a schema (docs/v2/plan/design/sql.md, "Typing rules").
+//! Typing one statement against a schema (docs/plan/design/sql.md, "Typing rules").
 //!
 //! Every expression gets a storage, a Rust type and a nullability ([`Ty`]). A bare parameter or
 //! `null` has none of its own: its position gives it one (the other side of a comparison, the

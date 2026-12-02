@@ -1,5 +1,5 @@
 //! The patch protocol: what the launcher and the daemon say to each other over the launcher's
-//! Unix socket (docs/v2/plan/design/launcher.md, section 2; rule `no-mcp`).
+//! Unix socket (docs/plan/design/launcher.md, section 2; rule `no-mcp`).
 //!
 //! One versioned schema ([`SCHEMA`]) in CBOR's core deterministic encoding (blaze-cbor's,
 //! whose `check` the tests hold every message to), framed by a four-byte big-endian length,

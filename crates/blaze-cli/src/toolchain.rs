@@ -1,4 +1,4 @@
-//! The toolchain's shelf as this binary reads it (docs/v2/plan/design/toolchain.md, section 2):
+//! The toolchain's shelf as this binary reads it (docs/plan/design/toolchain.md, section 2):
 //! `<home>/.blaze/toolchain/`, one file per record named by its 64-hex digest. The home and
 //! the start folder are driver facts `main` passes in; neither enters a key or a record. The
 //! shelf is reached read-only: under the start folder through its `Dir`, else through the one

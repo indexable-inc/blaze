@@ -1,4 +1,4 @@
-//! C in blaze, step 1 (docs/v2/plan/design/c.md, decision D174): everything of a header import
+//! C in blaze, step 1 (docs/plan/design/c.md, decision D174): everything of a header import
 //! that needs no C compiler.
 //!
 //! `blaze::c::import! { mod rocksdb; header "rocksdb/c.h"; include "vendor/rocksdb/include"; }`

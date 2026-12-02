@@ -1,7 +1,7 @@
 //! Times `outline` over every `.rs` file under the directories given: files, bytes, items,
 //! syntax errors, unhandled forms, and the wall time of the outlines alone (reads excluded).
 //!
-//! A measurement tool for the design's floor (docs/v2/plan/design/bottom.md), not a test.
+//! A measurement tool for the design's floor (docs/plan/design/bottom.md), not a test.
 
 #![feature(allocator_api)]
 

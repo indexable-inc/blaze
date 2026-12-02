@@ -1,4 +1,4 @@
-//! The composer's analysis pass (docs/v2/plan/design/backend-next.md D97 point 2, D98, and D100
+//! The composer's analysis pass (docs/plan/design/backend-next.md D97 point 2, D98, and D100
 //! point 5, "homes and eviction"): one function's emission order, loops, liveness and the HOME of
 //! every value, before the emission pass (compose/emit.rs) copies a single template.
 //!

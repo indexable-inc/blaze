@@ -1,4 +1,4 @@
-//! [`ModuleScope`]: a module's resolved scope, read per name (docs/v2/plan/design/bottom.md,
+//! [`ModuleScope`]: a module's resolved scope, read per name (docs/plan/design/bottom.md,
 //! "Name resolution without resolving a crate"); and [`ScopeBuilder`], the same scope as a
 //! working form, which a name resolver fills and [`ScopeBuilder::write`] writes.
 //!
@@ -61,7 +61,7 @@ pub struct TextualMark {
 /// A resolved `use path::*;` of a scope: the module or enum it imports from, the visibility of
 /// what it imports (the narrower of this and each name's own), and how deep in macro
 /// expansions it was written. A name reached through it is found at lookup, never copied
-/// (docs/v2/plan/design/bottom.md, "Globs are edges, not copies").
+/// (docs/plan/design/bottom.md, "Globs are edges, not copies").
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct GlobEdge {
     pub source: Def,
@@ -248,7 +248,7 @@ impl<N, P> ScopeError<N, P> {
 }
 
 /// A module's scope as a working form: what a resolver writes, and what a [`ModuleScope`]
-/// record holds (docs/v2/plan/design/bottom.md).
+/// record holds (docs/plan/design/bottom.md).
 ///
 /// `bindings` is sorted by namespace then name, one entry per pair; `marks` by child. `errors`
 /// is in the order the module's text and expansions are written in.

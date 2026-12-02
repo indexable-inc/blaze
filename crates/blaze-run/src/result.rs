@@ -1,4 +1,4 @@
-//! The value of a test's result record (docs/v2/plan/design/test.md, "End state", piece 4): a
+//! The value of a test's result record (docs/plan/design/test.md, "End state", piece 4): a
 //! [`Passed`] or a [`Failed`] run, filed at the run's [`Address`] (H(test id, asks, answers),
 //! computed by the driver). An address has two slots, one for a pass and one for a failure
 //! ([`Slot`]); each is written once and never over. A failure is filed BESIDE a pass at its

@@ -1,5 +1,5 @@
 //! What an async block's future HOLDS, for the code builder and for its auto traits
-//! (docs/v2/plan/design/coroutines.md, "Front-end writer 6's notes"). The typing rules of
+//! (docs/plan/design/coroutines.md, "Front-end writer 6's notes"). The typing rules of
 //! `async` and `.await` are rules/coroutine.rs's, rules/async_fmt.rs's and
 //! rules/opaque_def.rs's; this file adds the two facts they left owed.
 //!

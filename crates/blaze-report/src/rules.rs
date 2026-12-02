@@ -18,7 +18,7 @@ pub const RULES: &[Rule] = &[
         text: "A build script that prints `cargo::error=MESSAGE` (or `cargo:error=`) fails the build of its \
                package, as cargo fails it, even when it exits 0. blaze shows each message it logged; a script \
                that also prints `cargo:blaze-report=` lines says its failure as a report of its own, with the \
-               facts and fixes it knows (docs/v2/plan/design/structured-output.md, \"Build scripts\").\n\n\
+               facts and fixes it knows (docs/plan/design/structured-output.md, \"Build scripts\").\n\n\
                Everything that depends on the package is held back: `blaze explain <package>` lists it.",
     },
     Rule {
@@ -51,14 +51,14 @@ pub const RULES: &[Rule] = &[
     Rule {
         id: "sandbox:link-arg",
         title: "a sandboxed build script may give the linker only listed arguments",
-        text: "A build script runs in the sandbox (docs/v2/plan/design/build-scripts.md), \
+        text: "A build script runs in the sandbox (docs/plan/design/build-scripts.md), \
                and what it prints reaches every link of its package and of what links it, so its \
                `rustc-link-arg` lines (and their -bins, -bin=, -tests, -benches, -examples and -cdylib forms) \
                may give only arguments that change how the output is linked, never which program links it or \
                what it loads: the listed linker flags, `-lNAME`, and an rpath to $ORIGIN or to a directory \
                `rustc-link-search` may name.\n\n\
                There is no way to run a script outside the sandbox. A library or tool from outside the \
-               package comes in as a pinned native input (docs/v2/plan/design/native-inputs.md): a \
+               package comes in as a pinned native input (docs/plan/design/native-inputs.md): a \
                [workspace.metadata.blaze.native.<name>] table in the workspace's root manifest names its pin \
                file, the variable the script is given and the packages given it, and the script sees it \
                read-only at /native/<name>.",
@@ -72,7 +72,7 @@ pub const RULES: &[Rule] = &[
                a pinned native input it is given (/native/<name>).\n\n\
                There is no way to run a script outside the sandbox, and no list of the machine's own \
                directories to add. A library from outside the package comes in as a pinned native input \
-               (docs/v2/plan/design/native-inputs.md): a [workspace.metadata.blaze.native.<name>] table in the \
+               (docs/plan/design/native-inputs.md): a [workspace.metadata.blaze.native.<name>] table in the \
                workspace's root manifest names its pin file (archive, size, SHA-256 and tree digest), the \
                variable the script is given (set to /native/<name>) and the packages given it.",
     },
@@ -86,7 +86,7 @@ pub const RULES: &[Rule] = &[
                from outside the sandbox.\n\n\
                There is no way to run a script outside the sandbox. A crate that needs such a variable set \
                is patched (a `[patch]` of the crate that does not set it); a native tool it runs is a pinned \
-               native input (docs/v2/plan/design/native-inputs.md), and a spawn of it is answered from that \
+               native input (docs/plan/design/native-inputs.md), and a spawn of it is answered from that \
                pinned tool's recorded facts or refused by name.",
     },
 ];

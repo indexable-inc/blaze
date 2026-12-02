@@ -178,7 +178,7 @@ what a builder written by hand gets wrong.
 
 **Reflection first** (AGENTS.md, reflection-first). A derive that only reads a type's fields to
 implement a trait (`Debug`, `Hash`, a key, a schema) is `for const` over the type
-(docs/v2/plan/design/comptime.md), with no macro at all. Const macros are for what reflection
+(docs/plan/design/comptime.md), with no macro at all. Const macros are for what reflection
 cannot do: new items and names, attribute macros that rewrite an item, function-like macros.
 
 What the macros still need from the other const lanes:

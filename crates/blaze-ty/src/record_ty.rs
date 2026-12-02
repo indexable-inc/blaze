@@ -1,13 +1,13 @@
 //! Canonical Structural Record Types & Named-Argument Defaults (`blaze-ty::record_ty`).
 //!
 //! First-class compiler representation for Blaze structural records (`#![blaze::records]`,
-//! `docs/v2/plan/design/records.md`, edition change 4):
+//! `docs/plan/design/records.md`, edition change 4):
 //!
 //! ```ignore
 //! fn obj_row(ui: &uniq UiWorld, p: { name: &str, depth: u32 = 0, open: bool = false })
 //! ```
 //!
-//! Implements every rule of `docs/v2/plan/design/records.md`:
+//! Implements every rule of `docs/plan/design/records.md`:
 //!
 //! 1. **Order-independent canonical identity**: `{ name: &str, depth: u32 }` and
 //!    `{ depth: u32, name: &str }` sort their fields by UTF-8 byte order into the exact same

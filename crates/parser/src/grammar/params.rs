@@ -301,7 +301,7 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
 }
 
 /// `#![blaze::views]`'s view of a receiver, `&self.{a, b}` or `&mut self.{a}`: the fields of
-/// `Self` the method borrows (docs/v2/plan/design/edition.md, change 3). The `.`, the braces
+/// `Self` the method borrows (docs/plan/design/edition.md, change 3). The `.`, the braces
 /// and a `NAME_REF` per field are children of the `SELF_PARAM`. Parsed in every crate, as
 /// blaze_verify's clauses are: no Rust program has a `.` after a `self` parameter, so every
 /// program rustc parses parses as before, and the borrow check refuses a view in a crate

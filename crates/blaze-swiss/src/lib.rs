@@ -1,8 +1,8 @@
-//! The SwissTable group probe every interner's table shares (docs/v2/plan/design/bottom.md section 13): `intern`'s arena store and mapped index, and the query engine's
+//! The SwissTable group probe every interner's table shares (docs/plan/design/bottom.md section 13): `intern`'s arena store and mapped index, and the query engine's
 //! interned key map. `blaze-mem` re-exports it as `blaze_mem::swiss` and `intern` as
 //! `intern::swiss`; it is a crate of its own with no dependencies, so `blaze-ids`, at the bottom
 //! of the tree, reaches it without `blaze-mem`'s allocators, channels and system calls
-//! (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15").
+//! (docs/plan/design/bottom.md, "Also decided on 2026-11-15").
 //!
 //! A table is a power of two of groups; a group is a [`Ctrl`] word of tag bytes beside its
 //! slots. A lookup of `hash` starts at the group `hash & mask` and goes on group by group
@@ -46,7 +46,7 @@ use blaze_int::Int;
 use blaze_own::{Box, Vec};
 
 // The atomics are `core`'s, or under `cfg(blaze_check)` the model checker's
-// (docs/v2/plan/design/model-checker.md "The switch"), as is the once-cell.
+// (docs/plan/design/model-checker.md "The switch"), as is the once-cell.
 use crate::sync::{
     Once,
     atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},

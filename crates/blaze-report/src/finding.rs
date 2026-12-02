@@ -1,4 +1,4 @@
-//! One finding record (D164, docs/v2/plan/design/end-state.md): a rule of the one table
+//! One finding record (D164, docs/plan/design/end-state.md): a rule of the one table
 //! ([`crate::frame::words::WORDINGS`]), a [`Subject`] a person can act on, an item-relative
 //! range where there is one, typed arguments, and for what was not checked or refused a typed
 //! [`Cause`], from which the [`CauseKey`] the views group by is derived. A note is a finding

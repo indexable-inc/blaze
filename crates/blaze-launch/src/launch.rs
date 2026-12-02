@@ -1,5 +1,5 @@
 //! [`Launch`]: the slot table of a running program, its bodies, the transaction of an edit and
-//! the retirement of what an edit replaced (docs/v2/plan/design/launcher.md, sections 1 and 4).
+//! the retirement of what an edit replaced (docs/plan/design/launcher.md, sections 1 and 4).
 //!
 //! # What the core promises
 //!

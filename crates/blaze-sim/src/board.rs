@@ -1,4 +1,4 @@
-//! The case board (docs/v2/plan/design/test.md, "End state: property, differential and
+//! The case board (docs/plan/design/test.md, "End state: property, differential and
 //! end-to-end tests", A, "The case board"; piece 1): the page set a tape-search test's child
 //! shares with the test runner. The runner writes the PLAN on a fresh board (the tapes given to
 //! run first, the seed range, the per-case budget); the child's `blaze_sim::check` writes its

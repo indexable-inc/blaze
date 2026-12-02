@@ -74,8 +74,8 @@ pub enum Kind {
     /// what it was when the answer was written, so a later command dirties them only when it
     /// moved.
     Given = 20,
-    /// One lint unit's findings (docs/v2/plan/design/lints-stage.md): a file's root, its top-level
-    /// items left out as holes, or one item of its outline, its children left out. A part of
+    /// One lint unit's findings (docs/plan/design/lints-stage.md): a file's root, its top-level
+        /// items left out as holes, or one item of its outline, its children left out. A part of
     /// its file's `FileItems` record, keyed before the work by the unit's own bytes and holes,
     /// the scope its parent's text gives it, and the rule set's id (in its kind's tool); it reads
     /// nothing. Gated like a body: only the files an asked root owns are linted, so a

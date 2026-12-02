@@ -1,4 +1,4 @@
-//! A program's entry is given the run's real command line (docs/v2/plan/design/run.md, "What a
+//! A program's entry is given the run's real command line (docs/plan/design/run.md, "What a
 //! program is given": the run spec holds "its arguments"), from ONE vector, crate::argv's
 //! `Argv`: a C `main(argc, argv)` is called with its C form, and bstd's hosted entry answers its
 //! `args` grant (the table's `arg` call) from the same strings. `argv[0]` is the program's name

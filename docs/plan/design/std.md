@@ -283,7 +283,7 @@ What is about building Rust (the cargo graph, the store, codegen) stays out.
 | `quic` | QUIC as a sans-IO core: datagrams and time in, datagrams and stream events out; the driver is a `Net` datagram socket and the `Clock` | `blaze-http`'s QUIC core ([http3-sans-io](http3-sans-io.md)) |
 | `http` | sans-IO HTTP/1.1 over a `Conn`, and HTTP/3 and WebTransport over `quic` | `blaze-http` |
 | `trace` | spans and events through `Cx` | `blaze-trace` (end-state D178) |
-| `gpu` | the device behind the `Gpu` capability: buffers, launches, render targets | new, with [gpu](../../../future/gpu/plan.md) |
+| `gpu` | the device behind the `Gpu` capability: buffers, launches, render targets | new, with [gpu](../../future/gpu/plan.md) |
 | `video`, `image` | codecs as sans-IO cores; image decode and encode as functions | `harness-video`'s encoder, moved; `png` |
 | `test` | the simulation, property tests, the model checker for lock-free code, allocation counting | `blaze_core::sim`, `blaze-sim`, `blaze-check`, `blaze-alloc-count` |
 | `io`, `fs`, `net`, ... | the capabilities of the sections below | new, on `blaze-core` |
@@ -1113,7 +1113,7 @@ events) with capabilities as the spec.
 ## Gpu, video and images
 
 **`Gpu` is a capability.** A program can use a graphics device only if it was handed one, like a
-socket. It is the `Device` of the GPU plan ([gpu](../../../future/gpu/plan.md)) moved under `Io`:
+socket. It is the `Device` of the GPU plan ([gpu](../../future/gpu/plan.md)) moved under `Io`:
 
 - `io.gpu()` is `None` on a host with no device; `Gpu::cpu()` is always available and runs the
   same kernels as host code, which is what tests and the simulation use.

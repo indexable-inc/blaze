@@ -1,5 +1,5 @@
 //! The one way a thread blocks in the kernel (rule `deadline-waits`,
-//! docs/v2/plan/design/deadline-waits.md).
+//! docs/plan/design/deadline-waits.md).
 //!
 //! A wait takes an absolute [`Deadline`] on an injected [`Clock`] (a driver's `now()`, or a
 //! [`Monotonic`] where there is no driver), recomputes the time left from that clock before
@@ -241,7 +241,7 @@ pub fn until<T>(
     deadline: Option<Deadline>,
     once: impl FnMut(Option<Duration>) -> std::io::Result<Once<T>>,
 ) -> Result<Waited<T>, WaitError> {
-    // The wait-for graph's row for this wait (docs/v2/plan/design/named-locks.md): what this
+    // The wait-for graph's row for this wait (docs/plan/design/named-locks.md): what this
     // thread is blocked on, so a convoy whose head sits in a kernel wait names it.
     let probe = crate::lock::installed();
     let registered = probe.map(|probe| {

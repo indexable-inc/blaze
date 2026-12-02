@@ -2,7 +2,7 @@
 # crate (its directory under crates/): the columns of std-alloc.txt read in test code (is_std:
 # test targets' roots without `#![no_std]`), then lines naming the real file system, the real
 # clock, OS threads, the environment, randomness not from the test's tape, and a `std` hash
-# map. Only shrinks; a crate with no row is held to 0 (decision D72, docs/v2/plan/decisions.json).
+# map. Only shrinks; a crate with no row is held to 0 (decision D72, docs/plan/decisions.json).
 # Written once by scripts/src/bin/ambient.rs (`{"command": "tests-write"}`), then lowered by
 # hand; checked by `{"command": "tests-check"}`.
 # crate	std	is_std	alloc	vec_box	fs	clock	threads	env	random	std_hash

@@ -37,7 +37,7 @@
 //!   key holds nothing of the machine, rule 25). The binaries are the package's `UnitKind::Bin`
 //!   units on the target side, which are the ones cargo builds (blaze-unit-graph resolve.rs
 //!   skips a target whose `required-features` are off), so `option_env!` of another name is
-//!   `None` as under cargo. What is at the path is the RUN side's (docs/v2/plan/design/test.md,
+//!   `None` as under cargo. What is at the path is the RUN side's (docs/plan/design/test.md,
 //!   "End-to-end tests", piece 17): a launcher stub for that binary.
 //!
 //! `CARGO` is unset: there is no cargo binary ([`CARGO_ALWAYS`]'s doc).
@@ -115,7 +115,7 @@ pub const CARGO_ALWAYS: &[&str] = &[
 /// (`CARGO_BIN_EXE_<name>`): the guest path `/target/debug/bin/<package>/<name>`. A package's
 /// name holds no `/` (the cargo book, "The `name` field": alphanumerics, `-` and `_`), nor
 /// does a binary's, so one (package, binary) is one path. The run side serves a launcher stub
-/// there (docs/v2/plan/design/test.md piece 17); this is the one place the path is spelled.
+/// there (docs/plan/design/test.md piece 17); this is the one place the path is spelled.
 pub fn bin_exe<'b>(package: &str, name: &str, alloc: Alloc<'b>) -> AString<'b> {
     let mut out = AString::with_capacity_in(BIN_EXE_ROOT.len() + package.len() + 1 + name.len(), alloc);
     out.push_str(BIN_EXE_ROOT);

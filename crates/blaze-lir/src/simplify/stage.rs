@@ -1,4 +1,4 @@
-//! The linear simplify stage, run whole (docs/v2/plan/design/backend-next.md, D100 point 1):
+//! The linear simplify stage, run whole (docs/plan/design/backend-next.md, D100 point 1):
 //! what the Fast tier takes is a body after the trivial inliner ([`inline_trivial`]), scalar
 //! replacement ([`scalar_replace`]), copy and constant propagation ([`propagate`]) and dead
 //! code and trivial branch removal ([`dead`]), in that order, each once.

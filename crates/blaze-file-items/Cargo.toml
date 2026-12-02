@@ -1,6 +1,6 @@
 [package]
 name = "blaze-file-items"
-description = "A Rust source file's text to the outline of the items it declares, in one parse with no tree kept: kinds, names, visibilities, item-relative ranges, disambiguators and content hashes (docs/v2/plan/design/bottom.md, `FileItems`)"
+description = "A Rust source file's text to the outline of the items it declares, in one parse with no tree kept: kinds, names, visibilities, item-relative ranges, disambiguators and content hashes (docs/plan/design/bottom.md, `FileItems`)"
 publish = false
 
 version.workspace = true

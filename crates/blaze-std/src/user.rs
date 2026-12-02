@@ -1,4 +1,4 @@
-//! Who is running (docs/v2/plan/design/std.md, "The rest of the set", `User`): the user's
+//! Who is running (docs/plan/design/std.md, "The rest of the set", `User`): the user's
 //! name, ids and home. Not in `Env`, so reading variables does not reveal it. The home is a
 //! [`Dir`], not a path string: the authority, stored, where a name would have to meet an `Fs`
 //! later.

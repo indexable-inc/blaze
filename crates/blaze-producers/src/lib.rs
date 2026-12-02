@@ -1,4 +1,4 @@
-//! Each producer's source digest (decision D105, piece 2; docs/v2/plan/design/producer-id.md):
+//! Each producer's source digest (decision D105, piece 2; docs/plan/design/producer-id.md):
 //! the sans-IO core the entry's build step drives. Given the workspace's manifests, lock,
 //! pins folder and source files AS VALUES (bytes the driver read), it finds each producer's
 //! crates from the manifests (the crates whose `[package.metadata.blaze] producer` names it,
@@ -220,7 +220,7 @@ impl fmt::Display for Refused<'_> {
             ),
             Refused::Unasked { answered } => write!(f, "the driver answered `{answered}`, which the walk did not ask"),
         }?;
-        f.write_str(" (docs/v2/plan/design/producer-id.md)")
+        f.write_str(" (docs/plan/design/producer-id.md)")
     }
 }
 

@@ -1,4 +1,4 @@
-//! The lowering from a type-checked body to its flow (docs/v2/plan/design/flow.md, "The lowering";
+//! The lowering from a type-checked body to its flow (docs/plan/design/flow.md, "The lowering";
 //! decision D61): the body the type checker walked (`BodyView`) and its record (`Checked`) in, a
 //! [`blaze_flow::Flow`] out, or a typed [`Refusal`] naming the form it does not take yet and its
 //! item-relative range. A body is lowered whole or not at all.
@@ -121,7 +121,7 @@ mod text_reader_ban_tests;
 
 pub mod coroutine;
 pub mod identity;
-/// The linearity check (`#[blaze::linear]`, `#[blaze::must_handle]`; docs/v2/plan/design/linear.md).
+/// The linearity check (`#[blaze::linear]`, `#[blaze::must_handle]`; docs/plan/design/linear.md).
 pub mod linear;
 pub mod state_recipe;
 #[cfg(test)]

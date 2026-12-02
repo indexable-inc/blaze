@@ -5,7 +5,7 @@ import BlazeModel.theorems.counting_ends
 
 /-!
 The first `#[blaze::theorem]` functions proved (crates/hir-ty-lean/src/tests.rs, `KEPT`;
-docs/v2/plan/design/proofs-for-sans-io.md). Each statement is generated from the Rust function:
+docs/plan/design/proofs-for-sans-io.md). Each statement is generated from the Rust function:
 for every argument its model gives `true`, and gives it.
 
 - `bump_keeps_wf`: a state machine's per-step obligation. From a counter with `hits ≤ limit`,

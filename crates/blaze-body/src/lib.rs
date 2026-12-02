@@ -1,5 +1,5 @@
 //! The body: one complete, typed, generic form per function body, written by the one lowering
-//! and read by every backend (docs/v2/plan/design/backend-next.md, "The body", D119).
+//! and read by every backend (docs/plan/design/backend-next.md, "The body", D119).
 //!
 //! - [`body`]: typed ids, each row's form as a Rust value, and the body as flat tables of
 //!   fixed-width rows ([`Body`] owned, [`BodyRef`] read in place).

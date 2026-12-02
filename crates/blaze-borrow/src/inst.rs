@@ -1201,7 +1201,7 @@ pub enum RpititTarget<'s> {
 /// What a fact asked of [`Selected`] needs made first: the head record of `item` (its regions:
 /// clauses, lifetime parameters, header, signature), not filed when the call was related. The
 /// need of a [`blaze_query::Answer`]; passed up as [`Refused::Unmade`], never read as "no
-/// clause" (docs/v2/plan/design/query-answers.md).
+/// clause" (docs/plan/design/query-answers.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HeadNeed {
     pub item: ItemKey,

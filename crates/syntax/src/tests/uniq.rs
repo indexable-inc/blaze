@@ -1,4 +1,4 @@
-//! `&uniq` and `ref uniq` under `#![blaze::uniq]` (docs/v2/plan/design/edition.md, change 10;
+//! `&uniq` and `ref uniq` under `#![blaze::uniq]` (docs/plan/design/edition.md, change 10;
 //! the grammar is `parser`'s `grammar/uniq.rs`): each position, a reference pattern's
 //! included, parses to the tree of its `mut` spelling, a `uniq` that the lookahead keeps a name parses as without the gate, and without
 //! the gate `&uniq T` is the syntax error it always was.

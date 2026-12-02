@@ -1,4 +1,4 @@
-//! What may be done with an error (docs/v2/plan/design/errors-must-be-handled.md): propagate it
+//! What may be done with an error (docs/plan/design/errors-must-be-handled.md): propagate it
 //! (`?`, returned), match it by variant, or hand it to the one sink, [`ignored`], with a reason.
 //! Nothing else drops one: `.ok()`, `let _ =`, `unwrap_or_default()`, `unwrap_or_else(|_| ..)`,
 //! `Err(_) =>` and `if let Ok(..)` with no `else` are what the lint `blaze::discarded_error`

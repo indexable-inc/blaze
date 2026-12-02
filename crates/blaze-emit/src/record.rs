@@ -1,4 +1,4 @@
-//! [`emit_record`]: one LIR function as a code record (docs/v2/plan/design/run.md, "End
+//! [`emit_record`]: one LIR function as a code record (docs/plan/design/run.md, "End
 //! state", "The code record"): position-independent code that holds no address, its outside
 //! references as import sites and its address-holding data as a relro part, every target named
 //! by (space, symbol). The pass's side is pass/sites.rs; here its rows of reference places

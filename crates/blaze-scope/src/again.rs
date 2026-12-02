@@ -1,4 +1,4 @@
-//! Resolving again after an edit, soundly inside cycles (docs/v2/plan/design/bottom.md,
+//! Resolving again after an edit, soundly inside cycles (docs/plan/design/bottom.md,
 //! section 6, "Resolving again").
 //!
 //! A driver reruns the edited modules, then every module whose read list no longer holds, and

@@ -1,6 +1,6 @@
 //! `blaze test`'s runner: what the drive loop's [`Effect::Run`] and [`Effect::Kill`] need, between
 //! the loop (test_loop.rs, a sans-IO machine) and one zygote process per suite
-//! (docs/v2/plan/design/test.md, "End state", "One process per test"; decision D81; bottom.md
+//! (docs/plan/design/test.md, "End state", "One process per test"; decision D81; bottom.md
 //! section 11: a test run is a program run, code is records, no executable is written). This is
 //! the zygote half of piece 16 (the drive loop), over pieces 9 (the zygote: blaze-run zygote.rs
 //! `Pool`, driven in the zygote by blaze-launch-rt zygote.rs `run`) and 10 (the child's report).

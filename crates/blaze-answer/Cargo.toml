@@ -1,6 +1,6 @@
 [package]
 name = "blaze-answer"
-description = "The answer's stored form (docs/v2/plan/design/runtime.md, piece F0) as a sans-IO core: dense task and cell ids, rows of fixed columns read in place, a generation per cell for validity, the reverse index as signed sorted runs, immutable segments under a root keyed by the tree's digest"
+description = "The answer's stored form (docs/plan/design/runtime.md, piece F0) as a sans-IO core: dense task and cell ids, rows of fixed columns read in place, a generation per cell for validity, the reverse index as signed sorted runs, immutable segments under a root keyed by the tree's digest"
 publish = false
 
 version.workspace = true

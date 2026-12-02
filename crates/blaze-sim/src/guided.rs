@@ -1,5 +1,5 @@
 //! The guided phase: a search that keeps the tapes that reached something new and draws the next
-//! cases as mutations of them (docs/v2/plan/design/test.md, "### A", "Coverage"; piece 8 of
+//! cases as mutations of them (docs/plan/design/test.md, "### A", "Coverage"; piece 8 of
 //! "### G. Pieces").
 //!
 //! A case's COVERAGE is an input here, never measured: a bitmap of

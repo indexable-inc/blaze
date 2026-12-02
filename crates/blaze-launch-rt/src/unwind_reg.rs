@@ -1,5 +1,5 @@
 //! Code placed at run time made findable by the system's unwinder, through ONE lookup over the
-//! placed records' unwind entries (docs/v2/plan/design/backend-next.md, the critic's point 10;
+//! placed records' unwind entries (docs/plan/design/backend-next.md, the critic's point 10;
 //! run.md piece 11, part C; what lifts D91's stop at a raised panic).
 //!
 //! Every tier's record carries its unwind rows (blaze-tier `Emitted::unwind_frame`,

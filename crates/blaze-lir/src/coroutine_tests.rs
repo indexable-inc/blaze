@@ -1,4 +1,4 @@
-//! The coroutine pass ([`crate::coroutine`]) against its oracle (docs/v2/plan/design/coroutines.md,
+//! The coroutine pass ([`crate::coroutine`]) against its oracle (docs/plan/design/coroutines.md,
 //! "Proof by simulation"; decision D73: "the LIR pass is tested the same way, on LIR").
 //!
 //! One interpreter gives the operations their meaning; two drivers use it. The direct run is

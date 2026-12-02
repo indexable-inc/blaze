@@ -1,4 +1,4 @@
-//! ONE FRONT-END PASS FOR A LIBRARY AND ITS TESTS (docs/v2/plan/design/test.md, "End state",
+//! ONE FRONT-END PASS FOR A LIBRARY AND ITS TESTS (docs/plan/design/test.md, "End state",
 //! piece 18; bottom.md section 3: "an item's key holds no cfg, and every record's read list names the cfg
 //! outcomes it read").
 //!

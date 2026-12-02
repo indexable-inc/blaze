@@ -1,4 +1,4 @@
-//! [`Child`]: one forked test process, from the fork to its one report (docs/v2/plan/design/test.md,
+//! [`Child`]: one forked test process, from the fork to its one report (docs/plan/design/test.md,
 //! "End state", "One process per test"; piece 9). The zygote forks; the child takes its
 //! [`Step`]s in order from [`Child::next`] (its driver makes the system call each names), calls
 //! the test's row, and ends with ONE report on descriptor 3 ([`Child::report`]) and `_exit(0)`.

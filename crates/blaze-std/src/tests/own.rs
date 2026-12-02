@@ -1,4 +1,4 @@
-//! `bstd::own` (docs/v2/plan/design/ownership.md): the derived properties as this crate's own
+//! `bstd::own` (docs/plan/design/ownership.md): the derived properties as this crate's own
 //! types meet them, and the handles at run time. The walk itself, each refusal's path and the
 //! property test against a reference model are the front end's
 //! (`crates/hir-ty-mir/src/tests/consteval/reach.rs`), which evaluate the same text.

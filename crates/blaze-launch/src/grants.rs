@@ -1,4 +1,4 @@
-//! `BLAZE_LAUNCH_GRANTS` (docs/v2/plan/design/run.md, "Every program runs in the child"): the
+//! `BLAZE_LAUNCH_GRANTS` (docs/plan/design/run.md, "Every program runs in the child"): the
 //! grants `blaze run`'s command line gave a hosted program, handed from the parent to the
 //! launcher, which makes the program's host (bstd `Hosting`) in the child with them. The one home
 //! of the variable's form: the parent writes it with [`format`], the launcher reads it with

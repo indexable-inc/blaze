@@ -1,6 +1,6 @@
 [package]
 name = "blaze-body-flow"
-description = "The body projected to the flow the borrow check reads (docs/v2/plan/design/backend-next.md, \"One lowering\", D119 P3): a blaze-body Body to a blaze-flow Flow, with the map both ways between their ids, and the harness that makes blaze-flow-lower the oracle of the one lowering"
+description = "The body projected to the flow the borrow check reads (docs/plan/design/backend-next.md, \"One lowering\", D119 P3): a blaze-body Body to a blaze-flow Flow, with the map both ways between their ids, and the harness that makes blaze-flow-lower the oracle of the one lowering"
 publish = false
 
 version.workspace = true

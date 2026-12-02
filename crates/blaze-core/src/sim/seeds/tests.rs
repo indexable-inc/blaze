@@ -4,7 +4,7 @@
 //! crash left past them is cut off.
 //!
 //! The ledger asks nothing of the runner but its seeds: it never crashes its own machine and
-//! never turns a fault on. The four claims of docs/v2/plan/design/bstd-sim-test.md, "Proof":
+//! never turns a fault on. The four claims of docs/plan/design/bstd-sim-test.md, "Proof":
 //!
 //! - (a) each planted bug ([`Plant`]) is caught within [`Seeds::DEFAULT`];
 //! - (b) the seed a failure prints, given back, is the same failure and the same trace, byte

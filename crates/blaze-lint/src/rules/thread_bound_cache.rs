@@ -1,4 +1,4 @@
-//! `blaze::thread_bound_cache` (docs/v2/plan/design/shared-memo.md): a struct field that is a
+//! `blaze::thread_bound_cache` (docs/plan/design/shared-memo.md): a struct field that is a
 //! cache or a slot behind a thread-bound cell: `RefCell<`, `Cell<` or `UnsafeCell<` (any path
 //! before it: `core::cell::RefCell<`) around a map, a set, a vec or an option (the last path
 //! segment of the cell's first type argument is `Option`, `VecDeque`, or ends `Map`, `Set` or

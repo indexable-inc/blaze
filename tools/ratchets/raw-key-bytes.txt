@@ -2,7 +2,7 @@
 # `raw-key-bytes` shapes of crates/blaze-lint/src/rules/raw_key_bytes.rs, a `.update(`/`.part(` of
 # `to_le_bytes`/`to_ne_bytes`/`as_bytes`, or `u32::MAX`/`u64::MAX`/`usize::MAX`, inside a function
 # that names a digest type. Only shrinks; a crate with no row is held to 0. The fix is
-# blaze_ids::key::KeyWriter (docs/v2/plan/design/key-parts.md, D229). SEEDED 2026-11-27 BY rg
+# blaze_ids::key::KeyWriter (docs/plan/design/key-parts.md, D229). SEEDED 2026-11-27 BY rg
 # (per file naming a digest type, not per function; nested crates under crates/harness folded
 # into one row): the first `{"command": "write"}` with the scanner replaces these counts.
 # crate	sites

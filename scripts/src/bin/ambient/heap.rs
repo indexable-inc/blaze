@@ -1,4 +1,4 @@
-//! The heap's ratchet (decision D102, docs/v2/plan/decisions.json: the allocator is a
+//! The heap's ratchet (decision D102, docs/plan/decisions.json: the allocator is a
 //! capability handed down from the program's entry, rule 75 "nothing ambient"). It counts each
 //! crate's calls that reach the process's heap with no caller handing it, outside test code
 //! (the ONE definition of test code: `walk`, `scan_file`, as the count of `std` reads it), and

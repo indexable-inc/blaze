@@ -564,8 +564,8 @@ impl<P> WrittenVis<P> {
 }
 
 byte_enum! {
-    /// Where a binding of a scope came from (rustc's binding kinds; docs/v2/plan/design/
-    /// bottom.md, "A binding has states"). Whether a macro expansion wrote it is the binding's
+    /// Where a binding of a scope came from (rustc's binding kinds; docs/plan/design/
+        /// bottom.md, "A binding has states"). Whether a macro expansion wrote it is the binding's
     /// expansion depth, not its origin.
     pub enum Origin, refused as "a byte that is no binding origin" {
         /// An item, `mod`, `struct`, `macro`, ... the module declares (itself, or through a

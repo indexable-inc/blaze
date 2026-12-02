@@ -1,6 +1,6 @@
 //! A minimal Arrow IPC writer and reader (https://arrow.apache.org/docs/format/Columnar.html,
 //! "Serialization and Interprocess Communication"), in place of arrow-ipc and the arrow crates
-//! (docs/v2/plan/third-party.md, "The profile's file"): the live feed's streams and the
+//! (docs/plan/third-party.md, "The profile's file"): the live feed's streams and the
 //! explorer's `.ixprof` tables, over [`blaze_columns::Batch`]es.
 //!
 //! # What is written

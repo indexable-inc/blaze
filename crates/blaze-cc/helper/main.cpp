@@ -1,5 +1,5 @@
 // blaze-cfront: clang's front end and code generator as a served child of blaze (D174; the design
-// is docs/v2/plan/design/c.md "The toolchain side"; the messages are wire.h, whose table is
+// is docs/plan/design/c.md "The toolchain side"; the messages are wire.h, whose table is
 // crates/blaze-cc/src/wire.rs; blaze's side of one job is crates/blaze-cc/src/job.rs).
 //
 // What it is, and all it is (c.md decision 2: blaze's one piece of non-Rust code):

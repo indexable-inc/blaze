@@ -31,9 +31,9 @@ one level down:
     tools/                    what builds, releases and measures blaze: nix/ (the flake's unit graphs), pgo/
                               (the pinned PGO profiles), typed-input/ (the Python workspace's shared
                               helper), v2/ (the lanes' scripts and queue)
-    docs/                     these documents; docs/future/ the plans for work not started,
-                              fed1eb428d:docs/reports/ working reports, docs/v2/ the v2 plan and the lanes'
-                              requests
+    docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
+                              and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
+                              historical working reports
     demo/                     small projects the harnesses build, and the live-reload demo
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
@@ -108,14 +108,14 @@ held to none; a change over its row is refused with the new sites named
 (`scripts/src/bin/untyped.rs`).
 
 blaze depends on no third-party crate in the end: every crate depends only on crates of this
-workspace, and a new crate starts at none (`docs/v2/plan/design/bottom.md`, "Also decided on
+workspace, and a new crate starts at none (`docs/plan/design/bottom.md`, "Also decided on
 2026-11-15"). The gate holds the way there by crate: each workspace crate's third-party packages
 in its normal and build dependencies, in its dev-dependencies only, and in the closure they reach
 through the workspace's manifests and `Cargo.lock` equal its row in
 `tools/ratchets/third-party.txt`, which only shrinks, and a crate with no row is held to none. A
 fork under `vendor/` counts as third-party unless its manifest says
 `[package.metadata.blaze] ours = true`. A change over its row is refused with the new packages and
-the manifest lines they came in by (`scripts/src/bin/thirdparty.rs`); `docs/v2/plan/third-party.md`
+the manifest lines they came in by (`scripts/src/bin/thirdparty.rs`); `docs/plan/third-party.md`
 says what replaces each.
 
 blaze's own code uses no `std` and no `alloc` in the end: a crate is `#![no_std]` on `core`, takes
@@ -353,8 +353,8 @@ Several lanes, people or agents, change blaze at once. A lane shares `git`'s met
 main with all the others, so:
 
 - **Work comes from decisions and designs.** A lane is one task: a named piece of a row of
-  [v2/plan/decisions.json](v2/plan/decisions.json) or of a design, done when its check passes. How a session
-  picks, briefs, integrates and lands is [the plan's loop](v2/plan.md#how-the-work-is-run).
+  [v2/plan/decisions.json](plan/decisions.json) or of a design, done when its check passes. How a session
+  picks, briefs, integrates and lands is [the plan's loop](plan.md#how-the-work-is-run).
 - **Work runs on the Mac**: builds, tests, smokes and benches, at most three heavy builds at
   once; no VM and no AWS host. Linux-only work runs in CI. Where neither can do something, stop
   and say what is missing (rule `work-on-the-mac`).

@@ -1,4 +1,4 @@
-//! blaze's launcher under the `edit` goal, step 2 (docs/v2/plan/design/launcher.md): the
+//! blaze's launcher under the `edit` goal, step 2 (docs/plan/design/launcher.md): the
 //! drivers. `blaze-launch` decides; this crate does.
 //!
 //! | module | what |

@@ -1,6 +1,6 @@
 //! `#[bstd::test]`: a test names what it takes in its signature, as `main` does (D104,
 //! D109), and is run on the simulation under seeds, with the fault kinds its parameters can
-//! meet on (docs/v2/plan/design/bstd-sim-test.md). The simulated world is the default of a
+//! meet on (docs/plan/design/bstd-sim-test.md). The simulated world is the default of a
 //! bstd test, as TigerBeetle's VOPR is of TigerBeetle's.
 //!
 //! ```ignore

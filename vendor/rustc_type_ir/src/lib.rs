@@ -34,7 +34,7 @@
     cfg_attr(not(bootstrap), deny(rustc::missing_generic_type_visitable_derive))
 )]
 // tidy-alphabetical-end
-// docs/v2/plan/design/unsafe.md: `unsafe` is allowed only at `fold::fold_arc`, the
+// docs/plan/design/unsafe.md: `unsafe` is allowed only at `fold::fold_arc`, the
 // `GenericTypeVisitable` impls of `generic_visit`, `TrivialTypeTraversalImpls!` and the
 // `GenericTypeVisitable` derive, each with its `SAFETY:` comment.
 #![deny(unsafe_code)]

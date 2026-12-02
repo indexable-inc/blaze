@@ -1,4 +1,4 @@
-//! A fresh home takes a published set whole, once (D138; docs/v2/plan/design/published.md).
+//! A fresh home takes a published set whole, once (D138; docs/plan/design/published.md).
 //!
 //! WHY HERE, BEFORE THE FIRST PHASE. The engine's pool workers read the store through a
 //! `Snapshot` (local segments only, lock-free), which never fetches. So a set named by
@@ -202,7 +202,7 @@ pub struct Taken {
 
 /// The LAN `blaze peer` of one take, the strategy chosen ONCE (rule 78) and reported on the
 /// `published:` line. The peer is an optional accelerator by design (the module's step 2; no
-/// decision row in docs/v2/plan/decisions.json names it): the origin is the source of every
+/// decision row in docs/plan/decisions.json names it): the origin is the source of every
 /// segment, and the peer only hands over, verified, segments the origin would have sent.
 ///
 /// - Before the first wave the route is stated: no probe at all ([`PeerUse::NotTried`]) for a

@@ -1,5 +1,5 @@
 //! [`Memo`]: a value per key, computed by a function that is checked pure, shared by every
-//! thread that holds the memo (docs/v2/plan/design/shared-memo.md; D179's CLAIMED shape with
+//! thread that holds the memo (docs/plan/design/shared-memo.md; D179's CLAIMED shape with
 //! each value PUBLISHED).
 //!
 //! ```text

@@ -143,7 +143,7 @@ pub(crate) fn with_shelved<R>(f: impl FnOnce(&mut OutlineScratch<'static>) -> R)
 
 /// The working vectors of an outline's making, which no outline keeps: the token columns the
 /// grammar and its sink read, the sink's stacks, and the digests' scratch. One set serves text
-/// after text, cleared and never freed (rule 11; docs/v2/plan/design/memory.md, the frame
+/// after text, cleared and never freed (rule 11; docs/plan/design/memory.md, the frame
 /// reset per item).
 pub(crate) struct Working<'a> {
     rows: rows::Stacks<'a>,

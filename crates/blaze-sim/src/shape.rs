@@ -1,4 +1,4 @@
-//! Shapes of collections and sequences (docs/v2/plan/design/test.md, "End state: the search
+//! Shapes of collections and sequences (docs/plan/design/test.md, "End state: the search
 //! itself", piece S2; decision D95), behind blaze-sim's feature `edge-first` until the harvest
 //! (S8) makes it the default.
 //!

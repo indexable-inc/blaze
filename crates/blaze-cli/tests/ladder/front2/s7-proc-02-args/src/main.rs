@@ -1,7 +1,7 @@
 //! s7-proc-02: `std::env::args` of a program `blaze run` started with no arguments.
 //!
 //! std/src/env.rs, `args`: "The first element is traditionally the path of the executable".
-//! blaze's run spec (docs/v2/plan/design/run.md, "One spec, written down") gives the program its
+//! blaze's run spec (docs/plan/design/run.md, "One spec, written down") gives the program its
 //! own arguments and nothing of blaze's: the program sees exactly one argument, its name, and it is
 //! not empty (planner's choice, port27/tempo-run/LADDER.md piece L3: argv[0] is the binary
 //! target's name). On macOS std reads them from `_NSGetArgc`/`_NSGetArgv`

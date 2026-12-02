@@ -1,4 +1,4 @@
-//! The step trace of a timed-out end-to-end test (docs/v2/plan/design/test.md, "End state:
+//! The step trace of a timed-out end-to-end test (docs/plan/design/test.md, "End state:
 //! property, differential and end-to-end tests", C, "A failure names the step"; piece 18's
 //! formatter): given stacks, blocking calls, open spans, entered steps and output tails, it
 //! prints the spec's lines exactly, never only "timed out".

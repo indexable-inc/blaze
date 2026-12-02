@@ -25,13 +25,13 @@ object and the key.
 range; every byte is checked against a digest chain that starts at a head signed by the named key
 before it is put. What is not fetched is a typed miss with one stderr line, and the record is
 computed locally. An `https://` origin goes through blaze-cli's `fetch` feature. The objects, the
-trust steps and the reader: [remote-read.md](v2/plan/design/remote-read.md).
+trust steps and the reader: [remote-read.md](plan/design/remote-read.md).
 
 ### The published set
 
 The toolchain's records (std, core, alloc) for one toolchain and target, laid out by
 `published::lay_out` under `public/<toolchain>/<target>/` and read in at most three waves
-([published.md](v2/plan/design/published.md)).
+([published.md](plan/design/published.md)).
 
 - **Publish.** `blaze store publish <folder> --signer <key file>` (`store/publish_command.rs`), only
   in a blaze built with blaze-cli's `publish` feature, which is off by default. A developer's blaze

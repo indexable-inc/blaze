@@ -1,4 +1,4 @@
-//! Other processes (docs/v2/plan/design/std.md, "The rest of the set", `Procs`): list them,
+//! Other processes (docs/plan/design/std.md, "The rest of the set", `Procs`): list them,
 //! signal one, inspect one. Separate from one's own pid and exit, which are [`Host`]'s; made
 //! from it ([`Host::procs`]) and narrowed to one process by [`Procs::only`], which never
 //! widens.

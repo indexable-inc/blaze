@@ -2,7 +2,7 @@ import Blaze.Mir.Run
 
 /-!
 Simulations: the one way a pass that changes the shape of states is proved
-(docs/v2/plan/design/formal-verification.md, "The first proved transformations").
+(docs/plan/design/formal-verification.md, "The first proved transformations").
 
 `Sim src tgt f Inv`: `f` takes a state of the source program to the state of the target
 program that stands for it; on every state the invariant holds of, one step of the target

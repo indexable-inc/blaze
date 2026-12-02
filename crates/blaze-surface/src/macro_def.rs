@@ -1,4 +1,4 @@
-//! A macro's definition as the item layer keeps it (docs/v2/plan/design/bottom.md, the
+//! A macro's definition as the item layer keeps it (docs/plan/design/bottom.md, the
 //! `MacroDef` row): its words ([`MacroKind`], the builtin names, [`ProcKind`], [`Transparency`],
 //! [`DefSite`]), each defined once for name resolution and for blaze-expand (rule 30), and the
 //! [`MacroDef`] record, written once and read in place ([`MacroDefView`]).

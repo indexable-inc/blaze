@@ -1,4 +1,4 @@
-//! An expansion's tokens as a blaze-tokens record (docs/v2/plan/design/drive.md, D122 "An
+//! An expansion's tokens as a blaze-tokens record (docs/plan/design/drive.md, D122 "An
 //! expansion is its token record"): built from the same stream the item renderer walks today
 //! (blaze-scope resolve.rs `render_with`), with no text rendered and nothing lexed again.
 //!

@@ -24,7 +24,7 @@ pub const TOOLS: [&str; 7] = ["blaze", "clippy", "diagnostic", "miri", "rust_ana
 pub const BLAZE: &str = "blaze";
 
 /// A stage of blaze that reads attributes: the lanes of the extensions ledger
-/// (docs/v2/plan/design/extensions.md, section 5).
+/// (docs/plan/design/extensions.md, section 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// The effect summary and its row (`noalloc`, `pure`, `sans_io`, ..).

@@ -1,14 +1,14 @@
 //! First-Class Function-Type Effects & Effect Polymorphism (`blaze-ty::effect_ty`).
 //!
 //! Promotes Blaze's positive effect lists (`expect(panic, alloc, block, diverge)`,
-//! `docs/v2/plan/design/effects.md`) from item-only attributes into the function type system so
+//! `docs/plan/design/effects.md`) from item-only attributes into the function type system so
 //! `fn()` pointers, closures, and `dyn Fn` trait objects carry exact effect sets and support
 //! higher-order effect polymorphism without degrading to "may do anything".
 //!
 //! - [`EffectSet`]: 8-bit exact bitset
 //!   (`PANIC | ALLOC | BLOCK | DIVERGE | STATE | SUSPEND | DEVICE | CONVERGENT`),
 //!   packed into bits `10..19` of [`crate::FnHeader`] with zero size or ABI overhead
-//!   (`FnHeader::RUST` stays `0`). `state` is the fifth word (docs/v2/plan/design/effect-check.md):
+//!   (`FnHeader::RUST` stays `0`). `state` is the fifth word (docs/plan/design/effect-check.md):
 //!   the function reads or writes mutable state it was not handed exclusively, decided on the body
 //!   by one primitive (a shared pointer made mutable: what `UnsafeCell::get` is), a mutable or
 //!   interior-mutable `static`, a thread-local, or a pointer made from an integer. A memo's

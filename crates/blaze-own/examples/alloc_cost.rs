@@ -382,7 +382,7 @@ fn main() {
     shapes();
 }
 
-/// The shapes in place of what std makes easy to get slow (docs/v2/plan/design/std.md).
+/// The shapes in place of what std makes easy to get slow (docs/plan/design/std.md).
 fn shapes() {
     println!();
     println!("Lists<u32> against Vec<Vec<u32>>: rows of 0 to 8 items (lengths from a fixed LCG)");

@@ -1,4 +1,4 @@
-//! Attribution (docs/v2/plan/design/backend-next.md, D100 point 4): the ring's raw entries turned
+//! Attribution (docs/plan/design/backend-next.md, D100 point 4): the ring's raw entries turned
 //! into piece 0's [`Profile`] (samples by function, sampled call edges) and the first-call order
 //! into its [`Startup`]. Sans-IO: the caller drains the rings and hands the entries over with the
 //! placed code's ranges as they were while the entries were taken; nothing here reads memory.

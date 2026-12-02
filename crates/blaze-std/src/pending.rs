@@ -1,4 +1,4 @@
-//! An op in flight (docs/v2/plan/design/std.md, "Tasks and waiting"): [`Pending`], what
+//! An op in flight (docs/plan/design/std.md, "Tasks and waiting"): [`Pending`], what
 //! [`crate::fs::File::read_into`], [`crate::fs::File::write_from`],
 //! [`crate::net::Conn::read_into`] and [`crate::net::Conn::write_from`] return. The op is
 //! handed to the driver when the call returns; [`Pending::wait`] waits for its outcome and

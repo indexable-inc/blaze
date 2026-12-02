@@ -1,4 +1,4 @@
-//! Addresses as checked types (docs/v2/plan/design/std.md, "Names are typed, and authority is
+//! Addresses as checked types (docs/plan/design/std.md, "Names are typed, and authority is
 //! stored"), in one home: [`HostPort`] (a host and a port) in [`host`], and [`Scheme`],
 //! [`Origin`] and [`Url`] in [`url`]. Each is checked as it is made; the host and port's check
 //! is a `const fn`, so bstd's `host!` checks a literal as its crate compiles.

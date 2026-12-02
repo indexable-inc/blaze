@@ -45,7 +45,7 @@ keep an implied allocator says why with `#[expect(blaze::implicit_allocator, rea
 `scripts/src/bin/allocs.rs` holds each crate's `// alloc:` lines left to convert, its `expect`s and
 its lines naming `Global` to a list that only shrinks.
 
-See [docs/v2/plan/design/memory.md](../../../docs/v2/plan/design/memory.md).
+See [docs/plan/design/memory.md](../../../docs/plan/design/memory.md).
 
 ## deterministic-output (rule 25)
 
@@ -112,7 +112,7 @@ invalidates entries by hand, compares timestamps or keeps a dependency list besi
 function the identity walk cannot follow (a `dyn` it cannot see through, a body that does not lower)
 is an error naming it, never a cache keyed on less.
 
-See [docs/v2/plan/design/comptime.md](../../../docs/v2/plan/design/comptime.md).
+See [docs/plan/design/comptime.md](../../../docs/plan/design/comptime.md).
 
 ## no-state-between-requests (rule 70)
 
@@ -164,7 +164,7 @@ changed", find the key, stamp or proof that says whether it did and skip on that
 recomputes per kind per request in the profile; a second of one thing in one snapshot is an
 invariant the simulation's oracle checks.
 
-See [docs/v2/plan/design/bottom.md](../../../docs/v2/plan/design/bottom.md).
+See [docs/plan/design/bottom.md](../../../docs/plan/design/bottom.md).
 
 ## work-once (rule 77)
 
@@ -180,7 +180,7 @@ Linting (`blaze-lint::pgo`), and consume persisted PGO by default in `blaze buil
 `bstd::sync::CachePadded` (128B) for contended atomics and `bstd::mem::{SmallVec, GenMap, KindSet,
 interp_search_by_prefix}` on hot paths so one code path scales from Macs to 128-core servers.
 
-See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md).
+See [docs/plan/design/auto-perf.md](../../../docs/plan/design/auto-perf.md).
 
 ## soa-for-parallel-vecs (rule 95)
 

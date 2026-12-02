@@ -1,5 +1,5 @@
 //! [`Gathered`]: one value per worker, written with no lock while tasks run, merged once when
-//! no task can hold one (D179's GATHERED shape; docs/v2/plan/design/end-state.md).
+//! no task can hold one (D179's GATHERED shape; docs/plan/design/end-state.md).
 //!
 //! ```text
 //! // main, once: the column registered with the workers

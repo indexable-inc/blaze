@@ -1,4 +1,4 @@
-//! The run report (docs/v2/plan/design/test.md, "End state", piece 5; rule 25): the summary and
+//! The run report (docs/plan/design/test.md, "End state", piece 5; rule 25): the summary and
 //! the JSON view depend only on the set of results, never on the order tests ended in; a
 //! failure's output is capped with a line saying how much was cut; a run with no failure prints
 //! only the summary line.

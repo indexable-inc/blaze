@@ -1,4 +1,4 @@
-//! The roster: which blaze binaries on this machine are live (docs/v2/plan/design/remote-read.md,
+//! The roster: which blaze binaries on this machine are live (docs/plan/design/remote-read.md,
 //! "End state: what a record's key says about its producer, and a home that stays bounded",
 //! section 3 "Liveness", piece 8; D87, D93 (6)).
 //!

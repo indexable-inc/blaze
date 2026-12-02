@@ -1,5 +1,5 @@
 //! [`Shared`] and [`LocalShared`]: counted handles (`Arc` and `Rc` underneath) that hold a
-//! linear value when its type is [`Acyclic`] (docs/v2/plan/design/ownership.md).
+//! linear value when its type is [`Acyclic`] (docs/plan/design/ownership.md).
 //!
 //! For a type that is not linear a handle is what `Arc` is: `new`, `Clone`, dropped when it
 //! goes out of scope. A linear value goes in through [`Shared::holding`], whose impl marks its

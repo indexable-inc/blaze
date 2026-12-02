@@ -3,7 +3,7 @@
 Base: rust-lang/rust `16d1ffac17ad8b739e32483ac2e65fe7e1804977`, nightly-2026-10-27.
 
 `src/` is upstream's `compiler/rustc_next_trait_solver/src` at the base commit with the series
-below applied in order (`docs/v2/plan/design/end-state.md`, D175).
+below applied in order (`docs/plan/design/end-state.md`, D175).
 `tools/solver_sync.py` replaces the base on every toolchain bump and replays the series; it
 stops at the first patch that no longer applies, naming it. Each `### NNNN-name` heading is
 `patches/NNNN-name.patch`, a diff of `src/` taken with `a/` and `b/` prefixes. To change the
@@ -20,7 +20,7 @@ upstream's changes, until `Cargo.toml` follows it.
 
 What: `#![deny(unsafe_code)]` on the crate.
 
-Why: `docs/v2/plan/design/unsafe.md`. The crate has no `unsafe` of its own. It is `deny`, not
+Why: `docs/plan/design/unsafe.md`. The crate has no `unsafe` of its own. It is `deny`, not
 `forbid`, because `TrivialTypeTraversalImpls!` (in `coherence`) expands to `rustc_type_ir`'s
 allowed `unsafe impl GenericTypeVisitable`, and a `forbid` would refuse that `allow`.
 
@@ -43,7 +43,7 @@ What: each `unimplemented!` upstream leaves on a path hir-ty can reach is replac
   type without variants.
 
 Why: blaze stops with an error, never a panic stub, on input rustc accepts
-(`docs/v2/plan/goals/principles.md`). Each answer is the one rustc's own rules give, or an
+(`docs/plan/goals/principles.md`). Each answer is the one rustc's own rules give, or an
 `unreachable!` with the invariant that rules the case out.
 
 ### 0004-solver-temporaries-recycled
@@ -109,7 +109,7 @@ What:
 - `BoundVarReplacer::replace_bound_vars` copies `universe_indices` only when
   `assumptions_on_binders` is on, the only case that reads the copy.
 
-Why: each allocated once per goal on warm storage (`docs/v2/plan/lanes/mem/db-solver.md`,
+Why: each allocated once per goal on warm storage (`docs/plan/lanes/mem/db-solver.md`,
 item 8). Answers are unchanged.
 
 ### 0008-scratch-buffers-raised
@@ -119,7 +119,7 @@ to the largest capacity its pool holds.
 
 Why: the pools hand buffers out last in, first out, so a goal could get a buffer smaller than
 one a sibling had outgrown and grow it again on the next run; warm re-solves of one body still
-allocated a nested-goals list (`docs/v2/plan/lanes/mem/db-solver.md`, item 8). Raised, every
+allocated a nested-goals list (`docs/plan/lanes/mem/db-solver.md`, item 8). Raised, every
 buffer a warm run takes holds what any goal of the run needed. A pool now holds its depth times
 its largest buffer.
 
@@ -131,7 +131,7 @@ mode, instead of dropping it.
 
 Why: each bail cost the pool one warm list, so a later probe of the same run found the pool
 empty and allocated one; a warm re-solve of an unchanged body allocated once per run
-(`docs/v2/plan/lanes/mem/db-solver.md`, item 8). Answers are unchanged: nothing reads the list
+(`docs/plan/lanes/mem/db-solver.md`, item 8). Answers are unchanged: nothing reads the list
 after a bail.
 
 ### 0010-never-grown-scratch-buffers-kept
@@ -145,7 +145,7 @@ grown list goes back to the pool at a shallower level than the one that took it,
 that took its place, never grown, was dropped. Taken last in, first out, the one grown list went
 to an outer goal on the next run and the probe that grows a list found the pool empty again,
 for as many runs as goals nest: warm re-solves of one body still allocated a nested-goals list
-per run (`docs/v2/plan/lanes/mem/db-solver.md`, item 8). Kept, a pool holds a buffer per level
+per run (`docs/plan/lanes/mem/db-solver.md`, item 8). Kept, a pool holds a buffer per level
 after one run. Answers are unchanged.
 
 ### 0011-int-marker-builtins
@@ -167,7 +167,7 @@ builtin traits without associated types. `consider_builtin_copy_clone_candidate`
 `Int(Bits)` and `Uint(Bits)` `Copy` with no constituents; their `Clone` and `TrivialClone` are
 impls in core, as the standard widths' are.
 
-Why: blaze's integers of any width (`docs/v2/plan/lanes/frontend/arbitrary-ints.md`) get their
+Why: blaze's integers of any width (`docs/plan/lanes/frontend/arbitrary-ints.md`) get their
 trait impls once in core, as blanket impls over these markers, not once per width. The answer
 comes from the type alone, so it is a builtin; no impl may name the traits
 (`#[rustc_deny_explicit_impl]`). An integer variable never becomes an arbitrary width through
@@ -197,14 +197,14 @@ Why: no crate but a `#[blaze::sealed]` trait's own may implement it (hir-ty-cohe
 an impl of it anywhere else, and any trait of another crate with it anywhere among its
 supertraits, so no `dyn` type of another crate implements it either; a relaxed impl's sealed
 parameter must also be `Sized`), so no downstream or cousin crate can make `?T: Sealed` hold
-(docs/v2/plan/lanes/frontend/sealed-orphan.md). Without this, `impl<T: Sealed> Display for T` always overlaps std's
+(docs/plan/lanes/frontend/sealed-orphan.md). Without this, `impl<T: Sealed> Display for T` always overlaps std's
 `impl<T: Display + ?Sized> Display for &T` in coherence, because a downstream crate could
 otherwise implement `Sealed` for `&Local`. With no sealed trait, every answer is upstream's.
 
 ### 0014-reflect-builtins
 
 What: compile-time reflection in the solver (`#![feature(blaze_comptime)]`,
-docs/v2/plan/design/comptime.md, phase 2), in `src/solve/reflect.rs`: builtin candidates for
+docs/plan/design/comptime.md, phase 2), in `src/solve/reflect.rs`: builtin candidates for
 the lang items `ReflectStruct`, `ReflectEnum`, `ReflectField`, `ReflectVariant` and
 `ReflectFnItem` (trait and host-effect goals), the projection `ReflectVariantView`, proving a
 binder with a reflected variable by its container's members (`compute_reflected_forall_goal`),
@@ -242,7 +242,7 @@ its constant is `true`, is `NoSolution` when it says `false`, and is ambiguous w
 say.
 
 Why: blaze lowers one predicate to that clause, `where const { COND }`
-(`#![feature(blaze_comptime)]`, docs/v2/plan/design/ownership.md), a `bool` constant over the
+(`#![feature(blaze_comptime)]`, docs/plan/design/ownership.md), a `bool` constant over the
 generic parameters; rustc's goal only asked that the constant evaluate and never answered no.
 The condition is evaluated by hir-ty (`where_const::condition`), which also has the reason for
 the error. No `generic_const_exprs` program reaches the goal: blaze never built that feature's

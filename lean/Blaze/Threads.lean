@@ -2,7 +2,7 @@ import Blaze.Result
 import Blaze.Scalar
 
 /-!
-Threads that share atomic words (docs/v2/plan/design/proofs-for-sans-io.md, section 8).
+Threads that share atomic words (docs/plan/design/proofs-for-sans-io.md, section 8).
 
 A function that touches an atomic is not a `Result`: what it does next depends on what the
 other threads did to the word meanwhile. Its model is a `Prog`: a tree that ends with a

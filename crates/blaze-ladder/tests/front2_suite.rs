@@ -1,4 +1,4 @@
-//! A crate's tests as ONE program (docs/v2/plan/design/test.md, pieces 8, 13 and 18), on a small
+//! A crate's tests as ONE program (docs/plan/design/test.md, pieces 8, 13 and 18), on a small
 //! library with three tests, in the style of tests/front2_project.rs. Needs the installed
 //! toolchain under `$HOME/.blaze/toolchain`.
 //!

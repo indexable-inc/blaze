@@ -1,4 +1,4 @@
-//! [`CrateRoot`]: what every module of a crate reads of its crate (docs/v2/plan/design/bottom.md,
+//! [`CrateRoot`]: what every module of a crate reads of its crate (docs/plan/design/bottom.md,
 //! "The other records names need"); and [`CrateRootBuilder`], the same as a working form.
 //!
 //! It holds the crate's head ([`CrateRootHead`]: its key, root module and file, edition,

@@ -963,7 +963,7 @@ impl<T: fmt::Debug> fmt::Debug for Slice<T> {
 }
 
 /// The allocator of values that outlive every request and die one by one, each when its owner
-/// drops it (docs/v2/plan/design/memory.md, "the image"): a parsed tree kept as a query's
+/// drops it (docs/plan/design/memory.md, "the image"): a parsed tree kept as a query's
 /// result, a file's bytes in the VFS, a token tree a query returns. Each allocation is a block
 /// of the smallest class that holds it, counted to the tag it names while it lives, so what
 /// these values hold shows by subsystem and their churn never fragments the global heap,

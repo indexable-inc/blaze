@@ -1,4 +1,4 @@
-//! Connections (docs/v2/plan/design/std.md, `Net`): connects and listens on blaze-core's
+//! Connections (docs/plan/design/std.md, `Net`): connects and listens on blaze-core's
 //! sockets, narrowed by [`Net::connect_only`] and [`Net::listen_only`], which never widen.
 //!
 //! Addresses are a [`HostPort`] for TCP and a [`Path`] beneath the driver's root for a Unix
@@ -286,8 +286,8 @@ impl Net {
     }
 
     /// Name lookup alone, for the hosts this may connect to: for code that should resolve and
-    /// not connect (docs/v2/plan/design/std.md, "The rest of the set", `Resolver`).
-    pub fn resolver(&self) -> Resolver {
+    /// not connect (docs/plan/design/std.md, "The rest of the set", `Resolver`).
+        pub fn resolver(&self) -> Resolver {
         // clone: authority held, narrowed: a refcount or a copy.
         Resolver::new(self.io.clone(), self.connect.clone())
     }
@@ -320,8 +320,8 @@ impl Net {
     /// and from any narrowed from it, sends and receives at most `bytes` between them, counted
     /// by bstd. A send or receive with no room left ends in [`NetKind::OverLimit`], and
     /// nothing of it is sent. A limit set on a `Net` that has one is inside it: both count,
-    /// so it never raises what is left (docs/v2/plan/design/std.md, "Budgets ride the same
-    /// way"). A rate limit is not written yet.
+    /// so it never raises what is left (docs/plan/design/std.md, "Budgets ride the same
+        /// way"). A rate limit is not written yet.
     pub fn limit(&self, bytes: u64) -> Net {
         // clone: authority held, narrowed: refcounts or copies.
         let (connect, listen, bind) = (self.connect.clone(), self.listen.clone(), self.bind.clone());

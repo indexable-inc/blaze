@@ -1,5 +1,5 @@
 //! Each entry's names digest ([`names_digests`]): what name resolution can observe of the entry
-//! without its types (docs/v2/plan/design/read-addressed.md, "End state: what an edit costs",
+//! without its types (docs/plan/design/read-addressed.md, "End state: what an edit costs",
 //! the Surface row and piece 2). [`Outline::surface`](crate::Outline::surface) hashes these in
 //! place of the signature digests, so an edit to a parameter's, a field's or a return type, a
 //! bound, a where clause, a const's value or a doc comment leaves a file's surface equal and its

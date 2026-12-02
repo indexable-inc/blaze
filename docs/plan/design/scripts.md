@@ -86,7 +86,7 @@ time, N jobs at once (`concurrent`, 13), and the table and report printer (`repo
 - **Fast start.** The budget: a warm script starts within 5 ms of the program's own start, and
   cold is one compile of the file against dependencies already built. Today a no-op `blaze
   build` is 38 to 136 ms, of which the daemon's answer is 0.1 to 0.4 ms: the rest is
-  the `blaze` process. What takes it away is specified in docs/v2/plan/design/build-scripts.md by the edit-speed lane
+  the `blaze` process. What takes it away is specified in docs/plan/design/build-scripts.md by the edit-speed lane
   (the command asks the daemon before it sets anything up; build on save; D34, D35)
   and docs/client.md (`blaze-fast`), and is not repeated here: `blaze run script.rs` is the
   same no-op lane followed by an exec of the kept executable, with no second process between.
@@ -95,7 +95,7 @@ time, N jobs at once (`concurrent`, 13), and the table and report printer (`repo
 - **bstd is the library.** `main` gets the task's `Cx` and each grant it names (D104: a whole
   `Io` cannot be asked for: `checkout: Dir<ReadWrite>`, `env: Env`, ...) and narrows them
   (`checkout.subdir(..)`, `env.only(..)`), so a script's signature says what it can touch.
-  Against bstd on `lang-int-1110` (docs/v2/plan/design/std.md there, and
+  Against bstd on `lang-int-1110` (docs/plan/design/std.md there, and
   `crates/blaze-std/src`):
 
   | need | bstd has | missing, for the bstd lane |
@@ -121,7 +121,7 @@ time, N jobs at once (`concurrent`, 13), and the table and report printer (`repo
   script's `fn selftest(cx, io)`, as now. `--help` prints the struct's and each field's doc
   comment with its type and default. The decoder and the help are derived from the struct by
   reflection, no derive macro: reflection phase 2 (the field loop of `blaze_comptime`,
-  docs/v2/plan/design/comptime.md on `lang-int-1110`) and `bstd::data` (reflect.md item 11),
+  docs/plan/design/comptime.md on `lang-int-1110`) and `bstd::data` (reflect.md item 11),
   plus doc comments in a field's reflected data, which phase 2 does not list. The interim form
   is tier 0's: a hand-written `Input::parse` over `blaze_script::input`'s field reader, which
   gives the same errors.
@@ -216,7 +216,7 @@ the row says otherwise. `state`: `written` (the Rust is in the tree, not yet com
 
 No port is in flight. The last two, lean_gate and nostd, were switched on 2026-11-27 with
 their rows still at `written`: the Python was deleted before the two were compared (the rows
-are in git: `git show 761b34dbf4:docs/v2/plan/design/scripts.md`).
+are in git: `git show 761b34dbf4:docs/plan/design/scripts.md`).
 
 Switched (the Python deleted, its callers on the Rust): docs, invariants, changed,
 gate_changes, domains, rustcsites, lean_gate, nostd.

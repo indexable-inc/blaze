@@ -1,4 +1,4 @@
-//! Judge-changed findings (docs/v2/plan/design/test.md, "End state: property, differential and
+//! Judge-changed findings (docs/plan/design/test.md, "End state: property, differential and
 //! end-to-end tests", D, piece 19): for drawn pairs of a base's and a tree's tests, every
 //! deleted test and every weakened test the change reaches is reported exactly once, in item
 //! order, and a test whose judge did not weaken (untouched, its `#[ignore]` removed, its budget

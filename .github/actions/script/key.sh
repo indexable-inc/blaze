@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The cache key of the repository's job-scoped built scripts (scripts/,
-# docs/v2/plan/design/scripts.md): prints `scripts-<job>-<os>-<arch>-<blaze version>-<sha256>`,
+# docs/plan/design/scripts.md): prints `scripts-<job>-<os>-<arch>-<blaze version>-<sha256>`,
 # run from the checkout's top.
 #
 # Why the key covers every input of what `build.sh` makes (AGENTS.md keys-cover-every-input):

@@ -1,4 +1,4 @@
-//! blaze's constant evaluator (docs/v2/plan/design/consteval.md): the values the language
+//! blaze's constant evaluator (docs/plan/design/consteval.md): the values the language
 //! requires at compile time (`const` items, `static` initialisers, array lengths and const
 //! generic arguments, enum discriminants, inline `const` blocks) and the `const fn` calls in
 //! them.
@@ -10,7 +10,7 @@
 //! ([`ConstRecord`]), keyed from text before the work ([`RecordKey`]).
 //!
 //! Every entry point is a pure function of its inputs that returns its result or the record
-//! it lacks ([`Outcome::Need`]; docs/v2/plan/design/bottom.md, section 2): the driver gets it
+//! it lacks ([`Outcome::Need`]; docs/plan/design/bottom.md, section 2): the driver gets it
 //! and enters again from the top. [`Settle`] is the sans-IO loop a driver runs for that, which
 //! names a cycle between constants.
 //!

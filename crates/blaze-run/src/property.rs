@@ -1,4 +1,4 @@
-//! A tape-search test's parent side (docs/v2/plan/design/test.md, "End state: property,
+//! A tape-search test's parent side (docs/plan/design/test.md, "End state: property,
 //! differential and end-to-end tests", A, "The case board"; G, piece 3): the machine the test
 //! runner drives over the case boards its children leave. The first child runs the test's checks
 //! from a board (the given tapes, then the seed phase, in the child, with no round trip per

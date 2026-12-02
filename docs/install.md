@@ -29,7 +29,7 @@ again: it builds only what the edit changed, from the records the last run kept.
 - **User namespaces or Landlock.** Pure-Rust proc macros and build scripts are compiled by blaze
   to native host modules with zero-`unsafe` safe-Rust instrumented `std` (`blaze-comptime-sys`);
   code requiring `unsafe` or native tools is confined via an explicit allowlist and Linux
-  namespaces ([build-scripts.md](v2/plan/design/build-scripts.md)), or, where a
+  namespaces ([build-scripts.md](plan/design/build-scripts.md)), or, where a
   user may not make them (Ubuntu 23.10 on), confined with Landlock (Linux 5.13 on), or blaze's
   micro-VM.
   Where neither can be had, as in a container whose seccomp profile refuses both: run the

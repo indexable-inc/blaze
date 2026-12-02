@@ -1,4 +1,4 @@
-//! `#[bstd::test]` on bstd's own files (docs/v2/plan/design/bstd-sim-test.md, "Proof"; D109):
+//! `#[bstd::test]` on bstd's own files (docs/plan/design/bstd-sim-test.md, "Proof"; D109):
 //! a counter kept in two files beneath the folder it is granted, `value` published and then
 //! `commit`, each holding the count. Its start is its recovery and its oracle: the value is the
 //! committed count or one past it, and each file is whole.

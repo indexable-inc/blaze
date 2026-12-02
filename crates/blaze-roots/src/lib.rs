@@ -1,7 +1,7 @@
 //! WHAT A RUN MAY SEE, AND WHAT IT SAW: the one home (rule 30) of the roots a hermetic or
 //! sandboxed run is given and of the list of what it read, for every such run blaze makes: a
 //! compile-time run (a proc macro or build script on blaze's own code, crates/blaze-comptime,
-//! D175), the pinned C compiler run as blaze's hermetic tool (D174, docs/v2/plan/design/c.md
+//! D175), the pinned C compiler run as blaze's hermetic tool (D174, docs/plan/design/c.md
 //! part 1), and sandboxed tests.
 //!
 //! - [`Roots`]: a small set of roots (at most [`MOST_ROOTS`]), each a [`RootKind`]: a

@@ -1,4 +1,4 @@
-//! From checked bodies to a running program (docs/v2/plan/design/run.md, "End state").
+//! From checked bodies to a running program (docs/plan/design/run.md, "End state").
 //!
 //! | module | what |
 //! |---|---|

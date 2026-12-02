@@ -1,4 +1,4 @@
-//! The format's unsafe code, behind a safe API (docs/v2/plan/design/unsafe.md): records viewed
+//! The format's unsafe code, behind a safe API (docs/plan/design/unsafe.md): records viewed
 //! in place in a buffer, and the bytes of records. The safe version would copy every record a
 //! reader touches out of the buffer, which is what "the bytes in memory are the bytes on disk"
 //! exists to avoid: a mapped buffer is read where it sits.

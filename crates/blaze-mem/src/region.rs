@@ -1,5 +1,5 @@
 //! A reserved region: address space taken once, pages committed as the data grows, never
-//! moved (docs/v2/plan/design/memory.md "Virtual memory reserved up front").
+//! moved (docs/plan/design/memory.md "Virtual memory reserved up front").
 //!
 //! Growing commits the next pages in place, so every address and `u32` offset into the region
 //! stays valid for its life and nothing is ever copied to grow. Commits are geometric (a

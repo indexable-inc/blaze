@@ -1,5 +1,5 @@
 //! The auto traits of async futures, by their witnesses. These are the acceptance tests of
-//! docs/v2/plan/design/typeck.md, "Witness records". Each program is tempo's first site of one
+//! docs/plan/design/typeck.md, "Witness records". Each program is tempo's first site of one
 //! group, reduced (blaze-int notes reports/tempo-correct-1120 not-checked-by-cause.txt). Each
 //! answer is rustc's: the program checks, with no finding.
 //!

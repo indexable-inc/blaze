@@ -83,7 +83,7 @@ Rungs after 7c, ordered by this table (7c already takes enums, tuple-variant pat
 9. Then `std` and `println!` (the old "10-println") and the dependency as a unit.
 
 A walking skeleton: `blaze run <dir>` runs a program end to end on the new layer, one rung at a
-time (docs/v2/plan/design/bottom.md section 16). Each rung is a project directory here with its
+time (docs/plan/design/bottom.md section 16). Each rung is a project directory here with its
 source and an `expected` file; a rung is done when
 `bash /Volumes/Projects/blaze-int-1112-notes/ladderrun.sh crates/blaze-cli/tests/ladder run <rung>` prints what `expected`
 says.
@@ -272,7 +272,7 @@ become real `core`'s at rung 8), 12 (instances as records), and unwinding.
   and out, calls of program functions through the launcher's slot words, outside symbols through
   a literal word. Un-parking blaze-stencil was not taken: it is built on blaze-codegen's
   `CompiledFunction` and `InstanceKey`, and blaze-codegen on blaze-api, blaze-query (deleted)
-  and blaze-items (docs/v2/plan/parked.md, and the manifests), so bringing it back starts with
+  and blaze-items (docs/plan/parked.md, and the manifests), so bringing it back starts with
   a repair of crates unrelated to LIR. blaze-emit does not replace the stencil backend: it is the first thing
   that runs, the tier the stencils stand in for once they read LIR (backend-next.md).
 - **(d) Placing and running.** blaze-launch-rt's `Driver`: one slot a function with a body, all
@@ -2187,7 +2187,7 @@ Done by the successor (2026-11-16 03:00; lib.rs "Adjustments", "Drops"):
       args[0] is `Dynamic` must not become an instance; the walk loads the slot (`Shape::slot`) and calls
       through `Callee::Pointer` with the data word.
 - Open: Arc/Rc glue waits for front reading alloc. Next: rung 8 refusals by count (blocked on front's names port).
-- Cost note (step 4) in docs/v2/plan/design/codegen.md, "The baseline's cost": `sum(n)` runs 4.41x its register floor (blaze-emit test `the_cell_baseline_against_registers`); the fix named is linear-scan allocation in the emitter.
+- Cost note (step 4) in docs/plan/design/codegen.md, "The baseline's cost": `sum(n)` runs 4.41x its register floor (blaze-emit test `the_cell_baseline_against_registers`); the fix named is linear-scan allocation in the emitter.
 - Guard for rung 7a's order: `four_locals_drop_in_reverse_order_when_run` (blaze-build, native run, [4,3,2,1]).
 
 The one known cost gap: the emitted thread-local access is at its floor, but the code around it is not.

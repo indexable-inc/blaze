@@ -1,4 +1,4 @@
-# blaze-cfront: the C toolchain helper (D174, docs/v2/plan/design/c.md "The toolchain side").
+# blaze-cfront: the C toolchain helper (D174, docs/plan/design/c.md "The toolchain side").
 # Built by .github/scripts/llvm.py (`"cfront": true`) against the blaze LLVM prefix it just
 # installed, with the clang libraries, headers and CMake exports that build adds
 # (CFRONT_COMPONENTS); installed as <prefix>/bin/blaze-cfront and pinned in pins/cfront.json.

@@ -1,5 +1,5 @@
 //! D169, the one meter: what a stretch of one thread used, not only how long it took
-//! (docs/v2/plan/design/end-state.md, D169).
+//! (docs/plan/design/end-state.md, D169).
 //!
 //! Two kinds of counter, one snapshot:
 //!

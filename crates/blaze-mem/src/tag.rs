@@ -1,4 +1,4 @@
-//! Counters per subsystem (docs/v2/plan/design/memory.md "Budgets and visibility").
+//! Counters per subsystem (docs/plan/design/memory.md "Budgets and visibility").
 //!
 //! Every allocator carries a [`Tag`]. Per tag this keeps the bytes it holds now (`live`), the
 //! most it held (`high_water`) and the bytes it handed out in all (`allocated`, whose rate is

@@ -1187,13 +1187,13 @@ pub struct AdtRow {
     /// which the body check's `args-inline` reads (blaze-typeck rules/args_inline.rs); the head
     /// record keeps it, so an ADT of any crate is known.
     pub args: bool,
-    /// Marked `#[blaze::capability]` (`docs/v2/plan/design/drop-with.md`, section 6): a
-    /// host/runtime capability that cannot be stored as a field (directly or transitively) inside
+    /// Marked `#[blaze::capability]` (`docs/plan/design/drop-with.md`, section 6): a
+        /// host/runtime capability that cannot be stored as a field (directly or transitively) inside
     /// any type defined in a `#![blaze::sans_io]` crate or module. Answered as
     /// [`tc::TypeAttrs::CAPABILITY`].
     pub capability: bool,
-    /// Marked `#[blaze::handle]` (`docs/v2/plan/design/sans-io-machines.md`, section 2): an inert
-    /// generational handle token allowed inside `#![blaze::sans_io]` ADTs and itself checked to
+    /// Marked `#[blaze::handle]` (`docs/plan/design/sans-io-machines.md`, section 2): an inert
+        /// generational handle token allowed inside `#![blaze::sans_io]` ADTs and itself checked to
     /// store no `#[blaze::capability]` fields. Answered as [`tc::TypeAttrs::HANDLE`].
     pub handle: bool,
     /// Defined inside a `#![blaze::sans_io]` crate or module (or marked `#[blaze::sans_io]`):
@@ -1253,7 +1253,7 @@ fn is_blaze_attr(path: &str, name: &str) -> bool {
 }
 
 /// An ADT's linearity marks, read off its tool attributes once when its head is made and kept
-/// in the head record (`docs/v2/plan/design/linear.md` rules 1 and 7,
+/// in the head record (`docs/plan/design/linear.md` rules 1 and 7,
 /// `errors-must-be-handled.md`): what the linearity check (front2 borrow_linear.rs) reads of an
 /// ADT, never its spelling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1463,8 +1463,8 @@ impl FnQualifiers {
     const RENAMED_INTERNAL: u16 = 1 << 3;
     const WRITES_LIFETIMES: u16 = 1 << 6;
     const DEPRECATED_SAFE_2024: u16 = 1 << 7;
-    /// `#[blaze::consumes]` (docs/v2/plan/design/linear.md): the fn ends the linear values it
-    /// takes by value, so its by-value parameters are not linear in its body.
+    /// `#[blaze::consumes]` (docs/plan/design/linear.md): the fn ends the linear values it
+        /// takes by value, so its by-value parameters are not linear in its body.
     const CONSUMES: u16 = 1 << 8;
     /// `#[blaze::item_query]`: checked by `coarse-key-in-item-query` (`blaze-typeck`).
     const ITEM_QUERY: u16 = 1 << 9;
@@ -1601,12 +1601,12 @@ pub struct FnHead<'n> {
     pub cost: tc::CostContract,
     /// Its declared effect row (`#[blaze::pure]`, `#[blaze::expect(..)]`, `noalloc`, `nopanic`,
     /// `nonblocking`), persisted in `K_FN` after `cost`: what the effect check holds the body
-    /// to (docs/v2/plan/design/effect-check.md). A head the front end makes with no text of
-    /// its own (a ctor, a synthesized default) is [`blaze_effects::ItemRow::Unmarked`].
+    /// to (docs/plan/design/effect-check.md). A head the front end makes with no text of
+        /// its own (a ctor, a synthesized default) is [`blaze_effects::ItemRow::Unmarked`].
     pub effects: blaze_effects::ItemRow,
     /// Bitmask of generic type parameter indices (`0..64`, container params `0..parent` then own
-    /// `parent..parent + declared`) marked `#[blaze::linear]` (docs/v2/plan/design/linear.md).
-    pub linear_type_params: u64,
+    /// `parent..parent + declared`) marked `#[blaze::linear]` (docs/plan/design/linear.md).
+        pub linear_type_params: u64,
     /// Bitmask of input parameter indices (`0..64`, including `self` at index 0) marked
     /// `#[blaze::consumes]`.
     pub consumes_params: u64,

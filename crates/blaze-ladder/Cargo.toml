@@ -11,7 +11,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 # The producers this crate's code makes values for (decision D105,
-# docs/v2/plan/design/producer-id.md): front2 checks bodies and the run path builds code, both
+# docs/plan/design/producer-id.md): front2 checks bodies and the run path builds code, both
 # here, so both rows hold the whole crate until it is split.
 [package.metadata.blaze]
 producer = ["body-checker", "code-builder"]
@@ -87,7 +87,7 @@ blaze-flow-lower.workspace = true
 blaze-body.workspace = true
 blaze-body-lower.workspace = true
 # A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
-# and, once the check hook lands, the effect check itself (docs/v2/plan/design/effect-check.md).
+# and, once the check hook lands, the effect check itself (docs/plan/design/effect-check.md).
 blaze-effects.workspace = true
 blaze-emit.workspace = true
 # The code record's form (`bzcode03`) and its declared section (D106): `declare`, `Declares`.

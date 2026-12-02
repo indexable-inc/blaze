@@ -1,4 +1,4 @@
-# The third-party packages the `blaze` binary reaches (docs/v2/plan/design/end-state.md, D180).
+# The third-party packages the `blaze` binary reaches (docs/plan/design/end-state.md, D180).
 # Target 0. `(reached)`: packages with a source (registry or git) reached from blaze-cli's
 # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev
 # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours

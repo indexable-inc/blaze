@@ -1,5 +1,5 @@
 //! The simulated host behind the capabilities blaze-core has no effect for yet
-//! (docs/v2/plan/design/std.md, "The rest of the set"): [`SimHost`], one value a simulated
+//! (docs/plan/design/std.md, "The rest of the set"): [`SimHost`], one value a simulated
 //! world owns ([`Io::script`]), which a test scripts (the keys a terminal will send, a
 //! camera's frame) and reads back (what was written, opened, signalled). Each such capability
 //! is a type with its narrowing and its operations; its provider is this simulation alone,

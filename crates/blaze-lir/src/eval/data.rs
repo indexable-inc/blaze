@@ -1,5 +1,5 @@
 //! The program's data and functions in the reference evaluator: `data_addr`, `tls_addr`,
-//! `func_addr` and `call_indirect` (docs/v2/plan/design/lir.md, "Operations": "`func_addr`,
+//! `func_addr` and `call_indirect` (docs/plan/design/lir.md, "Operations": "`func_addr`,
 //! `data_addr` and `tls_addr` of a reference"; "`call`, `call_indirect`"; "The tables": "the
 //! function's data and its relocations").
 //!

@@ -1,5 +1,5 @@
 //! D106 piece Y: the program FILLED ONE BODY AT A TIME, the end state of `blaze run`'s front
-//! end (decision D106, docs/v2/plan/decisions.json; design and its legs in
+//! end (decision D106, docs/plan/decisions.json; design and its legs in
 //! blaze-int-1112-notes/port27/d106-run-on-records.md, "## Piece Y").
 //!
 //! [`super::Front2Program`] is made by a census: every fn `main` reaches is lowered, checked and

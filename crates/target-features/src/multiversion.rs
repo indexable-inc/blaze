@@ -1,4 +1,4 @@
-//! `#[blaze::multiversion]`'s levels (docs/v2/plan/design/simd.md, "`#[blaze::multiversion]`"):
+//! `#[blaze::multiversion]`'s levels (docs/plan/design/simd.md, "`#[blaze::multiversion]`"):
 //! which clones a function gets, with which target features, and which one runs on a CPU.
 //!
 //! A level is written as a CPU of the target's table ([`crate::cpus`]: `x86-64-v3`) or as rustc's

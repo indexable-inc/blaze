@@ -38,7 +38,7 @@ the standard library is part of a compiler.
   `1.101.0-nightly (16d1ffac1 2026-10-26)`.
 - **Where:** v2 downloads none of these bytes. It reads the toolchain as records from the
   per-user shelf `~/.blaze/toolchain/` (`crates/blaze-cli/src/toolchain.rs`), cut from the
-  tree by `scripts/src/bin/toolchain_cut.rs` ([v2/plan/design/toolchain.md](v2/plan/design/toolchain.md)).
+  tree by `scripts/src/bin/toolchain_cut.rs` ([v2/plan/design/toolchain.md](plan/design/toolchain.md)).
   `~` is the user's home as `blaze_core::home::user` finds it. rustup's directory is never read.
 - **The standard library's source** is not the toolchain's `rust-src`, which blaze neither
   downloads nor reads: it is blaze's own `library/` ([below](#the-standard-library-library)).
@@ -67,7 +67,7 @@ what assembles `asm!`, `naked_asm!` and `global_asm!` in process, never the mach
 `cc`. What else
 blaze still takes from the machine's C toolchain (the C driver the linker asks for crt files,
 the macOS SDK, MSVC's libraries, build scripts' `CC`) and the plan to replace it with one C
-toolchain built from this LLVM: [c.md](v2/plan/design/c.md).
+toolchain built from this LLVM: [c.md](plan/design/c.md).
 
 ## Moving the pin
 
@@ -101,7 +101,7 @@ it `/rustc/<commit>/library/...` as rustc does, wherever it is on disk.
 
 Where blaze reads it (`crates/blaze-toolchain`): as source packs on the toolchain shelf, listed
 by one manifest record whose digest, `crates/blaze-toolchain/PINNED`, is compiled into blaze
-([v2/plan/design/toolchain.md](v2/plan/design/toolchain.md)). `library/DIGEST`
+([v2/plan/design/toolchain.md](plan/design/toolchain.md)). `library/DIGEST`
 (`harness/library.py digest` writes it) names the release's `library-<digest>.tar.xz`.
 
 - `library/UPSTREAM` says which: the commit, the nightly and the sha256 of its `rust-src`,

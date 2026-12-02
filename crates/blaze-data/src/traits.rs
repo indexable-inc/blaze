@@ -1,6 +1,6 @@
 //! [`ToValue`] and [`FromValue`], written by hand for the standard shapes.
 //!
-//! A struct implements them as reflection will (docs/v2/plan/design/std.md, `bstd::data`), and
+//! A struct implements them as reflection will (docs/plan/design/std.md, `bstd::data`), and
 //! as [`fields!`](crate::fields) writes them for a plain struct. Reading is strict by default:
 //! [`Cursor::fields`] refuses every key the closure did not take, after it returns, so a reader
 //! cannot leave the check out; [`Cursor::fields_allowing_extra`] is the opt-out, visible at the

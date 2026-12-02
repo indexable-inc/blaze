@@ -1,6 +1,6 @@
 [package]
 name = "blaze-drive"
-description = "The drive's names, keys, records, answer pages and task types on the new item layer (docs/v2/plan/design/drive.md), sans-IO, which the engine builds on: tasks keyed from text, read lists of whole and cell reads, the answer pages' forward and reverse index, verified reads by path, and the Fetch and UnitGraph tasks"
+description = "The drive's names, keys, records, answer pages and task types on the new item layer (docs/plan/design/drive.md), sans-IO, which the engine builds on: tasks keyed from text, read lists of whole and cell reads, the answer pages' forward and reverse index, verified reads by path, and the Fetch and UnitGraph tasks"
 publish = false
 
 version.workspace = true

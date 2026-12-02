@@ -1,6 +1,6 @@
 [package]
 name = "blaze-cli"
-description = "The `blaze` binary on the new item layer (docs/v2/plan/design/drive.md, \"The system side\"): `check`, `run` and `test` as one blaze-drive request each, its effects performed through bstd (the sweep, the store, the tasks, printing, the profile)"
+description = "The `blaze` binary on the new item layer (docs/plan/design/drive.md, \"The system side\"): `check`, `run` and `test` as one blaze-drive request each, its effects performed through bstd (the sweep, the store, the tasks, printing, the profile)"
 publish = false
 
 version.workspace = true
@@ -28,7 +28,7 @@ required-features = ["sandbox"]
 # The request machine, its records and keys, the line table and the profile.
 blaze-drive.workspace = true
 blaze-paths.workspace = true
-# The execution engine (docs/v2/plan/design/end-state.md D157, D131): `blaze engine-check` drives a request through it
+# The execution engine (docs/plan/design/end-state.md D157, D131): `blaze engine-check` drives a request through it
 # (engine_check.rs, engine_pool.rs, engine_tasks.rs) beside the old machine until the switch.
 blaze-engine.workspace = true
 # The answer's stored form read in place (engine_answer_rows.rs), beside the page form until

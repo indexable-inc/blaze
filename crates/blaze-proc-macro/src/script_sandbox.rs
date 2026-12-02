@@ -1,5 +1,5 @@
 //! A build script's view of the world: WASI preview 1 answered as Cargo's environment, with no
-//! ambient authority (docs/v2/plan/design/build-scripts.md).
+//! ambient authority (docs/plan/design/build-scripts.md).
 //!
 //! - The package's tree is served read-only at what the crate sees (decision D96,
 //!   [`ScriptRoot`]): a dependency's package at `/package`, a member's workspace at

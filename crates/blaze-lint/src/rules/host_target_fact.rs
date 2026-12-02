@@ -1,4 +1,4 @@
-//! `blaze::host_target_fact` (docs/v2/plan/design/identity-not-spelling.md, "Host facts"): a
+//! `blaze::host_target_fact` (docs/plan/design/identity-not-spelling.md, "Host facts"): a
 //! fact of the PROGRAM decided by the machine blaze was built for. `cfg!(target_os = "macos")`
 //! in a code generator picks the tail-call rule of the host, not of the target being built;
 //! `#[cfg(target_pointer_width = "64")] const PTR_BYTES: u64 = 8` gives every program the

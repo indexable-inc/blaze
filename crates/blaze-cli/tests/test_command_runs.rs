@@ -1,5 +1,5 @@
 //! `blaze test` RUNS tests (crates/blaze-cli/src/test_drive.rs over test_loop.rs and
-//! test_run.rs; docs/v2/plan/design/test.md "End state", "One process per test"): a one-crate
+//! test_run.rs; docs/plan/design/test.md "End state", "One process per test"): a one-crate
 //! package, each `#[test]` fn entered in a process of its own under the lazy parent `blaze run`
 //! uses, its output captured, its verdict read from how the process ended.
 //!

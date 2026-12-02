@@ -6,7 +6,7 @@ import BlazeModel.generics.instances_agree
 
 /-!
 The first proofs over instances of generic functions, methods and impls
-(crates/hir-ty-lean/src/tests.rs, `GENERICS`; docs/v2/plan/design/proofs-for-sans-io.md,
+(crates/hir-ty-lean/src/tests.rs, `GENERICS`; docs/plan/design/proofs-for-sans-io.md,
 section 3, "Generics are translated by instance"). Each instance is its own function, the
 generic body with its type arguments substituted: `largest` at `u32` is at least both its
 arguments, swapping a `Pair<u32>` twice gives it back, and `pick` at `u32` and `u64`, `larger`

@@ -1,6 +1,6 @@
 //! changed: the packages a change touches and the packages that depend on them, in the order to
 //! check them. The port of `harness/v2/changed.py`, deleted once both were run on the same tree
-//! and agreed (docs/v2/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what its
+//! and agreed (docs/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what its
 //! usage error prints.
 //!
 //!     blaze run -q -p scripts --bin changed -- '{"base": "origin/main"}'

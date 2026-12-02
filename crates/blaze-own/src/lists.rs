@@ -1,7 +1,7 @@
 //! Rows of items in two arrays: every item end to end in one, and where each row ends in the
 //! other. In place of `Vec<Vec<T>>` (an allocation, a pointer, a length and a capacity per row,
 //! the rows scattered over the heap) and of `HashMap<K, Vec<V>>` keyed by a dense index (the
-//! multimap form, [`Lists::from_pairs_in`]); docs/v2/plan/design/std.md, "What std makes easy to
+//! multimap form, [`Lists::from_pairs_in`]); docs/plan/design/std.md, "What std makes easy to
 //! get slow".
 //!
 //! A row is pushed whole ([`Lists::push_row`]) or opened and filled ([`Lists::open_row`]); rows

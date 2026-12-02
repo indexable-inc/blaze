@@ -3,7 +3,7 @@
 //! named here as in the rest of `rt`: to open the descriptor, to read it with a deadline, and to
 //! hand a path to the driver.
 //!
-//! **File descriptor 3** (docs/v2/plan/design/run.md, "What a program is given"), read only when
+//! **File descriptor 3** (docs/plan/design/run.md, "What a program is given"), read only when
 //! [`SPEC_MARK`] says the parent put the spec there; without it the start is ordinary, and only
 //! what fills itself (and `Io`) is filled. Marked, it must hold `bstd spec\n` and a spec, or
 //! `bstd manifest\n`, written by the parent and closed: anything else, or nothing within

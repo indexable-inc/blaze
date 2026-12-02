@@ -1,4 +1,4 @@
-//! Typed names (docs/v2/plan/design/std.md, "Names are typed, and authority is stored"): what a
+//! Typed names (docs/plan/design/std.md, "Names are typed, and authority is stored"): what a
 //! capability's methods take in place of a string. Each is checked as it is made by one rule
 //! ([`refused`]): 1 to [`NAME_MOST`] bytes, no control byte, no space at either end. A field's
 //! type then says which capability the name is for.

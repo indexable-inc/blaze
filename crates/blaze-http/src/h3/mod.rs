@@ -1,7 +1,7 @@
 //! HTTP/3 and WebTransport, sans-IO: [`Endpoint`], a synchronous state machine over
 //! quinn-proto's QUIC core, and its driver on blaze-core's effects ([`driver`]: datagram
 //! batches and a timer, on io_uring, kqueue or the simulation). The design is
-//! docs/v2/plan/design/http3-sans-io.md.
+//! docs/plan/design/http3-sans-io.md.
 //!
 //! # The core
 //!

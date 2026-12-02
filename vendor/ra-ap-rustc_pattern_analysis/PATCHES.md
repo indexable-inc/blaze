@@ -5,7 +5,7 @@ Left out: `Cargo.lock`, `.cargo_vcs_info.json`.
 
 This directory is the published `.crate` at the base (rust-analyzer's automatic publish of
 rust-lang/rust's `compiler/rustc_pattern_analysis`), without the entries left out, with the
-series below applied in order (docs/v2/plan/observe/no-tracing.md, section 6.2).
+series below applied in order (docs/plan/observe/no-tracing.md, section 6.2).
 `tools/vendor/sync.py` re-fetches the base (checked against the crates.io index and
 `Cargo.lock`), replays the series and stops at the first patch that no longer applies, naming it
 and each failing hunk; run it on every bump. Each `### NNNN-name` heading is
@@ -31,7 +31,7 @@ What: every `tracing` use is deleted: the `debug!` statements and the three debu
 `init_tracing` (a `tracing-tree` layer). The manifest drops `tracing` and the dev-dependencies
 `tracing-subscriber` and `tracing-tree`.
 
-Why: blaze drops `tracing` (docs/v2/plan/observe/no-tracing.md); pattern analysis is
+Why: blaze drops `tracing` (docs/plan/observe/no-tracing.md); pattern analysis is
 third-party code whose logs blaze does not record, so the sites go rather than become `trace`
 sites (those are for hir-ty and the solver, section 5.1).
 

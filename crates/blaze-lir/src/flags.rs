@@ -11,7 +11,7 @@
 //! - a **hint** may be dropped (`cold`, `expect_true`, `unpredictable`, `nontemporal`).
 //!
 //! The bits are those rustc's LLVM backend sets for the pinned nightly, and no more
-//! (docs/v2/plan/design/lir.md, "Rust's facts, and where each goes").
+//! (docs/plan/design/lir.md, "Rust's facts, and where each goes").
 //!
 //! [`Op::info`]: crate::Op::info
 

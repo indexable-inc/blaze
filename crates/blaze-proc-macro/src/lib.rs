@@ -1,5 +1,5 @@
 //! Direct in-process native ARM64/host proc macros and confined native/micro-VM build scripts
-//! (docs/v2/plan/design/bottom.md, section 7). `blaze-expand` hands a call over
+//! (docs/plan/design/bottom.md, section 7). `blaze-expand` hands a call over
 //! ([`blaze_expand::ProcCall`]); this crate runs the compiled native shared library directly
 //! in-process via `dlopen` + `dlsym` over [`host::BlazePmHostCallbacks`] and returns tokens with
 //! their origins, the outside reads the run made, and the macro's diagnostics

@@ -1,4 +1,4 @@
-//! Differential tests (docs/v2/plan/design/test.md, "B. Differential tests", (i)): two or more
+//! Differential tests (docs/plan/design/test.md, "B. Differential tests", (i)): two or more
 //! implementations of one thing run on the same input, drawn from one tape, and their answers
 //! compared. It is the library form of rule 78 ("a choice between strategies is a type parameter
 //! at one seam, each instantiation tested equal") and of the hand-written oracles that compared an

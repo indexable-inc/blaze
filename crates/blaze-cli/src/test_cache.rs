@@ -1,4 +1,4 @@
-//! Incremental selective testing cache for `blaze test` (docs/v2/plan/design/test.md, "End state").
+//! Incremental selective testing cache for `blaze test` (docs/plan/design/test.md, "End state").
 //!
 //! Persists per-suite test heads (`BZTH`, `TestIndex`), postings (`BZPS`, `TestPostings`),
 //! read-addressed result records (`BZTR`, `TestRun`), and the entered-function identity map

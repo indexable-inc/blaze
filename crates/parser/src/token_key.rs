@@ -1,4 +1,4 @@
-//! An item's keys from its tokens, not its bytes (docs/v2/plan/design/token-keys.md, plan row
+//! An item's keys from its tokens, not its bytes (docs/plan/design/token-keys.md, plan row
 //! X4): re-formatting an item, or adding, removing or editing a plain comment in it, moves no
 //! [`token_digest`]; what reads spacing (`stringify!`, `assert!`'s message, a proc macro
 //! printing tokens) reads [`adjacency_digest`] as well, and what reads lines and columns

@@ -1,4 +1,4 @@
-//! The effect summary and the checks on it (docs/v2/plan/design/effect-check.md).
+//! The effect summary and the checks on it (docs/plan/design/effect-check.md).
 //!
 //! One summary per body instance says which of the five effect words
 //! ([`EffectSet`]: `panic`, `alloc`, `block`, `diverge`, `state`) the body can have through

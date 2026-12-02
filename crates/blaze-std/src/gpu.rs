@@ -1,4 +1,4 @@
-//! `Gpu`, the capability to use a graphics device (docs/v2/plan/design/std.md, "Gpu, video and
+//! `Gpu`, the capability to use a graphics device (docs/plan/design/std.md, "Gpu, video and
 //! images"):
 //!
 //! - **Capability authority**: a hardware device comes only from [`Io::gpu`](crate::io::Io::gpu)

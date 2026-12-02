@@ -1,5 +1,5 @@
 //! Explicit typestate sans-IO machine for authenticated, content-addressed remote cache pull and
-//! push (`docs/v2/plan/design/sans-io-machines.md`).
+//! push (`docs/plan/design/sans-io-machines.md`).
 //!
 //! Pull sequence:
 //! `HeadCheck` -> (`Absent` => `Turn::Done(Miss)`) | (`Found` => `DownloadBundle` ->

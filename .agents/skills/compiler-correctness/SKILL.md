@@ -62,8 +62,6 @@ iteration and testing run in seconds: they express Blaze annotations as tool att
 crates (`edition = "blaze-2026.11"`), apps, demos, and language extension tests use Blaze's full
 syntax directly and are built and tested by `blaze`.
 
-See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
-
 ## sandbox-everything (rule 9)
 
 Unified Compiler-Level Capability & Safety Model across ALL Blaze execution (`build.rs`, proc
@@ -79,11 +77,11 @@ or `[workspace.metadata.blaze.unsafe]`), AND still confined at the kernel bounda
 Linux Landlock + seccomp / micro-VM) with deterministic prefix maps and read tracing. Fail loudly if
 no sandbox can be made; **never** silently fall back to unconfined execution (`no-fallback`). There
 is no way out for external tools or libraries: a library or tool from outside the package is a
-pinned native input (`[workspace.metadata.blaze.native.<name>]`,
-docs/v2/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered
-from the pinned tool's facts or refused by name.
+pinned native input (`[workspace.metadata.blaze.native.<name>]`, docs/plan/design/native-inputs.md)
+mounted read-only at `/native/<name>`, and a spawn is answered from the pinned tool's facts or
+refused by name.
 
-See [docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
+See [docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 
 ## proc-macros-on-wasm (rule 10)
 
@@ -100,7 +98,7 @@ OS confinement / micro-VM with deterministic prefix maps and read tracing (faili
 error naming the crate if unavailable). Native code comes solely from blaze's own back end. The
 constant evaluator stays for const eval and as the reference a macro's output is tested against.
 
-See [docs/v2/plan/design/proc-macros.md](../../../docs/v2/plan/design/proc-macros.md).
+See [docs/plan/design/proc-macros.md](../../../docs/plan/design/proc-macros.md).
 
 ## keys-cover-every-input (rule 21)
 
@@ -132,9 +130,9 @@ Language semantics (MIR building and passes, borrow checking, const eval, layout
 hashes) go in the front end's crates in `crates/` (`blaze-scope`, `blaze-solve`, `blaze-ty`,
 `blaze-typeck`, `blaze-body`, `blaze-body-lower`, `blaze-flow`, `blaze-borrow`, `blaze-consteval`),
 in a crate of their own where possible. They ask for items only through `blaze-surface`'s traits
-`Items` and `Source` (docs/v2/plan/design/bottom.md), every answer a record keyed from text before
-the work (`outputs-are-records`). Codegen, the store, the driver, cargo integration and the runtime
-stay outside the front end.
+`Items` and `Source` (docs/plan/design/bottom.md), every answer a record keyed from text before the
+work (`outputs-are-records`). Codegen, the store, the driver, cargo integration and the runtime stay
+outside the front end.
 
 See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#where-new-code-goes).
 
@@ -147,10 +145,10 @@ way, the language is missing a primitive: add the smallest general one that make
 possible (nightly's API where one exists, otherwise an opt-in blaze extension), and keep the set of
 primitives small. The compiler proves and exposes facts (purity, code identity, layout, reflection);
 policy (caching, storage, hash formats, how code is executed) lives in libraries anyone can read or
-replace. Example, a design and not yet code (docs/v2/plan/design/comptime.md; the first
-`blaze-cache` crates were deleted on 2026-10-30, docs/fn-cache.md): a `Canonical` trait is library
-code over `type_info`, and `#[blaze::cache]` lowers to a call on a library `Executor`; the compiler
-generates neither the hashing nor the caching.
+replace. Example, a design and not yet code (docs/plan/design/comptime.md; the first `blaze-cache`
+crates were deleted on 2026-10-30, docs/fn-cache.md): a `Canonical` trait is library code over
+`type_info`, and `#[blaze::cache]` lowers to a call on a library `Executor`; the compiler generates
+neither the hashing nor the caching.
 
 See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#where-new-code-goes).
 
@@ -187,7 +185,7 @@ lands. Never leave the weaker design standing with a note that the tree lacked s
 piece is large, say so (`flag-jank-or-monumentous-in-all-caps`) and start it; do not quietly scope
 it out.
 
-See [docs/v2/plan/design/edition.md](../../../docs/v2/plan/design/edition.md).
+See [docs/plan/design/edition.md](../../../docs/plan/design/edition.md).
 
 ## reflection-first (rule 56)
 
@@ -206,7 +204,7 @@ pattern cleanly (a missing `type_info` query, enum/variant/tuple/field-attribute
 const-generic bound, or body inspection), extending reflection IS the primary work
 (`own-the-language`) — never leave hand-rolled jank standing in its place.
 
-See [docs/v2/plan/design/comptime.md](../../../docs/v2/plan/design/comptime.md).
+See [docs/plan/design/comptime.md](../../../docs/plan/design/comptime.md).
 
 ## granular-caching (rule 65)
 
@@ -232,7 +230,7 @@ edited ones) is a duplicate to merge into the fine one. An existing crate-keyed 
 fix when met. Test it by counts: edit one item of N in a crate and N-1 entries hit with none of the
 saved work run, with a control keyed by the crate that misses all N.
 
-See [docs/v2/plan/design/end-state.md#d159-one-body-one-store-one-answer-form-code-made-ahead](../../../docs/v2/plan/design/end-state.md#d159-one-body-one-store-one-answer-form-code-made-ahead).
+See [docs/plan/design/end-state.md#d159-one-body-one-store-one-answer-form-code-made-ahead](../../../docs/plan/design/end-state.md#d159-one-body-one-store-one-answer-form-code-made-ahead).
 
 ## item-relative-positions (rule 71)
 
@@ -280,7 +278,7 @@ changed", find the key, stamp or proof that says whether it did and skip on that
 recomputes per kind per request in the profile; a second of one thing in one snapshot is an
 invariant the simulation's oracle checks.
 
-See [docs/v2/plan/design/bottom.md](../../../docs/v2/plan/design/bottom.md).
+See [docs/plan/design/bottom.md](../../../docs/plan/design/bottom.md).
 
 ## findings-are-records (rule 81)
 
@@ -295,8 +293,7 @@ command and are never started by a file change (`act-on-snapshots`). Every reply
 pending. A project that is plain Rust adopts blaze's checks one step at a time (`step = "rust" |
 "suggest" | "edition" | "strict"` in `[workspace.metadata.blaze.lints]`), and `blaze::suggest` says
 where a blaze feature or a tighter type would pay. The lints are rebuilt this way on the new item
-layer, a short list first (docs/v2/plan/design/bottom.md, "Diagnostics and lints"; end-state.md,
-D164).
+layer, a short list first (docs/plan/design/bottom.md, "Diagnostics and lints"; end-state.md, D164).
 
 ## alarm-on-any-compile-failure (rule 90)
 

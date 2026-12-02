@@ -1,4 +1,4 @@
-//! The program's entry (docs/v2/plan/design/std.md, "The blaze edition: opting in"): what
+//! The program's entry (docs/plan/design/std.md, "The blaze edition: opting in"): what
 //! stands between the process's start and a `main` that takes its world as parameters.
 //!
 //! A crate of the blaze edition writes `fn main(cx: &Cx, out: Out) -> Result<(), E>`: after the
@@ -307,7 +307,7 @@ pub fn launch_in<R: Outcome>(
 }
 
 /// `#[bstd::main]`: a `main` that says what it takes in its signature, one spelling for rustc
-/// and for blaze (docs/v2/plan/design/run.md, "What a program is given"). After `cx: &Cx`,
+/// and for blaze (docs/plan/design/run.md, "What a program is given"). After `cx: &Cx`,
 /// each parameter is a grant: its type the kind ([`crate::grant::Grant`]) and its name the
 /// grant's name:
 ///

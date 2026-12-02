@@ -1,5 +1,5 @@
 //! Sorting, searching and comparing, the algorithm chosen by the element type
-//! (docs/v2/plan/design/std.md, "The fast path is chosen by the type").
+//! (docs/plan/design/std.md, "The fast path is chosen by the type").
 //!
 //! The one rule: a fast path is taken only where no code can tell it from the general one,
 //! the same result for every input. "Plain old data" is not that condition for a sort: a

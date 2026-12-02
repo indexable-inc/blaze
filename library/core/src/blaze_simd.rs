@@ -1,6 +1,6 @@
 //! blaze's additions to `core::simd`, re-exported there: blaze's extension, not the Rust
 //! project's (`library/UPSTREAM` lists this module among blaze's changes to the standard
-//! library; docs/v2/plan/design/simd.md).
+//! library; docs/plan/design/simd.md).
 //!
 //! Every item is unstable under `blaze_simd`, which `#![blaze::simd]` on a crate root turns on
 //! with `portable_simd`. Nothing here changes what any other item of `core` does, and the vector

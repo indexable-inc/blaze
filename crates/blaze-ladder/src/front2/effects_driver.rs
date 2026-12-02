@@ -1,4 +1,4 @@
-//! Front-end driver for `blaze-effects` (`docs/v2/plan/design/effect-check.md`).
+//! Front-end driver for `blaze-effects` (`docs/plan/design/effect-check.md`).
 //!
 //! Bridges [`blaze_typeck`] (`BodyView`, `Checked`, `PTys`, `PNode`) and [`super::heads::FnHead`]
 //! effect summaries to [`blaze_effects`]:

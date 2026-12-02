@@ -1,4 +1,4 @@
-//! The one lowering (docs/v2/plan/design/backend-next.md, "One lowering", D119): a checked body
+//! The one lowering (docs/plan/design/backend-next.md, "One lowering", D119): a checked body
 //! (`BodyView` and its `Checked` record) to a [`blaze_body::Body`].
 //!
 //! - Generic: every type is the checker's [`PTy`], never substituted.

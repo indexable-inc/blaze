@@ -1,11 +1,11 @@
-//! LIR, blaze's low-level IR (docs/v2/plan/design/lir.md): one monomorphized function after
+//! LIR, blaze's low-level IR (docs/plan/design/lir.md): one monomorphized function after
 //! layout, the calling convention, drop elaboration and the UB checks, before instruction
 //! selection. It is the one input of code generation: the baseline/Sota emitters, copy-and-patch
 //! stencils and LLVM each read it, and none of them needs the front end.
 //!
 //! # Encoding
 //!
-//! A function ([`Func`]) is columns, Zig's tag plus one word ([docs/v2/plan/design/bottom.md] section 13):
+//! A function ([`Func`]) is columns, Zig's tag plus one word ([docs/plan/design/bottom.md] section 13):
 //! per instruction an [`Op`] (`ops`, a byte), its [`Flags`] (`flags`, a byte), its result
 //! type ([`Ty`], `tys`, two bytes) and one word (`data`): an operand, an immediate, or where
 //! its operands start in `extra`. Cold per-instruction columns sit apart: the memory-attribute
@@ -74,7 +74,7 @@ pub mod cfg;
 /// glue and the state's layout.
 pub mod coroutine;
 /// The zero-`Pin` sans-IO Machine ABI lowering and verification pass for one-shot lexical `.do`
-/// coroutines (docs/v2/plan/design/sans-io-machines.md).
+/// coroutines (docs/plan/design/sans-io-machines.md).
 pub mod coroutine_machine;
 /// The reference evaluator backends are tested against: in this crate's tests, and for a
 /// backend's tests through the `eval` feature. Never in a build.

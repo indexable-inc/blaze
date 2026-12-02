@@ -20,7 +20,7 @@ use crate::solve::{
 };
 
 /// blaze: which marker of `#[blaze::arbitrary_ints]` a goal is of
-/// (`docs/v2/plan/lanes/frontend/arbitrary-ints.md`). Each is a lang-item trait of
+/// (`docs/plan/lanes/frontend/arbitrary-ints.md`). Each is a lang-item trait of
 /// `core::num::arbitrary` that no impl may implement; [`int_marker_holds`] answers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::solve) enum IntMarker {

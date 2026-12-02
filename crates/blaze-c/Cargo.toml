@@ -1,6 +1,6 @@
 [package]
 name = "blaze-c"
-description = "C in blaze, step 1 of docs/v2/plan/design/c.md (D174): the declaration model of a C header in columns, its record (equal bytes from two front ends that agree), the import's key and read list, the `CFrontEnd` seam driven as a machine that asks for file texts by effect, the rendering to Rust items, the grammar of `blaze::c::import!`, and the differential compare of two records; sans-IO, `no_std`, no `alloc`, no toolchain"
+description = "C in blaze, step 1 of docs/plan/design/c.md (D174): the declaration model of a C header in columns, its record (equal bytes from two front ends that agree), the import's key and read list, the `CFrontEnd` seam driven as a machine that asks for file texts by effect, the rendering to Rust items, the grammar of `blaze::c::import!`, and the differential compare of two records; sans-IO, `no_std`, no `alloc`, no toolchain"
 publish = false
 
 version.workspace = true

@@ -35,7 +35,7 @@ const ARBITRARY_INT: u8 = 0x80;
 /// The definition `name` is as a builtin type in a crate whose root says
 /// `#![blaze::arbitrary_ints]` or not (`arbitrary_ints`): a named builtin, or with the
 /// attribute an integer of any width, `u1`..`u127` and `i1`..`i127` but the named widths
-/// (docs/v2/plan/design/arbitrary-ints.md). A crate without it may name its own `u24`.
+/// (docs/plan/design/arbitrary-ints.md). A crate without it may name its own `u24`.
 pub fn builtin_type_in(name: &str, arbitrary_ints: bool) -> Option<Def> {
     if let Some(def) = builtin_type(name) {
         return Some(def);

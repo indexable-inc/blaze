@@ -11,7 +11,7 @@
 use super::Level;
 
 /// Whether compile-time reflection can replace a derive or an attribute proc macro: phase 2 of
-/// docs/v2/plan/design/comptime.md (`for const f in fields_of::<T>()`, `value.[f]`,
+/// docs/plan/design/comptime.md (`for const f in fields_of::<T>()`, `value.[f]`,
 /// `for<F: Field<T>>` bounds, `fn_info`, a blanket impl over reflected structs) built and its
 /// tests passing under `blaze test`. Today phase 1 (`core::mem::type_info` in blaze's const
 /// evaluator) is in the tree and phase 2 is behind the opt-in `#![feature(blaze_comptime)]`,
@@ -21,19 +21,19 @@ use super::Level;
 pub const REFLECTION_REPLACES_MACROS: bool = false;
 
 /// Whether a build script can take capabilities in place of std's ambient IO: blaze's
-/// capability standard library (docs/v2/plan/design/std.md: `Fs`, `Env`, `Process`, `Net`,
+/// capability standard library (docs/plan/design/std.md: `Fs`, `Env`, `Process`, `Net`,
 /// `Clock`) in the tree, with an entry point a build script is handed them through. Today
 /// neither is. Turning this to `true` makes `blaze::build_script_ambient` warn by default and
 /// its help name the capability as something to take now.
 pub const CAPABILITIES_FOR_BUILD_SCRIPTS: bool = false;
 
 /// Whether blaze's capability standard library (bstd, `crates/blaze-std`,
-/// docs/v2/plan/design/std.md) is in the tree, compiles on a stage-1 blaze and has an API the
+/// docs/plan/design/std.md) is in the tree, compiles on a stage-1 blaze and has an API the
 /// workspace can port to: steps S1 and S2 of that plan. Today `crates/blaze-std` is in the tree
 /// and builds, and its tests run, under a blaze built from this tree (`blaze build -p blaze-std`,
 /// `blaze test -p blaze-std`; arm64 Linux, 2026-11-12), but it is not an API the workspace can
 /// port to: cargo still builds blaze's crates, and rustc refuses bstd's blaze-only syntax
-/// (decision D25 of docs/v2/plan/decisions.json). Turning this to `true` makes `blaze::std_use` warn in every crate of a
+/// (decision D25 of docs/plan/decisions.json). Turning this to `true` makes `blaze::std_use` warn in every crate of a
 /// workspace whose `lints-when-ready` table has `std_use = "warn"`, and its findings name what to
 /// write as something to do now. The lint's own default stays `allow`: another workspace's
 /// crates ask for it with `#![blaze::capabilities]`. blaze's own workspace does not wait: its
@@ -42,7 +42,7 @@ pub const CAPABILITIES_FOR_BUILD_SCRIPTS: bool = false;
 pub const BSTD_IN_TREE: bool = false;
 
 /// Whether a package of the latest blaze edition builds wherever this blaze runs: bstd ships
-/// with blaze and is given to every crate of the edition (docs/v2/plan/design/std.md, row
+/// with blaze and is given to every crate of the edition (docs/plan/design/std.md, row
 /// S5d), so `edition = "blaze-2026.11"` is all a package writes. Today a package of the
 /// edition names bstd as a dependency by path, which only a checkout of blaze has. Turning
 /// this to `true` makes `blaze::not_latest_edition` warn by default, and is turned with

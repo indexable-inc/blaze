@@ -1,4 +1,4 @@
-// Lesson: compile-time reflection, blaze's gate `blaze_comptime` (docs/v2/plan/design/comptime.md; API in
+// Lesson: compile-time reflection, blaze's gate `blaze_comptime` (docs/plan/design/comptime.md; API in
 // library/core/src/reflect.rs). Every example is adapted from a passing test:
 //   hash_fields          crates/hir-ty-mir/src/tests/mir/comptime_parity.rs  a_for_const_hash_feeds_the_hasher_what_derive_hash_does
 //   reflected (Debug)    crates/hir-ty-mir/src/tests/mir/comptime.rs         a_for_const_debug_prints_what_the_hand_written_one_does
@@ -105,7 +105,7 @@ site {
       Step status("Where it stands") {
         P now("Experimental: written and tested inside blaze. A crate without `#![feature(blaze_comptime)]` is unchanged, and the new forms are refused there, naming the feature.")
         Dim later("Not built yet: `fn_info`, field filters, moving out of `x.[f]`, building enum variants, and types made by const code (`type_of!`).")
-        Dim design("Design: [comptime.md](https://github.com/indexable-inc/blaze/blob/main/docs/v2/plan/design/comptime.md).")
+        Dim design("Design: [comptime.md](https://github.com/indexable-inc/blaze/blob/main/docs/plan/design/comptime.md).")
       }
     }
   }

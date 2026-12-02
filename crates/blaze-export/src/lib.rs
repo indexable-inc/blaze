@@ -1,4 +1,4 @@
-//! `blaze export` (docs/v2/plan/design/bottom.md, section 11, "Commands"; run.md, "Export
+//! `blaze export` (docs/plan/design/bottom.md, section 11, "Commands"; run.md, "Export
 //! (writer, 2026-11-16)"): one native executable from the code records of everything a program
 //! reaches, which runs with no blaze on the machine. Written once, whole; not incremental; keeps
 //! nothing; nothing patches a file in place.

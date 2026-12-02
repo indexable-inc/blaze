@@ -1,4 +1,4 @@
-# The Python files left (docs/v2/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
+# The Python files left (docs/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
 # check` fails for a .py file that is not here; `... --bin docs -- write` takes out the lines whose
 # file is gone and never adds one. A new script is written in Rust.
 .github/scripts/land.py

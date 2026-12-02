@@ -34,7 +34,7 @@ an advisory's affected functions is not checked, only listed.
 
 ## `blaze.lock`
 
-The pins go in the one file that holds every pin that is not a crate (docs/v2/plan/design/lock-policy.md). Two tables are added:
+The pins go in the one file that holds every pin that is not a crate (docs/plan/design/lock-policy.md). Two tables are added:
 
 ```toml
 [git."https://github.com/o/r"]

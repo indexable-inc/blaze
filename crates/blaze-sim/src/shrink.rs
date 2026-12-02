@@ -1,5 +1,5 @@
 //! The shrinker: from a failing tape to the simplest tape that still fails the same way
-//! (docs/v2/plan/design/sim.md, "The design").
+//! (docs/plan/design/sim.md, "The design").
 //!
 //! A tape is simpler when it is shorter, and of two of one length, when its value at the first
 //! difference is smaller ([`simpler`]); trailing zeros do not count, since a calm tail gives

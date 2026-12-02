@@ -1,4 +1,4 @@
-//! The toolchain as records (docs/v2/plan/design/toolchain.md).
+//! The toolchain as records (docs/plan/design/toolchain.md).
 //!
 //! - [`record`]: the manifest record (`BLZTCH02`): every toolchain crate with its source pack's
 //!   digest and length, and per target the sysroot's units as blaze-unit-graph made them. Its

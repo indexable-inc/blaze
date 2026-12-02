@@ -1,4 +1,4 @@
-//! The program's side of the hosted world (docs/v2/plan/design/run.md, "The hosted world"):
+//! The program's side of the hosted world (docs/plan/design/run.md, "The hosted world"):
 //! the driver of an [`Io`] whose every reach is a call through the host's
 //! [`HostTable`] ([`crate::wire`]), and [`start`], what `bstd_hosted_start` runs.
 //!

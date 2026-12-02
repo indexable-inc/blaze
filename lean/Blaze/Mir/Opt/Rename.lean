@@ -3,7 +3,7 @@ import Blaze.Mir.Opt.Ctl
 
 /-!
 A renumbering of blocks, and the semantics commuting with it
-(docs/v2/plan/design/formal-verification.md, "The first proved transformations").
+(docs/plan/design/formal-verification.md, "The first proved transformations").
 
 `ρ fn b` is the new number of block `b` of function `fn`. `State.rename ρ` is the state of
 the renumbered program that stands for a state of the program: each frame's `block` is

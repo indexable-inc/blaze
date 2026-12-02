@@ -4,7 +4,7 @@ Base: crates.io `quinn-proto` 0.11.19, sha256 `0e750cca55fe4f0439a15d0bb529da965
 Left out: `Cargo.lock`, `.cargo_vcs_info.json`.
 
 This directory is the published `.crate` at the base, without the entries left out, with the
-series below applied in order (docs/v2/plan/observe/no-tracing.md, section 6.2).
+series below applied in order (docs/plan/observe/no-tracing.md, section 6.2).
 `tools/vendor/sync.py` re-fetches the base (checked against the crates.io index and
 `Cargo.lock`), replays the series and stops at the first patch that no longer applies, naming it
 and each failing hunk; run it on every bump. Each `### NNNN-name` heading is
@@ -35,6 +35,6 @@ unused binding, the code is tidied (`Err(_)`, `let _ =` on qlog's emit, a plain 
 `Padding` frames), with behaviour unchanged. The manifest drops `tracing` and the dev-dependency
 `tracing-subscriber`; the `log` feature stays, empty, so quinn's `proto/log` still resolves.
 
-Why: blaze drops `tracing` (docs/v2/plan/observe/no-tracing.md); blaze does not record
+Why: blaze drops `tracing` (docs/plan/observe/no-tracing.md); blaze does not record
 third-party logs, so the sites go rather than move to `blaze-trace`. A disabled `tracing` site
 evaluates nothing, so deleting one is the behaviour blaze had with no subscriber.

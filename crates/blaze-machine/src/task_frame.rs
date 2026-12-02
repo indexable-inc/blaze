@@ -1,7 +1,7 @@
 //! [`TaskFrame`]: cross-thread movable `(Arena, PausedState)` pairing with zero `Pin` and
-//! kernel-DMA cancellation drain safety (`docs/v2/plan/design/sans-io-machines.md`, section 1).
+//! kernel-DMA cancellation drain safety (`docs/plan/design/sans-io-machines.md`, section 1).
 //!
-//! Under `docs/v2/plan/design/drop-with.md`, `FrameVec<'id, T>` and `Ref32<'id, T>` store
+//! Under `docs/plan/design/drop-with.md`, `FrameVec<'id, T>` and `Ref32<'id, T>` store
 //! `NonNull<T>` into heap-allocated arena chunks (or 32-bit offsets) and **never** a back-pointer
 //! to the arena header struct itself. Moving the `(Arena, PausedState)` pair to another worker
 //! thread therefore invalidates zero pointers and needs no `Pin`—`TaskFrame<A, M>` is `Send`

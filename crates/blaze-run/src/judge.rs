@@ -1,4 +1,4 @@
-//! Judge-changed findings (docs/v2/plan/design/test.md, "End state: property, differential and
+//! Judge-changed findings (docs/plan/design/test.md, "End state: property, differential and
 //! end-to-end tests", D, piece 19): a change cannot quietly rewrite the check that judges it.
 //! [`judge`] compares the base's tests with the tree's and files one [`JudgeFinding`] per test
 //! and kind whose judge was weakened in the same change that moved code the test's last run

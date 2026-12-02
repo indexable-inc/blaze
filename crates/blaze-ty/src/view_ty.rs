@@ -1,4 +1,4 @@
-//! First-class View Types & Partial-Borrow Algebra for Blaze (`docs/v2/plan/design/edition.md` §3).
+//! First-class View Types & Partial-Borrow Algebra for Blaze (`docs/plan/design/edition.md` §3).
 //!
 //! # Semantics
 //! A **view type** restricts a reference to a named subset of a struct's fields with per-field

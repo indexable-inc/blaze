@@ -1,4 +1,4 @@
-//! `blaze test`'s drive loop (docs/v2/plan/design/test.md, "End state", piece 16): one request's
+//! `blaze test`'s drive loop (docs/plan/design/test.md, "End state", piece 16): one request's
 //! test suites, from their records to the command's status, as a sans-IO state machine. Events
 //! in ([`Event`]), effects out ([`Effect`]), the form of blaze-drive's request machine
 //! (`Request::step`): the loop reads no clock (each step is given `now`), opens no file, starts

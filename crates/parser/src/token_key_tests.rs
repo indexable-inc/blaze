@@ -1,4 +1,4 @@
-//! The token key's promises (docs/v2/plan/design/token-keys.md): the twelve edits of the spec's
+//! The token key's promises (docs/plan/design/token-keys.md): the twelve edits of the spec's
 //! table each move [`token_digest`] or not as the table says; re-formatting a text three ways
 //! (every whitespace run made one space, one newline, or a comment) moves no digest, over this
 //! crate's own sources and ten samples; a [`TokenPlace`] round-trips for every token and, after

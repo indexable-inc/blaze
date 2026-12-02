@@ -1,5 +1,5 @@
 //! Zero-cost, `#![forbid(unsafe_code)]` Structural Records & Named Arguments with Defaults
-//! (`bstd::record_ty`, `docs/v2/plan/design/records.md`, edition change 4).
+//! (`bstd::record_ty`, `docs/plan/design/records.md`, edition change 4).
 //!
 //! # Two-Tier Design
 //! 1. **Compiler-native records (`#![blaze::records]`)**: backed by `blaze_ty::record_ty` and
@@ -261,7 +261,7 @@ macro_rules! __blaze_record_req_setters {
 }
 
 /// Defines a function whose final parameter is a named-argument record type with optional
-/// field defaults (`docs/v2/plan/design/records.md`).
+/// field defaults (`docs/plan/design/records.md`).
 ///
 /// Supports zero or more leading positional parameters (`ui: &mut UiWorld`, `alloc: Alloc<'_>`, etc.)
 /// followed by a record parameter `p: { required: T, defaulted: U = expr, ... }`.
@@ -353,7 +353,7 @@ macro_rules! __blaze_record_fn_params {
 }
 
 /// Calls a function declared with [`crate::record_fn!`] using named arguments and optional `..`
-/// default filling (`docs/v2/plan/design/records.md`).
+/// default filling (`docs/plan/design/records.md`).
 #[macro_export]
 macro_rules! call {
     ($($fn_path:ident)::+ ( $($args:tt)* )) => {

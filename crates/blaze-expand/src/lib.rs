@@ -17,7 +17,7 @@
 //! - Body-position calls (expression, statements, pattern, type) are being wired into
 //!   blaze-lower; see that crate's doc for where that stands.
 //!
-//! Macro expansion for the item layer (docs/v2/plan/design/bottom.md, the `Expansion` and
+//! Macro expansion for the item layer (docs/plan/design/bottom.md, the `Expansion` and
 //! `MacroDef` rows): one pure function per macro call, from the macro's definition and the
 //! call's tokens to an [`Expansion`], a value that is written as a record and read in any
 //! process.

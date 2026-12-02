@@ -55,7 +55,7 @@ elsewhere: so `Indirect`, `Open` and `Unchecked` break every fact.
 | proved contract, pattern type | range facts; a bounds or overflow check removed; `ensures` assumed at callers | the clause is proved (Lean, D40), never merely written | the check's condition is implied |
 | `ProgramLifetime` | `Ref32<T>`; no drop glue (true by shape already); later, no refcount | declared and checked | below |
 | `&uniq` | `noalias` without the Freeze/Unpin conditions | the borrow checker's own proof | no other pointer exists while it lives |
-| devirt's closed world | a `dyn` call made direct | already keyed (`Inlined::devirtualized`) | docs/v2/plan/design/devirt.md |
+| devirt's closed world | a `dyn` call made direct | already keyed (`Inlined::devirtualized`) | docs/plan/design/devirt.md |
 
 **Unwind tables.** Removing an edge removes the landing pad and cleanup (code size). The unwind
 *table* row of a function can go only when nothing can unwind *through* it either: it is

@@ -121,7 +121,7 @@ pub enum SupertraitOrigin {
     Other,
 }
 
-/// Where a closure's signature was expected from (D148, docs/v2/plan/design/flow.md "Lifetimes
+/// Where a closure's signature was expected from (D148, docs/plan/design/flow.md "Lifetimes
 /// are produced once and carried beside the types", piece L5). The erased signature in
 /// [`Closures`] holds no region; the flow lowering reads a closure's regions from WHERE the
 /// expectation came from, never from a copy kept here: a clause's region column says which

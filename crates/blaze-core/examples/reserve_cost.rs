@@ -6,7 +6,7 @@
 //!
 //! For each size, the median wall time of each form over several records, each under a key of
 //! its own, the bytes filled the same way in both. The size at which a task reserves rather
-//! than puts is read from this table (docs/v2/plan/design/fetch.md).
+//! than puts is read from this table (docs/plan/design/fetch.md).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout)]

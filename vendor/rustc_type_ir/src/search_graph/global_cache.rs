@@ -39,7 +39,7 @@ pub(super) struct CacheData<'a, X: Cx> {
 /// read and written through `&self` by any number of threads.
 ///
 /// A lookup takes no lock and writes no shared memory: it is acquire loads of slots published
-/// once with a release store (`docs/v2/plan/design/concurrency.md`). Tables grow by a new
+/// once with a release store (`docs/plan/design/concurrency.md`). Tables grow by a new
 /// level and values never move, so a reader never waits on a writer. Writers to one goal take
 /// one of `writers`, by goal, only to publish its row.
 ///

@@ -1676,7 +1676,7 @@ fn the_key_oracle_catches_a_key_blind_to_reads() {
 
 /// `include_str!`'s path is relative to the file the call is in (core `macros/mod.rs`, the
 /// pinned library: "The file is located relative to the current file"), `..` taken
-/// lexically. It may leave the package (D60, docs/v2/plan/decisions.json): a member reads under
+/// lexically. It may leave the package (D60, docs/plan/decisions.json): a member reads under
 /// the workspace's source root, a git source under its checkout, a registry package only under
 /// itself; past that bound, or an absolute path, the call is refused (`Included::Outside`),
 /// never read from the host. A build script's output folder is answered from its record.
@@ -1806,7 +1806,7 @@ fn asm_expands_to_the_parser_s_typed_form_with_each_operand_s_kind() {
 }
 
 /// A host with a read root answers an include by the file's ROOT-RELATIVE path (decision D60,
-/// docs/v2/plan/decisions.json: an include is bounded by the unit's source root and its digest
+/// docs/plan/decisions.json: an include is bounded by the unit's source root and its digest
 /// goes in the read list), and the read list names the file by that path: never the machine's
 /// folder (a leading `/`) nor the call's spelling (`../`). A host's answer that is not
 /// root-relative is refused, never recorded. Expected: the test passes.

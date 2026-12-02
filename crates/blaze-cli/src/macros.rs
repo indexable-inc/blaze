@@ -1,5 +1,5 @@
 //! The `MacroModule` task: resolves and self-compiles a proc-macro crate's native shared-library
-//! module (`.dylib`/`.so`, docs/v2/plan/design/proc-macros.md).
+//! module (`.dylib`/`.so`, docs/plan/design/proc-macros.md).
 //!
 //! The store is the user's shared store, `<home>/.blaze/proc-macro/modules/<key>/`: a
 //! module is keyed by its crate's identity alone (the lock's pin of its sources, its dependency

@@ -3,7 +3,7 @@
 //! The invariant: an offset is handed out at most once. A program counter in the area
 //! therefore names one body for the life of the process, whatever was freed since: a profile
 //! sample, a backtrace or an unwind lookup taken at any time is still right later
-//! (docs/v2/plan/design/launcher.md, section 1). [`Area::append`] upholds it by only ever
+//! (docs/plan/design/launcher.md, section 1). [`Area::append`] upholds it by only ever
 //! moving `end` up; the simulation (`tests/sim.rs`) checks it on every range the core hands a
 //! driver.
 //!

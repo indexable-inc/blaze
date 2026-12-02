@@ -1,4 +1,4 @@
-//! One static's data record, a DATUM (docs/v2/plan/design/run.md, "Statics in the run"): the
+//! One static's data record, a DATUM (docs/plan/design/run.md, "Statics in the run"): the
 //! value blaze-export's `Data` takes and the run's child places before any code names it.
 //!
 //! - `place`: where it lives once the program runs ([`Place`]): read-only (an immutable static

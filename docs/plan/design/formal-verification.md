@@ -21,7 +21,7 @@ parts this one builds on, and it links to them rather than repeating them:
 - **How unsafe code is checked today**: [unsafe.md](unsafe.md), with the shared-memory rules in
   [end-state.md](end-state.md).
 - **Testing, including DST**: the
-  [testing skill](../../../../.agents/skills/testing/SKILL.md).
+  [testing skill](../../../.agents/skills/testing/SKILL.md).
 - **The store and incremental checks**: [bottom.md](bottom.md).
 
 ## Decisions (2026-11-04; the Verus tier retired 2026-11-10)
@@ -960,7 +960,7 @@ relation can be written: values carry no layout, and nothing in the semantics re
 ## Derivatives (2026-11-10)
 
 `crates/blaze-diff` takes symbolic derivatives by a table of rules and simplifies them by a
-table of rewrites ([autodiff.md](../../../future/autodiff.md)). Both tables are proved, over
+table of rewrites ([autodiff.md](../../future/autodiff.md)). Both tables are proved, over
 the reals, in a second Lake package, `lean/analysis`. **Not on main:** `crates/blaze-diff` and
 `crates/blaze-diff-mir` are in commit d12e99d15a only, and the generator `diff_rules.rs` was
 deleted with the old layers in 8e87a017ff; what is in the tree is `lean/analysis`. The Rust

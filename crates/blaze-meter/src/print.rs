@@ -256,7 +256,7 @@ impl fmt::Display for Doing {
 /// How many locks the `locks:` section lists.
 pub const REPORT_LOCKS: usize = 10;
 
-/// The profile's `locks:` section (docs/v2/plan/design/lock-policy.md, "A lock earns its
+/// The profile's `locks:` section (docs/plan/design/lock-policy.md, "A lock earns its
 /// place"): of a command's whole [`Used`] (every worker's stretches summed) and its worker
 /// time.
 ///

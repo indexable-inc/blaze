@@ -1,5 +1,5 @@
-//! blaze's spans and events: the one home of tracing in blaze (docs/v2/plan/design/end-state.md,
-//! D178; docs/v2/plan/third-party.md's `tracing` row). The `tracing` and `tracing-subscriber`
+//! blaze's spans and events: the one home of tracing in blaze (docs/plan/design/end-state.md,
+//! D178; docs/plan/third-party.md's `tracing` row). The `tracing` and `tracing-subscriber`
 //! crates are gone; every crate writes these macros, and a sink the program's entry installs
 //! keeps what they say.
 //!

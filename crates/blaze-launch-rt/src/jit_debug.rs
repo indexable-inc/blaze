@@ -1,4 +1,4 @@
-//! Placed code made visible to a debugger and to a backtrace (docs/v2/plan/design/backend-next.md,
+//! Placed code made visible to a debugger and to a backtrace (docs/plan/design/backend-next.md,
 //! the critic's point 10): the GDB JIT interface, an in-memory object a placed batch, and the
 //! position map read back into an inline chain.
 //!

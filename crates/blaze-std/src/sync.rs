@@ -1,4 +1,4 @@
-//! Shared mutation across threads, and its cheaper one-thread versions (docs/v2/plan/design/std.md,
+//! Shared mutation across threads, and its cheaper one-thread versions (docs/plan/design/std.md,
 //! "Shared mutation" and "Concurrency: what to reach for"): the plain name is safe across
 //! threads, `Local` marks the version for one thread.
 //!
@@ -112,7 +112,7 @@ pub mod raw {
 /// so a cancelled scope with a long or infinite deadline wakes promptly instead of hanging.
 const CANCEL_SLICE: core::time::Duration = core::time::Duration::from_millis(2);
 
-/// The one lock, named. Taking it is a wait like any other (docs/v2/plan/design/std.md, "One
+/// The one lock, named. Taking it is a wait like any other (docs/plan/design/std.md, "One
 /// wait"): [`Lock::lock`] takes the task's `Cx`, so the wait has a deadline and a span, and
 /// [`Lock::try_lock`] never waits. There is no `lock()` that waits for ever.
 ///

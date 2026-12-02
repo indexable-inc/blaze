@@ -1,5 +1,5 @@
 //! What a unit is given with nothing in its manifest: the toolchain's crates and its prelude
-//! (docs/v2/plan/design/toolchain.md, section 3; std.md, "The blaze edition: opting in").
+//! (docs/plan/design/toolchain.md, section 3; std.md, "The blaze edition: opting in").
 //! The one home of the rule: the driver, the names library and the ladder ask [`implicit`].
 //!
 //! | unit | `core` | `alloc` | `std` names | prelude |

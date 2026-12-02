@@ -1,4 +1,4 @@
-//! THE DRIVER OF `blaze test` (docs/v2/plan/design/test.md, "End state"): test_loop.rs's
+//! THE DRIVER OF `blaze test` (docs/plan/design/test.md, "End state"): test_loop.rs's
 //! `TestLoop` (the sans-IO loop) driven on the command's edge, every `Effect::Run` and
 //! `Effect::Kill` handed to test_run.rs's `Runner` (deadlines, kills, verdicts, filing), and the
 //! runner's `Zygotes` seam answered by [`OneEach`]: EACH TEST IN A PROCESS OF ITS OWN, started
@@ -2236,7 +2236,7 @@ pub(crate) const CODES: Codes = Codes::Pooled;
 
 /// Upper cap on concurrent `CodePool` compiler workers, added (#2439) so per-worker `Maker`
 /// memory stays bounded. A constant that bounds memory by limiting work is what rule 50 forbids;
-/// it stays until its cause is gone (docs/v2/plan/design/test-serving.md, "What a code worker
+/// it stays until its cause is gone (docs/plan/design/test-serving.md, "What a code worker
 /// holds"): each worker opens its OWN `NamesRecords` per suite (run_names.rs `names_in`, into
 /// its frame of up to [`WORKER_FRAME_HARD_RESET_AT`]) and its own `RecordsProgram` per kept
 /// maker, because blaze-ladder's `front2::source::Records` is one thread's. The pieces that

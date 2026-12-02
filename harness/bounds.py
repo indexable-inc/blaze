@@ -1,8 +1,8 @@
-"""bounds.py: the speed-of-light bounds (docs/v2/plan.md, "Within 10% of the bound"), read as
+"""bounds.py: the speed-of-light bounds (docs/plan.md, "Within 10% of the bound"), read as
 budgets: at most the bound × 1.1, or for a rate at least the bound / 1.1. `budgets.py` measures
 them as its budget `bounds`.
 
-`docs/v2/plan/bounds.md` is the one home of every bound: per component, the arithmetic in a
+`docs/plan/bounds.md` is the one home of every bound: per component, the arithmetic in a
 sentence and a fenced block with the info string `bound` holding one JSON object:
 
     ```bound
@@ -40,9 +40,9 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 from typed_input import fail, parse
 
 SCRIPT = "bounds.py"
-# docs/v2/plan.md: a component more than 10% off its bound is a bug.
+# docs/plan.md: a component more than 10% off its bound is a bug.
 SLACK = 1.1
-DOCS = "docs/v2/plan/bounds.md"
+DOCS = "docs/plan/bounds.md"
 BLOCK = re.compile(r"^```bound[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
 
 

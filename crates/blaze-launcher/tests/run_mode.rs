@@ -1,4 +1,4 @@
-//! The launcher's run mode as a process (docs/v2/plan/design/run.md, piece 5): a fake parent on
+//! The launcher's run mode as a process (docs/plan/design/run.md, piece 5): a fake parent on
 //! a socket pair serves a folder of code records, and the program prints.
 //!
 //! Ignored until the folder exists: `BLAZE_RUN_MODE_RECORDS` names a folder written for the

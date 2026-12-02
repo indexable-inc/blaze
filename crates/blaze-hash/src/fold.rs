@@ -1,6 +1,6 @@
 //! foldhash's fast hasher under its fixed seed (foldhash 0.2.0, `foldhash::fast::FixedState`,
 //! by Orson Peters, Zlib licensed), written here so this crate depends on no crate from outside
-//! the workspace (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15"). Bit for bit
+//! the workspace (docs/plan/design/bottom.md, "Also decided on 2026-11-15"). Bit for bit
 //! foldhash's on every 64-bit target with a widening multiply (all of blaze's hosts): the same
 //! constants, the same sponge for integers, the same short and long byte paths, so a table's
 //! layout and every hash a test pinned is unchanged. `tests::fold_is_foldhash` holds it to the

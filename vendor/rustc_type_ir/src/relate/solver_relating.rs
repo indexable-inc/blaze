@@ -229,7 +229,7 @@ where
 
             // blaze: a refinement by enum variants (`#![blaze::pattern_types]`) is a subtype of
             // a refinement of the same base by a larger set and of its base type itself, so it
-            // widens for free (docs/v2/plan/design/edition.md, section 8). Only under a covariant
+            // widens for free (docs/plan/design/edition.md, section 8). Only under a covariant
             // or contravariant relation: an invariant one (behind `&mut`) relates the two
             // structurally, so `&mut (T is PAT)` is never a `&mut T`.
             (ty::Pat(a_base, a_pat), ty::Pat(b_base, b_pat))

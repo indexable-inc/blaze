@@ -1,4 +1,4 @@
-//! The edge values of the byte, character, text, name and float draws (docs/v2/plan/design/test.md,
+//! The edge values of the byte, character, text, name and float draws (docs/plan/design/test.md,
 //! "End state: the search itself", piece S1b; decision D95): each table written once, and the
 //! functions that choose from them.
 //!

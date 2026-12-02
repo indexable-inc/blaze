@@ -1,4 +1,4 @@
-//! blaze's `#![feature(blaze_comptime)]` syntax (`docs/v2/plan/design/comptime.md`): `for const`,
+//! blaze's `#![feature(blaze_comptime)]` syntax (`docs/plan/design/comptime.md`): `for const`,
 //! `x.[f]`, bounded `for<F: ..>` binders in where clauses and `const static { .. }` blocks. The parser takes them in every
 //! crate; hir-def lowering refuses them without the feature.
 

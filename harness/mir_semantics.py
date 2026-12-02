@@ -1,5 +1,5 @@
 """mir_semantics.py: the Lean semantics of MIR held to the tree (the differential harness
-and the proved transformations; docs/v2/plan/design/formal-verification.md, "The semantics of MIR").
+and the proved transformations; docs/plan/design/formal-verification.md, "The semantics of MIR").
 
     uv run --frozen python harness/mir_semantics.py differential '{"blaze": "target/release/blaze"}'
     uv run --frozen python harness/mir_semantics.py validate '{"blaze": "target/release/blaze"}'

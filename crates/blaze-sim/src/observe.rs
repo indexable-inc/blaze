@@ -1,4 +1,4 @@
-//! Vacuity and power, in observe mode (docs/v2/plan/design/test.md, "End state: the search
+//! Vacuity and power, in observe mode (docs/plan/design/test.md, "End state: the search
 //! itself", piece S4): what a search's passing cases never exercised, and how hard a control's
 //! plant was to catch, as one block of lines after the test's own output.
 //!

@@ -156,7 +156,7 @@ C, E and F all touch `make_one.rs` or `export_lto_all.rs`, so run them in sequen
 - `crates/blaze-ladder/tests/*/*.rs`: 9 `include_str!("../../../blaze-cli/tests/ladder/…")`.
 - Five `join("../blaze-cli/tests/ladder…")`, among them `tests/rungs/mod.rs:22`.
 - `crates/blaze-cli/tests/run_output.rs:124` and `:189`, `tests/command_rungs.rs:407`: `join("tests/ladder…")` on the CLI's manifest directory.
-- About 25 comment or message mentions: `$L/lib.rs:1`, `place.rs:8`, `run.rs:1155` (inside a message string), `front2/program.rs:7`, blaze-build `lib.rs`, `instance.rs` and `Cargo.toml`, `blaze-emit/src/lib.rs:3`, `blaze-typeck/src/fixture.rs:2235`, `blaze-lower/src/typeck_tests.rs:42`, `blaze-rungs/Cargo.toml`, `examples/{rung,front2_rungs}.rs`, `docs/v2/plan/design/{coroutines,one-front-end}.md`.
+- About 25 comment or message mentions: `$L/lib.rs:1`, `place.rs:8`, `run.rs:1155` (inside a message string), `front2/program.rs:7`, blaze-build `lib.rs`, `instance.rs` and `Cargo.toml`, `blaze-emit/src/lib.rs:3`, `blaze-typeck/src/fixture.rs:2235`, `blaze-lower/src/typeck_tests.rs:42`, `blaze-rungs/Cargo.toml`, `examples/{rung,front2_rungs}.rs`, `docs/plan/design/{coroutines,one-front-end}.md`.
 
 **Edits:** `git mv crates/blaze-cli/tests/ladder crates/blaze-rungs/rungs`, then one textual rule `blaze-cli/tests/ladder` to `blaze-rungs/rungs`. The relative prefixes stay correct because both crates sit at the same depth; only `blaze-rungs`' own three lines become `../rungs/`. The three CLI sites become `join("../blaze-rungs/rungs…")`. `README.md` moves with the directory.
 

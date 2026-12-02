@@ -1,5 +1,5 @@
 //! Placing a program's code behind the launcher's slot table in this process, and calling its
-//! entry (docs/v2/plan/design/run.md: one slot word a function; a call loads the word and
+//! entry (docs/plan/design/run.md: one slot word a function; a call loads the word and
 //! jumps). The table, the code area and the commit are blaze-launch-rt's [`Driver`]; this
 //! module is the [`Records`] it asks for each body's bytes, which fills each body's literal
 //! words ([`blaze_emit::Fixup`]): a program function's slot word address, or an outside

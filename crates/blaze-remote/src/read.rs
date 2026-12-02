@@ -1,4 +1,4 @@
-//! The read path of the shared cache (docs/v2/plan/design/remote-read.md): a command that
+//! The read path of the shared cache (docs/plan/design/remote-read.md): a command that
 //! misses records locally reads them from an origin (a folder today, a static object store by
 //! HTTP next) by byte range, checks every byte against a chain of digests that starts at a
 //! signed head, and computes nothing the origin holds.

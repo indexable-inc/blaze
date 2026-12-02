@@ -1,4 +1,4 @@
-//! The file-durability invariant (docs/v2/plan/design/std.md, "Files: whether bytes reached
+//! The file-durability invariant (docs/plan/design/std.md, "Files: whether bytes reached
 //! the disk is in the type"), on the simulated disk and its ledger ([`crate::disk`]), through
 //! publishes of bytes, clones, copies and patches, removes and crashes, with completions that
 //! come late:

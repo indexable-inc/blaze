@@ -1,5 +1,5 @@
 //! [`Runs`]: a table written in bulk and searched by halving, held as sorted columns in the
-//! allocator the engine was handed (rule 75; docs/v2/plan/design/runtime.md, "the engine's tables
+//! allocator the engine was handed (rule 75; docs/plan/design/runtime.md, "the engine's tables
 //! are columns in the phase's memory").
 //!
 //! What a phase writes is appended to ONE column, the tail. The first question after writes seals

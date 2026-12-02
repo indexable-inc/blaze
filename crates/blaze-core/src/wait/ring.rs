@@ -10,7 +10,7 @@
 //! deadline passed is cancelled and its end taken before the wait returns, so the kernel
 //! never writes memory the wait no longer holds.
 //!
-//! Linux 7.3 is blaze's floor (docs/v2/plan/design/deadline-waits.md step 5): its fix of
+//! Linux 7.3 is blaze's floor (docs/plan/design/deadline-waits.md step 5): its fix of
 //! io_uring futex in-flight accounting is what lets an idle pool's threads park here. Nothing
 //! is probed: a kernel without one of these fails the wait with an error naming it.
 //!

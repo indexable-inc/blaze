@@ -1,4 +1,4 @@
-//! This request's writes over the last answer (docs/v2/plan/design/runtime.md, "The answer's
+//! This request's writes over the last answer (docs/plan/design/runtime.md, "The answer's
 //! stored form"; the seam is last.rs): what the engine asks of the tables, answered from what this
 //! request already did first and from the last answer, through [`LastAnswer`], second.
 //!

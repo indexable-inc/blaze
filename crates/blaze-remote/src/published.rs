@@ -1,4 +1,4 @@
-//! The published set (docs/v2/plan/design/published.md): which records CI publishes, and the job
+//! The published set (docs/plan/design/published.md): which records CI publishes, and the job
 //! that lays a set of them out as an origin's objects.
 //!
 //! - [`publishable`]: the one test of whether a record may be published, on its namespace and its

@@ -1,5 +1,5 @@
 //! advise: one ranked list for an agent deciding what to fix next, from every ratchet that knows
-//! its sites (docs/v2/plan/design/std.md, "What an author that does not tire can write": the
+//! its sites (docs/plan/design/std.md, "What an author that does not tire can write": the
 //! first form of the tool telling the author where the explicit form pays). `DOC` below is what
 //! its usage error prints; it says what is read, how it is ranked and the schema.
 //!

@@ -1,18 +1,18 @@
 //! lean_gate: blaze's Lean proofs, held by the gate. The port of the deleted `lean_gate.py`, line
 //! for line: the same one JSON argument, `selftest`, text printed, exit status and bytes written
-//! (docs/v2/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
+//! (docs/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
 //! `DOC` below is the Python's docstring, which its usage error prints.
 //!
 //!     blaze run -q -p scripts --bin lean_gate -- '{"command": "sources"}'
 //!     blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
 //!     blaze run -q -p scripts --bin lean_gate -- selftest
 //!
-//! The Python is deleted; `docs/v2/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
+//! The Python is deleted; `docs/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
 //! the Python's `lake_of` (imported from mir_semantics.py) printed it.
 
 /// The deleted lean_gate.py's docstring, as its usage error prints it.
 const DOC: &str = r#"lean_gate.py: blaze's Lean proofs, held by the gate (rule verified-compiler;
-docs/v2/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
+docs/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds
 the sources and the list people read to what is checked in.
 
@@ -30,7 +30,7 @@ The input is one JSON object:
                        `debug.skipKernelTC` outside comments unless lean/theorems.json's `allow`
                        lists that file and word, the two packages pin one toolchain,
                        lean/analysis/lake-manifest.json is checked in and pins Mathlib at
-                       lakefile.toml's `rev`, and docs/v2/plan/proofs.md is what `write` writes
+                       lakefile.toml's `rev`, and docs/plan/proofs.md is what `write` writes
               check    `sources`, then with the pinned `lake`: `lake build` in lean/; in
                        lean/analysis `lake exe cache get` (Mathlib's prebuilt files: Mathlib is
                        never compiled) and `lake build`; neither log may say `declaration uses
@@ -38,7 +38,7 @@ The input is one JSON object:
                        each theorem of lean/theorems.json, and each must exist and rest on nothing
                        but the axioms the file allows (`propext`, `Classical.choice`,
                        `Quot.sound`). Prints the table
-              write    regenerate docs/v2/plan/proofs.md
+              write    regenerate docs/plan/proofs.md
     root      the checkout (".")
     lake      the pinned toolchain's `lake`, an absolute path; empty for the one elan keeps for
               lean/lean-toolchain's pin (`~/.elan/toolchains/<pin>/bin/lake`). Never PATH
@@ -51,7 +51,7 @@ lean/theorems.json is the one list of what blaze claims is proved:
     allow     `{path, word, why}`: a source that may say a refused word
     theorems  `{name, package, module, says, row}`: the theorem's full name, its package, the
               module that states it, what it says in words (one line), and the heading
-              docs/v2/plan/proofs.md lists it under
+              docs/plan/proofs.md lists it under
 
 `lean/analysis/lake-manifest.json` is checked in, so Mathlib's own dependencies are pinned too
 (lakefile.toml pins Mathlib alone). It is written by `lake update` in lean/analysis with the pinned
@@ -78,7 +78,7 @@ use blaze_script::{
 
 const SCRIPT: &str = "lean_gate.py";
 const LIST: &str = "lean/theorems.json";
-const PAGE: &str = "docs/v2/plan/proofs.md";
+const PAGE: &str = "docs/plan/proofs.md";
 const MANIFEST: &str = "lean/analysis/lake-manifest.json";
 /// A package's name, its directory, and the directories its modules are found under, in order.
 const PACKAGES: [(&str, &str, &[&str]); 2] =

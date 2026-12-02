@@ -1,5 +1,5 @@
 //! The region columns of a head's clauses, an ADT's fields, an impl's header and an opaque
-//! type's captures (D148, docs/v2/plan/design/flow.md "Lifetimes are produced once and carried
+//! type's captures (D148, docs/plan/design/flow.md "Lifetimes are produced once and carried
 //! beside the types"; piece L1b). The fn signature's own column is types.rs's and heads.rs's
 //! (piece L1a); this file fills the rest of a [`HeadRegions`]: `clauses`, `outlives`,
 //! `fields`, `impl_header`, `impl_assoc` (each `type X = U;` value of an impl) and

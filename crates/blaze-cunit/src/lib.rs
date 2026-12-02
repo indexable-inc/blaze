@@ -1,4 +1,4 @@
-//! C and C++ translation units as code records (docs/v2/plan/design/c.md, part 3 and "Order" step
+//! C and C++ translation units as code records (docs/plan/design/c.md, part 3 and "Order" step
 //! 4; D174, D176): a unit is compiled by the pinned clang to a relocatable object, and that object
 //! is cut into one record a function and one a data object, so a C function is placed and called
 //! as a Rust body is, with no link step.

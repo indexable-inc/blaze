@@ -112,13 +112,13 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("unwrap_binder", UNWRAP_BINDER_KW, None),
     ("wrap_binder", WRAP_BINDER_KW, None),
     ("yeet", YEET_KW, None),
-    // blaze_verify's specification clauses (docs/v2/plan/design/verus.md).
+    // blaze_verify's specification clauses (docs/plan/design/verus.md).
     ("decreases", DECREASES_KW, None),
     ("ensures", ENSURES_KW, None),
     ("invariant", INVARIANT_KW, None),
     ("recommends", RECOMMENDS_KW, None),
     ("requires", REQUIRES_KW, None),
-    // `#![blaze::uniq]`'s unique reference (docs/v2/plan/design/edition.md, change 10): a
+    // `#![blaze::uniq]`'s unique reference (docs/plan/design/edition.md, change 10): a
     // keyword only where the grammar's gated rules say (`grammar/uniq.rs`).
     ("uniq", UNIQ_KW, None),
     // Comptime field unrolling (`inline for pat in expr { ... }`): contextual keyword only

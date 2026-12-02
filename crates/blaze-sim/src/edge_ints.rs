@@ -1,4 +1,4 @@
-//! Edge values first (docs/v2/plan/design/test.md, "End state: the search itself", piece S1a):
+//! Edge values first (docs/plan/design/test.md, "End state: the search itself", piece S1a):
 //! the one table of integer edge values that every width reads through its own bounds, and the
 //! edge sizes of a list. Pure functions of a `Tape`.
 //!

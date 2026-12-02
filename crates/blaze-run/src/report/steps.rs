@@ -1,4 +1,4 @@
-//! The step trace of a timed-out or failed end-to-end test (docs/v2/plan/design/test.md, "End
+//! The step trace of a timed-out or failed end-to-end test (docs/plan/design/test.md, "End
 //! state: property, differential and end-to-end tests", C, "A failure names the step"; piece
 //! 18, the formatter half): a pure formatter over values the capture hands it. Capturing them
 //! (the stacks at the deadline, zygote.rs `Effect::Stacks`, symbolised; each thread's blocking

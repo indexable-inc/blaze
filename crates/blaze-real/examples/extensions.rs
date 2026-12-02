@@ -1,5 +1,5 @@
 //! What the new layer does today with each of blaze's language extensions (the ledger in
-//! docs/v2/plan/design/extensions.md), measured, not read from a doc (rule 61).
+//! docs/plan/design/extensions.md), measured, not read from a doc (rule 61).
 //!
 //! Two modes:
 //!

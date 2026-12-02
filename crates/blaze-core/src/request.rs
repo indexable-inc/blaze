@@ -2,7 +2,7 @@
 //! `ByteLen`, `MaxBytes`), `#[blaze::args]` `*Opts` builders, owned DMA buffers (`DmaBuf`), and
 //! generic [`DriverHandler<'io, 'd, D>`] driving machines over any [`crate::Driver`] (`Native`,
 //! `Threads`, `Kqueue`, `Uring`, or `Sim`)
-//! (`docs/v2/plan/design/sans-io-machines.md`, sections 3–4).
+//! (`docs/plan/design/sans-io-machines.md`, sections 3–4).
 //!
 //! Key guarantees:
 //! - Every DMA request (`ReadInto`, `WriteFrom`, `ReadAll`, `WriteDurable`, `SendFrom`,

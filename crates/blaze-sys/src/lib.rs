@@ -1,4 +1,4 @@
-//! blaze's one home for system calls (`docs/v2/plan/design/sys.md`).
+//! blaze's one home for system calls (`docs/plan/design/sys.md`).
 //!
 //! `#![no_std]`, no dependency but `core`, and the only crate of blaze that may make a system
 //! call. blaze-core's drivers and waits are written on it; bstd never calls it (bstd speaks
@@ -164,7 +164,7 @@ impl core::fmt::Display for Unbuilt {
         write!(
             f,
             "blaze-sys has no `{operation}` on {target} yet: it is specified and not built \
-             (docs/v2/plan/design/sys.md), and nothing stands in for it"
+             (docs/plan/design/sys.md), and nothing stands in for it"
         )
     }
 }

@@ -1,5 +1,5 @@
 //! The two traits: everything the type checker may ask of the item layer
-//! (docs/v2/plan/design/bottom.md, point 4).
+//! (docs/plan/design/bottom.md, point 4).
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 

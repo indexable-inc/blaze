@@ -231,7 +231,7 @@ pub(crate) mod ffi {
 }
 
 /// libSystem's calls a program makes only on some paths, found at their first call and never
-/// bound at load (docs/v2/plan/design/std.md, "What a program pays for at start").
+/// bound at load (docs/plan/design/std.md, "What a program pays for at start").
 ///
 /// dyld binds every imported symbol before `main`, each a search of libSystem's re-exported
 /// libraries: measured 2026-11-16 on this Mac, 71 imports cost 4.5 M instructions (about 64 k

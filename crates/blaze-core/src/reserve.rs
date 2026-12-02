@@ -1,6 +1,6 @@
 //! Writing a large record once, in place, a sans-IO core over [`Effect::MapWrite`]: the record
 //! is written straight into the file that will hold it, never whole in memory
-//! (docs/v2/plan/design/fetch.md, "Writing a record in place").
+//! (docs/plan/design/fetch.md, "Writing a record in place").
 //!
 //! - [`Reserve::new`] asks for a scratch file of `room` bytes mapped read-write, named
 //!   `<key>.part-<tag>`: beside the key, in its directory, by construction;

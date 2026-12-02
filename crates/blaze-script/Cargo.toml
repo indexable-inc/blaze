@@ -1,6 +1,6 @@
 [package]
 name = "blaze-script"
-description = "What a repository script needs and nothing of blaze's: the one typed JSON input, JSON read and written by blaze-json and as the Python scripts wrote it, a program run with its output captured. Built by the pinned released blaze, so it depends on no crate of crates/ (docs/v2/plan/design/scripts.md)"
+description = "What a repository script needs and nothing of blaze's: the one typed JSON input, JSON read and written by blaze-json and as the Python scripts wrote it, a program run with its output captured. Built by the pinned released blaze, so it depends on no crate of crates/ (docs/plan/design/scripts.md)"
 publish = false
 
 version.workspace = true

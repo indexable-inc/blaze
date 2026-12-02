@@ -1,4 +1,4 @@
-//! The host (docs/v2/plan/design/std.md, `Host`): the process id, the cores it may use, the
+//! The host (docs/plan/design/std.md, `Host`): the process id, the cores it may use, the
 //! host's name, and exiting with a status.
 //!
 //! The facts are the world's, read when it was made: the simulation's are chosen by the test,

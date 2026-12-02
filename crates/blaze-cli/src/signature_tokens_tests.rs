@@ -1,4 +1,4 @@
-//! A head's tokens digest ([`unencoded`]) by `token_digest` (docs/v2/plan/design/token-keys.md):
+//! A head's tokens digest ([`unencoded`]) by `token_digest` (docs/plan/design/token-keys.md):
 //! `1 >> 2` and `1 > > 2` were one digest when only lexemes were hashed (two programs under one
 //! key, rule 21); a comment or a re-indent inside a signature moves nothing.
 
