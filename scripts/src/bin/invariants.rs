@@ -116,8 +116,8 @@ impl Patterns {
         Patterns {
             open: re(r"^\s*/// The (invariant|refinement|reference model)(?: \(([a-z-]+)(?:: ([^)]+))?\))?: (.*)$"),
             doc: re(r"^\s*///(?: (.*))?$"),
-            item: re(r"^\s*(?:pub(?:\([^)]*\))? )?(?:const |async |unsafe )*(?:fn|struct|enum|trait|type) (\w+)"),
-            control: re(r"^\s*fn (the_oracle_catches_\w+)\("),
+            item: re(r"^\s*(?:pub(?:\([^)]*\))? )?(?:(?:unit|property|simulation|model) )?(?:const |async |unsafe )*(?:fn|struct|enum|trait|type) (\w+)"),
+            control: re(r"^\s*(?:(?:unit|property|simulation|model) )?fn (the_oracle_catches_\w+)\("),
             // `#[bstd::test]` (in bstd itself, `#[crate::test]`) runs its test on the simulation
             // without the file naming it (docs/v2/plan/design/bstd-sim-test.md); a blaze-sim
             // simulation holds its answers in a `Flight` (docs/v2/plan/design/sim.md). The engine

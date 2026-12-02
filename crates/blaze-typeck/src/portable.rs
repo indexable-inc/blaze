@@ -2952,7 +2952,7 @@ mod ptys_view_tests {
 
     #[test]
     fn zero_copy_ptys_view_round_trips_and_matches_ptys_hash() {
-        let mut t = PortableTys::new_in(heap());
+        let mut t = PortableTys::new_in(heap().alloc());
         let u32_t = t.intern(PNode::Uint(UintTy::U32)).expect("u32");
         let i64_t = t.intern(PNode::Int(IntTy::I64)).expect("i64");
         let ref_u32 = t.intern(PNode::Ref(Mutbl::Mut, u32_t)).expect("ref");
@@ -2989,7 +2989,7 @@ mod ptys_view_tests {
         assert_eq!(h1.finish(), h2.finish());
 
         // copy_from_view copies cleanly into another PortableTys.
-        let mut dst = PortableTys::new_in(heap());
+        let mut dst = PortableTys::new_in(heap().alloc());
         let copied = dst.copy_from_view(view, adt, None).expect("copy_from_view");
         assert_eq!(dst.view().get(copied), Some(&PNode::Adt(ItemKey(0xDEAD_BEEF_CAFE_BABE), list)));
 

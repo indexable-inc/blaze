@@ -987,7 +987,7 @@ mod reuse_tests {
             after[victim] = mutated;
         } else {
             // Delete the victim row and optionally add a fresh row.
-            after.remove(victim);
+            after.remove_shift(victim);
             if tape.bool("add") {
                 let fresh = draw_row(tape, krate, (n + 20) as u8);
                 dirty.push(BucketKey::of(&fresh).hash());

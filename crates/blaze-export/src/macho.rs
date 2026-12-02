@@ -2095,6 +2095,7 @@ mod par_tests {
             natives: None,
             exports: &[],
             inits: &[],
+            bootstrap_init: None,
             symbol_names: &sym_names,
             producer: None,
         };

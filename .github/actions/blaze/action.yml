@@ -46,12 +46,12 @@ runs:
         REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
       run: |
         set -euo pipefail
-        bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+        export BLAZE_HOME="$blaze_home"
+        bin="$blaze_home/bin"
         export PATH="$bin:$PATH"
         echo "$bin" >> "$GITHUB_PATH"
         version="$(tr -d '[:space:]' < .github/blaze-cli-version)"
-        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
-        export BLAZE_HOME="$blaze_home"
         pinned_toolchain=""
         if [ -f crates/blaze-toolchain/PINNED ]; then
           pinned_toolchain="$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"

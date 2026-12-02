@@ -1315,11 +1315,11 @@ mod tests {
 
         // struct RawBuf<T, A> { ptr: *mut T, cap: usize, alloc: A }
         let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
-        let raw_buf_t_a = fx.adt(raw_buf, &[p0, p1]);
+        let raw_buf_t_a = Fx::adt(&mut fx, raw_buf, &[p0, p1]);
 
         // struct Vec<T, A> { buf: RawBuf<T, A>, len: usize }
         let vec_adt = fx.strukt("Vec", 2, &[("buf", raw_buf_t_a), ("len", usize_)]);
-        let vec_u8_a = fx.adt(vec_adt, &[u8_, p0]);
+        let vec_u8_a = Fx::adt(&mut fx, vec_adt, &[u8_, p0]);
 
         // #[blaze::sans_io] struct SignedSliceResponse<A: Allocator> { header: u32, records: Vec<u8, A> }
         let signed_slice_resp = fx.strukt(
@@ -1331,7 +1331,7 @@ mod tests {
 
         // Opaque external `OpaqueVec<T, A>` with no ADT body in `world`.
         let opaque_vec_key = ItemKey(0x7777);
-        let opaque_vec_u8_a = fx.adt(opaque_vec_key, &[u8_, p0]);
+        let opaque_vec_u8_a = Fx::adt(&mut fx, opaque_vec_key, &[u8_, p0]);
         let opaque_resp = fx.strukt("OpaqueResp", 1, &[("records", opaque_vec_u8_a)]);
         fx.set_attrs(opaque_resp, TypeAttrs(TypeAttrs::SANS_IO));
 
@@ -1478,10 +1478,10 @@ mod tests {
 
         // `RawBuf<T, A>` and `Vec<T, A>`.
         let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
-        let raw_buf_t_a = fx.adt(raw_buf, &[p0, p1]);
+        let raw_buf_t_a = Fx::adt(&mut fx, raw_buf, &[p0, p1]);
         let vec_adt = fx.strukt("Vec", 2, &[("buf", raw_buf_t_a), ("len", usize_)]);
-        let vec_u8_a = fx.adt(vec_adt, &[u8_, p0]);
-        let vec_t_b = fx.adt(vec_adt, &[p0, p1]);
+        let vec_u8_a = Fx::adt(&mut fx, vec_adt, &[u8_, p0]);
+        let vec_t_b = Fx::adt(&mut fx, vec_adt, &[p0, p1]);
 
         // 1. `SignedSliceResponse<A: Allocator> { records: Vec<u8, A> }`
         let resp_alloc = fx.strukt("SignedSliceResponse", 1, &[("records", vec_u8_a)]);
@@ -1575,7 +1575,7 @@ mod tests {
 
         // Unmanaged `FrameVec<T> { ptr: *mut T, len: u32, cap: u32 }` (no allocator capability).
         let frame_vec = fx.strukt("FrameVec", 1, &[("ptr", ptr_p0), ("len", u32_), ("cap", u32_)]);
-        let frame_vec_u8 = fx.adt(frame_vec, &[u8_]);
+        let frame_vec_u8 = Fx::adt(&mut fx, frame_vec, &[u8_]);
 
         // `[u8; 32]` fixed byte array.
         let len_32 = fx.ty(PNode::ConstValue { ty: usize_, bits: 32 });
@@ -1584,7 +1584,7 @@ mod tests {
         // A `#[blaze::capability]` type referenced only behind a `fn(&Mutex) -> u32` pointer.
         let mutex_cap = fx.strukt("Mutex", 0, &[("state", u32_)]);
         fx.set_attrs(mutex_cap, TypeAttrs(TypeAttrs::CAPABILITY));
-        let mutex_ty = fx.adt(mutex_cap, &[]);
+        let mutex_ty = Fx::adt(&mut fx, mutex_cap, &[]);
         let ref_mutex = fx.r(crate::ids::Mutbl::Not, mutex_ty);
         let fn_sig = fx.list(&[ref_mutex, u32_]);
         let fn_ptr = fx.ty(PNode::FnPtr(
@@ -1636,27 +1636,27 @@ mod tests {
         // `#[blaze::capability]` OS/sync/IO authorities.
         let mutex_cap = fx.strukt("Mutex", 0, &[("state", u32_)]);
         fx.set_attrs(mutex_cap, TypeAttrs(TypeAttrs::CAPABILITY));
-        let mutex_ty = fx.adt(mutex_cap, &[]);
+        let mutex_ty = Fx::adt(&mut fx, mutex_cap, &[]);
 
         let io_cap = fx.strukt("Io", 0, &[("ring_fd", u32_)]);
         fx.set_attrs(io_cap, TypeAttrs(TypeAttrs::CAPABILITY));
-        let io_ty = fx.adt(io_cap, &[]);
+        let io_ty = Fx::adt(&mut fx, io_cap, &[]);
 
         let fs_cap = fx.strukt("Fs", 0, &[("dir_fd", u32_)]);
         fx.set_attrs(fs_cap, TypeAttrs(TypeAttrs::CAPABILITY));
-        let fs_ty = fx.adt(fs_cap, &[]);
+        let fs_ty = Fx::adt(&mut fx, fs_cap, &[]);
 
         // Transitive chain: `DriverCtx { storage: Storage }` -> `Storage { fs: Fs }`.
         let storage = fx.strukt("Storage", 0, &[("fs", fs_ty)]);
-        let storage_ty = fx.adt(storage, &[]);
+        let storage_ty = Fx::adt(&mut fx, storage, &[]);
         let driver_ctx = fx.strukt("DriverCtx", 0, &[("storage", storage_ty)]);
-        let driver_ctx_ty = fx.adt(driver_ctx, &[]);
+        let driver_ctx_ty = Fx::adt(&mut fx, driver_ctx, &[]);
 
         // Generic container `Vec<T, A>` -> `RawBuf<T, A>` -> `alloc: A`.
         let raw_buf = fx.strukt("RawBuf", 2, &[("ptr", ptr_p0), ("cap", usize_), ("alloc", p1)]);
-        let raw_buf_t_a = fx.adt(raw_buf, &[p0, p1]);
+        let raw_buf_t_a = Fx::adt(&mut fx, raw_buf, &[p0, p1]);
         let vec_adt = fx.strukt("Vec", 2, &[("buf", raw_buf_t_a), ("len", usize_)]);
-        let vec_u8_a = fx.adt(vec_adt, &[u8_, p0]);
+        let vec_u8_a = Fx::adt(&mut fx, vec_adt, &[u8_, p0]);
 
         let ref_io = fx.r(crate::ids::Mutbl::Not, io_ty);
         let mut_ref_fs = fx.r(crate::ids::Mutbl::Mut, fs_ty);
@@ -1821,25 +1821,25 @@ mod tests {
         // `#[blaze::coarse_key] struct CoarseDigest { bits: u32 }`
         let coarse_adt = fx.strukt("CoarseDigest", 0, &[("bits", u32_)]);
         fx.set_attrs(coarse_adt, TypeAttrs(TypeAttrs::COARSE_KEY));
-        let coarse_ty = fx.adt(coarse_adt, &[]);
+        let coarse_ty = Fx::adt(&mut fx, coarse_adt, &[]);
 
         // Plain item-grained key `struct ItemId { bits: u32 }`
         let fine_adt = fx.strukt("ItemId", 0, &[("bits", u32_)]);
-        let fine_ty = fx.adt(fine_adt, &[]);
+        let fine_ty = Fx::adt(&mut fx, fine_adt, &[]);
 
         // Wrapper struct `struct Wrapper { digest: CoarseDigest }`
         let wrapper_adt = fx.strukt("Wrapper", 0, &[("digest", coarse_ty)]);
-        let wrapper_ty = fx.adt(wrapper_adt, &[]);
+        let wrapper_ty = Fx::adt(&mut fx, wrapper_adt, &[]);
 
         // Generic `Option<T>` and `Result<T, E>` (opaque ADTs in world)
         let opt_key = ItemKey(0x9001);
         let res_key = ItemKey(0x9002);
-        let opt_coarse = fx.adt(opt_key, &[coarse_ty]);
-        let res_coarse = fx.adt(res_key, &[u32_, coarse_ty]);
+        let opt_coarse = Fx::adt(&mut fx, opt_key, &[coarse_ty]);
+        let res_coarse = Fx::adt(&mut fx, res_key, &[u32_, coarse_ty]);
 
         // Generic struct `struct Boxed<T> { inner: T }`
         let boxed_adt = fx.strukt("Boxed", 1, &[("inner", p0)]);
-        let boxed_coarse = fx.adt(boxed_adt, &[coarse_ty]);
+        let boxed_coarse = Fx::adt(&mut fx, boxed_adt, &[coarse_ty]);
 
         let ref_coarse = fx.r(crate::ids::Mutbl::Not, coarse_ty);
         let slice_coarse = fx.ty(PNode::Slice(coarse_ty));

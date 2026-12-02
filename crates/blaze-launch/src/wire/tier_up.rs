@@ -337,7 +337,7 @@ mod tests {
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
-        assert_eq!(cbor::check(item).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpUp::decode(item), Ok((9, req)));
         assert!(TierUpDown::decode(item).is_err());
         assert!(Up::decode(item).is_err());
@@ -350,7 +350,7 @@ mod tests {
         enable.encode(1, &mut buf).expect("encode TierUpEnable");
         let (item, _) = split(&buf).expect("split").expect("whole");
         assert!(is_tier_up_frame(item));
-        assert_eq!(cbor::check(item).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpDown::decode(item), Ok((1, enable)));
 
         let ready = TierUpDown::Ready(TierUpReady {
@@ -364,7 +364,7 @@ mod tests {
         ready.encode(10, &mut buf).expect("encode TierUpReady");
         let (item, _) = split(&buf).expect("split").expect("whole");
         assert!(is_tier_up_frame(item));
-        assert_eq!(cbor::check(item).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpDown::decode(item), Ok((10, ready)));
         assert!(TierUpUp::decode(item).is_err());
         for cut in 0..item.len() {
@@ -377,7 +377,7 @@ mod tests {
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
-        assert_eq!(cbor::check(item).map_err(|e| alloc::format!("{e}")), Ok(()));
+        assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpDown::decode(item), Ok((11, skip)));
         assert!(TierUpUp::decode(item).is_err());
         assert!(Up::decode(item).is_err());

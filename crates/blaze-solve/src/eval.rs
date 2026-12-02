@@ -3235,13 +3235,13 @@ mod project_fresh_tests {
         let Ok(Some((kc, oc))) = plain_key(&tys, TypingMode::Analysis, g_const) else { panic!("expected ProjectFresh key for g_const") };
         let Ok(Some((ke, _))) = plain_key(&tys, TypingMode::Analysis, g_env1) else { panic!("expected ProjectFresh key for g_env1") };
 
-        assert_eq!(k1, k2);
+        assert!(k1 == k2);
         assert!(matches!(k1.pred, PlainPred::ProjectFresh(_, VarKind::Ty)));
         assert_eq!(o1, Some(v1));
         assert_eq!(o2, Some(v2));
-        assert_ne!(k1, kc);
+        assert!(k1 != kc);
         assert_eq!(oc, Some(vc));
-        assert_ne!(k1, ke);
+        assert!(k1 != ke);
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);

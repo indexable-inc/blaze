@@ -222,9 +222,9 @@ pub(crate) fn body_of<'b>(root: &'b BodyRoot, buffer: &'b [u8]) -> Result<BodyRe
 #[cfg(test)]
 mod tests {
     use core::mem::offset_of;
-    use std::alloc::Global;
 
     use blaze_format_core::AlignedIn;
+    use blaze_own::testing::TestHeap;
 
     use super::{BodyRoot, OpenError, VERSION, encode, open};
 
@@ -232,9 +232,9 @@ mod tests {
     /// [`OpenError::Version`] (rule persisted-state-round-trips).
     #[test]
     fn rejects_previous_version() {
-        let body = crate::parse("local _0: t0 return\nbb0:\n  return\n", Global).expect("minimal body parses");
-        let mut bytes = encode(&body.view(), Global);
-        let current = AlignedIn::copy_from(&bytes, Global);
+        let body = crate::parse("local _0: t0 return\nbb0:\n  return\n", TestHeap).expect("minimal body parses");
+        let mut bytes = encode(&body.view(), TestHeap);
+        let current = AlignedIn::copy_from(&bytes, TestHeap);
         assert!(open(&current).is_ok(), "control: current version opens");
 
         let header = blaze_format_core::header(&current).expect("header opens");
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(&bytes[version_at..version_at + 4], &VERSION.to_le_bytes()[..]);
         bytes[version_at..version_at + 4].copy_from_slice(&previous.to_le_bytes());
 
-        let old = AlignedIn::copy_from(&bytes, Global);
+        let old = AlignedIn::copy_from(&bytes, TestHeap);
         assert_eq!(open(&old).err(), Some(OpenError::Version { found: 5, want: VERSION }));
     }
 }

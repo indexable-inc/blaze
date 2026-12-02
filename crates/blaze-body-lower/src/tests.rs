@@ -1623,7 +1623,7 @@ fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip()
     // (a) OffsetOf on a tuple `(u32, u32)` with field `Name::of_index(1)`.
     {
         let mut b1 = Bb::new();
-        let x = b1.int_valued(Some(IntSuffix::Usize), 0);
+        let x = b1.int_valued(Some(IntSuffix::Uint(UintTy::Usize)), 0);
         let sx = b1.semi(x);
         let root = b1.block(&[sx], None);
         let c = checked(&fx, &b1, owner, root);

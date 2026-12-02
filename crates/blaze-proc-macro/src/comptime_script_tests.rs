@@ -1085,7 +1085,7 @@ fn run_traced_rustc_spawn(
     let (r_fd, w_fd) = sys.pipe().expect("pipe");
     let act = sys.actions_new();
     sys.actions_dup2(act, w_fd.0, 1).expect("dup2 stdout");
-    // Program comes from `env::var("RUSTC")` (`"rustc"`), routed directly to `Route::Rustc`.
+    // asks blaze: simulates a build script spawning $RUSTC, routed directly to Route::Rustc (not host rustc)
     sys.spawn(b"rustc", args_nul, b"", Some(act)).expect("spawn rustc");
     pump_sys_host(&mut sys, &mut host, &mut driver, &mut now, alloc)?;
     let (_pid, status) = match sys.result().expect("spawn result") {

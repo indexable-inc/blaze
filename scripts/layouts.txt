@@ -296,14 +296,14 @@ crates/blaze-world/src/lib_features_record.rs	MAGIC	none
 crates/blaze-world/src/lib_features_record.rs	VERSION	none
 crates/harness/harness-chat-library/src/index.rs	SCHEMA	none
 crates/harness/harness-chat-library/src/source.rs	MAGIC	none
-crates/harness/harness-chat-library/src/source/parser.rs	MAGIC	none
 crates/harness/harness-native-render/src/gpu.rs	PIXEL_FORMAT	not persisted: a GPU pixel format
 crates/harness/harness-native-render/src/paint.rs	LAYOUTS_KEPT	not persisted: a cache's size
 crates/harness/harness-native/src/app/stats.rs	LAYOUT	not persisted: a stat's name
 crates/harness/harness-native/src/world_api.rs	SCHEMA	not persisted: the world socket's messages
 crates/harness/harness-proto/src/lib.rs	SCHEMA	none
 crates/harness/harness-proto/src/log.rs	MAGIC	none
-crates/harness/harness-vt/src/lib.rs	GHOSTTY_VERSION_FALLBACK	not persisted: a Ghostty release
+crates/harness/harness-vt/src/lib.rs	GHOSTTY_VERSION	not persisted: a Ghostty release
+crates/harness/harness-vt/src/lib.rs	XTVERSION	not persisted: terminal XTVERSION response string
 crates/harness/harness/src/archive.rs	SCHEMA	none
 crates/harness/harness/src/db.rs	SCHEMA	none
 crates/syntax-tree/src/flat/image.rs	IMAGE_LAYOUT	none
@@ -357,8 +357,6 @@ crates/blaze-body/src/unified.rs	UNIFIED_VERSION	none
 crates/blaze-cli/src/boot_image.rs	MAGIC	none
 crates/blaze-cli/src/boot_image.rs	VERSION	none
 crates/blaze-cli/src/engine_check.rs	RESPLIT_SIDECAR_MAGIC	none
-crates/blaze-cli/src/native_module_compile.rs	EXPANSIONS_V2_MAGIC	none
-crates/blaze-cli/src/own_process.rs	BLZLIR02_MAGIC	none
 crates/blaze-cli/src/store/published.rs	BZTS_MAGIC	none
 crates/blaze-cli/src/store/published.rs	BZTS_VERSION	none
 crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	none
@@ -380,3 +378,59 @@ crates/blaze-launch/src/wire/tier_up.rs	TIER_UP_SCHEMA	not persisted: live backg
 crates/blaze-scope/src/held_bodies_record.rs	MAGIC	none
 crates/blaze-scope/src/held_bodies_record.rs	VERSION	none
 crates/blaze-ty/src/pod_ty.rs	MAX_LAYOUT_BYTES	not persisted: compile-time cap on PodTy layout byte map size
+crates/blaze-state/src/lib.rs	SCHEMA_HASH	none
+crates/blaze-state/src/schema.rs	SCHEMA_HASH	none
+crates/blaze-std/src/block/wal.rs	WAL_MAGIC	none
+crates/blaze-std/src/cli/cache.rs	CACHE_MAGIC	none
+crates/blaze-std/src/telemetry/rpc.rs	RPC_VERSION	not persisted: live telemetry RPC wire protocol version
+crates/blaze-std/src/telemetry/rpc.rs	SNAPSHOT_VERSION	not persisted: live telemetry snapshot wire protocol version
+crates/blaze-build-script/src/safety.rs	REFUSAL_MAGIC	none
+crates/blaze-build/src/schema_hash.rs	SCHEMA_DOMAIN	none
+crates/blaze-bzip2/src/decode.rs	BLOCK_MAGIC	not persisted: standard bzip2 stream block header magic
+crates/blaze-bzip2/src/decode.rs	END_MAGIC	not persisted: standard bzip2 stream end-of-stream magic
+crates/blaze-causal/src/model.rs	CAUSAL_SCHEMA	none
+crates/blaze-causal/src/parquet.rs	META_SCHEMA	none
+crates/blaze-cli-spec/src/blaze_app.rs	CI_FORMAT_VALUES	not persisted: CLI flag value choices
+crates/blaze-cli-spec/src/blaze_app.rs	TODO_FORMAT_VALUES	not persisted: CLI flag value choices
+crates/blaze-cli-spec/src/blaze_app.rs	VERSION_CMD	not persisted: CLI subcommand spec
+crates/blaze-cli/src/code_pool/unified.rs	BLZLIR02_MAGIC	none
+crates/blaze-cli/src/launcher_stub.rs	GEOM_MAGIC	not persisted: in-binary patched launcher geometry header magic
+crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_MAGIC	not persisted: in-process native proc-macro harness wire magic
+crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_PROTO_VERSION	not persisted: in-process native proc-macro harness wire version
+crates/blaze-cli/src/native_sysroot.rs	EXPANSIONS_V2_MAGIC	none
+crates/blaze-cli/src/native_sysroot.rs	SYSROOT_META_MAGIC	none
+crates/blaze-cli/src/run_ids.rs	SHARD_MAGIC	none
+crates/blaze-cli/src/run_ids.rs	SHARD_VERSION	none
+crates/blaze-cli/src/run_parent.rs	BLZLIR02_MAGIC	none
+crates/blaze-code-db/src/format.rs	ATTESTATION_MAGIC	none
+crates/blaze-code-db/src/format.rs	ATTESTATION_VERSION	none
+crates/blaze-code-db/src/format.rs	BLOB_MAGIC	none
+crates/blaze-code-db/src/format.rs	BLOB_VERSION	none
+crates/blaze-code-db/src/format.rs	INDEX_MAGIC	none
+crates/blaze-code-db/src/format.rs	INDEX_VERSION	none
+crates/blaze-code-db/src/format.rs	MODULE_MAGIC	none
+crates/blaze-code-db/src/format.rs	MODULE_VERSION	none
+crates/blaze-code-db/src/format.rs	REFS_MAGIC	none
+crates/blaze-code-db/src/format.rs	REFS_VERSION	none
+crates/blaze-code-db/src/format.rs	SNAPSHOT_MAGIC	none
+crates/blaze-code-db/src/format.rs	SNAPSHOT_VERSION	none
+crates/blaze-code-db/src/format.rs	SUPERBLOCK_MAGIC	none
+crates/blaze-code-db/src/format.rs	SUPERBLOCK_VERSION	none
+crates/blaze-code-db/src/ingest.rs	ITEM_META_MAGIC	none
+crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
+crates/blaze-git/src/wal.rs	BGWL_MAGIC	none
+crates/blaze-git/src/wal.rs	BGWS_MAGIC	none
+crates/blaze-gpu-emit/src/spirv.rs	SPIRV_MAGIC	not persisted: Khronos SPIR-V binary specification magic
+crates/blaze-gpu-emit/src/spirv.rs	SPIRV_VERSION_1_6	not persisted: Khronos SPIR-V 1.6 specification version
+crates/blaze-ladder/src/front2/buckets/records.rs	WIDEN_REPLY_MAGIC	none
+crates/blaze-lint/src/rules/discarded_error.rs	CONVERSION	not persisted: lint rule table of error conversion methods
+crates/blaze-lint/src/rules/discarded_error.rs	CONVERSIONS	not persisted: lint rule table of error conversion methods
+crates/blaze-llvm/src/lib.rs	PINNED_LLVM_VERSION	not persisted: pinned LLVM version string
+crates/blaze-llvm/src/wire.rs	MAGIC	not persisted: LLVM helper IPC wire magic
+crates/blaze-llvm/src/wire.rs	VERSION	not persisted: LLVM helper IPC wire version
+crates/blaze-mcp/src/lib.rs	DEFAULT_SERVER_VERSION	not persisted: MCP initialize server version string
+crates/blaze-mcp/src/lib.rs	PROTOCOL_VERSION	not persisted: MCP JSON-RPC protocol version string
+crates/blaze-mem/src/chunk_bump.rs	SUB_MAGIC	none
+crates/blaze-remote/src/pack.rs	PACK_MAGIC	none
+crates/blaze-remote/src/pack.rs	PACK_VERSION	none
+crates/blaze-state/src/diff.rs	MAX_SCHEMA_WALK	not persisted: compile-time cap on schema diff traversal

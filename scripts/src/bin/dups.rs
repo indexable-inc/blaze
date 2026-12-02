@@ -6491,7 +6491,11 @@ pub fn profile_path(v: u32) -> (&'static str, String) {
     assert!(blaze_root.is_some(), "missed maximal shared structural substring `.acme/v2/`: got {shared_subs:?}");
     assert_eq!(blaze_root.unwrap().distinct_literals, 4, "expected 4 distinct literals under `.acme/v2/`");
     assert!(
-        !shared_subs.iter().any(|info| info.text == "acme/v2/" || info.text == ".acme/v2/s" || info.text.contains("cme/v2")),
+        !shared_subs.iter().any(|info| {
+            info.text == "acme/v2/"
+                || info.text == ".acme/v2/s"
+                || (info.text != ".acme/v2/" && info.text.contains("cme/v2"))
+        }),
         "noisy jagged or subsumed fragment emitted: {shared_subs:?}"
     );
 

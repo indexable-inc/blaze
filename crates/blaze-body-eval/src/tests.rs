@@ -2341,10 +2341,10 @@ bb0:
 #[test]
 fn eval_unified_bzir01_offset_of_cstr_and_bzcv01_round_trip() {
     use blaze_body::{
-        BlockKind, BodyBuilder, LocalDecl, LocalKind, Mutbl, Operand, Role, Span, StmtKind,
+        BlockKind, BodyBuilder, LocalDecl, LocalKind, Operand, Role, Span, StmtKind,
         UnifiedInput, Value,
     };
-    use blaze_typeck::{ExprId, Name, PNode, UintTy};
+    use blaze_typeck::{ExprId, Mutbl, Name, PNode, UintTy};
 
     let (tw, _t) = world();
     let a = heap().alloc();
