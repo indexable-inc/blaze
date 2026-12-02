@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: How one command uses every core and holds little memory: one work-stealing thread pool and no fibers; item-grain tasks that never block (a task that lacks a fact returns `Need`, parks, and resumes when the producers have merged; nothing starts over, D157, D161); no global interner; a frame per worker reset per item; records as the only thing that outlives a task; footprint as the one measure; a refused allocation as a typed failure of one job; determinism by sorting at record boundaries; then the pieces still to build.
+summary: "How one command uses every core and holds little memory: one work-stealing thread pool and no fibers; item-grain tasks that never block (a task that lacks a fact returns `Need`, parks, and resumes when the producers have merged; nothing starts over, D157, D161); no global interner; a frame per worker reset per item; records as the only thing that outlives a task; footprint as the one measure; a refused allocation as a typed failure of one job; determinism by sorting at record boundaries; then the pieces still to build."
 date: 2026-11-17
 ---
 # Parallelism on 128 cores, and on a Mac

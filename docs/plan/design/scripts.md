@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Python leaves the repository: Rust scripts run by blaze (`blaze run script.rs`, bstd, typed input, stage 0) replace every remaining `.py` file, in two tiers, with the order of the ports, the guard that the list only shrinks, and each port's parity check.
+summary: "Python leaves the repository: Rust scripts run by blaze (`blaze run script.rs`, bstd, typed input, stage 0) replace every remaining `.py` file, in two tiers, with the order of the ports, the guard that the list only shrinks, and each port's parity check."
 date: 2026-11-11
 ---
 # Scripts in Rust, run by blaze

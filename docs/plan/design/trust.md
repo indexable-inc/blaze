@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Secure by default for dependencies. Every crate that is not a workspace member is denied `unsafe` and every ambient capability (fs, net, process, env, clock, thread, global state, randomness, FFI, build script, proc macro) unless the root manifest's `[workspace.metadata.blaze.trust]` grants it by name, with a reason and optionally an exact version. The `blaze::trust` lints read this off the effect walk with one shortest witness each; `blaze audit grants` prints the table a workspace needs today. Built: `workspace_unsafe` only (blaze-lint); the `dependency_*` lints are declared in blaze-lint-defs with no check behind them, and nothing reads the table.
+summary: "Secure by default for dependencies. Every crate that is not a workspace member is denied `unsafe` and every ambient capability (fs, net, process, env, clock, thread, global state, randomness, FFI, build script, proc macro) unless the root manifest's `[workspace.metadata.blaze.trust]` grants it by name, with a reason and optionally an exact version. The `blaze::trust` lints read this off the effect walk with one shortest witness each; `blaze audit grants` prints the table a workspace needs today. Built: `workspace_unsafe` only (blaze-lint); the `dependency_*` lints are declared in blaze-lint-defs with no check behind them, and nothing reads the table."
 date: 2026-11-13
 ---
 # Trust: dependencies get only what the workspace grants

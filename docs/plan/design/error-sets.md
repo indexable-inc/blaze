@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Error sets (edition change 2). A function's error type is the exact set of failures it may return, written `A | B` under `#![blaze::error_unions]`. `?` widens a member or a smaller set into a larger one, a set the body's failures do not fit is an error naming the call, the member and the set, a `match` covers every member, `Result<T, _>` infers the set, and the set costs what the hand-written enum costs. Built on the new layer: the type, widening, parsing, matching and inferred sets. Left: the diagnostic's words, the bstd port (its signature list is here) and a member order that survives a rename.
+summary: "Error sets (edition change 2). A function's error type is the exact set of failures it may return, written `A | B` under `#![blaze::error_unions]`. `?` widens a member or a smaller set into a larger one, a set the body's failures do not fit is an error naming the call, the member and the set, a `match` covers every member, `Result<T, _>` infers the set, and the set costs what the hand-written enum costs. Built on the new layer: the type, widening, parsing, matching and inferred sets. Left: the diagnostic's words, the bstd port (its signature list is here) and a member order that survives a rename."
 date: 2026-11-12
 ---
 # Error sets

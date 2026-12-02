@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: The debug info of an image `blaze build` exports goes in a side file every debugger and std's backtrace find unaided (ELF `<name>.debug` by `.gnu_debuglink` with a CRC that is a function of the build id, Mach-O `<name>.dSYM` by `LC_UUID`), kept as per-function records so an edit rewrites only its functions' records; a build id of what the image holds, not of its directory. Not built: crates/blaze-export writes no debug info today. A program `run` places is described to a debugger by the GDB JIT interface (crates/blaze-launch-rt/src/jit_debug.rs) instead.
+summary: "The debug info of an image `blaze build` exports goes in a side file every debugger and std's backtrace find unaided (ELF `<name>.debug` by `.gnu_debuglink` with a CRC that is a function of the build id, Mach-O `<name>.dSYM` by `LC_UUID`), kept as per-function records so an edit rewrites only its functions' records; a build id of what the image holds, not of its directory. Not built: crates/blaze-export writes no debug info today. A program `run` places is described to a debugger by the GDB JIT interface (crates/blaze-launch-rt/src/jit_debug.rs) instead."
 date: 2026-11-10
 ---
 # Debug info beside the executable
