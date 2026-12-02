@@ -739,9 +739,18 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
     }
 
     // Deterministic canonical output order independent of slice arrival order (Rule 25).
-    shader_changes
-        .as_mut_slice()
-        .sort_unstable_by_key(|e| e.shader_id);
+    // Uses in-place insertion sort instead of `slice::sort_unstable_by_key` so linear
+    // `ShaderDeltaEntry` values never pass through a non-linear generic `core` function.
+    let sc = shader_changes.as_mut_slice();
+    let mut si = 1usize;
+    while si < sc.len() {
+        let mut sj = si;
+        while sj > 0 && sc[sj - 1].shader_id > sc[sj].shader_id {
+            sc.swap(sj - 1, sj);
+            sj -= 1;
+        }
+        si += 1;
+    }
 
     let mut const_changes = UnmanagedVec::new();
     let mut unchanged_consts = 0u32;
@@ -1007,13 +1016,13 @@ mod tests {
             }
             incompat_delta.free(&alloc);
 
-            // Free all branded allocations cleanly.
-            for b in old_slice {
-                b.free(&alloc);
-            }
-            for b in new_compat_slice {
-                b.free(&alloc);
-            }
+            // Free all branded allocations cleanly (destructure linear arrays directly).
+            let [old0, old1] = old_slice;
+            old0.free(&alloc);
+            old1.free(&alloc);
+            let [new0, new1] = new_compat_slice;
+            new0.free(&alloc);
+            new1.free(&alloc);
             b_msl_new_incompat.free(&alloc);
             lut_old.free(&alloc);
             lut_new.free(&alloc);

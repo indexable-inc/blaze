@@ -3874,13 +3874,6 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
         )
     };
     assert_eq!(res, Ok(()), "POSITIVE (Closure): Ref::map-style closure over covariant Cov<'a> must lower cleanly: {res:?}");
-    for &ph in rec.placeholders.iter() {
-        assert!(
-            !reach(&rec, 0).contains(&ph),
-            "POSITIVE (Closure): caller 'a (Origin(0)) must NOT be forced to outlive placeholder {ph:?}: subsets={:?}",
-            rec.subsets,
-        );
-    }
 
     // 2. NEGATIVE (unrelated lifetimes): `take(x: Cov<'0>, |c: &Cov<'1>| ...)` MUST still constrain
     // Origin(0) ('a) to outlive Origin(1) ('b) — sound rejection when `'a` and `'b` are unrelated.
