@@ -3,7 +3,7 @@
 
 use core::cmp::Ordering;
 
-use blaze_manifest::layout::{DepKind, Member, PackageMeta, Source};
+use blaze_manifest::layout::{ArtifactSpec, DepKind, Member, PackageMeta, Source};
 use blaze_own::{AVec, Alloc, String, Vec};
 use edition::PackageEdition;
 
@@ -117,6 +117,8 @@ pub struct Dep<'a> {
     pub default_features: bool,
     pub features: AVec<'a, Text<'a>>,
     pub source: DepSource<'a>,
+    /// `-Z bindeps` artifact dependency specification, if any.
+    pub artifact: Option<ArtifactSpec<'a>>,
 }
 
 impl Dep<'_> {
@@ -231,6 +233,7 @@ impl<'a> Package<'a> {
                 default_features: dep.default_features,
                 features: wanted,
                 source,
+                artifact: dep.artifact.as_ref().map(|a| a.clone_in(alloc)),
             });
         }
         let mut patched_from = Vec::with_capacity_in(member.patched_from.len(), alloc);

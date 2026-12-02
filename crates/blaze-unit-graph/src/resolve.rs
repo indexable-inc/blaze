@@ -622,6 +622,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
                 let dep = &package.deps[e as usize];
+                if dep.artifact.is_some() {
+                    return Ok(());
+                }
                 let child_id = self.locked(id, package, e as usize)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
@@ -637,6 +640,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
                 let dep = &package.deps[e as usize];
+                if dep.artifact.is_some() {
+                    return Ok(());
+                }
                 let child_id = self.locked(id, package, e as usize)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
@@ -755,6 +761,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let (on_target, _) = self.holds[id.index()][e];
                 if !on_target || (dep.optional && !get(&st.active[n], e)) {
                     continue;
+                }
+                if let Some(artifact) = &dep.artifact {
+                    return Err(UnitError::ArtifactDependency {
+                        package: package.name.clone(),
+                        dep: dep.key.clone(),
+                        kind: dep.kind,
+                        artifact: artifact.clone_in(self.alloc),
+                    });
                 }
                 let child_id = self.locked(id, package, e)?;
                 let Answer::Read(child) = &self.answers[child_id.index()] else { return Ok(Vec::new_in(self.alloc)) };
@@ -926,6 +940,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 };
                 if !on || (dep.optional && !get(&st.active[n as usize], e)) {
                     continue;
+                }
+                if let Some(artifact) = &dep.artifact {
+                    return Err(UnitError::ArtifactDependency {
+                        package: package.name.clone(),
+                        dep: dep.key.clone(),
+                        kind: dep.kind,
+                        artifact: artifact.clone_in(alloc),
+                    });
                 }
                 let child_id = self.locked(id, package, e)?;
                 let child = match &self.answers[child_id.index()] {

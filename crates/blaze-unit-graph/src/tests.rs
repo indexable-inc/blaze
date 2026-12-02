@@ -268,6 +268,7 @@ impl P {
                 default_features: d.default_features,
                 features: fs,
                 source: DepSource::Registry { req: d.req.as_ref().map(|r| t(r)) },
+                artifact: None,
             });
         }
         let mut bins = Vec::new_in(a());
@@ -1466,6 +1467,7 @@ version = \"0.1.0\"
         default_features: true,
         features: Vec::new_in(a()),
         source,
+        artifact: None,
     };
 
     let app_pkg = empty_pkg(
@@ -1591,6 +1593,7 @@ version = \"0.0.0\"
         default_features: true,
         features: Vec::new_in(a()),
         source,
+        artifact: None,
     };
     let shell = |bgit: DepSource<'static>| {
         pkg(
@@ -1694,6 +1697,7 @@ dependencies = [
         default_features: true,
         features: Vec::new_in(a()),
         source,
+        artifact: None,
     };
     let target = mac();
     let ask = || {
@@ -1810,6 +1814,7 @@ version = "2.0.0"
         default_features: true,
         features: Vec::new_in(a()),
         source: DepSource::Git { url: t(url) },
+        artifact: None,
     };
     let make_pkg = |name: &str, deps: Vs<Dep<'static>>, patched_from: Option<&str>| -> Package<'static> {
         let mut d = Vec::new_in(a());
@@ -2451,4 +2456,215 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript)
         .expect("wasm pm build script");
     assert_eq!(wasm_graph.host_unit_side(UnitId(pm_bs_idx as u32)), HostFeatureSide::Target);
+}
+
+/// Issue #601 (`-Z bindeps`): a workspace containing a member with an artifact dependency loads
+/// cleanly through `blaze_manifest::layout::Layout` + `Package::from_member`, unrelated members
+/// resolve and build normally, and selecting the artifact-dep member returns a narrow typed
+/// `UnitError::ArtifactDependency` naming the crate, dependency, table, and artifact kind (never
+/// silently compiling it as a normal library dependency).
+#[test]
+fn artifact_dependency_workspace_loads_and_refuses_narrowly() {
+    use blaze_manifest::layout::{ArtifactKind, Entry, Layout, Need, Pass as LayoutPass};
+
+    const ROOT_TOML: &str = "[workspace]\nmembers = [\"app\", \"tool\", \"other\", \"helper\", \"lib-and-bin\", \"app-lib\", \"app-dev\", \"app-opt\", \"app-win\"]\nresolver = \"2\"\n";
+    const TOOL_TOML: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[build-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    const OTHER_TOML: &str = "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n";
+    const HELPER_TOML: &str = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const LIB_AND_BIN_TOML: &str = "[package]\nname = \"lib-and-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const APP_LIB_TOML: &str = "[package]\nname = \"app-lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib-and-bin = { path = \"../lib-and-bin\", artifact = [\"bin:cli\", \"cdylib\"], lib = true, target = \"wasm32-unknown-unknown\" }\n";
+    const APP_DEV_TOML: &str = "[package]\nname = \"app-dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    const APP_OPT_TOML: &str = "[package]\nname = \"app-opt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntool = { path = \"../tool\", artifact = \"bin\", optional = true }\n";
+    const APP_WIN_TOML: &str = "[package]\nname = \"app-win\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(windows)'.dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+
+    let files: &[(&str, &str)] = &[
+        ("Cargo.toml", ROOT_TOML),
+        ("app/Cargo.toml", APP_TOML),
+        ("app/build.rs", "fn main() {}\n"),
+        ("app/src/main.rs", "fn main() {}\n"),
+        ("tool/Cargo.toml", TOOL_TOML),
+        ("tool/src/main.rs", "fn main() {}\n"),
+        ("other/Cargo.toml", OTHER_TOML),
+        ("other/src/lib.rs", "pub fn ok() {}\n"),
+        ("helper/Cargo.toml", HELPER_TOML),
+        ("helper/src/lib.rs", "pub fn help() {}\n"),
+        ("lib-and-bin/Cargo.toml", LIB_AND_BIN_TOML),
+        ("lib-and-bin/src/lib.rs", "pub fn lib() {}\n"),
+        ("lib-and-bin/src/bin/cli.rs", "fn main() {}\n"),
+        ("app-lib/Cargo.toml", APP_LIB_TOML),
+        ("app-lib/src/lib.rs", "pub fn use_it() {}\n"),
+        ("app-dev/Cargo.toml", APP_DEV_TOML),
+        ("app-dev/src/lib.rs", "pub fn dev_only() {}\n"),
+        ("app-opt/Cargo.toml", APP_OPT_TOML),
+        ("app-opt/src/lib.rs", "pub fn opt_only() {}\n"),
+        ("app-win/Cargo.toml", APP_WIN_TOML),
+        ("app-win/src/lib.rs", "pub fn win_only() {}\n"),
+    ];
+
+    let mut layout = Layout::new("", a()).expect("layout new");
+    let units = loop {
+        match layout.pass().expect("layout pass") {
+            LayoutPass::Done(u) => break u,
+            LayoutPass::Need(needs) => {
+                for need in needs.iter() {
+                    match need {
+                        Need::Manifest(path) => {
+                            let text = files.iter().find(|(p, _)| *p == path.as_str()).map(|(_, s)| *s);
+                            layout.manifest(path, text).expect("manifest");
+                        }
+                        Need::Listing(dir) => {
+                            let mut entries: Vs<Entry<'_>> = Vec::new_in(a());
+                            for (p, _) in files {
+                                let rest = if dir.is_empty() {
+                                    *p
+                                } else if let Some(r) = p.strip_prefix(dir.as_str()).and_then(|r| r.strip_prefix('/')) {
+                                    r
+                                } else {
+                                    continue;
+                                };
+                                let (name, is_dir) = match rest.find('/') {
+                                    Some(i) => (&rest[..i], true),
+                                    None => (rest, false),
+                                };
+                                if !entries.iter().any(|e| e.name == name) {
+                                    entries.push(Entry { name, is_dir });
+                                }
+                            }
+                            let opt = (!entries.is_empty()).then_some(entries.as_slice());
+                            layout.listing(dir, opt);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const LOCK: &str = r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "app-dev"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "app-lib"
+version = "0.1.0"
+dependencies = ["lib-and-bin"]
+
+[[package]]
+name = "app-opt"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "app-win"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "helper"
+version = "0.1.0"
+
+[[package]]
+name = "lib-and-bin"
+version = "0.1.0"
+
+[[package]]
+name = "other"
+version = "0.1.0"
+dependencies = ["helper"]
+
+[[package]]
+name = "tool"
+version = "0.1.0"
+"#;
+    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
+    let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
+    let target = mac();
+    let resolve_root = |root_name: &str, tests: bool, features: &[&str], target_desc: &TargetDesc<'static>| {
+        let mut roots = Vec::new_in(a());
+        roots.push(id_of(root_name));
+        let mut feats = Vec::new_in(a());
+        for f in features {
+            feats.push(t(f));
+        }
+        let ask = Ask { roots, features: feats, all_features: false, no_default_features: false, tests };
+        let mut res = Resolution::new(&lock, target_desc, &target, &ask, Resolver::V2, a());
+        for member in units.members.iter() {
+            let id = id_of(member.name.as_str());
+            res.member(id, Package::from_member(member, a())).expect("register workspace member");
+        }
+        res.pass()
+    };
+
+    // 1. Unrelated member `other` resolves cleanly even though `app` has artifact deps!
+    let other_graph = match resolve_root("other", true, &[], &target).expect("other must resolve") {
+        Pass::Done(g) => g,
+        Pass::Need(_) | Pass::Partial(_) => panic!("other should finish without needing anything"),
+    };
+    let other_names: Vs<&str> = other_graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
+    assert!(other_names.contains(&"other"));
+    assert!(other_names.contains(&"helper"));
+
+    // 2. Selecting `app` fails narrowly with `UnitError::ArtifactDependency` naming `app`, `tool`,
+    //    `DepKind::Build`, and `ArtifactKind::Bin`.
+    match resolve_root("app", false, &[], &target) {
+        Err(err @ UnitError::ArtifactDependency { .. }) => {
+            let msg = format_t!("{err}");
+            assert!(msg.as_str().contains("app"), "error should name crate `app`: {msg}");
+            assert!(msg.as_str().contains("tool"), "error should name dep `tool`: {msg}");
+            assert!(msg.as_str().contains("build-dependencies"), "error should name table: {msg}");
+            assert!(msg.as_str().contains("artifact = \"bin\""), "error should name artifact kind: {msg}");
+            if let UnitError::ArtifactDependency { package, dep, kind, artifact } = err {
+                assert_eq!((package.as_str(), dep.as_str(), kind), ("app", "tool", DepKind::Build));
+                assert_eq!(artifact.kinds.as_slice(), &[ArtifactKind::Bin]);
+                assert!(!artifact.lib);
+                assert!(artifact.target.is_none());
+            }
+        }
+        other => panic!("expected narrow ArtifactDependency error for `app`, got {}", matches!(other, Ok(_))),
+    }
+
+    // 3. Selecting `app-lib` (depends on a crate that ALSO has `src/lib.rs` with `lib = true`)
+    //    still refuses narrowly — never silently compiling it as a plain library dependency!
+    match resolve_root("app-lib", false, &[], &target) {
+        Err(UnitError::ArtifactDependency { package, dep, kind, artifact }) => {
+            assert_eq!((package.as_str(), dep.as_str(), kind), ("app-lib", "lib-and-bin", DepKind::Normal));
+            assert_eq!(artifact.kinds.len(), 2);
+            assert!(artifact.lib);
+            assert_eq!(artifact.target.as_ref().map(|s| s.as_str()), Some("wasm32-unknown-unknown"));
+        }
+        other => panic!("expected narrow ArtifactDependency error for `app-lib`, got {}", matches!(other, Ok(_))),
+    }
+
+    // 4. Dev-only artifact dep succeeds when `tests = false`, fails narrowly when `tests = true`.
+    assert!(matches!(resolve_root("app-dev", false, &[], &target), Ok(Pass::Done(_))));
+    assert!(matches!(
+        resolve_root("app-dev", true, &[], &target),
+        Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Dev, .. })
+            if package.as_str() == "app-dev" && dep.as_str() == "tool"
+    ));
+
+    // 5. Optional artifact dep succeeds when disabled, fails narrowly when enabled via `--features`.
+    assert!(matches!(resolve_root("app-opt", false, &[], &target), Ok(Pass::Done(_))));
+    assert!(matches!(
+        resolve_root("app-opt", false, &["tool"], &target),
+        Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Normal, .. })
+            if package.as_str() == "app-opt" && dep.as_str() == "tool"
+    ));
+
+    // 6. Platform-gated artifact dep (`cfg(windows)`) succeeds on macOS, fails narrowly on Windows.
+    assert!(matches!(resolve_root("app-win", false, &[], &target), Ok(Pass::Done(_))));
+    let windows = TargetDesc::new("x86_64-pc-windows-msvc", vec_t![CfgAtom::flag("windows", a())], a());
+    assert!(matches!(
+        resolve_root("app-win", false, &[], &windows),
+        Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Normal, .. })
+            if package.as_str() == "app-win" && dep.as_str() == "tool"
+    ));
 }
