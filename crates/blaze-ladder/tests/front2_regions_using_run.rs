@@ -14,12 +14,48 @@ const NEW: NewFront<'static> = NewFront {
     overflow: blaze_build::OverflowChecks::Off,
 };
 
-const HEAD: &str = r#"#![feature(no_core, lang_items)]
+const HEAD: &str = r#"#![feature(no_core, lang_items, unboxed_closures, rustc_attrs)]
 #![no_core]
 #![no_main]
 
 #[lang = "sized"]
 pub trait Sized {}
+
+#[lang = "unsize"]
+pub trait Unsize<T: ?Sized> {}
+
+#[lang = "coerce_unsized"]
+pub trait CoerceUnsized<T: ?Sized> {}
+
+impl<'a, 'b: 'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<&'a U> for &'b T {}
+
+#[lang = "dispatch_from_dyn"]
+pub trait DispatchFromDyn<T> {}
+
+impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> DispatchFromDyn<&'a U> for &'a T {}
+
+#[lang = "tuple_trait"]
+pub trait Tuple {}
+
+#[lang = "fn_once"]
+#[rustc_paren_sugar]
+pub trait FnOnce<Args: Tuple> {
+    #[lang = "fn_once_output"]
+    type Output;
+    extern "rust-call" fn call_once(self, args: Args) -> Self::Output;
+}
+
+#[lang = "fn_mut"]
+#[rustc_paren_sugar]
+pub trait FnMut<Args: Tuple>: FnOnce<Args> {
+    extern "rust-call" fn call_mut(&mut self, args: Args) -> Self::Output;
+}
+
+#[lang = "fn"]
+#[rustc_paren_sugar]
+pub trait Fn<Args: Tuple>: FnMut<Args> {
+    extern "rust-call" fn call(&self, args: Args) -> Self::Output;
+}
 
 #[lang = "copy"]
 pub trait Copy {}
@@ -793,9 +829,14 @@ impl NeedsUsing for Bad {
     }
 }
 
+fn call_needs<T: NeedsUsing>(x: &T) -> u32 using h: &HeapCtx {
+    x.work()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    0
+    region h = HeapCtx::new(1);
+    call_needs(&Bad) as i32
 }
 "#,
     );
@@ -806,15 +847,39 @@ pub extern "C" fn main() -> i32 {
 fn multi_region_return_and_param_sig_runs_cleanly() {
     let got = run_main(
         r#"
+pub struct AuxCtx {
+    pub tag: u32,
+    pub drops: Counter,
+}
+
+#[blaze::linear]
+pub struct AuxBuf {
+    pub id: u32,
+}
+
+impl<'a> DropWith<&'a AuxCtx> for AuxBuf {
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a AuxCtx) {
+        let AuxBuf { id: _ } = self;
+        cx.drops.add(1);
+    }
+}
+
+#[blaze::consumes]
+fn consume_aux(b: AuxBuf) -> u32 {
+    let AuxBuf { id } = b;
+    id
+}
+
 fn make_pair(a: u32, b: u32) -> (ArenaNode in r1, ArenaNode in r2) using r1: &HeapCtx, r2: &HeapCtx {
     let x: ArenaNode in r1 = ArenaNode { val: a + r1.tag };
     let y: ArenaNode in r2 = ArenaNode { val: b + r2.tag };
     (x, y)
 }
 
-fn make_buf_pair(a: u32, b: u32) -> (Buf in r1, Buf in r2) using r1: &HeapCtx, r2: &HeapCtx {
+fn make_buf_pair(a: u32, b: u32) -> (Buf in r1, AuxBuf in r2) using r1: &HeapCtx, r2: &AuxCtx {
     let x: Buf in r1 = Buf { id: a + r1.tag };
-    let y: Buf in r2 = Buf { id: b + r2.tag };
+    let y: AuxBuf in r2 = AuxBuf { id: b + r2.tag };
     (x, y)
 }
 
@@ -824,17 +889,24 @@ fn sum_pair(p: (ArenaNode in r1, ArenaNode in r2)) -> u32 using r1: &HeapCtx, r2
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    let h1 = HeapCtx::new(10);
-    let h2 = HeapCtx::new(20);
-    with r1 = &h1, r2 = &h2 {
-        let pair = make_pair(5, 7);
+    let s1 = {
+        let h1 = HeapCtx::new(10);
+        let h2 = HeapCtx::new(20);
+        with r1 = &h1, r2 = &h2 {
+            let pair = make_pair(5, 7);
+            sum_pair(pair) // 15 + 27 = 42
+        }
+    };
+    let s2 = {
+        region r1 = HeapCtx::new(10);
+        region r2 = AuxCtx { tag: 20, drops: Counter::new() };
         let (b1, b2) = make_buf_pair(1, 2);
-        let s = sum_pair(pair) + consume_buf(b1) + consume_buf(b2);
-        // 42 + 11 + 22 = 75
-        s as i32
-    }
+        consume_buf(b1) + consume_aux(b2) // 11 + 22 = 33
+    };
+    // 42 + 33 = 75
+    (s1 + s2) as i32
 }
 "#,
     );
-    assert_eq!(got, Ok(75), "expected multi-region return & param sig `(Buf in r1, Buf in r2)` => 75: {got:?}");
+    assert_eq!(got, Ok(75), "expected multi-region return & param sig `(Buf in r1, AuxBuf in r2)` => 75: {got:?}");
 }

@@ -3538,7 +3538,7 @@ mod dst_tests {
     #[test]
     fn dst_planted_bug_live_conn_keep_is_caught() {
         let mut caught = false;
-        for seed in 1u64..=32 {
+        for seed in 1u64..=128 {
             if run_dst(seed, PlantedBug::LiveConnStillKeepable)
                 == Err("row with live helper connection was marked keepable")
             {

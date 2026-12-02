@@ -1395,7 +1395,20 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                         cur_init[l_idx / 64] |= 1u64 << (l_idx % 64);
                                     }
                                     if init {
-                                        cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        let l_ty = body.local(bd::Local(l_idx as u32)).ty;
+                                        if place_has_live_linear_parts(
+                                            program,
+                                            body,
+                                            tys,
+                                            &proj.flow,
+                                            &loan_facts.init,
+                                            fl_s,
+                                            fl_p,
+                                            l_ty,
+                                            0,
+                                        ) {
+                                            cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        }
                                     }
                                 }
                             }
@@ -1432,7 +1445,20 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                         cur_init[l_idx / 64] |= 1u64 << (l_idx % 64);
                                     }
                                     if init {
-                                        cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        let l_ty = body.local(bd::Local(l_idx as u32)).ty;
+                                        if place_has_live_linear_parts(
+                                            program,
+                                            body,
+                                            tys,
+                                            &proj.flow,
+                                            &loan_facts.init,
+                                            fl_s,
+                                            fl_p,
+                                            l_ty,
+                                            0,
+                                        ) {
+                                            cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        }
                                     }
                                 }
                             }
@@ -1474,7 +1500,20 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                                         cur_init[l_idx / 64] |= 1u64 << (l_idx % 64);
                                     }
                                     if init {
-                                        cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        let l_ty = body.local(bd::Local(l_idx as u32)).ty;
+                                        if place_has_live_linear_parts(
+                                            program,
+                                            body,
+                                            tys,
+                                            &proj.flow,
+                                            &loan_facts.init,
+                                            fl_s,
+                                            fl_p,
+                                            l_ty,
+                                            0,
+                                        ) {
+                                            cur_maybe_init[l_idx / 64] |= 1u64 << (l_idx % 64);
+                                        }
                                     }
                                 }
                             }
@@ -1961,6 +2000,85 @@ fn child_flow_place<A: core::alloc::Allocator>(
         }
     }
     None
+}
+
+/// Returns `false` when `fl_p` is partially moved (`DropKind::Open`) and every linear /
+/// `DropWith`-bearing field of its composite type is already definitely uninitialized
+/// (`DropKind::Nothing`) at `fl_s`, so an unwind cleanup drop of the composite needs no
+/// `DropWith<C>` teardown. Conservatively returns `true` for any generic, enum, or non-empty case.
+fn place_has_live_linear_parts<P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
+    program: &P,
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    flow: &fl::Flow<A>,
+    inits: &fl::moves::Inits<A>,
+    fl_s: fl::Stmt,
+    fl_p: fl::Place,
+    ty: tc::PTy,
+    depth: u32,
+) -> bool {
+    match fl::moves::drop_kind(flow, inits, fl_s, fl_p) {
+        fl::DropKind::Nothing => return false,
+        fl::DropKind::Static | fl::DropKind::Flag => return true,
+        fl::DropKind::Open => {}
+    }
+    if depth > MAX_STRUCTURAL_DEPTH {
+        return true;
+    }
+    let Ok(node) = body.body().ty(&tys, ty) else {
+        return true;
+    };
+    match node {
+        tc::PNode::Tuple(list) | tc::PNode::Record(_, list) => {
+            let Ok(elems) = body.body().ty_list(&tys, list) else {
+                return true;
+            };
+            for (fi, fty) in elems.iter().enumerate() {
+                if !ty_mentions_linear(program, body, tys, fty, 0) {
+                    continue;
+                }
+                let Some(cfp) = child_flow_place(flow, fl_p, fl::Proj::Field(fi as u32)) else {
+                    return true;
+                };
+                if place_has_live_linear_parts(program, body, tys, flow, inits, fl_s, cfp, fty, depth + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        tc::PNode::Adt(k, _) => {
+            if program.adt_is_linear(k) {
+                return true;
+            }
+            let Some(info) = program.adt(k) else {
+                return true;
+            };
+            if !matches!(info.kind, tc::AdtKind::Struct) || info.variants.len() != 1 {
+                return true;
+            }
+            let v = &info.variants[0];
+            let f_start = v.fields.start as usize;
+            let f_len = v.fields.len as usize;
+            let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
+                return true;
+            };
+            for (fi, f) in fields.iter().enumerate() {
+                let maybe_linear = matches!(info.types.node(f.ty), Ok(tc::PNode::Param(_)))
+                    || ptys_holds_linear(program, info.types, f.ty, 0);
+                if !maybe_linear {
+                    continue;
+                }
+                let Some(cfp) = child_flow_place(flow, fl_p, fl::Proj::Field(fi as u32)) else {
+                    return true;
+                };
+                if fl::moves::drop_kind(flow, inits, fl_s, cfp) != fl::DropKind::Nothing {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => true,
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "recursive structural composite auto-DropWith planner")]
@@ -2667,7 +2785,18 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
         dw_plans.tree(),
         scratch,
     )
-    .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-drops elaborate refused DropWith body" })?;
+    .map_err(|err| blaze_build::BuildError::Malformed {
+        what: match err {
+            blaze_body_drops::ElabError::Copy { .. } => "blaze-body-drops elaborate refused DropWith body: Copy",
+            blaze_body_drops::ElabError::Build(_) => "blaze-body-drops elaborate refused DropWith body: Build",
+            blaze_body_drops::ElabError::PlaceType { .. } => "blaze-body-drops elaborate refused DropWith body: PlaceType",
+            blaze_body_drops::ElabError::BadPart { .. } => "blaze-body-drops elaborate refused DropWith body: BadPart",
+            blaze_body_drops::ElabError::EntryReentered { .. } => "blaze-body-drops elaborate refused DropWith body: EntryReentered",
+            blaze_body_drops::ElabError::Row(_) => "blaze-body-drops elaborate refused DropWith body: Row",
+            blaze_body_drops::ElabError::DropWithMissingContext { .. } => "blaze-body-drops elaborate refused DropWith body: MissingContext",
+            blaze_body_drops::ElabError::DropWithAmbiguousContext { .. } => "blaze-body-drops elaborate refused DropWith body: AmbiguousContext",
+        },
+    })?;
 
     let elab_verified = bd::verify(&elab)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "elaborated DropWith body failed verify" })?;
