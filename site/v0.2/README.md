@@ -17,7 +17,7 @@ Click anywhere (or press `Space`, `→`, `←`, or `1`–`7`) to step through. C
 ./site/v0.2/emit-shaders.sh
 ```
 
-This runs `blaze run --manifest-path apps/Cargo.toml -p blaze-v02-shaders` (`edition = "blaze-2026.11"`, `#![no_std]` library using `gpu::emit::emit_wgsl_pipeline` + `gpu::emit::emit_msl`) and writes:
+This runs `blaze test --manifest-path apps/Cargo.toml -p blaze-v02-shaders` (`#![no_std]` library using `gpu::emit::emit_wgsl_pipeline` + `gpu::emit::emit_msl`) to verify the generated shaders:
 - `gen/compute.wgsl` — 12,288-particle GPU compute simulation kernel (`@compute @workgroup_size(64, 1, 1)`)
 - `gen/render.wgsl` — instanced soft-glow particle vertex + fragment shaders
 - `gen/render.metal` — identical shader module emitted to Metal 2.4
