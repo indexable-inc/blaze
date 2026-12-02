@@ -16,7 +16,10 @@ use blaze_lir::{
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 use crate::{
+    bounds::{BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot},
     error::{EmitError, push_hex_u32, push_i64, push_indent, push_u32, push_u64},
+    gpu_fuel::LoopFuelPlan,
+    safe_kernel::{UnsafeUncheckedGpuOptOut, VerifiedSafeGpuKernel},
     structurize::{JumpKind, Stmt, StmtId, StructuredCfg, structurize},
 };
 
@@ -38,11 +41,40 @@ impl<'a> MslOpts<'a> {
     }
 }
 
-/// Emits a complete **Metal 4 / MSL 4.1** shader translation unit for `func` into a branded
-/// [`UnmanagedString<'id>`] (zero stored allocators).
+/// Emits a **verified safe** Metal 4 / MSL 4.1 shader translation unit from a Rule-74
+/// [`VerifiedSafeGpuKernel`] proof token (bounds clamping + loop fuel + uniformity verified once).
 pub fn emit_msl<'id, A: Allocator>(
+    kernel: &VerifiedSafeGpuKernel<'_, '_>,
+    opts: MslOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, EmitError> {
+    emit_msl_inner(
+        kernel.view(),
+        kernel.conv(),
+        kernel.structured(),
+        Some(kernel.bounds()),
+        Some(kernel.fuel()),
+        opts,
+        alloc,
+    )
+}
+
+/// Explicit alias for [`emit_msl`] emphasizing safe verified emission.
+#[inline]
+pub fn emit_msl_safe<'id, A: Allocator>(
+    kernel: &VerifiedSafeGpuKernel<'_, '_>,
+    opts: MslOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, EmitError> {
+    emit_msl(kernel, opts, alloc)
+}
+
+/// Emits an **unhardened** Metal 4 / MSL 4.1 shader without [`VerifiedSafeGpuKernel`] safety
+/// verification. Requires an explicit [`UnsafeUncheckedGpuOptOut`] audit marker (Rule 73).
+pub fn emit_msl_unchecked_opt_out<'id, A: Allocator>(
     func: Verified<'_>,
     opts: MslOpts<'_>,
+    _opt_out: UnsafeUncheckedGpuOptOut,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, EmitError> {
     let view = func.view();
@@ -51,8 +83,20 @@ pub fn emit_msl<'id, A: Allocator>(
     if !matches!(conv, Conv::GpuVertex | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice) {
         return Err(EmitError::UnsupportedConv(conv));
     }
-
     let structured = LinearGuard::new(structurize(func, alloc)?, |s: StructuredCfg<'id>| s.free(alloc));
+    emit_msl_inner(view, conv, &structured, None, None, opts, alloc)
+}
+
+fn emit_msl_inner<'id, 'c, A: Allocator>(
+    view: View<'_>,
+    conv: Conv,
+    structured: &StructuredCfg<'c>,
+    bounds: Option<&BoundsPlan<'c>>,
+    fuel: Option<&LoopFuelPlan<'c>>,
+    opts: MslOpts<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<UnmanagedString<'id>, EmitError> {
+    let sig = view.sig(SigId(view.head.sig));
 
     let mut used_builtins = [false; 9];
     let mut uses_raytracing = false;
@@ -76,14 +120,25 @@ pub fn emit_msl<'id, A: Allocator>(
         }
     }
 
+    let ret_ty = match sig.rets.len() {
+        0 => Ty::NONE,
+        1 => Ty(sig.rets[0].ty),
+        _ => return Err(EmitError::InvalidOperand { inst: 0, what: "multi-return GPU entry" }),
+    };
+    let vertex_pos_struct = conv == Conv::GpuVertex && ret_ty == Ty::vector(Scalar::F32, 4).unwrap();
+
     let mut out = LinearGuard::new(UnmanagedString::new(), |s: UnmanagedString<'id>| s.free(alloc));
     let mut scopes = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, MslScope>| v.free(alloc));
 
     {
         let mut ctx = MslCtx {
             view,
-            cfg: &structured,
+            cfg: structured,
+            bounds,
+            fuel,
             conv,
+            ret_ty,
+            vertex_pos_struct,
             out: &mut out,
             scopes: &mut scopes,
             next_scope_id: 1,
@@ -113,12 +168,6 @@ pub fn emit_msl<'id, A: Allocator>(
             ctx.out.push_str(alloc, "};\n\n");
         }
 
-        let ret_ty = match sig.rets.len() {
-            0 => Ty::NONE,
-            1 => Ty(sig.rets[0].ty),
-            _ => return Err(EmitError::InvalidOperand { inst: 0, what: "multi-return GPU entry" }),
-        };
-        let vertex_pos_struct = conv == Conv::GpuVertex && ret_ty == Ty::vector(Scalar::F32, 4).unwrap();
         if vertex_pos_struct {
             ctx.out.push_str(alloc, "struct _bz_vs_out {\n  float4 pos [[position]];\n};\n\n");
         }
@@ -215,6 +264,30 @@ pub fn emit_msl<'id, A: Allocator>(
             }
         }
 
+        // Companion runtime byte-length bindings for dynamically clamped buffers.
+        if let Some(bplan) = bounds {
+            for (p_idx, p_inst) in entry_params.clone().enumerate() {
+                if !bplan.needs_runtime_len(p_idx) {
+                    continue;
+                }
+                if param_count > 0 {
+                    ctx.out.push_str(alloc, ", ");
+                }
+                param_count += 1;
+                if conv == Conv::GpuDevice {
+                    ctx.out.push_str(alloc, "uint _bz_len_v");
+                    push_u32(ctx.out, alloc, p_inst as u32);
+                } else {
+                    ctx.out.push_str(alloc, "constant uint& _bz_len_v");
+                    push_u32(ctx.out, alloc, p_inst as u32);
+                    ctx.out.push_str(alloc, " [[buffer(");
+                    push_u32(ctx.out, alloc, buf_slot);
+                    ctx.out.push_str(alloc, ")]]");
+                    buf_slot += 1;
+                }
+            }
+        }
+
         if conv != Conv::GpuDevice {
             const BUILTIN_DECLS: [(usize, &str); 9] = [
                 (GpuBuiltinKind::GlobalId as usize, "uint3 _bz_gid [[thread_position_in_grid]]"),
@@ -257,6 +330,15 @@ pub fn emit_msl<'id, A: Allocator>(
             ctx.out.push_str(alloc, "  uint _bz_br = 0u;\n");
         }
 
+        // 1-register thread-local GPU loop fuel (emitted ONLY if at least one loop needs fuel!).
+        if let Some(fplan) = fuel
+            && fplan.needs_fuel_counter()
+        {
+            ctx.out.push_str(alloc, "  uint _bz_gpu_fuel = ");
+            push_u32(ctx.out, alloc, fplan.initial_fuel);
+            ctx.out.push_str(alloc, "u;\n");
+        }
+
         // 5. Pre-declare non-entry SSA values & block params.
         for inst in 0..view.len() {
             if entry_params.contains(&inst) {
@@ -276,7 +358,7 @@ pub fn emit_msl<'id, A: Allocator>(
         }
 
         // 6. Emit structured body.
-        ctx.emit_stmt(structured.root, 1, vertex_pos_struct, alloc)?;
+        ctx.emit_stmt(structured.root, 1, alloc)?;
         ctx.out.push_str(alloc, "}\n");
     }
 
@@ -288,16 +370,20 @@ struct MslScope {
     id: u32,
 }
 
-struct MslCtx<'a, 'v, 'id> {
+struct MslCtx<'a, 'v, 'id, 'c> {
     view: View<'v>,
-    cfg: &'a StructuredCfg<'id>,
+    cfg: &'a StructuredCfg<'c>,
+    bounds: Option<&'a BoundsPlan<'c>>,
+    fuel: Option<&'a LoopFuelPlan<'c>>,
     conv: Conv,
+    ret_ty: Ty,
+    vertex_pos_struct: bool,
     out: &'a mut UnmanagedString<'id>,
     scopes: &'a mut UnmanagedVec<'id, MslScope>,
     next_scope_id: u32,
 }
 
-impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
+impl<'a, 'v, 'id, 'c> MslCtx<'a, 'v, 'id, 'c> {
     fn fresh_scope_id(&mut self) -> u32 {
         let id = self.next_scope_id;
         self.next_scope_id = id.wrapping_add(1);
@@ -459,18 +545,47 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
         Ok(())
     }
 
+    fn emit_early_return<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) -> Result<(), EmitError> {
+        if self.ret_ty == Ty::NONE {
+            self.out.push_str(alloc, "return;");
+        } else if self.vertex_pos_struct {
+            self.out.push_str(alloc, "return _bz_vs_out{ float4(0) };");
+        } else {
+            self.out.push_str(alloc, "return ");
+            self.write_zero_init(self.ret_ty, alloc)?;
+            self.out.push(alloc, ';');
+        }
+        Ok(())
+    }
+
+    fn emit_fuel_tick<A: Allocator>(
+        &mut self,
+        target: Block,
+        indent: u32,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        if let Some(fplan) = self.fuel
+            && fplan.loop_needs_fuel(target)
+        {
+            push_indent(self.out, alloc, indent);
+            self.out.push_str(alloc, "_bz_gpu_fuel -= 1u; if (_bz_gpu_fuel == 0u) { ");
+            self.emit_early_return(alloc)?;
+            self.out.push_str(alloc, " }\n");
+        }
+        Ok(())
+    }
+
     fn emit_stmt<A: Allocator>(
         &mut self,
         id: StmtId,
         indent: u32,
-        vertex_pos_struct: bool,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), EmitError> {
         match self.cfg.stmt(id) {
             Stmt::Nop => {}
             Stmt::Seq(range) => {
                 for &child in self.cfg.seq(range) {
-                    self.emit_stmt(child, indent, vertex_pos_struct, alloc)?;
+                    self.emit_stmt(child, indent, alloc)?;
                 }
             }
             Stmt::BasicBlock(block) => {
@@ -487,7 +602,7 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
                 self.scopes.push(alloc, MslScope { id: scope_id });
                 push_indent(self.out, alloc, indent);
                 self.out.push_str(alloc, "for (;;) {\n");
-                self.emit_stmt(body, indent + 1, vertex_pos_struct, alloc)?;
+                self.emit_stmt(body, indent + 1, alloc)?;
                 push_indent(self.out, alloc, indent + 1);
                 self.out.push_str(alloc, "break;\n");
                 push_indent(self.out, alloc, indent);
@@ -503,19 +618,26 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
                         self.out.push_str(alloc, "if (_bz_br != 0u) { break; }\n");
                     }
                 }
-                self.emit_stmt(after, indent, vertex_pos_struct, alloc)?;
+                self.emit_stmt(after, indent, alloc)?;
             }
-            Stmt::Loop { header: _, body, has_multilevel_exit } => {
+            Stmt::Loop { header, body, has_multilevel_exit } => {
                 let scope_id = self.fresh_scope_id();
                 self.scopes.push(alloc, MslScope { id: scope_id });
                 push_indent(self.out, alloc, indent);
                 self.out.push_str(alloc, "for (;;) {\n");
-                self.emit_stmt(body, indent + 1, vertex_pos_struct, alloc)?;
+                self.emit_stmt(body, indent + 1, alloc)?;
                 if self.cfg.uses_multilevel_dispatch {
                     push_indent(self.out, alloc, indent + 1);
                     self.out.push_str(alloc, "if (_bz_br == ");
                     push_u32(self.out, alloc, scope_id);
-                    self.out.push_str(alloc, "u) { _bz_br = 0u; continue; }\n");
+                    self.out.push_str(alloc, "u) {\n");
+                    push_indent(self.out, alloc, indent + 2);
+                    self.out.push_str(alloc, "_bz_br = 0u;\n");
+                    self.emit_fuel_tick(header, indent + 2, alloc)?;
+                    push_indent(self.out, alloc, indent + 2);
+                    self.out.push_str(alloc, "continue;\n");
+                    push_indent(self.out, alloc, indent + 1);
+                    self.out.push_str(alloc, "}\n");
                 }
                 push_indent(self.out, alloc, indent + 1);
                 self.out.push_str(alloc, "break;\n");
@@ -532,17 +654,17 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
                 self.out.push_str(alloc, "if (v");
                 push_u32(self.out, alloc, cond.0);
                 self.out.push_str(alloc, ") {\n");
-                self.emit_stmt(then_body, indent + 1, vertex_pos_struct, alloc)?;
+                self.emit_stmt(then_body, indent + 1, alloc)?;
                 push_indent(self.out, alloc, indent);
                 self.out.push_str(alloc, "} else {\n");
-                self.emit_stmt(else_body, indent + 1, vertex_pos_struct, alloc)?;
+                self.emit_stmt(else_body, indent + 1, alloc)?;
                 push_indent(self.out, alloc, indent);
                 self.out.push_str(alloc, "}\n");
             }
             Stmt::Switch { scrutinee, arms, default_body } => {
                 let arm_list = self.cfg.arms(arms);
                 if arm_list.is_empty() {
-                    self.emit_stmt(default_body, indent, vertex_pos_struct, alloc)?;
+                    self.emit_stmt(default_body, indent, alloc)?;
                 } else {
                     for (i, arm) in arm_list.iter().enumerate() {
                         push_indent(self.out, alloc, indent);
@@ -551,24 +673,28 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
                         self.out.push_str(alloc, " == ");
                         push_u64(self.out, alloc, arm.value as u64);
                         self.out.push_str(alloc, ") {\n");
-                        self.emit_stmt(arm.body, indent + 1, vertex_pos_struct, alloc)?;
+                        self.emit_stmt(arm.body, indent + 1, alloc)?;
                     }
                     push_indent(self.out, alloc, indent);
                     self.out.push_str(alloc, "} else {\n");
-                    self.emit_stmt(default_body, indent + 1, vertex_pos_struct, alloc)?;
+                    self.emit_stmt(default_body, indent + 1, alloc)?;
                     push_indent(self.out, alloc, indent);
                     self.out.push_str(alloc, "}\n");
                 }
             }
-            Stmt::Jump { kind, depth, target: _, moves } => {
+            Stmt::Jump { kind, depth, target, moves } => {
                 self.emit_moves(moves, indent, alloc)?;
-                push_indent(self.out, alloc, indent);
                 if depth == 0 {
+                    if kind == JumpKind::Continue {
+                        self.emit_fuel_tick(target, indent, alloc)?;
+                    }
+                    push_indent(self.out, alloc, indent);
                     self.out.push_str(alloc, match kind {
                         JumpKind::Break => "break;\n",
                         JumpKind::Continue => "continue;\n",
                     });
                 } else {
+                    push_indent(self.out, alloc, indent);
                     let idx = self.scopes.len().saturating_sub(1 + depth as usize);
                     let target_id = self.scopes.as_slice()[idx].id;
                     self.out.push_str(alloc, "_bz_br = ");
@@ -581,7 +707,7 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
                 push_indent(self.out, alloc, indent);
                 if rets.is_empty() {
                     self.out.push_str(alloc, "return;\n");
-                } else if vertex_pos_struct {
+                } else if self.vertex_pos_struct {
                     self.out.push_str(alloc, "return _bz_vs_out{ v");
                     push_u32(self.out, alloc, rets[0].0);
                     self.out.push_str(alloc, " };\n");
@@ -597,7 +723,8 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
             }
             Stmt::Trap(_) => {
                 push_indent(self.out, alloc, indent);
-                self.out.push_str(alloc, "return;\n");
+                self.emit_early_return(alloc)?;
+                self.out.push(alloc, '\n');
             }
             Stmt::Unreachable => {
                 push_indent(self.out, alloc, indent);
@@ -949,38 +1076,50 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
             }
             Op::Load => {
                 let (ptr, offset) = (o.value(), o.offset());
-                let space = Self::write_ptr_elem_space(self.view.ty(ptr).addr_space());
-                self.emit_lhs(indent, id, alloc);
-                self.out.push_str(alloc, "*reinterpret_cast<");
-                self.out.push_str(alloc, space);
-                self.out.push(alloc, ' ');
-                self.write_ty(ty, alloc)?;
-                self.out.push_str(alloc, "*>(v");
-                push_u32(self.out, alloc, ptr.0);
-                if offset != 0 {
-                    self.out.push_str(alloc, " + ");
-                    push_i64(self.out, alloc, i64::from(offset));
+                if let Some(bplan) = self.bounds
+                    && let Some(plan) = bplan.access(inst)
+                {
+                    self.emit_safe_load(indent, id, ty, plan, bplan, alloc)?;
+                } else {
+                    let space = Self::write_ptr_elem_space(self.view.ty(ptr).addr_space());
+                    self.emit_lhs(indent, id, alloc);
+                    self.out.push_str(alloc, "*reinterpret_cast<");
+                    self.out.push_str(alloc, space);
+                    self.out.push(alloc, ' ');
+                    self.write_ty(ty, alloc)?;
+                    self.out.push_str(alloc, "*>(v");
+                    push_u32(self.out, alloc, ptr.0);
+                    if offset != 0 {
+                        self.out.push_str(alloc, " + ");
+                        push_i64(self.out, alloc, i64::from(offset));
+                    }
+                    self.out.push_str(alloc, ");\n");
                 }
-                self.out.push_str(alloc, ");\n");
             }
             Op::Store => {
                 let (val, ptr, offset) = (o.value(), o.value(), o.offset());
                 let val_ty = self.view.ty(val);
-                let space = Self::write_ptr_elem_space(self.view.ty(ptr).addr_space());
-                push_indent(self.out, alloc, indent);
-                self.out.push_str(alloc, "*reinterpret_cast<");
-                self.out.push_str(alloc, space);
-                self.out.push(alloc, ' ');
-                self.write_ty(val_ty, alloc)?;
-                self.out.push_str(alloc, "*>(v");
-                push_u32(self.out, alloc, ptr.0);
-                if offset != 0 {
-                    self.out.push_str(alloc, " + ");
-                    push_i64(self.out, alloc, i64::from(offset));
+                if let Some(bplan) = self.bounds
+                    && let Some(plan) = bplan.access(inst)
+                {
+                    self.emit_safe_store(indent, val, val_ty, plan, bplan, alloc)?;
+                } else {
+                    let space = Self::write_ptr_elem_space(self.view.ty(ptr).addr_space());
+                    push_indent(self.out, alloc, indent);
+                    self.out.push_str(alloc, "*reinterpret_cast<");
+                    self.out.push_str(alloc, space);
+                    self.out.push(alloc, ' ');
+                    self.write_ty(val_ty, alloc)?;
+                    self.out.push_str(alloc, "*>(v");
+                    push_u32(self.out, alloc, ptr.0);
+                    if offset != 0 {
+                        self.out.push_str(alloc, " + ");
+                        push_i64(self.out, alloc, i64::from(offset));
+                    }
+                    self.out.push_str(alloc, ") = v");
+                    push_u32(self.out, alloc, val.0);
+                    self.out.push_str(alloc, ";\n");
                 }
-                self.out.push_str(alloc, ") = v");
-                push_u32(self.out, alloc, val.0);
-                self.out.push_str(alloc, ";\n");
             }
             Op::Splat => {
                 let s = o.value();
@@ -1316,6 +1455,217 @@ impl<'a, 'v, 'id> MslCtx<'a, 'v, 'id> {
             }
             other => {
                 return Err(EmitError::UnsupportedOp { inst: id, op: other, target: TARGET });
+            }
+        }
+        Ok(())
+    }
+
+    fn write_safe_root<A: Allocator>(&mut self, root: PtrRoot, alloc: &BrandedAlloc<'id, A>) -> &'static str {
+        match root {
+            PtrRoot::Slot { slot, is_shared, .. } => {
+                self.out.push_str(alloc, "ss");
+                push_u32(self.out, alloc, slot);
+                if is_shared { "threadgroup" } else { "thread" }
+            }
+            PtrRoot::Param { inst, space, .. } => {
+                self.out.push(alloc, 'v');
+                push_u32(self.out, alloc, inst);
+                Self::write_ptr_elem_space(space)
+            }
+        }
+    }
+
+    fn write_raw_byte_offset_u32<A: Allocator>(
+        &mut self,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) {
+        let dyn_offs = bplan.dyn_offsets(plan.dyn_offsets);
+        if dyn_offs.is_empty() {
+            if plan.const_byte_offset >= 0 {
+                push_u64(self.out, alloc, plan.const_byte_offset as u64);
+                self.out.push(alloc, 'u');
+            } else {
+                self.out.push_str(alloc, "uint(");
+                push_i64(self.out, alloc, plan.const_byte_offset);
+                self.out.push(alloc, ')');
+            }
+            return;
+        }
+        let has_const = plan.const_byte_offset != 0;
+        let need_parens = dyn_offs.len() > 1 || has_const;
+        if need_parens {
+            self.out.push(alloc, '(');
+        }
+        for (i, &dv) in dyn_offs.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(alloc, " + ");
+            }
+            self.out.push_str(alloc, "uint(v");
+            push_u32(self.out, alloc, dv.0);
+            self.out.push(alloc, ')');
+        }
+        if plan.const_byte_offset > 0 {
+            self.out.push_str(alloc, " + ");
+            push_u64(self.out, alloc, plan.const_byte_offset as u64);
+            self.out.push(alloc, 'u');
+        } else if plan.const_byte_offset < 0 {
+            self.out.push_str(alloc, " - ");
+            push_u64(self.out, alloc, plan.const_byte_offset.unsigned_abs());
+            self.out.push(alloc, 'u');
+        }
+        if need_parens {
+            self.out.push(alloc, ')');
+        }
+    }
+
+    fn emit_safe_load<A: Allocator>(
+        &mut self,
+        indent: u32,
+        id: u32,
+        ty: Ty,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        let space = match plan.root {
+            PtrRoot::Slot { is_shared: true, .. } => "threadgroup",
+            PtrRoot::Slot { is_shared: false, .. } => "thread",
+            PtrRoot::Param { space, .. } => Self::write_ptr_elem_space(space),
+        };
+        let dyn_offs = bplan.dyn_offsets(plan.dyn_offsets);
+        self.emit_lhs(indent, id, alloc);
+        match plan.action {
+            BoundsAction::ProvenInBounds => {
+                // 0% clamping overhead: statically proven in-bounds!
+                self.out.push_str(alloc, "*reinterpret_cast<");
+                self.out.push_str(alloc, space);
+                self.out.push(alloc, ' ');
+                self.write_ty(ty, alloc)?;
+                self.out.push_str(alloc, "*>(");
+                let _ = self.write_safe_root(plan.root, alloc);
+                if !dyn_offs.is_empty() || plan.const_byte_offset != 0 {
+                    self.out.push_str(alloc, " + ");
+                    self.write_raw_byte_offset_u32(plan, bplan, alloc);
+                }
+                self.out.push_str(alloc, ");\n");
+            }
+            BoundsAction::ClampStatic { len_bytes } => {
+                let max_off = len_bytes.saturating_sub(plan.access_bytes);
+                self.out.push_str(alloc, "*reinterpret_cast<");
+                self.out.push_str(alloc, space);
+                self.out.push(alloc, ' ');
+                self.write_ty(ty, alloc)?;
+                self.out.push_str(alloc, "*>(");
+                let _ = self.write_safe_root(plan.root, alloc);
+                self.out.push_str(alloc, " + min(");
+                self.write_raw_byte_offset_u32(plan, bplan, alloc);
+                self.out.push_str(alloc, ", ");
+                push_u32(self.out, alloc, max_off);
+                self.out.push_str(alloc, "u));\n");
+            }
+            BoundsAction::ClampDynamic => {
+                let root_inst = match plan.root {
+                    PtrRoot::Param { inst, .. } => inst,
+                    PtrRoot::Slot { .. } => unreachable!("slots always have static byte lengths"),
+                };
+                self.out.push_str(alloc, "(_bz_len_v");
+                push_u32(self.out, alloc, root_inst);
+                self.out.push_str(alloc, " >= ");
+                push_u32(self.out, alloc, plan.access_bytes);
+                self.out.push_str(alloc, "u) ? *reinterpret_cast<");
+                self.out.push_str(alloc, space);
+                self.out.push(alloc, ' ');
+                self.write_ty(ty, alloc)?;
+                self.out.push_str(alloc, "*>(v");
+                push_u32(self.out, alloc, root_inst);
+                self.out.push_str(alloc, " + min(");
+                self.write_raw_byte_offset_u32(plan, bplan, alloc);
+                self.out.push_str(alloc, ", _bz_len_v");
+                push_u32(self.out, alloc, root_inst);
+                self.out.push_str(alloc, " - ");
+                push_u32(self.out, alloc, plan.access_bytes);
+                self.out.push_str(alloc, "u)) : ");
+                self.write_zero_init(ty, alloc)?;
+                self.out.push_str(alloc, ";\n");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_safe_store<A: Allocator>(
+        &mut self,
+        indent: u32,
+        val: blaze_lir::Value,
+        val_ty: Ty,
+        plan: MemAccessPlan,
+        bplan: &BoundsPlan<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), EmitError> {
+        let space = match plan.root {
+            PtrRoot::Slot { is_shared: true, .. } => "threadgroup",
+            PtrRoot::Slot { is_shared: false, .. } => "thread",
+            PtrRoot::Param { space, .. } => Self::write_ptr_elem_space(space),
+        };
+        let dyn_offs = bplan.dyn_offsets(plan.dyn_offsets);
+        push_indent(self.out, alloc, indent);
+        match plan.action {
+            BoundsAction::ProvenInBounds => {
+                self.out.push_str(alloc, "*reinterpret_cast<");
+                self.out.push_str(alloc, space);
+                self.out.push(alloc, ' ');
+                self.write_ty(val_ty, alloc)?;
+                self.out.push_str(alloc, "*>(");
+                let _ = self.write_safe_root(plan.root, alloc);
+                if !dyn_offs.is_empty() || plan.const_byte_offset != 0 {
+                    self.out.push_str(alloc, " + ");
+                    self.write_raw_byte_offset_u32(plan, bplan, alloc);
+                }
+                self.out.push_str(alloc, ") = v");
+                push_u32(self.out, alloc, val.0);
+                self.out.push_str(alloc, ";\n");
+            }
+            BoundsAction::ClampStatic { len_bytes } => {
+                let max_off = len_bytes.saturating_sub(plan.access_bytes);
+                self.out.push_str(alloc, "*reinterpret_cast<");
+                self.out.push_str(alloc, space);
+                self.out.push(alloc, ' ');
+                self.write_ty(val_ty, alloc)?;
+                self.out.push_str(alloc, "*>(");
+                let _ = self.write_safe_root(plan.root, alloc);
+                self.out.push_str(alloc, " + min(");
+                self.write_raw_byte_offset_u32(plan, bplan, alloc);
+                self.out.push_str(alloc, ", ");
+                push_u32(self.out, alloc, max_off);
+                self.out.push_str(alloc, "u)) = v");
+                push_u32(self.out, alloc, val.0);
+                self.out.push_str(alloc, ";\n");
+            }
+            BoundsAction::ClampDynamic => {
+                let root_inst = match plan.root {
+                    PtrRoot::Param { inst, .. } => inst,
+                    PtrRoot::Slot { .. } => unreachable!("slots always have static byte lengths"),
+                };
+                self.out.push_str(alloc, "if (_bz_len_v");
+                push_u32(self.out, alloc, root_inst);
+                self.out.push_str(alloc, " >= ");
+                push_u32(self.out, alloc, plan.access_bytes);
+                self.out.push_str(alloc, "u) { *reinterpret_cast<");
+                self.out.push_str(alloc, space);
+                self.out.push(alloc, ' ');
+                self.write_ty(val_ty, alloc)?;
+                self.out.push_str(alloc, "*>(v");
+                push_u32(self.out, alloc, root_inst);
+                self.out.push_str(alloc, " + min(");
+                self.write_raw_byte_offset_u32(plan, bplan, alloc);
+                self.out.push_str(alloc, ", _bz_len_v");
+                push_u32(self.out, alloc, root_inst);
+                self.out.push_str(alloc, " - ");
+                push_u32(self.out, alloc, plan.access_bytes);
+                self.out.push_str(alloc, "u)) = v");
+                push_u32(self.out, alloc, val.0);
+                self.out.push_str(alloc, "; }\n");
             }
         }
         Ok(())

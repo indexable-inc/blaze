@@ -25,7 +25,8 @@ use blaze_lir::{
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 use crate::{
-    EmitError, MslOpts, SpirvOpts, WgslOpts, emit_msl, emit_spirv, emit_wgsl,
+    EmitError, GpuSafetyPolicy, MslOpts, SpirvOpts, VerifiedSafeGpuKernel, WgslOpts, emit_msl,
+    emit_spirv, emit_wgsl, verify_and_harden_gpu_kernel,
 };
 
 /// BLAKE3 derive-key domain for stable shader identity (`canonical_path + stage + target + entry`).
@@ -333,6 +334,11 @@ pub fn compile_shader_blob<'id, A: Allocator>(
     let conv = Conv::from_byte(sig.conv).ok_or(EmitError::UnsupportedConv(Conv::C))?;
     let stage = ShaderStage::from_conv(conv)?;
 
+    let kernel = LinearGuard::new(
+        verify_and_harden_gpu_kernel(func, GpuSafetyPolicy::DEFAULT, alloc)?,
+        |k: VerifiedSafeGpuKernel<'_, 'id>| k.free(alloc),
+    );
+
     let mut source_bytes =
         LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
 
@@ -343,15 +349,15 @@ pub fn compile_shader_blob<'id, A: Allocator>(
                 opts.workgroup_size[1],
                 opts.workgroup_size[2],
             );
-            let emitted =
-                LinearGuard::new(emit_wgsl(func, wgsl_opts, alloc)?, |s: UnmanagedString<'id>| {
-                    s.free(alloc)
-                });
+            let emitted = LinearGuard::new(
+                emit_wgsl(&kernel, wgsl_opts, alloc)?,
+                |s: UnmanagedString<'id>| s.free(alloc),
+            );
             source_bytes.extend_from_slice(alloc, emitted.as_str().as_bytes());
         }
         ShaderTarget::Msl => {
             let emitted = LinearGuard::new(
-                emit_msl(func, MslOpts::new(opts.entry_point), alloc)?,
+                emit_msl(&kernel, MslOpts::new(opts.entry_point), alloc)?,
                 |s: UnmanagedString<'id>| s.free(alloc),
             );
             source_bytes.extend_from_slice(alloc, emitted.as_str().as_bytes());
@@ -362,7 +368,7 @@ pub fn compile_shader_blob<'id, A: Allocator>(
                 opts.workgroup_size[1],
                 opts.workgroup_size[2],
             );
-            let module = emit_spirv(func, spv_opts, alloc)?;
+            let module = emit_spirv(&kernel, spv_opts, alloc)?;
             let module = LinearGuard::new(module, |m| m.free(alloc));
             source_bytes.reserve(alloc, module.as_words().len().saturating_mul(4));
             for &word in module.as_words() {

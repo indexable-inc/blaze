@@ -12,3 +12,18 @@ pub enum StructurizePlant {
     /// Drops a structured `Continue` loop-latch backedge instead of repeating the loop header.
     DropLoopLatch,
 }
+
+/// Known-bad GPU safety verifier mutations used as negative controls in safety tests / DSTs (Rule 43).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SafetyPlant {
+    /// Skips the uniformity / convergent-barrier verification pass entirely.
+    SkipUniformityCheck,
+    /// Skips tainting loads from mutable (`Global`/`Shared`/`Local`/`Generic`) memory as `Varying`.
+    SkipMutableLoadTaint,
+    /// Skips checking convergent `Op::Call` sites under divergent control flow.
+    SkipConvergentCallCheck,
+    /// Skips the `Pod` / raw-pointer / buffer-bounds verification & clamping plan pass.
+    SkipBoundsAndPodCheck,
+    /// Skips the GPU loop-fuel / static-bound instrumentation pass.
+    SkipLoopFuelPass,
+}
