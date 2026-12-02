@@ -231,7 +231,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// The expressions used as mutable places (the module doc's roots), into `roots`.
-    fn mutable_roots(&mut self, roots: &mut Vec<ExprId, Alloc<'a>>) -> Result<(), Stop> {
+    pub(crate) fn mutable_roots(&mut self, roots: &mut Vec<ExprId, Alloc<'a>>) -> Result<(), Stop> {
         let body = self.body;
         let (es, ks) = (self.adjust.column::<0>(), self.adjust.column::<1>());
         for i in 0..es.len() {

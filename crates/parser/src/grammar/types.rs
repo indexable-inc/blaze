@@ -367,6 +367,9 @@ fn ref_type<S: Sink>(p: &mut Parser<'_, S>) {
         }
     }
     type_no_bounds(p);
+    if p.at(T![.]) && p.nth_at(1, T!['{']) {
+        params::field_view(p);
+    }
     m.complete(p, REF_TYPE);
 }
 

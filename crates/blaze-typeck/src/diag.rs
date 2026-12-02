@@ -255,6 +255,16 @@ pub enum DiagCode {
     RegionEscape,
     /// A `T in r` annotation names a region `r` that is not in scope.
     UnknownRegion,
+    /// Accessing a struct field outside a partial-borrow view (`&self.{a}` reading `self.b`);
+    /// `name` is the missing field name, `found` is the struct type.
+    ViewFieldOutside,
+    /// Mutating or mutably borrowing a field that is only shared in a view (`&self.{a, mut b}`
+    /// writing `self.a`); `name` is the field name, `found` is the struct type.
+    ViewMutatingShared,
+    /// Passing a partial view where a wider view or whole `&S`/`&mut S` borrow is required.
+    ViewInvalidNarrowing,
+    /// Unknown or duplicate field name in a `.{...}` view type annotation (signature-level).
+    ViewUnknownField,
 }
 
 impl DiagCode {
@@ -357,6 +367,10 @@ impl DiagCode {
             | DiagCode::UnknownRegion => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
+            DiagCode::ViewFieldOutside => "E0609",
+            DiagCode::ViewMutatingShared => "E0596",
+            DiagCode::ViewInvalidNarrowing => "E0308",
+            DiagCode::ViewUnknownField => "E0609",
         }
     }
 }

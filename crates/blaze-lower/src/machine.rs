@@ -1774,14 +1774,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             REF_TYPE => {
                 let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
-                let is_out = self.has_tok(f, OUT_KW);
-                let mutbl = if self.has_tok(f, MUT_KW) || self.has_tok(f, UNIQ_KW) { Mutbl::Mut } else { Mutbl::Not };
+                let is_out = self.has_tok_before_view(f, OUT_KW);
+                let mutbl = if self.has_tok_before_view(f, MUT_KW) || self.has_tok_before_view(f, UNIQ_KW) {
+                    Mutbl::Mut
+                } else {
+                    Mutbl::Not
+                };
                 let inner = self.first(f, V::Type);
+                let view = self.extract_view(f);
                 self.done(f);
                 if is_out {
                     self.type_of(inner, r, |inner| TypeRef::OutRef { lifetime, inner });
                 } else {
-                    self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner });
+                    self.type_of(inner, r, |inner| TypeRef::Ref { mutbl, lifetime, inner, view });
                 }
             }
             PTR_TYPE => {
@@ -2067,6 +2072,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     is_using: false,
                     using_name: None,
                     using_mut: false,
+                    view: None,
                 };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
@@ -2119,6 +2125,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     is_using: true,
                     using_name,
                     using_mut: is_mut,
+                    view: None,
                 };
                 self.push_node(V::Row(ROW_PARAM), p.encode(), r);
             }
@@ -3389,13 +3396,92 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push_list(L::Params, l, r);
     }
 
+    /// Whether frame `f` has token `k` BEFORE any `.{...}` view clause (so per-field `mut`
+    /// inside `&self.{a, mut b}` or `&T.{a, mut b}` never makes the outer reference `Mut`).
+    fn has_tok_before_view(&self, f: &Frame, k: SyntaxKind) -> bool {
+        let vals = &self.vals[f.base as usize..];
+        for (i, v) in vals.iter().enumerate() {
+            if v.v == V::Tok(DOT) && vals.get(i + 1).is_some_and(|next| next.v == V::Tok(L_CURLY)) {
+                break;
+            }
+            if v.v == V::Tok(k) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extracts an optional `.{...}` view clause (`&self.{a, mut b}`, `&T.{.. - b}`, `&T.{}`)
+    /// from frame `f`'s child values, writing `ViewField` rows and one `ViewClause` row.
+    fn extract_view(&mut self, f: &Frame) -> Option<RowIdx> {
+        let base = f.base as usize;
+        let len = self.vals.len();
+        let mut dot_pos = None;
+        for i in base..len.saturating_sub(1) {
+            if self.vals[i].v == V::Tok(DOT) && self.vals[i + 1].v == V::Tok(L_CURLY) {
+                dot_pos = Some(i);
+                break;
+            }
+        }
+        let start = dot_pos?;
+        let clause_start = self.vals[start].range.start;
+        let mut clause_end = self.vals[start + 1].range.end;
+        let mut exclude = false;
+        let mut pending_minus = false;
+        let mut pending_mut = false;
+        let mut entries: AVec<'_, (Node, Range)> = Vec::new_in(self.vals.allocator().clone());
+        for i in (start + 2)..len {
+            let v = self.vals[i];
+            match v.v {
+                V::Tok(R_CURLY) => {
+                    clause_end = v.range.end;
+                    break;
+                }
+                V::Tok(DOT2) => {
+                    exclude = true;
+                    pending_minus = false;
+                    pending_mut = false;
+                }
+                V::Tok(MINUS) => {
+                    pending_minus = true;
+                    pending_mut = false;
+                }
+                V::Tok(MUT_KW) | V::Tok(UNIQ_KW) => {
+                    pending_mut = true;
+                    pending_minus = false;
+                }
+                V::Tok(COMMA) => {
+                    pending_minus = false;
+                    pending_mut = false;
+                }
+                V::NameRef(_) => {
+                    let kind = if pending_minus {
+                        ViewFieldKind::Exclude
+                    } else if pending_mut {
+                        ViewFieldKind::Mut
+                    } else {
+                        ViewFieldKind::Default
+                    };
+                    entries.push((ViewField { name: NameIdx(v.id), kind }.encode(), v.range));
+                    pending_minus = false;
+                    pending_mut = false;
+                }
+                _ => {}
+            }
+        }
+        let fields = self.put_rows_of(&entries);
+        let clause = ViewClause { fields, exclude };
+        Some(self.put_row(clause.encode(), Range::new(clause_start, clause_end)))
+    }
+
     fn self_param(&mut self, f: &Frame, r: Range) {
         let attrs = self.put_rows(f, ROW_ATTR);
-        let amp = self.has_tok(f, AMP);
-        let mutable = self.has_tok(f, MUT_KW) || (amp && self.has_tok(f, UNIQ_KW));
+        let amp = self.has_tok_before_view(f, AMP);
+        let mutable = self.has_tok_before_view(f, MUT_KW) || (amp && self.has_tok_before_view(f, UNIQ_KW));
         let lifetime = self.first(f, V::Lifetime).map(|v| NameIdx(v.id));
         let name = self.first(f, V::Name);
         let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
+        let view = self.extract_view(f);
         self.done(f);
         let self_kind = match (amp, ty) {
             (true, _) => SelfKind::Ref(if mutable { Mutbl::Mut } else { Mutbl::Not }),
@@ -3420,6 +3506,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             is_using: false,
             using_name: None,
             using_mut: false,
+            view,
         };
         self.push_node(V::Row(ROW_PARAM), p.encode(), r);
     }

@@ -2814,6 +2814,9 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CalleeFacts> {
         self.flow.callee(item)
     }
+    fn callee_param_view(&self, callee: blaze_typeck::ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        self.flow.callee_param_view(callee, param)
+    }
     fn field(&self, adt: blaze_typeck::ItemKey, variant: u32, name: blaze_typeck::Name) -> Option<u32> {
         self.flow.field(adt, variant, name)
     }

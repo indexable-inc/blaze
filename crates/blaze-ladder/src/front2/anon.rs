@@ -853,6 +853,7 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
                 effects: blaze_effects::ItemRow::Unmarked,
                 linear_type_params: 0,
                 consumes_params: 0,
+                param_views: blaze_own::Vec::new_in(alloc),
                 effect_type_params: AVec::new_in(alloc),
                 legacy_const_generics: AVec::new_in(alloc),
                 inputs: AVec::new_in(alloc),

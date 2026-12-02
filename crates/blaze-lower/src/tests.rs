@@ -1813,3 +1813,62 @@ fn regions_and_using_lower_cleanly() {
         "expected TypeRef::InRegion in body"
     );
 }
+
+#[test]
+fn view_types_lower_on_self_and_ref_types() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Mixed `&self.{a, mut b}`: outer ref stays `Not`, field `a` is `Default`, `b` is `Mut`.
+    let sig1 = crate::lower_signature("fn f(&self.{a, mut b}) {}", Edition::E2024, &mut Unix, alloc).expect("lowers");
+    let v1 = sig1.view();
+    assert!(v1.diags.is_empty(), "diags:\n{}", dump_of(&sig1));
+    let rows1 = v1.rows(v1.list(crate::head::PARAMS)).expect("params");
+    let p0 = Param::decode(rows1[0]).expect("p0");
+    assert_eq!(p0.self_kind, SelfKind::Ref(Mutbl::Not), "per-field mut must not mark outer &self as &mut");
+    let vc1 = v1.view_clause(p0.view.expect("has view")).expect("clause");
+    assert!(!vc1.exclude);
+    let frows1 = v1.rows(vc1.fields).expect("fields");
+    assert_eq!(frows1.len(), 2);
+    let vf0 = v1.view_field(frows1[0]).expect("vf0");
+    let vf1 = v1.view_field(frows1[1]).expect("vf1");
+    assert_eq!((v1.name_text(vf0.name).expect("a"), vf0.kind), ("a", ViewFieldKind::Default));
+    assert_eq!((v1.name_text(vf1.name).expect("b"), vf1.kind), ("b", ViewFieldKind::Mut));
+
+    // 2. Complement `&self.{.. - b}` and `&T.{a, mut b}` + `&mut T.{.. - c}`.
+    let sig2 = crate::lower_signature(
+        "fn g(&self.{.. - b}, x: &S.{a, mut b}, y: &mut S.{.. - c}) {}",
+        Edition::E2024,
+        &mut Unix,
+        alloc,
+    )
+    .expect("lowers");
+    let v2 = sig2.view();
+    assert!(v2.diags.is_empty(), "diags:\n{}", dump_of(&sig2));
+    let rows2 = v2.rows(v2.list(crate::head::PARAMS)).expect("params");
+    let ps = Param::decode(rows2[0]).expect("self");
+    let vcs = v2.view_clause(ps.view.expect("self view")).expect("clause");
+    assert!(vcs.exclude);
+    let fself = v2.rows(vcs.fields).expect("fields");
+    assert_eq!(fself.len(), 1);
+    let vfs = v2.view_field(fself[0]).expect("vf");
+    assert_eq!((v2.name_text(vfs.name).expect("b"), vfs.kind), ("b", ViewFieldKind::Exclude));
+
+    let px = Param::decode(rows2[1]).expect("x");
+    let TypeRef::Ref { mutbl: mx, view: vx, .. } = v2.ty(px.ty.expect("ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for x");
+    };
+    assert_eq!(mx, Mutbl::Not);
+    let vcx = v2.view_clause(vx.expect("x view")).expect("clause");
+    assert!(!vcx.exclude);
+    let fx = v2.rows(vcx.fields).expect("fields");
+    assert_eq!(fx.len(), 2);
+    assert_eq!(v2.view_field(fx[1]).expect("mut b").kind, ViewFieldKind::Mut);
+
+    let py = Param::decode(rows2[2]).expect("y");
+    let TypeRef::Ref { mutbl: my, view: vy, .. } = v2.ty(py.ty.expect("ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for y");
+    };
+    assert_eq!(my, Mutbl::Mut);
+    let vcy = v2.view_clause(vy.expect("y view")).expect("clause");
+    assert!(vcy.exclude);
+}

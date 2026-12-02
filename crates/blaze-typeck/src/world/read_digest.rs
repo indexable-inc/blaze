@@ -41,6 +41,7 @@ fn sig<'t>(types: PTys<'t>, inputs: &'t [PTy], output: PTy) -> FnSig<'t> {
         explicit_empty_using: false,
         return_region: None,
         param_regions: &[],
+        param_views: &[],
         inputs,
         output,
         types,

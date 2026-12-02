@@ -2310,7 +2310,7 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &View<'_>, fie
         }
         match v.ty(t)? {
             lf::TypeRef::Never => {}
-            lf::TypeRef::Ref { mutbl, lifetime, inner } => {
+            lf::TypeRef::Ref { mutbl, lifetime, inner, .. } => {
                 if let Some(name) = lifetime
                     && !bound.contains(&v.name(name)?)
                     && let Some(Region::Named(i)) = r.written(v, name)?

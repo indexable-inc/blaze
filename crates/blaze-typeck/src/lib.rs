@@ -88,6 +88,8 @@ pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::drop_with;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, TypedFinding};
+pub use rules::view_types::{InferredMethodView, infer_private_method_view};
+pub use blaze_ty::view_ty::{FieldSet, FieldView};
 pub use rules::capability::{
     CapabilityFinding, CoarseKeyFinding, SansIoBodyFinding, check_adt_capabilities,
     check_body_syscall_policy, check_item_query_params, check_sans_io_body, check_sans_io_effects,

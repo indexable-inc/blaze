@@ -815,6 +815,7 @@ impl crate::world::World for SigWorld<'_> {
             explicit_empty_using: false,
             return_region: None,
             param_regions: &[],
+            param_views: &[],
         }))
     }
     fn predicates(&self, _: crate::world::Seal, _: ItemKey) -> crate::world::Fetch<crate::world::Predicates<'_>> {

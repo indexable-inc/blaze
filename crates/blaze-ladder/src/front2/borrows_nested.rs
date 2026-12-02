@@ -208,6 +208,9 @@ impl Facts for NestedFacts<'_, '_> {
     fn callee(&self, item: tc::ItemKey) -> Option<CalleeFacts> {
         self.facts.callee(item)
     }
+    fn callee_param_view(&self, callee: tc::ItemKey, param: u16) -> Option<tc::FieldView> {
+        self.facts.callee_param_view(callee, param)
+    }
     // The head records' regions (D148), forwarded: a callee's signature (`Facts::sig`'s one
     // source) and the clause columns a closure's signature is read from (closure.rs
     // `sig_slots`) are the owner's facts. Without it a nested flow read `NoRegions` and every

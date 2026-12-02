@@ -146,6 +146,9 @@ impl<A: Allocator + Copy> Builder<A> {
     pub(crate) fn project_in(&mut self, parent: Place, proj: Proj, mark: PlaceMark) -> Place {
         self.inner.project_in(parent, proj, mark)
     }
+    pub(crate) fn project_fields(&mut self, parent: Place, mask: blaze_flow::view_borrows::FieldMask) -> Place {
+        self.inner.project_fields(parent, mask)
+    }
     pub(crate) fn origin(&mut self, placeholder: bool) -> Origin {
         self.inner.origin(placeholder)
     }

@@ -550,6 +550,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn callee(&self, item: ItemKey) -> Option<CalleeFacts> {
         self.base.callee(item)
     }
+    fn callee_param_view(&self, callee: ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        self.base.callee_param_view(callee, param)
+    }
     fn regions(&self) -> &dyn RegionFacts {
         self.regions
     }

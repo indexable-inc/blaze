@@ -337,6 +337,9 @@ pub struct FnSig<'w> {
     pub return_region: Option<Name>,
     /// Explicit region names attached to input parameters `(param_index, region_name)`.
     pub param_regions: &'w [(u32, Name)],
+    /// Declared (or inferred) partial-borrow field views per parameter index (`(param_idx, view)`),
+    /// sorted by `param_idx`; empty for functions without view-typed parameters.
+    pub param_views: &'w [(u16, blaze_ty::view_ty::FieldView)],
     pub inputs: &'w [PTy],
     pub output: PTy,
     pub types: PTys<'w>,
@@ -1608,6 +1611,19 @@ impl Tabled for FnSig<'_> {
             h.u32(idx);
             h.u64(r.0);
         }
+        if !self.param_views.is_empty() {
+            h.tag(0x56);
+            h.u64(self.param_views.len() as u64);
+            for &(idx, view) in self.param_views {
+                h.u32(u32::from(idx));
+                for w in view.readable.0 {
+                    h.u64(w);
+                }
+                for w in view.writable.0 {
+                    h.u64(w);
+                }
+            }
+        }
         h.u64(self.inputs.len() as u64);
     }
 }
@@ -2480,6 +2496,19 @@ impl ContentHash for FnSig<'_> {
         for &(idx, r) in self.param_regions {
             h.u32(idx);
             h.u64(r.0);
+        }
+        if !self.param_views.is_empty() {
+            h.tag(0x56);
+            h.u64(self.param_views.len() as u64);
+            for &(idx, view) in self.param_views {
+                h.u32(u32::from(idx));
+                for w in view.readable.0 {
+                    h.u64(w);
+                }
+                for w in view.writable.0 {
+                    h.u64(w);
+                }
+            }
         }
         self.inputs.hash_into(h);
         h.u32(self.output.0);

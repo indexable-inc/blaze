@@ -65,6 +65,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // before `analyze_promotions` (so `index_mut` is populated) and before `select_all`, so
         // the `DerefMut` goals it registers are proven with the rest.
         self.mut_places()?;
+        // Enforce partial-borrow view boundaries (`&self.{a, mut b}`, `&T.{a, mut b}`, `&self.{.. - b}`)
+        // on field accesses, mutations, and call-site narrowing (rules/view_types.rs).
+        self.check_view_types()?;
         // Constant promotion (rules/promote.rs): after every type, capture, and mut-index decision
         // the rule reads is fixed.
         self.analyze_promotions()?;

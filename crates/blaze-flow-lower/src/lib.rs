@@ -486,6 +486,12 @@ pub trait Facts {
         let _ = (imp, fn_name);
         None
     }
+    /// Declared or inferred partial-borrow field view (`&self.{a, mut b}`, `&T.{a, mut b}`,
+    /// `&self.{.. - b}`, or private-method inferred view) for parameter `param` of `callee`.
+    fn callee_param_view(&self, callee: ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        let _ = (callee, param);
+        None
+    }
     /// The trait bounds with lifetime arguments of fn `item` ([`Ties`]): a callee's tie its
     /// trait lifetimes to what the call's arguments answer them with, the body's own say what
     /// its type parameters answer them with (trait_ties.rs). Whoever answers files the read of
@@ -2406,6 +2412,9 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     held_marks: Vec<u32, A>,
     targets: Vec<Target, A>,
     two_phase: Vec<Loan, A>,
+    /// Pending partial-borrow field views `(arg_expr, view)` attached to call/method arguments
+    /// whose callee parameter has a non-whole `FieldView` (empty for bodies with no view calls).
+    arg_views: Vec<(ExprId, blaze_typeck::FieldView), A>,
     /// For the operand of an extending borrow of a `let`'s initializer (`mark_extended`), the
     /// count of drop scopes open when that `let` was reached (its block is the innermost of them):
     /// where the operand's temporary goes ([`Lower::extend_temp`]). Stored sparsely so nested
@@ -2582,6 +2591,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             held_marks: Vec::new_in(alloc),
             targets: Vec::new_in(alloc),
             two_phase: Vec::new_in(alloc),
+            arg_views: Vec::new_in(alloc),
             extended: blaze_own::BTreeMap::new_in(alloc),
             super_ext: Vec::new_in(alloc),
             break_targets,
@@ -3948,14 +3958,119 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// for a reborrow `subset(r, t)` for each deref of a reference `r` in `p`'s supporting
     /// prefixes (RFC 2094: stop after the deref of a shared reference).
     fn borrow(&mut self, p: Place, pty: TyD, kind: BorrowKind, t: Local, e: ExprId) -> Result<Loan, Refusal> {
+        self.borrow_place(p, p, pty, kind, t, e)
+    }
+
+    /// Register any non-whole partial-borrow `FieldView`s declared/inferred on `call_e`'s callee
+    /// onto the corresponding argument expressions so their borrows emit `Proj::Fields` loans.
+    fn register_call_arg_views(&mut self, call_e: ExprId, callee_expr: Option<ExprId>, recv: Option<ExprId>, args: &[ExprId]) {
+        let callee_key = self.callee_of(call_e).map(|(k, _)| k).or_else(|| {
+            callee_expr.and_then(|ce| match self.expr_def(ce) {
+                Some(Def::Fn(k)) => Some(k),
+                _ => None,
+            })
+        });
+        let Some(k) = callee_key else { return };
+        if let Some(r) = recv
+            && let Some(v) = self.facts.callee_param_view(k, 0)
+            && !v.is_whole()
+        {
+            self.arg_views.push((r, v));
+        }
+        let off: u16 = if recv.is_some() { 1 } else { 0 };
+        for (j, &a) in args.iter().enumerate() {
+            if let Ok(idx) = u16::try_from(j)
+                && let Some(v) = self.facts.callee_param_view(k, off.saturating_add(idx))
+                && !v.is_whole()
+            {
+                self.arg_views.push((a, v));
+            }
+        }
+    }
+
+    /// Consume the pending `FieldView` attached to expression `e`, if any.
+    fn take_arg_view(&mut self, e: ExprId) -> Option<blaze_typeck::FieldView> {
+        let pos = self.arg_views.iter().rposition(|&(expr, _)| expr == e)?;
+        let last = self.arg_views.pop()?;
+        if pos < self.arg_views.len() {
+            let prev = self.arg_views[pos];
+            self.arg_views[pos] = last;
+            Some(prev.1)
+        } else {
+            Some(last.1)
+        }
+    }
+
+    /// Borrow `p` with an optional partial-borrow `FieldView`:
+    /// - Whole / `None`: plain `self.borrow(p, ...)`.
+    /// - Empty (`&self.{}`): one `Shared` loan on `Proj::Fields(EMPTY)` (conflicts with nothing).
+    /// - Shared-only (`&self.{a, b}`): one `Shared` loan on `Proj::Fields(shared_mask)`.
+    /// - Mut-only (`&mut self.{b}`): one `kind` (`Mut`/`TwoPhase`) loan on `Proj::Fields(mut_mask)`.
+    /// - Mixed (`&self.{a, mut b}`): one `Shared` loan on `Proj::Fields(shared_only)` tied via
+    ///   `subset(o_s, o)` + one `kind` loan on `Proj::Fields(writable)` into `t`.
+    fn borrow_with_view(
+        &mut self,
+        p: Place,
+        pty: TyD,
+        kind: BorrowKind,
+        view: Option<blaze_typeck::FieldView>,
+        t: Local,
+        e: ExprId,
+    ) -> Result<(Loan, bool), Refusal> {
+        let Some(v) = view else {
+            return Ok((self.borrow(p, pty, kind, t, e)?, kind == BorrowKind::TwoPhase));
+        };
+        if v.is_whole() {
+            return Ok((self.borrow(p, pty, kind, t, e)?, kind == BorrowKind::TwoPhase));
+        }
+        use blaze_flow::view_borrows::FieldMask;
+        let shared_mask = FieldMask(v.shared_only().0);
+        let mut_mask = FieldMask(v.writable.0);
+        if mut_mask.is_empty() {
+            let p_view = self.b.project_fields(p, shared_mask);
+            let loan = self.borrow_place(p_view, p, pty, BorrowKind::Shared, t, e)?;
+            return Ok((loan, false));
+        }
+        if shared_mask.is_empty() {
+            let p_view = self.b.project_fields(p, mut_mask);
+            let loan = self.borrow_place(p_view, p, pty, kind, t, e)?;
+            return Ok((loan, kind == BorrowKind::TwoPhase));
+        }
+        // Mixed view `&self.{a, mut b}`: emit shared loan for `a` tied into `t`'s primary origin,
+        // then mutable/two-phase loan for `b` directly into `t`.
+        let tp = self.place_of(t);
+        let ti = self.info(tp);
+        if ti.len == 0 {
+            return self.refuse(Form::Malformed, e);
+        }
+        let primary_origin = self.origs[ti.start as usize];
+        let p_shared = self.b.project_fields(p, shared_mask);
+        let t_s = self.b.add_local();
+        let o_s = self.b.origin(false);
+        self.b.borrow(self.b.local(t_s.0), BorrowKind::Shared, p_shared, o_s, self.span(e));
+        self.b.subset(o_s, primary_origin);
+        let p_mut = self.b.project_fields(p, mut_mask);
+        let loan = self.borrow_place(p_mut, p, pty, kind, t, e)?;
+        Ok((loan, kind == BorrowKind::TwoPhase))
+    }
+
+    fn borrow_place(
+        &mut self,
+        borrowed_place: Place,
+        info_place: Place,
+        pty: TyD,
+        kind: BorrowKind,
+        t: Local,
+        e: ExprId,
+    ) -> Result<Loan, Refusal> {
         let tp = self.place_of(t);
         let ti = self.info(tp);
         if ti.len == 0 {
             return self.refuse(Form::Malformed, e);
         }
         let o = self.origs[ti.start as usize];
-        let loan = self.b.borrow(tp, kind, p, o, self.span(e));
-        let pi = self.info(p);
+        let loan = self.b.borrow(tp, kind, borrowed_place, o, self.span(e));
+        let pi = self.info(info_place);
         if pi.len > 0 && ti.len > 1 {
             if pi.exact && pi.len == ti.len - 1 {
                 // A borrow of a trait object `dyn Tr + 'p` (its one position is the object
@@ -6421,6 +6536,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             self.tasks.push(Task::CallDone(call_e, arg_count, value_callee, mark));
                             self.tasks.push(Task::BecomeDrops(e, temp_mark, n_vals));
+                            self.register_call_arg_views(call_e, Some(callee), None, args);
                             for (j, &a) in args.iter().enumerate().rev() {
                                 if j + 1 < args.len() {
                                     self.tasks.push(Task::Settle(a));
@@ -6446,6 +6562,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         }
                         self.tasks.push(Task::CallDone(call_e, n_vals, false, mark));
                         self.tasks.push(Task::BecomeDrops(e, temp_mark, n_vals));
+                        self.register_call_arg_views(call_e, None, Some(receiver), args);
                         for (j, &a) in args.iter().enumerate().rev() {
                             if j + 1 < args.len() {
                                 self.tasks.push(Task::Settle(a));
@@ -6484,6 +6601,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     _ => self.tasks.push(Task::CallDone(e, args.len() as u32, true, mark)),
                 }
                 // Each operand but the last read where it is evaluated ([`Lower::settle_operand`]).
+                self.register_call_arg_views(e, Some(callee), None, args);
                 for (j, &a) in args.iter().enumerate().rev() {
                     if j + 1 < args.len() {
                         self.tasks.push(Task::Settle(a));
@@ -6503,6 +6621,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::CallDone(e, 1 + args.len() as u32, false, mark));
                 // The receiver, then each operand but the last, read where it is evaluated
                 // ([`Lower::settle_operand`]).
+                self.register_call_arg_views(e, None, Some(receiver), args);
                 for (j, &a) in args.iter().enumerate().rev() {
                     if j + 1 < args.len() {
                         self.tasks.push(Task::Settle(a));
@@ -6957,8 +7076,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         (Mutbl::Mut, true) => BorrowKind::TwoPhase,
                         (Mutbl::Mut, false) => BorrowKind::Mut,
                     };
-                    let loan = self.borrow(p, v.ty, kind, t, e)?;
-                    if kind == BorrowKind::TwoPhase {
+                    let view = self.take_arg_view(e);
+                    let (loan, is_two_phase) = self.borrow_with_view(p, v.ty, kind, view, t, e)?;
+                    if is_two_phase {
                         self.two_phase.push(loan);
                     }
                     if self.const_init && mutbl == Mutbl::Not && i == lo {
@@ -7742,7 +7862,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             At::Place(p) => {
                 let kind = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
-                self.borrow(p, v.ty, kind, t, e)?;
+                let view = self.take_arg_view(e);
+                let _ = self.borrow_with_view(p, v.ty, kind, view, t, e)?;
                 // Temporary lifetime extension: the operand of an extending borrow in a `let`
                 // initializer lives to the end of the block holding the `let`.
                 // The place's root local: "If a borrow, dereference, field, or tuple indexing

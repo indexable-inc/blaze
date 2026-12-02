@@ -290,7 +290,7 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         }
         self_as_name(p);
         if p.at(T![.]) && p.nth_at(1, T!['{']) {
-            self_view(p);
+            field_view(p);
         }
     }
     m.complete(p, SELF_PARAM);
@@ -300,29 +300,60 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
     Ok(())
 }
 
-/// `#![blaze::views]`'s view of a receiver, `&self.{a, b}` or `&mut self.{a}`: the fields of
-/// `Self` the method borrows (docs/plan/design/edition.md, change 3). The `.`, the braces
-/// and a `NAME_REF` per field are children of the `SELF_PARAM`. Parsed in every crate, as
-/// blaze_verify's clauses are: no Rust program has a `.` after a `self` parameter, so every
-/// program rustc parses parses as before, and the borrow check refuses a view in a crate
-/// without the attribute (`hir_ty_borrowck::views`).
-fn self_view<S: Sink>(p: &mut Parser<'_, S>) {
+/// `#![blaze::views]`'s field view clause on a receiver (`&self.{a, mut b}`, `&self.{.. - b}`)
+/// or arbitrary reference type (`&T.{a, mut b}`, `&mut T.{a, b}`, `&T.{.. - b}`, `&T.{}`):
+/// the `.`, braces, optional `..`, `-`, `mut`/`uniq`, and `NAME_REF` per field are direct
+/// children of the enclosing `SELF_PARAM` or `REF_TYPE`. Parsed in every crate: no Rust program
+/// has `.{` after a `self` parameter or reference type, so every Rust program parses unchanged.
+pub(super) fn field_view<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump(T![.]);
     p.bump(T!['{']);
     while !p.at(EOF) && !p.at(T!['}']) {
-        if p.at(IDENT) {
-            let m = p.start();
-            p.bump(IDENT);
-            m.complete(p, NAME_REF);
+        if p.at(T![..]) {
+            p.bump(T![..]);
+            // Support `&self.{.. - b}` and chained `&self.{.. - a - b}`.
+            while p.eat(T![-]) {
+                if !bump_view_field_name(p) {
+                    p.err_and_bump("expected a field name after `-` in view type");
+                    break;
+                }
+            }
+        } else if p.eat(T![-]) {
+            // Support comma-separated exclusions `&self.{.. - a, - b}`.
+            if !bump_view_field_name(p) {
+                p.err_and_bump("expected a field name after `-` in view type");
+                continue;
+            }
         } else {
-            p.err_and_bump("expected a field name in the view of `self`");
-            continue;
+            // Support per-field `mut` (or `uniq` under `#![blaze::uniq]`): `&self.{a, mut b}`.
+            if !p.eat(T![mut])
+                && p.at_contextual_kw(T![uniq])
+                && p.uniq_gate(0)
+                && matches!(p.nth(1), IDENT | INT_NUMBER)
+            {
+                p.bump_remap(T![mut]);
+            }
+            if !bump_view_field_name(p) {
+                p.err_and_bump("expected a field name in view type");
+                continue;
+            }
         }
         if !p.at(T!['}']) && !p.expect(T![,]) {
             break;
         }
     }
     p.expect(T!['}']);
+}
+
+fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    if p.at(IDENT) || p.at(INT_NUMBER) {
+        let m = p.start();
+        p.bump_any();
+        m.complete(p, NAME_REF);
+        true
+    } else {
+        false
+    }
 }
 
 fn self_as_name<S: Sink>(p: &mut Parser<'_, S>) {

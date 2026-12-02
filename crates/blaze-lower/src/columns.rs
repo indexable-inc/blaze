@@ -794,6 +794,14 @@ impl<'b> View<'b> {
     pub fn local_item(&self, n: Node) -> Result<LocalItem, BadRow> {
         LocalItem::decode(n, self.lens)
     }
+
+    pub fn view_clause(&self, r: RowIdx) -> Result<ViewClause, BadRow> {
+        ViewClause::decode(self.row(r)?)
+    }
+
+    pub fn view_field(&self, n: Node) -> Result<ViewField, BadRow> {
+        ViewField::decode(n)
+    }
 }
 
 fn at<T: Copy>(column: &'static str, all: &[T], i: u32) -> Result<T, BadRow> {
