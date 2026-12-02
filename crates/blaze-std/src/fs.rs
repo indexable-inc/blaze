@@ -1078,6 +1078,9 @@ pub enum HomeWhy {
     Open(String),
     /// The folder in it could not be opened: a file is there, or the wait stopped.
     Fs(FsError),
+    /// The folder is not private to this user (wrong owner, group/other write bits, or a macOS
+    /// extended ACL; issue #1617).
+    NotPrivate { at: String, access: blaze_core::Access },
     /// This world has no second tree (a hosted guest).
     NoSecondTree,
 }
@@ -1090,6 +1093,16 @@ impl fmt::Display for HomeError {
             HomeWhy::Dotted => write!(f, "the home `{home}` has an empty, `.` or `..` part"),
             HomeWhy::Open(why) => write!(f, "no driver over the home `{home}`: {why}"),
             HomeWhy::Fs(error) => write!(f, "in the home `{home}`: {error}"),
+            HomeWhy::NotPrivate { at, access: blaze_core::Access::ExtendedAcl } => write!(
+                f,
+                "in the home `{home}`: `{at}` {} (remove the extended ACL with `chmod -N {at}` and run again)",
+                blaze_core::Access::ExtendedAcl
+            ),
+            HomeWhy::NotPrivate { at, access } => write!(
+                f,
+                "in the home `{home}`: `{at}` {access}, so BLAZE_HOME is not private to this user \
+                 (fix permissions with `chmod 0700 {at}` and run again)"
+            ),
             HomeWhy::NoSecondTree => write!(f, "the home `{home}`: this world has no tree beside its root"),
         }
     }
@@ -1461,8 +1474,8 @@ impl Fs {
         if below.split(['/', '\\']).any(|part| part == "." || part == "..") {
             return Err(refused(HomeWhy::Dotted));
         }
-        let (tree, at) = match self.io.beside(crate::rt::RootPath::new(home)) {
-            Some(Ok(io)) => (Fs::new(io), folder.clone()),
+        let (tree, at, is_native) = match self.io.beside(crate::rt::RootPath::new(home)) {
+            Some(Ok(io)) => (Fs::new(io), folder.clone(), true),
             Some(Err(error)) => return Err(refused(HomeWhy::Open(error.why))),
             None if self.io.is_sim() => {
                 let joined = match below.is_empty() {
@@ -1470,11 +1483,20 @@ impl Fs {
                     false => Path::new(below).map_err(|_| refused(HomeWhy::Dotted))?.join(folder),
                 };
                 // clone: authority held, a refcount.
-                (self.clone(), joined)
+                (self.clone(), joined, false)
             }
             None => return Err(refused(HomeWhy::NoSecondTree)),
         };
-        tree.open_dir(cx, &at).map_err(|error| refused(HomeWhy::Fs(error)))
+        let dir = tree.open_dir(cx, &at).map_err(|error| refused(HomeWhy::Fs(error)))?;
+        #[cfg(any(unix, windows))]
+        if is_native {
+            if let Some((at, access)) = blaze_core::fs::check_home_dir_private(home, folder.as_str()) {
+                return Err(refused(HomeWhy::NotPrivate { at, access }));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = is_native;
+        Ok(dir)
     }
 
     /// The driver's root itself, read and write: the folder the program was given (for a

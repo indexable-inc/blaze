@@ -108,17 +108,162 @@ pub enum Piece {
     Placeholder(Placeholder),
 }
 
-/// The placeholders the three units ask for (D54); any other is refused naming it.
+/// The placeholders answered for `log` / `show` (D54, #2908); any other is refused naming it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Placeholder {
-    /// `%cI`
+    /// `%cI` (committer date, strict ISO 8601)
+    CommitterIsoStrict,
+    /// `%ci` (committer date, ISO 8601-like: `YYYY-MM-DD HH:MM:SS ±HHMM`)
     CommitterIso,
-    /// `%cs`
+    /// `%cs` (committer date, short `YYYY-MM-DD`)
     CommitterShort,
-    /// `%ct`
+    /// `%ct` (committer date, UNIX timestamp)
     CommitterSeconds,
-    /// `%H`
+    /// `%cd` (committer date, formatted according to `--date=...`)
+    CommitterDate,
+    /// `%aI` (author date, strict ISO 8601)
+    AuthorIsoStrict,
+    /// `%ai` (author date, ISO 8601-like: `YYYY-MM-DD HH:MM:SS ±HHMM`)
+    AuthorIso,
+    /// `%as` (author date, short `YYYY-MM-DD`)
+    AuthorShort,
+    /// `%at` (author date, UNIX timestamp)
+    AuthorSeconds,
+    /// `%ad` (author date, formatted according to `--date=...`)
+    AuthorDate,
+    /// `%H` (commit hash)
     Hash,
+    /// `%%` (literal `%`)
+    Percent,
+}
+
+/// One piece of a `--date=format:<strftime>` string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StrftimePiece {
+    Byte(u8),
+    /// `%Y`: 4-digit year (`0000`..`9999`)
+    Year,
+    /// `%m`: 2-digit month (`01`..`12`)
+    Month,
+    /// `%d`: 2-digit day of month (`01`..`31`)
+    Day,
+    /// `%e`: space-padded day of month (` 1`..`31`)
+    DaySpace,
+    /// `%H`: 2-digit hour (`00`..`23`)
+    Hour,
+    /// `%M`: 2-digit minute (`00`..`59`)
+    Minute,
+    /// `%S`: 2-digit second (`00`..`59`)
+    Second,
+    /// `%z`: timezone offset `±HHMM`
+    Zone,
+    /// `%:z`: timezone offset `±HH:MM`
+    ZoneColon,
+    /// `%F`: ISO date `%Y-%m-%d`
+    IsoDate,
+    /// `%T`: ISO time `%H:%M:%S`
+    IsoTime,
+    /// `%s`: UNIX seconds since epoch
+    UnixSeconds,
+    /// `%a`: abbreviated weekday name (`Sun`..`Sat`)
+    WeekdayShort,
+    /// `%b` / `%h`: abbreviated month name (`Jan`..`Dec`)
+    MonthShort,
+    /// `%%`: literal `%`
+    Percent,
+}
+
+/// The most pieces of a `--date=format:` string read.
+pub const MOST_DATE_FORMAT: usize = 32;
+
+/// A parsed `--date=format:<strftime>` format string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StrftimeFormat {
+    pieces: [StrftimePiece; MOST_DATE_FORMAT],
+    len: u8,
+}
+
+impl StrftimeFormat {
+    pub fn parse(text: &str) -> Result<StrftimeFormat, Refused> {
+        let mut out = StrftimeFormat { pieces: [StrftimePiece::Byte(0); MOST_DATE_FORMAT], len: 0 };
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if usize::from(out.len) == MOST_DATE_FORMAT {
+                return Err(Refused::DateFormatTooLong);
+            }
+            let piece = if bytes[at] == b'%' {
+                let rest = &bytes[at + 1..];
+                let (spec, used) = match rest {
+                    [b'Y', ..] => (StrftimePiece::Year, 1),
+                    [b'm', ..] => (StrftimePiece::Month, 1),
+                    [b'd', ..] => (StrftimePiece::Day, 1),
+                    [b'e', ..] => (StrftimePiece::DaySpace, 1),
+                    [b'H', ..] => (StrftimePiece::Hour, 1),
+                    [b'M', ..] => (StrftimePiece::Minute, 1),
+                    [b'S', ..] => (StrftimePiece::Second, 1),
+                    [b'z', ..] => (StrftimePiece::Zone, 1),
+                    [b':', b'z', ..] => (StrftimePiece::ZoneColon, 2),
+                    [b'F', ..] => (StrftimePiece::IsoDate, 1),
+                    [b'T', ..] => (StrftimePiece::IsoTime, 1),
+                    [b's', ..] => (StrftimePiece::UnixSeconds, 1),
+                    [b'a', ..] => (StrftimePiece::WeekdayShort, 1),
+                    [b'b' | b'h', ..] => (StrftimePiece::MonthShort, 1),
+                    [b'%', ..] => (StrftimePiece::Percent, 1),
+                    _ => return Err(Refused::DateFormat([rest.first().copied().unwrap_or(0), rest.get(1).copied().unwrap_or(0)])),
+                };
+                at += 1 + used;
+                spec
+            } else {
+                at += 1;
+                StrftimePiece::Byte(bytes[at - 1])
+            };
+            out.pieces[usize::from(out.len)] = piece;
+            out.len += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn pieces(&self) -> &[StrftimePiece] {
+        &self.pieces[..usize::from(self.len)]
+    }
+}
+
+/// Deterministic `--date=<mode>` formatting for `%ad` / `%cd` (always using the commit's stored
+/// author/committer timezone offset — zero dependence on host timezone or wall clock, rule 25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DateFormat {
+    /// Git's default date format (`DATE_NORMAL`): `Wed Dec 2 11:57:51 2026 -0800`.
+    Default,
+    /// `--date=short`: `YYYY-MM-DD`.
+    Short,
+    /// `--date=iso` / `--date=iso8601`: `YYYY-MM-DD HH:MM:SS ±HHMM`.
+    Iso,
+    /// `--date=iso-strict` / `--date=iso8601-strict`: `YYYY-MM-DDTHH:MM:SS±HH:MM` (or `Z`).
+    IsoStrict,
+    /// `--date=unix`: seconds since the UNIX epoch.
+    Unix,
+    /// `--date=raw`: `<seconds> ±HHMM`.
+    Raw,
+    /// `--date=format:<strftime>`.
+    Strftime(StrftimeFormat),
+}
+
+impl DateFormat {
+    pub fn parse(mode: &str) -> Result<DateFormat, Refused> {
+        match mode {
+            "default" => Ok(DateFormat::Default),
+            "short" => Ok(DateFormat::Short),
+            "iso" | "iso8601" => Ok(DateFormat::Iso),
+            "iso-strict" | "iso8601-strict" => Ok(DateFormat::IsoStrict),
+            "unix" => Ok(DateFormat::Unix),
+            "raw" => Ok(DateFormat::Raw),
+            _ => match mode.strip_prefix("format:") {
+                Some(fmt) => Ok(DateFormat::Strftime(StrftimeFormat::parse(fmt)?)),
+                None => Err(Refused::DateMode),
+            },
+        }
+    }
 }
 
 /// The most pieces of a `log` format string read.
@@ -132,6 +277,8 @@ pub struct LogFormat {
     /// `tformat:` (what `--format=<f>` means): a newline after the commit. `format:` separates
     /// commits instead, so the one commit gets none.
     terminated: bool,
+    /// The `--date=...` mode applied to `%ad` / `%cd` (default: [`DateFormat::Default`]).
+    date: DateFormat,
 }
 
 impl LogFormat {
@@ -139,17 +286,22 @@ impl LogFormat {
     /// unknown placeholder is refused naming its first two bytes, a longer string as
     /// [`Refused::FormatTooLong`].
     pub fn parse(text: &str) -> Result<LogFormat, Refused> {
-        LogFormat::read(text, false)
+        LogFormat::read(text, false, DateFormat::Default)
     }
 
     /// `text` read as `--format=<text>`, which is `--pretty=tformat:<text>` (git-log(1),
     /// "PRETTY FORMATS"): the same pieces, then a newline.
     pub fn parse_terminated(text: &str) -> Result<LogFormat, Refused> {
-        LogFormat::read(text, true)
+        LogFormat::read(text, true, DateFormat::Default)
     }
 
-    fn read(text: &str, terminated: bool) -> Result<LogFormat, Refused> {
-        let mut out = LogFormat { pieces: [Piece::Byte(0); MOST_FORMAT], len: 0, terminated };
+    /// `text` read with an explicit `terminated` flag and `--date=` [`DateFormat`].
+    pub fn parse_with_date(text: &str, terminated: bool, date: DateFormat) -> Result<LogFormat, Refused> {
+        LogFormat::read(text, terminated, date)
+    }
+
+    fn read(text: &str, terminated: bool, date: DateFormat) -> Result<LogFormat, Refused> {
+        let mut out = LogFormat { pieces: [Piece::Byte(0); MOST_FORMAT], len: 0, terminated, date };
         let bytes = text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
@@ -159,10 +311,18 @@ impl LogFormat {
             let piece = if bytes[at] == b'%' {
                 let rest = &bytes[at + 1..];
                 let (placeholder, used) = match rest {
-                    [b'c', b'I', ..] => (Placeholder::CommitterIso, 2),
+                    [b'c', b'I', ..] => (Placeholder::CommitterIsoStrict, 2),
+                    [b'c', b'i', ..] => (Placeholder::CommitterIso, 2),
                     [b'c', b's', ..] => (Placeholder::CommitterShort, 2),
                     [b'c', b't', ..] => (Placeholder::CommitterSeconds, 2),
+                    [b'c', b'd', ..] => (Placeholder::CommitterDate, 2),
+                    [b'a', b'I', ..] => (Placeholder::AuthorIsoStrict, 2),
+                    [b'a', b'i', ..] => (Placeholder::AuthorIso, 2),
+                    [b'a', b's', ..] => (Placeholder::AuthorShort, 2),
+                    [b'a', b't', ..] => (Placeholder::AuthorSeconds, 2),
+                    [b'a', b'd', ..] => (Placeholder::AuthorDate, 2),
                     [b'H', ..] => (Placeholder::Hash, 1),
+                    [b'%', ..] => (Placeholder::Percent, 1),
                     _ => return Err(Refused::Placeholder([rest.first().copied().unwrap_or(0), rest.get(1).copied().unwrap_or(0)])),
                 };
                 at += 1 + used;
@@ -184,6 +344,11 @@ impl LogFormat {
     /// Whether a newline follows the commit ([`LogFormat::parse_terminated`]).
     pub fn terminated(&self) -> bool {
         self.terminated
+    }
+
+    /// The `--date=...` format applied to `%ad` / `%cd`.
+    pub fn date(&self) -> DateFormat {
+        self.date
     }
 }
 
@@ -258,25 +423,72 @@ pub fn question(args: &[&str]) -> Question {
         ["status", "--porcelain", "--untracked-files=all"] | ["status", "--porcelain", "-uall"] => Question::Status { untracked: true, all: true },
         ["status", ..] | ["diff-index", ..] => Question::Dirty,
         ["describe", rest @ ..] => describe(rest),
-        ["log", "-1", format] => log_format(format),
+        ["log", rest @ ..] => log_args(rest, false),
         // `show` of one commit with its diff off: the commit's line in the format (turso_core's
-        // build.rs: `show -s --format=%ct HEAD`).
-        ["show", "-s" | "--no-patch", format] | ["show", "-s" | "--no-patch", format, "HEAD"] => log_format(format),
+        // build.rs: `show -s --format=%ct HEAD`; #2908: `show --no-patch --format=%ad --date=...`).
+        ["show", rest @ ..] => log_args(rest, true),
         _ => Question::Other,
     }
 }
 
-/// A `log`/`show` format argument: `--pretty=format:<f>` (no newline after the one commit),
-/// `--format=<f>` (`--pretty=tformat:<f>`: a newline after it); any other is
-/// [`Question::Other`].
-fn log_format(format: &str) -> Question {
-    if let Some(text) = format.strip_prefix("--pretty=format:") {
-        Question::Log(LogFormat::parse(text))
-    } else if let Some(text) = format.strip_prefix("--format=") {
-        Question::Log(LogFormat::parse_terminated(text))
-    } else {
-        Question::Other
+/// Parses `log` (`is_show = false`, requiring `-1` / `-n1` / `-n 1`) or `show` (`is_show = true`,
+/// requiring `-s` / `--no-patch`) arguments in any order: one `--pretty=format:` /
+/// `--pretty=tformat:` / `--format=` argument, optional `--date=<mode>` / `--date <mode>`, and
+/// optional `HEAD`.
+fn log_args(args: &[&str], is_show: bool) -> Question {
+    let mut saw_limit_or_no_patch = false;
+    let mut saw_head = false;
+    let mut format: Option<(&str, bool)> = None;
+    let mut date: Option<Result<DateFormat, Refused>> = None;
+    let mut at = 0;
+    while at < args.len() {
+        let arg = args[at];
+        if !is_show && matches!(arg, "-1" | "-n1" | "-n=1" | "--max-count=1") {
+            saw_limit_or_no_patch = true;
+        } else if !is_show && arg == "-n" && args.get(at + 1) == Some(&"1") {
+            saw_limit_or_no_patch = true;
+            at += 1;
+        } else if is_show && matches!(arg, "-s" | "--no-patch") {
+            saw_limit_or_no_patch = true;
+        } else if let Some(text) = arg.strip_prefix("--pretty=format:") {
+            if format.is_some() {
+                return Question::Other;
+            }
+            format = Some((text, false));
+        } else if let Some(text) = arg.strip_prefix("--pretty=tformat:") {
+            if format.is_some() {
+                return Question::Other;
+            }
+            format = Some((text, true));
+        } else if let Some(text) = arg.strip_prefix("--format=") {
+            if format.is_some() {
+                return Question::Other;
+            }
+            format = Some((text, true));
+        } else if let Some(mode) = arg.strip_prefix("--date=") {
+            date = Some(DateFormat::parse(mode));
+        } else if arg == "--date" && at + 1 < args.len() {
+            at += 1;
+            date = Some(DateFormat::parse(args[at]));
+        } else if arg == "HEAD" && !saw_head {
+            saw_head = true;
+        } else {
+            return Question::Other;
+        }
+        at += 1;
     }
+    if !saw_limit_or_no_patch {
+        return Question::Other;
+    }
+    let Some((text, terminated)) = format else {
+        return Question::Other;
+    };
+    let parsed_date = match date {
+        Some(Ok(d)) => d,
+        Some(Err(why)) => return Question::Log(Err(why)),
+        None => DateFormat::Default,
+    };
+    Question::Log(LogFormat::parse_with_date(text, terminated, parsed_date))
 }
 
 /// git's own answer to a question that needs a repository, asked where there is none (setup.c
@@ -447,8 +659,14 @@ pub enum Refused {
     /// An alternate with alternates of its own (git follows five deep; blaze one).
     NestedAlternates,
     TooManyPacks,
-    /// A committer date outside the years 0 to 9999.
+    /// A commit date outside the years 0 to 9999.
     DateOutOfRange,
+    /// An unsupported `--date=<mode>` value (e.g. `relative`, `local`).
+    DateMode,
+    /// An unsupported `--date=format:` strftime specifier (its first two bytes).
+    DateFormat([u8; 2]),
+    /// A `--date=format:` string longer than [`MOST_DATE_FORMAT`] pieces.
+    DateFormatTooLong,
     /// A `log` format placeholder no unit asks for (its first two bytes).
     Placeholder([u8; 2]),
     FormatTooLong,
@@ -508,8 +726,29 @@ impl core::fmt::Display for Refused {
             Refused::MultiPackIndex => f.write_str("a multi-pack-index (it counts toward the abbreviation's length; not read)"),
             Refused::NestedAlternates => f.write_str("an alternate object folder with alternates of its own (followed one level)"),
             Refused::TooManyPacks => f.write_str("more than 1024 packs"),
-            Refused::DateOutOfRange => f.write_str("a committer date outside the years 0 to 9999"),
-            Refused::Placeholder(bytes) => write!(f, "the `log` placeholder `%{}{}` (answered: %cI %cs %ct %H)", bytes[0] as char, bytes[1] as char),
+            Refused::DateOutOfRange => f.write_str("a commit date outside the years 0 to 9999"),
+            Refused::DateMode => f.write_str("an unsupported `--date=` mode (answered: default, short, iso, iso-strict, unix, raw, format:<strftime>)"),
+            Refused::DateFormat(bytes) => {
+                f.write_str("the `--date=format:` specifier `%")?;
+                if bytes[0] != 0 {
+                    write!(f, "{}", bytes[0] as char)?;
+                }
+                if bytes[1] != 0 {
+                    write!(f, "{}", bytes[1] as char)?;
+                }
+                f.write_str("` (answered: %Y %m %d %e %H %M %S %z %:z %F %T %s %a %b %h %%)")
+            }
+            Refused::DateFormatTooLong => f.write_str("a `--date=format:` string longer than 32 pieces"),
+            Refused::Placeholder(bytes) => {
+                f.write_str("the `log` placeholder `%")?;
+                if bytes[0] != 0 {
+                    write!(f, "{}", bytes[0] as char)?;
+                }
+                if bytes[1] != 0 {
+                    write!(f, "{}", bytes[1] as char)?;
+                }
+                f.write_str("` (answered: %H %cI %ci %cs %ct %cd %aI %ai %as %at %ad %%)")
+            }
             Refused::FormatTooLong => f.write_str("a `log` format longer than 32 pieces"),
             Refused::IndexMalformed { at } => write!(f, "`.git/index` is not what git writes at byte {at}"),
             Refused::TooManyEntries => f.write_str("more index entries or worktree names than the cap of 4194304"),
@@ -644,7 +883,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
                     Piece::Byte(byte) => run.push(byte),
                     Piece::Placeholder(which) => {
                         flush(&mut stdout, &mut run);
-                        crate::git_objects::placeholder(&mut stdout, which, &parsed, &commit)?;
+                        crate::git_objects::placeholder(&mut stdout, which, format.date(), &parsed, &commit)?;
                     }
                 }
             }

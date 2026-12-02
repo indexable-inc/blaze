@@ -75,6 +75,10 @@ pub(crate) mod singleflight;
 /// `blaze store publish <folder> --signer <key file>`: a trusted builder's (D136).
 pub(crate) mod publish_command;
 
+/// Per-install 32-byte `0600` secret under `<BLAZE_HOME>/env-secret` for keying local env-var
+/// store digests against offline rainbow-table guessing (issue #1623).
+pub(crate) mod env_secret;
+
 /// Whether this blaze is a trusted builder's (CI's: blaze-cli's `publish` feature, D136): its
 /// store is opened as a trusted writer's, so a record every name of which is public (the
 /// toolchain's, [`Sharing`]) is put `PUBLIC`, which `blaze store publish` lays out. A
@@ -468,6 +472,8 @@ pub enum StoreFailure {
     /// A published set named by `--origin` could not be taken (store/take.rs): the command
     /// stops, and nothing is made in its place (rule 3).
     Take(take::TakeError),
+    /// The per-install `<BLAZE_HOME>/env-secret` file could not be loaded or created (issue #1623).
+    EnvSecret(env_secret::EnvSecretError),
 }
 
 /// A drive record's form, as [`record::open`](blaze_drive::record::open) reads it.
@@ -758,6 +764,7 @@ impl fmt::Display for StoreFailure {
             }
             StoreFailure::Published(error) => write!(f, "{error}"),
             StoreFailure::Take(error) => write!(f, "{error}"),
+            StoreFailure::EnvSecret(error) => write!(f, "{error}"),
             StoreFailure::TwoValues { key, lent, clash } => {
                 write!(f, "the store under the home's .blaze/{}: two values under one key {key}: the record of ", plain_place::STORE_DIR)?;
                 clash.write_subject(f)?;
@@ -825,6 +832,12 @@ impl Home {
 
     pub fn dir(&self) -> &Dir<ReadWrite> {
         &self.dir
+    }
+
+    /// Loads or creates the per-install 32-byte `0600` secret under `<BLAZE_HOME>/env-secret`
+    /// (issue #1623).
+    pub fn load_env_secret(&self, cx: &Cx, rng: &mut bstd::rng::Rng, frame: &bstd::mem::Frame) -> Result<env_secret::EnvSecret, CliError> {
+        env_secret::load_or_create(cx, &self.dir, rng, frame).map_err(|err| CliError::Store(StoreFailure::EnvSecret(err)))
     }
 
     /// The command's store, opened lazily on the world's driver lent to [`plain_place::STORE_DIR`]
@@ -1062,6 +1075,8 @@ pub type CommandLent = Lent<bstd::io::LentDriver, StoreAlloc>;
 pub struct Opened {
     pub home: Home,
     pub lent: CommandLent,
+    /// Per-install 32-byte `0600` secret loaded once from `<BLAZE_HOME>/env-secret` (issue #1623).
+    pub env_secret: env_secret::EnvSecret,
     /// The open's nanoseconds (the profile's `store open` line).
     pub open_ns: u64,
 }
@@ -1086,6 +1101,7 @@ pub fn open_for_command(
     heap: &'static blaze_own::Heap,
 ) -> Result<Opened, CliError> {
     let mut home = Home::of(cx, fs, home_str)?;
+    let env_secret = home.load_env_secret(cx, rng, cx.frame())?;
     home.bg_gc = crate::gc::BgGc::detached(cx, host, home_str, max_store_bytes, heap.alloc());
     let boot = boot_or_said(cx, host, err)?;
     let nonce = nonce(rng);
@@ -1102,7 +1118,7 @@ pub fn open_for_command(
     old_home(cx, &home, checkout_root, checkout, &lent, err)?;
     // Stores of other forms beside this blaze's (D160): said once, never read.
     plain_place::forms::note_once(cx, &home.dir, &lent, err)?;
-    Ok(Opened { home, lent, open_ns })
+    Ok(Opened { home, lent, env_secret, open_ns })
 }
 
 /// The store's boot fact ([`Facts::boot`]) of the machine's boot: its first 8 bytes. A power

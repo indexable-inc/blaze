@@ -1258,19 +1258,11 @@ pub(crate) fn digest_dir_listing(entries: Option<&[&str]>, alloc: Alloc<'_>) -> 
     ReadDigest(h.finish().0)
 }
 
-/// Deterministic digest for [`ReadKind::EnvVar`] (`None` = unset).
-pub(crate) fn digest_env_var(value: Option<&str>) -> ReadDigest {
-    let mut h = Hasher::new(READ_ENV_VAR_DOMAIN);
-    match value {
-        Some(val) => {
-            h.update(&[1]);
-            h.update(val.as_bytes());
-        }
-        None => {
-            h.update(&[0]);
-        }
-    }
-    ReadDigest(h.finish().0)
+/// Deterministic, per-install keyed digest for [`ReadKind::EnvVar`] (`None` = unset), using
+/// BLAKE3 `KEYED_HASH` under `<BLAZE_HOME>/env-secret` so local store digests resist offline
+/// rainbow-table recovery of secret environment variable values (issue #1623).
+pub(crate) fn digest_env_var(secret: &crate::store::env_secret::EnvSecret, value: Option<&str>) -> ReadDigest {
+    ReadDigest(secret.hash_env_opt(READ_ENV_VAR_DOMAIN, value.map(str::as_bytes)))
 }
 
 /// Deterministic digest for [`ReadKind::WorkspaceBin`] (`None` = absent).
@@ -1312,6 +1304,7 @@ pub(crate) struct FsEnvReadSource<'a> {
     pub(crate) cx: &'a bstd::Cx,
     pub(crate) checkout: Option<&'a bstd::fs::Dir<bstd::fs::ReadWrite>>,
     pub(crate) env: Option<&'a bstd::env::Env>,
+    pub(crate) env_secret: &'a crate::store::env_secret::EnvSecret,
     pub(crate) bins: &'a [(&'a str, [u8; 32])],
     pub(crate) frame: &'a bstd::mem::Frame,
     pub(crate) alloc: Alloc<'a>,
@@ -1388,7 +1381,7 @@ impl ReadSource for FsEnvReadSource<'_> {
                 let env = self.env?;
                 let var = bstd::env::VarName::new(target).ok()?;
                 let val = env.get(&var).ok()?;
-                Some(digest_env_var(val))
+                Some(digest_env_var(self.env_secret, val))
             }
             ReadKind::WorkspaceBin => {
                 let found = self.bins.iter().find(|(name, _)| *name == target).map(|(_, d)| *d);
@@ -3204,6 +3197,47 @@ fn encode_suite_state(
     }
 }
 
+/// Zero-allocation scanner checking whether a `BZSR` v4 `SuiteState` record contains any
+/// `ReadKind::EnvVar` entries (whose digests are keyed by the local per-install `EnvSecret` and
+/// therefore must never be published to remote or shared caches, issue #1623).
+pub(crate) fn state_has_env_var_reads(bytes: &[u8]) -> Option<bool> {
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off.checked_add(4)?)?.try_into().ok()?))
+    };
+    let header_len = 4 + 4 + 32 * 5 + 4 * 7;
+    if bytes.len() < header_len || bytes.get(0..4) != Some(&STATE_MAGIC) || read_u32(bytes, 4)? != STATE_VERSION {
+        return None;
+    }
+    let fn_count = usize::try_from(read_u32(bytes, 168)?).ok()?;
+    let res_count = usize::try_from(read_u32(bytes, 172)?).ok()?;
+    let crate_count = usize::try_from(read_u32(bytes, 176)?).ok()?;
+    let read_count = usize::try_from(read_u32(bytes, 180)?).ok()?;
+    let ws_crate_count = usize::try_from(read_u32(bytes, 192)?).ok()?;
+    if read_count == 0 {
+        return Some(false);
+    }
+    let mut at = header_len;
+    let fixed_fn = 32 + 32 + 16 + 4 + 4;
+    for _ in 0..fn_count {
+        let nlen = usize::try_from(read_u32(bytes, at.checked_add(84)?)?).ok()?;
+        at = at.checked_add(fixed_fn)?.checked_add(nlen)?;
+    }
+    at = at
+        .checked_add(crate_count.checked_mul(72)?)?
+        .checked_add(ws_crate_count.checked_mul(72)?)?
+        .checked_add(res_count.checked_mul(32)?)?;
+    let fixed_read = 32 + 4 + 4;
+    for _ in 0..read_count {
+        let kind = ReadKind::from_tag(*bytes.get(at.checked_add(32)?)?)?;
+        if kind == ReadKind::EnvVar {
+            return Some(true);
+        }
+        let tlen = usize::try_from(read_u32(bytes, at.checked_add(36)?)?).ok()?;
+        at = at.checked_add(fixed_read)?.checked_add(tlen)?;
+    }
+    Some(false)
+}
+
 fn decode_suite_state<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<DecodedSuiteState<'a>> {
     let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
         let slice: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
@@ -4392,8 +4426,10 @@ mod tests {
                     Some(digest_dir_listing(found, self.alloc))
                 }
                 ReadKind::EnvVar => {
+                    const TEST_SECRET: crate::store::env_secret::EnvSecret =
+                        crate::store::env_secret::EnvSecret::from_bytes([0xA5; 32]);
                     let found = self.envs.iter().find(|(k, _)| *k == target).map(|(_, v)| *v);
-                    Some(digest_env_var(found))
+                    Some(digest_env_var(&TEST_SECRET, found))
                 }
                 ReadKind::WorkspaceBin => {
                     let found = self.bins.iter().find(|(k, _)| *k == target).map(|(_, d)| *d);
@@ -5504,5 +5540,15 @@ mod tests {
             alloc,
         ).expect("open grants planted");
         assert!(heads_planted[0].rows().next().is_some(), "planted bug control: ignoring grants_digest falsely reuses grants=None head");
+    }
+
+    #[test]
+    fn digest_env_var_is_keyed_by_per_install_secret() {
+        let secret_a = crate::store::env_secret::EnvSecret::from_bytes([0x11; 32]);
+        let secret_b = crate::store::env_secret::EnvSecret::from_bytes([0x22; 32]);
+        assert_eq!(digest_env_var(&secret_a, Some("token-xyz")), digest_env_var(&secret_a, Some("token-xyz")));
+        assert_ne!(digest_env_var(&secret_a, Some("token-xyz")), digest_env_var(&secret_b, Some("token-xyz")));
+        assert_ne!(digest_env_var(&secret_a, Some("token-xyz")), digest_env_var(&secret_a, Some("token-abc")));
+        assert_ne!(digest_env_var(&secret_a, None), digest_env_var(&secret_a, Some("")));
     }
 }

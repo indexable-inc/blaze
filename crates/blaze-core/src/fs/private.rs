@@ -14,6 +14,28 @@ use blaze_own::Share;
 
 use crate::{Access, FileName};
 
+/// Checks that a single directory `dir` (without walking its children or mutating its mode)
+/// belongs to the current user, is not writable by group or others, and on macOS has no extended
+/// ACL entries (`ACL_TYPE_EXTENDED`, issue #1617). Returns `Err(NotFound)` if `dir` does not
+/// exist yet.
+pub fn check_dir_private(dir: &Path) -> io::Result<Access> {
+    os::check_single(dir)
+}
+
+/// `#![no_std]`-friendly wrapper around [`check_dir_private`] for `bstd::fs::Fs::home`: checks
+/// `<home>/<folder>` on the host filesystem, returning `None` when absent or `Access::Alone`,
+/// or `Some((full_path, access))` when the directory is not private to this user (wrong owner,
+/// group/other write bits, macOS extended ACL, or unreadable metadata).
+pub fn check_home_dir_private(home: &str, folder: &str) -> Option<(std::string::String, Access)> {
+    let full = Path::new(home).join(folder);
+    match check_dir_private(&full) {
+        Ok(Access::Alone) => None,
+        Ok(access) => Some((full.to_string_lossy().into_owned(), access)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some((full.to_string_lossy().into_owned(), Access::Unknown)),
+    }
+}
+
 /// See [`crate::Effect::Private`]. `dir` is the path of `name`.
 pub(crate) fn private(dir: &Path, name: &FileName) -> io::Result<Option<(FileName, Access)>> {
     os::make(dir)?;
@@ -63,6 +85,18 @@ mod os {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
     }
 
+    /// Checks `dir` alone (owner, group/other write bits, and on macOS extended ACL) without
+    /// mutating permissions or recursing into children.
+    pub(super) fn check_single(dir: &Path) -> io::Result<Access> {
+        let meta = std::fs::metadata(dir)?;
+        let user = crate::raw::euid();
+        let access = of(&meta, user, 0o022);
+        if access != Access::Alone {
+            return Ok(access);
+        }
+        check_acl(dir)
+    }
+
     /// The directory's access, and what of a file's bits under it lets someone else write it:
     /// others' always, the group's while the directory lets its group through. Also takes the
     /// group's and others' bits off the directory in one `metadata` call when already needed.
@@ -71,7 +105,10 @@ mod os {
         let user = crate::raw::euid();
         let mode = meta.mode();
         let refused = if mode & 0o010 != 0 { 0o022 } else { 0o002 };
-        let access = of(&meta, user, 0o022);
+        let mut access = of(&meta, user, 0o022);
+        if access == Access::Alone {
+            access = check_acl(dir)?;
+        }
         if access == Access::Alone && mode & 0o077 != 0 {
             let mut permissions = meta.permissions();
             permissions.set_mode(mode & !0o077);
@@ -86,7 +123,30 @@ mod os {
     }
 
     pub(super) fn under(path: &Path, gate: &Gate) -> io::Result<Access> {
-        Ok(of(&std::fs::metadata(path)?, gate.user, gate.refused))
+        let access = of(&std::fs::metadata(path)?, gate.user, gate.refused);
+        if access != Access::Alone {
+            return Ok(access);
+        }
+        check_acl(path)
+    }
+
+    /// On macOS, refuses any path carrying an extended ACL (`ACL_TYPE_EXTENDED`, issue #1617)
+    /// because an inherited ACL can grant read/write/connect access that POSIX `0700` hides.
+    #[cfg(target_os = "macos")]
+    fn check_acl(path: &Path) -> io::Result<Access> {
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return Ok(Access::Unknown);
+        };
+        match blaze_sys::macos::has_extended_acl(&cpath) {
+            Ok(true) => Ok(Access::ExtendedAcl),
+            Ok(false) => Ok(Access::Alone),
+            Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn check_acl(_path: &Path) -> io::Result<Access> {
+        Ok(Access::Alone)
     }
 
     fn of(meta: &std::fs::Metadata, user: uid_t, refused: u32) -> Access {
@@ -185,6 +245,11 @@ mod os {
 
     pub(super) fn make(dir: &Path) -> io::Result<()> {
         std::fs::create_dir_all(dir)
+    }
+
+    pub(super) fn check_single(dir: &Path) -> io::Result<Access> {
+        let gate = Gate(user()?);
+        of(dir, &gate)
     }
 
     pub(super) fn top(dir: &Path) -> io::Result<(Access, Gate)> {

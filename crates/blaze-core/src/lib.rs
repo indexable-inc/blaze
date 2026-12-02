@@ -1936,6 +1936,9 @@ pub enum Access {
     /// The user's, and someone else may write it: a group or others write bit, or on Windows
     /// an entry of its access list that lets someone else write.
     OthersWrite,
+    /// Has a macOS extended ACL (`ACL_TYPE_EXTENDED`) that can grant access beyond owner-only
+    /// POSIX mode bits (`0700`).
+    ExtendedAcl,
     /// Who owns it, or who may write it, could not be read: it is not known to be the user's
     /// alone.
     Unknown,
@@ -1947,6 +1950,7 @@ impl fmt::Display for Access {
             Access::Alone => "is the user's alone",
             Access::OtherUser => "belongs to another user",
             Access::OthersWrite => "can be written to by other users",
+            Access::ExtendedAcl => "has an extended ACL that may grant access beyond owner-only permissions",
             Access::Unknown => "has an owner or access that could not be read",
         })
     }

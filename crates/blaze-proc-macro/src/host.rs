@@ -624,11 +624,40 @@ fn last_dlerror() -> String {
     unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
 }
 
-/// The owner of `dir`, when group and others cannot write it.
+/// The owner of `dir`, when group and others cannot write it and (on macOS) no extended ACL
+/// (`ACL_TYPE_EXTENDED`, issue #1617) is attached.
 fn private_dir(dir: &Path) -> Result<u32, RuntimeError> {
     let meta = fs::metadata(dir).map_err(|error| RuntimeError::Io { path: dir.to_owned(), error })?;
     if meta.mode() & 0o022 != 0 {
         return Err(RuntimeError::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| RuntimeError::Io {
+            path: dir.to_owned(),
+            error: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"),
+        })?;
+        match blaze_sys::macos::has_extended_acl(&cpath) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(RuntimeError::Io {
+                    path: dir.to_owned(),
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "has a macOS extended ACL that may grant access beyond 0700 (remove it with `chmod -N {}`)",
+                            dir.display()
+                        ),
+                    ),
+                });
+            }
+            Err(errno) => {
+                return Err(RuntimeError::Io {
+                    path: dir.to_owned(),
+                    error: std::io::Error::from_raw_os_error(i32::from(errno.raw())),
+                });
+            }
+        }
     }
     Ok(meta.uid())
 }

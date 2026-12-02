@@ -345,7 +345,10 @@ pub struct Commit<'c> {
     pub tree: Oid,
     /// The `parent` lines, in order, each 40 hex digits and a newline.
     parents: &'c [u8],
-    /// Seconds since the epoch, and the zone as git writes it (`+0130` is 130).
+    /// Author timestamp in seconds since the epoch, and zone as git writes it (`+0130` is 130).
+    pub authored: i64,
+    pub author_zone: i32,
+    /// Committer timestamp in seconds since the epoch, and zone as git writes it (`+0130` is 130).
     pub committed: i64,
     pub zone: i32,
 }
@@ -355,8 +358,29 @@ pub struct Commit<'c> {
 pub enum CommitWhy {
     /// A header line before `committer` is not `tree`, `parent` or `author` as git writes it.
     Header,
+    /// An `author` line whose date is not `<seconds> <+|-HHMM>`.
+    Author,
     /// No `committer` line, or one whose date is not `<seconds> <+|-HHMM>`.
     Committer,
+}
+
+/// Parses `<prefix><name> <email> <seconds> <+|-HHMM>` and returns `(seconds, zone)`.
+fn parse_identity_date(line: &[u8], prefix: &[u8]) -> Option<(i64, i32)> {
+    let line = line.strip_prefix(prefix)?;
+    let close = line.iter().rposition(|b| *b == b'>')?;
+    let date = core::str::from_utf8(&line[close + 1..]).ok()?;
+    let (seconds, zone) = date.trim_start_matches(' ').split_once(' ')?;
+    if seconds.is_empty() || seconds.len() > 18 || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let zone_bytes = zone.as_bytes();
+    if zone_bytes.len() != 5 || !matches!(zone_bytes[0], b'+' | b'-') || !zone_bytes[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude: i32 = zone[1..].parse().ok()?;
+    let timestamp: i64 = seconds.parse().ok()?;
+    let signed_zone = if zone_bytes[0] == b'-' { -magnitude } else { magnitude };
+    Some((timestamp, signed_zone))
 }
 
 impl<'c> Commit<'c> {
@@ -385,27 +409,12 @@ impl<'c> Commit<'c> {
         if !line.starts_with(b"author ") {
             return Err(header(at));
         }
+        let (authored, author_zone) = parse_identity_date(line, b"author ").ok_or((at as u64, CommitWhy::Author))?;
         let committer_at = next;
         let bad = (committer_at as u64, CommitWhy::Committer);
         let (line, _) = line_at(committer_at).ok_or(bad)?;
-        let line = line.strip_prefix(b"committer ").ok_or(bad)?;
-        let close = line.iter().rposition(|b| *b == b'>').ok_or(bad)?;
-        let date = core::str::from_utf8(&line[close + 1..]).map_err(|_| bad)?;
-        let (seconds, zone) = date.trim_start_matches(' ').split_once(' ').ok_or(bad)?;
-        if seconds.is_empty() || seconds.len() > 18 || !seconds.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad);
-        }
-        let zone_bytes = zone.as_bytes();
-        if zone_bytes.len() != 5 || !matches!(zone_bytes[0], b'+' | b'-') || !zone_bytes[1..].iter().all(u8::is_ascii_digit) {
-            return Err(bad);
-        }
-        let magnitude: i32 = zone[1..].parse().map_err(|_| bad)?;
-        Ok(Commit {
-            tree,
-            parents,
-            committed: seconds.parse().map_err(|_| bad)?,
-            zone: if zone_bytes[0] == b'-' { -magnitude } else { magnitude },
-        })
+        let (committed, zone) = parse_identity_date(line, b"committer ").ok_or(bad)?;
+        Ok(Commit { tree, parents, authored, author_zone, committed, zone })
     }
 
     /// The parents, in order.

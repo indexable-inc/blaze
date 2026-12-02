@@ -421,6 +421,14 @@ pub mod cold {
         fn _NSGetEnviron() -> *mut *mut *mut c_char;
         /// sys/socket.h; `addr` is a `struct sockaddr`.
         fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int;
+        /// sys/acl.h: free an `acl_t` returned by `acl_get_file` / `acl_get_fd_np`.
+        fn acl_free(obj_p: *mut c_void) -> c_int;
+        /// sys/acl.h: iterate entries in an `acl_t` (returns 0 if found, -1 when none).
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
+        /// sys/acl.h: query extended ACL on an open file descriptor.
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+        /// sys/acl.h: query extended ACL on a path (`ACL_TYPE_EXTENDED`).
+        fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void;
         /// sys/stat.h.
         fn chmod(path: *const c_char, mode: u16) -> c_int;
         /// time.h; `clockid_t` is a `c_uint`, `at` a `struct timespec`.
@@ -814,6 +822,60 @@ pub fn sched_yield() -> Result<(), crate::Errno> {
     Ok(())
 }
 
+/// `ACL_TYPE_EXTENDED` (`<sys/acl.h>`): macOS extended ACLs that can grant access beyond POSIX
+/// mode bits (`0700`).
+const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+/// `ACL_FIRST_ENTRY` (`<sys/acl.h>`): fetch the first entry of an ACL.
+const ACL_FIRST_ENTRY: c_int = 0;
+
+/// Checks whether `path` has at least one macOS extended ACL entry (`acl_get_file(...,
+/// ACL_TYPE_EXTENDED)` + `acl_get_entry`).
+///
+/// Returns `Ok(false)` when no extended ACL is attached (`ENOENT` from `acl_get_file` — which also
+/// covers benign Apple extended attributes like `com.apple.quarantine` / `com.apple.provenance`
+/// that are xattrs, not ACLs — or an empty `acl_t`), `Ok(true)` when at least one extended ACL
+/// entry is present, and `Err(errno)` on any other OS error (rule 3, rule 87).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn has_extended_acl(path: &CStr) -> Result<bool, crate::Errno> {
+    // SAFETY: `path` is a live NUL-terminated C string; `acl_get_file` allocates an `acl_t` on
+    // success which we always release with `acl_free` before returning.
+    let acl = unsafe { cold::acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        // SAFETY: `__error()` returns the calling thread's errno cell.
+        let errno = crate::Errno::from_raw(unsafe { *ffi::__error() } as u16);
+        return if errno == crate::Errno::NoEnt { Ok(false) } else { Err(errno) };
+    }
+    let mut entry: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `acl` is a live `acl_t` returned by `acl_get_file`; `entry` is a live out-pointer.
+    // On macOS `<sys/acl.h>`, `acl_get_entry` returns 0 when an entry is returned and -1 otherwise.
+    let has_entry = unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0;
+    // SAFETY: `acl` was returned by `acl_get_file` and is freed exactly once here.
+    let _ = unsafe { cold::acl_free(acl) };
+    Ok(has_entry)
+}
+
+/// File-descriptor twin of [`has_extended_acl`] (`acl_get_fd_np(..., ACL_TYPE_EXTENDED)`).
+///
+/// Because `fd` is already open, `ENOENT` unambiguously means no extended ACL is attached.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn has_extended_acl_fd(fd: crate::Fd) -> Result<bool, crate::Errno> {
+    // SAFETY: `fd` is passed to `acl_get_fd_np`; on success `acl` is freed below with `acl_free`.
+    let acl = unsafe { cold::acl_get_fd_np(fd.raw(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        // SAFETY: `__error()` returns the calling thread's errno cell.
+        let errno = crate::Errno::from_raw(unsafe { *ffi::__error() } as u16);
+        return if errno == crate::Errno::NoEnt { Ok(false) } else { Err(errno) };
+    }
+    let mut entry: *mut c_void = core::ptr::null_mut();
+    // SAFETY: `acl` is a live `acl_t`; `entry` is a live out-pointer.
+    let has_entry = unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0;
+    // SAFETY: `acl` was returned by `acl_get_fd_np` and is freed exactly once here.
+    let _ = unsafe { cold::acl_free(acl) };
+    Ok(has_entry)
+}
+
 /// `sysctlbyname` of a 32-bit integer: its value, or `None` where this macOS has no such name
 /// (`ENOENT`: the `hw.optional.arm.FEAT_*` a chip predates are absent, not 0). Any other
 /// refusal, and a value of another size, are errors: [`crate::Errno::Inval`] for the size.
@@ -1086,5 +1148,48 @@ mod tests {
             "unexpected proc_name: {:?}",
             core::str::from_utf8(observed),
         );
+    }
+
+    /// Issue #1617: `has_extended_acl` and `has_extended_acl_fd` report `false` on a clean `0700`
+    /// directory, `true` once an extended ACL entry is attached, and `false` after `chmod -N`.
+    #[test]
+    fn extended_acl_detection_matches_macos_chmod() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("blaze-sys-acl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+
+        assert_eq!(has_extended_acl(&cpath), Ok(false), "clean 0700 dir has no extended ACL");
+        {
+            let f = std::fs::File::open(&dir).unwrap();
+            assert_eq!(has_extended_acl_fd(crate::Fd::new(f.as_raw_fd())), Ok(false));
+        }
+
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list"])
+            .arg(&dir)
+            .status()
+            .expect("run /bin/chmod +a");
+        assert!(status.success(), "/bin/chmod +a failed: {status}");
+
+        assert_eq!(has_extended_acl(&cpath), Ok(true), "dir with extended ACL must be detected");
+        {
+            let f = std::fs::File::open(&dir).unwrap();
+            assert_eq!(has_extended_acl_fd(crate::Fd::new(f.as_raw_fd())), Ok(true));
+        }
+
+        let clear = std::process::Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(&dir)
+            .status()
+            .expect("run /bin/chmod -N");
+        assert!(clear.success(), "/bin/chmod -N failed: {clear}");
+        assert_eq!(has_extended_acl(&cpath), Ok(false), "dir after chmod -N has no extended ACL");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

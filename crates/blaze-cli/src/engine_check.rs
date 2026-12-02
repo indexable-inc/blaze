@@ -1487,6 +1487,8 @@ pub(crate) struct Standing<'r, 'm> {
     /// edge-injected `PATH`, `NIX_CFLAGS_COMPILE`, and `NIX_LDFLAGS`).
     linux_sysroot_resolver: crate::native_runner_c::LinuxSysrootResolver<'r>,
     home_dir: Option<&'r Dir<ReadWrite>>,
+    /// Per-install 32-byte `0600` secret loaded once from `<BLAZE_HOME>/env-secret` (issue #1623).
+    pub(crate) env_secret: crate::store::env_secret::EnvSecret,
     /// Check-time command probes (`SharedCommandProbes`) carried into start-time proc-macro
     /// runners (`RunProcs`) so `run`/`test`/`export` reuse the exact probe/pin snapshot that
     /// keyed and produced the `MacroModule` records.
@@ -3336,6 +3338,7 @@ pub(crate) fn open_pinned_standing<R>(
         sdk_resolver: &sdk_resolver,
         linux_sysroot_resolver: &linux_sysroot_resolver,
         home_dir: Some(opened.home.dir()),
+        env_secret: opened.env_secret,
         probes: &command_probes,
         impl_shelf: &impl_shelf,
         is_remote: false,
@@ -4657,6 +4660,7 @@ fn check_and_open<R>(
                     sdk_resolver: &sdk_resolver,
                     linux_sysroot_resolver: &linux_sysroot_resolver,
                     home_dir: Some(opened.home.dir()),
+                    env_secret: opened.env_secret,
                     probes: &command_probes,
                     impl_shelf: impl_shelf_dyn,
                     is_remote,
