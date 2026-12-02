@@ -22,7 +22,7 @@
 #![blaze::sans_io]
 
 use blaze_body::{CalleeId, Local, Proj, Stmt};
-use blaze_body::body::PTy;
+use blaze_body::body::{ItemKey, PTy, PTys};
 
 /// One field step of a part's path: `.index`, whose type is `ty`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -87,19 +87,50 @@ pub enum NeedsDrop {
     Generic,
 }
 
+/// How the context type `C` in `DropWith<C>` is formed from a body type handle during elaboration.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DropWithCtxTy {
+    /// `C = ty` directly (already `&X`, `&mut X`, or a by-value `Copy` context `X`).
+    Direct(PTy),
+    /// `C = &base` (interned as `PNode::Ref(Mutbl::Not, base)` in the output body's type overlay).
+    SharedRef(PTy),
+    /// `C = &mut base` (interned as `PNode::Ref(Mutbl::Mut, base)` in the output body's type overlay).
+    MutRef(PTy),
+}
+
+/// How the `DropWith::drop_with` callee is supplied during drop elaboration.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DropWithCallee {
+    /// An already-interned callee row in the input body's callee table.
+    Interned(CalleeId),
+    /// A `DropWith::drop_with` trait method to intern during elaboration (`Callee::Method { key, args }`
+    /// with `args = [self_ty, ctx_ty]`, interned in the output body's type overlay).
+    Method { key: ItemKey, self_ty: PTy, ctx_ty: DropWithCtxTy },
+}
+
+/// How the context local is passed as the second argument to `DropWith::drop_with(self, cx)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DropWithContextPass {
+    /// Borrow `context_local` (`&local` or `&mut local`): owned binding supplying `&X` or `&mut X`.
+    Borrow { borrow_mut: bool, context_ref_ty: Option<PTy> },
+    /// Reborrow `*context_local` (`&*local` or `&mut *local`): `&mut X` binding supplying `&X` or `&mut X`.
+    Reborrow { borrow_mut: bool, context_ref_ty: Option<PTy> },
+    /// Copy `context_local` directly (`Operand::Copy(local)`): `&X` binding supplying `&X`, or `Copy` `X` by value.
+    CopyLocal,
+}
+
 /// How a `Drop` row for a `#[blaze::linear]` `DropWith<C>` place is elaborated.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DropWithPlan {
     /// Standard `Drop` (not a contextual `DropWith<C>` teardown).
     Normal,
-    /// Rewrite `Drop(place)` into `Call { callee, args: [Move(place), Ref(context_local)] }`.
+    /// Rewrite `Drop(place)` into `Call { callee, args: [Move(place), ctx_arg] }`.
     Elaborate {
-        callee: CalleeId,
+        callee: DropWithCallee,
         context_local: Local,
-        borrow_mut: bool,
-        /// Type of the borrowed context reference (`&C` or `&mut C`) and unit return type `()`.
-        context_ref_ty: PTy,
-        unit_ty: PTy,
+        pass: DropWithContextPass,
+        /// Unit return type `()`, or `None` to intern `()` in the output body's type overlay.
+        unit_ty: Option<PTy>,
     },
     /// Required `DropWith<C>` context has 0 live matching bindings in scope (compile error).
     MissingContext { required_ty: PTy },
@@ -115,6 +146,11 @@ pub trait DropFacts {
     fn needs_drop(&self, ty: PTy) -> NeedsDrop;
     /// The checked record's `bool`: the type of every drop flag.
     fn bool_ty(&self) -> PTy;
+    /// Optional checked-record type table, enabling overlay type/list interning for synthesized
+    /// `DropWith::drop_with` callees, reference temporaries, and unit return types.
+    fn type_table(&self) -> Option<PTys<'_>> {
+        None
+    }
     /// The type reached by non-field projection `proj` from `parent_ty` (`Deref`, `DerefBox`,
     /// `Index`, `ConstIndex`, `Subslice`, `Downcast`). Defaults to `None` (`Downcast` falls back
     /// to `parent_ty`; other non-field projections without an answer refuse with
@@ -144,21 +180,26 @@ pub enum MoveInitState {
 /// Ready-made [`DropFacts`] adapter backed by sorted `(Stmt, MoveInitState)` answers from
 /// `blaze_flow::moves::inits` (`blaze-body-flow::Projected::drop_kinds`), removing manual
 /// boilerplate for wiring `blaze-flow::moves::inits` directly into [`crate::elaborate`].
-pub struct InitsDropFacts<'a, N, P> {
+pub struct InitsDropFacts<'a, N, P, D = fn(Stmt) -> DropWithPlan> {
     /// Sorted by `Stmt` (ascending, matching `Projected::drop_kinds` row order).
     pub states: &'a [(Stmt, MoveInitState)],
     /// `bool` type handle in the body's type table.
     pub bool_ty: PTy,
+    /// Optional checked-record type table for `DropWith` overlay interning.
+    pub tys: Option<PTys<'a>>,
     /// Drop-need predicate over `PTy`.
     pub needs_drop: N,
     /// Optional non-field projection type resolver.
     pub project_ty: P,
+    /// Per-statement `DropWith<C>` elaboration plan resolver.
+    pub drop_with: D,
 }
 
-impl<N, P> DropFacts for InitsDropFacts<'_, N, P>
+impl<N, P, D> DropFacts for InitsDropFacts<'_, N, P, D>
 where
     N: Fn(PTy) -> NeedsDrop,
     P: Fn(PTy, Proj) -> Option<PTy>,
+    D: Fn(Stmt) -> DropWithPlan,
 {
     fn at(&self, drop: Stmt) -> DropState<'_> {
         match self.states.binary_search_by_key(&drop.0, |&(s, _)| s.0) {
@@ -181,7 +222,15 @@ where
         self.bool_ty
     }
 
+    fn type_table(&self) -> Option<PTys<'_>> {
+        self.tys
+    }
+
     fn project_ty(&self, parent_ty: PTy, proj: Proj) -> Option<PTy> {
         (self.project_ty)(parent_ty, proj)
+    }
+
+    fn drop_with(&self, drop: Stmt) -> DropWithPlan {
+        (self.drop_with)(drop)
     }
 }

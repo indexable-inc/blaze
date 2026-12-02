@@ -312,6 +312,39 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
         b
     }
 
+    /// Like [`Self::new_with_types_in`], also copying and indexing any existing overlay types and
+    /// lists from `from` so a body-to-body pass preserves every input overlay handle while
+    /// interning new overlay types/lists without duplicates.
+    pub fn new_with_types_and_overlay_in(
+        record: PTys<'_>,
+        from: &crate::body::BodyRef<'_>,
+        alloc: A,
+    ) -> BodyBuilder<A> {
+        let mut b = Self::new_with_types_in(record, alloc);
+        if b.error.is_some() {
+            return b;
+        }
+        if from.ty_base != NONE {
+            b.copy_overlay(from);
+            if let Some(ix) = b.types.as_mut() {
+                for &raw in from.ty_lists.iter() {
+                    ix.entries.push(PTy(raw));
+                }
+                for (off, words) in from.tys.iter().enumerate() {
+                    if let Some(node) = crate::code::decode_ty(*words) {
+                        ty_children(node, |_| {}, |l| {
+                            let _ = ix.index_list(l);
+                        });
+                        let key = map_ty_lists(node, |l| ix.canonical_list(l));
+                        let handle = ix.ty_base.saturating_add(off as u32);
+                        ix.nodes.get_or_insert_with(&key, |&k| (k, handle));
+                    }
+                }
+            }
+        }
+        b
+    }
+
     /// The handle of the type whose node is `node`: the record's when its table holds an
     /// equal node, else the body's own, made once (an overlay numbered after the record's
     /// types). Its children must be types the body has; a list in it, one from
@@ -564,6 +597,26 @@ impl<A: Allocator + Copy> BodyBuilder<A> {
                 Place(NONE)
             }
         }
+    }
+
+    /// Whether `place` projects through a `Proj::Deref` (reference/raw-pointer indirection).
+    pub fn place_behind_deref(&self, mut p: Place) -> bool {
+        let view = self.body.view();
+        let mut steps = 0u32;
+        while p.0 < view.places() && steps < 1024 {
+            steps += 1;
+            let Ok(row) = view.place(p) else {
+                return false;
+            };
+            if row.proj == Some(Proj::Deref) {
+                return true;
+            }
+            match row.parent {
+                Some(parent) => p = parent,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// The place `parent` projected by `proj`, interned: one id per distinct place.

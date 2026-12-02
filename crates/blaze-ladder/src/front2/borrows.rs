@@ -511,6 +511,9 @@ pub struct BorrowLangs {
     /// because `dyn Trait + 'b: TryAsDynCompatible<'a>` requires `'b == 'a` for soundness of
     /// `core::any::try_as_dyn`.
     pub try_as_dyn: Option<tc::ItemKey>,
+    /// `blaze_own::DropWith<C>` (`#[blaze::drop_with]` / `"blaze_drop_with"`): contextual teardown
+    /// trait for `#[blaze::linear]` types.
+    pub drop_with: Option<tc::ItemKey>,
 }
 
 impl BorrowLangs {
@@ -533,6 +536,7 @@ impl BorrowLangs {
             pointee,
             tuple_trait: lang("tuple_trait"),
             try_as_dyn: lang("try_as_dyn"),
+            drop_with: lang("blaze_drop_with"),
         }
     }
 }

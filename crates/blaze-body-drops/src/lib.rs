@@ -33,9 +33,13 @@ mod tests;
 
 pub use elaborate::{ElabError, Plant, elaborate, elaborate_planted};
 pub use facts::{
-    DropFacts, DropState, DropWithPlan, Field, InitsDropFacts, MoveInitState, NeedsDrop, Part,
-    PartState, VariantDrop,
+    DropFacts, DropState, DropWithCallee, DropWithContextPass, DropWithCtxTy, DropWithPlan, Field,
+    InitsDropFacts, MoveInitState, NeedsDrop, Part, PartState, VariantDrop,
 };
+
+fn no_drop_with(_: blaze_body::Stmt) -> DropWithPlan {
+    DropWithPlan::Normal
+}
 
 /// Convenience driver wiring sorted `(Stmt, MoveInitState)` answers from `blaze-flow::moves::inits`
 /// directly into [`elaborate`].
@@ -51,6 +55,34 @@ where
     N: Fn(blaze_body::body::PTy) -> NeedsDrop,
     P: Fn(blaze_body::body::PTy, blaze_body::Proj) -> Option<blaze_body::body::PTy>,
 {
-    let facts = InitsDropFacts { states, bool_ty, needs_drop, project_ty };
+    let facts = InitsDropFacts {
+        states,
+        bool_ty,
+        tys: None,
+        needs_drop,
+        project_ty,
+        drop_with: no_drop_with as fn(blaze_body::Stmt) -> DropWithPlan,
+    };
+    elaborate(body, &facts, alloc)
+}
+
+/// Convenience driver wiring sorted `(Stmt, MoveInitState)` answers from `blaze-flow::moves::inits`
+/// and per-statement `DropWith<C>` plans directly into [`elaborate`].
+pub fn elaborate_with_inits_drop_with<A: core::alloc::Allocator + Copy, N, P, D>(
+    body: blaze_body::Verified<'_>,
+    states: &[(blaze_body::Stmt, MoveInitState)],
+    bool_ty: blaze_body::body::PTy,
+    tys: blaze_body::body::PTys<'_>,
+    needs_drop: N,
+    project_ty: P,
+    drop_with: D,
+    alloc: A,
+) -> Result<blaze_body::Body<A>, ElabError>
+where
+    N: Fn(blaze_body::body::PTy) -> NeedsDrop,
+    P: Fn(blaze_body::body::PTy, blaze_body::Proj) -> Option<blaze_body::body::PTy>,
+    D: Fn(blaze_body::Stmt) -> DropWithPlan,
+{
+    let facts = InitsDropFacts { states, bool_ty, tys: Some(tys), needs_drop, project_ty, drop_with };
     elaborate(body, &facts, alloc)
 }

@@ -20,8 +20,8 @@ use blaze_body::{
 };
 
 use crate::{
-    DropFacts, DropState, DropWithPlan, ElabError, Field, NeedsDrop, Part, PartState, Plant,
-    elaborate_planted,
+    DropFacts, DropState, DropWithCallee, DropWithContextPass, DropWithPlan, ElabError, Field,
+    NeedsDrop, Part, PartState, Plant, elaborate_planted,
 };
 
 /// A table of answers: the state at each drop row, and the types that need no drop or are
@@ -954,11 +954,10 @@ fn drop_with_init_normal_exit_shared_and_mut() {
         let plans = [(
             drop_stmt,
             DropWithPlan::Elaborate {
-                callee: f_dw,
+                callee: DropWithCallee::Interned(f_dw),
                 context_local: ctx,
-                borrow_mut,
-                context_ref_ty: ref_ty,
-                unit_ty: PTy(0),
+                pass: DropWithContextPass::Borrow { borrow_mut, context_ref_ty: Some(ref_ty) },
+                unit_ty: Some(PTy(0)),
             },
         )];
         let facts = DropWithFacts { at: &at, plans: &plans, no_drop: &[0, 1, 2, 6, 7, 8] };
@@ -1030,11 +1029,10 @@ fn drop_with_uninit_consumed_becomes_goto_even_without_context() {
         DropWithPlan::MissingContext { required_ty: PTy(7) },
         DropWithPlan::AmbiguousContext { first: ctx, second: lin },
         DropWithPlan::Elaborate {
-            callee: f_dw,
+            callee: DropWithCallee::Interned(f_dw),
             context_local: ctx,
-            borrow_mut: false,
-            context_ref_ty: PTy(7),
-            unit_ty: PTy(0),
+            pass: DropWithContextPass::Borrow { borrow_mut: false, context_ref_ty: Some(PTy(7)) },
+            unit_ty: Some(PTy(0)),
         },
     ];
     for plan in cases {
@@ -1132,11 +1130,10 @@ fn drop_with_maybe_uses_drop_flag_on_normal_and_cleanup_paths() {
     let v = verify(&input).expect("verify input body");
 
     let plan = DropWithPlan::Elaborate {
-        callee: f_dw,
+        callee: DropWithCallee::Interned(f_dw),
         context_local: ctx,
-        borrow_mut: false,
-        context_ref_ty: PTy(7),
-        unit_ty: PTy(0),
+        pass: DropWithContextPass::Borrow { borrow_mut: false, context_ref_ty: Some(PTy(7)) },
+        unit_ty: Some(PTy(0)),
     };
     let at = [(normal_drop, DropState::Maybe), (cleanup_drop, DropState::Maybe)];
     let plans = [(normal_drop, plan), (cleanup_drop, plan)];
@@ -1228,11 +1225,10 @@ fn drop_with_unwind_cleanup_terminates_and_planted_bug_is_caught() {
     let v = verify(&input).expect("verify input body");
 
     let plan = DropWithPlan::Elaborate {
-        callee: f_dw,
+        callee: DropWithCallee::Interned(f_dw),
         context_local: ctx,
-        borrow_mut: true,
-        context_ref_ty: PTy(8),
-        unit_ty: PTy(0),
+        pass: DropWithContextPass::Borrow { borrow_mut: true, context_ref_ty: Some(PTy(8)) },
+        unit_ty: Some(PTy(0)),
     };
     let at = [(normal_drop, DropState::Init), (cleanup_drop, DropState::Init)];
     let plans = [(normal_drop, plan), (cleanup_drop, plan)];
@@ -1363,11 +1359,10 @@ fn drop_with_before_later_input_loan_preserves_loan_ids() {
     let v = verify(&input).expect("verify input body");
 
     let plan = DropWithPlan::Elaborate {
-        callee: f_dw,
+        callee: DropWithCallee::Interned(f_dw),
         context_local: ctx,
-        borrow_mut: false,
-        context_ref_ty: PTy(7),
-        unit_ty: PTy(0),
+        pass: DropWithContextPass::Borrow { borrow_mut: false, context_ref_ty: Some(PTy(7)) },
+        unit_ty: Some(PTy(0)),
     };
     let at = [(drop_early, DropState::Init), (drop_late, DropState::Init)];
     let plans = [(drop_early, plan), (drop_late, plan)];
@@ -1378,4 +1373,246 @@ fn drop_with_before_later_input_loan_preserves_loan_ids() {
     assert_eq!(ov.loan(l0).kind, BorrowKind::TwoPhase, "original input L0 must keep its ID");
     assert_eq!(first_bad_drop(&out), None);
     assert_eq!(first_bad_drop_with(&out, lin, ctx, BorrowKind::Shared, f_dw), None);
+}
+
+/// `DropWithCallee::Method` with `context_ref_ty: None` and `unit_ty: None` interns `&Cx`, `()`,
+/// and `Callee::Method { key, args: [self_ty, &Cx] }` into the output body's type overlay, and
+/// deduplicates the callee across multiple drop sites.
+#[test]
+fn drop_with_method_callee_interns_overlay_types_and_deduplicates() {
+    use blaze_body::body::{PNode, PTys};
+    use crate::{DropWithCtxTy, MoveInitState, elaborate_with_inits_drop_with};
+
+    let a = Global;
+    let nodes = [
+        PNode::Tuple(List::EMPTY),
+        PNode::Bool,
+        PNode::Adt(ItemKey(0xc1), List::EMPTY),
+        PNode::Adt(ItemKey(0x11), List::EMPTY),
+    ];
+    let ptys = PTys::flat(&nodes, &[]);
+    let unit_ty = PTy(0);
+    let bool_ty = PTy(1);
+    let ctx_ty = PTy(2);
+    let lin_ty = PTy(3);
+
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: ctx_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+    let cond = b.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+    let lin = b.new_local(LocalDecl { ty: lin_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let cond_p = b.local_place(cond);
+    let lin_p = b.local_place(lin);
+
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    let bb3 = b.new_block(BlockKind::Normal);
+    let bb4 = b.new_block(BlockKind::Normal);
+
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+
+    b.start(bb1);
+    let cases = b.cases(&[(0, bb3)]);
+    b.terminate(StmtKind::Switch { on: Operand::Copy(cond_p), cases, otherwise: bb2 }, Span::default());
+
+    b.start(bb2);
+    let d1 = b.terminate(StmtKind::Drop { place: lin_p, target: bb4, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb3);
+    let d2 = b.terminate(StmtKind::Drop { place: lin_p, target: bb4, unwind: Unwind::Continue }, Span::default());
+
+    b.start(bb4);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build body");
+    let v = verify(&input).expect("verify input");
+
+    let dw_key = ItemKey(0xd002);
+    let plan = DropWithPlan::Elaborate {
+        callee: DropWithCallee::Method { key: dw_key, self_ty: lin_ty, ctx_ty: DropWithCtxTy::SharedRef(ctx_ty) },
+        context_local: ctx,
+        pass: DropWithContextPass::Borrow { borrow_mut: false, context_ref_ty: None },
+        unit_ty: None,
+    };
+
+    let out = elaborate_with_inits_drop_with(
+        v,
+        &[(d1, MoveInitState::Init), (d2, MoveInitState::Init)],
+        bool_ty,
+        ptys,
+        |_| NeedsDrop::No,
+        |_, _| None,
+        |s| if s == d1 || s == d2 { plan } else { DropWithPlan::Normal },
+        a,
+    )
+    .expect("elaborate_with_inits_drop_with succeeds");
+
+    let ov = verify(&out).expect("elaborated body verifies");
+    let mut method_callees = Vec::new();
+    for s in 0..ov.stmts() {
+        if let StmtKind::Call { callee, .. } = ov.stmt(Stmt(s)).kind
+            && let Callee::Method { key, args } = ov.callee(callee)
+            && key == dw_key
+        {
+            method_callees.push((callee, args));
+        }
+    }
+    assert_eq!(method_callees.len(), 2, "both drop sites emit DropWith::drop_with calls");
+    assert_eq!(method_callees[0].0, method_callees[1].0, "callee is deduplicated");
+    let arg_tys: Vec<PTy> = ov
+        .body()
+        .ty_list(&ptys, method_callees[0].1)
+        .expect("overlay callee arg list")
+        .iter()
+        .collect();
+    assert_eq!(arg_tys.len(), 2);
+    assert_eq!(arg_tys[0], lin_ty);
+    assert!(matches!(ov.body().ty(&ptys, arg_tys[1]), Ok(PNode::Ref(Mutbl::Not, inner)) if inner == ctx_ty));
+}
+
+/// `DropWithContextPass::CopyLocal` passes a `&Ctx` local directly via `Operand::Copy(ctx)` (no
+/// double-reference `&&Ctx`), and `DropWithContextPass::Reborrow` reborrows `&*ctx` / `&mut *ctx`.
+#[test]
+fn drop_with_copy_local_and_reborrow_pass_modes() {
+    use blaze_body::body::{PNode, PTys};
+    use crate::{DropWithCtxTy, MoveInitState, elaborate_with_inits_drop_with};
+
+    let a = Global;
+    let nodes = [
+        PNode::Tuple(List::EMPTY),
+        PNode::Bool,
+        PNode::Adt(ItemKey(0xc2), List::EMPTY),
+        PNode::Ref(Mutbl::Not, PTy(2)),
+        PNode::Ref(Mutbl::Mut, PTy(2)),
+        PNode::Adt(ItemKey(0x12), List::EMPTY),
+    ];
+    let ptys = PTys::flat(&nodes, &[]);
+    let unit_ty = PTy(0);
+    let bool_ty = PTy(1);
+    let shared_ctx_ty = PTy(3);
+    let mut_ctx_ty = PTy(4);
+    let lin_ty = PTy(5);
+
+    // Case 1: CopyLocal (`cx: &Ctx` -> `DropWith<&Ctx>`).
+    {
+        let mut b = BodyBuilder::new_in(a);
+        let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let ctx = b.new_local(LocalDecl { ty: shared_ctx_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let lin = b.new_local(LocalDecl { ty: lin_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+        let lin_p = b.local_place(lin);
+        let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+        let bb0 = b.new_block(BlockKind::Normal);
+        let bb1 = b.new_block(BlockKind::Normal);
+        let bb2 = b.new_block(BlockKind::Normal);
+        b.start(bb0);
+        b.push(StmtKind::StorageLive(lin), Span::default());
+        let no_args = b.operands(&[]);
+        b.terminate(
+            StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+            Span::default(),
+        );
+        b.start(bb1);
+        let drop_s = b.terminate(StmtKind::Drop { place: lin_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+        b.start(bb2);
+        b.push(StmtKind::StorageDead(lin), Span::default());
+        b.terminate(StmtKind::Return, Span::default());
+
+        let input = b.finish().expect("build CopyLocal body");
+        let v = verify(&input).expect("verify");
+        let plan = DropWithPlan::Elaborate {
+            callee: DropWithCallee::Method { key: ItemKey(0xd003), self_ty: lin_ty, ctx_ty: DropWithCtxTy::Direct(shared_ctx_ty) },
+            context_local: ctx,
+            pass: DropWithContextPass::CopyLocal,
+            unit_ty: Some(unit_ty),
+        };
+        let out = elaborate_with_inits_drop_with(
+            v,
+            &[(drop_s, MoveInitState::Init)],
+            bool_ty,
+            ptys,
+            |_| NeedsDrop::No,
+            |_, _| None,
+            |s| if s == drop_s { plan } else { DropWithPlan::Normal },
+            a,
+        )
+        .expect("CopyLocal elaboration succeeds");
+        let ov = verify(&out).expect("CopyLocal verifies");
+        let mut saw_copy = false;
+        for s in 0..ov.stmts() {
+            if let StmtKind::Call { callee, args, .. } = ov.stmt(Stmt(s)).kind
+                && matches!(ov.callee(callee), Callee::Method { key, .. } if key == ItemKey(0xd003))
+            {
+                let ops: Vec<Operand> = ov.ops(args).collect();
+                assert_eq!(ops.len(), 2);
+                assert!(matches!(ops[1], Operand::Copy(p) if ov.place(p).local == ctx && ov.place(p).parent.is_none()));
+                saw_copy = true;
+            }
+        }
+        assert!(saw_copy, "CopyLocal must pass Operand::Copy(ctx) directly");
+    }
+
+    // Case 2: Reborrow (`cx: &mut Ctx` -> `DropWith<&mut Ctx>`).
+    {
+        let mut b = BodyBuilder::new_in(a);
+        let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let ctx = b.new_local(LocalDecl { ty: mut_ctx_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Mut });
+        let lin = b.new_local(LocalDecl { ty: lin_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+        let lin_p = b.local_place(lin);
+        let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+        let bb0 = b.new_block(BlockKind::Normal);
+        let bb1 = b.new_block(BlockKind::Normal);
+        let bb2 = b.new_block(BlockKind::Normal);
+        b.start(bb0);
+        b.push(StmtKind::StorageLive(lin), Span::default());
+        let no_args = b.operands(&[]);
+        b.terminate(
+            StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+            Span::default(),
+        );
+        b.start(bb1);
+        let drop_s = b.terminate(StmtKind::Drop { place: lin_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+        b.start(bb2);
+        b.push(StmtKind::StorageDead(lin), Span::default());
+        b.terminate(StmtKind::Return, Span::default());
+
+        let input = b.finish().expect("build Reborrow body");
+        let v = verify(&input).expect("verify");
+        let plan = DropWithPlan::Elaborate {
+            callee: DropWithCallee::Method { key: ItemKey(0xd004), self_ty: lin_ty, ctx_ty: DropWithCtxTy::Direct(mut_ctx_ty) },
+            context_local: ctx,
+            pass: DropWithContextPass::Reborrow { borrow_mut: true, context_ref_ty: Some(mut_ctx_ty) },
+            unit_ty: Some(unit_ty),
+        };
+        let out = elaborate_with_inits_drop_with(
+            v,
+            &[(drop_s, MoveInitState::Init)],
+            bool_ty,
+            ptys,
+            |_| NeedsDrop::No,
+            |_, _| None,
+            |s| if s == drop_s { plan } else { DropWithPlan::Normal },
+            a,
+        )
+        .expect("Reborrow elaboration succeeds");
+        let ov = verify(&out).expect("Reborrow verifies");
+        let mut saw_deref_borrow = false;
+        for s in 0..ov.stmts() {
+            if let StmtKind::Assign { value: Value::Borrow { kind: BorrowKind::Mut, place, .. }, .. } = ov.stmt(Stmt(s)).kind {
+                let row = ov.place(place);
+                if row.local == ctx && row.proj == Some(Proj::Deref) {
+                    saw_deref_borrow = true;
+                }
+            }
+        }
+        assert!(saw_deref_borrow, "Reborrow must emit `&mut *ctx`");
+    }
 }

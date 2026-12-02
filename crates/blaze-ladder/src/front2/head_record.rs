@@ -223,7 +223,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `effect_type_params` (`Vec<(u32, ItemRow)>`) after `effects`; `FnQualifiers` bits 9–10 carry
 /// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
 /// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
-pub const VERSION: u32 = 51;
+/// 52: `TraitFlags::DROP_WITH` (bit 8) records `#[blaze::drop_with]` on trait heads.
+pub const VERSION: u32 = 52;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";

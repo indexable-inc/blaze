@@ -397,8 +397,9 @@ struct Made<'n> {
 /// each looked up once in [`Front2Program::make`], a refusal stopping the program by the item's
 /// name there, so those answers never meet a lookup that fails. `Clone`: its `clone`, the
 /// builtin clone's (blaze-ladder clone_shim.rs).
-const SEAM_LANGS: [LangItem; 11] = [
+const SEAM_LANGS: [LangItem; 12] = [
     LangItem::Drop,
+    LangItem::DropWith,
     LangItem::Deref,
     LangItem::DerefMut,
     LangItem::Fn,
@@ -2365,6 +2366,47 @@ impl FrontEnd for Front2Program<'_> {
     fn drop_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
         let tr = self.made_lang(LangItem::Drop)?;
         Some((tr, self.lang_trait_fn(LangItem::Drop, "drop")))
+    }
+
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        let tr = self.made_lang(LangItem::DropWith)?;
+        Some((tr, self.lang_trait_fn(LangItem::DropWith, "drop_with")))
+    }
+
+    fn adt_is_linear(&self, adt: ItemKey) -> bool {
+        self.store.adts.get(&adt).is_some_and(|r| r.linear.linear())
+    }
+
+    fn drop_with_types(&self) -> PTys<'_> {
+        self.store.tys.view()
+    }
+
+    fn drop_with_impls<'a>(
+        &self,
+        i: usize,
+        drop_with_trait: ItemKey,
+        shape: tc::Shape,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_own::Vec<super::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        let keys = self.in_world(i, |w| tc::drop_with_impls(w, drop_with_trait, shape, alloc))??;
+        let tys = self.store.tys.view();
+        let mut out = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
+        for &imp in keys.iter() {
+            if let Some(h) = self.store.impls.get(&imp) {
+                let clauses = self.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                if let Some(pat) = super::drop_with::extract_pattern(
+                    drop_with_trait,
+                    tys,
+                    h.generics,
+                    h.self_ty,
+                    h.trait_args,
+                    clauses,
+                ) {
+                    out.push(pat);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The library item for `item`, by the one home the checker's world asks too

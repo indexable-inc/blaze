@@ -390,6 +390,7 @@ impl Instances {
         // The questions the builder asks on its own, by the lang trait and its fn's name.
         let mut builder: Vec<(&'static str, &'static str), Global> = Vec::new_in(Global);
         builder.push(("drop", "drop"));
+        builder.push(("blaze_drop_with", "drop_with"));
         // `a[b]` on a type that is not an array or a slice: the builder calls the selected
         // `Index::index` / `IndexMut::index_mut` impl fn, which no checked body names
         // (back_needs.rs). Asked only once a reached body writes one.

@@ -674,6 +674,10 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // text) is a tool attribute: inert here, and read as a flag.
                     attrs.arbitrary_ints |=
                         name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "arbitrary_ints");
+                    // `#[blaze::drop_with]` on `DropWith<C>`: registers the trait as the
+                    // `blaze_drop_with` lang item so every downstream crate resolves it directly.
+                    attrs.drop_with |=
+                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "drop_with");
                     // An attribute macro: a path no tool owns, or a name neither built in nor
                     // written after a derive (there it is the derive's helper, inert). The
                     // first one, outermost, takes the item (the Reference's order).
@@ -948,6 +952,8 @@ pub struct Attrs<'t, 'a> {
     pub no_core: bool,
     /// `#![blaze::arbitrary_ints]` (docs/v2/plan/design/arbitrary-ints.md).
     pub arbitrary_ints: bool,
+    /// `#[blaze::drop_with]` (docs/v2/plan/design/drop-with.md).
+    pub drop_with: bool,
     /// `#![recursion_limit = "N"]`: `Ok(limit)` when valid, `Err(content)` when malformed.
     pub recursion_limit: Option<Result<u32, &'t str>>,
     pub tools: AVec<'a, &'t str>,
@@ -1064,6 +1070,7 @@ impl<'a> Attrs<'_, 'a> {
             no_std: false,
             no_core: false,
             arbitrary_ints: false,
+            drop_with: false,
             recursion_limit: None,
             tools: AVec::new_in(alloc),
             features: AVec::new_in(alloc),
@@ -3227,6 +3234,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         {
             let loc = self.loc(at);
             self.out.langs.push(LangSrc { name: lang, key, loc });
+        } else if attrs.drop_with && matches!(item.detail, ItemDetail::Trait { .. }) {
+            let loc = self.loc(at);
+            self.out.langs.push(LangSrc { name: "blaze_drop_with", key, loc });
         }
         let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
         if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), impl_header, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {

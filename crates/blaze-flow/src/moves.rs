@@ -239,7 +239,7 @@ impl<A: Allocator> Inits<A> {
     /// Because intra-block transfer only overwrites each place independently with `(true, false)`
     /// or `(false, true)`, the latest statement in `block.start..s` whose target or moved operand
     /// is a prefix of `q` determines `q`'s state; if none does, block `b`'s entry bits hold.
-    fn place_state_at<B: Allocator>(&self, flow: &Flow<B>, b: Block, s: Stmt, q: Place) -> (bool, bool) {
+    pub fn place_state_at<B: Allocator>(&self, flow: &Flow<B>, b: Block, s: Stmt, q: Place) -> (bool, bool) {
         let start = flow.blocks[b.index()].start;
         if s.0 > start {
             let mods = self.local_mods.row(flow.place(q).local);

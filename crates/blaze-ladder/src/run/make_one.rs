@@ -3668,13 +3668,62 @@ fn build_lir_phase<'f, P: FrontEnd>(
             blaze_build::build_ctor_fn(function.key, variant, &program.sig(i), &mut subst, &adts, g)
         } else if let Some((view, done)) = view.as_ref() {
             if let Some((of, which)) = closure {
-                blaze_build::build_closure(view, done, of.ordinal, which, &program.sig(i), &mut subst, &adts, g)
+                let is_own_closure_body = done
+                    .closures
+                    .column::<1>()
+                    .get(of.ordinal as usize)
+                    .is_some_and(|&ck| {
+                        matches!(
+                            (ck, which),
+                            (blaze_typeck::ClosureKind::Fn, blaze_build::FnTrait::Fn)
+                                | (blaze_typeck::ClosureKind::FnMut, blaze_build::FnTrait::FnMut)
+                                | (blaze_typeck::ClosureKind::FnOnce, blaze_build::FnTrait::FnOnce)
+                        )
+                    });
+                let dw_built = if is_own_closure_body {
+                    crate::front2::drop_with::build_drop_with_body_if_needed(
+                        program,
+                        i,
+                        function.key,
+                        Some(of.ordinal),
+                        view,
+                        done,
+                        bodies.checked,
+                        &mut subst,
+                        &adts,
+                        fn_alloc,
+                        g,
+                    )
+                } else {
+                    Ok(None)
+                };
+                match dw_built {
+                    Ok(Some(built)) => Ok(built),
+                    Ok(None) => blaze_build::build_closure(view, done, of.ordinal, which, &program.sig(i), &mut subst, &adts, g),
+                    Err(e) => Err(e),
+                }
             } else if Some(function.key) == program.fn_lang(FnLang::DropInPlace) {
                 blaze_build::build_drop_glue(view, done, &program.sig(i), &mut subst, &adts, g)
             } else if blaze_build::has_do_exprs(view) {
                 build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
-                blaze_build::build(view, done, &program.sig(i), &mut subst, &adts, g)
+                match crate::front2::drop_with::build_drop_with_body_if_needed(
+                    program,
+                    i,
+                    function.key,
+                    None,
+                    view,
+                    done,
+                    bodies.checked,
+                    &mut subst,
+                    &adts,
+                    fn_alloc,
+                    g,
+                ) {
+                    Ok(Some(built)) => Ok(built),
+                    Ok(None) => blaze_build::build(view, done, &program.sig(i), &mut subst, &adts, g),
+                    Err(e) => Err(e),
+                }
             }
         } else {
             Err(BuildError::Malformed { what: "a row with no body built as other than a ctor or its shim" })
@@ -6665,24 +6714,37 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                 }
             }
         }
+        let dw_plans = crate::front2::drop_with::compute_body_drop_with_plans(
+            &*program, i, verified, tys, &proj, fn_alloc,
+        )
+        .ok()?;
         let bool_ty = match found_bool {
             Some(b) => b,
             None => {
-                for s_idx in 0..verified.stmts() {
-                    if matches!(verified.stmt(blaze_body::Stmt(s_idx)).kind, blaze_body::StmtKind::Drop { .. }) {
-                        return None;
+                if !dw_plans.is_empty() {
+                    blaze_typeck::PTy(u32::MAX)
+                } else {
+                    for s_idx in 0..verified.stmts() {
+                        if matches!(verified.stmt(blaze_body::Stmt(s_idx)).kind, blaze_body::StmtKind::Drop { .. }) {
+                            return None;
+                        }
                     }
+                    blaze_typeck::PTy(0)
                 }
-                blaze_typeck::PTy(0)
             }
         };
 
-        let elaborated = blaze_body_drops::elaborate_with_inits(
+        let elaborated = blaze_body_drops::elaborate_with_inits_drop_with(
             verified,
             drop_states.as_slice(),
             bool_ty,
+            tys,
             |ty| classify_needs_drop_iter(&*program, i, verified, tys, ty, fn_alloc),
             |ty, proj_step| project_body_ty(verified, tys, ty, proj_step),
+            |stmt| match dw_plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0) {
+                Ok(idx) => dw_plans[idx].1,
+                Err(_) => blaze_body_drops::DropWithPlan::Normal,
+            },
             fn_alloc,
         )
         .ok()?;

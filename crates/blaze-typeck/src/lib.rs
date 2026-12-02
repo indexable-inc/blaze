@@ -84,7 +84,8 @@ use blaze_own::Alloc;
 pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
-pub use drop_impl::adt_drop_impl;
+pub use drop_impl::{adt_drop_impl, drop_with_impls};
+pub use rules::drop_with;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, TypedFinding};
 pub use rules::capability::{

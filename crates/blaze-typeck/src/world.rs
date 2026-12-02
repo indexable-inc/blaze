@@ -231,6 +231,8 @@ impl TraitFlags {
     /// The trait declares a `Self: 'static` supertrait bound (e.g. `pub trait Any: 'static`):
     /// a trait object `dyn Trait` with no written lifetime defaults to `'static` even behind `&`.
     pub const SELF_STATIC: u32 = 1 << 7;
+    /// `#[blaze::drop_with]`: contextual teardown trait (`DropWith<C>`) for `#[blaze::linear]` types.
+    pub const DROP_WITH: u32 = 1 << 8;
 
     pub const fn has(self, bits: u32) -> bool {
         self.0 & bits != 0

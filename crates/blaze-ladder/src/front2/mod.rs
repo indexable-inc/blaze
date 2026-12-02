@@ -60,6 +60,7 @@ pub mod consts;
 pub(crate) mod coroutine_needs;
 pub mod coroutine_recipes;
 pub(crate) mod coroutines;
+pub mod drop_with;
 pub mod dyn_ty;
 pub(crate) mod effects_driver;
 pub mod exact_interior;

@@ -1518,6 +1518,144 @@ pub enum Kept {
     Unfound,
 }
 
+/// Active borrow state of a lexical local at `Point::start(s)`, for contextual `DropWith<C>`
+/// unique-binding resolution.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum LocalBorrowState {
+    /// No active loan overlaps `local` at `s`.
+    Unborrowed,
+    /// At least one active shared loan overlaps `local` at `s` (and no active mutable loan).
+    SharedBorrowed,
+    /// At least one active exclusive (`Mut` or activated `TwoPhase`) loan overlaps `local` at `s`.
+    MutablyBorrowed,
+}
+
+/// Computes the active borrow state of `local` at `Point::start(s)`.
+///
+/// A loan `l` on `local` is active at `Point::start(s)` iff:
+/// 1. `l` is not a shallow borrow (`BorrowKind::Shallow`),
+/// 2. some origin reachable from `l.origin` in `flow.subsets` is live at `Point::start(s)`
+///    (`facts.is_live`), AND
+/// 3. `l`'s issuing borrow statement reaches `s` along a CFG path that does not kill `l`.
+pub fn local_borrow_state<A: Allocator + Copy>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    s: Stmt,
+    local: Local,
+    alloc: A,
+) -> LocalBorrowState {
+    if flow.loans.is_empty() || s.index() >= flow.stmts.len() {
+        return LocalBorrowState::Unborrowed;
+    }
+    let at = Point::start(s);
+    let mut state = LocalBorrowState::Unborrowed;
+    let mut edges: Option<Vec<(Origin, Origin), A>> = None;
+    let mut o_seen: Vec<bool, A> = Vec::new_in(alloc);
+    let mut o_stack: Vec<Origin, A> = Vec::new_in(alloc);
+    let mut s_seen: Vec<bool, A> = Vec::new_in(alloc);
+    let mut s_queue: Vec<Stmt, A> = Vec::new_in(alloc);
+
+    for (i, row) in flow.loans.iter().enumerate() {
+        if row.kind == BorrowKind::Shallow || flow.place(row.place).local != local {
+            continue;
+        }
+        let loan = Loan(i as u32);
+        let loan_state = match row.kind {
+            BorrowKind::Mut => LocalBorrowState::MutablyBorrowed,
+            BorrowKind::TwoPhase if facts.is_active(flow, s, loan) => LocalBorrowState::MutablyBorrowed,
+            BorrowKind::Shared | BorrowKind::TwoPhase => LocalBorrowState::SharedBorrowed,
+            BorrowKind::Shallow => continue,
+        };
+        if loan_state <= state {
+            continue;
+        }
+        // (1) Check whether `row.origin` or any origin reachable via `flow.subsets` is live at `at`.
+        let mut live = facts.is_live(flow, at, row.origin);
+        if !live && !flow.subsets.is_empty() {
+            let e = edges.get_or_insert_with(|| subset_edges(flow, alloc));
+            let o_count = flow.origins as usize;
+            o_seen.clear();
+            o_seen.resize(o_count, false);
+            o_stack.clear();
+            if row.origin.index() < o_count {
+                o_seen[row.origin.index()] = true;
+                o_stack.push(row.origin);
+            }
+            while let Some(cur) = o_stack.pop() {
+                let start = e.partition_point(|&(a, _)| a < cur);
+                for &(a, b) in &e[start..] {
+                    if a != cur {
+                        break;
+                    }
+                    let bi = b.index();
+                    if bi < o_count && !o_seen[bi] {
+                        if facts.is_live(flow, at, b) {
+                            live = true;
+                            break;
+                        }
+                        o_seen[bi] = true;
+                        o_stack.push(b);
+                    }
+                }
+                if live {
+                    break;
+                }
+            }
+        }
+        if !live {
+            continue;
+        }
+        // (2) Find the statement that issued `loan` and check whether it reaches `s` without killing `loan`.
+        let Some(issue_stmt) = flow.stmts.iter().enumerate().find_map(|(idx, st)| match st.kind {
+            StmtKind::Assign { value: Value::Borrow { loan: l, .. }, .. } if l == loan => Some(Stmt(idx as u32)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if issue_stmt == s {
+            continue;
+        }
+        let n_stmts = flow.stmts.len();
+        s_seen.clear();
+        s_seen.resize(n_stmts, false);
+        s_queue.clear();
+        flow.for_each_succ(issue_stmt, |u| {
+            let ui = u.index();
+            if ui < n_stmts && !s_seen[ui] {
+                s_seen[ui] = true;
+                s_queue.push(u);
+            }
+        });
+        let mut reaches = false;
+        let mut head = 0usize;
+        while head < s_queue.len() {
+            let cur = s_queue[head];
+            head += 1;
+            if cur == s {
+                reaches = true;
+                break;
+            }
+            if kills(flow, cur, loan) {
+                continue;
+            }
+            flow.for_each_succ(cur, |u| {
+                let ui = u.index();
+                if ui < n_stmts && !s_seen[ui] {
+                    s_seen[ui] = true;
+                    s_queue.push(u);
+                }
+            });
+        }
+        if reaches {
+            state = loan_state;
+            if state == LocalBorrowState::MutablyBorrowed {
+                return state;
+            }
+        }
+    }
+    state
+}
+
 /// The parts of each `Invalidated` finding in `borrows`, in their order ([`LoanParts`]).
 ///
 /// Which origins hold the loan at the conflict is the solver's point-sensitive answer, which

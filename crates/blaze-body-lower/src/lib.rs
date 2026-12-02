@@ -218,6 +218,13 @@ pub trait BodyFacts: Facts {
     fn float_pat(&self, _p: PatId) -> Option<u128> {
         None
     }
+    /// Whether ADT `adt` carries `#[blaze::linear]`. By-value destructuring of a linear ADT
+    /// (`let Buf { id } = self;`, `let Token = t;`) consumes the linear shell even when all
+    /// fields are `Copy` or unit, so move-init marks the destructured place uninitialized and
+    /// suppresses automatic `DropWith<C>` elaboration after destructuring.
+    fn adt_is_linear(&self, _adt: ItemKey) -> bool {
+        false
+    }
     /// The bytes of string or byte-string literal pattern `p`.
     fn str_pat(&self, _p: PatId) -> Option<&[u8]> {
         None

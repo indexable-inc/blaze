@@ -705,6 +705,43 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         Some((tr, self.lang_trait_fn(LangItem::Drop, "drop")))
     }
 
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        let tr = self.made_lang(LangItem::DropWith)?;
+        Some((tr, self.lang_trait_fn(LangItem::DropWith, "drop_with")))
+    }
+
+    fn adt_is_linear(&self, adt: ItemKey) -> bool {
+        self.store.adts.get(&adt).is_some_and(|r| r.linear.linear())
+    }
+
+    fn drop_with_impls<'a>(
+        &self,
+        i: usize,
+        drop_with_trait: ItemKey,
+        shape: tc::Shape,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        let keys = self.in_world(i, |w| tc::drop_with_impls(w, drop_with_trait, shape, alloc))??;
+        let tys = self.head_types();
+        let mut out = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
+        for &imp in keys.iter() {
+            if let Some(h) = self.store.impls.get(&imp) {
+                let clauses = self.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                if let Some(pat) = crate::front2::drop_with::extract_pattern(
+                    drop_with_trait,
+                    tys,
+                    h.generics,
+                    h.self_ty,
+                    h.trait_args,
+                    clauses,
+                ) {
+                    out.push(pat);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, crate::seam::LangRefusal> {
         // A lang member (`Future::poll`) by the key its container's head files it under
         // (keys.rs `asked_key`), so the build's call and the head the program makes are one key.

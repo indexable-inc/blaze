@@ -853,7 +853,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         let span = self.pat_span(p);
         match self.pat(p)? {
             Pat::Missing => self.refuse_pat(Construct::Malformed, p),
-            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => Ok(()),
+            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } => Ok(()),
+            Pat::Path(_) => {
+                if matches!(self.pat_def(p), Some(Def::Ctor { .. } | Def::Adt(_))) {
+                    self.consume_linear_shell(p, place, ty, span)?;
+                }
+                Ok(())
+            }
             Pat::Bind { ann, name, sub, .. } => {
                 let lt = self.local_ty(p)?;
                 match self.ck.union_pat_of(p) {
@@ -950,6 +956,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     let fp = self.b.project_marked(base, Proj::Field { index, ty: fty }, marked);
                     self.bind_pat_opt(s, fp, fty, out, choice, existing)?;
                 }
+                if matches!(self.pat(p)?, Pat::TupleStruct { .. } | Pat::Struct { .. }) {
+                    self.consume_linear_shell(p, place, ty, span)?;
+                }
                 Ok(())
             }
             Pat::Or { alts } => {
@@ -982,6 +991,81 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Consumes the linear shell of `place` (of type `ty`) after by-value destructuring of a
+    /// `#[blaze::linear]` ADT (`let Buf { id } = self;`, `let Token = t;`) when `place` is not
+    /// behind a `Deref` and `p` contains no `ref` / `ref mut` sub-bindings.
+    ///
+    /// Moving `place` into an unscheduled dead-on-birth shell temp tells `blaze-flow::moves::inits`
+    /// that `place` is uninitialized on all subsequent normal and unwind paths even when all
+    /// fields are `Copy` or unit, preventing recursive or spurious `DropWith<C>` elaboration.
+    fn consume_linear_shell(&mut self, p: PatId, place: Place, ty: PTy, span: Span) -> Result<(), LowerError> {
+        let PNode::Adt(adt, _) = self.node(ty, At::Pat(p))? else {
+            return Ok(());
+        };
+        if !self.facts.adt_is_linear(adt) || self.b.place_behind_deref(place) || self.pat_has_by_ref(p, 0)? {
+            return Ok(());
+        }
+        let canon_ty = self.canonical_ty(ty, At::Pat(p))?;
+        let shell = self.b.new_local(LocalDecl {
+            ty: canon_ty,
+            kind: LocalKind::Temp(self.body.root, Role::Value),
+            mutbl: Mutbl::Not,
+        });
+        let shell_p = self.b.local_place(shell);
+        self.b.push(StmtKind::StorageLive(shell), span);
+        self.b.assign(shell_p, Value::Use(Operand::Move(place)), span);
+        self.b.push(StmtKind::StorageDead(shell), span);
+        Ok(())
+    }
+
+    fn pat_has_by_ref(&self, p: PatId, depth: u32) -> Result<bool, LowerError> {
+        if depth > 64 {
+            return Ok(true);
+        }
+        match self.pat(p)? {
+            Pat::Bind { ann, sub, .. } => {
+                if ann.by_ref.is_some() {
+                    return Ok(true);
+                }
+                let lt = self.local_ty(p)?;
+                let pt = self.pat_ty(p)?;
+                if lt != pt && matches!(self.node(lt, At::Pat(p))?, PNode::Ref(..)) {
+                    return Ok(true);
+                }
+                match sub {
+                    Some(s) => self.pat_has_by_ref(s, depth + 1),
+                    None => Ok(false),
+                }
+            }
+            Pat::Ref { .. } => Ok(true),
+            Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
+                for &s in self.pats_in(elems, p)? {
+                    if self.pat_has_by_ref(s, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                for fp in self.field_pats_in(fields, p)? {
+                    if self.pat_has_by_ref(fp.pat, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Pat::Or { alts } => {
+                for &a in self.pats_in(alts, p)? {
+                    if self.pat_has_by_ref(a, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
         }
     }
 
