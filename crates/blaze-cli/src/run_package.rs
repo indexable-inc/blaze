@@ -896,7 +896,7 @@ fn above(cx: &Cx, fs: &Fs, package: &str, want: Want, frame: &Frame) -> Result<O
             }
         }
         let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "a manifest above the start folder is not UTF-8 (run_package.rs)" })?;
-        let matches = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+        let matches = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| -> Result<bool, CliError> {
             let Some(workspace) = doc.root().get("workspace") else { return Ok(false) };
             // The package's path beneath this folder: the folders on the way down to the start
             // folder, then `package`.
