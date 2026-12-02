@@ -664,93 +664,103 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
     new_consts: &[ComptimeConstBlob<'id>],
     alloc: &BrandedAlloc<'id, A>,
 ) -> ShaderDelta<'id> {
-    let mut shader_changes = UnmanagedVec::new();
+    // Plan all shader changes as plain non-linear index tuples, sort them deterministically by
+    // `ShaderId` (Rule 25), and materialize linear `ShaderDeltaEntry` values directly in sorted
+    // order (zero swaps or moves of linear values through non-linear generic `core` routines).
+    let mut plan: UnmanagedVec<(ShaderId, Option<usize>, Option<usize>)> = UnmanagedVec::new();
     let mut unchanged_shaders = 0u32;
 
     for (new_idx, nb) in new_shaders.iter().enumerate() {
-        if let Some(ob) = old_shaders.iter().find(|o| o.shader_id == nb.shader_id) {
-            if ob.uniform_schema_hash != nb.uniform_schema_hash {
-                let layout_change = diff_uniform_snapshots(
-                    ob.uniform_schema_hash,
-                    nb.uniform_schema_hash,
-                    ob.uniform_layout.as_ref(),
-                    nb.uniform_layout.as_ref(),
-                    alloc,
-                );
-                shader_changes.push(
-                    alloc,
-                    ShaderDeltaEntry {
-                        shader_id: nb.shader_id,
-                        stage: nb.stage,
-                        target: nb.target,
-                        old_content_hash: Some(ob.content_hash),
-                        new_content_hash: Some(nb.content_hash),
-                        new_index: Some(new_idx),
-                        kind: ShaderChangeKind::UniformSchemaMismatch(layout_change),
-                    },
-                );
-            } else if ob.content_hash != nb.content_hash {
-                shader_changes.push(
-                    alloc,
-                    ShaderDeltaEntry {
-                        shader_id: nb.shader_id,
-                        stage: nb.stage,
-                        target: nb.target,
-                        old_content_hash: Some(ob.content_hash),
-                        new_content_hash: Some(nb.content_hash),
-                        new_index: Some(new_idx),
-                        kind: ShaderChangeKind::HotSwapLive,
-                    },
-                );
+        if let Some((old_idx, ob)) = old_shaders
+            .iter()
+            .enumerate()
+            .find(|(_, o)| o.shader_id == nb.shader_id)
+        {
+            if ob.uniform_schema_hash != nb.uniform_schema_hash
+                || ob.content_hash != nb.content_hash
+            {
+                plan.push(alloc, (nb.shader_id, Some(old_idx), Some(new_idx)));
             } else {
                 unchanged_shaders = unchanged_shaders.saturating_add(1);
             }
         } else {
-            shader_changes.push(
-                alloc,
-                ShaderDeltaEntry {
-                    shader_id: nb.shader_id,
-                    stage: nb.stage,
-                    target: nb.target,
-                    old_content_hash: None,
-                    new_content_hash: Some(nb.content_hash),
-                    new_index: Some(new_idx),
-                    kind: ShaderChangeKind::Added,
-                },
-            );
+            plan.push(alloc, (nb.shader_id, None, Some(new_idx)));
         }
     }
 
-    for ob in old_shaders {
+    for (old_idx, ob) in old_shaders.iter().enumerate() {
         if !new_shaders.iter().any(|n| n.shader_id == ob.shader_id) {
-            shader_changes.push(
-                alloc,
-                ShaderDeltaEntry {
-                    shader_id: ob.shader_id,
-                    stage: ob.stage,
-                    target: ob.target,
-                    old_content_hash: Some(ob.content_hash),
-                    new_content_hash: None,
-                    new_index: None,
-                    kind: ShaderChangeKind::Removed,
-                },
-            );
+            plan.push(alloc, (ob.shader_id, Some(old_idx), None));
         }
     }
 
-    // Deterministic canonical output order independent of slice arrival order (Rule 25).
-    // Uses in-place insertion sort instead of `slice::sort_unstable_by_key` so linear
-    // `ShaderDeltaEntry` values never pass through a non-linear generic `core` function.
-    let sc = shader_changes.as_mut_slice();
-    let mut si = 1usize;
-    while si < sc.len() {
-        let mut sj = si;
-        while sj > 0 && sc[sj - 1].shader_id > sc[sj].shader_id {
-            sc.swap(sj - 1, sj);
-            sj -= 1;
+    plan.as_mut_slice().sort_unstable_by_key(|e| e.0);
+
+    let mut shader_changes = UnmanagedVec::new();
+    for &(shader_id, old_idx, new_idx) in plan.as_slice() {
+        match (old_idx, new_idx) {
+            (Some(oi), Some(ni)) => {
+                let ob = &old_shaders[oi];
+                let nb = &new_shaders[ni];
+                let kind = if ob.uniform_schema_hash != nb.uniform_schema_hash {
+                    let layout_change = diff_uniform_snapshots(
+                        ob.uniform_schema_hash,
+                        nb.uniform_schema_hash,
+                        ob.uniform_layout.as_ref(),
+                        nb.uniform_layout.as_ref(),
+                        alloc,
+                    );
+                    ShaderChangeKind::UniformSchemaMismatch(layout_change)
+                } else {
+                    ShaderChangeKind::HotSwapLive
+                };
+                shader_changes.push(
+                    alloc,
+                    ShaderDeltaEntry {
+                        shader_id,
+                        stage: nb.stage,
+                        target: nb.target,
+                        old_content_hash: Some(ob.content_hash),
+                        new_content_hash: Some(nb.content_hash),
+                        new_index: Some(ni),
+                        kind,
+                    },
+                );
+            }
+            (None, Some(ni)) => {
+                let nb = &new_shaders[ni];
+                shader_changes.push(
+                    alloc,
+                    ShaderDeltaEntry {
+                        shader_id,
+                        stage: nb.stage,
+                        target: nb.target,
+                        old_content_hash: None,
+                        new_content_hash: Some(nb.content_hash),
+                        new_index: Some(ni),
+                        kind: ShaderChangeKind::Added,
+                    },
+                );
+            }
+            (Some(oi), None) => {
+                let ob = &old_shaders[oi];
+                shader_changes.push(
+                    alloc,
+                    ShaderDeltaEntry {
+                        shader_id,
+                        stage: ob.stage,
+                        target: ob.target,
+                        old_content_hash: Some(ob.content_hash),
+                        new_content_hash: None,
+                        new_index: None,
+                        kind: ShaderChangeKind::Removed,
+                    },
+                );
+            }
+            (None, None) => {}
         }
-        si += 1;
     }
+    plan.free(alloc);
 
     let mut const_changes = UnmanagedVec::new();
     let mut unchanged_consts = 0u32;
@@ -948,12 +958,16 @@ mod tests {
             let lut_old = ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 3, 4], &alloc);
             let lut_new = ComptimeConstBlob::from_bytes("scene::BRDF_LUT", 0xABCD, &[1, 2, 9, 4], &alloc);
 
-            let old_slice = [b_wgsl_old, b_msl_old];
-            let new_compat_slice = [b_msl_new_compat, b_wgsl_new]; // reversed order tests determinism
+            let mut old_blobs = blaze_own::UnmanagedVec::new();
+            old_blobs.push(&alloc, b_wgsl_old);
+            old_blobs.push(&alloc, b_msl_old);
+            let mut new_compat_blobs = blaze_own::UnmanagedVec::new();
+            new_compat_blobs.push(&alloc, b_msl_new_compat);
+            new_compat_blobs.push(&alloc, b_wgsl_new); // reversed order tests determinism
 
             let delta = diff_shader_and_const_blobs(
-                &old_slice,
-                &new_compat_slice,
+                old_blobs.as_slice(),
+                new_compat_blobs.as_slice(),
                 core::slice::from_ref(&lut_old),
                 core::slice::from_ref(&lut_new),
                 &alloc,
@@ -985,7 +999,7 @@ mod tests {
             .unwrap();
 
             let incompat_delta = diff_shader_blobs(
-                &old_slice[1..2],
+                &old_blobs.as_slice()[1..2],
                 core::slice::from_ref(&b_msl_new_incompat),
                 &alloc,
             );
@@ -1016,13 +1030,15 @@ mod tests {
             }
             incompat_delta.free(&alloc);
 
-            // Free all branded allocations cleanly (destructure linear arrays directly).
-            let [old0, old1] = old_slice;
-            old0.free(&alloc);
-            old1.free(&alloc);
-            let [new0, new1] = new_compat_slice;
-            new0.free(&alloc);
-            new1.free(&alloc);
+            // Free all branded allocations cleanly.
+            while let Some(b) = old_blobs.pop() {
+                b.free(&alloc);
+            }
+            old_blobs.free(&alloc);
+            while let Some(b) = new_compat_blobs.pop() {
+                b.free(&alloc);
+            }
+            new_compat_blobs.free(&alloc);
             b_msl_new_incompat.free(&alloc);
             lut_old.free(&alloc);
             lut_new.free(&alloc);
