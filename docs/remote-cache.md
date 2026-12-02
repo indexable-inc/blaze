@@ -1,6 +1,6 @@
 ---
 status: current
-summary: The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
+summary: "The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings."
 ---
 # The remote cache: an option, off unless chosen
 

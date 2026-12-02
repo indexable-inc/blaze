@@ -1,6 +1,6 @@
 ---
 status: current
-summary: What `blaze gc` does: the store's byte budget and its two settings, compaction and root eviction in the plain store, removal of other-form stores and stale side files, and the background run a command starts after its answer.
+summary: "What `blaze gc` does: the store's byte budget and its two settings, compaction and root eviction in the plain store, removal of other-form stores and stale side files, and the background run a command starts after its answer."
 ---
 # Collecting what blaze keeps on disk
 

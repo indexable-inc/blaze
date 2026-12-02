@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: blaze's own standard library, written from scratch on core alone (`no_std` without `alloc`; no global allocator is reachable, D173). No ambient authority (main names each capability it uses and every function touches only what it is handed), sans-IO underneath (one Io over io_uring, kqueue, IOCP and the simulation), records read in place with the page cache as the only cache, and every blaze crate moves onto it. Built so far: blaze-core's drivers and bstd's S1 interface; the efficiency pieces, the file model and the rest are marked built or to build where they are described.
+summary: "blaze's own standard library, written from scratch on core alone (`no_std` without `alloc`; no global allocator is reachable, D173). No ambient authority (main names each capability it uses and every function touches only what it is handed), sans-IO underneath (one Io over io_uring, kqueue, IOCP and the simulation), records read in place with the page cache as the only cache, and every blaze crate moves onto it. Built so far: blaze-core's drivers and bstd's S1 interface; the efficiency pieces, the file model and the rest are marked built or to build where they are described."
 date: 2026-11-10
 ---
 # bstd: blaze's standard library
