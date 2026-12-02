@@ -625,3 +625,65 @@ fn scan_of(inst: u128) -> std::vec::Vec<crate::scan::BoundArg<u128>> {
         _ => panic!("k{inst:x} did not scan"),
     }
 }
+
+#[test]
+fn foreign_and_core_arch_effect_tables_are_honest() {
+    use crate::{EffectSet, core_arch_intrinsic_effect_row, foreign_effect_row};
+
+    // Pure C memory/string primitives.
+    assert_eq!(foreign_effect_row("memcmp"), Some(EffectSet::PURE));
+    assert_eq!(foreign_effect_row("memcpy"), Some(EffectSet::PURE));
+    assert_eq!(foreign_effect_row("strlen"), Some(EffectSet::PURE));
+
+    // Non-blocking, non-allocating OS queries have STATE only (no ALLOC/PANIC/BLOCK).
+    for sym in [
+        "pthread_self",
+        "pthread_threadid_np",
+        "pthread_get_stackaddr_np",
+        "pthread_get_stacksize_np",
+        "pthread_getattr_np",
+        "pthread_attr_getstack",
+        "pthread_attr_destroy",
+        "clock_gettime",
+        "mach_absolute_time",
+        "mach_timebase_info",
+        "getpid",
+        "__error",
+        "__errno_location",
+    ] {
+        let row = foreign_effect_row(sym).expect("known non-blocking OS query");
+        assert_eq!(row, EffectSet::STATE, "{sym}");
+        assert!(!row.contains(EffectSet::ALLOC), "{sym}");
+        assert!(!row.contains(EffectSet::PANIC), "{sym}");
+        assert!(!row.contains(EffectSet::BLOCK), "{sym}");
+    }
+
+    // Blocking syscalls honestly include BLOCK (and never falsely claim nonblocking).
+    for sym in ["read", "write", "openat", "close", "poll", "kevent", "nanosleep", "waitpid", "pthread_mutex_lock"] {
+        let row = foreign_effect_row(sym).expect("known blocking syscall");
+        assert!(row.contains(EffectSet::BLOCK), "{sym} must include BLOCK");
+        assert!(row.contains(EffectSet::STATE), "{sym} must include STATE");
+        assert!(!row.contains(EffectSet::ALLOC), "{sym} does not allocate");
+        assert!(!row.contains(EffectSet::PANIC), "{sym} does not panic");
+    }
+
+    // Allocating C calls honestly include ALLOC.
+    for sym in ["malloc", "calloc", "realloc", "free", "setenv", "realpath", "dlopen", "posix_spawnattr_init"] {
+        let row = foreign_effect_row(sym).expect("known allocating C call");
+        assert!(row.contains(EffectSet::ALLOC), "{sym} must include ALLOC");
+    }
+
+    // Unknown or arbitrary-callback foreign symbols stay None (Unseen::Foreign).
+    assert_eq!(foreign_effect_row("pthread_create"), None);
+    assert_eq!(foreign_effect_row("dl_iterate_phdr"), None);
+    assert_eq!(foreign_effect_row("some_unknown_c_symbol"), None);
+
+    // Pure core_arch CRC32 / LLVM intrinsics.
+    assert_eq!(core_arch_intrinsic_effect_row("___crc32cd"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("___crc32cb"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("crc32_64_64"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("llvm.aarch64.crc32cx"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("llvm.x86.sse42.crc32.64.64"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("__isb"), Some(EffectSet::STATE));
+    assert_eq!(core_arch_intrinsic_effect_row("unknown_llvm_intrinsic"), None);
+}

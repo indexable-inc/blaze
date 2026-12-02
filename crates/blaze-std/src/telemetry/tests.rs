@@ -570,7 +570,7 @@ fn sampler_core(tape: &Tape, plant: SamplerPlant) -> Result<(), Broken<SampleBro
         }
         let read = |at: u64| -> u64 {
             if !(BASE..TOP).contains(&at) {
-                reads_past.set(reads_past.get() + 1);
+                reads_past.set(reads_past.get().wrapping_add(1));
             }
             at.checked_sub(BASE).and_then(|off| words.get(off as usize / 8)).copied().unwrap_or(0)
         };
@@ -633,7 +633,7 @@ fn the_sampler_keeps_a_uniform_ring_and_folds_exact_counts() {
 fn the_walk_stops_at_a_corrupt_record_a_cycle_and_the_stack_end() {
     let stack = Stack { low: BASE, high: BASE + 64 };
     let words = [BASE + 16, func(1), BASE + 16, func(2), BASE + 48, func(3), 0, 0];
-    let read = |at: u64| words[((at - BASE) / 8) as usize];
+    let read = |at: u64| at.checked_sub(BASE).and_then(|off| words.get((off / 8) as usize)).copied().unwrap_or(0);
     // A cycle: the second record points at itself.
     let walked = walk(BASE, stack, read, SamplerPlant::None.sys());
     assert_eq!((walked.depth, walked.stop), (2, Stop::NotAbove));
@@ -641,6 +641,16 @@ fn the_walk_stops_at_a_corrupt_record_a_cycle_and_the_stack_end() {
     let walked = walk(BASE + 4, stack, read, SamplerPlant::None.sys());
     assert_eq!((walked.depth, walked.stop), (0, Stop::Unaligned));
     // A record straddling the end is refused before it is read.
-    let walked = walk(BASE + 56, stack, |_| panic!("read past the stack"), SamplerPlant::None.sys());
+    let read_called = core::cell::Cell::new(false);
+    let walked = walk(
+        BASE + 56,
+        stack,
+        |_| {
+            read_called.set(true);
+            0
+        },
+        SamplerPlant::None.sys(),
+    );
+    assert!(!read_called.get(), "read past the stack");
     assert_eq!((walked.depth, walked.stop), (0, Stop::Bounds));
 }

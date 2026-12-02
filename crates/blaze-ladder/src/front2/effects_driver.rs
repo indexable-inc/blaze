@@ -2484,4 +2484,134 @@ bb1:
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].chain.first().map(|s| s.witness.cause), Some(Cause::Unseen(Unseen::Generic)));
     }
+
+    #[test]
+    fn foreign_table_and_core_arch_intrinsics_honest_effect_checking() {
+        const K_PTHREAD_SELF: ItemKey = ItemKey(0x201);
+        const K_READ: ItemKey = ItemKey(0x202);
+        const K_MALLOC: ItemKey = ItemKey(0x203);
+        const K_CRC32CD: ItemKey = ItemKey(0x204);
+        const K_ROOT: ItemKey = ItemKey(0x210);
+
+        struct ForeignTableWorld<'a> {
+            tys: PortableTys<'a>,
+        }
+
+        impl EffectProvider for ForeignTableWorld<'_> {
+            fn fn_summary(&self, _key: ItemKey) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError> {
+                Ok(Answer::Have(Some(FnEffectSummary::unmarked(&[], self.tys.view()))))
+            }
+
+            fn static_kind(&self, _key: ItemKey) -> Result<Answer<StaticKind, EffectNeed>, EffectDriverError> {
+                Ok(Answer::Have(StaticKind::Frozen))
+            }
+
+            fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
+                let Callee::FnItem { key, .. } = callee else {
+                    return Ok(Answer::Have(Target::Unseen(Unseen::Foreign)));
+                };
+                let target = match key {
+                    K_PTHREAD_SELF => Target::Row {
+                        row: blaze_effects::foreign_effect_row("pthread_self").expect("pthread_self"),
+                        from: RowFrom::Foreign,
+                    },
+                    K_READ => Target::Row {
+                        row: blaze_effects::foreign_effect_row("read").expect("read"),
+                        from: RowFrom::Foreign,
+                    },
+                    K_MALLOC => Target::Row {
+                        row: blaze_effects::foreign_effect_row("malloc").expect("malloc"),
+                        from: RowFrom::Foreign,
+                    },
+                    K_CRC32CD => Target::Row {
+                        row: blaze_effects::core_arch_intrinsic_effect_row("___crc32cd").expect("___crc32cd"),
+                        from: RowFrom::Intrinsic,
+                    },
+                    _ => Target::Unseen(Unseen::Foreign),
+                };
+                Ok(Answer::Have(target))
+            }
+
+            fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
+                let _ = write!(out, "{inst:?}");
+            }
+
+            fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
+                let _ = write!(out, "item#{:x}", key.0);
+            }
+        }
+
+        let h = heap();
+        let alloc = h.alloc();
+        let world = ForeignTableWorld { tys: make_types(alloc) };
+        let noalloc_nopanic_nonblocking = ItemRow::Declared(Declared::Bound(
+            EffectSet::HOST_ALL
+                .difference(EffectSet::ALLOC)
+                .difference(EffectSet::PANIC)
+                .difference(EffectSet::BLOCK),
+        ));
+        let nonblocking = ItemRow::Declared(Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::BLOCK)));
+        let noalloc = ItemRow::Declared(Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC)));
+
+        // 1. Non-blocking OS query (`pthread_self`) passes `noalloc + nopanic + nonblocking`.
+        const CALL_PTHREAD: &str = "local _0: t0 return\nbb0:\n  call fn k201<0,0>() -> _0 then bb1 unwind continue @0..14\nbb1:\n  return\n";
+        let checked = make_checked(&[], alloc);
+        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_PTHREAD)], alloc);
+        let res = check_body_effects(
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: noalloc_nopanic_nonblocking, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            &world,
+            &mut bodies,
+            alloc,
+        );
+        assert!(matches!(res, EffectCheckOutcome::Clean), "pthread_self should pass: {res:?}");
+
+        // 2. Pure `core_arch` CRC32 intrinsic (`___crc32cd`) passes `#[blaze::pure]`.
+        const CALL_CRC32: &str = "local _0: t0 return\nbb0:\n  call fn k204<0,0>() -> _0 then bb1 unwind continue @0..11\nbb1:\n  return\n";
+        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_CRC32)], alloc);
+        let res = check_body_effects(
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: PURE_ROW, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            &world,
+            &mut bodies,
+            alloc,
+        );
+        assert!(matches!(res, EffectCheckOutcome::Clean), "___crc32cd should be pure: {res:?}");
+
+        // 3. Blocking syscall (`read`) is refused by `#[blaze::nonblocking]` with BLOCK.
+        const CALL_READ: &str = "local _0: t0 return\nbb0:\n  call fn k202<0,0>() -> _0 then bb1 unwind continue @0..6\nbb1:\n  return\n";
+        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_READ)], alloc);
+        let res = check_body_effects(
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: nonblocking, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            &world,
+            &mut bodies,
+            alloc,
+        );
+        let EffectCheckOutcome::Violations(findings) = res else {
+            panic!("blocking `read` must fail nonblocking check, got {res:?}");
+        };
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].word, EffectSet::BLOCK);
+
+        // 4. Allocating C call (`malloc`) is refused by `#[blaze::noalloc]` with ALLOC.
+        const CALL_MALLOC: &str = "local _0: t0 return\nbb0:\n  call fn k203<0,0>() -> _0 then bb1 unwind continue @0..8\nbb1:\n  return\n";
+        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_MALLOC)], alloc);
+        let res = check_body_effects(
+            make_body_view(K_ROOT),
+            &checked,
+            FnEffectSummary { declared: noalloc, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
+            &world,
+            &mut bodies,
+            alloc,
+        );
+        let EffectCheckOutcome::Violations(findings) = res else {
+            panic!("allocating `malloc` must fail noalloc check, got {res:?}");
+        };
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].word, EffectSet::ALLOC);
+    }
 }

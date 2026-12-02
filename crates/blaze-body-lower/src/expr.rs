@@ -1769,6 +1769,15 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         let from = self.adjusted_ty(operand)?;
         // The checked type, not the written one (which may hold `_`).
         let to = self.expr_ty(e)?;
+        // A trivial or coercion cast (`self as &[T]` in `core::array::Index::index`,
+        // `&x as &dyn Trait`, or an identity `x as T`): `blaze-typeck` already attached the
+        // coercion adjustments (`Unsize`, `Reborrow`, `Deref`, etc.) to `operand`, so
+        // `adjusted_ty(operand) == to` and the cast itself just uses the adjusted value.
+        if from == to {
+            let o = self.operand(operand)?;
+            self.b.assign(dest, Value::Use(o), span);
+            return Ok(());
+        }
         let fnode = self.node(from, at)?;
         let tnode = self.node(to, at)?;
         if let (PNode::Ref(_, _), PNode::Ptr(m, _)) = (fnode, tnode) {
