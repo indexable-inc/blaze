@@ -35,6 +35,7 @@ use core::iter::FusedIterator;
 
 use blaze_blake3::Hasher;
 use blaze_id::ItemKey;
+use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
@@ -341,6 +342,8 @@ pub enum MerkleError {
     ChecksumMismatch,
     /// Invalidation lookup could not find a referenced node digest.
     MissingNode { digest: NodeDigest },
+    /// Surface source bytes passed to canonicalization were not valid UTF-8.
+    InvalidUtf8,
 }
 
 impl fmt::Display for MerkleError {
@@ -381,6 +384,7 @@ impl fmt::Display for MerkleError {
             MerkleError::MissingNode { digest } => {
                 write!(f, "merkle node {digest:?} missing during invalidation")
             }
+            MerkleError::InvalidUtf8 => f.write_str("merkle surface source bytes are not valid UTF-8"),
         }
     }
 }
@@ -876,96 +880,130 @@ impl<'b> VerifiedItemNode<'b> {
     }
 }
 
-/// Strips `//` line comments, nested `/* ... */` block comments, and redundant ASCII whitespace
-/// into a canonical single-space-separated item-relative byte stream (zero recursion).
+#[inline]
+const fn is_word_like_token(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Ident
+            | TokenKind::InvalidIdent
+            | TokenKind::RawIdent
+            | TokenKind::ForcedKeywordIdent
+            | TokenKind::UnknownPrefix
+            | TokenKind::UnknownPrefixLifetime
+            | TokenKind::RawLifetime
+            | TokenKind::GuardedStrPrefix
+            | TokenKind::Literal { .. }
+            | TokenKind::Lifetime { .. }
+    )
+}
+
+#[inline]
+const fn punct_pair_could_merge(prev: TokenKind, curr: TokenKind) -> bool {
+    matches!(
+        (prev, curr),
+        (TokenKind::Colon, TokenKind::Colon)
+            | (TokenKind::Minus, TokenKind::Gt | TokenKind::Eq)
+            | (TokenKind::Eq, TokenKind::Gt | TokenKind::Eq)
+            | (TokenKind::Bang, TokenKind::Eq)
+            | (TokenKind::Lt, TokenKind::Eq | TokenKind::Lt | TokenKind::Minus)
+            | (TokenKind::Gt, TokenKind::Eq | TokenKind::Gt)
+            | (TokenKind::And, TokenKind::And | TokenKind::Eq)
+            | (TokenKind::Or, TokenKind::Or | TokenKind::Eq)
+            | (
+                TokenKind::Plus | TokenKind::Star | TokenKind::Percent | TokenKind::Caret,
+                TokenKind::Eq
+            )
+            | (TokenKind::Slash, TokenKind::Eq | TokenKind::Slash | TokenKind::Star)
+            | (TokenKind::Star, TokenKind::Slash)
+            | (TokenKind::Dot, TokenKind::Dot | TokenKind::Eq)
+            | (TokenKind::Pound, TokenKind::Bang)
+    )
+}
+
+#[inline]
+const fn token_separator(prev: TokenKind, curr: TokenKind, had_trivia: bool) -> Option<u8> {
+    if matches!(prev, TokenKind::LineComment { doc_style: Some(_) }) {
+        return Some(b'\n');
+    }
+    if matches!(prev, TokenKind::BlockComment { doc_style: Some(_), .. })
+        || matches!(curr, TokenKind::BlockComment { doc_style: Some(_), .. })
+    {
+        return Some(b' ');
+    }
+    if is_word_like_token(prev) && is_word_like_token(curr) {
+        return Some(b' ');
+    }
+    if is_word_like_token(prev) && matches!(curr, TokenKind::Pound) {
+        return Some(b' ');
+    }
+    if matches!(prev, TokenKind::Literal { .. }) && matches!(curr, TokenKind::Dot) && had_trivia {
+        return Some(b' ');
+    }
+    if had_trivia && punct_pair_could_merge(prev, curr) {
+        return Some(b' ');
+    }
+    None
+}
+
+/// Canonicalizes Rust item surface text via [`blaze_lex::tokenize`] into a minimal,
+/// comment-stripped, whitespace-normalized item-relative byte stream (zero recursion, zero
+/// duplicate lexing logic).
 ///
-/// String literals (`"..."`, respecting `\` escapes) are preserved verbatim. Formatting-only,
-/// comment-only, and item-reordering edits produce byte-identical canonical surface slices and
-/// therefore identical [`SurfaceDigest`]s.
+/// - Drops [`TokenKind::Whitespace`], non-doc `//` line comments, and nested non-doc `/* ... */`
+///   block comments.
+/// - Preserves doc comments (`///`, `//!`, `/** ... */`, `/*! ... */`), string literals, raw
+///   strings (`r#"..."#`), byte/C strings, and char literals (`'/'`) verbatim.
+/// - Emits minimal token-merge-preventing spacing (`\n` after line doc comments, `' '` only
+///   where adjacent tokens could otherwise merge, e.g. `pub fn`, `r "x"`, `& &`, `a / *ptr`).
 pub fn canonicalize_surface_text<'id, A: Allocator>(
     raw: &[u8],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, MerkleError> {
+    let text = core::str::from_utf8(raw).map_err(|_| MerkleError::InvalidUtf8)?;
     let mut out = LinearGuard::new(
         alloc_vec(alloc, raw.len())?,
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
     );
-    let mut i = 0usize;
-    let mut pending_space = false;
 
-    while let Some(&b) = raw.get(i) {
-        // Line comment `// ... \n`
-        if b == b'/' && raw.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while let Some(&c) = raw.get(i) {
-                i += 1;
-                if c == b'\n' {
-                    break;
-                }
+    let mut offset = 0usize;
+    let mut prev_kind: Option<TokenKind> = None;
+    let mut had_trivia = false;
+
+    for tok in tokenize(text, FrontmatterAllowed::No, Cpu::SCALAR) {
+        let len = tok.len as usize;
+        let start = offset;
+        let end = offset.saturating_add(len);
+        offset = end;
+
+        match tok.kind {
+            TokenKind::Whitespace
+            | TokenKind::LineComment { doc_style: None }
+            | TokenKind::BlockComment { doc_style: None, .. }
+            | TokenKind::Frontmatter { .. }
+            | TokenKind::Eof => {
+                had_trivia = true;
+                continue;
             }
-            pending_space = true;
-            continue;
-        }
-
-        // Nested block comment `/* ... */` (iterative depth counter, zero recursion)
-        if b == b'/' && raw.get(i + 1) == Some(&b'*') {
-            let mut depth = 1u32;
-            i += 2;
-            while depth > 0 {
-                let Some(&c) = raw.get(i) else {
-                    break;
-                };
-                if c == b'/' && raw.get(i + 1) == Some(&b'*') {
-                    depth = depth.saturating_add(1);
-                    i += 2;
-                } else if c == b'*' && raw.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+            kind => {
+                let mut slice = text.get(start..end).unwrap_or("").as_bytes();
+                if matches!(kind, TokenKind::LineComment { doc_style: Some(_) })
+                    && slice.last() == Some(&b'\r')
+                {
+                    slice = &slice[..slice.len() - 1];
                 }
-            }
-            pending_space = true;
-            continue;
-        }
 
-        // ASCII whitespace collapsed to a single space between tokens
-        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            pending_space = true;
-            i += 1;
-            continue;
-        }
-
-        if pending_space && !out.is_empty() {
-            out.try_push(alloc, b' ')
-                .map_err(|_| MerkleError::AllocFailure)?;
-        }
-        pending_space = false;
-
-        // String literal preserved verbatim (including comments/whitespace inside quotes)
-        if b == b'"' {
-            out.try_push(alloc, b)
-                .map_err(|_| MerkleError::AllocFailure)?;
-            i += 1;
-            let mut escaped = false;
-            while let Some(&c) = raw.get(i) {
-                out.try_push(alloc, c)
-                    .map_err(|_| MerkleError::AllocFailure)?;
-                i += 1;
-                if escaped {
-                    escaped = false;
-                } else if c == b'\\' {
-                    escaped = true;
-                } else if c == b'"' {
-                    break;
+                if let Some(prev) = prev_kind
+                    && let Some(sep) = token_separator(prev, kind, had_trivia)
+                {
+                    out.try_push(alloc, sep)
+                        .map_err(|_| MerkleError::AllocFailure)?;
                 }
-            }
-            continue;
-        }
 
-        out.try_push(alloc, b)
-            .map_err(|_| MerkleError::AllocFailure)?;
-        i += 1;
+                push_bytes(&mut out, slice, alloc)?;
+                prev_kind = Some(kind);
+                had_trivia = false;
+            }
+        }
     }
 
     Ok(LinearGuard::dismiss(out))

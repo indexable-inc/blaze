@@ -1052,6 +1052,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-id",
+ "blaze-lex",
  "blaze-own",
  "blaze-sim",
 ]

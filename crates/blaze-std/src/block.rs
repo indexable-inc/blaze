@@ -35,9 +35,19 @@
 //! the conformance suite (`block/tests.rs`), with blaze-core's own plant of a tear below the
 //! atomic unit.
 
+#[cfg(target_os = "linux")]
+pub mod direct_io;
+pub mod io;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod mapped_file;
 pub mod over_file;
 pub mod over_sim;
 pub mod raw;
+pub mod slab;
+pub mod superblock;
+pub mod wal;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +63,21 @@ use blaze_mem::Frame;
 use crate::{Stopped, cx::Cx, fs::FsError};
 
 pub use crate::fs::Durable;
+#[cfg(target_os = "linux")]
+pub use self::direct_io::DirectIo;
+pub use self::io::{BlockIo, BlockIoExt, DeviceBlockIo, PAGE_BYTES, PageBuf, StoragePlant};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use self::mapped_file::MappedFileIo;
+pub use self::over_sim::SimBlockIo;
+pub use self::slab::{AppendSlab, SlabConfig, SlabOffset};
+pub use self::superblock::{
+    AlternatingSuperblock, SUPERBLOCK_DIGEST_OFFSET, SUPERBLOCK_HEADER_BYTES, SUPERBLOCK_MAX_PAYLOAD,
+    SUPERBLOCK_PAGE_BYTES, SuperblockHeader, SuperblockState,
+};
+pub use self::wal::{
+    CompactedEntry, DEFAULT_WAL_BASE_LBA, DEFAULT_WAL_BLOCKS, RingWal, WAL_MAGIC, WAL_RECORD_HEADER_LEN, WalConfig,
+    WalRecord, WalWatermark,
+};
 pub use self::{over_file::OverFile, over_sim::OverSim, raw::RawDevice};
 
 /// A block's size in bytes: a power of two from 512 to 65,536.
@@ -322,6 +347,21 @@ impl<'a> AlignedMut<'a> {
         Aligned { bytes: self.bytes, size: self.size }
     }
 
+    /// Reborrow the mutable aligned buffer for a shorter lifetime.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    pub fn as_aligned_mut_reborrow(&mut self) -> AlignedMut<'_> {
+        AlignedMut { bytes: self.bytes, size: self.size }
+    }
+
+    /// Consume the wrapper and return the backing `'a` mutable byte slice.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    pub fn into_bytes(self) -> &'a mut [u8] {
+        self.bytes
+    }
+
     /// The block it is whole multiples of.
     #[blaze::pure]
     #[blaze::nopanic]
@@ -468,6 +508,18 @@ pub enum BlockKind {
     Unbuilt { needs: &'static str },
     /// The context stopped the wait.
     Stopped(Stopped),
+    /// Both alternating superblock slots are corrupt or unusable; never silently starts empty.
+    NoHead,
+    /// On-disk record or metadata failed framing, alignment, or checksum validation.
+    Corrupt { what: &'static str },
+    /// The ring WAL has no room for the appended record until compacted.
+    WalFull,
+    /// Invalid configuration, alignment, or argument passed to a block storage primitive.
+    InvalidArg { what: &'static str },
+    /// Simulated power loss interrupted the block operation.
+    PowerLoss,
+    /// An OS system call through `blaze-sys` failed with raw errno `code`.
+    Errno { call: &'static str, code: u16 },
 }
 
 /// A block operation that failed: the device, the range, the operation and why.
@@ -514,6 +566,12 @@ impl fmt::Display for BlockError {
             BlockKind::Facts(error) => write!(f, ": {error}"),
             BlockKind::Unbuilt { needs } => write!(f, ": needs {needs}, which is not built (D182)"),
             BlockKind::Stopped(stopped) => write!(f, ": {stopped}"),
+            BlockKind::NoHead => write!(f, ": neither alternating superblock slot holds a valid head"),
+            BlockKind::Corrupt { what } => write!(f, ": corrupt storage data ({what})"),
+            BlockKind::WalFull => write!(f, ": ring WAL is full and requires compaction"),
+            BlockKind::InvalidArg { what } => write!(f, ": invalid block storage argument ({what})"),
+            BlockKind::PowerLoss => write!(f, ": simulated power loss"),
+            BlockKind::Errno { call, code } => write!(f, ": {call} failed with errno {code}"),
         }
     }
 }

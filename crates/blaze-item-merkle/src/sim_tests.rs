@@ -1513,3 +1513,97 @@ fn sim_multi_branch_edit_and_switch_oracle() {
 fn sim_planted_controls_catch_omitted_surface_digest_and_over_invalidation() {
     controls(Config::cases(400), |tape, plant: MerklePlant| run_branch_oracle(tape, plant));
 }
+
+#[test]
+fn lexer_canonicalize_preserves_doc_comments_raw_strings_char_lits_and_token_spacing() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+
+        // 1. Doc comments (`///` and `/** ... */`) MUST be preserved; non-doc comments dropped.
+        let doc_a = canonicalize_surface_text(
+            b"/// Computes sum.\r\n// non-doc comment\npub   fn   add(a: u32, b: u32) -> u32",
+            &alloc,
+        )
+        .expect("doc_a");
+        let doc_a = LinearGuard::new(doc_a, |v| v.drop_with(&alloc));
+
+        let doc_b = canonicalize_surface_text(
+            b"/// Computes sum.\npub fn add(a:u32,b:u32)->u32 /* non-doc */",
+            &alloc,
+        )
+        .expect("doc_b");
+        let doc_b = LinearGuard::new(doc_b, |v| v.drop_with(&alloc));
+        assert_eq!(doc_a.as_slice(), doc_b.as_slice());
+        assert_eq!(doc_a.as_slice(), b"/// Computes sum.\npub fn add(a:u32,b:u32)->u32");
+
+        let doc_changed = canonicalize_surface_text(
+            b"/// Computes product.\npub fn add(a: u32, b: u32) -> u32",
+            &alloc,
+        )
+        .expect("doc_changed");
+        let doc_changed = LinearGuard::new(doc_changed, |v| v.drop_with(&alloc));
+        assert_ne!(doc_a.as_slice(), doc_changed.as_slice());
+
+        let block_doc = canonicalize_surface_text(
+            b"/** Outer doc */  /* non-doc /* nested */ comment */  pub struct S;",
+            &alloc,
+        )
+        .expect("block_doc");
+        let block_doc = LinearGuard::new(block_doc, |v| v.drop_with(&alloc));
+        assert_eq!(block_doc.as_slice(), b"/** Outer doc */ pub struct S;");
+
+        // 2. Raw strings `r#"// not a comment"#` preserved verbatim!
+        let raw_str = canonicalize_surface_text(
+            br##"pub const S: &str = r#"// not a comment /* nope */"#; // drop me"##,
+            &alloc,
+        )
+        .expect("raw_str");
+        let raw_str = LinearGuard::new(raw_str, |v| v.drop_with(&alloc));
+        assert_eq!(
+            raw_str.as_slice(),
+            br##"pub const S:&str=r#"// not a comment /* nope */"#;"##
+        );
+
+        // 3. Char literal `'/'` and division-by-deref `a / *ptr` never turn into comments!
+        let char_lit = canonicalize_surface_text(
+            b"pub const SLASH: char = '/'; // comment\n",
+            &alloc,
+        )
+        .expect("char_lit");
+        let char_lit = LinearGuard::new(char_lit, |v| v.drop_with(&alloc));
+        assert_eq!(char_lit.as_slice(), b"pub const SLASH:char='/';");
+
+        let div_deref = canonicalize_surface_text(b"fn f(a: i32, p: &i32) -> i32 { a / *p }", &alloc)
+            .expect("div_deref");
+        let div_deref = LinearGuard::new(div_deref, |v| v.drop_with(&alloc));
+        assert!(
+            !div_deref.as_slice().windows(2).any(|w| w == b"/*"),
+            "division by deref must never merge into `/*`: {:?}",
+            core::str::from_utf8(div_deref.as_slice())
+        );
+
+        // 4. Nested block comments `/* outer /* inner */ tail */` dropped cleanly.
+        let nested = canonicalize_surface_text(
+            b"pub /* outer /* inner */ tail */ fn ok() {}",
+            &alloc,
+        )
+        .expect("nested");
+        let nested = LinearGuard::new(nested, |v| v.drop_with(&alloc));
+        assert_eq!(nested.as_slice(), b"pub fn ok(){}");
+
+        // 5. Token-merge spacing keeps `& &x` distinct from `&&x`.
+        let split_amp = canonicalize_surface_text(b"fn f(x: & &u8)", &alloc).expect("split_amp");
+        let split_amp = LinearGuard::new(split_amp, |v| v.drop_with(&alloc));
+        let joint_amp = canonicalize_surface_text(b"fn f(x: &&u8)", &alloc).expect("joint_amp");
+        let joint_amp = LinearGuard::new(joint_amp, |v| v.drop_with(&alloc));
+        assert_ne!(split_amp.as_slice(), joint_amp.as_slice());
+
+        // 6. Invalid UTF-8 is refused loudly.
+        assert_eq!(
+            canonicalize_surface_text(&[0xFF, 0xFE], &alloc).err(),
+            Some(MerkleError::InvalidUtf8)
+        );
+    });
+    counting.assert_empty();
+}
