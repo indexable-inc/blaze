@@ -257,6 +257,9 @@ trait Tree {
     /// The directories directly under `dir` that hold a Cargo.toml, as paths from the root,
     /// sorted.
     fn manifest_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError>;
+    /// The immediate child directory names directly under `dir` (`""` for the checkout root),
+    /// sorted. Missing `dir` returns an empty list.
+    fn child_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError>;
 }
 
 /// The checkout on disk.
@@ -277,12 +280,32 @@ impl Tree for Disk {
 
     fn manifest_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
         let unreadable = |e: std::io::Error| DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() };
+        let path = if dir.is_empty() { self.root.clone() } else { self.root.join(dir) };
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(self.root.join(dir)).map_err(unreadable)? {
+        for entry in std::fs::read_dir(&path).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
             if is_dir && entry.path().join("Cargo.toml").is_file() {
-                out.push(format!("{dir}/{}", entry.file_name().to_string_lossy()));
+                let name = entry.file_name().to_string_lossy().into_owned();
+                out.push(if dir.is_empty() { name } else { format!("{dir}/{name}") });
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn child_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
+        let path = if dir.is_empty() { self.root.clone() } else { self.root.join(dir) };
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() }),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() })?;
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
         out.sort();
@@ -322,6 +345,10 @@ impl Tree for AtBase {
     fn manifest_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
         Ok(dirs_with_manifest(self.files.iter(), dir))
     }
+
+    fn child_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
+        Ok(child_dirs_from_files(self.files.iter(), dir))
+    }
 }
 
 /// A selftest's files, by path.
@@ -337,20 +364,93 @@ impl Tree for Fixture {
     fn manifest_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
         Ok(dirs_with_manifest(self.files.keys(), dir))
     }
+
+    fn child_dirs(&self, dir: &str) -> Result<Vec<String>, DepsError> {
+        Ok(child_dirs_from_files(self.files.keys(), dir))
+    }
 }
 
 /// Of the file paths `files`, the directories directly under `dir` with a Cargo.toml, sorted.
 fn dirs_with_manifest<'f>(files: impl Iterator<Item = &'f String>, dir: &str) -> Vec<String> {
-    let prefix = format!("{dir}/");
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
     let mut out: Vec<String> = files
         .filter_map(|path| {
-            let name = path.strip_prefix(prefix.as_str())?.strip_suffix("/Cargo.toml")?;
-            (!name.is_empty() && !name.contains('/')).then(|| format!("{dir}/{name}"))
+            let rest = if prefix.is_empty() { path.as_str() } else { path.strip_prefix(prefix.as_str())? };
+            let name = rest.strip_suffix("/Cargo.toml")?;
+            (!name.is_empty() && !name.contains('/')).then(|| if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") })
         })
         .collect();
     out.sort();
     out.dedup();
     out
+}
+
+/// Of the file paths `files`, the immediate child directory names directly under `dir`, sorted.
+fn child_dirs_from_files<'f>(files: impl Iterator<Item = &'f String>, dir: &str) -> Vec<String> {
+    let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+    let mut out: Vec<String> = files
+        .filter_map(|path| {
+            let rest = if prefix.is_empty() { path.as_str() } else { path.strip_prefix(prefix.as_str())? };
+            let (first, _) = rest.split_once('/')?;
+            (!first.is_empty()).then(|| first.to_owned())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Expands a `[workspace] members` pattern (literal or multi-segment `*` glob where each wildcard
+/// segment is `*`, rejecting partial-segment globs like `a*` and `**`) relative to `ws_dir` (`""`
+/// or `"apps"`), returning normalized member directories from the checkout root. Literal patterns
+/// return their normalized path directly; globbed patterns return only matching directories that
+/// hold a `Cargo.toml`.
+pub(crate) fn expand_member_pattern(
+    tree: &dyn Tree,
+    ws_dir: &str,
+    pattern: &str,
+    at: &Place,
+) -> Result<Vec<String>, DepsError> {
+    let trimmed = pattern.trim_end_matches('/');
+    let Some(norm) = join(ws_dir, trimmed) else {
+        return Err(DepsError::Outside { at: at.clone(), path: pattern.to_owned() });
+    };
+    let has_magic = |s: &str| s.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
+    if !has_magic(&norm) {
+        return Ok(vec![norm]);
+    }
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|s| has_magic(s) && *s != "*") {
+        return Err(DepsError::Glob { at: at.clone(), pattern: pattern.to_owned() });
+    }
+    let mut current: Vec<String> = vec![String::new()];
+    for &seg in &segments {
+        let mut next = Vec::new();
+        for base in &current {
+            if seg != "*" {
+                let cand = if base.is_empty() { seg.to_owned() } else { format!("{base}/{seg}") };
+                next.push(cand);
+            } else {
+                for name in tree.child_dirs(base)? {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let cand = if base.is_empty() { name } else { format!("{base}/{name}") };
+                    next.push(cand);
+                }
+            }
+        }
+        current = next;
+    }
+    let mut out = Vec::new();
+    for dir in current {
+        if tree.read(&manifest_path(&dir))?.is_some() {
+            out.push(dir);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// `rel` from the directory `dir` (both from the root; `""` is the root), lexically; `None` when
@@ -567,14 +667,13 @@ fn workspace(tree: &dyn Tree) -> Result<BTreeMap<String, Manifest>, DepsError> {
 }
 
 /// The members' directories, from the root (`""` for a root package): `[workspace] members`, each
-/// a path or `<dir>/*` (every directory of `<dir>` with a Cargo.toml), less `exclude`.
+/// a path or multi-segment `*` glob (every matching directory with a Cargo.toml), less `exclude`.
 fn members_of(tree: &dyn Tree, root: toml::Node<'_, '_>, ws: toml::Node<'_, '_>) -> Result<BTreeSet<String>, DepsError> {
     let excluded: BTreeSet<String> = get_strs(ws, "exclude", ROOT)?
         .map_or_else(Vec::new, |(_, them)| them)
         .iter()
         .map(|it| it.trim_end_matches('/').to_owned())
         .collect();
-    let globbed = |text: &str| text.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
     let mut members: BTreeSet<String> = BTreeSet::new();
     if root.get("package").is_some() {
         members.insert(String::new());
@@ -582,14 +681,9 @@ fn members_of(tree: &dyn Tree, root: toml::Node<'_, '_>, ws: toml::Node<'_, '_>)
     if let Some((line, patterns)) = get_strs(ws, "members", ROOT)? {
         let at = Place { file: ROOT.to_owned(), line };
         for pattern in patterns {
-            let pattern = pattern.trim_end_matches('/');
-            match pattern.strip_suffix("/*") {
-                Some(dir) if !globbed(dir) => {
-                    members.extend(tree.manifest_dirs(dir)?.into_iter().filter(|it| !excluded.contains(it)));
-                }
-                _ if globbed(pattern) => return Err(DepsError::Glob { at, pattern: pattern.to_owned() }),
-                _ => {
-                    let Some(dir) = join("", pattern) else { return Err(DepsError::Outside { at, path: pattern.to_owned() }) };
+            let is_glob = pattern.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
+            for dir in expand_member_pattern(tree, "", &pattern, &at)? {
+                if !is_glob || !excluded.iter().any(|ex| blaze_script::ratchet::glob_matches(ex, &dir)) {
                     members.insert(dir);
                 }
             }

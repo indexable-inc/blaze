@@ -242,11 +242,33 @@ fn toml_of(path: &Path) -> toml::Table {
     toml::parse(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("{} is not TOML: {}", path.display(), e.display(&text))))
 }
 
-/// Each crate of `crates/`, by package name, with its root source file.
+/// Each crate of `crates/` (flat or nested grouping directories), by package name, with its root
+/// source file. Stops descending once a directory holds a `Cargo.toml` and skips `target`,
+/// `vendor`, `tests`, `benches`, and `examples`.
 fn crate_roots(root: &Path) -> BTreeMap<String, PathBuf> {
-    let mut manifests: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
-        .map(|dir| dir.filter_map(Result::ok).map(|it| it.path().join("Cargo.toml")).filter(|it| it.is_file()).collect())
-        .unwrap_or_default();
+    const SKIP: [&str; 5] = ["target", "vendor", "tests", "benches", "examples"];
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![root.join("crates")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') || SKIP.contains(&name_s.as_ref()) {
+                continue;
+            }
+            let path = entry.path();
+            let manifest = path.join("Cargo.toml");
+            if manifest.is_file() {
+                manifests.push(manifest);
+            } else {
+                stack.push(path);
+            }
+        }
+    }
     manifests.sort();
     let mut roots = BTreeMap::new();
     for manifest in manifests {

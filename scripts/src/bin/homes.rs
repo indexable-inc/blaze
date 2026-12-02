@@ -261,25 +261,10 @@ impl Graph {
 /// One workspace root's members, as directories normalized from the repo root.
 fn member_dirs_of(root: &Path, ws_dir: &str, ws_text: &str) -> Result<BTreeSet<String>, ReadError> {
     let members = Members::of_in(ws_dir, ws_text);
-    let mut out = BTreeSet::new();
-    for glob in &members.globs {
-        let glob = glob.trim_end_matches('/');
-        let Some(parent) = glob.strip_suffix("/*") else {
-            if members.holds(glob) {
-                out.insert(glob.to_owned());
-            }
-            continue;
-        };
-        let unreadable = |e: std::io::Error| ReadError::Unreadable { path: parent.to_owned(), why: e.to_string() };
-        for entry in std::fs::read_dir(root.join(parent)).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let dir = format!("{parent}/{}", entry.file_name().to_string_lossy());
-            if entry.file_type().is_ok_and(|it| it.is_dir()) && entry.path().join("Cargo.toml").is_file() && members.holds(&dir) {
-                out.insert(dir);
-            }
-        }
-    }
-    Ok(out)
+    members.expand_dirs(root).map_err(|e| ReadError::Unreadable {
+        path: if ws_dir.is_empty() { "Cargo.toml".to_owned() } else { format!("{ws_dir}/Cargo.toml") },
+        why: e.to_string(),
+    })
 }
 
 /// The directory the dependency `value` (of the manifest `file` in `dir`) names by `path`, or
@@ -1690,6 +1675,29 @@ fn selftest() {
                     ctor: "Maker::of_start",
                 },
         &format!("tree walk catches rogue Maker constructors: {walked_makers:?}"),
+    );
+
+    // Multi-segment `*` glob expansion (`crates/blaze/*/*`, `crates/std/*`, `../crates/apps/*/*`).
+    let nested_tmp = TempDir::new("homes-nested-selftest-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    for (rel, body) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/blaze/*/*\", \"crates/std/*\"]\n[workspace.dependencies]\nblaze-scope = { path = \"crates/blaze/front/blaze-scope\" }\nblaze-std = { path = \"crates/std/blaze-std\" }\n"),
+        ("apps/Cargo.toml", "[workspace]\nmembers = [\"../crates/apps/*/*\"]\n[workspace.dependencies]\nblaze-std = { path = \"../crates/std/blaze-std\" }\nharness = { path = \"../crates/apps/harness/harness\" }\n"),
+        ("crates/blaze/front/blaze-scope/Cargo.toml", "[package]\nname = \"blaze-scope\"\n[dependencies]\nblaze-std.workspace = true\n"),
+        ("crates/std/blaze-std/Cargo.toml", "[package]\nname = \"blaze-std\"\n"),
+        ("crates/apps/harness/harness/Cargo.toml", "[package]\nname = \"harness\"\n[dependencies]\nblaze-std.workspace = true\n"),
+        ("crates/apps/harness/harness/src/main.rs", "fn main() {}\n"),
+    ] {
+        let full = nested_tmp.path().join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, body).unwrap();
+    }
+    let nested_graph = graph(nested_tmp.path()).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("nested fixture reads: {e}")));
+    let nested_orphans: Vec<String> = nested_graph.orphans().into_keys().collect();
+    expect(
+        nested_orphans == ["crates/blaze/front/blaze-scope"]
+            && nested_graph.used("crates/std/blaze-std").is_some()
+            && nested_graph.used("crates/apps/harness/harness") == Some(Used::Binary),
+        &format!("nested 3- and 4-level workspace members resolve cleanly: {nested_orphans:?}"),
     );
 
     println!("{SCRIPT} selftest: ok");

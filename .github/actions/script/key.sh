@@ -74,7 +74,26 @@ fi
 path_pkg_names=$(printf '%s\n' "$walk" | sed -n 's/^__PATH__ //p' | sort -u)
 closure=$(printf '%s\n' "$walk" | awk 'seen { print } /^__CLOSURE__$/ { seen = 1 }')
 
-# Map every package name in `scripts/`, `crates/*/`, and `vendor/*/` to its directory.
+# Map every package name in `scripts/`, `crates/**/` (flat or nested up to
+# `crates/<cat>/<group>/<name>`), `apps/**/`, and `vendor/*/` to its directory.
+pkg_manifests=()
+while IFS= read -r m; do
+  [ -n "$m" ] && pkg_manifests+=("$m")
+done < <(
+  {
+    printf '%s\n' scripts/Cargo.toml
+    find crates -maxdepth 4 -name Cargo.toml \
+      ! -path '*/target/*' ! -path '*/tests/*' ! -path '*/benches/*' ! -path '*/examples/*' ! -path '*/vendor/*' \
+      -type f 2>/dev/null || true
+    if [ -d apps ]; then
+      find apps -maxdepth 3 -name Cargo.toml ! -path '*/target/*' -type f 2>/dev/null || true
+    fi
+    if [ -d vendor ]; then
+      find vendor -maxdepth 2 -name Cargo.toml -type f 2>/dev/null || true
+    fi
+  } | sort -u
+)
+
 pkg_map=$(awk '
   FNR == 1 { in_pkg = 0 }
   /^\[/ { in_pkg = ($0 == "[package]") }
@@ -86,14 +105,14 @@ pkg_map=$(awk '
     sub(/\/Cargo\.toml$/, "", dir)
     print v "\t" dir
     nextfile
-  }' scripts/Cargo.toml crates/*/Cargo.toml vendor/*/Cargo.toml)
+  }' "${pkg_manifests[@]}")
 
 source_dirs=()
 manifest_files=()
 while IFS= read -r pkg; do
   [ -n "$pkg" ] || continue
   dir=$(printf '%s\n' "$pkg_map" | awk -F'\t' -v p="$pkg" '$1 == p { print $2; exit }')
-  [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$pkg' in scripts's Cargo.lock closure has no Cargo.toml under scripts/, crates/*/, or vendor/*/"
+  [ -n "$dir" ] && [ -d "$dir" ] || die "unchecksummed package '$pkg' in scripts's Cargo.lock closure has no Cargo.toml under scripts/, crates/**/, apps/**/, or vendor/*/"
   source_dirs+=("$dir")
   manifest_files+=("$dir/Cargo.toml")
 done <<< "$path_pkg_names"

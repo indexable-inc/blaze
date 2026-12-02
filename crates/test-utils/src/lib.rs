@@ -82,11 +82,27 @@ fn try_extract_range(text: &str) -> Option<(TextRange, String)> {
     Some((TextRange::new(start, end), text))
 }
 
+/// Finds the repository root by walking upward from `start` until a directory containing both
+/// a root `Cargo.toml` and `crates/` is found. Works at any crate nesting depth.
+pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Returns the repository root directory by walking upward from `CARGO_MANIFEST_DIR` to the
+/// workspace root marker (`Cargo.toml` + `crates/`).
+pub fn repo_root() -> PathBuf {
+    let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    repo_root_from(start).unwrap_or_else(|| start.parent().unwrap().parent().unwrap().to_owned())
+}
+
 /// Returns the path to the root directory of the workspace.
 pub fn project_root() -> Utf8PathBuf {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    Utf8PathBuf::from_path_buf(PathBuf::from(dir).parent().unwrap().parent().unwrap().to_owned())
-        .unwrap()
+    Utf8PathBuf::from_path_buf(repo_root()).unwrap()
 }
 
 pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
@@ -142,4 +158,27 @@ pub fn bench(label: &'static str) -> impl Drop {
     }
 
     Bencher { start: Instant::now(), label }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_root_and_project_root_resolve_workspace_root() {
+        let root = repo_root();
+        assert!(root.join("Cargo.toml").is_file());
+        assert!(root.join("crates").is_dir());
+        assert_eq!(project_root().as_std_path(), root.as_path());
+        // Simulates 2-, 3-, and 4-level crate paths under `crates/`.
+        for sub in [
+            "crates/flat-crate",
+            "crates/std/blaze-std",
+            "crates/blaze/front/blaze-scope",
+            "crates/apps/harness/harness",
+        ] {
+            let synthetic = root.join(sub);
+            assert_eq!(repo_root_from(&synthetic).as_deref(), Some(root.as_path()));
+        }
+    }
 }

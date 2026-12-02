@@ -484,7 +484,20 @@ fn main_with(it: &Args) {
         .map(|doc| if doc.source == "ambient" { refine(doc, &map, |file| read_text(&root.join(file))) } else { doc })
         .collect();
     if let Some(krate) = &it.krate {
-        if !docs.iter().any(|d| d.sites.iter().any(|s| &s.krate == krate)) && !root.join("crates").join(krate).is_dir() {
+        let known_in_findings = docs.iter().any(|d| d.sites.iter().any(|s| &s.krate == krate));
+        let known_on_disk = root.join("crates").join(krate).is_dir()
+            || blaze_script::ratchet::Workspaces::load(SCRIPT, &root)
+                .expand_dirs(&root)
+                .unwrap_or_default()
+                .iter()
+                .any(|dir| {
+                    dir.rsplit('/').next() == Some(krate.as_str())
+                        || read_text(&root.join(dir).join("Cargo.toml"))
+                            .and_then(|t| blaze_script::ratchet::package_name_of_manifest(&t))
+                            .as_deref()
+                            == Some(krate.as_str())
+                });
+        if !known_in_findings && !known_on_disk {
             fail(SCRIPT, &format!("`{krate}` is no crate under crates/"));
         }
     }

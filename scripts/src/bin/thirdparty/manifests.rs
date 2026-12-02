@@ -6,7 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use core::fmt;
 
-use super::{DEP_TABLES, DepsError, Fixture, Place, ROOT, Tree, expect, get_bool, get_str, get_strs, get_table, join, line_of, manifest_path, read_toml, toml};
+use super::{
+    DEP_TABLES, DepsError, Fixture, Place, ROOT, Tree, expand_member_pattern, expect, get_bool, get_str, get_strs, get_table, join, line_of,
+    manifest_path, read_toml, toml,
+};
 
 /// Workspace 2 (apps / everything else) directory and manifest path, from the checkout root.
 const APPS_DIR: &str = "apps";
@@ -249,8 +252,8 @@ fn rel_from_ws(ws_dir: &str, dir: &str) -> String {
 }
 
 /// The members' directories of the workspace at `ws_dir`/`ws_file`, normalized from the checkout
-/// root (`""` for a root package): `[workspace] members`, each a path, `*`, or `<dir>/*` (every
-/// directory of `<dir>` with a Cargo.toml), less `exclude`.
+/// root (`""` for a root package): `[workspace] members`, each a path or multi-segment `*` glob
+/// (every matching directory with a Cargo.toml), less `exclude`.
 fn ws_members_of(
     tree: &dyn Tree,
     ws_dir: &str,
@@ -269,7 +272,6 @@ fn ws_members_of(
             excluded.insert(dir);
         }
     }
-    let globbed = |text: &str| text.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
     let mut members: BTreeSet<String> = BTreeSet::new();
     if root.get("package").is_some() {
         members.insert(ws_dir.to_owned());
@@ -277,28 +279,45 @@ fn ws_members_of(
     if let Some((line, patterns)) = get_strs(ws, "members", ws_file)? {
         let at = Place { file: ws_file.to_owned(), line };
         for pattern in patterns {
-            let pattern = pattern.trim_end_matches('/');
-            match pattern.strip_suffix("/*") {
-                Some(rel_dir) if !globbed(rel_dir) => {
-                    let Some(dir) = join(ws_dir, rel_dir) else {
-                        return Err(DepsError::Outside { at, path: pattern.to_owned() });
-                    };
-                    members.extend(tree.manifest_dirs(&dir)?.into_iter().filter(|it| !excluded.contains(it)));
-                }
-                _ if pattern == "*" => {
-                    members.extend(tree.manifest_dirs(ws_dir)?.into_iter().filter(|it| !excluded.contains(it)));
-                }
-                _ if globbed(pattern) => return Err(DepsError::Glob { at, pattern: pattern.to_owned() }),
-                _ => {
-                    let Some(dir) = join(ws_dir, pattern) else {
-                        return Err(DepsError::Outside { at, path: pattern.to_owned() });
-                    };
+            let is_glob = pattern.contains(|c: char| matches!(c, '*' | '?' | '[' | ']'));
+            for dir in expand_member_pattern(tree, ws_dir, &pattern, &at)? {
+                if !is_glob || !excluded.iter().any(|ex| blaze_script::ratchet::glob_matches(ex, &dir)) {
                     members.insert(dir);
                 }
             }
         }
     }
     Ok(members)
+}
+
+/// Discovers crate directories under `top` (flat or nested grouping directories such as
+/// `crates/{blaze,std,apps,poc}/<group>/<name>`). Stops descending once a directory holds a
+/// `Cargo.toml` (so embedded test/rung fixtures inside a crate are not treated as workspace
+/// members) and skips `vendor`, `target`, `tests`, `benches`, and `examples`.
+fn discover_crate_dirs(tree: &dyn Tree, top: &str) -> Result<Vec<String>, DepsError> {
+    const SKIP: [&str; 5] = ["vendor", "target", "tests", "benches", "examples"];
+    const MAX_DEPTH: usize = 6;
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, usize)> = vec![(top.to_owned(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        for name in tree.child_dirs(&dir)? {
+            if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            let child = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+            if tree.read(&manifest_path(&child))?.is_some() {
+                out.push(child);
+            } else {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 struct WorkspaceShape {
@@ -448,7 +467,11 @@ pub(super) fn shape(tree: &dyn Tree) -> Result<Shape, DepsError> {
     // `apps/Cargo.toml` itself is W2's workspace root (never checked as `NotAMember`); child
     // crates under `apps/*` are checked when W2 exists.
     let mut dirs: Vec<String> = Vec::new();
+    dirs.extend(discover_crate_dirs(tree, "crates")?);
     for parent in MEMBER_PARENTS {
+        if parent == "crates" || parent.starts_with("crates/") {
+            continue;
+        }
         dirs.extend(tree.manifest_dirs(parent)?);
     }
     if w2.is_some() {
@@ -459,6 +482,8 @@ pub(super) fn shape(tree: &dyn Tree) -> Result<Shape, DepsError> {
             dirs.push(dir.to_owned());
         }
     }
+    dirs.sort();
+    dirs.dedup();
     let dual = w2.is_some();
     for dir in &dirs {
         let in_w1 = w1.members.contains(dir);
@@ -624,5 +649,30 @@ pub(super) fn selftest() {
     expect(
         overlap.problems.iter().any(|it| matches!(it, ManifestProblem::InBothWorkspaces { dir } if dir == "crates/a")),
         "crate in both W1 and W2 is refused",
+    );
+
+    // Multi-segment `*` globs (`crates/blaze/*/*`, `crates/std/*`, `../crates/apps/*/*`) and
+    // nested crate discovery work across 3- and 4-level directories.
+    let nested_w1 = "[workspace]\nmembers = [\"crates/blaze/*/*\", \"crates/std/*\", \"scripts\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\nblaze-scope = { path = \"crates/blaze/front/blaze-scope\" }\nblaze-std = { path = \"crates/std/blaze-std\" }\nscripts = { path = \"scripts\" }\n";
+    let nested_w2 = "[workspace]\nmembers = [\"../crates/apps/*/*\", \"../crates/poc/*\"]\nexclude = [\"../crates/apps/harness/vendor\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\nblaze-cad = { path = \"../crates/poc/blaze-cad\" }\nblaze-std = { path = \"../crates/std/blaze-std\" }\nharness = { path = \"../crates/apps/harness/harness\" }\n";
+    let nested_files: Vec<(&str, &str)> = vec![
+        ("Cargo.toml", nested_w1),
+        ("apps/Cargo.toml", nested_w2),
+        ("crates/blaze/front/blaze-scope/Cargo.toml", "[package]\nname = \"blaze-scope\"\nedition.workspace = true\n[lints]\nworkspace = true\n[dependencies]\nblaze-std.workspace = true\n"),
+        ("crates/std/blaze-std/Cargo.toml", "[package]\nname = \"blaze-std\"\nedition.workspace = true\n[lints]\nworkspace = true\n"),
+        ("crates/apps/harness/harness/Cargo.toml", "[package]\nname = \"harness\"\nedition.workspace = true\n[lints]\nworkspace = true\n[dependencies]\nblaze-std.workspace = true\n"),
+        ("crates/apps/harness/vendor/ext/Cargo.toml", "[package]\nname = \"ext\"\n"),
+        ("crates/poc/blaze-cad/Cargo.toml", "[package]\nname = \"blaze-cad\"\nedition.workspace = true\n[lints]\nworkspace = true\n"),
+        ("scripts/Cargo.toml", scripts),
+    ];
+    let nested_ok = read(&nested_files);
+    expect(
+        nested_ok.problems.is_empty()
+            && nested_ok.per_crate.contains_key("blaze-scope")
+            && nested_ok.per_crate.contains_key("blaze-std")
+            && nested_ok.per_crate.contains_key("harness")
+            && nested_ok.per_crate.contains_key("blaze-cad")
+            && !nested_ok.per_crate.contains_key("ext"),
+        &format!("nested hierarchical layout with multi-segment globs passes: {:?}", nested_ok.problems),
     );
 }
