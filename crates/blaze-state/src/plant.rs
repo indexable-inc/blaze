@@ -39,3 +39,31 @@ pub enum StatePlant {
 }
 
 impl Plants for StatePlant {}
+
+/// Deliberate bugs planted into the comptime raw-layout migration engine (`layout.rs`) and
+/// atomic slot-patch session (`patch.rs`) to prove 256-seed DST oracle sensitivity (rule 43).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotPatchPlant {
+    /// Code as shipped (clean control run).
+    None,
+    /// `HotPatchSession` skips `FnSigHash` ABI verification and swaps an incompatible signature.
+    SkipFnSigCheck,
+    /// `migrate_raw_layout` skips calling `drop_removed` for removed `NEEDS_DROP` fields.
+    SkipDropRemoved,
+    /// `migrate_raw_layout` drops removed fields BEFORE init/convert hooks complete, breaking
+    /// atomic rollback when an init hook fails.
+    DropRemovedBeforeInit,
+    /// `diff_raw_layout` permits relocating an `IMMOVABLE` struct or field.
+    AllowImmovableMigration,
+    /// `diff_raw_layout` silently zero-inits an added non-zeroable field that lacks `HAS_DEFAULT`.
+    ZeroInitNonZeroable,
+    /// `HotPatchSession` emits `RetireCodePage` for a code page with `active_callers > 0`.
+    RetireActiveCodePage,
+    /// `HotPatchSession` swaps an edited callee without requiring its inlining caller to be updated.
+    SkipInlinedCallerCheck,
+    /// `HotPatchSession::plan_reload` mutates live slot table entries even when a subsequent
+    /// state migration validation fails.
+    MutateSlotsOnFailedReload,
+}
+
+impl Plants for HotPatchPlant {}

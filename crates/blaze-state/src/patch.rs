@@ -1,0 +1,1026 @@
+//! `#![blaze::sans_io]` atomic slot-patch, ABI signature verification (`FnSigHash`), inlined
+//! callee invalidation, and code-page generation epoch quiescence state machine.
+//!
+//! [`HotPatchSession`] (aliased [`SlotGuard`]) validates every changed function's [`FnSigHash`],
+//! every transitive inlining caller, and every `#[hot_state]` layout diff **before** committing
+//! any patch in the batch (all-or-nothing transactional reload). Retired JIT code pages are ONLY
+//! freed after both zero live slots reference them and `active_callers == 0` for their epoch.
+
+#![blaze::sans_io]
+
+use core::alloc::Allocator;
+use core::fmt;
+
+use blaze_format_core::{Part, schema_of};
+use blaze_ids::{ContentId, Hasher};
+use blaze_own::planted::{NoPlant, Planted};
+use blaze_own::{String as OwnString, TextHead, Vec as OwnVec};
+
+use crate::layout::{
+    ConverterRegistry, HotReloadRefused, RawMigrationPlan, RawStructLayout, TypeLayoutId,
+    diff_raw_layout_planted,
+};
+use crate::plant::HotPatchPlant;
+
+/// BLAKE3 domain for content-addressing [`FnSigHash`] ABI signatures.
+pub const FN_SIG_DOMAIN: &str = "blaze hot fn sig 1";
+
+/// Deterministic, content-addressed 128-bit ABI function signature hash (item-relative, zero host
+/// paths or addresses — rule 21 `keys-cover-every-input`).
+///
+/// Covers calling convention/ABI, parameter [`TypeLayoutId`]s in order, return [`TypeLayoutId`],
+/// and variadic/safety markers so any ABI break is refused loudly instead of segfaulting.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct FnSigHash(pub u128);
+
+impl FnSigHash {
+    /// Construct from a raw 128-bit hash value.
+    #[inline]
+    pub const fn from_raw(raw: u128) -> Self {
+        Self(raw)
+    }
+
+    /// Derive a deterministic [`FnSigHash`] at compile time from canonical [`Part`]s.
+    #[inline]
+    pub const fn const_from_parts(parts: &[Part<'_>]) -> Self {
+        let b = schema_of(parts).0.0;
+        Self(u128::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+            b[13], b[14], b[15],
+        ]))
+    }
+
+    /// Derive a deterministic [`FnSigHash`] from ABI name, parameter [`TypeLayoutId`]s, return
+    /// [`TypeLayoutId`], and variadic flag.
+    pub fn from_types(
+        abi: &str,
+        params: &[TypeLayoutId],
+        ret: TypeLayoutId,
+        is_variadic: bool,
+    ) -> Self {
+        let mut h = Hasher::new(FN_SIG_DOMAIN);
+        h.part(b"fn_sig")
+            .part(abi.as_bytes())
+            .part(&usize_to_u64(params.len()).to_le_bytes());
+        for p in params {
+            h.part(&p.0.to_le_bytes());
+        }
+        h.part(&ret.0.to_le_bytes()).part(&[u8::from(is_variadic)]);
+        let b = h.finish().0;
+        Self(u128::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+            b[13], b[14], b[15],
+        ]))
+    }
+}
+
+impl fmt::Display for FnSigHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sig:{:032x}", self.0)
+    }
+}
+
+/// Dense function-slot identifier (1-to-1 with `blaze_launch::Slot(u32)`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SlotId(pub u32);
+
+/// Monotonic JIT code-page allocation identifier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PageId(pub u64);
+
+/// Dense live `#[hot_state]` registry identifier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct StateId(pub u32);
+
+/// Dense live `ShaderAsset` / `ComptimeBlob` identifier.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AssetId(pub u32);
+
+/// Monotonic hot-reload generation epoch (`0, 1, 2, ...`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct GenEpoch(pub u64);
+
+impl GenEpoch {
+    pub const ZERO: Self = Self(0);
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// Linear token proving an in-flight call frame holds a pin on `page_id` at `gen_epoch`.
+///
+/// `#[blaze::handle]`, `#[blaze::linear]`, NO `Drop`, NO `Copy`, NO `Clone`: MUST be returned
+/// to [`HotPatchSession::exit_frame`] when the call returns so code-page quiescence is exact.
+#[blaze::handle]
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct CallerFrameToken {
+    page_id: PageId,
+    gen_epoch: GenEpoch,
+}
+
+impl CallerFrameToken {
+    #[inline]
+    pub const fn page_id(&self) -> PageId {
+        self.page_id
+    }
+
+    #[inline]
+    pub const fn gen_epoch(&self) -> GenEpoch {
+        self.gen_epoch
+    }
+
+    /// Consume this frame token upon returning from the pinned code page.
+    #[blaze::consumes]
+    #[inline]
+    pub fn release(self) -> (PageId, GenEpoch) {
+        (self.page_id, self.gen_epoch)
+    }
+}
+
+/// Bounded table capacities for [`HotPatchSession`] (rule 18 `bounded-progress`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HotPatchLimits {
+    pub max_slots: usize,
+    pub max_pages: usize,
+    pub max_states: usize,
+    pub max_assets: usize,
+    pub max_inlined_callees_per_slot: usize,
+}
+
+impl HotPatchLimits {
+    pub const SHIPPED: Self = Self {
+        max_slots: 16_384,
+        max_pages: 4_096,
+        max_states: 1_024,
+        max_assets: 4_096,
+        max_inlined_callees_per_slot: 256,
+    };
+}
+
+/// Lifecycle state of one mapped JIT code page in the session ring.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodePageState {
+    /// At least one live function slot currently targets this page.
+    Active,
+    /// Unlinked from every live slot; waiting for `active_callers == 0` before retiring.
+    PendingRetire,
+    /// Retired and safe to unmap/decommit (`slot_ref_count == 0 && active_callers == 0`).
+    Retired,
+}
+
+/// Metadata tracked per mapped JIT code page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodePageMeta {
+    pub page_id: PageId,
+    pub gen_epoch: GenEpoch,
+    pub code_bytes_len: usize,
+    pub state: CodePageState,
+    pub active_callers: u32,
+    pub slot_ref_count: u32,
+}
+
+/// Live entry in [`HotPatchSession`]'s function slot table.
+pub struct SlotEntry<A: Allocator> {
+    pub slot_id: SlotId,
+    pub fn_name: OwnString<A>,
+    pub sig_hash: FnSigHash,
+    pub code_hash: ContentId,
+    pub gen_epoch: GenEpoch,
+    pub page_id: PageId,
+    /// Callee slots whose bodies were inlined into this slot's compiled machine code.
+    pub inlined_callees: OwnVec<SlotId, A>,
+}
+
+impl<A: Allocator> fmt::Debug for SlotEntry<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotEntry")
+            .field("slot_id", &self.slot_id)
+            .field("fn_name", &self.fn_name)
+            .field("sig_hash", &self.sig_hash)
+            .field("code_hash", &self.code_hash)
+            .field("gen_epoch", &self.gen_epoch)
+            .field("page_id", &self.page_id)
+            .field("inlined_callees", &self.inlined_callees)
+            .finish()
+    }
+}
+
+/// Live `#[hot_state]` registry entry tracked by [`HotPatchSession`].
+pub struct LiveStateEntry<A: Allocator> {
+    pub state_id: StateId,
+    pub layout: RawStructLayout<A>,
+    pub gen_epoch: GenEpoch,
+    pub active_borrows: u32,
+}
+
+/// Live `ShaderAsset` / `ComptimeBlob` registry entry tracked by [`HotPatchSession`].
+pub struct AssetEntry<A: Allocator> {
+    pub asset_id: AssetId,
+    pub name: OwnString<A>,
+    pub content_hash: ContentId,
+    pub gen_epoch: GenEpoch,
+}
+
+/// One edited function body submitted in a [`ReloadDelta`].
+pub struct FnPatch<A: Allocator> {
+    pub slot_id: SlotId,
+    pub fn_name: OwnString<A>,
+    pub sig_hash: FnSigHash,
+    pub code_hash: ContentId,
+    pub code_bytes_len: usize,
+    /// Callee slots inlined into the NEW machine code body of `slot_id`.
+    pub inlined_callees: OwnVec<SlotId, A>,
+}
+
+/// One edited `#[hot_state]` layout submitted in a [`ReloadDelta`].
+pub struct StateLayoutUpdate<A: Allocator> {
+    pub state_id: StateId,
+    pub new_layout: RawStructLayout<A>,
+}
+
+/// One edited `ShaderAsset` or `ComptimeBlob` submitted in a [`ReloadDelta`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlobUpdate {
+    pub asset_id: AssetId,
+    pub new_hash: ContentId,
+}
+
+/// Complete atomic hot-reload delta fed to [`HotPatchSession::plan_reload`].
+pub struct ReloadDelta<A: Allocator> {
+    pub fn_patches: OwnVec<FnPatch<A>, A>,
+    pub state_updates: OwnVec<StateLayoutUpdate<A>, A>,
+    pub blob_updates: OwnVec<BlobUpdate, A>,
+}
+
+impl<A: Allocator + Copy> ReloadDelta<A> {
+    /// Create an empty [`ReloadDelta`] in `alloc`.
+    pub fn new_in(alloc: A) -> Self {
+        Self {
+            fn_patches: OwnVec::new_in(alloc),
+            state_updates: OwnVec::new_in(alloc),
+            blob_updates: OwnVec::new_in(alloc),
+        }
+    }
+}
+
+/// One ordered action in a committed [`HotPatchBatch`].
+pub enum PatchAction<A: Allocator> {
+    /// Allocate and populate a new executable JIT code page before any slot references it.
+    MapCodePage {
+        page_id: PageId,
+        gen_epoch: GenEpoch,
+        code_bytes_len: usize,
+    },
+    /// Migrate one live `#[hot_state]` struct from its old layout to its new layout.
+    MigrateState {
+        state_id: StateId,
+        plan: RawMigrationPlan<A>,
+    },
+    /// Atomically swap a function slot word from `old_page` to `new_page`.
+    SwapSlotAtomic {
+        slot_id: SlotId,
+        old_page: PageId,
+        new_page: PageId,
+        code_hash: ContentId,
+        sig_hash: FnSigHash,
+        gen_epoch: GenEpoch,
+    },
+    /// Swap one live `ShaderAsset` or `ComptimeBlob` content hash.
+    UpdateComptimeBlob {
+        asset_id: AssetId,
+        old_hash: ContentId,
+        new_hash: ContentId,
+        gen_epoch: GenEpoch,
+    },
+    /// Unmap/reclaim an unlinked code page proven quiescent (`active_callers == 0`).
+    RetireCodePage {
+        page_id: PageId,
+        gen_epoch: GenEpoch,
+    },
+}
+
+impl<A: Allocator> fmt::Debug for PatchAction<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PatchAction::MapCodePage { page_id, gen_epoch, code_bytes_len } => f
+                .debug_struct("MapCodePage")
+                .field("page_id", page_id)
+                .field("gen_epoch", gen_epoch)
+                .field("code_bytes_len", code_bytes_len)
+                .finish(),
+            PatchAction::MigrateState { state_id, plan } => f
+                .debug_struct("MigrateState")
+                .field("state_id", state_id)
+                .field("plan", plan)
+                .finish(),
+            PatchAction::SwapSlotAtomic {
+                slot_id,
+                old_page,
+                new_page,
+                code_hash,
+                sig_hash,
+                gen_epoch,
+            } => f
+                .debug_struct("SwapSlotAtomic")
+                .field("slot_id", slot_id)
+                .field("old_page", old_page)
+                .field("new_page", new_page)
+                .field("code_hash", code_hash)
+                .field("sig_hash", sig_hash)
+                .field("gen_epoch", gen_epoch)
+                .finish(),
+            PatchAction::UpdateComptimeBlob { asset_id, old_hash, new_hash, gen_epoch } => f
+                .debug_struct("UpdateComptimeBlob")
+                .field("asset_id", asset_id)
+                .field("old_hash", old_hash)
+                .field("new_hash", new_hash)
+                .field("gen_epoch", gen_epoch)
+                .finish(),
+            PatchAction::RetireCodePage { page_id, gen_epoch } => f
+                .debug_struct("RetireCodePage")
+                .field("page_id", page_id)
+                .field("gen_epoch", gen_epoch)
+                .finish(),
+        }
+    }
+}
+
+/// Telemetry counters recorded for each committed reload batch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ReloadTelemetry {
+    pub generation: GenEpoch,
+    pub fns_swapped: usize,
+    pub states_migrated: usize,
+    pub blobs_updated: usize,
+    pub retired_pages: usize,
+}
+
+impl Default for GenEpoch {
+    #[inline]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+/// Ordered atomic reload batch returned by [`HotPatchSession::plan_reload`].
+pub struct HotPatchBatch<A: Allocator> {
+    pub actions: OwnVec<PatchAction<A>, A>,
+    pub telemetry: ReloadTelemetry,
+}
+
+/// Alias for [`HotPatchBatch`].
+pub type HotPatchPlan<A> = HotPatchBatch<A>;
+
+/// Alias for [`HotPatchSession`].
+pub type SlotGuard<A> = HotPatchSession<A>;
+
+/// Validated, uncommitted reload staging object returned by [`HotPatchSession::prepare_reload`].
+///
+/// Holding a [`StagedReload`] guarantees zero mutation has occurred in [`HotPatchSession`].
+/// Drivers may execute all [`StagedReload::migration_plans`] against live buffers first; if any
+/// runtime init/convert hook fails, simply drop the [`StagedReload`] (zero state changed!). Once
+/// all runtime migrations succeed, call [`HotPatchSession::commit_staged`] to atomically advance
+/// the session epoch and emit the ordered [`HotPatchBatch`].
+pub struct StagedReload<A: Allocator> {
+    expected_epoch: GenEpoch,
+    next_epoch: GenEpoch,
+    planned_migrations: OwnVec<(StateId, RawMigrationPlan<A>, RawStructLayout<A>), A>,
+    planned_swaps: OwnVec<StagedFnSwap<A>, A>,
+    planned_blobs: OwnVec<(AssetId, ContentId, ContentId), A>,
+    new_page_id: Option<PageId>,
+    new_page_bytes: usize,
+}
+
+struct StagedFnSwap<A: Allocator> {
+    slot_idx: usize,
+    slot_id: SlotId,
+    old_page: PageId,
+    new_page: PageId,
+    code_hash: ContentId,
+    sig_hash: FnSigHash,
+    inlined_callees: OwnVec<SlotId, A>,
+}
+
+impl<A: Allocator> StagedReload<A> {
+    /// Inspect the verified raw-layout migration plans before committing slots.
+    pub fn migration_plans(&self) -> impl Iterator<Item = (StateId, &RawMigrationPlan<A>)> {
+        self.planned_migrations.as_slice().iter().map(|(id, plan, _)| (*id, plan))
+    }
+
+    /// Epoch this reload will advance the session to on commit.
+    #[inline]
+    pub const fn next_epoch(&self) -> GenEpoch {
+        self.next_epoch
+    }
+}
+
+/// `#![blaze::sans_io]` atomic slot-patch, ABI signature guard, and code-page generation epoch
+/// state machine.
+pub struct HotPatchSession<A: Allocator + Copy> {
+    limits: HotPatchLimits,
+    current_epoch: GenEpoch,
+    next_page_id: u64,
+    slots: OwnVec<SlotEntry<A>, A>,
+    pages: OwnVec<CodePageMeta, A>,
+    states: OwnVec<LiveStateEntry<A>, A>,
+    assets: OwnVec<AssetEntry<A>, A>,
+    alloc: A,
+}
+
+impl<A: Allocator + Copy> HotPatchSession<A> {
+    /// Initialize an empty [`HotPatchSession`] at [`GenEpoch::ZERO`].
+    pub fn new(limits: HotPatchLimits, alloc: A) -> Self {
+        Self {
+            limits,
+            current_epoch: GenEpoch::ZERO,
+            next_page_id: 1,
+            slots: OwnVec::new_in(alloc),
+            pages: OwnVec::new_in(alloc),
+            states: OwnVec::new_in(alloc),
+            assets: OwnVec::new_in(alloc),
+            alloc,
+        }
+    }
+
+    #[inline]
+    pub const fn current_epoch(&self) -> GenEpoch {
+        self.current_epoch
+    }
+
+    #[inline]
+    pub const fn limits(&self) -> HotPatchLimits {
+        self.limits
+    }
+
+    #[inline]
+    pub fn slots(&self) -> &[SlotEntry<A>] {
+        self.slots.as_slice()
+    }
+
+    #[inline]
+    pub fn pages(&self) -> &[CodePageMeta] {
+        self.pages.as_slice()
+    }
+
+    #[inline]
+    pub fn states(&self) -> &[LiveStateEntry<A>] {
+        self.states.as_slice()
+    }
+
+    #[inline]
+    pub fn assets(&self) -> &[AssetEntry<A>] {
+        self.assets.as_slice()
+    }
+
+    /// Look up a registered function slot by [`SlotId`].
+    pub fn slot(&self, slot_id: SlotId) -> Option<&SlotEntry<A>> {
+        self.slots.as_slice().iter().find(|s| s.slot_id == slot_id)
+    }
+
+    /// Look up a code page's metadata by [`PageId`].
+    pub fn page(&self, page_id: PageId) -> Option<&CodePageMeta> {
+        self.pages.as_slice().iter().find(|p| p.page_id == page_id)
+    }
+
+    /// Look up a registered live state by [`StateId`].
+    pub fn state(&self, state_id: StateId) -> Option<&LiveStateEntry<A>> {
+        self.states.as_slice().iter().find(|s| s.state_id == state_id)
+    }
+
+    /// Look up a registered asset/blob by [`AssetId`].
+    pub fn asset(&self, asset_id: AssetId) -> Option<&AssetEntry<A>> {
+        self.assets.as_slice().iter().find(|a| a.asset_id == asset_id)
+    }
+
+    /// Register an initial live function slot, allocating a dedicated initial code page for it.
+    pub fn register_slot(
+        &mut self,
+        slot_id: SlotId,
+        fn_name: &str,
+        sig_hash: FnSigHash,
+        code_hash: ContentId,
+        code_bytes_len: usize,
+        inlined_callees: &[SlotId],
+    ) -> Result<PageId, HotReloadRefused> {
+        if self.slots.len() >= self.limits.max_slots {
+            return Err(HotReloadRefused::bound_exceeded("slots", self.limits.max_slots));
+        }
+        if self.pages.len() >= self.limits.max_pages {
+            return Err(HotReloadRefused::bound_exceeded("code pages", self.limits.max_pages));
+        }
+        if inlined_callees.len() > self.limits.max_inlined_callees_per_slot {
+            return Err(HotReloadRefused::bound_exceeded(
+                "inlined callees",
+                self.limits.max_inlined_callees_per_slot,
+            ));
+        }
+        if self.slot(slot_id).is_some() {
+            return Err(HotReloadRefused::bound_exceeded("duplicate slot_id", 1));
+        }
+
+        let page_id = PageId(self.next_page_id);
+        self.next_page_id = self.next_page_id.saturating_add(1);
+
+        let mut callees = OwnVec::try_with_capacity_in(inlined_callees.len(), self.alloc)?;
+        callees.try_extend_from_slice(inlined_callees)?;
+
+        self.pages
+            .try_push(CodePageMeta {
+                page_id,
+                gen_epoch: self.current_epoch,
+                code_bytes_len,
+                state: CodePageState::Active,
+                active_callers: 0,
+                slot_ref_count: 1,
+            })
+            .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+
+        self.slots
+            .try_push(SlotEntry {
+                slot_id,
+                fn_name: OwnString::try_from_str_in(fn_name, self.alloc)?,
+                sig_hash,
+                code_hash,
+                gen_epoch: self.current_epoch,
+                page_id,
+                inlined_callees: callees,
+            })
+            .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+
+        Ok(page_id)
+    }
+
+    /// Register a live `#[hot_state]` struct layout in this session.
+    pub fn register_state(
+        &mut self,
+        state_id: StateId,
+        layout: RawStructLayout<A>,
+    ) -> Result<(), HotReloadRefused> {
+        if self.states.len() >= self.limits.max_states {
+            return Err(HotReloadRefused::bound_exceeded("states", self.limits.max_states));
+        }
+        if self.state(state_id).is_some() {
+            return Err(HotReloadRefused::bound_exceeded("duplicate state_id", 1));
+        }
+        self.states
+            .try_push(LiveStateEntry {
+                state_id,
+                layout,
+                gen_epoch: self.current_epoch,
+                active_borrows: 0,
+            })
+            .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        Ok(())
+    }
+
+    /// Register a live `ShaderAsset` or `ComptimeBlob` in this session.
+    pub fn register_asset(
+        &mut self,
+        asset_id: AssetId,
+        name: &str,
+        content_hash: ContentId,
+    ) -> Result<(), HotReloadRefused> {
+        if self.assets.len() >= self.limits.max_assets {
+            return Err(HotReloadRefused::bound_exceeded("assets", self.limits.max_assets));
+        }
+        if self.asset(asset_id).is_some() {
+            return Err(HotReloadRefused::bound_exceeded("duplicate asset_id", 1));
+        }
+        self.assets
+            .try_push(AssetEntry {
+                asset_id,
+                name: OwnString::try_from_str_in(name, self.alloc)?,
+                content_hash,
+                gen_epoch: self.current_epoch,
+            })
+            .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        Ok(())
+    }
+
+    /// Increment the active borrow count of a registered `#[hot_state]`.
+    pub fn acquire_state_borrow(&mut self, state_id: StateId) -> Result<(), HotReloadRefused> {
+        let Some(entry) = self.states.as_mut_slice().iter_mut().find(|s| s.state_id == state_id)
+        else {
+            return Err(HotReloadRefused::StateNotRegistered { state_id });
+        };
+        entry.active_borrows = entry.active_borrows.saturating_add(1);
+        Ok(())
+    }
+
+    /// Decrement the active borrow count of a registered `#[hot_state]`.
+    pub fn release_state_borrow(&mut self, state_id: StateId) -> Result<(), HotReloadRefused> {
+        let Some(entry) = self.states.as_mut_slice().iter_mut().find(|s| s.state_id == state_id)
+        else {
+            return Err(HotReloadRefused::StateNotRegistered { state_id });
+        };
+        entry.active_borrows = entry.active_borrows.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Pin the currently active code page of `slot_id` for an in-flight call frame, returning a
+    /// linear [`CallerFrameToken`] that MUST be returned via [`Self::exit_frame`].
+    pub fn enter_slot_frame(
+        &mut self,
+        slot_id: SlotId,
+    ) -> Result<CallerFrameToken, HotReloadRefused> {
+        let Some(slot) = self.slots.as_slice().iter().find(|s| s.slot_id == slot_id) else {
+            return Err(HotReloadRefused::SlotNotRegistered { slot_id });
+        };
+        let page_id = slot.page_id;
+        let Some(page) = self.pages.as_mut_slice().iter_mut().find(|p| p.page_id == page_id)
+        else {
+            return Err(HotReloadRefused::PageStillActive { page_id, active_callers: 0 });
+        };
+        page.active_callers = page.active_callers.saturating_add(1);
+        Ok(CallerFrameToken { page_id, gen_epoch: page.gen_epoch })
+    }
+
+    /// Release an in-flight call frame's linear [`CallerFrameToken`], allowing its code page to
+    /// retire once quiescent (`slot_ref_count == 0 && active_callers == 0`).
+    pub fn exit_frame(
+        &mut self,
+        #[blaze::consumes] token: CallerFrameToken,
+    ) -> Result<(), HotReloadRefused> {
+        let (page_id, _epoch) = token.release();
+        let Some(page) = self.pages.as_mut_slice().iter_mut().find(|p| p.page_id == page_id)
+        else {
+            return Err(HotReloadRefused::PageStillActive { page_id, active_callers: 0 });
+        };
+        page.active_callers = page.active_callers.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Reclaim all unlinked code pages that have reached quiescence (`active_callers == 0`).
+    pub fn reclaim_quiescent_pages(
+        &mut self,
+        alloc: A,
+    ) -> Result<OwnVec<PatchAction<A>, A>, HotReloadRefused> {
+        self.reclaim_quiescent_pages_planted(alloc, NoPlant)
+    }
+
+    /// [`Self::reclaim_quiescent_pages`] with a planted-bug control seam (rule 43).
+    pub fn reclaim_quiescent_pages_planted(
+        &mut self,
+        alloc: A,
+        plant: impl Planted<HotPatchPlant>,
+    ) -> Result<OwnVec<PatchAction<A>, A>, HotReloadRefused> {
+        let mut actions = OwnVec::new_in(alloc);
+        let retire_active_bug = plant.has(HotPatchPlant::RetireActiveCodePage);
+        for page in self.pages.as_mut_slice() {
+            let unreferenced =
+                page.state == CodePageState::PendingRetire && page.slot_ref_count == 0;
+            if unreferenced && (page.active_callers == 0 || retire_active_bug) {
+                page.state = CodePageState::Retired;
+                actions
+                    .try_push(PatchAction::RetireCodePage {
+                        page_id: page.page_id,
+                        gen_epoch: page.gen_epoch,
+                    })
+                    .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+            }
+        }
+        Ok(actions)
+    }
+
+    /// Phase 1 (pure `&self` validation): verify EVERY function signature, transitive inlined
+    /// caller, state layout diff, active borrow, and asset registration in `delta`, returning a
+    /// [`StagedReload`] with ZERO mutation to `self`.
+    pub fn prepare_reload(
+        &self,
+        delta: &ReloadDelta<A>,
+        converters: &impl ConverterRegistry,
+        alloc: A,
+    ) -> Result<StagedReload<A>, HotReloadRefused>
+    where
+        A: Clone,
+    {
+        self.prepare_reload_planted(delta, converters, alloc, NoPlant)
+    }
+
+    /// [`Self::prepare_reload`] with a planted-bug control seam (rule 43).
+    pub fn prepare_reload_planted(
+        &self,
+        delta: &ReloadDelta<A>,
+        converters: &impl ConverterRegistry,
+        alloc: A,
+        plant: impl Planted<HotPatchPlant>,
+    ) -> Result<StagedReload<A>, HotReloadRefused>
+    where
+        A: Clone,
+    {
+        let next_epoch = self.current_epoch.next();
+        let mut new_page_bytes = 0usize;
+        let has_fn_patches = !delta.fn_patches.is_empty();
+
+        if has_fn_patches && self.pages.len() >= self.limits.max_pages {
+            return Err(HotReloadRefused::bound_exceeded("code pages", self.limits.max_pages));
+        }
+
+        let new_page_id = if has_fn_patches { Some(PageId(self.next_page_id)) } else { None };
+        let mut planned_swaps = OwnVec::try_with_capacity_in(delta.fn_patches.len(), alloc)?;
+
+        // 1. Validate EVERY edited function's slot & `FnSigHash` ABI match.
+        for patch in delta.fn_patches.as_slice() {
+            if patch.inlined_callees.len() > self.limits.max_inlined_callees_per_slot {
+                return Err(HotReloadRefused::bound_exceeded(
+                    "inlined callees",
+                    self.limits.max_inlined_callees_per_slot,
+                ));
+            }
+            let Some((slot_idx, live)) = self
+                .slots
+                .as_slice()
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.slot_id == patch.slot_id)
+            else {
+                return Err(HotReloadRefused::SlotNotRegistered { slot_id: patch.slot_id });
+            };
+
+            if live.sig_hash != patch.sig_hash && !plant.has(HotPatchPlant::SkipFnSigCheck) {
+                return Err(HotReloadRefused::signature_changed(
+                    live.fn_name.as_str(),
+                    live.sig_hash,
+                    patch.sig_hash,
+                ));
+            }
+
+            new_page_bytes = new_page_bytes.checked_add(patch.code_bytes_len).ok_or_else(|| {
+                HotReloadRefused::LayoutSizeOverflow {
+                    type_name: TextHead::of(live.fn_name.as_str()),
+                }
+            })?;
+
+            let mut callees = OwnVec::try_with_capacity_in(patch.inlined_callees.len(), alloc)?;
+            callees.try_extend_from_slice(patch.inlined_callees.as_slice())?;
+
+            let dst_page = new_page_id.unwrap_or(live.page_id);
+            planned_swaps
+                .try_push(StagedFnSwap {
+                    slot_idx,
+                    slot_id: patch.slot_id,
+                    old_page: live.page_id,
+                    new_page: dst_page,
+                    code_hash: patch.code_hash,
+                    sig_hash: patch.sig_hash,
+                    inlined_callees: callees,
+                })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        // 2. Verify transitive inlined-callee invalidation: if any edited slot `C` was inlined
+        // into another live slot `Caller`, `Caller` MUST also be updated in this atomic batch!
+        if !plant.has(HotPatchPlant::SkipInlinedCallerCheck) {
+            for live in self.slots.as_slice() {
+                let caller_updated =
+                    delta.fn_patches.as_slice().iter().any(|p| p.slot_id == live.slot_id);
+                if caller_updated {
+                    continue;
+                }
+                for &inlined in live.inlined_callees.as_slice() {
+                    let callee_edited =
+                        delta.fn_patches.as_slice().iter().any(|p| p.slot_id == inlined);
+                    if callee_edited {
+                        return Err(HotReloadRefused::StaleInlinedCaller {
+                            caller_fn: TextHead::of(live.fn_name.as_str()),
+                            callee_slot: inlined,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Validate EVERY `#[hot_state]` layout update via `diff_raw_layout` before mutating.
+        let mut planned_migrations =
+            OwnVec::try_with_capacity_in(delta.state_updates.len(), alloc)?;
+        for upd in delta.state_updates.as_slice() {
+            let Some(live_state) = self.state(upd.state_id) else {
+                return Err(HotReloadRefused::StateNotRegistered { state_id: upd.state_id });
+            };
+            if live_state.active_borrows > 0 {
+                return Err(HotReloadRefused::ActiveBorrowConflict {
+                    type_name: TextHead::of(live_state.layout.name.as_str()),
+                    active_borrows: live_state.active_borrows,
+                });
+            }
+            let plan = diff_raw_layout_planted(
+                &live_state.layout,
+                &upd.new_layout,
+                converters,
+                alloc,
+                plant,
+            )?;
+            planned_migrations
+                .try_push((upd.state_id, plan, upd.new_layout.clone()))
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        // 4. Validate EVERY `ShaderAsset` / `ComptimeBlob` update.
+        let mut planned_blobs = OwnVec::try_with_capacity_in(delta.blob_updates.len(), alloc)?;
+        for upd in delta.blob_updates.as_slice() {
+            let Some(live_asset) = self.asset(upd.asset_id) else {
+                return Err(HotReloadRefused::AssetNotRegistered { asset_id: upd.asset_id });
+            };
+            planned_blobs
+                .try_push((upd.asset_id, live_asset.content_hash, upd.new_hash))
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        Ok(StagedReload {
+            expected_epoch: self.current_epoch,
+            next_epoch,
+            planned_migrations,
+            planned_swaps,
+            planned_blobs,
+            new_page_id,
+            new_page_bytes,
+        })
+    }
+
+    /// Phase 2: atomically commit a validated [`StagedReload`], advancing `current_epoch`,
+    /// updating live slots/states/assets, marking unreferenced pages `PendingRetire`, and
+    /// emitting strictly ordered [`PatchAction`]s plus [`ReloadTelemetry`].
+    pub fn commit_staged(
+        &mut self,
+        staged: StagedReload<A>,
+        alloc: A,
+    ) -> Result<HotPatchBatch<A>, HotReloadRefused> {
+        self.commit_staged_planted(staged, alloc, NoPlant)
+    }
+
+    /// [`Self::commit_staged`] with a planted-bug control seam (rule 43).
+    pub fn commit_staged_planted(
+        &mut self,
+        staged: StagedReload<A>,
+        alloc: A,
+        plant: impl Planted<HotPatchPlant>,
+    ) -> Result<HotPatchBatch<A>, HotReloadRefused> {
+        if staged.expected_epoch != self.current_epoch {
+            return Err(HotReloadRefused::bound_exceeded("stale staged epoch", 0));
+        }
+
+        let next_epoch = staged.next_epoch;
+        let mut actions: OwnVec<PatchAction<A>, A> = OwnVec::new_in(alloc);
+
+        // 1. Emit `MapCodePage` FIRST before any slot points at it.
+        if let Some(page_id) = staged.new_page_id {
+            self.next_page_id = self.next_page_id.saturating_add(1);
+            let slot_refs = u32::try_from(staged.planned_swaps.len()).unwrap_or(u32::MAX);
+            self.pages
+                .try_push(CodePageMeta {
+                    page_id,
+                    gen_epoch: next_epoch,
+                    code_bytes_len: staged.new_page_bytes,
+                    state: CodePageState::Active,
+                    active_callers: 0,
+                    slot_ref_count: slot_refs,
+                })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+
+            actions
+                .try_push(PatchAction::MapCodePage {
+                    page_id,
+                    gen_epoch: next_epoch,
+                    code_bytes_len: staged.new_page_bytes,
+                })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        // 2. Emit `MigrateState` BEFORE swapping slots that expect the new struct layout.
+        let mut states_migrated = 0usize;
+        for (state_id, plan, new_layout) in staged.planned_migrations {
+            if let Some(live_state) =
+                self.states.as_mut_slice().iter_mut().find(|s| s.state_id == state_id)
+            {
+                live_state.layout = new_layout;
+                live_state.gen_epoch = next_epoch;
+            }
+            states_migrated += 1;
+            actions
+                .try_push(PatchAction::MigrateState { state_id, plan })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        // 3. Emit `SwapSlotAtomic` and decrement old page reference counts.
+        let mut fns_swapped = 0usize;
+        for swap in staged.planned_swaps {
+            if let Some(live_slot) = self.slots.get_mut(swap.slot_idx) {
+                live_slot.page_id = swap.new_page;
+                live_slot.code_hash = swap.code_hash;
+                live_slot.sig_hash = swap.sig_hash;
+                live_slot.gen_epoch = next_epoch;
+                live_slot.inlined_callees = swap.inlined_callees;
+            }
+            if swap.old_page != swap.new_page
+                && let Some(old_meta) =
+                    self.pages.as_mut_slice().iter_mut().find(|p| p.page_id == swap.old_page)
+            {
+                old_meta.slot_ref_count = old_meta.slot_ref_count.saturating_sub(1);
+                if old_meta.slot_ref_count == 0 && old_meta.state == CodePageState::Active {
+                    old_meta.state = CodePageState::PendingRetire;
+                }
+            }
+            fns_swapped += 1;
+            actions
+                .try_push(PatchAction::SwapSlotAtomic {
+                    slot_id: swap.slot_id,
+                    old_page: swap.old_page,
+                    new_page: swap.new_page,
+                    code_hash: swap.code_hash,
+                    sig_hash: swap.sig_hash,
+                    gen_epoch: next_epoch,
+                })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        // 4. Emit `UpdateComptimeBlob`.
+        let mut blobs_updated = 0usize;
+        for (asset_id, old_hash, new_hash) in staged.planned_blobs {
+            if let Some(live_asset) =
+                self.assets.as_mut_slice().iter_mut().find(|a| a.asset_id == asset_id)
+            {
+                live_asset.content_hash = new_hash;
+                live_asset.gen_epoch = next_epoch;
+            }
+            blobs_updated += 1;
+            actions
+                .try_push(PatchAction::UpdateComptimeBlob {
+                    asset_id,
+                    old_hash,
+                    new_hash,
+                    gen_epoch: next_epoch,
+                })
+                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        // 5. Reclaim any quiescent unlinked code pages (`slot_ref_count == 0 && active_callers == 0`).
+        let retired = self.reclaim_quiescent_pages_planted(alloc, plant)?;
+        let retired_pages = retired.len();
+        for act in retired {
+            actions.try_push(act).map_err(|r| HotReloadRefused::Alloc(r.why))?;
+        }
+
+        self.current_epoch = next_epoch;
+
+        Ok(HotPatchBatch {
+            actions,
+            telemetry: ReloadTelemetry {
+                generation: next_epoch,
+                fns_swapped,
+                states_migrated,
+                blobs_updated,
+                retired_pages,
+            },
+        })
+    }
+
+    /// Single-step transactional reload planning: validates EVERY function signature, inlined
+    /// caller, state layout diff, and asset update before committing any mutation.
+    pub fn plan_reload(
+        &mut self,
+        delta: &ReloadDelta<A>,
+        converters: &impl ConverterRegistry,
+        alloc: A,
+    ) -> Result<HotPatchBatch<A>, HotReloadRefused>
+    where
+        A: Clone,
+    {
+        self.plan_reload_planted(delta, converters, alloc, NoPlant)
+    }
+
+    /// [`Self::plan_reload`] with a planted-bug control seam (rule 43 `dst-not-review`).
+    pub fn plan_reload_planted(
+        &mut self,
+        delta: &ReloadDelta<A>,
+        converters: &impl ConverterRegistry,
+        alloc: A,
+        plant: impl Planted<HotPatchPlant>,
+    ) -> Result<HotPatchBatch<A>, HotReloadRefused>
+    where
+        A: Clone,
+    {
+        // Planted bug: prematurely mutate live slot hashes BEFORE validating state layouts!
+        if plant.has(HotPatchPlant::MutateSlotsOnFailedReload) {
+            for patch in delta.fn_patches.as_slice() {
+                if let Some(live) =
+                    self.slots.as_mut_slice().iter_mut().find(|s| s.slot_id == patch.slot_id)
+                {
+                    live.code_hash = patch.code_hash;
+                }
+            }
+        }
+        let staged = self.prepare_reload_planted(delta, converters, alloc, plant)?;
+        self.commit_staged_planted(staged, alloc, plant)
+    }
+}
+
+#[inline]
+const fn usize_to_u64(v: usize) -> u64 {
+    #[expect(blaze::as_cast, reason = "lossless usize -> u64 on 32/64-bit targets")]
+    {
+        v as u64
+    }
+}
