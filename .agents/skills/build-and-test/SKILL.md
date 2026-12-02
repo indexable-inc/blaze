@@ -146,20 +146,21 @@ message subagents (`invoke_subagent` / `send_message`). Delegate ALL reading, re
 editing, building, checking, testing, and PR landing to subagents so the root coordinator's context
 stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
 delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
-owned paths, contracts, and checks, and never start an idle fleet just to summarise). Once a
-research/planning subagent sketches the blueprint, immediately fan out independent pieces in
-parallel as write-only coding lanes (`sota-first`, `fan-out-write-only`): one lane per piece on
-strictly disjoint files in one directory (`one-directory-for-lanes`, no per-lane worktrees, no
-stopping between plan and code), writing the entire ideal end-state in one sweep with zero
-intermediate per-lane builds, checks, tests, or profiles. Then spawn a dedicated **verifier/builder
-subagent** to build, check, test, smoke, and land the combined tree all at once at the end
-(write-only coding lanes still run zero builds) and clean up. There is no cap on the number of
-lanes: what limits them is disjoint files. A lane that finds itself appending to a list every other
-lane appends to has found a duplicated fact: say so, and the list becomes one declaration. Do not
-give one lane a numbered list of pieces that do not depend on each other, and do not stage
-intermediate piecemeal waves when the full ideal end-state can be written in one parallel sweep.
-When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is missing,
-start it instead.
+owned paths, contracts, and checks, and never start an idle fleet just to summarise). **Merge-Train
+batching:** Parallel worker lanes run ONLY fast crate-local unit tests and commit cleanly on their
+branch — NEVER duplicate `blaze-cli --release` builds, Rule-68 smokes, or per-branch PRs across
+parallel workers. Instead, ONE dedicated **merge-train integrator** subagent combines all ready
+branches onto `origin/main`, runs ONE release build + combined verification + ONE exact-tree Rule-68
+`blaze-smoke 2`, admin-merges the batch PR, refreshes installed binaries, and cleans up merged
+branches/worktrees. For coupled work on disjoint files in one directory (`sota-first`,
+`fan-out-write-only`, `one-directory-for-lanes`), fan out write-only coding lanes in one parallel
+sweep with zero intermediate per-lane builds and have the verifier/integrator build and test the
+combined tree once at the end. There is no cap on the number of lanes: what limits them is disjoint
+files. A lane that finds itself appending to a list every other lane appends to has found a
+duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
+of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
+full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
+or "when a lane frees up", and nothing it needs is missing, start it instead.
 
 See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 

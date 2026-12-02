@@ -1,6 +1,6 @@
 //! [`UnmanagedMap`]: zero-stored-allocator branded linear SwissTable (`24 B` with zero-sized
 //! hasher) tied to a [`BrandedAlloc<'id, A>`](blaze_own::BrandedAlloc) and freed via
-//! [`DropWith`](blaze_own::DropWith) (`docs/v2/plan/design/drop-with.md`, Rule 11).
+//! [`DropWith`](blaze_own::DropWith) (`docs/plan/design/drop-with.md`, Rule 11).
 //!
 //! Uses [`crate::raw`]'s allocator-free SwissTable core (`allocate`, `deallocate`, `fill`,
 //! `removal`, `growth_plan`, `rehash`, `Live`) so probes, load factor, and slot order match

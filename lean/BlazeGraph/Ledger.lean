@@ -3,7 +3,7 @@ import BlazeModel.blaze_graph.ledger.fnv1a_from
 
 /-!
 Proofs about `blaze_graph::ledger` (crates/blaze-graph/src/ledger.rs), over the models blaze
-generates from its MIR (docs/v2/plan/design/formal-verification.md).
+generates from its MIR (docs/plan/design/formal-verification.md).
 
 `fnv1a_from`, the checksum of the ledger's file: its loop never panics (no index is out of
 bounds, the counter never overflows) and what it returns is FNV-1a's fold over the bytes,
