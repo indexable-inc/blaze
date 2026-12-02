@@ -101,7 +101,7 @@ fn the_summary_says_each_count() {
     assert_eq!(
         text,
         "FAILED m::b: panicked\n\
-         FLAKY m::a: passed on checkout 0300000000000000, ended by signal 11 on checkout 0300000000000000\n\
+         FLAKY m::a: passed on checkout 0300000000000000, ended by signal 11 (SIGSEGV) on checkout 0300000000000000\n\
          FLAKY m::b: passed on checkout 0100000000000000, panicked on checkout 0200000000000000\n\
          test result: FAILED. ran 3: 2 passed, 1 failed; 2 reused from kept results; 1 not kept (1 read the real \
          clock); 1 ignored; 1 benches not run; 2 filtered out; 2 flaky\n\
@@ -112,7 +112,7 @@ fn the_summary_says_each_count() {
         verbose_text,
         "FAILED m::b: panicked\n\
          not kept n::c: read the real clock\n\
-         FLAKY m::a: passed on checkout 0300000000000000, ended by signal 11 on checkout 0300000000000000\n\
+         FLAKY m::a: passed on checkout 0300000000000000, ended by signal 11 (SIGSEGV) on checkout 0300000000000000\n\
          FLAKY m::b: passed on checkout 0100000000000000, panicked on checkout 0200000000000000\n\
          test result: FAILED. ran 3: 2 passed, 1 failed; 2 reused from kept results; 1 not kept (1 read the real \
          clock); 1 ignored; 1 benches not run; 2 filtered out; 2 flaky\n"
@@ -232,4 +232,43 @@ fn not_kept_detail_names_exact_foreign_symbol_in_summary() {
         verbose.contains("not kept rg::plain_clock: read the real clock\n"),
         "expected no trailing colon when detail is None, got:\n{verbose}"
     );
+}
+
+#[test]
+fn signal_failures_report_exact_signal_names_and_captured_output() {
+    let cases: &[(i32, &str)] = &[
+        (6, "ended by signal 6 (SIGABRT)"),
+        (11, "ended by signal 11 (SIGSEGV)"),
+        (9, "ended by signal 9 (SIGKILL)"),
+        (8, "ended by signal 8 (SIGFPE)"),
+        (4, "ended by signal 4 (SIGILL)"),
+        (99, "ended by signal 99"),
+    ];
+    for &(sig, expected) in cases {
+        let mut out = String::new();
+        let failed = Failed {
+            run: CheckoutKey(key(1)),
+            micros: 4_000,
+            ended: Ended::Signal { number: sig },
+            output: Captured::of([3; 32], b"captured before crash\n"),
+        };
+        failure(&mut out, Style::text(80, false), &Ending { test: test_id(sig as u64), path: "m::crash", failed, at: None })
+            .expect("signal failure");
+        assert!(
+            out.contains(&format!("FAILED m::crash after 0.004 s: {expected}\n")),
+            "signal {sig} live line mismatch:\n{out}"
+        );
+        assert!(out.contains("captured before crash\n"), "signal {sig} output missing:\n{out}");
+        let entries = [Entry {
+            test: test_id(sig as u64),
+            path: "m::crash",
+            outcome: Outcome::Failed { ran: Missed::NoRecord, why: Failure::Signal { number: sig } },
+            not_kept_detail: None,
+        }];
+        let summary_text = render(Style::text(80, false), &entries, &[], 0);
+        assert!(
+            summary_text.contains(&format!("FAILED m::crash: {expected}\n")),
+            "signal {sig} summary line mismatch:\n{summary_text}"
+        );
+    }
 }

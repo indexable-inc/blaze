@@ -622,3 +622,17 @@ fn the_classifier_follows_its_table() {
     // A file and a variable of one name are two reads.
     assert_ne!(read_name(&Asked::File("HOME")), read_name(&Asked::Var("HOME")));
 }
+
+#[test]
+fn process_mode_parses_known_values_and_refuses_unknown() {
+    use crate::zygote::ProcessMode;
+
+    assert_eq!(ProcessMode::default(), ProcessMode::PerTest);
+    assert_eq!(ProcessMode::parse(""), Some(ProcessMode::PerTest));
+    assert_eq!(ProcessMode::parse("per-test"), Some(ProcessMode::PerTest));
+    assert_eq!(ProcessMode::parse("one"), Some(ProcessMode::One));
+    assert_eq!(ProcessMode::parse("threads"), None);
+    assert_eq!(ProcessMode::parse("ONE"), None);
+    assert_eq!(ProcessMode::PerTest.as_str(), "per-test");
+    assert_eq!(ProcessMode::One.as_str(), "one");
+}
