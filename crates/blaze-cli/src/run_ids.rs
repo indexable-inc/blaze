@@ -3406,8 +3406,12 @@ pub(crate) struct IdsLookup<'a> {
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    fn assert_covariant<'long: 'short, 'short>(r: RunIds<'long>, l: IdsLookup<'long>) -> (RunIds<'short>, IdsLookup<'short>) {
-        (r, l)
+    fn assert_covariant<'long: 'short, 'short>(
+        r: RunIds<'long>,
+        rr: ReadableRunIds<'long>,
+        l: IdsLookup<'long>,
+    ) -> (RunIds<'short>, ReadableRunIds<'short>, IdsLookup<'short>) {
+        (r, rr, l)
     }
     assert_send_sync::<IdsLookup<'static>>();
     let _ = assert_covariant;
@@ -3565,6 +3569,45 @@ pub(crate) struct RunIds<'a> {
     /// Where the proofs are read from; `None` until [`RunIds::reading`] (then a proof is
     /// [`Unread::NoSource`], never a guess).
     from: Option<ReadsFrom<'a>>,
+}
+
+/// Zero-cost proof that a [`RunIds`] table has been attached to a [`ReadsFrom`] proof source and
+/// settled via [`RunIds::reading`] (Rules 73, 74): workspace proof lookups are guaranteed to have
+/// a proof source attached.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadableRunIds<'a>(RunIds<'a>);
+
+impl<'a> ReadableRunIds<'a> {
+    /// Unwraps the inner [`RunIds`] view.
+    pub(crate) fn as_run_ids(self) -> RunIds<'a> {
+        self.0
+    }
+}
+
+impl<'a> core::ops::Deref for ReadableRunIds<'a> {
+    type Target = RunIds<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl BodyIds for ReadableRunIds<'_> {
+    fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+        self.0.body_check(item)
+    }
+
+    fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+        self.0.today(fact)
+    }
+
+    fn crate_fact(&self, item: ItemKey) -> Option<Read> {
+        self.0.crate_fact(item)
+    }
+
+    fn class(&self, item: ItemKey) -> CodeClass {
+        self.0.class(item)
+    }
 }
 
 #[inline]
@@ -4677,10 +4720,10 @@ impl<'a> RunIds<'a> {
 
     /// The table with its source of proofs: `from` is where each workspace body's [`Proof`] is
     /// read, by its check, and `R` when ([`Reading`]).
-    pub(crate) fn reading<R: Reading>(self, from: ReadsFrom<'a>) -> Result<RunIds<'a>, Unread> {
+    pub(crate) fn reading<R: Reading>(self, from: ReadsFrom<'a>) -> Result<ReadableRunIds<'a>, Unread> {
         let ids = RunIds { from: Some(from), ..self };
         R::settle(&ids)?;
-        Ok(ids)
+        Ok(ReadableRunIds(ids))
     }
 
     /// The table's workspace body rows.

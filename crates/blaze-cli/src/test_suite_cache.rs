@@ -49,7 +49,7 @@ use bstd::Cx;
 
 use crate::run_bytes::Sent;
 use crate::run_fault::{Named, Places, SiteShown};
-use crate::run_ids::{RunIds, Runnable};
+use crate::run_ids::{ReadableRunIds, RunIds, Runnable};
 use crate::run_parent::{
     self, Codes, FIRST_CALL_SPAN, HOW_FOUND, HOW_MADE, HOW_NO_RECORD, HOW_SPECIAL, HOW_STALE, Needs, ParentError, Resolve,
     Resolved, RunMaker, Start as _, Tally,
@@ -124,7 +124,7 @@ struct LazyVerifyingMaker<'a, 'h> {
     make_watch: MakeWatch<'static>,
     entry: Option<ItemKey>,
     start: MakerStart,
-    ids: RunIds<'h>,
+    ids: ReadableRunIds<'h>,
     enclosers: LocalEnclosers,
     shared_front: Option<&'a blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     maker: &'a mut Option<RunMaker<'h>>,
@@ -482,7 +482,7 @@ impl<'h> SuiteCache<'h> {
         test_entry: [u8; 32],
         codes: Codes,
         roots: &Roots<'_>,
-        ids: &RunIds<'h>,
+        ids: &ReadableRunIds<'h>,
         store: &mut dyn CodeStore,
         cx: &Cx,
         watch: &dyn Watch,
@@ -785,7 +785,7 @@ impl<'h> SuiteCache<'h> {
         row: usize,
         codes: Codes,
         roots: &Roots<'_>,
-        ids: &RunIds<'h>,
+        ids: &ReadableRunIds<'h>,
         store: &mut dyn CodeStore,
         cx: &Cx,
         watch: &dyn Watch,
@@ -967,7 +967,7 @@ impl<'h> SuiteCache<'h> {
         row: usize,
         epoch: u64,
         entry: &[u8],
-        ids: &RunIds<'h>,
+        ids: &ReadableRunIds<'h>,
         scratch_alloc: Alloc<'_>,
     ) -> Result<CrossSuiteVerdict, ParentError> {
         let Some(flight) = self.in_flight.get(&row).filter(|flight| flight.epoch == epoch) else {
@@ -1091,7 +1091,7 @@ impl<'h> SuiteCache<'h> {
         row: usize,
         epoch: u64,
         entry: &[u8],
-        ids: &RunIds<'h>,
+        ids: &ReadableRunIds<'h>,
         store: &mut dyn CodeStore,
         cx: &Cx,
         watch: &dyn Watch,
@@ -1446,7 +1446,7 @@ pub(crate) struct ChildResolver<'r, 'c, 'h, 'a> {
     pub roots: &'r Roots<'a>,
     pub test_entry: [u8; 32],
     pub codes: Codes,
-    pub ids: &'r RunIds<'h>,
+    pub ids: &'r ReadableRunIds<'h>,
     pub store: &'r mut dyn CodeStore,
     pub cx: &'r Cx,
     pub watch: &'r dyn Watch,
@@ -1472,7 +1472,7 @@ impl<'r, 'c, 'h, 'a> ChildResolver<'r, 'c, 'h, 'a> {
         roots: &'r Roots<'a>,
         test_entry: [u8; 32],
         codes: Codes,
-        ids: &'r RunIds<'h>,
+        ids: &'r ReadableRunIds<'h>,
         store: &'r mut dyn CodeStore,
         cx: &'r Cx,
         watch: &'r dyn Watch,

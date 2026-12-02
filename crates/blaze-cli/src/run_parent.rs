@@ -77,7 +77,7 @@ use bstd::path::{Path, PathError};
 use bstd::procs::Exit;
 
 use crate::run_bytes::{Kept, Sent, SentWhy};
-use crate::run_ids::{NotRunnable, RunIds, Runnable};
+use crate::run_ids::{NotRunnable, ReadableRunIds, Runnable};
 use crate::start_list::{self, Row, TodayGroup, TodayRows};
 
 /// Wire output buffer type accepted by `Down::encode` and `run.send`.
@@ -671,9 +671,9 @@ pub(crate) trait Gate: BodyIds {
     fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable>;
 }
 
-impl Gate for RunIds<'_> {
+impl Gate for ReadableRunIds<'_> {
     fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
-        RunIds::runnable(self, item)
+        self.as_run_ids().runnable(item)
     }
 }
 
@@ -902,7 +902,7 @@ fn prepare_publication<F: Front>(
 pub(crate) struct CommandFront<'h, 'c, 'r> {
     root: &'h Dir<ReadWrite>,
     names: &'c mut dyn FnMut() -> Result<(NamesRecords<'h>, crate::run_names::RunCrates<'h>), ParentError>,
-    ids: &'c mut dyn FnMut() -> Result<RunIds<'h>, ParentError>,
+    ids: &'c mut dyn FnMut() -> Result<ReadableRunIds<'h>, ParentError>,
     /// The typed reader's parts besides the ids (engine_body_record.rs `TypedFrom`).
     typed: crate::engine_body_record::TypedFrom<'h>,
     kept: Option<(NamesRecords<'h>, crate::run_names::RunCrates<'h>)>,
@@ -946,7 +946,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
     pub(crate) fn new(
         root: &'h Dir<ReadWrite>,
         names: &'c mut dyn FnMut() -> Result<(NamesRecords<'h>, crate::run_names::RunCrates<'h>), ParentError>,
-        ids: &'c mut dyn FnMut() -> Result<RunIds<'h>, ParentError>,
+        ids: &'c mut dyn FnMut() -> Result<ReadableRunIds<'h>, ParentError>,
         typed: crate::engine_body_record::TypedFrom<'h>,
         builder: Builder,
         heap: &'static blaze_own::Heap,
@@ -1476,7 +1476,7 @@ pub(crate) fn encode_built_lir_in<A: core::alloc::Allocator>(
 /// legacy `make` so `BZTV` and `BZIR01` hits never construct `RecordsProgram`.
 pub(crate) struct VerifiedRunMaker<'h> {
     inner: RunMaker<'h>,
-    ids: RunIds<'h>,
+    ids: ReadableRunIds<'h>,
     typed: crate::engine_body_record::TypedFrom<'h>,
     builder: Builder,
     unified_frame: Option<bstd::mem::Frame>,
@@ -1739,7 +1739,7 @@ impl Make for VerifiedRunMaker<'_> {
 
 impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
     type Start = Roots<'r>;
-    type Ids = RunIds<'h>;
+    type Ids = ReadableRunIds<'h>;
     type Maker = VerifiedRunMaker<'h>;
 
     fn start(&mut self) -> Result<Roots<'r>, ParentError> {
@@ -1748,11 +1748,11 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         special::run_roots(names.records, names.lang_crates, self.builder.settings.panic, self.exports, names.frame, self.heap.alloc(), self.alloc).map_err(ParentError::Roots)
     }
 
-    fn ids(&mut self) -> Result<RunIds<'h>, ParentError> {
+    fn ids(&mut self) -> Result<ReadableRunIds<'h>, ParentError> {
         (self.ids)()
     }
 
-    fn maker(&mut self, start: &Roots<'r>, ids: &RunIds<'h>) -> Result<VerifiedRunMaker<'h>, ParentError> {
+    fn maker(&mut self, start: &Roots<'r>, ids: &ReadableRunIds<'h>) -> Result<VerifiedRunMaker<'h>, ParentError> {
         let (names, crates) = self.names_and_crates()?;
         let tables = self.heap.alloc();
         let shared = self.heap.shared();
@@ -1778,7 +1778,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         let prefetch = PrefetchContext {
             root: self.root,
             crates,
-            typed: crate::engine_body_record::SyncTypedFrom { records: self.typed.records, ids: ids.lookup() },
+            typed: self.typed.sync_over(*ids),
             builder: self.builder,
             entry: start.maker_entry(),
             maker_start: start.maker_start,
@@ -1839,7 +1839,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
     fn record_made(
         &self,
         maker: &mut VerifiedRunMaker<'h>,
-        ids: &RunIds<'h>,
+        ids: &ReadableRunIds<'h>,
         symbol: CodeSymbol,
         tabled: ItemKey,
         name: &[u8],

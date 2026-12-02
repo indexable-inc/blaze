@@ -1,0 +1,290 @@
+//! Typed errors, explicit error-drop reasons, and owned error-formatting helpers for `blaze build`.
+
+use core::fmt;
+
+use blaze_export::ExportError;
+use blaze_own::{AString, Alloc, Box, SharedAlloc, String};
+use blaze_typeck::ItemKey;
+use bstd::fs::{FsError, HomeError};
+use bstd::mem::Frame;
+use bstd::path::PathError;
+
+use crate::run_ids::NotRunnable;
+use crate::{CliError, run_names};
+
+/// Why engine_export.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+pub(super) enum Ignore {
+    /// A worker's message could not be sent because the dispatcher closed the done channel: it
+    /// ended first (the export already returned its result or its error), so no one waits for it.
+    DispatcherEnded,
+    /// A worker's send was stopped by the command's cancellation: the dispatcher's own
+    /// `cx.check()` ends its wait on the same stop, so it does not wait for this message.
+    CommandStopped,
+    /// A worker's failure found while ending a run that already returned an error: the first
+    /// error is the one the export stops with.
+    AfterFailure,
+    /// Keeping the program's root failed, and the export stops with that error; the toolchain
+    /// root's own failure in the same checkpoint is the second one.
+    AfterRootFailure,
+    /// A worker's result could not be handed in time; the worker sends
+    /// `ExportFromWorker::HandStopped` instead, which fails the export naming the row.
+    HandStoppedTold,
+    /// A proc-macro runner answer that was not taken: the caller fails the export with the stop
+    /// (or, for a closed channel, the invariant panics).
+    ProcsAnswerNotTaken,
+    /// The error borrows the export's frame or crate list (`NativeError<'r>`), which the
+    /// command's error outlives: its words are the refusal returned.
+    KeptAsWords,
+    /// Optional snapshot probe for unified BZIR01 / extended head / dep body IR fast-path reuse:
+    /// a snapshot read refusal falls through to the regular lowering path.
+    SnapshotProbe,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::DispatcherEnded => "dispatcher-ended: the done channel was closed by the dispatcher, which ended first; no one waits for the message",
+            Ignore::CommandStopped => "command-stopped: the command was cancelled; the dispatcher's own cx.check ends its wait on the same stop",
+            Ignore::AfterFailure => "after-failure: a worker's failure found while ending an export that already stopped with an error; the first error is returned",
+            Ignore::AfterRootFailure => "after-root-failure: keeping the program root failed and the export stops with it; the toolchain root's failure in the same checkpoint is the second",
+            Ignore::HandStoppedTold => "hand-stopped-told: a worker's result was not taken in time; the worker sends HandStopped instead, which fails the export naming the row",
+            Ignore::ProcsAnswerNotTaken => "procs-answer-not-taken: the proc-macro runner answer was not taken; the stop it returns fails the export",
+            Ignore::KeptAsWords => "kept-as-words: the export's refusal holds the error's words, which are returned: the error borrows the export's frame or crate list (`NativeError<'r>`) and the command's error outlives both",
+            Ignore::SnapshotProbe => "snapshot-probe: optional snapshot fast-path lookup for BZIR01/head reuse failed; returning None falls through to regular lowering",
+        }
+    }
+}
+
+/// Why `blaze export` stopped before writing a valid executable, naming the thing (rule 19).
+#[derive(Debug)]
+pub enum ExportCliError {
+    /// This host architecture/OS has no native executable writer in `blaze-export`.
+    UnsupportedHost,
+    /// Could not reserve the export scratch frame.
+    Frame,
+    /// Native C image layout or export resolution failed.
+    Native { shown: AString<'static> },
+    /// Building the code builder configuration failed.
+    Builder(crate::run_parent::ParentError),
+    /// Computing the program's entry roots failed.
+    Roots { shown: AString<'static> },
+    /// A reached workspace body did not check clean (the call/reachability gate, D151).
+    NotChecked {
+        krate: AString<'static>,
+        function: ItemKey,
+        symbol: [u8; 32],
+        row: usize,
+        reached: usize,
+        compiled: usize,
+        cached: usize,
+        why: NotRunnable,
+    },
+    /// Stepping an instance/static/TLS row in the reachability walk failed.
+    Walk { symbol: [u8; 32], shown: AString<'static> },
+    /// One or more reached functions emitted unbuilt stubs while `--deny-stubs` was active.
+    UnbuiltStubs { count: usize },
+    /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
+    /// so the jobs queued to it would never finish: the export stops with its error.
+    WorkerNames { worker: usize, why: run_names::NamesInError },
+    /// Parallel code worker `worker`'s epoch frame could not be reserved: as `WorkerNames`.
+    WorkerFrame { worker: usize, why: bstd::mem::MemError },
+    /// Parallel code worker `worker`'s result for walk row `row` was not taken by the dispatcher
+    /// within `EXPORT_HAND_WAIT` (`stopped`): the row has no result, so the export stops.
+    WorkerHand { worker: usize, row: usize, stopped: bstd::Stopped },
+    /// The proc-macro runner answer for code worker `worker` was not taken within
+    /// `EXPORT_HAND_WAIT` (`stopped`): the worker's wait ends and its names records fail.
+    ProcsAnswer { worker: usize, stopped: bstd::Stopped },
+    /// Whole-program cross-function LIR inlining and LTO emission failed.
+    Lto { shown: AString<'static> },
+    /// The local LTO cache's store refused (the first fault of the run, [`LtoCacheFault`]).
+    LtoCache(LtoCacheFault),
+    /// Making a special record (TLS getter or ender) failed.
+    Special { what: &'static str, shown: AString<'static> },
+    /// Reading a code or datum entry from the store failed.
+    Store { symbol: [u8; 32], shown: AString<'static> },
+    /// The store refused the read of the post-LTO record of `symbol` (`LtoCached` row).
+    StoreRead { symbol: [u8; 32], why: blaze_cas::plain::LentError },
+    /// Loading or saving the export's verified-body cache failed (`at`: `load` or `save`).
+    VerifiedCache { at: &'static str, why: crate::test_cache::CacheError },
+    /// A code or datum entry was missing from the store right after stepping.
+    MissingEntry { symbol: [u8; 32] },
+    /// Decoding a code entry, code record, or datum record failed.
+    Decode { symbol: [u8; 32], what: &'static str, shown: AString<'static> },
+    /// Resolving an item-relative source position row failed.
+    Position { symbol: [u8; 32], shown: AString<'static> },
+    /// Materializing a position-free code record failed.
+    Materialize { symbol: [u8; 32], shown: AString<'static> },
+    /// `blaze_export::export` refused the program.
+    Export(ExportError),
+    /// Decoding or validating a `mode=jit-exec` manifest failed.
+    JitManifest { shown: AString<'static> },
+    /// Preparing or patching the JIT-on-call launcher executable failed.
+    JitLauncher { shown: AString<'static> },
+    /// The launcher beside the running blaze could not be named (own_process.rs `launcher_beside`).
+    LauncherBeside(crate::own_process::OwnError),
+    /// Reading the cross-run `BPG1` PGO profile failed: the store's refusal or the record's.
+    Pgo(crate::pgo_store::PgoStoreError),
+    /// Persisting the closing program or toolchain store root failed (Rule 3: never silently drop roots).
+    KeepRoots { class: &'static str, why: crate::store::roots::RootError },
+    /// The store refused a write or a commit that keeps the export's records (`class` names
+    /// which: dep/toolchain typed bodies, the walk's LTO LIR cache, the closing commit).
+    KeepStore { class: &'static str, why: blaze_cas::plain::LentError },
+    /// The code store could not show its program code entries persisted.
+    KeepCode(blaze_ladder::code_records::StoreError),
+    /// Invalid output path supplied via `-o` / `--output`.
+    BadOutputPath { path: AString<'static>, why: OutputPathIssue },
+    /// Opening the output folder failed.
+    OutputHome(HomeError),
+    /// Output path validation failed.
+    OutputPath(PathError),
+    /// Reading a previous output executable or `.blaze-slots` sidecar failed (Rule 3).
+    ReadOutput(FsError),
+    /// Publishing the output executable failed.
+    WriteOutput(FsError),
+    /// Marking the published file executable (`0o755`) failed.
+    #[cfg(unix)]
+    Chmod { path: AString<'static>, errno: blaze_sys::Errno },
+}
+
+/// Why the local LTO cache (`HomeLtoCache`) stopped: its first store fault, kept and returned
+/// after the LTO pass, each naming the key and the store's own error.
+#[derive(Debug)]
+pub(crate) enum LtoCacheFault {
+    /// The record under `key` is not a code record.
+    Tag { key: [u8; 32], tag: blaze_keyed::kind::Tag },
+    /// The store refused the read of `key`.
+    Read { key: [u8; 32], why: AString<'static> },
+    /// The store refused to commit the cache's arena.
+    Commit { why: AString<'static> },
+    /// The store refused the write of `key`.
+    Write { key: [u8; 32], why: AString<'static> },
+}
+
+impl fmt::Display for LtoCacheFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LtoCacheFault::Tag { key, tag } => write!(f, "local LTO cache key {} has unexpected tag {tag:?}", Hex(key)),
+            LtoCacheFault::Read { key, why } => write!(f, "reading local LTO cache key {}: {why}", Hex(key)),
+            LtoCacheFault::Commit { why } => write!(f, "committing local LTO cache arena: {why}"),
+            LtoCacheFault::Write { key, why } => write!(f, "writing local LTO cache key {}: {why}", Hex(key)),
+        }
+    }
+}
+
+pub(super) struct Hex<'a>(pub(super) &'a [u8; 32]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0.iter() {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for ExportCliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExportCliError::UnsupportedHost => write!(f, "blaze build: only arm64 macOS and arm64 Linux hosts are supported (engine_export.rs)"),
+            ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
+            ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
+            ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
+            ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::NotChecked { krate, function, symbol, row, reached, compiled, cached, why } => write!(
+                f,
+                "blaze build: reached fn {:#x} in crate `{}` (symbol {}; row {row}/{reached}, {compiled} compiled, {cached} cached) may not be built: {why} (engine_export.rs)",
+                function.0,
+                krate.as_str(),
+                Hex(symbol)
+            ),
+            ExportCliError::Walk { symbol, shown } => write!(f, "blaze build: compiling symbol {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::UnbuiltStubs { count } => write!(f, "blaze build: refused {count} unbuilt stub(s) (--deny-stubs)"),
+            ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
+            ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),
+            ExportCliError::WorkerHand { worker, row, stopped } => write!(f, "blaze build: code worker {worker}'s result for walk row {row} was not taken by the dispatcher: {stopped} (engine_export.rs `run_export_worker_epoch`)"),
+            ExportCliError::ProcsAnswer { worker, stopped } => write!(f, "blaze build: the proc-macro runner answer for code worker {worker} was not taken: {stopped} (engine_export.rs `walk_remaining_parallel`)"),
+            ExportCliError::Lto { shown } => write!(f, "blaze build: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::LtoCache(fault) => write!(f, "blaze build: {fault} (engine_export.rs `HomeLtoCache`)"),
+            ExportCliError::Special { what, shown } => write!(f, "blaze build: building {what}: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::Store { symbol, shown } => write!(f, "blaze build: reading code entry {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::StoreRead { symbol, why } => write!(f, "blaze build: reading the post-LTO record of {}: {why} (engine_export.rs)", Hex(symbol)),
+            ExportCliError::VerifiedCache { at, why } => write!(f, "blaze build: {at} of the verified-body cache failed: {why} (engine_export.rs)"),
+            ExportCliError::MissingEntry { symbol } => write!(f, "blaze build: code entry {} missing from store after step (engine_export.rs)", Hex(symbol)),
+            ExportCliError::Decode { symbol, what, shown } => write!(f, "blaze build: decoding {what} {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::Position { symbol, shown } => write!(f, "blaze build: resolving source position in {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::Materialize { symbol, shown } => write!(f, "blaze build: materializing position-free record {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::Export(error) => write!(f, "blaze build: {error}"),
+            ExportCliError::JitManifest { shown } => write!(f, "blaze jit-exec: manifest: {} (jit_exec.rs)", shown.as_str()),
+            ExportCliError::JitLauncher { shown } => write!(f, "blaze build: jit launcher: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::LauncherBeside(why) => write!(f, "blaze build: jit launcher: {why} (engine_export.rs)"),
+            ExportCliError::Pgo(why) => write!(f, "blaze build: {why} (pgo_store.rs)"),
+            ExportCliError::KeepRoots { class, why } => write!(f, "blaze build: keeping {class} root failed: {why} (engine_export.rs)"),
+            ExportCliError::KeepStore { class, why } => write!(f, "blaze build: keeping {class} in the store failed: {why} (engine_export.rs)"),
+            ExportCliError::KeepCode(why) => write!(f, "blaze build: keeping program code entries failed: {why} (engine_export.rs `checkpoint_export_roots`)"),
+            ExportCliError::BadOutputPath { path, why } => write!(f, "blaze build: invalid output path `{}`: {why} (engine_export.rs)", path.as_str()),
+            ExportCliError::OutputHome(error) => write!(f, "blaze build: output directory: {error} (engine_export.rs)"),
+            ExportCliError::OutputPath(error) => write!(f, "blaze build: output path: {error} (engine_export.rs)"),
+            ExportCliError::ReadOutput(error) => write!(f, "blaze build: reading previous executable or sidecar: {error} (engine_export.rs)"),
+            ExportCliError::WriteOutput(error) => write!(f, "blaze build: writing executable: {error} (engine_export.rs)"),
+            #[cfg(unix)]
+            ExportCliError::Chmod { path, errno } => write!(f, "blaze build: chmod 0755 `{}` failed: {errno:?} (engine_export.rs)", path.as_str()),
+        }
+    }
+}
+
+impl core::error::Error for ExportCliError {}
+
+pub(super) fn owned_str(text: &str, alloc: Alloc<'static>) -> AString<'static> {
+    let mut s = String::new_in(alloc);
+    s.push_str(text);
+    s
+}
+
+pub(super) fn owned_fmt(args: fmt::Arguments<'_>, frame: &Frame, alloc: Alloc<'static>) -> AString<'static> {
+    let formatted = bstd::mem::format_in!(frame, "{args}");
+    owned_str(formatted.as_str(), alloc)
+}
+
+pub(crate) fn owned_fmt_err(args: fmt::Arguments<'_>, frame: &Frame, alloc: Alloc<'static>) -> AString<'static> {
+    owned_fmt(args, frame, alloc)
+}
+
+pub(super) fn box_err(error: ExportCliError, heap: &'static blaze_own::Heap) -> CliError {
+    CliError::Export(Box::new_in(error, heap.alloc()))
+}
+
+pub(super) fn export_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> String<SharedAlloc<'static>> {
+    use core::fmt::Write as _;
+    let mut s = String::new_in(alloc);
+    let _ = write!(s, "{why}");
+    s
+}
+
+/// Why an `-o` / `--output` path was rejected before writing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OutputPathIssue {
+    Empty,
+    IsDirectory,
+    NoSeparator,
+    InvalidFileName,
+    FilesystemRoot,
+    InvalidDirectory,
+    DottedDirectory,
+    ContainsNulOrTooLong,
+}
+
+impl fmt::Display for OutputPathIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OutputPathIssue::Empty => f.write_str("output path is empty"),
+            OutputPathIssue::IsDirectory => f.write_str("output path names a directory, not a file"),
+            OutputPathIssue::NoSeparator => f.write_str("absolute output path has no separator"),
+            OutputPathIssue::InvalidFileName => f.write_str("output file name is invalid"),
+            OutputPathIssue::FilesystemRoot => f.write_str("cannot write directly into filesystem root `/`"),
+            OutputPathIssue::InvalidDirectory => f.write_str("output directory is invalid"),
+            OutputPathIssue::DottedDirectory => f.write_str("output directory contains empty or dotted segment"),
+            OutputPathIssue::ContainsNulOrTooLong => f.write_str("path contains NUL or exceeds 4095 bytes"),
+        }
+    }
+}

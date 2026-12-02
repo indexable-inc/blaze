@@ -135,7 +135,7 @@ mod engine_answer;
 mod engine_answer_rows;
 mod engine_check;
 mod engine_dry;
-mod engine_export;
+mod build;
 mod engine_ready_edit;
 mod engine_ready_check;
 mod engine_bodies;
@@ -317,9 +317,9 @@ pub enum CliError {
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
     Inspect(blaze_own::Box<blaze_ladder::front2::inspect::InspectError, blaze_own::Alloc<'static>>),
-    /// `blaze build` failed to build or write the standalone executable (engine_export.rs).
+    /// `blaze build` failed to build or write the executable (build/mod.rs).
     /// Boxed in the process heap (`CliError`'s size cap).
-    Export(blaze_own::Box<engine_export::ExportCliError, blaze_own::Alloc<'static>>),
+    Export(blaze_own::Box<build::ExportCliError, blaze_own::Alloc<'static>>),
     /// `blaze completions`, `blaze man`, or `blaze __complete` failed (shell_assets.rs).
     ShellAssets(blaze_own::String<blaze_own::Alloc<'static>>),
 }
@@ -1081,7 +1081,7 @@ fn command(
         "run" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run),
         "test" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
-        "build" => engine_export::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "build" => build::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),

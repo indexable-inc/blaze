@@ -222,7 +222,7 @@ pub(crate) fn crates_unasked(list: &CrateList<'static>) -> std::vec::Vec<CrateAt
 /// populated ONLY for closed dependency crates (`CrateAt::closed`: toolchain and external crates
 /// with no workspace member in their transitive closure). Workspace members are never queried.
 pub(crate) fn closed_crates_from_answer(
-    list: &CrateList<'static>,
+    list: &CrateList<'_>,
     names_at: &dyn Fn(Name) -> Option<blaze_drive::Input>,
     alloc: SharedAlloc<'static>,
 ) -> blaze_own::Vec<CrateAt, SharedAlloc<'static>> {
@@ -318,13 +318,13 @@ impl blaze_ladder::front2::program::lazy::FrozenHeadSource for StandingFrozenHea
 }
 
 /// Each crate of `list`, in its order (each closed but a member, until [`close`]).
-fn each_crate(list: &CrateList<'static>, names: crate::engine_names::NamesInputs<'_, '_>, push: &mut dyn FnMut(CrateAt)) {
+fn each_crate(list: &CrateList<'_>, names: crate::engine_names::NamesInputs<'_, '_>, push: &mut dyn FnMut(CrateAt)) {
     each_crate_by(list, &|name: Name| names.input_of(name).map(|input| input.at), push);
 }
 
 /// Each crate of `list`, in its order, its names record's key from `names_at` (by its
 /// `CrateScope` name).
-fn each_crate_by(list: &CrateList<'static>, names_at: &dyn Fn(Name) -> Option<Key>, push: &mut dyn FnMut(CrateAt)) {
+fn each_crate_by(list: &CrateList<'_>, names_at: &dyn Fn(Name) -> Option<Key>, push: &mut dyn FnMut(CrateAt)) {
     for at in 0..CrateGraph::len(list) {
         let key = list.key(at);
         let names_at = names_at(blaze_drive::key::crate_scope_name(&key));
@@ -338,7 +338,7 @@ fn each_crate_by(list: &CrateList<'static>, names_at: &dyn Fn(Name) -> Option<Ke
 /// `crates` (the list's rows, in its order) each closed or open over the list's edges. Closed is
 /// a greatest fixed point: a member is open, and a crate with an open dependency is open; each
 /// round opens at least one crate or ends, so at most `len` rounds (rule 18).
-fn close(list: &CrateList<'static>, crates: &mut [CrateAt]) {
+fn close(list: &CrateList<'_>, crates: &mut [CrateAt]) {
     for _ in 0..CrateGraph::len(list) {
         let mut opened = false;
         for at in 0..crates.len() {

@@ -74,7 +74,7 @@ use bstd::procs::{ChannelError, Exit, GRACE, Held, Message, OutPipe, ParentDeath
 
 use crate::code_store::HomeCodeStore;
 use crate::run_names::{Found, TestRows, TestUnit};
-use crate::run_ids::RunIds;
+use crate::run_ids::{ReadableRunIds, RunIds};
 use crate::run_loop::LoopError as RunLoopError;
 use crate::run_parent::{self, CodeRefusal, Codes, Needs, ParentError, RECORDS, WRITE_BOUND};
 
@@ -3505,7 +3505,7 @@ pub(crate) struct Launched<'c, 'h, 'a> {
     pub args: &'c [&'c str],
     pub tests: TestRows<'c>,
     pub names: NamesRecords<'h>,
-    pub ids: &'c RunIds<'h>,
+    pub ids: &'c ReadableRunIds<'h>,
     pub builder: Builder,
     pub lent: &'c CommandLent,
     pub tables: Alloc<'static>,
@@ -5534,7 +5534,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
         err: &bstd::out::Out,
         suites: &[Option<Suite<'_, 'h>>],
         bins: &[crate::test_bins::BinSuite<'a, 'h>],
-        ids: &RunIds<'id>,
+        ids: &ReadableRunIds<'id>,
         typed: crate::engine_body_record::TypedFrom<'id>,
         certificate: crate::start_list::Certificate,
         config: LoopConfig<'a>,
@@ -5824,7 +5824,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, D: blaze_core::Driver>(
     fronts: &[SuiteFront],
     backing_heads: Option<&blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
     shared_alloc: SharedAlloc<'static>,
-    bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &RunIds<'id>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
+    bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &ReadableRunIds<'id>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
     args: &[&str], lent: &CommandLent, tables: Alloc<'static>, watch: &dyn Watch, make_watch: blaze_ladder::run::make_one::MakeWatch<'static>, frame: &Frame,
     alloc: Alloc<'a>, relay: Option<&CodeRelay<'_>>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
     steps_left: usize, most: usize, locations: &[Location], cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
@@ -6441,7 +6441,7 @@ mod zero_spawn_tests {
 
     use crate::run_ids::{
         Answer, Asked as IdsAsked, BodyFacts, BodyReads, BodyScratch, ByNeed, Checked, CrateTable, Most, Place, Proof, ProofFold,
-        ReadsFrom, RunIds, RunIdsError, Seen, Today, Unread, WorkspaceBody,
+        ReadableRunIds, ReadsFrom, RunIds, RunIdsError, Seen, Today, Unread, WorkspaceBody,
     };
     use crate::store::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx};
 
@@ -6545,7 +6545,7 @@ mod zero_spawn_tests {
         proofs: &'a StandingProofs,
         asked: &'a IdsAsked,
         bump: blaze_own::Bump<'a>,
-    ) -> RunIds<'a> {
+    ) -> ReadableRunIds<'a> {
         let file0 = Name::file(b"a/src/lib.rs");
         let file1 = Name::file(b"b/src/lib.rs");
         let bodies = [

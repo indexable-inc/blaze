@@ -248,7 +248,7 @@ mod tests {
                 &workspace_root,
                 row,
                 domain,
-                Some(("crates/blaze-cli/src/engine_export.rs", b"// simulated cli edit\n")),
+                Some(("crates/blaze-cli/src/build/mod.rs", b"// simulated cli edit\n")),
             );
             assert_eq!(with_cli_edit, expected, "editing blaze-cli glue must keep {} stable", row.name());
         }
@@ -364,7 +364,7 @@ mod tests {
             "crates/blaze-ladder/src/lib.rs",
             "crates/blaze-export/src/lib.rs",
             "crates/blaze-cli/src/main.rs",
-            "crates/blaze-cli/src/engine_export.rs",
+            "crates/blaze-cli/src/build/mod.rs",
         ] {
             let edited = walk_workspace_pack_file_items(
                 &workspace_root,
