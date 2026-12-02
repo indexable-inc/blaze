@@ -19,208 +19,41 @@
 //!   reopening them via [`TypedCodeWindow::reopen_for_write`].
 
 use core::{
-    cell::UnsafeCell,
     fmt,
     marker::PhantomData,
-    mem::{align_of, size_of},
+    mem::size_of,
     ptr::NonNull,
 };
 
+pub use crate::ghost::{GhostCell, GhostToken};
 use crate::{Brand, with_brand};
 
 // =================================================================================================
-// GhostToken & GhostCell
+// GhostToken & GhostCell bridges to Perm / SharedPerm
 // =================================================================================================
 
-/// Unique, unforgeable zero-sized permission token governing all [`GhostCell<'id, T>`] values
-/// carrying the same invariant lifetime brand `'id`.
-///
-/// Constructible only inside [`GhostToken::new`], which mints a fresh higher-ranked `'id` that
-/// cannot unify with any other token's brand. Because `GhostToken` is neither `Copy` nor `Clone`,
-/// Rust's borrow checker enforces single-writer / multiple-reader access across every `'id` cell:
-///
-/// - `&GhostToken<'id>` allows arbitrary simultaneous [`GhostCell::borrow`] shared reads.
-/// - `&mut GhostToken<'id>` allows exclusive [`GhostCell::borrow_mut`] writes.
-///
-/// # Compile-time brand isolation
-///
-/// ```compile_fail
-/// use blaze_own::perm_token::{GhostCell, GhostToken};
-///
-/// GhostToken::new(|tok_a| {
-///     let cell = GhostCell::new(10u32);
-///     GhostToken::new(|tok_b| {
-///         let _ = cell.borrow(&tok_b);
-///     });
-///     let _ = cell.borrow(&tok_a);
-/// });
-/// ```
-pub struct GhostToken<'id> {
-    brand: Brand<'id>,
-}
-
-const _: () = assert!(size_of::<GhostToken<'_>>() == 0);
-
-impl fmt::Debug for GhostToken<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("GhostToken")
-    }
-}
-
-impl GhostToken<'_> {
-    /// Creates a fresh, unforgeable [`GhostToken<'id>`] for the duration of `f`.
-    ///
-    /// The higher-ranked `for<'id>` bound guarantees that two calls to `GhostToken::new` produce
-    /// distinct invariant brands that can never be unified.
-    #[inline]
-    pub fn new<R>(f: impl for<'id> FnOnce(GhostToken<'id>) -> R) -> R {
-        with_brand(|brand| f(GhostToken { brand }))
-    }
-}
-
 impl<'id> GhostToken<'id> {
-    /// Returns the copyable invariant [`Brand<'id>`] identifying this token's scope.
-    ///
-    /// `Brand<'id>` carries identity only and grants no read or write access to any cell.
-    #[inline]
-    pub const fn brand(&self) -> Brand<'id> {
-        self.brand
-    }
-
     /// Consumes this token and narrows it into a linear [`Perm<'id, T>`] token for `T`.
     ///
     /// Consuming `self` guarantees at most one mutable permission token exists for `'id`.
     #[inline]
     pub const fn into_perm<T: ?Sized>(self) -> Perm<'id, T> {
-        Perm { brand: self.brand, _target: PhantomData }
+        Perm { brand: self.brand(), _target: PhantomData }
     }
 
     /// Consumes this token and permanently freezes `'id` into a copyable read-only
     /// [`SharedPerm<'id, T>`].
     #[inline]
     pub const fn into_shared<T: ?Sized>(self) -> SharedPerm<'id, T> {
-        SharedPerm { brand: self.brand, _target: PhantomData }
-    }
-
-    /// Shared read of `cell` using `&self`.
-    #[inline]
-    pub fn borrow<'a, T: ?Sized>(&'a self, cell: &'a GhostCell<'id, T>) -> &'a T {
-        cell.borrow(self)
-    }
-
-    /// Exclusive mutable borrow of `cell` using `&mut self`.
-    #[inline]
-    pub fn borrow_mut<'a, T: ?Sized>(&'a mut self, cell: &'a GhostCell<'id, T>) -> &'a mut T {
-        cell.borrow_mut(self)
-    }
-}
-
-/// A `#[repr(transparent)]` cell whose runtime layout is identical to `T` (**0 bytes** overhead),
-/// governed statically by a [`GhostToken<'id>`], [`Perm<'id, T>`], or [`SharedPerm<'id, T>`].
-///
-/// Unlike `core::cell::RefCell`, borrow checking happens entirely at compile time via the
-/// external permission token: multiple `&GhostCell<'id, T>` aliases (such as intrusive doubly-linked
-/// list `prev`/`next` pointers or graph edges) may coexist freely while mutation remains statically
-/// exclusive.
-#[repr(transparent)]
-pub struct GhostCell<'id, T: ?Sized> {
-    _brand: PhantomData<Brand<'id>>,
-    value: UnsafeCell<T>,
-}
-
-const _: () = {
-    assert!(size_of::<GhostCell<'_, u64>>() == size_of::<u64>());
-    assert!(align_of::<GhostCell<'_, u64>>() == align_of::<u64>());
-    assert!(size_of::<GhostCell<'_, [u8; 32]>>() == 32);
-};
-
-// SAFETY: A `GhostCell<'id, T>` can only be dereferenced through an `'id`-branded token.
-// Shared access via `&GhostToken<'id>`, `&Perm<'id, T>`, or `SharedPerm<'id, T>` hands out `&T`,
-// which is sound across threads when `T: Sync`. Exclusive access via `&mut GhostToken<'id>` or
-// `&mut Perm<'id, T>` hands out `&mut T` (allowing `mem::replace` across threads when the token
-// is moved), which is sound across threads when `T: Send`.
-unsafe impl<T: ?Sized + Send + Sync> Sync for GhostCell<'_, T> {}
-
-impl<T> GhostCell<'_, T> {
-    /// Wraps `value` in a [`GhostCell`] with zero runtime overhead.
-    #[inline]
-    pub const fn new(value: T) -> Self {
-        Self { _brand: PhantomData, value: UnsafeCell::new(value) }
-    }
-
-    /// Consumes the cell and returns the inner value.
-    #[inline]
-    pub fn into_inner(self) -> T {
-        self.value.into_inner()
-    }
-}
-
-impl<'id, T> GhostCell<'id, T> {
-    /// Reinterprets an exclusive `&mut T` as `&mut GhostCell<'id, T>` in place.
-    #[inline]
-    pub fn from_mut<'a>(value: &'a mut T) -> &'a mut Self
-    where
-        'id: 'a,
-    {
-        let ptr: *mut Self = (&raw mut *value).cast();
-        // SAFETY: `GhostCell<'id, T>` is `#[repr(transparent)]` over `UnsafeCell<T>`, which is
-        // `#[repr(transparent)]` over `T`; `value` is a live, uniquely borrowed `&mut T`.
-        unsafe { &mut *ptr }
-    }
-
-    /// Reinterprets a mutable slice `&mut [T]` as `&mut [GhostCell<'id, T>]` in place.
-    #[inline]
-    pub fn from_slice_mut<'a>(slice: &'a mut [T]) -> &'a mut [Self]
-    where
-        'id: 'a,
-    {
-        let ptr: *mut Self = slice.as_mut_ptr().cast();
-        let len = slice.len();
-        // SAFETY: `GhostCell<'id, T>` is `#[repr(transparent)]` over `T` with identical size and
-        // alignment; `slice` is a valid, uniquely borrowed mutable slice of `len` elements.
-        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
-    }
-
-    /// Replaces the contained value using exclusive `&mut GhostToken<'id>`, returning the old one.
-    #[inline]
-    pub fn replace(&self, value: T, token: &mut GhostToken<'id>) -> T {
-        core::mem::replace(self.borrow_mut(token), value)
-    }
-
-    /// Takes the contained value, replacing it with `T::default()`.
-    #[inline]
-    pub fn take(&self, token: &mut GhostToken<'id>) -> T
-    where
-        T: Default,
-    {
-        core::mem::take(self.borrow_mut(token))
+        SharedPerm { brand: self.brand(), _target: PhantomData }
     }
 }
 
 impl<'id, T: ?Sized> GhostCell<'id, T> {
-    /// Returns a shared reference `&T`, proven alias-free against writers by `&GhostToken<'id>`.
-    #[inline]
-    pub fn borrow<'a>(&'a self, _token: &'a GhostToken<'id>) -> &'a T {
-        let ptr = self.value.get();
-        // SAFETY: Holding `&'a GhostToken<'id>` proves no `&mut GhostToken<'id>` or
-        // `&mut Perm<'id, _>` exists for `'a` (the `'id` token is unique and linear), so no
-        // mutable reference can alias `ptr` during `'a`.
-        unsafe { &*ptr }
-    }
-
-    /// Returns an exclusive mutable reference `&mut T`, proven unique by `&mut GhostToken<'id>`.
-    #[inline]
-    pub fn borrow_mut<'a>(&'a self, _token: &'a mut GhostToken<'id>) -> &'a mut T {
-        let ptr = self.value.get();
-        // SAFETY: Holding `&'a mut GhostToken<'id>` proves exclusive access across all
-        // `'id`-branded cells for `'a`; no other `&T` or `&mut T` to `ptr` can exist.
-        unsafe { &mut *ptr }
-    }
-
     /// Returns a shared reference `&T`, proven alias-free against writers by `&Perm<'id, T>`.
     #[inline]
     pub fn borrow_perm<'a>(&'a self, _perm: &'a Perm<'id, T>) -> &'a T {
-        let ptr = self.value.get();
+        let ptr = self.as_ptr();
         // SAFETY: Holding `&'a Perm<'id, T>` proves no mutable `'id` permission exists for `'a`.
         unsafe { &*ptr }
     }
@@ -228,7 +61,7 @@ impl<'id, T: ?Sized> GhostCell<'id, T> {
     /// Returns an exclusive mutable reference `&mut T`, proven unique by `&mut Perm<'id, T>`.
     #[inline]
     pub fn borrow_perm_mut<'a>(&'a self, _perm: &'a mut Perm<'id, T>) -> &'a mut T {
-        let ptr = self.value.get();
+        let ptr = self.as_ptr();
         // SAFETY: Holding `&'a mut Perm<'id, T>` proves exclusive mutable access across `'id` for
         // `'a`; no other `&T` or `&mut T` to `ptr` can exist.
         unsafe { &mut *ptr }
@@ -237,43 +70,11 @@ impl<'id, T: ?Sized> GhostCell<'id, T> {
     /// Returns a shared reference `&T` using a permanently frozen [`SharedPerm<'id, T>`].
     #[inline]
     pub fn borrow_shared<'a>(&'a self, _perm: SharedPerm<'id, T>) -> &'a T {
-        let ptr = self.value.get();
+        let ptr = self.as_ptr();
         // SAFETY: `SharedPerm<'id, T>` can only be created by consuming the sole mutable `'id`
         // token (`GhostToken<'id>` or `Perm<'id, T>`). No mutable borrow of any `'id`-branded cell
         // can ever be formed again, so shared `&'a T` access is sound for all `'a`.
         unsafe { &*ptr }
-    }
-
-    /// Returns an exclusive reference `&mut T` when the cell itself is uniquely borrowed.
-    #[inline]
-    pub fn get_mut(&mut self) -> &mut T {
-        self.value.get_mut()
-    }
-
-    /// Returns the raw pointer to the inner value.
-    #[inline]
-    pub const fn as_ptr(&self) -> *mut T {
-        self.value.get()
-    }
-}
-
-impl<T> From<T> for GhostCell<'_, T> {
-    #[inline]
-    fn from(value: T) -> Self {
-        Self::new(value)
-    }
-}
-
-impl<T: Default> Default for GhostCell<'_, T> {
-    #[inline]
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
-impl<T: ?Sized> fmt::Debug for GhostCell<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("GhostCell { .. }")
     }
 }
 
@@ -357,7 +158,9 @@ impl<'id, T: ?Sized> Perm<'id, T> {
     /// scope.
     #[inline]
     pub const fn into_token(self) -> GhostToken<'id> {
-        GhostToken { brand: self.brand }
+        // SAFETY: `self` is the sole exclusive permission for `'id` and is consumed here, so no
+        // duplicate `GhostToken<'id>`, `Perm<'id, _>`, or `SharedPerm<'id, _>` can coexist.
+        unsafe { GhostToken::from_exclusive_brand() }
     }
 }
 
