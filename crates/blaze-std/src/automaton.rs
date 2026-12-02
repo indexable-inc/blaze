@@ -7,16 +7,22 @@
 //!
 //! - **Composable byte/regex-subset patterns ([`Pat`], [`compile_byte_dfa`], [`ByteDfa`],
 //!   [`ByteDfa8`])**: Glushkov NFA -> subset-constructed DFA with **256-byte equivalence-class
-//!   compression** (`class_map: [u8; 256]`) and accepting pattern bitsets (`u128` / `u64`).
-//!   Supports [`Pat::Lit`], [`Pat::Seq`], [`Pat::Alt`], [`Pat::AnyOf`], and [`Pat::ByteRange`].
+//!   compression** (`class_map: [u8; 256]`), **power-of-2 shift-stride indexing**
+//!   (`(state << CLASS_SHIFT) | class`, zero multiply on the state-step critical path),
+//!   **16-byte / 64-byte SIMD/NEON nibble-mask (`Teddy`) anchor skip** at `state == 0` via safe
+//!   `core::simd::Simd::<u8, 16>::swizzle_dyn` (`tbl` on AArch64, `pshufb` on SSSE3+), and
+//!   accepting pattern bitsets (`u128` / `u64`).
 //! - **Multi-pattern token/symbol streams ([`TokenPattern`], [`compile_token_dfa`],
-//!   [`TokenDfa`])**: Aho-Corasick DFA-DAG with **symbol equivalence-class compression**,
+//!   [`TokenDfa`])**: Aho-Corasick DFA-DAG with **symbol equivalence-class compression**
+//!   (ordered so dead + non-starter classes bypass all transition tables at `state == 0`),
 //!   **interior/leaf state partitioning** (accepting leaf states allocate zero transition rows),
 //!   and **Tarjan-Yao First-Fit Decreasing row-displacement (comb) packing** (`base`/`check`/`next`
-//!   plus direct O(1) `root` lookup). Compresses sparse multi-pattern token tables by >15x so
-//!   100+ token sequence rules stay inside a few kilobytes of L1 cache with a single `u16` state.
+//!   plus direct O(1) `root` lookup).
 
 #![forbid(unsafe_code)]
+
+use core::simd::Simd;
+use core::simd::num::SimdUint;
 
 /// Sentinel indicating no pattern ends at a state or follows in a match list.
 pub const NO_MATCH: u16 = u16::MAX;
@@ -94,6 +100,9 @@ impl Pat {
 pub struct ByteDfaDims {
     pub states: usize,
     pub classes: usize,
+    /// Power-of-2 column stride (`classes.next_power_of_two()`) for zero-multiply shift-OR
+    /// state transitions `(state << CLASS_SHIFT) | class`.
+    pub stride: usize,
 }
 
 /// 256-bit byte membership set stored as 4 `u64` words.
@@ -268,9 +277,12 @@ impl GlushkovNfa {
     }
 }
 
-/// Intermediate subset-constructed byte DFA with final equivalence-class compression.
+/// Intermediate subset-constructed byte DFA with final equivalence-class compression and
+/// precomputed 16-byte Teddy nibble masks for `state == 0` SIMD anchor skipping.
 struct CompiledByteDfa {
     class_map: [u8; 256],
+    teddy_lo: [u8; 16],
+    teddy_hi: [u8; 16],
     n_classes: usize,
     n_states: usize,
     next: [[u16; 256]; MAX_BYTE_DFA_STATES],
@@ -286,7 +298,6 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
     let mut pre_masks = [0u128; 256];
     let mut n_pre = 0usize;
 
-    // Seed class 0 with mask 0 so background bytes always land in class 0.
     let mut any_dead = false;
     let mut b = 0usize;
     while b < 256 {
@@ -336,7 +347,6 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
     // Bounded: `n_states <= MAX_BYTE_DFA_STATES`.
     while s < n_states {
         let cur_set = state_sets[s];
-        // Compute union of follow sets for all currently active positions.
         let mut follow_union = nfa.root_first;
         let mut m = cur_set;
         while m != 0 {
@@ -345,7 +355,6 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
             m &= m - 1;
         }
 
-        // Compute accepting pattern bitset for state `s`.
         let mut acc = 0u128;
         let mut pat = 0;
         while pat < nfa.n_pats {
@@ -356,7 +365,6 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
         }
         accept[s] = acc;
 
-        // Advance along each pre-class.
         let mut c = 0;
         while c < n_pre {
             let dst_set = follow_union & pre_masks[c];
@@ -434,39 +442,141 @@ const fn build_byte_dfa_raw(patterns: &[Pat]) -> CompiledByteDfa {
         st += 1;
     }
 
-    CompiledByteDfa { class_map, n_classes, n_states, next, accept }
+    // Phase 4: Build 16-byte SIMD/NEON Teddy nibble masks for all bytes that escape state `0`
+    // (`next[0][class_map[b]] != 0`, or where state 0 itself accepts — empty never occurs here).
+    // Bit `hi & 7` encodes high nibble `hi` (100% exact with zero false positives for all 128
+    // ASCII bytes, and zero false negatives for all 256 byte values including 0x80..=0xFF).
+    let mut teddy_lo = [0u8; 16];
+    let mut teddy_hi = [0u8; 16];
+    let mut b = 0usize;
+    while b < 256 {
+        let cls = class_map[b] as usize;
+        if next[0][cls] != 0 {
+            let lo = b & 0x0F;
+            let hi = b >> 4;
+            let bit = 1u8 << (hi & 7);
+            teddy_lo[lo] |= bit;
+            teddy_hi[hi] |= bit;
+        }
+        b += 1;
+    }
+
+    CompiledByteDfa { class_map, teddy_lo, teddy_hi, n_classes, n_states, next, accept }
 }
 
-/// Computes the exact `(states, classes)` dimensions needed for [`compile_byte_dfa`] /
-/// [`compile_byte_dfa8`].
+/// Computes the exact `(states, classes, stride)` dimensions needed for [`compile_byte_dfa`] /
+/// [`compile_byte_dfa8`], where `stride = classes.next_power_of_two()` enables zero-multiply
+/// shift-OR indexing `(state << CLASS_SHIFT) | class`.
 pub const fn byte_dfa_dims(patterns: &[Pat]) -> ByteDfaDims {
     let raw = build_byte_dfa_raw(patterns);
-    ByteDfaDims { states: raw.n_states, classes: raw.n_classes }
+    ByteDfaDims {
+        states: raw.n_states,
+        classes: raw.n_classes,
+        stride: raw.n_classes.next_power_of_two(),
+    }
+}
+
+/// Extracts the index (`0..16`) of the first non-zero byte in a non-zero `Simd<u8, 16>` lane
+/// vector using two branchless `u64` `trailing_zeros` ops (zero `unsafe`).
+#[inline(always)]
+fn first_nonzero_lane16(v: Simd<u8, 16>) -> usize {
+    let a = v.to_array();
+    let lo = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    if lo != 0 {
+        (lo.trailing_zeros() >> 3) as usize
+    } else {
+        let hi = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+        8 + (hi.trailing_zeros() >> 3) as usize
+    }
+}
+
+/// Skips non-starting bytes from `pos` in `haystack` using 64-byte (4x16B unrolled) and 16-byte
+/// safe SIMD/NEON nibble-mask (`Teddy`) lookups (`swizzle_dyn` -> `tbl` on AArch64, `pshufb` on
+/// SSSE3+). Never skips any byte `b` with `(teddy_lo[b & 15] & teddy_hi[b >> 4]) != 0`.
+#[inline(always)]
+fn teddy_skip_root(
+    haystack: &[u8],
+    mut pos: usize,
+    lo_tbl: Simd<u8, 16>,
+    hi_tbl: Simd<u8, 16>,
+) -> usize {
+    let len = haystack.len();
+    let nibble = Simd::<u8, 16>::splat(0x0F);
+    let four = Simd::<u8, 16>::splat(4);
+
+    // 64-byte unrolled loop: 1 `umaxv`/OR reduction per 64 bytes saturating all NEON pipes.
+    let (chunks64, _) = haystack[pos..].as_chunks::<64>();
+    for block in chunks64 {
+        let c0 = Simd::<u8, 16>::from_slice(&block[0..16]);
+        let c1 = Simd::<u8, 16>::from_slice(&block[16..32]);
+        let c2 = Simd::<u8, 16>::from_slice(&block[32..48]);
+        let c3 = Simd::<u8, 16>::from_slice(&block[48..64]);
+        let h0 = lo_tbl.swizzle_dyn(c0 & nibble) & hi_tbl.swizzle_dyn(c0 >> four);
+        let h1 = lo_tbl.swizzle_dyn(c1 & nibble) & hi_tbl.swizzle_dyn(c1 >> four);
+        let h2 = lo_tbl.swizzle_dyn(c2 & nibble) & hi_tbl.swizzle_dyn(c2 >> four);
+        let h3 = lo_tbl.swizzle_dyn(c3 & nibble) & hi_tbl.swizzle_dyn(c3 >> four);
+        if (h0 | h1 | h2 | h3).reduce_or() == 0 {
+            pos += 64;
+            continue;
+        }
+        if h0.reduce_or() != 0 {
+            return pos + first_nonzero_lane16(h0);
+        }
+        if h1.reduce_or() != 0 {
+            return pos + 16 + first_nonzero_lane16(h1);
+        }
+        if h2.reduce_or() != 0 {
+            return pos + 32 + first_nonzero_lane16(h2);
+        }
+        return pos + 48 + first_nonzero_lane16(h3);
+    }
+
+    // 16-byte tail skip.
+    let (chunks16, _) = haystack[pos..].as_chunks::<16>();
+    for block in chunks16 {
+        let c = Simd::<u8, 16>::from_array(*block);
+        let h = lo_tbl.swizzle_dyn(c & nibble) & hi_tbl.swizzle_dyn(c >> four);
+        if h.reduce_or() == 0 {
+            pos += 16;
+            continue;
+        }
+        return pos + first_nonzero_lane16(h);
+    }
+
+    let _ = len;
+    pos
 }
 
 /// Flat, L1-resident equivalence-class-compressed multi-pattern byte DFA (`u16` state indices,
-/// `u128` accepting pattern bitset supporting up to 128 patterns).
+/// power-of-2 `STRIDE` shift indexing `(state << CLASS_SHIFT) | class`, 16B/64B SIMD Teddy root
+/// anchor skip, and `u128` accepting pattern bitset supporting up to 128 patterns).
 #[derive(Clone, Copy, Debug)]
-pub struct ByteDfa<const STATES: usize, const CLASSES: usize> {
+pub struct ByteDfa<const STATES: usize, const STRIDE: usize> {
     class_map: [u8; 256],
-    next: [[u16; CLASSES]; STATES],
+    teddy_lo: [u8; 16],
+    teddy_hi: [u8; 16],
+    next: [[u16; STRIDE]; STATES],
     accept: [u128; STATES],
 }
 
-impl<const STATES: usize, const CLASSES: usize> ByteDfa<STATES, CLASSES> {
+impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
     /// Start state index (`0`).
     pub const START: u16 = 0;
+    /// Right/left bit shift for power-of-2 row stride (`1 << CLASS_SHIFT == STRIDE`).
+    pub const CLASS_SHIFT: u32 = STRIDE.trailing_zeros();
 
-    /// Equivalence class (`0..CLASSES`) of byte `b`.
+    /// Equivalence class (`0..STRIDE`) of byte `b`.
     #[inline(always)]
     pub const fn class(&self, b: u8) -> u8 {
         self.class_map[b as usize]
     }
 
-    /// Advances `state` by one input byte in O(1) (two L1 loads, branchless).
+    /// Advances `state` by one input byte in O(1) using power-of-2 shift-OR indexing
+    /// `((state << CLASS_SHIFT) | class)` (zero multiply, branchless).
     #[inline(always)]
-    pub const fn step(&self, state: u16, b: u8) -> u16 {
-        self.next[state as usize][self.class_map[b as usize] as usize]
+    pub fn step(&self, state: u16, b: u8) -> u16 {
+        let cls = self.class_map[b as usize] as usize;
+        self.next.as_flattened()[((state as usize) << Self::CLASS_SHIFT) | cls]
     }
 
     /// Bitmask of all patterns (bit `p` = pattern `p`) ending at `state`.
@@ -486,10 +596,9 @@ impl<const STATES: usize, const CLASSES: usize> ByteDfa<STATES, CLASSES> {
         core::mem::size_of::<Self>()
     }
 
-    /// Streams through `haystack` in one linear pass with zero allocations, invoking
-    /// `on_match(pattern_id, end_byte_index)` for every pattern ending at each byte position.
+    /// Pure scalar streaming pass (reference baseline for differential testing against SIMD Teddy).
     #[inline]
-    pub fn find_all(&self, haystack: &[u8], mut on_match: impl FnMut(u16, usize)) {
+    pub fn find_all_scalar(&self, haystack: &[u8], mut on_match: impl FnMut(u16, usize)) {
         let mut state = Self::START;
         let mut pos = 0usize;
         // Bounded: one iteration per input byte.
@@ -505,13 +614,51 @@ impl<const STATES: usize, const CLASSES: usize> ByteDfa<STATES, CLASSES> {
         }
     }
 
-    /// Returns `true` as soon as any pattern matches anywhere in `haystack`.
+    /// Streams through `haystack` in one linear pass with zero allocations, accelerating
+    /// `state == 0` stretches via 64B/16B SIMD/NEON Teddy anchor skipping and invoking
+    /// `on_match(pattern_id, end_byte_index)` for every pattern ending at each byte position.
     #[inline]
-    pub fn matches_any(&self, haystack: &[u8]) -> bool {
+    pub fn find_all(&self, haystack: &[u8], mut on_match: impl FnMut(u16, usize)) {
+        let len = haystack.len();
+        let lo_tbl = Simd::<u8, 16>::from_array(self.teddy_lo);
+        let hi_tbl = Simd::<u8, 16>::from_array(self.teddy_hi);
         let mut state = Self::START;
         let mut pos = 0usize;
-        // Bounded: one iteration per input byte.
-        while pos < haystack.len() {
+        // Bounded: `pos` strictly increases every iteration.
+        while pos < len {
+            if state == 0 && pos + 16 <= len {
+                pos = teddy_skip_root(haystack, pos, lo_tbl, hi_tbl);
+                if pos >= len {
+                    break;
+                }
+            }
+            state = self.step(state, haystack[pos]);
+            let mut mask = self.accept[state as usize];
+            while mask != 0 {
+                let pat = mask.trailing_zeros() as u16;
+                on_match(pat, pos);
+                mask &= mask - 1;
+            }
+            pos += 1;
+        }
+    }
+
+    /// Returns `true` as soon as any pattern matches anywhere in `haystack` (SIMD Teddy accelerated).
+    #[inline]
+    pub fn matches_any(&self, haystack: &[u8]) -> bool {
+        let len = haystack.len();
+        let lo_tbl = Simd::<u8, 16>::from_array(self.teddy_lo);
+        let hi_tbl = Simd::<u8, 16>::from_array(self.teddy_hi);
+        let mut state = Self::START;
+        let mut pos = 0usize;
+        // Bounded: `pos` strictly increases every iteration.
+        while pos < len {
+            if state == 0 && pos + 16 <= len {
+                pos = teddy_skip_root(haystack, pos, lo_tbl, hi_tbl);
+                if pos >= len {
+                    return false;
+                }
+            }
             state = self.step(state, haystack[pos]);
             if self.accept[state as usize] != 0 {
                 return true;
@@ -522,44 +669,57 @@ impl<const STATES: usize, const CLASSES: usize> ByteDfa<STATES, CLASSES> {
     }
 }
 
-/// Compiles `patterns` at `const` time into a flat equivalence-class-compressed [`ByteDfa`].
-pub const fn compile_byte_dfa<const STATES: usize, const CLASSES: usize>(
+/// Compiles `patterns` at `const` time into a flat equivalence-class-compressed, power-of-2
+/// shift-stride [`ByteDfa`] with precomputed SIMD Teddy nibble masks.
+pub const fn compile_byte_dfa<const STATES: usize, const STRIDE: usize>(
     patterns: &[Pat],
-) -> ByteDfa<STATES, CLASSES> {
+) -> ByteDfa<STATES, STRIDE> {
+    assert!(STRIDE.is_power_of_two(), "STRIDE must be a power of two (use byte_dfa_dims(patterns).stride)");
     let raw = build_byte_dfa_raw(patterns);
     assert!(raw.n_states == STATES, "STATES must equal byte_dfa_dims(patterns).states");
-    assert!(raw.n_classes == CLASSES, "CLASSES must equal byte_dfa_dims(patterns).classes");
+    assert!(raw.n_classes <= STRIDE, "STRIDE must be >= byte_dfa_dims(patterns).classes");
 
-    let mut next = [[0u16; CLASSES]; STATES];
+    let mut next = [[0u16; STRIDE]; STATES];
     let mut accept = [0u128; STATES];
     let mut s = 0;
     while s < STATES {
         accept[s] = raw.accept[s];
         let mut c = 0;
-        while c < CLASSES {
+        while c < raw.n_classes {
             next[s][c] = raw.next[s][c];
             c += 1;
         }
         s += 1;
     }
-    ByteDfa { class_map: raw.class_map, next, accept }
+    ByteDfa {
+        class_map: raw.class_map,
+        teddy_lo: raw.teddy_lo,
+        teddy_hi: raw.teddy_hi,
+        next,
+        accept,
+    }
 }
 
-/// Compact 8-bit-state variant of [`ByteDfa`] (`u8` states, `u64` accepting bitset, half the
-/// transition table footprint when `STATES <= 255` and `patterns.len() <= 64`).
+/// Compact 8-bit-state variant of [`ByteDfa`] (`u8` states, power-of-2 `STRIDE` shift-OR indexing,
+/// 16B/64B SIMD Teddy anchor skip, and `u64` accepting bitset — half the transition footprint
+/// when `STATES <= 255` and `patterns.len() <= 64`).
 #[derive(Clone, Copy, Debug)]
-pub struct ByteDfa8<const STATES: usize, const CLASSES: usize> {
+pub struct ByteDfa8<const STATES: usize, const STRIDE: usize> {
     class_map: [u8; 256],
-    next: [[u8; CLASSES]; STATES],
+    teddy_lo: [u8; 16],
+    teddy_hi: [u8; 16],
+    next: [[u8; STRIDE]; STATES],
     accept: [u64; STATES],
 }
 
-impl<const STATES: usize, const CLASSES: usize> ByteDfa8<STATES, CLASSES> {
+impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
     pub const START: u8 = 0;
+    pub const CLASS_SHIFT: u32 = STRIDE.trailing_zeros();
 
     #[inline(always)]
-    pub const fn step(&self, state: u8, b: u8) -> u8 {
-        self.next[state as usize][self.class_map[b as usize] as usize]
+    pub fn step(&self, state: u8, b: u8) -> u8 {
+        let cls = self.class_map[b as usize] as usize;
+        self.next.as_flattened()[((state as usize) << Self::CLASS_SHIFT) | cls]
     }
 
     #[inline(always)]
@@ -571,8 +731,9 @@ impl<const STATES: usize, const CLASSES: usize> ByteDfa8<STATES, CLASSES> {
         core::mem::size_of::<Self>()
     }
 
+    /// Pure scalar streaming pass (reference baseline for differential testing against SIMD Teddy).
     #[inline]
-    pub fn find_all(&self, haystack: &[u8], mut on_match: impl FnMut(u16, usize)) {
+    pub fn find_all_scalar(&self, haystack: &[u8], mut on_match: impl FnMut(u16, usize)) {
         let mut state = Self::START;
         let mut pos = 0usize;
         while pos < haystack.len() {
@@ -586,31 +747,88 @@ impl<const STATES: usize, const CLASSES: usize> ByteDfa8<STATES, CLASSES> {
             pos += 1;
         }
     }
+
+    /// Streams through `haystack` with 64B/16B SIMD/NEON Teddy root-anchor skipping.
+    #[inline]
+    pub fn find_all(&self, haystack: &[u8], mut on_match: impl FnMut(u16, usize)) {
+        let len = haystack.len();
+        let lo_tbl = Simd::<u8, 16>::from_array(self.teddy_lo);
+        let hi_tbl = Simd::<u8, 16>::from_array(self.teddy_hi);
+        let mut state = Self::START;
+        let mut pos = 0usize;
+        while pos < len {
+            if state == 0 && pos + 16 <= len {
+                pos = teddy_skip_root(haystack, pos, lo_tbl, hi_tbl);
+                if pos >= len {
+                    break;
+                }
+            }
+            state = self.step(state, haystack[pos]);
+            let mut mask = self.accept[state as usize];
+            while mask != 0 {
+                let pat = mask.trailing_zeros() as u16;
+                on_match(pat, pos);
+                mask &= mask - 1;
+            }
+            pos += 1;
+        }
+    }
+
+    #[inline]
+    pub fn matches_any(&self, haystack: &[u8]) -> bool {
+        let len = haystack.len();
+        let lo_tbl = Simd::<u8, 16>::from_array(self.teddy_lo);
+        let hi_tbl = Simd::<u8, 16>::from_array(self.teddy_hi);
+        let mut state = Self::START;
+        let mut pos = 0usize;
+        while pos < len {
+            if state == 0 && pos + 16 <= len {
+                pos = teddy_skip_root(haystack, pos, lo_tbl, hi_tbl);
+                if pos >= len {
+                    return false;
+                }
+            }
+            state = self.step(state, haystack[pos]);
+            if self.accept[state as usize] != 0 {
+                return true;
+            }
+            pos += 1;
+        }
+        false
+    }
 }
 
-/// Compiles `patterns` (`<= 64` patterns, `<= 255` states) into a compact [`ByteDfa8`].
-pub const fn compile_byte_dfa8<const STATES: usize, const CLASSES: usize>(
+/// Compiles `patterns` (`<= 64` patterns, `<= 255` states) into a compact power-of-2 shift-stride
+/// [`ByteDfa8`] with precomputed SIMD Teddy nibble masks.
+pub const fn compile_byte_dfa8<const STATES: usize, const STRIDE: usize>(
     patterns: &[Pat],
-) -> ByteDfa8<STATES, CLASSES> {
+) -> ByteDfa8<STATES, STRIDE> {
+    assert!(STRIDE.is_power_of_two(), "STRIDE must be a power of two (use byte_dfa_dims(patterns).stride)");
     assert!(patterns.len() <= 64, "ByteDfa8 supports at most 64 patterns");
     assert!(STATES <= u8::MAX as usize, "ByteDfa8 supports at most 255 states");
     let raw = build_byte_dfa_raw(patterns);
     assert!(raw.n_states == STATES, "STATES must equal byte_dfa_dims(patterns).states");
-    assert!(raw.n_classes == CLASSES, "CLASSES must equal byte_dfa_dims(patterns).classes");
+    assert!(raw.n_classes <= STRIDE, "STRIDE must be >= byte_dfa_dims(patterns).classes");
 
-    let mut next = [[0u8; CLASSES]; STATES];
+    let mut next = [[0u8; STRIDE]; STATES];
     let mut accept = [0u64; STATES];
     let mut s = 0;
     while s < STATES {
         accept[s] = raw.accept[s] as u64;
         let mut c = 0;
-        while c < CLASSES {
+        while c < raw.n_classes {
             next[s][c] = raw.next[s][c] as u8;
             c += 1;
         }
         s += 1;
     }
-    ByteDfa8 { class_map: raw.class_map, next, accept }
+    ByteDfa8 {
+        class_map: raw.class_map,
+        teddy_lo: raw.teddy_lo,
+        teddy_hi: raw.teddy_hi,
+        next,
+        accept,
+    }
 }
 
 // ============================================================================
@@ -659,6 +877,7 @@ pub struct TokenDfaDims {
 /// Intermediate Aho-Corasick comb-compressed token DFA built at `const` time.
 struct CompiledTokenDfa {
     class_map: [u8; 256],
+    starter_start: u8,
     n_classes: usize,
     n_states: usize,
     n_interior: usize,
@@ -701,7 +920,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     assert!(patterns.len() <= MAX_TOKEN_PATS, "too many patterns for compile_token_dfa");
 
     // Step 1: Build raw trie as a flat edge list (at most `MAX_TOKEN_STATES - 1` edges).
-    // A tree with N nodes has exactly N - 1 edges, so we never allocate an N * ALPHABET matrix.
     let mut edge_src = [0u16; MAX_TOKEN_STATES];
     let mut edge_sym = [0u8; MAX_TOKEN_STATES];
     let mut edge_dst = [0u16; MAX_TOKEN_STATES];
@@ -709,6 +927,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut n_raw_nodes = 1usize;
     let mut has_child = [false; MAX_TOKEN_STATES];
     let mut sym_used = [false; 256];
+    let mut sym_is_starter = [false; 256];
 
     let mut raw_first_match = [NO_MATCH; MAX_TOKEN_STATES];
     let mut next_match = [NO_MATCH; MAX_TOKEN_PATS];
@@ -718,6 +937,7 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     while p < patterns.len() {
         let pat = patterns[p];
         assert!(pat.len > 0 && pat.len as usize <= MAX_TOKEN_PAT_LEN, "invalid TokenPattern length");
+        sym_is_starter[pat.syms[0] as usize] = true;
         let mut node = 0u16;
         let mut k = 0;
         while k < pat.len as usize {
@@ -725,7 +945,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
             assert!((sym as usize) < alphabet, "pattern symbol exceeds ALPHABET");
             sym_used[sym as usize] = true;
 
-            // Search existing edges from `node` on `sym`.
             let mut found = DEAD_STATE;
             let mut e = 0;
             while e < n_edges {
@@ -780,7 +999,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let n_states = next_id as usize;
     assert!(n_states == n_raw_nodes, "partition covers every node");
 
-    // Remap match heads and edges to the partitioned state numbering.
     let mut first_match = [NO_MATCH; MAX_TOKEN_STATES];
     let mut u = 0;
     while u < n_raw_nodes {
@@ -794,9 +1012,12 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         e += 1;
     }
 
-    // Step 3: Equivalence-class compression on `0..alphabet`.
-    // Class 0 is always the dead class (all symbols unused in every pattern).
-    // Two used symbols share a class iff they have identical `(src, dst)` edges across all states.
+    // Step 3: Equivalence-class compression on `0..alphabet`, ordered cleanly so:
+    //   - class 0               = dead symbols (unused in every pattern)
+    //   - 1..starter_start      = active non-starter symbols (`root[cls] == 0`)
+    //   - starter_start..n_cls  = pattern-starting symbols (`root[cls] != 0`)
+    // This lets `state == 0` reject dead AND non-starter symbols in 1 compare without touching
+    // `root[]`, `base[]`, `check[]`, or `fail[]`.
     let mut sym_edge_count = [0u16; 256];
     let mut sym_first_edge = [0u16; 256];
     let mut e = 0;
@@ -813,74 +1034,80 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut class_rep_sym = [0u8; MAX_TOKEN_CLASSES];
     let mut n_classes = 1usize; // class 0 = dead symbols
 
-    let mut s = 0;
-    // Bounded: `alphabet <= 256`.
-    while s < alphabet {
-        if !sym_used[s] {
-            class_map[s] = 0;
-            s += 1;
-            continue;
+    // Two passes: pass 0 assigns active non-starter classes, pass 1 assigns starter classes.
+    let mut starter_start = 1u8;
+    let mut pass = 0u8;
+    while pass < 2 {
+        let want_starter = pass == 1;
+        if want_starter {
+            starter_start = n_classes as u8;
         }
-        let deg_s = sym_edge_count[s];
-        let first_s = sym_first_edge[s] as usize;
-        let mut matched_cls = usize::MAX;
+        let mut s = 0;
+        while s < alphabet {
+            if !sym_used[s] || sym_is_starter[s] != want_starter {
+                s += 1;
+                continue;
+            }
+            let deg_s = sym_edge_count[s];
+            let first_s = sym_first_edge[s] as usize;
+            let mut matched_cls = usize::MAX;
 
-        // Check existing active classes `1..n_classes` for identical transition column.
-        let mut c = 1;
-        while c < n_classes {
-            let rep = class_rep_sym[c] as usize;
-            if sym_edge_count[rep] == deg_s
-                && edge_src[first_s] == edge_src[sym_first_edge[rep] as usize]
-                && edge_dst[first_s] == edge_dst[sym_first_edge[rep] as usize]
-            {
-                // Verify every edge of `s` has a matching `(src, dst)` edge in `rep`.
-                let mut all_eq = true;
-                let mut e1 = first_s;
-                while e1 < n_edges {
-                    if edge_sym[e1] as usize == s {
-                        let mut found_edge = false;
-                        let mut e2 = sym_first_edge[rep] as usize;
-                        while e2 < n_edges {
-                            if edge_sym[e2] as usize == rep
-                                && edge_src[e2] == edge_src[e1]
-                                && edge_dst[e2] == edge_dst[e1]
-                            {
-                                found_edge = true;
+            let c_begin = if want_starter { starter_start as usize } else { 1 };
+            let mut c = c_begin;
+            while c < n_classes {
+                let rep = class_rep_sym[c] as usize;
+                if sym_edge_count[rep] == deg_s
+                    && edge_src[first_s] == edge_src[sym_first_edge[rep] as usize]
+                    && edge_dst[first_s] == edge_dst[sym_first_edge[rep] as usize]
+                {
+                    let mut all_eq = true;
+                    let mut e1 = first_s;
+                    while e1 < n_edges {
+                        if edge_sym[e1] as usize == s {
+                            let mut found_edge = false;
+                            let mut e2 = sym_first_edge[rep] as usize;
+                            while e2 < n_edges {
+                                if edge_sym[e2] as usize == rep
+                                    && edge_src[e2] == edge_src[e1]
+                                    && edge_dst[e2] == edge_dst[e1]
+                                {
+                                    found_edge = true;
+                                    break;
+                                }
+                                e2 += 1;
+                            }
+                            if !found_edge {
+                                all_eq = false;
                                 break;
                             }
-                            e2 += 1;
                         }
-                        if !found_edge {
-                            all_eq = false;
-                            break;
-                        }
+                        e1 += 1;
                     }
-                    e1 += 1;
+                    if all_eq {
+                        matched_cls = c;
+                        break;
+                    }
                 }
-                if all_eq {
-                    matched_cls = c;
-                    break;
-                }
+                c += 1;
             }
-            c += 1;
-        }
 
-        if matched_cls != usize::MAX {
-            class_map[s] = matched_cls as u8;
-        } else {
-            assert!(n_classes < MAX_TOKEN_CLASSES, "too many symbol equivalence classes");
-            class_rep_sym[n_classes] = s as u8;
-            class_map[s] = n_classes as u8;
-            n_classes += 1;
+            if matched_cls != usize::MAX {
+                class_map[s] = matched_cls as u8;
+            } else {
+                assert!(n_classes < MAX_TOKEN_CLASSES, "too many symbol equivalence classes");
+                class_rep_sym[n_classes] = s as u8;
+                class_map[s] = n_classes as u8;
+                n_classes += 1;
+            }
+            s += 1;
         }
-        s += 1;
+        pass += 1;
     }
 
     // Build CSR of deduplicated `(state, class) -> dst` edges over interior states `0..n_interior`.
     let mut csr_len = [0u16; MAX_TOKEN_STATES];
     let mut e = 0;
     while e < n_edges {
-        // Only count edges whose symbol is its class representative (deduplicating merged columns).
         let sym = edge_sym[e];
         let cls = class_map[sym as usize];
         if class_rep_sym[cls as usize] == sym {
@@ -939,7 +1166,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         e += 1;
     }
 
-    // Bounded: every state enters the queue at most once (`q_tail <= n_states`).
     while q_head < q_tail {
         let u = queue[q_head] as usize;
         q_head += 1;
@@ -954,7 +1180,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
 
             let mut f = fail[u];
             let mut target = DEAD_STATE;
-            // Bounded: failure link depth strictly decreases to 0.
             while f != 0 {
                 if (f as usize) < n_interior {
                     let hit = csr_lookup(f as usize, cls, &csr_start, &csr_len, &csr_cls, &csr_dst);
@@ -981,7 +1206,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         }
     }
 
-    // Precompute `match_head[s]` so hot-path match detection is one compare (`!= 0`).
     let mut match_head = [0u16; MAX_TOKEN_STATES];
     let mut st = 1;
     while st < n_states {
@@ -1001,7 +1225,6 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         order[idx] = (idx + 1) as u16;
         idx += 1;
     }
-    // Insertion sort by degree descending so high-degree states claim tight slots first.
     let mut i = 1;
     while i < n_pack {
         let key = order[i];
@@ -1021,14 +1244,12 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     let mut max_base = 0usize;
 
     let mut idx = 0;
-    // Bounded: `n_pack < MAX_TOKEN_STATES`.
     while idx < n_pack {
         let st = order[idx] as usize;
         let start = csr_start[st] as usize;
         let end = start + csr_len[st] as usize;
 
         let mut b = 0usize;
-        // Bounded: terminates within `MAX_COMB_SLOTS - n_classes`.
         loop {
             assert!(b + n_classes <= MAX_COMB_SLOTS, "comb table exceeded MAX_COMB_SLOTS");
             let mut fits = true;
@@ -1059,12 +1280,11 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
         idx += 1;
     }
 
-    // Pad `comb_len` to `max_base + n_classes` (or at least 1 when empty) so `base[s] + cls`
-    // is always strictly in bounds for every interior state `s` and every class `cls < n_classes`.
     let comb_len = if n_pack == 0 { 1 } else { max_base + n_classes };
 
     CompiledTokenDfa {
         class_map,
+        starter_start,
         n_classes,
         n_states,
         n_interior,
@@ -1106,6 +1326,7 @@ pub struct TokenDfa<
     const PATS: usize,
 > {
     class_map: [u8; ALPHABET],
+    starter_start: u8,
     root: [u16; CLASSES],
     base: [u16; INTERIOR],
     check: [u16; COMB],
@@ -1134,7 +1355,8 @@ impl<
         core::mem::size_of::<Self>()
     }
 
-    /// Equivalence class (`0` = dead/unreferenced symbol, `1..CLASSES` = active).
+    /// Equivalence class (`0` = dead/unreferenced symbol, `1..starter_start` = non-starter active
+    /// symbol, `starter_start..CLASSES` = pattern-starting symbol).
     #[inline(always)]
     pub const fn class(&self, sym: u8) -> u8 {
         if (sym as usize) < ALPHABET {
@@ -1144,11 +1366,12 @@ impl<
         }
     }
 
-    /// Direct O(1) root transition for `sym` (`0` if `sym` cannot start any pattern).
+    /// Direct O(1) root transition for `sym`: returns `0` with **zero** `root[]`/`base[]`/`check[]`
+    /// table loads for all dead and non-starter symbols (`cls < starter_start`).
     #[inline(always)]
     pub const fn root_of_sym(&self, sym: u8) -> u16 {
         let cls = self.class(sym) as usize;
-        if cls == 0 {
+        if cls < self.starter_start as usize {
             0
         } else {
             self.root[cls]
@@ -1156,14 +1379,20 @@ impl<
     }
 
     /// Advances the automaton by one symbol `sym` from `state` in O(1) amortized time.
+    ///
+    /// Fast-paths `(state | cls) == 0` and `state == 0 && cls < starter_start` so 90%+ dead/root
+    /// tokens perform **zero** `root[]`/`base[]`/`check[]`/`fail[]` table loads.
     #[inline(always)]
     pub fn step(&self, mut state: u16, sym: u8) -> u16 {
         let cls = self.class(sym) as usize;
+        if (state as u32 | cls as u32) == 0 {
+            return 0;
+        }
         if cls == 0 {
             return 0;
         }
         if state == 0 {
-            return self.root[cls];
+            return if cls < self.starter_start as usize { 0 } else { self.root[cls] };
         }
         // Bounded: each fallback strictly reduces state depth until reaching root `0`.
         loop {
@@ -1175,7 +1404,7 @@ impl<
             }
             state = self.fail[state as usize];
             if state == 0 {
-                return self.root[cls];
+                return if cls < self.starter_start as usize { 0 } else { self.root[cls] };
             }
         }
     }
@@ -1287,6 +1516,7 @@ pub const fn compile_token_dfa<
 
     TokenDfa {
         class_map,
+        starter_start: raw.starter_start,
         root,
         base,
         check,
@@ -1314,9 +1544,18 @@ mod tests {
     ];
     const BYTE_DIMS: ByteDfaDims = byte_dfa_dims(BYTE_PATS);
     const BYTE_STATES: usize = BYTE_DIMS.states;
-    const BYTE_CLASSES: usize = BYTE_DIMS.classes;
-    static BYTE_DFA: ByteDfa<BYTE_STATES, BYTE_CLASSES> = compile_byte_dfa(BYTE_PATS);
-    static BYTE_DFA8: ByteDfa8<BYTE_STATES, BYTE_CLASSES> = compile_byte_dfa8(BYTE_PATS);
+    const BYTE_STRIDE: usize = BYTE_DIMS.stride;
+    static BYTE_DFA: ByteDfa<BYTE_STATES, BYTE_STRIDE> = compile_byte_dfa(BYTE_PATS);
+    static BYTE_DFA8: ByteDfa8<BYTE_STATES, BYTE_STRIDE> = compile_byte_dfa8(BYTE_PATS);
+
+    const HIGH_BYTE_PATS: &[Pat] = &[
+        Pat::lit(&[0xFF, 0x80, 0xAB]),
+        Pat::lit(b"END"),
+    ];
+    const HB_DIMS: ByteDfaDims = byte_dfa_dims(HIGH_BYTE_PATS);
+    const HB_STATES: usize = HB_DIMS.states;
+    const HB_STRIDE: usize = HB_DIMS.stride;
+    static HB_DFA: ByteDfa<HB_STATES, HB_STRIDE> = compile_byte_dfa(HIGH_BYTE_PATS);
 
     /// Naive recursive oracle matching `pat` ending at `end` in `haystack`.
     fn pat_matches_at_end(pat: &Pat, haystack: &[u8], end: usize) -> bool {
@@ -1389,26 +1628,59 @@ mod tests {
     }
 
     #[test]
-    fn byte_dfa_combinators_match_naive_and_fit_l1() {
+    fn byte_dfa_combinators_shift_stride_teddy_and_l1_budget() {
+        assert!(BYTE_STRIDE.is_power_of_two(), "stride must be power of two");
         assert!(BYTE_DFA.byte_size() <= 16_384, "ByteDfa size {} exceeds 16 KB L1 budget", BYTE_DFA.byte_size());
         assert!(BYTE_DFA8.byte_size() < BYTE_DFA.byte_size(), "ByteDfa8 must be smaller than ByteDfa");
-        assert!(BYTE_CLASSES < 64, "equivalence classes {} should compress 256-byte alphabet", BYTE_CLASSES);
+        assert!(BYTE_DIMS.classes < 64, "equivalence classes {} should compress 256-byte alphabet", BYTE_DIMS.classes);
 
-        let sample = b"fn f() { let _ = Vec::new(); let _ = Box::new(0xA9); panic!(\"KiB MiB GiB todo!\"); }";
-        let want = naive_byte_matches(BYTE_PATS, sample);
+        // Long sparse haystack crossing 64B + 16B Teddy boundaries at exact offsets.
+        let mut sample = Vec::new();
+        sample.extend_from_slice(&[b' '; 71]);
+        sample.extend_from_slice(b"Vec::new()");
+        sample.extend_from_slice(&[b'.'; 64]);
+        sample.extend_from_slice(b"Box::new(0xA9)");
+        sample.extend_from_slice(&[b'_'; 19]);
+        sample.extend_from_slice(b"panic!(\"KiB MiB GiB todo!\")");
+        sample.extend_from_slice(&[b'\n'; 33]);
+
+        let want = naive_byte_matches(BYTE_PATS, &sample);
 
         let mut got = Vec::new();
-        BYTE_DFA.find_all(sample, |p, pos| got.push((p, pos)));
+        BYTE_DFA.find_all(&sample, |p, pos| got.push((p, pos)));
         got.sort_unstable();
         assert_eq!(got, want);
 
+        let mut got_scalar = Vec::new();
+        BYTE_DFA.find_all_scalar(&sample, |p, pos| got_scalar.push((p, pos)));
+        got_scalar.sort_unstable();
+        assert_eq!(got_scalar, want);
+
         let mut got8 = Vec::new();
-        BYTE_DFA8.find_all(sample, |p, pos| got8.push((p, pos)));
+        BYTE_DFA8.find_all(&sample, |p, pos| got8.push((p, pos)));
         got8.sort_unstable();
         assert_eq!(got8, want);
 
-        assert!(BYTE_DFA.matches_any(sample));
-        assert!(!BYTE_DFA.matches_any(b"plain rust code without triggers"));
+        assert!(BYTE_DFA.matches_any(&sample));
+        assert!(BYTE_DFA8.matches_any(&sample));
+        assert!(!BYTE_DFA.matches_any(&[b' '; 256]));
+        assert!(!BYTE_DFA8.matches_any(&[b' '; 256]));
+    }
+
+    #[test]
+    fn teddy_handles_non_ascii_high_bytes_with_zero_false_negatives() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&[0x7F; 65]);
+        buf.extend_from_slice(&[0xFF, 0x80, 0xAB]);
+        buf.extend_from_slice(&[0x00; 17]);
+        buf.extend_from_slice(b"END");
+
+        let mut simd_out = Vec::new();
+        HB_DFA.find_all(&buf, |p, pos| simd_out.push((p, pos)));
+        let mut scalar_out = Vec::new();
+        HB_DFA.find_all_scalar(&buf, |p, pos| scalar_out.push((p, pos)));
+        assert_eq!(simd_out, scalar_out);
+        assert_eq!(simd_out, [(0, 67), (1, 87)]);
     }
 
     const OVERLAP_PATS: [TokenPattern; 8] = [
@@ -1446,12 +1718,14 @@ mod tests {
     #[test]
     fn token_dfa_merges_unused_symbols_and_fits_l1() {
         assert!(OVERLAP_DFA.byte_size() <= 16_384);
-        // Symbols 4, 5, 6, 7 are unused and all collapse into equivalence class 0.
         assert_eq!(OVERLAP_DFA.class(4), 0);
         assert_eq!(OVERLAP_DFA.class(5), 0);
         assert_eq!(OVERLAP_DFA.class(6), 0);
         assert_eq!(OVERLAP_DFA.class(7), 0);
         assert_eq!(OVERLAP_CLASSES, 5); // dead + {0, 1, 2, 3}
+        // State 0 + dead symbol fast path returns 0 cleanly.
+        assert_eq!(OVERLAP_DFA.step(0, 4), 0);
+        assert_eq!(OVERLAP_DFA.root_of_sym(4), 0);
     }
 
     #[test]
@@ -1477,32 +1751,49 @@ mod tests {
     }
 
     #[test]
-    fn sim_byte_dfa_equals_naive_oracle() {
+    fn sim_byte_dfa_teddy_equals_scalar_and_naive_oracle() {
         use blaze_sim::{Broke, Config, Tape};
 
-        const ALPHABET: &[u8] = b"panic!todo0xA9KMGibVecBox:new(_ ";
-        blaze_sim::check(Config::cases(300), |tape: &Tape| {
-            let idxs: Vec<u8> = tape.vec(0..=40, "idxs", |t| t.below(ALPHABET.len() as u64, "idx") as u8);
+        // Mix pattern chars, background ASCII, and high bytes (0x80, 0xFF) across lengths
+        // crossing 16B and 64B Teddy boundaries.
+        const ALPHABET: &[u8] = b"panic!todo0xA9KMGibVecBox:new(_  ....\x80\xFF";
+        blaze_sim::check(Config::cases(400), |tape: &Tape| {
+            let idxs: Vec<u8> = tape.vec(0..=160, "idxs", |t| t.below(ALPHABET.len() as u64, "idx") as u8);
             let mut bytes = Vec::with_capacity(idxs.len());
             for idx in idxs {
                 bytes.push(ALPHABET[idx as usize]);
             }
-            let want = naive_byte_matches(BYTE_PATS, &bytes);
-            let mut got = Vec::new();
-            BYTE_DFA.find_all(&bytes, |p, pos| got.push((p, pos)));
-            got.sort_unstable();
-            if got != want {
+            let mut scalar = Vec::new();
+            BYTE_DFA.find_all_scalar(&bytes, |p, pos| scalar.push((p, pos)));
+            scalar.sort_unstable();
+
+            let mut teddy = Vec::new();
+            BYTE_DFA.find_all(&bytes, |p, pos| teddy.push((p, pos)));
+            teddy.sort_unstable();
+            if teddy != scalar {
                 return Err(Broke::Oracle(alloc::format!(
-                    "ByteDfa mismatch on {bytes:?}: want={want:?} got={got:?}"
+                    "ByteDfa Teddy mismatch vs scalar (len={}): scalar={scalar:?} teddy={teddy:?}",
+                    bytes.len()
                 )));
             }
-            let mut got8 = Vec::new();
-            BYTE_DFA8.find_all(&bytes, |p, pos| got8.push((p, pos)));
-            got8.sort_unstable();
-            if got8 != want {
+
+            let mut teddy8 = Vec::new();
+            BYTE_DFA8.find_all(&bytes, |p, pos| teddy8.push((p, pos)));
+            teddy8.sort_unstable();
+            if teddy8 != scalar {
                 return Err(Broke::Oracle(alloc::format!(
-                    "ByteDfa8 mismatch on {bytes:?}: want={want:?} got={got8:?}"
+                    "ByteDfa8 Teddy mismatch vs scalar (len={}): scalar={scalar:?} teddy8={teddy8:?}",
+                    bytes.len()
                 )));
+            }
+
+            if bytes.len() <= 48 {
+                let want = naive_byte_matches(BYTE_PATS, &bytes);
+                if teddy != want {
+                    return Err(Broke::Oracle(alloc::format!(
+                        "ByteDfa mismatch vs naive: want={want:?} teddy={teddy:?}"
+                    )));
+                }
             }
             Ok(())
         });

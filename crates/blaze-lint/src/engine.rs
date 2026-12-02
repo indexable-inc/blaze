@@ -11,19 +11,19 @@ use blaze_memchr::{memchr, memrchr};
 use blaze_own::{AVec, Alloc};
 
 use crate::sequences::{
-    ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, MAX_WORD_LEN, MIN_WORD_LEN, NE, NO_WORD, OPEN, OTHER,
+    ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
     SAW_BUCKET_VEC, SAW_CAPABILITY, SAW_CELL, SAW_FMT_MAGIC, SAW_FN, SAW_HASH, SAW_IO, SAW_LINEAR_OP, SAW_LIT,
-    SAW_LOOP, SAW_MAP_SET, SAW_MATCH, SAW_MUT, SAW_QUERY, SAW_SEQ, SAW_STRUCT, SAW_TOO_MANY_ARGS, SAW_USE, SEP, SEQ_DFA, SEQ_TOK_LEN, SEQS,
+    SAW_LOOP, SAW_MAP_SET, SAW_MATCH, SAW_MUT, SAW_QUERY, SAW_SEQ, SAW_STRUCT, SAW_TOO_MANY_ARGS, SAW_USE, SAW_VEC, SEP, SEQ_DFA, SEQ_TOK_LEN, SEQS,
     W_ALLOC, W_ALLOC_TYPE, W_ARC, W_AS, W_ASM, W_AVEC, W_BLAZE_SYS, W_BLOCK_ON, W_CLONE, W_CRATE, W_EXPECT,
     W_EXPORT_NAME, W_EXTERN, W_FALSE, W_FILE, W_FIND, W_FN, W_FOR, W_GET, W_GLOBAL, W_GLOBAL_ASM, W_GLOBAL_FN, W_IMPL,
     W_IN, W_INSTANT, W_IS_SOME_AND, W_JOIN, W_LEAK, W_LEN, W_LET, W_LIBC, W_LINK_SECTION, W_LOCK, W_LOOP, W_MATCH,
     W_MOD, W_MUT, W_NAKED_ASM, W_NO_MANGLE, W_ORDERING, W_PROC_MACRO, W_PROC_MACRO_ATTRIBUTE, W_PROC_MACRO_DERIVE,
-    W_RECV, W_REF, W_RUSTIX, W_SELF, W_SEQCST, W_SOME, W_STARTS_WITH, W_STD, W_STD_VEC, W_STRING, W_STRUCT,
+    W_RECV, W_REF, W_RUSTIX, W_SELF, W_SEQCST, W_SOME, W_STARTS_WITH, W_STD, W_STRING, W_STRUCT,
     W_SYSTEM_TIME, W_THREAD_LOCAL, W_TRAIT, W_TRUE, W_TRY_INTO, W_TYPE, W_UNIQ, W_UNSAFE, W_UNWRAP, W_USE, W_VEC,
     W_WAIT, WC_COLLECTION, WC_DEFINING, WC_DISPATCHED, WC_IO_MODULE, WC_IO_TYPE, WC_LOCK_TYPE, WC_MOD_ANY,
     WC_MOD_CORE_ASSERT, WC_MOD_DISCARDED, WC_MOD_FREESTANDING, WC_MOD_HOST_TARGET, WC_MOD_SPELLING_KW,
-    WC_MOD_SPELLING_METHOD, WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD, WORD_CLASS, WORD_FIRST_BY_LEN,
-    WORD_TRIGGERS,
+    WC_MOD_SPELLING_METHOD, WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD_CLASS, WORD_TRIGGERS,
+    lookup_word_in,
 };
 use crate::{
     Arg, Block, Cost, Finding, Findings, Fix, LintError, Mark, ONLY_OWN, Owner, Rule, RuleSet, Run, Scope, Span,
@@ -563,27 +563,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             // The one probe per identifier: its number in the rules' word table, or none.
             let word = match k {
                 K::Ident => {
-                    let s = &self.bytes[start as usize..end as usize];
-                    let len = s.len();
-                    let w = if len >= MIN_WORD_LEN && len <= MAX_WORD_LEN {
-                        let first = s[0].wrapping_sub(b'A');
-                        if first < 64 && (WORD_FIRST_BY_LEN[len] & (1u64 << first)) != 0 {
-                            match WORD.index(s) {
-                                Some(at) => at as u8,
-                                None => NO_WORD,
-                            }
-                        } else {
-                            NO_WORD
-                        }
-                    } else {
-                        NO_WORD
-                    };
+                    let at = start as usize;
+                    let len = (end - start) as usize;
+                    let w = lookup_word_in(self.bytes, at, len);
                     if w != NO_WORD {
-                        self.saw |= WORD_TRIGGERS[w as usize];
-                        if w == W_VEC || w == W_AVEC || w == W_STD_VEC {
+                        let trig = WORD_TRIGGERS[w as usize];
+                        self.saw |= trig;
+                        if (trig & SAW_VEC) != 0 {
                             self.vec_count = self.vec_count.saturating_add(1);
                         }
-                    } else if len == 16 && s == b"is_ascii_control" {
+                    } else if len == 16 && &self.bytes[at..at + 16] == b"is_ascii_control" {
                         self.saw |= SAW_FMT_MAGIC;
                     }
                     w

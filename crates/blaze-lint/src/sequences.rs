@@ -1,5 +1,6 @@
 //! The words the rules read and the token sequences they look for, as tables fixed when the
-//! crate compiles: the word table is a perfect hash (blaze-phf's, keyed by `name_hash`), so an
+//! crate compiles: the word table is a branchless 2-word multiplicative perfect hash (two
+//! 8-byte register loads, one multiply, and one register compare — zero `memcmp` loop), so an
 //! identifier's word number costs one probe while lexing; the sequences compile at `const` time
 //! via [`bstd::automaton::compile_token_dfa`] into one L1-resident equivalence-class +
 //! comb-compressed Aho-Corasick [`bstd::automaton::TokenDfa`] (`<= 16 KB`), stepped inside the
@@ -97,27 +98,16 @@ pub(crate) const WORDS: &[&str] = &[
     "rposition", "any", "scan_for",
 ];
 
-blaze_phf::name_phf_table!(pub(crate) static WORD = WORDS;);
-
 /// A token that is no word of [`WORDS`].
 pub(crate) const NO_WORD: u8 = u8::MAX;
 
+/// Sentinel index in [`WORD_ENTRIES`] for empty slots in [`WORD_SLOTS`] (`len == 0`, which no
+/// looked-up identifier ever has, so empty slots reject without branching).
+const EMPTY_WORD_ENTRY: u8 = WORDS.len() as u8;
+
 const _: () = assert!(WORDS.len() < NO_WORD as usize, "word numbers fit a byte below NO_WORD");
 
-/// Minimum and maximum byte lengths of any word in [`WORDS`], computed at compile time so the
-/// lexer can skip the PHF probe for identifiers outside this range (e.g., all 1-byte names).
-pub(crate) const MIN_WORD_LEN: usize = {
-    let mut min = usize::MAX;
-    let mut at = 0;
-    while at < WORDS.len() {
-        if WORDS[at].len() < min {
-            min = WORDS[at].len();
-        }
-        at += 1;
-    }
-    min
-};
-
+/// Maximum byte length of any word in [`WORDS`].
 pub(crate) const MAX_WORD_LEN: usize = {
     let mut max = 0;
     let mut at = 0;
@@ -130,28 +120,199 @@ pub(crate) const MAX_WORD_LEN: usize = {
     max
 };
 
-/// Per-length 64-bit mask of valid first ASCII bytes (`b - b'A'` in `0..64`, covering `'A'..='Z'`,
-/// `'_'`, and `'a'..='z'`) across [`WORDS`]. Lets `Pass::lex_run` reject ~85% of identifiers in
-/// two instructions before touching the PHF table.
-pub(crate) const WORD_FIRST_BY_LEN: [u64; MAX_WORD_LEN + 1] = {
-    let mut masks = [0u64; MAX_WORD_LEN + 1];
-    let mut at = 0;
-    while at < WORDS.len() {
-        let b = WORDS[at].as_bytes();
-        let bit = b[0].wrapping_sub(b'A');
-        assert!(bit < 64, "every WORDS entry starts with ASCII letter or underscore");
-        masks[b.len()] |= 1u64 << bit;
-        at += 1;
+const _: () = assert!(MAX_WORD_LEN <= 24, "3 overlapping 8-byte windows cover up to 24 bytes");
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    masks
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+const fn window_short(bytes: &[u8]) -> u64 {
+    let mut w = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        w |= (bytes[i] as u64) << (8 * i);
+        i += 1;
+    }
+    w
+}
+
+#[inline(always)]
+const fn read_u64_le_const(bytes: &[u8], at: usize) -> u64 {
+    (bytes[at] as u64)
+        | ((bytes[at + 1] as u64) << 8)
+        | ((bytes[at + 2] as u64) << 16)
+        | ((bytes[at + 3] as u64) << 24)
+        | ((bytes[at + 4] as u64) << 32)
+        | ((bytes[at + 5] as u64) << 40)
+        | ((bytes[at + 6] as u64) << 48)
+        | ((bytes[at + 7] as u64) << 56)
+}
+
+#[inline(always)]
+const fn word_windows_const(bytes: &[u8]) -> (u64, u64, u64) {
+    let len = bytes.len();
+    if len <= 8 {
+        (window_short(bytes), 0, 0)
+    } else if len <= 16 {
+        (read_u64_le_const(bytes, 0), read_u64_le_const(bytes, len - 8), 0)
+    } else {
+        (read_u64_le_const(bytes, 0), read_u64_le_const(bytes, len - 8), read_u64_le_const(bytes, 8))
+    }
+}
+
+const WORD_SLOTS_LEN: usize = 4096;
+const WORD_SLOT_SHIFT: u32 = 64 - WORD_SLOTS_LEN.trailing_zeros();
+
+#[inline(always)]
+const fn word_slot(w0: u64, w1: u64, len: usize, multiplier: u64) -> usize {
+    ((w0 ^ w1.rotate_left(13) ^ (len as u64)).wrapping_mul(multiplier) >> WORD_SLOT_SHIFT) as usize
+}
+
+/// First odd multiplier in a fixed LCG sequence that sends every word of [`WORDS`] to its own
+/// slot in [`WORD_SLOTS`].
+#[expect(
+    blaze::retry,
+    reason = "not a retry: `tries` bounds a compile-time search over multipliers, and the bound's assert fails the build"
+)]
+const WORD_MULTIPLIER: u64 = {
+    let mut multiplier: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut tries = 0;
+    loop {
+        assert!(tries < 100_000, "no perfect multiplier for WORDS");
+        let mut taken = [false; WORD_SLOTS_LEN];
+        let mut i = 0;
+        while i < WORDS.len() {
+            let bytes = WORDS[i].as_bytes();
+            let (w0, w1, _) = word_windows_const(bytes);
+            let slot = word_slot(w0, w1, bytes.len(), multiplier);
+            if taken[slot] {
+                break;
+            }
+            taken[slot] = true;
+            i += 1;
+        }
+        if i == WORDS.len() {
+            break multiplier;
+        }
+        multiplier = multiplier
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407)
+            | 1;
+        tries += 1;
+    }
 };
+
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct WordEntry {
+    w0: u64,
+    w1: u64,
+}
+
+static WORD_SLOTS: [u8; WORD_SLOTS_LEN] = {
+    let mut slots = [EMPTY_WORD_ENTRY; WORD_SLOTS_LEN];
+    let mut i = 0;
+    while i < WORDS.len() {
+        let bytes = WORDS[i].as_bytes();
+        let (w0, w1, _) = word_windows_const(bytes);
+        slots[word_slot(w0, w1, bytes.len(), WORD_MULTIPLIER)] = i as u8;
+        i += 1;
+    }
+    slots
+};
+
+static WORD_ENTRIES: [WordEntry; WORDS.len() + 1] = {
+    let mut entries = [WordEntry { w0: 0, w1: 0 }; WORDS.len() + 1];
+    let mut i = 0;
+    while i < WORDS.len() {
+        let (w0, w1, _) = word_windows_const(WORDS[i].as_bytes());
+        entries[i] = WordEntry { w0, w1 };
+        i += 1;
+    }
+    entries
+};
+
+static WORD_LEN: [u8; WORDS.len() + 1] = {
+    let mut lens = [0u8; WORDS.len() + 1];
+    let mut i = 0;
+    while i < WORDS.len() {
+        lens[i] = WORDS[i].len() as u8;
+        i += 1;
+    }
+    lens
+};
+
+static WORD_W2: [u64; WORDS.len() + 1] = {
+    let mut w2s = [0u64; WORDS.len() + 1];
+    let mut i = 0;
+    while i < WORDS.len() {
+        let (_, _, w2) = word_windows_const(WORDS[i].as_bytes());
+        w2s[i] = w2;
+        i += 1;
+    }
+    w2s
+};
+
+/// Branchless 2-word multiplicative perfect-hash lookup of `bytes[start..start + len]` in
+/// [`WORDS`]. Reads two 8-byte little-endian windows, performs one multiply + shift, and verifies
+/// with one register comparison (plus a third 8-byte word only when `len > 16`) — zero `memcmp`.
+#[inline]
+pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u8 {
+    if len == 0 || len > MAX_WORD_LEN {
+        return NO_WORD;
+    }
+    let tail_at = start + len.saturating_sub(8);
+    let (w0, w1) = if start + 8 <= bytes.len() && tail_at + 8 <= bytes.len() {
+        let first8 = match bytes[start..].first_chunk::<8>() {
+            Some(c) => *c,
+            None => return NO_WORD,
+        };
+        let last8 = match bytes[tail_at..].first_chunk::<8>() {
+            Some(c) => *c,
+            None => return NO_WORD,
+        };
+        let w0 = u64::from_le_bytes(first8) & (u64::MAX >> (8usize.saturating_sub(len) << 3));
+        let w1 = if len > 8 { u64::from_le_bytes(last8) } else { 0 };
+        (w0, w1)
+    } else if let Some(end) = start.checked_add(len)
+        && let Some(tail) = bytes.get(start..end)
+    {
+        (window_short(tail), 0)
+    } else {
+        return NO_WORD;
+    };
+    let idx = WORD_SLOTS[word_slot(w0, w1, len, WORD_MULTIPLIER)] as usize;
+    let entry = WORD_ENTRIES[idx];
+    if ((entry.w0 ^ w0) | (entry.w1 ^ w1) | ((WORD_LEN[idx] as u64) ^ (len as u64))) == 0 {
+        if len <= 16 {
+            return idx as u8;
+        }
+        if let Some(mid8) = bytes[start + 8..].first_chunk::<8>()
+            && u64::from_le_bytes(*mid8) == WORD_W2[idx]
+        {
+            return idx as u8;
+        }
+    }
+    NO_WORD
+}
 
 /// The number of `word` in [`WORDS`]. Panics, a compile error in a `const`, when it is not there.
 pub(crate) const fn word(word: &str) -> u8 {
     let mut at = 0;
     // Bounded: one turn per word of the table.
     while at < WORDS.len() {
-        if blaze_phf::bytes_eq(WORDS[at].as_bytes(), word.as_bytes()) {
+        if bytes_eq(WORDS[at].as_bytes(), word.as_bytes()) {
             return at as u8;
         }
         at += 1;

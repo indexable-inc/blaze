@@ -28,9 +28,6 @@ blaze-hash.workspace = true
 blaze-memchr.workspace = true
 # `Item`: an outline's entries, which `Units::plan` makes a file's lint units of.
 blaze-surface.workspace = true
-# `name_phf_table!`: the rules' words as a perfect hash fixed at compile time, one probe per
-# identifier.
-blaze-phf.workspace = true
 # `bstd::automaton`: L1-resident equivalence-class + comb-compressed `const fn` DFA (`TokenDfa`).
 blaze-std.workspace = true
 

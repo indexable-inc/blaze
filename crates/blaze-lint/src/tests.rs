@@ -3112,3 +3112,53 @@ fn seq_dfa_fits_l1_budget_and_swar_gap_skips_cleanly() {
     assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
     assert!(out.list.is_empty());
 }
+
+#[test]
+fn word_phf_matches_every_word_and_rejects_near_misses() {
+    use crate::sequences::{NO_WORD, WORDS, lookup_word_in};
+
+    for (idx, &w) in WORDS.iter().enumerate() {
+        let bytes = w.as_bytes();
+        // Exact end-of-buffer (exercises `window_short` fallback for len < 8).
+        assert_eq!(lookup_word_in(bytes, 0, bytes.len()), idx as u8, "eof lookup failed for {w}");
+        // Mid-buffer with 16 trailing bytes (exercises branchless 2-word fast path).
+        let mut padded = StdVec::with_capacity(bytes.len() + 24);
+        padded.extend_from_slice(b"____");
+        padded.extend_from_slice(bytes);
+        padded.extend_from_slice(b"___trailing_pad!");
+        assert_eq!(lookup_word_in(&padded, 4, bytes.len()), idx as u8, "padded lookup failed for {w}");
+
+        // Single-byte mutation at every position (especially middle bytes 8..16 for len > 16!)
+        // must never false-match `idx`.
+        for pos in 0..bytes.len() {
+            let mut mutated = bytes.to_vec();
+            mutated[pos] = if mutated[pos] == b'z' { b'q' } else { b'z' };
+            let got = lookup_word_in(&mutated, 0, mutated.len());
+            if got != NO_WORD {
+                assert_eq!(WORDS[got as usize].as_bytes(), mutated.as_slice(), "false match for mutated {w} at {pos}");
+            }
+            let mut padded_mut = StdVec::with_capacity(mutated.len() + 20);
+            padded_mut.extend_from_slice(b"__");
+            padded_mut.extend_from_slice(&mutated);
+            padded_mut.extend_from_slice(b"__pad_extra_bytes");
+            let got_padded = lookup_word_in(&padded_mut, 2, mutated.len());
+            if got_padded != NO_WORD {
+                assert_eq!(
+                    WORDS[got_padded as usize].as_bytes(),
+                    mutated.as_slice(),
+                    "false padded match for mutated {w} at {pos}"
+                );
+            }
+        }
+    }
+
+    // Empty, > MAX_WORD_LEN, and common non-keyword identifiers must return NO_WORD.
+    for miss in ["", "x", "foo", "bar_baz", "is_ascii_control", "try_insert_slice_shift_extra", "aaaaaaaaaa"] {
+        let b = miss.as_bytes();
+        assert_eq!(lookup_word_in(b, 0, b.len()), NO_WORD, "unexpected hit for {miss}");
+        let mut padded = StdVec::with_capacity(b.len() + 20);
+        padded.extend_from_slice(b);
+        padded.extend_from_slice(b"________padding_");
+        assert_eq!(lookup_word_in(&padded, 0, b.len()), NO_WORD, "unexpected padded hit for {miss}");
+    }
+}
