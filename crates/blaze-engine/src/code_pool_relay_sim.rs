@@ -737,9 +737,9 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     }
 }
 
-/// Up to 64 bounded child slots reused across sequential & concurrent incarnations with
-/// interleaved in-flight makes, early exits, and `Late` timeouts never fail with `ExitedChild`,
-/// never leak slots, and deliver every live child's exact serial answer.
+/// The invariant: up to 64 bounded child slots reused across sequential & concurrent incarnations
+/// with interleaved in-flight makes, early exits, and `Late` timeouts never fail with
+/// `ExitedChild`, never leak slots, and deliver every live child's exact serial answer.
 #[test]
 fn reused_child_slots_up_to_64_handle_concurrent_spawns_late_answers_and_churn() {
     let cfg = Config::cases(256).must_reach(&[

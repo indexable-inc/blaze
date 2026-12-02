@@ -32,6 +32,10 @@ const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's check
 use std::{
     fmt,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -376,26 +380,66 @@ fn main_with(it: &Args) {
     let Some(scripts) = it.scripts.as_deref() else {
         fail(SCRIPT, "`run` needs `scripts`, the built scripts' directory");
     };
-    let mut failed: Vec<&str> = Vec::new();
-    for row in &rows {
-        let command = command_of(row, scripts, it.base.as_deref()).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        let start = Instant::now();
-        let ran = run_within(&["bash", "-euo", "pipefail", "-c", &command], &root, Duration::from_secs(row.seconds));
-        let took = start.elapsed().as_secs_f64();
-        let why = match ran {
-            Ok(Some(ran)) if ran.status == 0 => None,
-            Ok(Some(ran)) => Some((format!("exit {}", ran.status), format!("{}{}", ran.out(), ran.err()))),
-            Ok(None) => Some((format!("passed its {} s", row.seconds), String::new())),
-            Err(e) => Some(("did not start".to_owned(), e)),
-        };
-        match why {
-            None => println!("ok    {:<28} {took:6.1} s", row.name),
-            Some((what, output)) => {
-                println!("FAIL  {:<28} {took:6.1} s  ({what}; {LIST}:{})", row.name, row.line);
-                let lines: Vec<&str> = output.lines().collect();
-                for line in &lines[lines.len().saturating_sub(TAIL)..] {
-                    println!("      {line}");
+    let commands: Vec<String> = rows
+        .iter()
+        .map(|row| command_of(row, scripts, it.base.as_deref()).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())))
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(rows.len());
+    let next = AtomicUsize::new(0);
+    // Print results in tools/gate.txt order, flushing any contiguous completed prefix immediately.
+    struct Outcome {
+        took: f64,
+        why: Option<(String, String)>,
+    }
+    let state: Mutex<(usize, Vec<Option<Outcome>>)> = Mutex::new((0, (0..rows.len()).map(|_| None).collect()));
+    let wall = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= rows.len() {
+                        break;
+                    }
+                    let row = &rows[idx];
+                    let start = Instant::now();
+                    let ran = run_within(&["bash", "-euo", "pipefail", "-c", &commands[idx]], &root, Duration::from_secs(row.seconds));
+                    let took = start.elapsed().as_secs_f64();
+                    let why = match ran {
+                        Ok(Some(ran)) if ran.status == 0 => None,
+                        Ok(Some(ran)) => Some((format!("exit {}", ran.status), format!("{}{}", ran.out(), ran.err()))),
+                        Ok(None) => Some((format!("passed its {} s", row.seconds), String::new())),
+                        Err(e) => Some(("did not start".to_owned(), e)),
+                    };
+                    if let Ok(mut guard) = state.lock() {
+                        guard.1[idx] = Some(Outcome { took, why });
+                        while guard.0 < rows.len() {
+                            let cur = guard.0;
+                            let Some(done) = guard.1[cur].as_ref() else {
+                                break;
+                            };
+                            let r = &rows[cur];
+                            match &done.why {
+                                None => println!("ok    {:<28} {:6.1} s", r.name, done.took),
+                                Some((what, output)) => {
+                                    println!("FAIL  {:<28} {:6.1} s  ({what}; {LIST}:{})", r.name, done.took, r.line);
+                                    let lines: Vec<&str> = output.lines().collect();
+                                    for line in &lines[lines.len().saturating_sub(TAIL)..] {
+                                        println!("      {line}");
+                                    }
+                                }
+                            }
+                            guard.0 += 1;
+                        }
+                    }
                 }
+            });
+        }
+    });
+    let mut failed: Vec<&str> = Vec::new();
+    if let Ok(guard) = state.lock() {
+        for (row, done) in rows.iter().zip(guard.1.iter()) {
+            if done.as_ref().is_none_or(|d| d.why.is_some()) {
                 failed.push(&row.name);
             }
         }
@@ -403,7 +447,7 @@ fn main_with(it: &Args) {
     if !failed.is_empty() {
         fail(SCRIPT, &format!("{} of {} failed: {}", failed.len(), rows.len(), failed.join(", ")));
     }
-    println!("{SCRIPT}: every one of {} rows passed", rows.len());
+    println!("{SCRIPT}: every one of {} rows passed in {:.1} s ({workers} workers)", rows.len(), wall.elapsed().as_secs_f64());
 }
 
 fn expect(holds: bool, what: &str) {

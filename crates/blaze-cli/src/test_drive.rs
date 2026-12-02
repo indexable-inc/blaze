@@ -5659,14 +5659,12 @@ mod should_panic_tests {
     fn with_boot_image_allows_exact_readonly_literal_and_rejects_unsafe_paths() {
         let alloc = blaze_own::testing::heap().alloc();
         let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
-        let image = "/h/.blaze/run/records/0123456789abcdef.bzbi";
-        let profile = match with_boot_image(base, image) {
+        let image = std::format!("/h/{}/{}/records/0123456789abcdef.bzbi", blaze_paths::home::ROOT, blaze_paths::home::RUN);
+        let profile = match with_boot_image(base, &image) {
             Ok(profile) => profile,
             Err(why) => panic!("safe boot image path refused: {why:?}"),
         };
-        assert!(profile.as_str().ends_with(
-            "(allow file-read-data file-read-metadata (literal \"/h/.blaze/run/records/0123456789abcdef.bzbi\"))\n"
-        ));
+        assert!(profile.as_str().ends_with(&std::format!("(allow file-read-data file-read-metadata (literal \"{image}\"))\n")));
         for bad in ["/h/\"bad.bzbi", "/h/\\bad.bzbi", "/h/bad\n.bzbi"] {
             let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
             match with_boot_image(base, bad) {

@@ -26,7 +26,7 @@ jobs:
   # Fast shell path filter: decides whether the code-checking/testing job (`blaze`) needs to run.
   changes:
     name: changes
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tier: ${{ steps.files.outputs.tier }}
@@ -53,7 +53,7 @@ jobs:
   # All repository gate checks (tools/gate.txt, identical to `just lint`, built by blaze).
   scripts:
     name: gate
-    runs-on: [ix, arm64, ix-cpu-64, blaze]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -76,7 +76,7 @@ jobs:
   # Lean formal verification proofs (pure Rust lean_gate runner, built by blaze).
   lean:
     name: lean proofs
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -117,7 +117,7 @@ jobs:
   # Workflow YAML validation (actionlint only; zero shellcheck / Python linters).
   workflows:
     name: actionlint
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -141,7 +141,7 @@ jobs:
     name: check and test, linux arm64
     needs: changes
     if: needs.changes.outputs.tier != 'none'
-    runs-on: [ix, arm64, ix-cpu-64, blaze]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -156,7 +156,7 @@ jobs:
     name: ci
     needs: [changes, scripts, workflows, lean, blaze]
     if: always()
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
