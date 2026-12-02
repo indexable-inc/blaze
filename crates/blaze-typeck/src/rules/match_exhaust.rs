@@ -439,36 +439,124 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TyView::Char | TyView::Float(_) | TyView::Str => {
                 self.check_open_domain_col0(&norm, false, rest_tys, depth, steps)
             }
-            TyView::Slice(_) => {
-                // Only `[..]` (a `Pat::Slice` with `rest.is_some()` and 0 fixed elements around it)
-                // or `Wild` matches all slice lengths.
-                let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+            TyView::Slice(elem_ty) => {
+                // Exact Maranget slice exhaustiveness: a slice `[T]` has lengths `0, 1, 2, ...`.
+                // A `Pat::Slice { elems, rest: Some(rpos) }` matches all lengths `>= elems.len() - 1`
+                // (since `elems[rpos]` holds the `..` / `sub @ ..` rest subpattern). A `Wild` row
+                // matches all lengths `>= 0`. Check every length `0..=limit`, where `limit` is the
+                // largest minimum length of any rest/fixed pattern (+1 if no rest/wild exists).
+                const MAX_SLICE_LEN_CHECK: usize = 16;
+                let mut has_unbounded = false;
+                let mut max_needed_len = 0usize;
                 for r in &norm {
-                    let is_catchall = match r.first().copied() {
-                        Some(Cell::Wild) => true,
+                    match r.first().copied() {
+                        Some(Cell::Wild) => {
+                            has_unbounded = true;
+                        }
                         Some(Cell::Pat(p)) => match self.body.pat(p)? {
                             Pat::Slice { elems, rest: Some(_) } => {
+                                has_unbounded = true;
                                 let list = self.body.pat_list(elems)?;
-                                list.len() <= 1
-                                    && list.iter().all(|&ep| {
-                                        matches!(
-                                            self.body.pat(ep),
-                                            Ok(Pat::Wild | Pat::Bind { sub: None, ty: None, .. })
-                                        )
-                                    })
+                                let min_len = list.len().saturating_sub(1);
+                                if min_len > max_needed_len {
+                                    max_needed_len = min_len;
+                                }
                             }
-                            _ => false,
+                            Pat::Slice { elems, rest: None } => {
+                                let list = self.body.pat_list(elems)?;
+                                if list.len() > max_needed_len {
+                                    max_needed_len = list.len();
+                                }
+                            }
+                            _ => {}
                         },
-                        None => false,
-                    };
-                    if is_catchall {
-                        let mut nr: Vec<Cell, Alloc<'a>> =
-                            Vec::with_capacity_in(rest_tys.len(), self.alloc);
-                        nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
-                        sub.push(nr);
+                        None => {}
                     }
                 }
-                self.matrix_has_uncovered(&sub, rest_tys, depth + 1, steps)
+                if max_needed_len >= MAX_SLICE_LEN_CHECK {
+                    return Ok(false);
+                }
+                let elem_uninhab = self.is_uninhabited(elem_ty, 0)?;
+                // If no wildcard and no `..` rest pattern exists, lengths past `max_needed_len`
+                // are uncovered whenever `elem_ty` is inhabited (`len = max_needed_len + 1`).
+                let upper = if elem_uninhab {
+                    0
+                } else if has_unbounded {
+                    max_needed_len
+                } else {
+                    max_needed_len + 1
+                };
+                for len in 0..=upper {
+                    let mut sub_tys: Vec<Ty, Alloc<'a>> =
+                        Vec::with_capacity_in(len + rest_tys.len(), self.alloc);
+                    for _ in 0..len {
+                        sub_tys.push(elem_ty);
+                    }
+                    sub_tys.extend_from_slice(rest_tys);
+
+                    let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::new_in(self.alloc);
+                    for r in &norm {
+                        let tail = r.get(1..).unwrap_or(&[]);
+                        match r.first().copied() {
+                            Some(Cell::Wild) => {
+                                let mut nr: Vec<Cell, Alloc<'a>> =
+                                    Vec::with_capacity_in(len + tail.len(), self.alloc);
+                                for _ in 0..len {
+                                    nr.push(Cell::Wild);
+                                }
+                                nr.extend_from_slice(tail);
+                                sub.push(nr);
+                            }
+                            Some(Cell::Pat(p)) => match self.body.pat(p)? {
+                                Pat::Slice { elems, rest: None } => {
+                                    let list = self.body.pat_list(elems)?;
+                                    if list.len() == len {
+                                        let mut nr: Vec<Cell, Alloc<'a>> =
+                                            Vec::with_capacity_in(len + tail.len(), self.alloc);
+                                        for &ep in list {
+                                            nr.push(Cell::Pat(ep));
+                                        }
+                                        nr.extend_from_slice(tail);
+                                        sub.push(nr);
+                                    }
+                                }
+                                Pat::Slice { elems, rest: Some(rpos) } => {
+                                    let list = self.body.pat_list(elems)?;
+                                    let min_len = list.len().saturating_sub(1);
+                                    if min_len <= len {
+                                        let rpos_u = (rpos as usize).min(list.len());
+                                        let prefix = &list[..rpos_u];
+                                        let suffix = if rpos_u < list.len() {
+                                            &list[rpos_u + 1..]
+                                        } else {
+                                            &[]
+                                        };
+                                        let gap = len.saturating_sub(prefix.len() + suffix.len());
+                                        let mut nr: Vec<Cell, Alloc<'a>> =
+                                            Vec::with_capacity_in(len + tail.len(), self.alloc);
+                                        for &ep in prefix {
+                                            nr.push(Cell::Pat(ep));
+                                        }
+                                        for _ in 0..gap {
+                                            nr.push(Cell::Wild);
+                                        }
+                                        for &ep in suffix {
+                                            nr.push(Cell::Pat(ep));
+                                        }
+                                        nr.extend_from_slice(tail);
+                                        sub.push(nr);
+                                    }
+                                }
+                                _ => {}
+                            },
+                            None => {}
+                        }
+                    }
+                    if self.matrix_has_uncovered(&sub, &sub_tys, depth + 1, steps)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
             TyView::Array(_, _) => {
                 // Arrays can be exhaustively matched with fixed-length slice patterns `[a, b]`;

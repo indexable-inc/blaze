@@ -210,26 +210,27 @@ pub mod debounce {
             });
             let mut idx = 0usize;
             while idx < self.len {
-                if self.entries[idx].token == event.token {
-                    self.entries[idx].kind = self.entries[idx].kind.with(event.kind);
-                    self.entries[idx].needs_rearm |= event.needs_rearm;
-                    self.entries[idx].coalesced_events =
-                        self.entries[idx].coalesced_events.saturating_add(1);
+                if let Some(slot) = self.entries.get_mut(idx)
+                    && slot.token == event.token
+                {
+                    slot.kind = slot.kind.with(event.kind);
+                    slot.needs_rearm |= event.needs_rearm;
+                    slot.coalesced_events = slot.coalesced_events.saturating_add(1);
                     return true;
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
-            if self.len >= MAX_DEBOUNCE_TOKENS {
+            let Some(dst) = self.entries.get_mut(self.len) else {
                 self.overflowed = true;
                 return false;
-            }
-            self.entries[self.len] = ChangedToken {
+            };
+            *dst = ChangedToken {
                 token: event.token,
                 kind: event.kind,
                 needs_rearm: event.needs_rearm,
                 coalesced_events: 1,
             };
-            self.len += 1;
+            self.len = self.len.saturating_add(1);
             true
         }
 
@@ -285,20 +286,35 @@ pub mod debounce {
             // zero-alloc, stable, and O(n) on already-sorted bursts (Rule 25 deterministic order).
             let mut i = 1usize;
             while i < n {
-                let key = self.entries[i];
+                let Some(&key) = self.entries.get(i) else {
+                    break;
+                };
                 let mut j = i;
-                while j > 0 && self.entries[j - 1].token.0 > key.token.0 {
-                    self.entries[j] = self.entries[j - 1];
-                    j -= 1;
+                while j > 0 {
+                    let prev_idx = j.saturating_sub(1);
+                    let Some(&prev) = self.entries.get(prev_idx) else {
+                        break;
+                    };
+                    if prev.token.0 <= key.token.0 {
+                        break;
+                    }
+                    if let Some(dst) = self.entries.get_mut(j) {
+                        *dst = prev;
+                    }
+                    j = prev_idx;
                 }
-                self.entries[j] = key;
-                i += 1;
+                if let Some(dst) = self.entries.get_mut(j) {
+                    *dst = key;
+                }
+                i = i.saturating_add(1);
             }
             let take = if n < out.len() { n } else { out.len() };
             let mut k = 0usize;
             while k < take {
-                out[k] = self.entries[k];
-                k += 1;
+                if let (Some(&src), Some(dst)) = (self.entries.get(k), out.get_mut(k)) {
+                    *dst = src;
+                }
+                k = k.saturating_add(1);
             }
             let overflowed = self.overflowed || n > out.len();
             self.len = 0;
@@ -386,16 +402,16 @@ mod imp {
             let mut free: Option<usize> = None;
             let mut idx = 0usize;
             while idx < MAX_WATCHED_FDS {
-                match &self.entries[idx] {
-                    Some(entry) if entry.token == token => {
+                match self.entries.get(idx) {
+                    Some(Some(entry)) if entry.token == token => {
                         existing = Some(idx);
                         break;
                     }
-                    Some(_) => {}
-                    None if free.is_none() => free = Some(idx),
-                    None => {}
+                    Some(Some(_)) => {}
+                    Some(None) if free.is_none() => free = Some(idx),
+                    Some(None) | None => {}
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             let slot = match existing {
                 Some(i) => i,
@@ -437,12 +453,14 @@ mod imp {
                 }
             }
 
-            let was_empty = self.entries[slot].is_none();
-            // Replacing `Some(old)` drops the old `OwnedFd`, automatically removing its old
-            // `EVFILT_VNODE` filter from `self.kq`.
-            self.entries[slot] = Some(WatchedEntry { fd, token });
-            if was_empty {
-                self.len += 1;
+            if let Some(entry_slot) = self.entries.get_mut(slot) {
+                let was_empty = entry_slot.is_none();
+                // Replacing `Some(old)` drops the old `OwnedFd`, automatically removing its old
+                // `EVFILT_VNODE` filter from `self.kq`.
+                *entry_slot = Some(WatchedEntry { fd, token });
+                if was_empty {
+                    self.len = self.len.saturating_add(1);
+                }
             }
             Ok(())
         }
@@ -453,12 +471,14 @@ mod imp {
         pub fn unwatch(&mut self, token: WatchToken) -> bool {
             let mut idx = 0usize;
             while idx < MAX_WATCHED_FDS {
-                if self.entries[idx].as_ref().is_some_and(|e| e.token == token) {
-                    self.entries[idx] = None;
+                if let Some(entry_slot) = self.entries.get_mut(idx)
+                    && entry_slot.as_ref().is_some_and(|e| e.token == token)
+                {
+                    *entry_slot = None;
                     self.len = self.len.saturating_sub(1);
                     return true;
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             false
         }
@@ -479,7 +499,10 @@ mod imp {
             const BATCH: usize = 64;
             let mut raw = [const { MaybeUninit::<io::Kevent>::uninit() }; BATCH];
             let cap = if out.len() < BATCH { out.len() } else { BATCH };
-            let events = match io::kevent_uninit(self.kq.fd(), &[], &mut raw[..cap], Some(timeout)) {
+            let Some(raw_slice) = raw.get_mut(..cap) else {
+                return Ok(0);
+            };
+            let events = match io::kevent_uninit(self.kq.fd(), &[], raw_slice, Some(timeout)) {
                 Ok(ev) => ev,
                 Err(Errno::Intr) => return Ok(0),
                 Err(errno) => return Err(WatchError::Sys { op: "kevent(wait)", errno }),
@@ -512,13 +535,13 @@ mod imp {
                     kind = kind.with(WatchEventKind::REVOKE);
                 }
                 let needs_rearm = (fflags.bits() & REARM_NOTES.bits()) != 0;
-                if written < out.len() {
-                    out[written] = WatchEvent {
+                if let Some(dst) = out.get_mut(written) {
+                    *dst = WatchEvent {
                         token: WatchToken(udata as u32),
                         kind,
                         needs_rearm,
                     };
-                    written += 1;
+                    written = written.saturating_add(1);
                 }
             }
             Ok(written)
@@ -607,7 +630,7 @@ mod imp {
             let mut free: Option<usize> = None;
             let mut idx = 0usize;
             while idx < MAX_WATCHED_FDS {
-                match self.entries[idx] {
+                match self.entries.get(idx).copied().flatten() {
                     Some(entry) if entry.token == token => {
                         existing = Some(idx);
                         break;
@@ -616,7 +639,7 @@ mod imp {
                     None if free.is_none() => free = Some(idx),
                     None => {}
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             let slot = match existing {
                 Some(i) => i,
@@ -629,15 +652,17 @@ mod imp {
             let wd = io::inotify_add_watch(self.inotify.fd(), path, INOTIFY_MASK)
                 .map_err(|errno| WatchError::Sys { op: "inotify_add_watch", errno })?;
 
-            if let Some(old) = self.entries[slot]
-                && old.wd != wd
-            {
-                let _ = io::inotify_rm_watch(self.inotify.fd(), old.wd);
-            }
-            let was_empty = self.entries[slot].is_none();
-            self.entries[slot] = Some(WatchedEntry { wd, token });
-            if was_empty {
-                self.len += 1;
+            if let Some(entry_slot) = self.entries.get_mut(slot) {
+                if let Some(old) = *entry_slot
+                    && old.wd != wd
+                {
+                    let _ = io::inotify_rm_watch(self.inotify.fd(), old.wd);
+                }
+                let was_empty = entry_slot.is_none();
+                *entry_slot = Some(WatchedEntry { wd, token });
+                if was_empty {
+                    self.len = self.len.saturating_add(1);
+                }
             }
             Ok(())
         }
@@ -648,28 +673,31 @@ mod imp {
         pub fn unwatch(&mut self, token: WatchToken) -> bool {
             let mut idx = 0usize;
             while idx < MAX_WATCHED_FDS {
-                if let Some(entry) = self.entries[idx]
+                if let Some(entry_slot) = self.entries.get_mut(idx)
+                    && let Some(entry) = *entry_slot
                     && entry.token == token
                 {
                     let _ = io::inotify_rm_watch(self.inotify.fd(), entry.wd);
-                    self.entries[idx] = None;
+                    *entry_slot = None;
                     self.len = self.len.saturating_sub(1);
                     return true;
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             false
         }
 
+        #[blaze::noalloc]
+        #[blaze::nopanic]
         fn token_of(&self, wd: io::Watch) -> Option<WatchToken> {
             let mut idx = 0usize;
             while idx < MAX_WATCHED_FDS {
-                if let Some(entry) = self.entries[idx]
+                if let Some(Some(entry)) = self.entries.get(idx)
                     && entry.wd == wd
                 {
                     return Some(entry.token);
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
             None
         }
@@ -698,8 +726,11 @@ mod imp {
                 Err(Errno::Again | Errno::Intr) => return Ok(0),
                 Err(errno) => return Err(WatchError::Sys { op: "read(inotify)", errno }),
             };
+            let Some(read_bytes) = buf.get(..n) else {
+                return Ok(0);
+            };
             let mut written = 0usize;
-            for ev in io::InotifyEvents::new(&buf[..n]) {
+            for ev in io::InotifyEvents::new(read_bytes) {
                 let Some(token) = self.token_of(ev.watch) else {
                     continue;
                 };
@@ -724,9 +755,9 @@ mod imp {
                     kind = kind.with(WatchEventKind::REVOKE);
                 }
                 let needs_rearm = (mask.bits() & LINUX_REARM_MASK.bits()) != 0;
-                if written < out.len() {
-                    out[written] = WatchEvent { token, kind, needs_rearm };
-                    written += 1;
+                if let Some(dst) = out.get_mut(written) {
+                    *dst = WatchEvent { token, kind, needs_rearm };
+                    written = written.saturating_add(1);
                 }
             }
             Ok(written)
@@ -737,10 +768,12 @@ mod imp {
         fn drop(&mut self) {
             let mut idx = 0usize;
             while idx < MAX_WATCHED_FDS {
-                if let Some(entry) = self.entries[idx].take() {
+                if let Some(entry_slot) = self.entries.get_mut(idx)
+                    && let Some(entry) = entry_slot.take()
+                {
                     let _ = io::inotify_rm_watch(self.inotify.fd(), entry.wd);
                 }
-                idx += 1;
+                idx = idx.saturating_add(1);
             }
         }
     }
