@@ -120,6 +120,7 @@ mod journal_wire;
 // Resident daemon removed; cold-process commands use the lightweight `journal-helper`.
 mod graph;
 mod graph_payload;
+mod doctest;
 mod test_args;
 mod test_bins;
 mod test_cache;
@@ -539,6 +540,8 @@ pub(crate) struct Flags<'a> {
     select: run_package::Select<'a>,
     /// `--lib`: check and run only library unit tests (`blaze test`).
     pub(crate) test_lib: bool,
+    /// `--doc`: check and run only library documentation tests (`blaze test`).
+    pub(crate) test_doc: bool,
     /// `--test <name>`: integration test target(s) to check and run (`blaze test`, repeatable).
     pub(crate) test_targets: std::vec::Vec<&'a str>,
     /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
@@ -602,6 +605,7 @@ impl<'a> Flags<'a> {
             status_every: None,
             select: run_package::Select::NONE,
             test_lib: false,
+            test_doc: false,
             test_targets: std::vec::Vec::new(),
             test_bins: std::vec::Vec::new(),
             open: blaze_run::viewer::OpenExplore::No,
@@ -724,6 +728,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("lib") {
         flags.test_lib = true;
+    }
+    if parsed.flag("doc") {
+        flags.test_doc = true;
     }
     for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
         flags.test_targets.push(name);

@@ -67,15 +67,33 @@ pub fn one_spelling(path: &[u8]) -> bool {
     rest.split(|&b| b == b'/').all(|part| !part.is_empty() && part != b"." && part != b"..")
 }
 
+/// Apple's `/bin/bash` (and `/bin/sh`, which delegates to bash 3.2) ignores `TMPDIR` for
+/// heredocs (`<<EOF`), calls `access("/private/var/tmp", W_OK)`, and creates an unlinked
+/// temp file named `/private/var/tmp/sh-thd-<digits>` (or `sh-thd.<random>`).
+///
+/// Emitted ONLY when `/bin/bash` or `/bin/sh` is granted `SbplAccess::Exec` (Issue #723):
+/// - `file-write-data` on `(literal "/private/var/tmp")` satisfies `access(W_OK)` while still
+///   denying creating, reading, listing, or unlinking arbitrary files in `/private/var/tmp`;
+/// - `file-read*` + `file-write*` is restricted strictly to single-component `sh-thd.*` /
+///   `sh-thd-*` names directly inside `/private/var/tmp` (never `(subpath "/private/var/tmp")`).
+const BASH_HEREDOC_RULES: &[u8] = b"\
+(allow file-read-metadata (literal \"/var\") (literal \"/private\") (literal \"/private/var\") (literal \"/private/var/tmp\"))\n\
+(allow file-write-data (literal \"/private/var/tmp\"))\n\
+(allow file-read* file-write* (regex #\"^/private/var/tmp/sh-thd(\\.|-)[^/]+$\"))\n";
+
 /// Renders `rules` into a NUL-terminated SBPL profile in `alloc`.
 pub fn render_sbpl<'a, 'r>(rules: impl Iterator<Item = SbplRule<'r>>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, SbplError> {
     let mut out = AVec::new_in(alloc);
     let mut put = |bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(|_| SbplError::OutOfMemory);
+    let mut allows_posix_shell = false;
     put(PREAMBLE)?;
     for (idx, rule) in rules.enumerate() {
         let path = rule.path.as_bytes();
         if !one_spelling(path) {
             return Err(SbplError::BadPath { at: u32::try_from(idx).unwrap_or(u32::MAX) });
+        }
+        if rule.access == SbplAccess::Exec && matches!(rule.path, "/bin/bash" | "/bin/sh") {
+            allows_posix_shell = true;
         }
         let filter: &[u8] = if rule.subtree { b"subpath" } else { b"literal" };
         let ops: &[&[u8]] = match rule.access {
@@ -104,6 +122,47 @@ pub fn render_sbpl<'a, 'r>(rules: impl Iterator<Item = SbplRule<'r>>, alloc: All
             }
         }
     }
+    if allows_posix_shell {
+        put(BASH_HEREDOC_RULES)?;
+    }
     put(&[0])?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_heredoc_rule_is_gated_on_posix_shell_exec_and_never_opens_var_tmp_subpath() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. Without /bin/bash or /bin/sh Exec: no /private/var/tmp or sh-thd allowance.
+        let plain = [
+            SbplRule { path: "/usr/bin/true", subtree: false, access: SbplAccess::Exec },
+            SbplRule { path: "/tmp/out", subtree: true, access: SbplAccess::Write },
+        ];
+        let buf = render_sbpl(plain.into_iter(), alloc).expect("plain profile renders");
+        let text = core::str::from_utf8(&buf[..buf.len() - 1]).expect("valid utf8");
+        assert!(!text.contains("/private/var/tmp"), "plain profile must not mention /private/var/tmp:\n{text}");
+        assert!(!text.contains("sh-thd"), "plain profile must not mention sh-thd:\n{text}");
+
+        // 2. With /bin/bash Exec: emits ONLY the ultra-narrow sh-thd regex, NEVER (subpath "/private/var/tmp").
+        let with_bash = [
+            SbplRule { path: "/bin/bash", subtree: false, access: SbplAccess::Exec },
+            SbplRule { path: "/tmp/out", subtree: true, access: SbplAccess::Write },
+        ];
+        let buf = render_sbpl(with_bash.into_iter(), alloc).expect("bash profile renders");
+        let text = core::str::from_utf8(&buf[..buf.len() - 1]).expect("valid utf8");
+        assert!(text.contains("(allow file-write-data (literal \"/private/var/tmp\"))"), "missing W_OK rule:\n{text}");
+        assert!(text.contains("sh-thd(\\.|-)[^/]+$"), "missing narrow sh-thd regex:\n{text}");
+        assert!(!text.contains("(subpath \"/private/var/tmp\")"), "must never open global /private/var/tmp:\n{text}");
+        assert!(!text.contains("(subpath \"/private/tmp\")"), "must never open global /private/tmp:\n{text}");
+
+        // 3. With /bin/sh Exec (macOS /bin/sh delegates to bash 3.2): same narrow rule.
+        let with_sh = [SbplRule { path: "/bin/sh", subtree: false, access: SbplAccess::Exec }];
+        let buf = render_sbpl(with_sh.into_iter(), alloc).expect("sh profile renders");
+        let text = core::str::from_utf8(&buf[..buf.len() - 1]).expect("valid utf8");
+        assert!(text.contains("sh-thd(\\.|-)[^/]+$"), "missing narrow sh-thd regex for /bin/sh:\n{text}");
+    }
 }

@@ -493,11 +493,17 @@ fn run_native_build_script(
     let bin_bytes = fs::read(&canon_bin).map_err(|e| format!("{}: {e}", canon_bin.display()))?;
     let bin_digest = Digest(bstd::digest::blake3(&bin_bytes));
 
-    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + 4);
+    let blaze_tmp = canon_out.join(crate::native_script::BLAZE_TMP_DIR);
+    fs::create_dir_all(&blaze_tmp).map_err(|e| format!("{}: {e}", blaze_tmp.display()))?;
+    let blaze_tmp_str = blaze_tmp.to_str().ok_or_else(|| "non-UTF-8 .blaze-tmp path".to_owned())?;
+    let zsh_tmp_prefix = format!("{blaze_tmp_str}/zsh");
+
+    let mut env: Vec<(&str, &str)> = Vec::with_capacity(env_vars.len() + 5);
     env.push(("CARGO_MANIFEST_DIR", manifest_str));
     env.push(("OUT_DIR", out_str));
     env.push(("SOURCE_DATE_EPOCH", "0"));
-    env.push(("TMPDIR", out_str));
+    env.push(("TMPDIR", blaze_tmp_str));
+    env.push(("TMPPREFIX", zsh_tmp_prefix.as_str()));
     for &(k, v) in env_vars {
         env.push((k, v));
     }
@@ -610,9 +616,9 @@ fn run_native_build_script(
 
     let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock });
     let files = crate::native_script::OutDir { root: output_id, folder: out_str, package_root: None };
-    let ran = hermetic
-        .run(&cx, &spec, &files, alloc)
-        .map_err(|e| format!("hermetic run failed: {:?}", e.fault))?;
+    let ran = hermetic.run(&cx, &spec, &files, alloc);
+    let _ = fs::remove_dir_all(&blaze_tmp);
+    let ran = ran.map_err(|e| format!("hermetic run failed: {:?}", e.fault))?;
 
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();

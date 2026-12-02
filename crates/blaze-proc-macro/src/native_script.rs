@@ -283,6 +283,11 @@ pub fn listed_under(folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptE
     listed_under_on(&io, &root, folder)
 }
 
+/// Per-script scratch directory created inside `OUT_DIR` and exported as `TMPDIR` (and
+/// `TMPPREFIX=<OUT_DIR>/.blaze-tmp/zsh` for zsh heredocs, Issue #723). Skipped by output walks
+/// and removed after the script exits so temp files never pollute stored build-script outputs.
+pub(crate) const BLAZE_TMP_DIR: &str = ".blaze-tmp";
+
 fn listed_under_on(io: &bstd::io::Io, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str) -> Result<std::vec::Vec<Listed>, NativeScriptError> {
     let failed = |why: std::string::String| NativeScriptError::Files { folder: folder.to_owned(), why };
     let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
@@ -298,7 +303,7 @@ fn listed_under_on(io: &bstd::io::Io, root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
             let kind = entries.kind(i);
             if kind == bstd::fs::EntryKind::Dir {
                 let name = entries.name(i);
-                if name != "target" && name != ".blaze" && name != ".git" {
+                if name != "target" && name != ".blaze" && name != ".git" && name != BLAZE_TMP_DIR {
                     enter.enter(i);
                 }
                 continue;
@@ -600,6 +605,150 @@ mod stored_tests {
         assert_eq!(common_folder("/x/out", "/y/files"), "/");
         assert_eq!(common_folder("/a/b", "/a/b/files"), "/a/b");
     }
+
+    /// Issue #723: macOS Seatbelt allows `/bin/bash`, `/bin/sh`, and `/bin/zsh` heredocs (`<<EOF`)
+    /// from a read-only `cwd` with `TMPDIR=<OUT_DIR>/.blaze-tmp` and
+    /// `TMPPREFIX=<OUT_DIR>/.blaze-tmp/zsh`, while STILL denying arbitrary writes to
+    /// `/private/var/tmp/evil.txt` and `/private/tmp/evil.txt`, and excluding `.blaze-tmp` from
+    /// stored `OUT_DIR` outputs.
+    #[cfg(target_os = "macos")]
+    blaze_sim::kind_test! {
+        process fn macos_seatbelt_allows_shell_heredocs_and_denies_arbitrary_var_tmp_writes() {
+            use super::{BLAZE_TMP_DIR, OutDir};
+            use crate::record::native_world;
+            use blaze_core::wait::Deadline;
+            use blaze_roots::{Digest, Mount, Root, RootId, RootKind, Roots};
+            use bstd::{
+                mem::TASK_FRAME,
+                procs::{
+                    Exit,
+                    hermetic::{
+                        Budget, Capture, ClockSpec, Hermetic, HermeticCapOpts, HermeticOpts, HermeticSpec,
+                        HermeticStreams, Level, Program, ReportSpec,
+                    },
+                },
+            };
+
+            let (root, out, _files) = folders("heredoc-723");
+            let ro_pkg = root.join("pkg");
+            std::fs::create_dir_all(&ro_pkg).expect("read-only package cwd");
+            let ro_pkg_str = ro_pkg.to_str().expect("utf8 pkg path").to_owned();
+            let tmp_dir = format!("{out}/{BLAZE_TMP_DIR}");
+            std::fs::create_dir_all(&tmp_dir).expect("create .blaze-tmp");
+            let zsh_prefix = format!("{tmp_dir}/zsh");
+
+            let mut sh_helpers = std::vec::Vec::new();
+            let mut sh_reads = std::vec::Vec::new();
+            crate::script::append_posix_sh_confinement(&mut sh_helpers, &mut sh_reads);
+            if !sh_helpers.iter().any(|p| p == "/bin/cat") {
+                sh_helpers.push("/bin/cat".to_owned());
+            }
+            let helper_refs: std::vec::Vec<&str> = sh_helpers.iter().map(std::string::String::as_str).collect();
+
+            let alloc = blaze_own::testing::heap().alloc();
+            let run_shell = |shell: &str, script_body: &str| -> (Exit, std::string::String, std::string::String) {
+                let (world, _) = native_world(std::path::Path::new(&out)).expect("native world");
+                let spawner = world.need_host().and_then(|h| h.spawner()).expect("spawner");
+                let clock = world.need_clock().expect("clock");
+                let cx = world.cx(Duration::from_secs(60), TASK_FRAME).expect("cx");
+
+                let tree = RootKind::Tree { tree: Digest([7; 32]) };
+                let mut root_list: AVec<'_, Root<'_>> = AVec::new_in(alloc);
+                let mut spellings: std::vec::Vec<&str> = std::vec::Vec::new();
+                root_list.push(Root { name: "pkg", kind: tree });
+                spellings.push(&ro_pkg_str);
+                for dir in &sh_reads {
+                    if !spellings.contains(&dir.as_str()) {
+                        root_list.push(Root { name: "sh_read", kind: tree });
+                        spellings.push(dir.as_str());
+                    }
+                }
+                let out_id = RootId(root_list.len() as u8);
+                root_list.push(Root { name: "OUT_DIR", kind: RootKind::Output });
+                spellings.push(&out);
+                let mounts: std::vec::Vec<Mount<'_>> = spellings
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| Mount { spelling: s.as_bytes(), root: RootId(i as u8) })
+                    .collect();
+                let roots = Roots::new(&root_list).expect("roots");
+
+                let env = [
+                    ("PATH", "/bin"),
+                    ("TMPDIR", tmp_dir.as_str()),
+                    ("TMPPREFIX", zsh_prefix.as_str()),
+                ];
+                let args = ["-c", script_body];
+                let spec = HermeticSpec::new(HermeticOpts {
+                    program: Program::Stored { name: shell, digest: Digest([8; 32]), path: shell },
+                    args: &args,
+                    env: &env,
+                    roots,
+                    mounts: &mounts,
+                    cwd: &ro_pkg_str,
+                    helpers: &helper_refs,
+                    helper_folders: &[],
+                    channels: &[],
+                    clock: ClockSpec::NeverAsks,
+                    seed: 0,
+                    budget: Budget { cpu: Duration::from_secs(10), memory: 1 << 32, steps: None },
+                    deadline: Deadline::after(clock.now().since_start(), Duration::from_secs(30)),
+                    streams: HermeticStreams { stdout: Capture::Keep { most: 1 << 16 }, stderr: Capture::Keep { most: 1 << 16 } },
+                    level: Level::Inputs,
+                    report: ReportSpec::WholeRoots,
+                })
+                .expect("hermetic spec");
+                let out_dir = OutDir { root: out_id, folder: &out, package_root: None };
+                let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock });
+                let ran = hermetic.run(&cx, &spec, &out_dir, alloc).expect("hermetic run");
+                (
+                    ran.exit,
+                    std::string::String::from_utf8_lossy(&ran.stdout).into_owned(),
+                    std::string::String::from_utf8_lossy(&ran.stderr).into_owned(),
+                )
+            };
+
+            // 1. /bin/bash heredoc succeeds from read-only cwd.
+            let (exit, stdout, stderr) = run_shell("/bin/bash", "cat <<EOF\nhello\nEOF");
+            assert_eq!(exit, Exit::Exited(0), "bash heredoc failed: stderr={stderr:?}");
+            assert_eq!(stdout, "hello\n");
+
+            // 2. /bin/sh heredoc succeeds from read-only cwd.
+            let (exit, stdout, stderr) = run_shell("/bin/sh", "cat <<EOF\nhello-sh\nEOF");
+            assert_eq!(exit, Exit::Exited(0), "sh heredoc failed: stderr={stderr:?}");
+            assert_eq!(stdout, "hello-sh\n");
+
+            // 3. /bin/zsh heredoc succeeds via TMPPREFIX inside <OUT_DIR>/.blaze-tmp.
+            let (exit, stdout, stderr) = run_shell("/bin/zsh", "cat <<EOF\nhello-zsh\nEOF");
+            assert_eq!(exit, Exit::Exited(0), "zsh heredoc failed: stderr={stderr:?}");
+            assert_eq!(stdout, "hello-zsh\n");
+
+            // 4. Writing to $TMPDIR inside <OUT_DIR>/.blaze-tmp succeeds AND is excluded from `listed_under`.
+            let (exit, _, stderr) = run_shell("/bin/bash", "echo scratch > \"$TMPDIR/scratch.txt\"");
+            assert_eq!(exit, Exit::Exited(0), "write to $TMPDIR failed: stderr={stderr:?}");
+            assert!(std::path::Path::new(&format!("{tmp_dir}/scratch.txt")).is_file());
+            let listed = listed_under(&out).expect("listed_under");
+            assert!(listed.is_empty(), ".blaze-tmp files must be excluded from OUT_DIR listing: {listed:?}");
+
+            // 5. Security invariant: arbitrary writes to /private/var/tmp/evil.txt MUST STILL BE DENIED.
+            let evil = format!("/private/var/tmp/blaze-evil-723-{}.txt", std::process::id());
+            let _ = std::fs::remove_file(&evil);
+            let (exit, _, stderr) = run_shell("/bin/bash", &format!("echo bad > {evil}"));
+            assert_ne!(exit, Exit::Exited(0), "evil write to /private/var/tmp must be denied");
+            assert!(stderr.contains("Operation not permitted"), "expected Seatbelt EPERM, got stderr={stderr:?}");
+            assert!(!std::path::Path::new(&evil).exists(), "evil file must not exist");
+
+            // 6. Security invariant: writes to /private/tmp/evil.txt MUST STILL BE DENIED.
+            let evil_tmp = format!("/private/tmp/blaze-evil-723-{}.txt", std::process::id());
+            let _ = std::fs::remove_file(&evil_tmp);
+            let (exit, _, stderr) = run_shell("/bin/bash", &format!("echo bad > {evil_tmp}"));
+            assert_ne!(exit, Exit::Exited(0), "evil write to /private/tmp must be denied");
+            assert!(stderr.contains("Operation not permitted"), "expected Seatbelt EPERM, got stderr={stderr:?}");
+            assert!(!std::path::Path::new(&evil_tmp).exists(), "evil tmp file must not exist");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
 }
 
 pub(crate) fn remove(folder: &str, name: &str) -> Result<(), NativeScriptError> {
@@ -879,8 +1028,18 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         }
         path.push_str(folder);
     }
+    let mut tmp_dir: AString<'a> = String::from_str_in(c.out_dir, alloc);
+    tmp_dir.push('/');
+    tmp_dir.push_str(BLAZE_TMP_DIR);
+    std::fs::create_dir_all(tmp_dir.as_str()).map_err(|e| NativeScriptError::Files {
+        folder: tmp_dir.as_str().to_owned(),
+        why: format!("creating per-script temp dir: {e}"),
+    })?;
+    let mut zsh_tmp_prefix: AString<'a> = String::from_str_in(tmp_dir.as_str(), alloc);
+    zsh_tmp_prefix.push_str("/zsh");
     vars.push(("PATH", path.as_str()));
-    vars.push(("TMPDIR", c.out_dir));
+    vars.push(("TMPDIR", tmp_dir.as_str()));
+    vars.push(("TMPPREFIX", zsh_tmp_prefix.as_str()));
     // Hermetic deterministic output for `vergen` / `smolgen` build scripts (zero ambient `git`).
     vars.push(("VERGEN_IDEMPOTENT", "true"));
     if xcode_dev_dir.is_some() {
@@ -1085,6 +1244,8 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
     };
     let started = Instant::now();
     let ran = hermetic.run(&cx, &spec, &files, alloc);
+    // Clean up the per-script temp directory inside `OUT_DIR` whether the script succeeded or failed.
+    let _ = std::fs::remove_dir_all(tmp_dir.as_str());
     if let Some(lent) = lent {
         lent.end().map_err(|error| NativeScriptError::Jobs { program: program(), error })?;
     }
