@@ -1,17 +1,17 @@
-//! `blaze deploy [PATH] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--dry-run]`:
+//! `blaze deploy [PATH] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--token <token>] [--dry-run]`:
 //! content-addressed code-DB sync client for proof-carrying native serverless deployments.
 //!
 //! Architecture (rules 11, 14, 18, 25, 73, 75):
-//! - **Sans-IO core** (`AppName`, `DeployDomain`, `ServerUrl`, `FileDigest`, `ManifestDigest`,
+//! - **Sans-IO core** (`AppName`, `DeployDomain`, `ServerUrl`, `DeployToken`, `FileDigest`, `ManifestDigest`,
 //!   `DeploySnapshot`, `DeployProtocol`, JSON codecs, formatters): zero sockets, zero files, zero
 //!   clocks, zero ambient environment reads.
 //! - **Thin driver** (`command`, `read_snapshot`, `drive_deploy`): parses CLI args through
-//!   `bstd::cli::parse_in(&BLAZE_APP, ...)`, reads `BLAZE_DEPLOY_URL` only from the explicit
-//!   `env: Option<&bstd::env::Env>` capability, walks the project via bounded `bstd::fs::Dir::walk`,
-//!   and drives the 3-step HTTP protocol (`/_deploy/negotiate` -> optional `/_deploy/upload` ->
-//!   `/_deploy/build`) over `bstd::requests::Http::over` (plain `http://<ip>:<port>`) or
-//!   `blaze-http` (`https://` / DNS hostnames under `feature = "fetch"`), chosen once up front
-//!   with explicit timeouts and zero fallbacks (rule 3).
+//!   `bstd::cli::parse_in(&BLAZE_APP, ...)`, reads `BLAZE_DEPLOY_URL` and `BLAZE_DEPLOY_TOKEN`
+//!   only from the explicit `env: Option<&bstd::env::Env>` capability, walks the project via
+//!   bounded `bstd::fs::Dir::walk`, and drives the 3-step HTTP protocol (`/_deploy/negotiate` ->
+//!   optional `/_deploy/upload` -> `/_deploy/build`) over `bstd::requests::Http::over` (plain
+//!   `http://<ip>:<port>`) or `blaze-http` (`https://` / DNS hostnames under `feature = "fetch"`),
+//!   chosen once up front with explicit timeouts and zero fallbacks (rule 3).
 
 use core::fmt;
 use core::fmt::Write as _;
@@ -41,6 +41,8 @@ use crate::CliError;
 
 /// Environment variable overriding the default deploy server URL (read explicitly via `env`, rule 75).
 pub(crate) const BLAZE_DEPLOY_URL: &str = "BLAZE_DEPLOY_URL";
+/// Environment variable supplying the bearer deploy auth token (read explicitly via `env`, rule 75).
+pub(crate) const BLAZE_DEPLOY_TOKEN: &str = "BLAZE_DEPLOY_TOKEN";
 /// Default deploy server base URL when neither `--server` nor `BLAZE_DEPLOY_URL` is provided.
 pub(crate) const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 /// Default target deployment base domain (`https://<app>.<domain>`).
@@ -352,6 +354,40 @@ impl<'a> ServerUrl<'a> {
     }
 }
 
+/// Validated, opaque bearer authentication token for the deploy server.
+///
+/// Intentionally implements neither `Debug` nor `Display` (rule 73) so the raw secret can never
+/// be logged, formatted, or leaked into diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DeployToken<'a> {
+    inner: AString<'a>,
+}
+
+impl<'a> DeployToken<'a> {
+    /// Validates `raw` as an HTTP Bearer token (non-empty, visible ASCII without whitespace or
+    /// control characters so HTTP header injection is impossible).
+    pub(crate) fn parse_in(raw: &str, alloc: Alloc<'a>) -> Result<Self, DeployError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DeployError::InvalidToken { why: "deploy auth token cannot be empty" });
+        }
+        if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+            return Err(DeployError::InvalidToken {
+                why: "deploy auth token must contain only visible ASCII characters (no whitespace or control bytes)",
+            });
+        }
+        Ok(Self { inner: OwnString::from_str_in(trimmed, alloc) })
+    }
+
+    /// Formats the `Authorization` header value (`Bearer <token>`) in `alloc`.
+    pub(crate) fn bearer_header_value_in<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
+        let mut out = OwnString::new_in(alloc);
+        out.push_str("Bearer ");
+        out.push_str(self.inner.as_str());
+        out
+    }
+}
+
 /// The 3 HTTP endpoints of Blaze's content-addressed deploy protocol.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeployEndpoint {
@@ -387,6 +423,7 @@ pub enum DeployError {
     InvalidAppName { raw: std::string::String, err: AppNameError },
     InvalidDomain { raw: std::string::String, err: DomainError },
     InvalidServerUrl { url: std::string::String, why: &'static str },
+    InvalidToken { why: &'static str },
     MissingManifest { project: std::string::String },
     InvalidManifestToml { why: std::string::String },
     MissingPackageName,
@@ -424,6 +461,10 @@ impl fmt::Display for DeployError {
             }
             DeployError::InvalidServerUrl { url, why } => {
                 write!(f, "blaze deploy: invalid server URL `{url}`: {why}")
+            }
+            DeployError::InvalidToken { why } => {
+                f.write_str("blaze deploy: invalid auth token: ")?;
+                f.write_str(why)
             }
             DeployError::MissingManifest { project } => {
                 write!(f, "blaze deploy: `{project}` has no `Cargo.toml` at its root")
@@ -676,6 +717,25 @@ pub(crate) fn resolve_server_url_raw<'a>(
         return url;
     }
     DEFAULT_SERVER_URL
+}
+
+/// Resolves the optional deploy bearer token with explicit precedence (zero ambient env reads,
+/// rule 75):
+/// 1. `--token <token>` flag (validated strictly; empty or invalid value is refused loudly)
+/// 2. `BLAZE_DEPLOY_TOKEN` from explicit `env` (blank treated as unset; invalid chars refused)
+/// 3. `None` (no `Authorization` header sent)
+pub(crate) fn resolve_deploy_token_in<'a>(
+    flag: Option<&str>,
+    env_token: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<Option<DeployToken<'a>>, DeployError> {
+    if let Some(raw) = flag {
+        return DeployToken::parse_in(raw, alloc).map(Some);
+    }
+    if let Some(raw) = env_token.filter(|v| !v.trim().is_empty()) {
+        return DeployToken::parse_in(raw, alloc).map(Some);
+    }
+    Ok(None)
 }
 
 // ===========================================================================
@@ -1427,6 +1487,7 @@ enum DeployTransport<'a> {
         cx: &'a Cx,
         http: Http,
         server: &'a ServerUrl<'a>,
+        token: Option<&'a DeployToken<'a>>,
     },
     /// `https://...` or DNS hostname over `blaze-http` (`feature = "fetch"`).
     #[cfg(feature = "fetch")]
@@ -1434,6 +1495,7 @@ enum DeployTransport<'a> {
         handle: blaze_http::driver::Handle,
         shared: blaze_own::SharedAlloc<'static>,
         server: &'a ServerUrl<'a>,
+        token: Option<&'a DeployToken<'a>>,
         next_key: u64,
     },
 }
@@ -1444,13 +1506,14 @@ impl<'a> DeployTransport<'a> {
         net: Option<&Net>,
         clock: &Clock,
         server: &'a ServerUrl<'a>,
+        token: Option<&'a DeployToken<'a>>,
         heap: &'static blaze_own::Heap,
     ) -> Result<Self, DeployError> {
         // Choose transport ONCE up front from stated facts (rule 3).
         if server.scheme() == ServerScheme::Http && server.is_ip_host() {
             let net = net.ok_or(DeployError::NoNet)?;
             let http = Http::over(net, clock, &Roots::none(), DEPLOY_WIRE);
-            return Ok(DeployTransport::BstdHttp { cx, http, server });
+            return Ok(DeployTransport::BstdHttp { cx, http, server, token });
         }
 
         #[cfg(feature = "fetch")]
@@ -1486,12 +1549,12 @@ impl<'a> DeployTransport<'a> {
                     endpoint: DeployEndpoint::Negotiate,
                     detail: std::format!("blaze-http driver failed to start: {err}"),
                 })?;
-            Ok(DeployTransport::BlazeHttp { handle, shared, server, next_key: 1 })
+            Ok(DeployTransport::BlazeHttp { handle, shared, server, token, next_key: 1 })
         }
 
         #[cfg(not(feature = "fetch"))]
         {
-            let _ = (cx, net, clock, heap);
+            let _ = (cx, net, clock, token, heap);
             Err(DeployError::UnsupportedTransport {
                 url: owned_heap(server.as_str()),
                 why: "HTTPS or DNS-hostname deploy targets require `blaze-cli` built with the `fetch` feature; use an `http://<ip>:<port>` URL or rebuild with `fetch`",
@@ -1506,7 +1569,7 @@ impl<'a> DeployTransport<'a> {
         alloc: Alloc<'b>,
     ) -> Result<HttpReply<'b>, DeployError> {
         match self {
-            DeployTransport::BstdHttp { cx, http, server } => {
+            DeployTransport::BstdHttp { cx, http, server, token } => {
                 let url_str = server.endpoint_url_in(endpoint, alloc);
                 let url = Url::parse(url_str.as_str()).map_err(|_| DeployError::InvalidServerUrl {
                     url: owned_heap(url_str.as_str()),
@@ -1524,11 +1587,29 @@ impl<'a> DeployTransport<'a> {
                         detail: std::format!("invalid accept header: {err}"),
                     }
                 })?;
-                let headers = [content_type, accept];
+                let bearer_val = token.map(|t| t.bearer_header_value_in(alloc));
+                let auth_header = match bearer_val.as_ref() {
+                    Some(val) => Some(HttpHeader::new("authorization", val.as_str()).map_err(|_| {
+                        DeployError::Protocol {
+                            endpoint,
+                            detail: owned_heap("invalid authorization header"),
+                        }
+                    })?),
+                    None => None,
+                };
+                let headers_two = [content_type, accept];
+                let headers_three;
+                let headers: &[HttpHeader<'_>] = match auth_header {
+                    Some(auth) => {
+                        headers_three = [content_type, accept, auth];
+                        &headers_three
+                    }
+                    None => &headers_two,
+                };
                 let req = HttpRequest {
                     method: HttpMethod::Post,
                     url: &url,
-                    headers: &headers,
+                    headers,
                     body,
                     range: None,
                 };
@@ -1545,7 +1626,7 @@ impl<'a> DeployTransport<'a> {
                 Ok(HttpReply { status: response.status, body: out })
             }
             #[cfg(feature = "fetch")]
-            DeployTransport::BlazeHttp { handle, shared, server, next_key } => {
+            DeployTransport::BlazeHttp { handle, shared, server, token, next_key } => {
                 use blaze_http::driver::Fetched;
                 use blaze_http::{Kind, Request, mailbox};
 
@@ -1553,7 +1634,8 @@ impl<'a> DeployTransport<'a> {
                 let key = *next_key;
                 *next_key = next_key.wrapping_add(1);
                 let (to, answers) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
-                let mut req_headers = OwnVec::with_capacity_in(2, *shared);
+                let header_cap = if token.is_some() { 3 } else { 2 };
+                let mut req_headers = OwnVec::with_capacity_in(header_cap, *shared);
                 req_headers.push((
                     OwnString::from_str_in("content-type", *shared),
                     OwnString::from_str_in("application/json", *shared),
@@ -1562,6 +1644,13 @@ impl<'a> DeployTransport<'a> {
                     OwnString::from_str_in("accept", *shared),
                     OwnString::from_str_in("application/json", *shared),
                 ));
+                if let Some(t) = *token {
+                    let bearer = t.bearer_header_value_in(alloc);
+                    req_headers.push((
+                        OwnString::from_str_in("authorization", *shared),
+                        OwnString::from_str_in(bearer.as_str(), *shared),
+                    ));
+                }
                 let request = Request {
                     method: blaze_http::Method::Post,
                     url: OwnString::from_str_in(url_str.as_str(), *shared),
@@ -1687,12 +1776,17 @@ pub(crate) fn command(
     let app_flag = parsed.opt("app");
     let server_flag = parsed.opt("server");
     let domain_flag = parsed.opt("domain");
+    let token_flag = parsed.opt("token");
     let dry_run = parsed.flag("dry-run");
 
-    // Read `BLAZE_DEPLOY_URL` strictly from explicit `env` capability (rule 75, never `std::env::var`).
+    // Read `BLAZE_DEPLOY_URL` and `BLAZE_DEPLOY_TOKEN` strictly from explicit `env` capability
+    // (rule 75, never `std::env::var`, and never log/print the token).
     let env_server = crate::env_var(env, BLAZE_DEPLOY_URL)?;
     let raw_server = resolve_server_url_raw(server_flag, env_server);
     let server = ServerUrl::parse_in(raw_server, alloc).map_err(|e| box_err(e, heap))?;
+
+    let env_token = crate::env_var(env, BLAZE_DEPLOY_TOKEN)?;
+    let token = resolve_deploy_token_in(token_flag, env_token, alloc).map_err(|e| box_err(e, heap))?;
 
     let raw_domain = domain_flag.unwrap_or(DEFAULT_DOMAIN);
     let domain = DeployDomain::parse(raw_domain).map_err(|err| {
@@ -1728,7 +1822,8 @@ pub(crate) fn command(
         return Ok(Status::OK);
     }
 
-    let mut transport = DeployTransport::open(cx, net, clock, &server, heap).map_err(|e| box_err(e, heap))?;
+    let mut transport =
+        DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap).map_err(|e| box_err(e, heap))?;
     let mut protocol = DeployProtocol::new(app, domain, &snapshot, alloc);
     let outcome = drive_deploy(&mut protocol, &mut transport, alloc).map_err(|e| box_err(e, heap))?;
 
@@ -1996,6 +2091,43 @@ mod tests {
     }
 
     #[test]
+    fn deploy_token_validation_precedence_and_redaction() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        // Explicit `--token` overrides `BLAZE_DEPLOY_TOKEN`.
+        let from_flag = resolve_deploy_token_in(Some("flag-tok-123"), Some("env-tok-456"), alloc)
+            .expect("valid flag token")
+            .expect("Some token");
+        assert!(from_flag.bearer_header_value_in(alloc).as_str() == "Bearer flag-tok-123");
+
+        // Explicit `BLAZE_DEPLOY_TOKEN` used when flag is absent; blank env treated as unset.
+        let from_env = resolve_deploy_token_in(None, Some("env-tok-456"), alloc)
+            .expect("valid env token")
+            .expect("Some token");
+        assert!(from_env.bearer_header_value_in(alloc).as_str() == "Bearer env-tok-456");
+        assert!(resolve_deploy_token_in(None, Some("   "), alloc).expect("blank env").is_none());
+        assert!(resolve_deploy_token_in(None, None, alloc).expect("unset").is_none());
+
+        // Empty `--token ""` is refused loudly (never silently falls back to env).
+        let Err(empty_flag) = resolve_deploy_token_in(Some("   "), Some("env-tok-456"), alloc) else {
+            panic!("empty --token must be refused");
+        };
+        assert!(matches!(empty_flag, DeployError::InvalidToken { .. }));
+
+        // Control chars / CR / LF / whitespace inside token are refused without echoing the secret.
+        for bad in ["secret-val\r\nX-Injected: 1", "secret-val\nnext", "secret-val with space", "secret-val\0nul"] {
+            let Err(err) = DeployToken::parse_in(bad, alloc) else {
+                panic!("invalid token must be refused");
+            };
+            assert!(matches!(err, DeployError::InvalidToken { .. }));
+            let mut rendered = OwnString::new_in(alloc);
+            let _ = write!(rendered, "{err}");
+            assert!(!rendered.as_str().contains("Injected") && !rendered.as_str().contains("secret-val"), "{}", rendered.as_str());
+        }
+    }
+
+    #[test]
     fn dry_run_makes_no_network_calls_and_reports_manifest() {
         let mut world = SimWorld::new(7, bstd::io::Limits::USUAL);
         world.offers = Offers { net: false, ..Offers::ALL };
@@ -2072,17 +2204,27 @@ mod tests {
         build_calls: usize,
         generation: u64,
         seen_paths: std::vec::Vec<std::string::String>,
+        required_bearer: Option<&'static str>,
+        seen_auth_headers: OwnVec<
+            (OwnString<blaze_own::SharedAlloc<'static>>, Option<OwnString<blaze_own::SharedAlloc<'static>>>),
+            blaze_own::SharedAlloc<'static>,
+        >,
     }
 
     fn handle_mock_connection(mut stream: TcpStream, state: &Arc<Mutex<MockServerState>>) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+
         // Read HTTP/1.1 request head + exact Content-Length body.
         let mut raw = std::vec::Vec::new();
         let mut chunk = [0u8; 4096];
         let mut header_end = None;
         let mut content_len = 0usize;
+        let mut auth_header: Option<OwnString<blaze_own::SharedAlloc<'static>>> = None;
 
         while header_end.is_none() {
             let Ok(n) = stream.read(&mut chunk) else { return };
@@ -2094,10 +2236,12 @@ mod tests {
                 header_end = Some(pos + 4);
                 let head = core::str::from_utf8(&raw[..pos]).unwrap_or("");
                 for line in head.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth_header = Some(OwnString::from_str_in(v.trim(), shared));
+                        }
                     }
                 }
             }
@@ -2116,10 +2260,24 @@ mod tests {
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
         let body = &raw[body_start..raw.len().min(body_start + content_len)];
 
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
+        let unauthorized = {
+            let mut st = state.lock().unwrap();
+            let got = auth_header.as_ref().map(OwnString::as_str);
+            let bad = match st.required_bearer {
+                Some(expected) => got != Some(expected),
+                None => false,
+            };
+            st.seen_auth_headers.push((OwnString::from_str_in(path, shared), auth_header));
+            bad
+        };
 
-        let (status_line, resp_body) = match path {
+        let (status_line, resp_body) = if unauthorized {
+            (
+                "401 Unauthorized",
+                owned_heap(r#"{"ok":false,"error":"unauthorized: missing or invalid bearer token"}"#),
+            )
+        } else {
+            match path {
             "/_deploy/negotiate" => {
                 let val = read_json_in(body, JsonLimits::SHIPPED, alloc).unwrap();
                 let Value::Map(ref map) = val else {
@@ -2219,6 +2377,7 @@ mod tests {
                 }
             }
             _ => ("404 Not Found", std::format!(r#"{{"error":"unknown endpoint {path}"}}"#)),
+            }
         };
 
         let response = std::format!(
@@ -2236,6 +2395,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
         let addr = listener.local_addr().expect("local_addr");
 
+        let heap = blaze_own::testing::heap();
         let state = Arc::new(Mutex::new(MockServerState {
             blobs: BTreeMap::new(),
             negotiate_calls: 0,
@@ -2244,14 +2404,16 @@ mod tests {
             build_calls: 0,
             generation: 0,
             seen_paths: std::vec::Vec::new(),
+            required_bearer: None,
+            seen_auth_headers: OwnVec::new_in(heap.shared()),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let srv_state = Arc::clone(&state);
         let srv_stop = Arc::clone(&stop);
 
         let server_thread = thread::spawn(move || {
-            // Bounded to at most 32 connections (4 deploys x <=3 requests + 1 shutdown wakeup).
-            for _ in 0..32 {
+            // Bounded to at most 48 connections (all deploy phases + auth checks + 1 shutdown wakeup).
+            for _ in 0..48 {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if srv_stop.load(Ordering::Relaxed) {
@@ -2292,7 +2454,6 @@ mod tests {
         std::fs::write(proj_dir.join("node_modules/pkg/index.js"), "module.exports = 1;").unwrap();
 
         let server_url = std::format!("http://{addr}");
-        let heap = blaze_own::testing::heap();
 
         #[derive(Clone, Copy)]
         struct TestObservedError;
@@ -2302,7 +2463,7 @@ mod tests {
             }
         }
 
-        let run_deploy = || -> Result<std::string::String, std::string::String> {
+        let run_deploy_with = |extra_args: &[&str], env_opt: Option<&Env>| -> Result<std::string::String, std::string::String> {
             let io: Io = bstd::test::native(proj_dir.as_path()).expect("native io over temp proj");
             let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
             let fs = io.need_fs().expect("fs");
@@ -2315,12 +2476,12 @@ mod tests {
                 CaptureSink { buf: Arc::clone(&captured) },
                 heap.shared(),
             );
-            let arg_list = ArgList::from_slices_in(
-                &["blaze", "deploy", "--server", server_url.as_str()],
-                heap.shared(),
-            );
+            let mut argv_words: OwnVec<&str, Alloc<'static>> = OwnVec::new_in(heap.alloc());
+            argv_words.extend_from_slice(&["blaze", "deploy", "--server", server_url.as_str()]);
+            argv_words.extend_from_slice(extra_args);
+            let arg_list = ArgList::from_slices_in(argv_words.as_slice(), heap.shared());
             let args = Args::from_list(arg_list);
-            match command(&cx, &args, &fs, None, net.as_ref(), &clock, &out, heap) {
+            match command(&cx, &args, &fs, env_opt, net.as_ref(), &clock, &out, heap) {
                 Ok(status) => {
                     assert_eq!(status, Status::OK);
                     Ok(std::string::String::from_utf8(captured.lock().unwrap().clone()).unwrap())
@@ -2332,6 +2493,7 @@ mod tests {
                 }
             }
         };
+        let run_deploy = || run_deploy_with(&[], None);
 
         // Deploy 1: cold sync — all 4 source files missing & uploaded, gen #1.
         let out1 = run_deploy().expect("deploy 1 must succeed");
@@ -2386,6 +2548,72 @@ mod tests {
         let err4 = run_deploy().expect_err("unsafe code must be refused loudly by server");
         let err4_msg = std::format!("{err4}");
         assert!(err4_msg.contains("unsafe code violation"), "{err4_msg}");
+
+        // Deploy 5-9: enforce Bearer token authentication on `/_deploy/{negotiate,upload,build}`!
+        const SECRET: &str = "blaze-secret-token-xyz";
+        const EXPECTED_BEARER: &str = "Bearer blaze-secret-token-xyz";
+        {
+            let mut st = state.lock().unwrap();
+            st.required_bearer = Some(EXPECTED_BEARER);
+            st.seen_auth_headers.clear();
+        }
+        // Rewrite `src/main.rs` via `bstd::fs` (zero extra `std::fs`) to a fresh safe body so upload triggers too.
+        {
+            let io: Io = bstd::test::native(proj_dir.as_path()).expect("native io over temp proj");
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let fs = io.need_fs().expect("fs");
+            fs.root()
+                .publish(
+                    &cx,
+                    &Path::new("src/main.rs").unwrap(),
+                    Content::bytes(b"fn main() { println!(\"v3-auth\"); }\n"),
+                    Durable::No,
+                )
+                .unwrap();
+        }
+
+        // 5. Missing token -> server refuses 401 cleanly on `/_deploy/negotiate`.
+        let err5 = run_deploy_with(&[], None).expect_err("missing token must fail with 401");
+        assert!(err5.contains("HTTP 401") && err5.contains("unauthorized"), "{err5}");
+
+        // 6. Wrong `--token` -> server refuses 401 cleanly and error NEVER echoes the secret.
+        let wrong = "wrong-secret-never-echoed";
+        let err6 = run_deploy_with(&["--token", wrong], None).expect_err("wrong token must fail with 401");
+        assert!(err6.contains("HTTP 401") && !err6.contains(wrong), "{err6}");
+
+        // 7. Valid `--token` -> sends `Authorization: Bearer <secret>` on negotiate, upload, AND build.
+        state.lock().unwrap().seen_auth_headers.clear();
+        let out7 = run_deploy_with(&["--token", SECRET], None).expect("deploy with valid --token must succeed");
+        assert!(out7.contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.contains(SECRET), "{out7}");
+        {
+            let st = state.lock().unwrap();
+            assert!(st.seen_auth_headers.len() == 3, "expected negotiate + upload + build");
+            assert!(st.seen_auth_headers[0].0.as_str() == "/_deploy/negotiate");
+            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[1].0.as_str() == "/_deploy/upload");
+            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[2].0.as_str() == "/_deploy/build");
+            assert!(st.seen_auth_headers[2].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+        }
+
+        // 8. Valid explicit `BLAZE_DEPLOY_TOKEN` via `Env` (zero ambient env) -> sends Bearer on negotiate & build.
+        state.lock().unwrap().seen_auth_headers.clear();
+        let vars = bstd::env::Vars::from_pairs_in(&[(BLAZE_DEPLOY_TOKEN, SECRET)], heap.shared());
+        let env = Env::from_vars(vars);
+        let out8 = run_deploy_with(&[], Some(&env)).expect("deploy with explicit BLAZE_DEPLOY_TOKEN must succeed");
+        assert!(out8.contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.contains(SECRET), "{out8}");
+        {
+            let st = state.lock().unwrap();
+            assert!(st.seen_auth_headers.len() == 2, "expected negotiate + build (0 missing blobs)");
+            assert!(st.seen_auth_headers[0].0.as_str() == "/_deploy/negotiate");
+            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[1].0.as_str() == "/_deploy/build");
+            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+        }
+
+        // 9. `--dry-run` with `--token` succeeds without network and NEVER prints the secret.
+        let out9 = run_deploy_with(&["--token", SECRET, "--dry-run"], None).expect("dry-run with token must succeed");
+        assert!(out9.contains("dry-run: https://demo-app.app.ix.dev") && !out9.contains(SECRET), "{out9}");
 
         // Clean up mock server and temp project directory.
         stop.store(true, Ordering::Relaxed);

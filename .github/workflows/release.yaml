@@ -23,6 +23,11 @@ on:
         required: false
         default: true
         type: boolean
+      bootstrap_stage0:
+        description: "One-time Stage-0 bootstrap hop via pinned nightly toolchain (removed immediately after v0.20261202.0 publishes)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -43,6 +48,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       promote_stable: ${{ steps.meta.outputs.promote_stable }}
+      bootstrap_stage0: ${{ steps.meta.outputs.bootstrap_stage0 }}
     steps:
       - uses: actions/checkout@v7
       - id: meta
@@ -51,6 +57,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_STABLE: ${{ inputs.promote_stable }}
+          INPUT_BOOTSTRAP_STAGE0: ${{ inputs.bootstrap_stage0 }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -77,10 +84,15 @@ jobs:
             TAG="$INPUT_TAG"
             PROMOTE="${INPUT_STABLE:-true}"
           fi
+          BOOTSTRAP_STAGE0="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_BOOTSTRAP_STAGE0:-false}" = "true" ]; then
+            BOOTSTRAP_STAGE0="true"
+          fi
           VER="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
+          echo "bootstrap_stage0=$BOOTSTRAP_STAGE0" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.13.5'
@@ -135,12 +147,29 @@ jobs:
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+      - name: configure swap headroom on 16 GiB hosted runner
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" != self-hosted ] && [ ! -f /swapfile-blaze ]; then
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if [ "${avail_gb:-0}" -ge 24 ]; then
+              sudo fallocate -l 16G /swapfile-blaze
+              sudo chmod 600 /swapfile-blaze
+              sudo mkswap /swapfile-blaze
+              sudo swapon /swapfile-blaze
+              sudo sysctl -w vm.swappiness=10
+              free -h
+            fi
+          fi
       - uses: actions/download-artifact@v8
         with:
           name: toolchain-shelf
           path: ${{ runner.temp }}/toolchain-shelf
       - uses: ./.github/actions/blaze
+        if: needs.prepare.outputs.bootstrap_stage0 != 'true'
       - name: Build release blaze, blaze-launcher, and blaze-fact-shim with blaze
+        if: needs.prepare.outputs.bootstrap_stage0 != 'true'
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -164,6 +193,41 @@ jobs:
           run_bounded 9000 blaze build "$aot_flag" -p blaze-cli --bin blaze -o target/release/blaze
           run_bounded 1800 blaze build "$aot_flag" -p blaze-cli --bin blaze-fact-shim -o target/release/blaze-fact-shim
           run_bounded 1800 blaze build "$aot_flag" -p blaze-launcher --bin blaze-launcher -o target/release/blaze-launcher
+      - name: Enable Linux userns and memlock for Stage-0 smoke
+        if: needs.prepare.outputs.bootstrap_stage0 == 'true' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          worker=$(pgrep -o -f Runner.Worker)
+          sudo prlimit --pid "$worker" --memlock=unlimited:unlimited
+      - name: Build and smoke Stage-0 release binaries (one-time bootstrap hop)
+        if: needs.prepare.outputs.bootstrap_stage0 == 'true'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          tc="$(tr -d '[:space:]' < pins/toolchain)"
+          rustup toolchain install "$tc" --profile minimal --no-self-update
+          run_bounded() {
+            local secs=$1; shift
+            if command -v timeout >/dev/null 2>&1; then
+              timeout -k 30 "$secs" "$@"
+            elif command -v gtimeout >/dev/null 2>&1; then
+              gtimeout -k 30 "$secs" "$@"
+            else
+              "$@"
+            fi
+          }
+          run_bounded 3600 cargo +"$tc" build --locked --release -p blaze-cli --bin blaze --bin blaze-fact-shim -p blaze-launcher --bin blaze-launcher
+          mkdir -p "$HOME/.blaze"
+          rm -rf "$HOME/.blaze/toolchain"
+          cp -R "$RUNNER_TEMP/toolchain-shelf" "$HOME/.blaze/toolchain"
+          smoke_work="$RUNNER_TEMP/smoke-stage0"
+          rm -rf "$smoke_work" && mkdir -p "$smoke_work"
+          run_bounded 600 cargo +"$tc" run --locked -q -p scripts --bin smoke -- "{\"blaze\": \"$(pwd)/target/release/blaze\", \"work\": \"$smoke_work\"}" | tee "$RUNNER_TEMP/smoke.txt"
+          rm -rf "$smoke_work"
       - name: Archive and checksum
         run: |
           set -euo pipefail
