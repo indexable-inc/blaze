@@ -79,9 +79,9 @@ blaze-meter.workspace = true
 # `blaze run`'s program after its check: the walking skeleton's straight line, lower to call
 # (tests/ladder/README.md).
 blaze-ladder.workspace = true
-# Persisted cross-run `BPG1` PGO profiles (`pgo_store.rs`, shared by JIT runs and `--release` AOT).
+# Persisted cross-run `BPG1` PGO profiles (`pgo_store.rs`, shared by primary JIT runs/builds and `--aot-experimental`).
 blaze-lir.workspace = true
-# `blaze build` (engine_export.rs): standalone native AArch64 executable writer (Mach-O on macOS,
+# `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).

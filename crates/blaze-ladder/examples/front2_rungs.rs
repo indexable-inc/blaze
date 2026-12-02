@@ -151,9 +151,17 @@ fn in_child(name: &str, deadline: Duration, rung: &mut dyn FnMut(&str) -> (&'sta
     // What the parent buffered for standard output is written before the fork (the child never
     // writes it again: it leaves by `_exit`, which flushes nothing).
     std::io::stdout().flush().expect("flushing standard output");
+    #[cfg(target_os = "linux")]
     // SAFETY: the single-thread assumption in this function's doc; both sides are handled
     // below and the child never returns from this function.
-    let pid = unsafe { libc::fork() };
+    let pid = match unsafe { blaze_sys::posix::proc::fork() }.expect("fork") {
+        blaze_sys::linux::Cloned::Child => 0,
+        blaze_sys::linux::Cloned::Parent(pid) => pid,
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: the single-thread assumption in this function's doc; both sides are handled
+    // below and the child never returns from this function.
+    let pid = unsafe { blaze_sys::posix::proc::fork() };
     assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
     if pid == 0 {
         // THE CHILD. It must never return into the caller's loop: every path ends in `_exit`,

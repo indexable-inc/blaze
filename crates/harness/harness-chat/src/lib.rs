@@ -608,7 +608,8 @@ impl<A: Allocator + Copy> Transcript<A> {
                 // What waited is taken now: all of it by Claude, the next one by Codex (one a turn).
                 if self.agent == "codex" {
                     if !self.queued.is_empty() {
-                        self.queued.remove(0);
+                        self.queued.as_mut_slice().rotate_left(1);
+                        self.queued.pop();
                     }
                 } else {
                     self.queued.clear();

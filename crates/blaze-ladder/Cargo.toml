@@ -115,8 +115,6 @@ blaze-run.workspace = true
 # (src/code_records.rs `make_entry`).
 blaze-lir.workspace = true
 blaze-sys.workspace = true
-# `dlsym`: an outside symbol's address in this process.
-libc.workspace = true
 # The program's crates: the toolchain's verified packs, their units and edition rule, and
 # every crate's names resolved together (src/crates.rs).
 blaze-toolchain.workspace = true

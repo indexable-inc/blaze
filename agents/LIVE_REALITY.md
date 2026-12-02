@@ -19,7 +19,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
 - **Subcommands:** 20 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `query`, `codemod`, `version`) · 5 hidden internal
 - **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `-p/--package`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
-- **`build`:** `--jit`, `--aot`, `--opt-all`, `--deny-stubs`, `-r/--release`, `--allow-unsafe`, `--stats`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--workers`, `--status-every`
+- **`build`:** `--jit`, `--aot-experimental`, `--opt-all`, `--deny-stubs`, `-r/--release`, `--allow-unsafe`, `--stats`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--workers`, `--status-every`
 - **`run`:** `-q/--quiet`, `--allow-unsafe`, `--open`, `--stats`, `-v/--verbose`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--workers`
 - **`test`:** `--lib`, `--allow-unsafe`, `--stats`, `-v/--verbose`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--workers`
 

@@ -14,6 +14,7 @@
 #![allow(clippy::print_stderr)]
 
 pub mod bench_fixture;
+mod diff;
 pub mod expect;
 
 use std::{path::PathBuf, time::Instant};
@@ -21,7 +22,7 @@ use std::{path::PathBuf, time::Instant};
 use blaze_text_size::{TextRange, TextSize};
 use paths::Utf8PathBuf;
 
-pub use dissimilar::diff as __diff;
+pub use crate::diff::{Chunk, diff as __diff};
 
 pub use crate::expect::{Expect, ExpectFile};
 
@@ -88,15 +89,20 @@ pub fn project_root() -> Utf8PathBuf {
         .unwrap()
 }
 
-pub fn format_diff(chunks: Vec<dissimilar::Chunk<'_>>) -> String {
+pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
+    use core::fmt::Write as _;
+
     let mut buf = String::new();
     for chunk in chunks {
-        let formatted = match chunk {
-            dissimilar::Chunk::Equal(text) => text.into(),
-            dissimilar::Chunk::Delete(text) => format!("\x1b[41m{text}\x1b[0m\x1b[K"),
-            dissimilar::Chunk::Insert(text) => format!("\x1b[42m{text}\x1b[0m\x1b[K"),
-        };
-        buf.push_str(&formatted);
+        match chunk {
+            Chunk::Equal(text) => buf.push_str(text),
+            Chunk::Delete(text) => {
+                let _ = write!(buf, "\x1b[41m{text}\x1b[0m\x1b[K");
+            }
+            Chunk::Insert(text) => {
+                let _ = write!(buf, "\x1b[42m{text}\x1b[0m\x1b[K");
+            }
+        }
     }
     buf
 }

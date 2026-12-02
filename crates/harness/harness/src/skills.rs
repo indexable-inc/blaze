@@ -27,9 +27,9 @@
 //!    launch keeps out on purpose (profiles.rs).
 //! 3. project: `.agents/skills` and `.claude/skills` at the git root of the session's directory (blaze's own skills),
 //!    the same file through both counted once.
+use crate::err::{self, Context, bail, err};
 use crate::paths;
 use crate::proto::{H, Value};
-use anyhow::{Context, anyhow, bail};
 use blaze_data::{ToValue, value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ impl Skills {
     ///
     /// # Errors
     /// The kernel's root is unknown, its skills folder can't be read, or a skill breaks a rule (named with its file).
-    pub fn discover(cwd: &Path, a: H) -> anyhow::Result<Self> {
+    pub fn discover(cwd: &Path, a: H) -> err::Result<Self> {
         let mut dirs = vec![(Source::Harness, paths::root()?.join("skills")), (Source::User, paths::home().join("skills"))];
         if let Some(git) = cwd.ancestors().find(|d| d.join(".git").exists()) {
             dirs.push((Source::Project, git.join(".agents/skills")));
@@ -97,7 +97,7 @@ impl Skills {
 
     /// The skills in these folders, a later folder's skill replacing an earlier one's of the same name from another
     /// source; quoted values read in `a`.
-    fn from_dirs(dirs: &[(Source, PathBuf)], a: H) -> anyhow::Result<Self> {
+    fn from_dirs(dirs: &[(Source, PathBuf)], a: H) -> err::Result<Self> {
         let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
         for (source, dir) in dirs {
             for skill in read_dir(*source, dir, a)? {
@@ -160,11 +160,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The skills directly in `dir`, by file name. A missing folder has none, except the kernel's own, which must exist.
-fn read_dir(source: Source, dir: &Path, a: H) -> anyhow::Result<Vec<Skill>> {
+fn read_dir(source: Source, dir: &Path, a: H) -> err::Result<Vec<Skill>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && source != Source::Harness => return Ok(Vec::new()),
-        Err(e) => return Err(anyhow!("skills: reading the {source:?} skills folder {}: {e}", dir.display())),
+        Err(e) => return Err(err!("skills: reading the {source:?} skills folder {}: {e}", dir.display())),
     };
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
@@ -185,7 +185,7 @@ fn read_dir(source: Source, dir: &Path, a: H) -> anyhow::Result<Vec<Skill>> {
     let mut out = Vec::with_capacity(found.len());
     for (name, path) in found {
         let text = std::fs::read_to_string(&path).with_context(|| format!("skill {}: reading it", path.display()))?;
-        let fm = front_matter(&text, a).map_err(|why| anyhow!("skill {}: {why}", path.display()))?;
+        let fm = front_matter(&text, a).map_err(|why| err!("skill {}: {why}", path.display()))?;
         if fm.name != name {
             bail!(
                 "skill {}: its front matter names it {:?}, but a skill's name is its file's or folder's name, {name:?}",

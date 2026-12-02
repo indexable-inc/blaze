@@ -1,16 +1,10 @@
 //! The app's edge to harness-proto's allocator-generic types (W1's contract: every text in an allocator `A`, the open
 //! records as blaze-data's `Map`/`Value`, `ToValue`/`FromValue` for the wire): the one allocator the app holds protocol
-//! values in, the names every module uses for them, and the conversions at the edge with the code still on std (std's
-//! `String`, serde_json).
+//! values in, the names every module uses for them, and JSON/CBOR encoding helpers.
 //!
 //! The allocator is the process heap's shared handle ([`H`], `Grants::shared`): `Send` and `Copy`, so a message may
 //! cross the link's threads and be handed down by value. Nothing here names it; each caller passes the one it was
 //! given.
-//!
-//! THE SERDE_JSON CONVERSIONS ([`from_json`], [`to_json`]) ARE A COPY OF crates/harness/harness/src/proto.rs's: both
-//! go when the model's `Msg` and the chat's UI events hold blaze-data values (their one home would then be nowhere).
-
-use core::alloc::Allocator;
 
 use blaze_data::{FromValue, ToValue};
 use blaze_own::SharedAlloc;
@@ -92,60 +86,22 @@ pub fn describe<T: ToValue<H> + ?Sized>(v: &T, a: H) -> String {
     }
 }
 
-/// A serde_json value as a blaze-data one in `a` (any allocator: [`H`] for the link's threads, the app's own for a shot
-/// fixture). A number that is neither an integer nor finite cannot be in JSON, so every serde_json number is an `Int` or
-/// a `Float`.
-#[must_use]
-pub fn from_json<A: Allocator + Copy>(v: &serde_json::Value, a: A) -> blaze_data::Value<A> {
-    use blaze_data::Value as V;
-    match v {
-        serde_json::Value::Null => V::Null,
-        serde_json::Value::Bool(b) => V::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                V::Int(blaze_data::Int::from_u64(u))
-            } else if let Some(i) = n.as_i64() {
-                V::Int(blaze_data::Int::from_i64(i))
-            } else {
-                // serde_json's number is u64, i64 or f64: past the two above it is an f64.
-                V::Float(n.as_f64().unwrap_or(f64::NAN))
-            }
-        }
-        serde_json::Value::String(s) => V::Text(blaze_own::String::from_str_in(s, a)),
-        serde_json::Value::Array(items) => {
-            let mut out = blaze_own::Vec::with_capacity_in(items.len(), a);
-            for item in items {
-                out.push(from_json(item, a));
-            }
-            V::List(out)
-        }
-        serde_json::Value::Object(m) => {
-            let mut out = blaze_data::Map::new_in(a);
-            for (k, v) in m {
-                out.insert(blaze_own::String::from_str_in(k, a), from_json(v, a));
-            }
-            V::Map(out)
-        }
-    }
+/// Read JSON text `s` into `a` under blaze-json's shipped bounds.
+///
+/// # Errors
+/// Text that is not valid RFC 8259 JSON or passes [`blaze_json::Limits::SHIPPED`].
+pub fn parse_json(s: &str, a: H) -> Result<Value, blaze_json::Error> {
+    blaze_json::read_in(s.as_bytes(), blaze_json::Limits::SHIPPED, a)
 }
 
-/// A blaze-data value as serde_json, for the code still on it. Bytes become an array of numbers (JSON has no bytes); an
-/// integer past i64 and u64 cannot be in a harness message (the CBOR reader takes 64 bits).
+/// `v` as compact JSON text (keys sorted), for UI action payloads and specs.
 #[must_use]
-pub fn to_json<A: Allocator>(v: &blaze_data::Value<A>) -> serde_json::Value {
-    use blaze_data::Value as V;
-    match v {
-        V::Null => serde_json::Value::Null,
-        V::Bool(b) => serde_json::Value::Bool(*b),
-        V::Int(i) => match (i.as_u64(), i.as_i64()) {
-            (Some(u), _) => serde_json::Value::from(u),
-            (None, Some(n)) => serde_json::Value::from(n),
-            (None, None) => serde_json::Value::from(i.as_i128() as f64),
-        },
-        V::Float(f) => serde_json::Value::from(*f),
-        V::Text(s) => serde_json::Value::String(s.as_str().to_owned()),
-        V::Bytes(b) => serde_json::Value::from(b.as_slice().to_vec()),
-        V::List(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
-        V::Map(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.to_owned(), to_json(v))).collect()),
+pub fn compact(v: &Value, a: H) -> String {
+    match blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, a) {
+        Ok(s) => owned(&s),
+        Err(e) => {
+            eprintln!("harness-native: value cannot be written as JSON: {}", blaze_text::Shown(&e));
+            "null".to_owned()
+        }
     }
 }

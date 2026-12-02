@@ -1061,7 +1061,7 @@ impl HarnessView {
             st.overlays.shown(&st.window, &floats, &drawn);
             // The Map cards the frame painted, each under its live map (maps.rs).
             let cards = st.app.take_maps();
-            st.maps.sync(&st.window, &cards, st.app.zoom());
+            st.maps.sync(&st.window, &cards, st.app.zoom(), st.app.shared());
             if let Some(log) = st.framelog.as_mut() {
                 log.note(
                     entered,

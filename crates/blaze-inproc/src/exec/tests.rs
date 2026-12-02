@@ -232,7 +232,10 @@ fn a_child_forked_after_a_write_runs_the_code() {
         .unwrap();
         #[cfg(target_os = "linux")]
         // SAFETY: the child only calls the code (no allocation, no lock) and `_exit`s.
-        let pid = unsafe { libc::fork() };
+        let pid = match unsafe { proc::fork() }.expect("fork") {
+            blaze_sys::linux::Cloned::Child => 0,
+            blaze_sys::linux::Cloned::Parent(pid) => pid,
+        };
         #[cfg(target_os = "macos")]
         // SAFETY: the child only calls the code (no allocation, no lock) and exits immediately.
         let pid = unsafe { proc::fork() };

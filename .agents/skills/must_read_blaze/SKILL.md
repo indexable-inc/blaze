@@ -14,7 +14,7 @@ Read this before touching Rust, Cargo, or tooling in this repo. Also check [`age
 ## 1. What `blaze` is
 
 - Vertically integrated Rust stack owning every layer: language, `bstd`, MIR/LIR, ABI, JIT/PGO/AOT, exporter, linter, runtime, and bare-metal/unikernel VMs (kernel too). Design in full: [`docs/v2/plan/design/bottom.md`](../../../docs/v2/plan/design/bottom.md).
-- **Workflow:** **Never `rustc` or `cargo`** (rules 1, 2). blaze builds, checks, and tests blaze on the Mac — iterate in `--jit` with scoped `-p`, reserve `--aot` for final release/smoke (full live subcommand & flag list in [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md)).
+- **Workflow:** Pinned nightly `rustc` (`cargo +$(cat pins/toolchain)`) builds/tests the core compiler in seconds; `blaze` compiles everything else (`blaze check`, `blaze build`/`--jit`, `blaze run`, `blaze test`, and Stage-1 dogfooding are 100% JIT-first with persisted `CodeRecord`s + PGO; `--aot-experimental` is opt-in only; full live subcommand & flag list in [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md)).
 - **Storage & incrementality**: Item-grain records keyed from text before work (rule 65), written once, read in place via kernel page cache only; no in-memory dependency graph; restarts re-index nothing. A new checkout is served by the machine's own content-deduplicated store; fetching published records (`--origin`, `blaze store publish`) is built, off unless chosen.
 
 ## 2. `bstd` (`crates/blaze-std`) & Batteries

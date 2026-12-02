@@ -2,18 +2,18 @@
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
 //! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
 //! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
-use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
-use anyhow::{Context, Result, anyhow};
-use bytes::Bytes;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use crate::err::{Context, Error, Result, bail, ensure, err};
 use crate::frame_io;
-use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up};
+use crate::json::{self, J};
+use crate::proto::{self, Body, Down, H, List, Reply, Request as Req, SessionInfo, Up, Value};
+use crate::sync::Mutex;
+use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
+use blaze_data::value;
 use harness_proto::frame::{T_CBOR, T_DATA};
-use serde_json::{Value, json};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
@@ -38,7 +38,7 @@ const SCROLLBACK_ROWS: usize = 10_000;
 fn new_term(cols: u16, rows: u16, scrollback: usize, heap: &'static blaze_own::Heap) -> Result<harness_vt::Term> {
     let theme = harness_ghostty_config::builtin();
     let opts = harness_vt::TermOpts { cols, rows, scrollback, theme: &theme, dark: true };
-    harness_vt::Term::new(opts, heap.shared()).map_err(|e| anyhow!("{}", blaze_text::Shown(&e)))
+    harness_vt::Term::new(opts, heap.shared()).map_err(|e| err!("{}", blaze_text::Shown(&e)))
 }
 
 /// The user's Ghostty theme and the system appearance, which a session's terminal answers colour queries (OSC
@@ -54,7 +54,7 @@ struct Look {
 
 impl Look {
     fn new(heap: &'static blaze_own::Heap) -> Result<Look> {
-        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| anyhow!("{}", blaze_text::Shown(&e)))?;
+        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| err!("{}", blaze_text::Shown(&e)))?;
         Ok(Look { live, appearance: harness_ghostty_config::Appearance::from_env(), given: None })
     }
 
@@ -88,9 +88,9 @@ fn now_ns() -> u64 {
 #[derive(Clone, Debug)]
 pub enum Ev {
     /// A terminal session's output.
-    Data(Bytes),
+    Data(Arc<[u8]>),
     /// A chat session's event: its whole T_EVENT frame, the bytes its log holds (chat/mod.rs).
-    Event(Bytes),
+    Event(Arc<[u8]>),
     Exit(i32),
 }
 
@@ -209,7 +209,7 @@ impl Session {
         }
         let master = self.master.lock();
         let Some(master) = master.as_ref() else { return Ok(()) };
-        master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| anyhow!("{e}"))?;
+        master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| err!("{e}"))?;
         self.term.lock().resize(cols, rows);
         Ok(())
     }
@@ -222,7 +222,7 @@ impl Session {
         // The snapshot goes out on the socket as std bytes: the driver's edge (harness-proto's frames are std).
         let snap = term
             .vt_snapshot_in(self.heap.alloc())
-            .map_err(|e| anyhow!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e)))?;
+            .map_err(|e| err!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e)))?;
         Ok((snap.as_slice().to_vec(), rx))
     }
 
@@ -294,13 +294,14 @@ impl Session {
     /// A chat session's message, its words and the pictures at `images`: its user lines to the agent (Err: not a chat
     /// session, or one of `images` is not a picture an agent takes).
     pub fn chat_send(&self, text: &str, images: &[String]) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| anyhow!("session {} is not a chat session", self.id))?;
+        let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session", self.id))?;
         chat::check_pictures(images).with_context(|| format!("sending to chat s{}", self.id))?;
         let untitled = c.title().is_empty();
         let lines = c.user_lines(text, images, &self.tx);
         if untitled && !c.title().is_empty() {
             // The index keeps the title, so `list` names a past chat without reading its log.
-            db::set_meta(&format!("s{}", self.id), "title", &json!(c.title()));
+            let a = self.heap.shared();
+            db::set_meta(&format!("s{}", self.id), "title", &value!(in a; c.title()), a);
         }
         self.busy.store(true, Ordering::Relaxed);
         changed();
@@ -310,7 +311,7 @@ impl Session {
     /// Switch a chat session's model and/or effort for its turns from here on ([`chat::Chat::choose`]): recorded, and asked
     /// of its agent when it runs (else its resume starts with it).
     pub fn chat_choose(&self, model: Option<&str>, effort: Option<&str>) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| anyhow!("session {} is not a chat session, so it has no model to set", self.id))?;
+        let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session, so it has no model to set", self.id))?;
         // An ended chat only records the choice (nothing runs to tell); its resume starts the agent with it.
         let live = self.ended.lock().is_none();
         let lines = c.choose(&self.kind, model, effort, live, &self.tx)?;
@@ -323,10 +324,11 @@ impl Session {
     pub fn rename(&self, title: &str) -> Result<()> {
         let title = title.trim();
         if title.contains(['\n', '\r']) {
-            anyhow::bail!("session {}: {title:?} is not a name: a name is one line", self.id);
+            bail!("session {}: {title:?} is not a name: a name is one line", self.id);
         }
         let label = (!title.is_empty()).then(|| title.to_owned());
-        db::set_meta(&format!("s{}", self.id), "label", &json!(label));
+        let a = self.heap.shared();
+        db::set_meta(&format!("s{}", self.id), "label", &value!(in a; label), a);
         *self.label.lock() = label;
         changed();
         Ok(())
@@ -334,7 +336,7 @@ impl Session {
 
     /// Stop a chat session's turn in flight.
     pub fn chat_interrupt(&self) -> Result<()> {
-        let c = self.chat.as_ref().ok_or_else(|| anyhow!("session {} is not a chat session", self.id))?;
+        let c = self.chat.as_ref().ok_or_else(|| err!("session {} is not a chat session", self.id))?;
         self.write_lines(&c.interrupt_lines())
     }
 
@@ -371,9 +373,9 @@ impl Daemon {
         if let Some(s) = self.sessions.lock().get(&id).cloned() {
             return Ok(s);
         }
-        let row = db::session(id, self.heap.shared()).ok_or_else(|| anyhow!("no session {id}"))?;
+        let row = db::session(id, self.heap.shared()).ok_or_else(|| err!("no session {id}"))?;
         if row.mode != "chat" {
-            anyhow::bail!("no session {id}: it ended before this daemon started, and only a chat can be opened again");
+            bail!("no session {id}: it ended before this daemon started, and only a chat can be opened again");
         }
         let s = Arc::new(Self::restore_chat(id, &row, self.heap)?);
         Ok(self.sessions.lock().entry(id).or_insert(s).clone())
@@ -438,28 +440,29 @@ impl Daemon {
         let sock = paths::sock();
         let cwd = cwd.unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
         let created_ms = now_ms();
+        let a = self.heap.shared();
         // A known Claude session id ties this object to its transcript (the messages stream).
         let mut args = args.to_vec();
-        let mut meta = json!({ "session": id, "cwd": cwd, "created_ms": created_ms });
+        let mut meta = value!(in a; { "session": id, "cwd": cwd, "created_ms": created_ms });
         // Claude and Codex run as a chat (stream-json, app-server; drawn by the app) unless `--tui` asks for their
         // terminal UI.
         let tui = args.iter().position(|a| a == "--tui").map(|i| args.remove(i)).is_some();
         let chat = matches!(kind, "claude" | "codex") && !tui;
         if chat {
-            meta["mode"] = json!("chat");
+            json::set(&mut meta, "mode", "chat", a);
             // Its log is written in this schema from the start: nothing for a later start to convert.
-            meta["chat_log"] = json!(harness_proto::SCHEMA);
+            json::set(&mut meta, "chat_log", &harness_proto::SCHEMA, a);
             // What the person asked for (a model, flags): a resume launches with them again.
-            meta["user_args"] = json!(args);
+            json::set(&mut meta, "user_args", &args, a);
         }
         let resumes = args.iter().any(|a| matches!(a.as_str(), "-r" | "--resume" | "-c" | "--continue" | "--session-id"));
         if kind == "claude" && !resumes {
             let uuid = uuid_v4();
             args.splice(0..0, ["--session-id".to_string(), uuid.clone()]);
-            meta["claude_session"] = json!(uuid);
+            json::set(&mut meta, "claude_session", &uuid, a);
         }
         let launch = profiles::launch(
-            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat, a: self.heap.shared() },
+            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat, a },
         )?;
         if chat {
             return self.spawn_chat(id, kind, launch, parent, cwd, prompt, name, env, meta, created_ms, codex_choice);
@@ -482,11 +485,11 @@ impl Daemon {
         }
         let pair = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| anyhow!("openpty: {e}"))?;
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("spawn {}: {e}", launch.program))?;
+            .map_err(|e| err!("openpty: {e}"))?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| err!("spawn {}: {e}", launch.program))?;
         drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("{e}"))?;
-        let writer = pair.master.take_writer().map_err(|e| anyhow!("{e}"))?;
+        let mut reader = pair.master.try_clone_reader().map_err(|e| err!("{e}"))?;
+        let writer = pair.master.take_writer().map_err(|e| err!("{e}"))?;
         let killer = child.clone_killer();
         let pid = child.process_id();
         let (tx, _) = broadcast::channel(4096);
@@ -497,7 +500,7 @@ impl Daemon {
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(&raw_path)?;
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
-        });
+        }, a);
         let session = Arc::new(Session {
             id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(pid),
             term: Mutex::new(new_term(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, SCROLLBACK_ROWS, self.heap)?),
@@ -545,7 +548,7 @@ impl Daemon {
                         }
                     };
                     if !f.out.is_empty() {
-                        let _ = s.tx.send(Ev::Data(Bytes::copy_from_slice(&f.out)));
+                        let _ = s.tx.send(Ev::Data(Arc::from(f.out.as_slice())));
                     }
                     let retitled = before.is_some_and(|b| b.as_slice() != term.title_bytes());
                     (f, retitled)
@@ -585,18 +588,18 @@ impl Daemon {
         prompt: Option<&str>, name: Option<String>, env: &BTreeMap<String, String>, meta: Value, created_ms: u64,
         codex_choice: Option<(Option<String>, Option<String>)>,
     ) -> Result<u64> {
+        let a = self.heap.shared();
         let adapter: Box<dyn chat::Adapter> = match kind {
-            "claude" => Box::new(chat::claude::Claude::new(&launch, self.heap.shared())),
-            "codex" => Box::new(chat::codex::Codex::new(&cwd, self.heap.shared()).with_choice(codex_choice.clone().unwrap_or_default())),
-            other => anyhow::bail!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""),
+            "claude" => Box::new(chat::claude::Claude::new(&launch, a)),
+            "codex" => Box::new(chat::codex::Codex::new(&cwd, a).with_choice(codex_choice.clone().unwrap_or_default())),
+            other => bail!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""),
         };
         let oid = format!("s{id}");
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "chat",
-        });
-        let a = self.heap.shared();
+        }, a);
         let c = Arc::new(chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)?);
         let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None, self.heap)?);
         if let (Some((model, effort)), Some(c)) = (codex_choice, &session.chat) {
@@ -619,7 +622,7 @@ impl Daemon {
         &self, s: &Arc<Session>, launch: &profiles::Launch, adapter: Box<dyn chat::Adapter>, env: &BTreeMap<String, String>,
     ) -> Result<()> {
         use std::io::BufRead;
-        let c = s.chat.clone().ok_or_else(|| anyhow!("session {} is not a chat session", s.id))?;
+        let c = s.chat.clone().ok_or_else(|| err!("session {} is not a chat session", s.id))?;
         let (id, oid) = (s.id, format!("s{}", s.id));
         let dir = db::object_dir(&oid);
         db::index_stream(&oid, "chat", &dir.join("chat"));
@@ -627,8 +630,8 @@ impl Daemon {
         let stderr = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stderr"))?;
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
         let mut child = cmd.spawn().with_context(|| format!("{oid}: spawn {}", launch.program))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("{oid}: no stdin pipe"))?;
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("{oid}: no stdout pipe"))?;
+        let stdin = child.stdin.take().ok_or_else(|| err!("{oid}: no stdin pipe"))?;
+        let stdout = child.stdout.take().ok_or_else(|| err!("{oid}: no stdout pipe"))?;
         let pid = child.id();
         c.set_adapter(&dir, adapter)?;
         *s.writer.lock() = Box::new(stdin);
@@ -721,7 +724,7 @@ impl Daemon {
         db::session_start(&db::SessionRow {
             id: s.id, kind: &s.kind, name: s.name.as_deref(), parent: s.parent, cwd: &s.cwd, argv: &argv, created_ms: s.created_ms,
             meta, stream: "chat",
-        });
+        }, self.heap.shared());
         self.start_agent(s, &launch, adapter, &BTreeMap::new())?;
         changed();
         eprintln!("resumed chat session {}: {} {session}", s.id, s.kind);
@@ -755,7 +758,7 @@ impl Daemon {
                 Reply::Sessions { sessions: v, models: (*chat::models::snapshot()).clone() }
             }
             Req::ReplTask { task } => {
-                db::repl_task(&task)?;
+                db::repl_task(&task, a)?;
                 // A cell a chat session's tool call ran: that call's card (chat/mod.rs `tool_detail`).
                 if let (Some(call), Some(sid)) =
                     (task.get("call").and_then(|v| v.as_str()), task.get("session").and_then(|v| v.as_u64()))
@@ -796,7 +799,7 @@ impl Daemon {
             Req::Send { id, text, raw, submit, images } => {
                 let s = self.get(id)?;
                 if !images.is_empty() && (raw || s.chat.is_none()) {
-                    anyhow::bail!("session {id} takes no pictures: only a chat message carries them");
+                    bail!("session {id} takes no pictures: only a chat message carries them");
                 }
                 if raw {
                     s.write(text.as_bytes())?;
@@ -853,11 +856,11 @@ impl Daemon {
             Req::Runs(r) => Reply::Record(runs::handle(r, a)?),
             Req::Browser => crate::browser::request(a)?,
             Req::UiEvent { cell, handler, value } => {
-                FEEDS.lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(anyhow::Error::msg)?;
+                FEEDS.lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(Error::msg)?;
                 Reply::Ok
             }
             Req::Attach { .. } | Req::Watch | Req::UiListen { .. } => {
-                anyhow::bail!("attach, watch and ui_listen hold the connection: send them as a connection's request, not through rpc")
+                bail!("attach, watch and ui_listen hold the connection: send them as a connection's request, not through rpc")
             }
         })
     }
@@ -920,18 +923,19 @@ fn claude_conversation(session: &str, spoke: bool, fork: bool) -> Vec<String> {
 /// # Errors
 /// Not a chat; its log never named the agent's id for the conversation; a kind with no chat adapter; the launch's.
 fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
-    let c = s.chat.clone().ok_or_else(|| anyhow!("session {} is not a chat session", s.id))?;
+    let a = s.heap.shared();
+    let c = s.chat.clone().ok_or_else(|| err!("session {} is not a chat session", s.id))?;
     let oid = format!("s{}", s.id);
-    let meta = db::object_kind_meta(&oid).map(|(_, m)| m).unwrap_or_else(|| json!({}));
+    let meta = db::object_kind_meta(&oid, a).map(|(_, m)| m).unwrap_or_else(|| json::empty(a));
     // A Claude chat recorded before `session` events carried its id was started with `--session-id` set to the id
     // the index keeps (spawn_named): the same id, from where it was written then.
-    let session = c.session_id().or_else(|| (s.kind == "claude").then(|| meta["claude_session"].as_str().map(str::to_owned)).flatten());
+    let session = c.session_id().or_else(|| (s.kind == "claude").then(|| J::of(&meta).k("claude_session").str().map(str::to_owned)).flatten());
     let Some(session) = session else {
-        anyhow::bail!("its log never named {}'s id for the conversation (it predates harness recording it), so there is nothing to resume or fork", s.kind);
+        bail!("its log never named {}'s id for the conversation (it predates harness recording it), so there is nothing to resume or fork", s.kind);
     };
     let chosen = c.chosen();
     let mut args = Vec::new();
-    let mut user = meta["user_args"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut user = J::of(&meta).k("user_args").list().iter().filter_map(Value::as_str);
     while let Some(a) = user.next() {
         match a {
             "-r" | "--resume" | "--session-id" => {
@@ -961,10 +965,10 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
         }
         // Codex's choice rides on its thread/resume (or thread/fork) and every turn/start (chat/codex.rs `with_choice`).
         "codex" => {}
-        other => anyhow::bail!("{other} has no chat adapter to resume with"),
+        other => bail!("{other} has no chat adapter to resume with"),
     }
     let launch = profiles::launch(
-        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true, a: s.heap.shared() },
+        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true, a },
     )?;
     Ok(Relaunch { launch, session, chosen, meta })
 }
@@ -1023,7 +1027,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     use harness_proto::msg::ASIDE_SECS;
     let oid = format!("s{}", s.id);
     let text = text.trim();
-    anyhow::ensure!(!text.is_empty(), "an aside to chat {oid} asks nothing");
+    ensure!(!text.is_empty(), "an aside to chat {oid} asks nothing");
     let r = relaunch(s, true).with_context(|| format!("forking chat {oid} for an aside"))?;
     let mut adapter: Box<dyn chat::Adapter> = if s.kind == "claude" {
         Box::new(chat::claude::Claude::new(&r.launch, s.heap.shared()))
@@ -1037,8 +1041,8 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let mut cmd = agent_command(s, &r.launch, &BTreeMap::new());
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
     let mut child = cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("{oid}: the aside's fork has no stdin pipe"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("{oid}: the aside's fork has no stdout pipe"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdin pipe"))?;
+    let stdout = child.stdout.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdout pipe"))?;
     let pid = child.id();
     // The bound: past ASIDE_SECS the fork is stopped, its stdout ends, and the aside fails saying so. The watch ends as
     // soon as `done` goes (the aside is over).
@@ -1062,7 +1066,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let _ = watch.join();
     let kind = &s.kind;
     if late.load(Ordering::Relaxed) {
-        anyhow::bail!("{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped");
+        bail!("{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped");
     }
     let why = |what: String| match turn.error() {
         Some(e) => format!("{what} (it last said: {e}); its stderr is in {}", err_path.display()),
@@ -1070,9 +1074,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     };
     match said {
         Ok(Some(Ok(words))) => Ok(words),
-        Ok(Some(Err(e))) => anyhow::bail!("{kind}'s fork of chat {oid} could not answer the aside: {e}"),
-        Ok(None) => anyhow::bail!("{}", why(format!("{kind}'s fork of chat {oid} exited before answering the aside"))),
-        Err(e) => anyhow::bail!("{}", why(format!("talking to {kind}'s fork of chat {oid} for an aside: {e}"))),
+        Ok(Some(Err(e))) => bail!("{kind}'s fork of chat {oid} could not answer the aside: {e}"),
+        Ok(None) => bail!("{}", why(format!("{kind}'s fork of chat {oid} exited before answering the aside"))),
+        Err(e) => bail!("{}", why(format!("talking to {kind}'s fork of chat {oid} for an aside: {e}"))),
     }
 }
 
@@ -1084,12 +1088,13 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     std::fs::create_dir_all(paths::home())?;
     let sock = paths::sock();
     if UnixStream::connect(&sock).await.is_ok() {
-        anyhow::bail!("harnessd already running at {}", sock.display());
+        bail!("harnessd already running at {}", sock.display());
     }
+    let a = heap.shared();
     // Old chat logs move to this schema before anyone can attach to one (chat/mod.rs `migrate_logs`).
-    chat::migrate_logs(heap.shared());
+    chat::migrate_logs(a);
     // The models each agent kind last listed (chat/models.rs): what a chat with none of its own picks from.
-    chat::models::restore(heap.shared());
+    chat::models::restore(a);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     // The object index: session ids continue after the last one ever used; sessions the last daemon
@@ -1098,11 +1103,11 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     db::mark_lost_sessions();
     let next = db::max_session_id() + 1;
     std::thread::spawn(move || {
-        runs::backfill();
+        runs::backfill(a);
         archive::compact_pending();
-        chat::backfill_titles(heap.shared());
+        chat::backfill_titles(a);
     });
-    std::thread::spawn(messages::poll);
+    std::thread::spawn(move || messages::poll(a));
     let d = Arc::new(Daemon { heap, sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
     // What no event marks: a session going quiet (busy after BUSY_MS without output), and a live run's pipeline stages
     // starting and ending (their tee helpers write the stage files, not this process): looked at in memory here, and
@@ -1126,7 +1131,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
             }
         });
     }
-    std::fs::write(paths::info(), json!({ "pid": std::process::id(), "sock": sock }).to_string())?;
+    std::fs::write(paths::info(), json::line(&value!(in a; { "pid": std::process::id(), "sock": sock }), a))?;
     eprintln!("harnessd pid {} socket {}", std::process::id(), sock.display());
     loop {
         let (stream, _) = listener.accept().await?;
@@ -1178,16 +1183,16 @@ fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
 }
 
 /// `f` on the blocking pool; a panic in it is the error of `what` (the request it served), never the connection's or
-/// the daemon's (rule panics-fail-one-job: parking_lot's locks do not poison, so the next request finds them usable).
+/// the daemon's (rule panics-fail-one-job: `crate::sync::Mutex` does not poison, so the next request finds locks usable).
 async fn blocking<T: Send + 'static>(what: &str, f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     match tokio::task::spawn_blocking(f).await {
         Ok(r) => r,
         Err(e) if e.is_panic() => {
-            let error = anyhow!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*e.into_panic()));
+            let error = err!("harnessd panicked handling {what}: {}; it keeps serving", panic_text(&*e.into_panic()));
             eprintln!("{error}");
             Err(error)
         }
-        Err(e) => Err(anyhow!("harnessd cancelled {what}: {e}")),
+        Err(e) => Err(err!("harnessd cancelled {what}: {e}")),
     }
 }
 
@@ -1208,7 +1213,7 @@ async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> st
 async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option<Up>> {
     let Some((t, payload)) = frame_io::read(r, a).await? else { return Ok(None) };
     if t != T_CBOR {
-        anyhow::bail!("a frame of type {t} where a message (type {T_CBOR}) belongs");
+        bail!("a frame of type {t} where a message (type {T_CBOR}) belongs");
     }
     Ok(Some(proto::decode::<Up>(&payload, a)?))
 }
@@ -1238,7 +1243,7 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
                 Ok(None) => unreachable!(),
             };
             send(&mut w, &Down::Error { error: proto::text(&error, a) }, a).await?;
-            anyhow::bail!("refused a client: {error}");
+            bail!("refused a client: {error}");
         }
     }
     loop {
@@ -1328,7 +1333,7 @@ async fn ui_listen(
             tokio::select! {
                 ev = rx.recv() => match ev {
                     Some(crate::ui_feed::UiEv { cell, handler, value }) => send(&mut w, &Down::Ui { cell, handler, value }, a).await?,
-                    None => return Ok::<(), anyhow::Error>(()),
+                    None => return Ok::<(), Error>(()),
                 },
                 _ = frame_io::read(&mut r, a) => return Ok(()),
             }
@@ -1351,7 +1356,7 @@ async fn attach(
             frame_io::write(&mut w, T_DATA, &snap, a).await?;
             if let Some(code) = exited {
                 send(&mut w, &Down::Exit { code }, a).await?;
-                return Ok::<_, anyhow::Error>(());
+                return Ok::<_, Error>(());
             }
             loop {
                 match rx.recv().await {
@@ -1381,17 +1386,17 @@ async fn attach(
                 T_CBOR => match proto::decode::<Up>(&payload, a) {
                     Ok(Up::Resize { cols, rows }) => s.resize(cols, rows)?,
                     Ok(Up::Detach) => break,
-                    Ok(m) => anyhow::bail!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)),
-                    Err(e) => anyhow::bail!("on an attach stream: {e:#}"),
+                    Ok(m) => bail!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)),
+                    Err(e) => bail!("on an attach stream: {e:#}"),
                 },
-                t => anyhow::bail!("a frame of type {t} on an attach stream (it takes keys and messages)"),
+                t => bail!("a frame of type {t} on an attach stream (it takes keys and messages)"),
             }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, Error>(())
     };
     let res = tokio::select! {
         r = input => r,
-        r = &mut out => r.map_err(anyhow::Error::from).and_then(|x| x),
+        r = &mut out => r.map_err(Error::from).and_then(|x| x),
     };
     out.abort();
     s.attached.fetch_sub(1, Ordering::Relaxed);
@@ -1416,7 +1421,7 @@ async fn attach_chat(
         if let Some(code) = exited {
             send(&mut w, &Down::Exit { code }, a).await?;
             if !events {
-                return Ok::<_, anyhow::Error>(());
+                return Ok::<_, Error>(());
             }
         }
         loop {
@@ -1430,7 +1435,7 @@ async fn attach_chat(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    return Err(anyhow!("chat attach to s{sid} fell {n} events behind; attach again"));
+                    return Err(err!("chat attach to s{sid} fell {n} events behind; attach again"));
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             }
@@ -1442,11 +1447,11 @@ async fn attach_chat(
                 break;
             }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, Error>(())
     };
     let res = tokio::select! {
         r = input => r,
-        r = &mut out => r.map_err(anyhow::Error::from).and_then(|x| x),
+        r = &mut out => r.map_err(Error::from).and_then(|x| x),
     };
     out.abort();
     s.attached.fetch_sub(1, Ordering::Relaxed);
@@ -1565,7 +1570,7 @@ pub fn launch_choice(
             args.extend(["--model".to_owned(), m.clone()]);
         }
         if let Some(e) = &effort {
-            anyhow::ensure!(kind == "claude", "{kind} takes no effort at launch, so effort {e:?} is refused");
+            ensure!(kind == "claude", "{kind} takes no effort at launch, so effort {e:?} is refused");
             args.extend(["--effort".to_owned(), e.clone()]);
         }
     }

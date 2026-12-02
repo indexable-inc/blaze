@@ -573,7 +573,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 effort: (!s.effort.is_empty()).then(|| String::from_str_in(&s.effort, a)),
             };
             let ts = self.events.first().map_or(self.source.modified_ms, |e| e.ts);
-            self.events.insert(0, Event { ts, body });
+            self.events.insert_shift(0, Event { ts, body });
         }
         Ok(Parsed { session: self.session, events: self.events, text: self.text })
     }

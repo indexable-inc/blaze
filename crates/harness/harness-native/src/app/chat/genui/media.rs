@@ -90,7 +90,7 @@ pub(super) fn filled(v: View<'_>, f: Option<Fill>) {
 
 /// Draw tier-3 element `node` (of `kind`) on `v`, with its children `kids` (a Tile's).
 pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], depth: usize, b: &mut Budget<'_, '_>) {
-    let cell = b.cell;
+    let (cell, a) = (b.cell, b.fx.shared());
     let world = v.entity().world();
     match kind {
         "Progress" => progress(v, node, b),
@@ -171,12 +171,12 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                 Value::Null => Value::Bool(prop(node, "selected") != &Value::Bool(true)),
                 x => x.clone(),
             };
-            arm(v, handler(node, "onClick").map(|h| send(cell, &h, value)).as_deref());
+            arm(v, handler(node, "onClick").map(|h| send(cell, &h, value, a)).as_deref());
         }
         "Tile" => {
             let h = handler(node, "onClick");
             spacing(v, if h.is_some() { "hn.GenTileOn" } else { "hn.GenTile" }, node);
-            arm(v, h.map(|h| send(cell, &h, prop(node, "value").clone())).as_deref());
+            arm(v, h.map(|h| send(cell, &h, prop(node, "value").clone(), a)).as_deref());
             children(v, kids, depth + 1, b);
         }
         "FileRef" => {
@@ -202,7 +202,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             // `open:<line>:<path>` opens it at its line (src/open.rs); with an onClick, that hears the path once it opened.
             let target = line.map_or_else(|| path.clone(), |n| format!("{n}:{path}"));
             let action = match handler(node, "onClick") {
-                Some(h) => then(cell, &[(h, Value::String(path.clone()))], Some(&target), None),
+                Some(h) => then(cell, &[(h, Value::Text(crate::proto::text(&path, a)))], Some(&target), None, a),
                 None => format!("open:{target}"),
             };
             arm(v, Some(&action));

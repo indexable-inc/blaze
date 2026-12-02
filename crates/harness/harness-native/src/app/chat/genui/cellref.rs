@@ -11,9 +11,8 @@ const CELL_LINES: usize = 30;
 
 /// What a card shows under its head.
 enum Body<'d> {
-    /// The cell's view (its roots: one element, or a list of them, as serde_json for genui: see chat.rs `json_of`), and
-    /// the cell their events name.
-    View(Value, &'d str),
+    /// The cell's view (its roots: one element, or a list of them), and the cell their events name.
+    View(&'d Value, &'d str),
     /// Its printed output, as code.
     Printed(String),
     /// A quiet line saying why there is nothing more.
@@ -22,9 +21,11 @@ enum Body<'d> {
 
 /// Draw CellRef `node` on `v` (an `hn.GenCellRef`): its `head` and `body` parts, both filled by [`children`].
 pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
+    let a = b.fx.shared();
     let task = match prop(node, "task") {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
+        Value::Text(s) => s.as_str().to_owned(),
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => format!("{f:?}"),
         _ => String::new(),
     };
     let title = match words(node, "title") {
@@ -46,9 +47,9 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
         Some("error") => Some(("failed", "error")),
         _ => None,
     };
-    let mut head = vec![serde_json::json!({"type": "Text", "props": {"text": title, "tone": "muted"}, "children": []})];
+    let mut head = vec![blaze_data::value!(in a; {"type": "Text", "props": {"text": title, "tone": "muted"}, "children": []})];
     if let Some((text, tone)) = badge {
-        head.push(serde_json::json!({"type": "Badge", "props": {"text": text, "tone": tone}, "children": []}));
+        head.push(blaze_data::value!(in a; {"type": "Badge", "props": {"text": text, "tone": tone}, "children": []}));
     }
     view::for_each_of(v, [("head", "hn.GenCellRefHead"), ("body", "hn.GenCellRefBody")].map(|(k, p)| (k, p, k)), |part, k, _| {
         if k == "head" {
@@ -57,8 +58,8 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
         }
         match &body {
             Body::View(ui, cell) => {
-                let roots: Vec<&Value> = match ui {
-                    Value::Array(a) => a.iter().filter(|r| r.is_object()).collect(),
+                let roots: Vec<&Value> = match *ui {
+                    Value::List(list) => list.iter().filter(|r| r.as_map().is_some()).collect(),
                     r => vec![r],
                 };
                 // The cell's own view, its controls sending to that cell, inside this card's caps.
@@ -87,11 +88,11 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
                 b.cut |= cut;
             }
             Body::Printed(text) => {
-                let code = serde_json::json!({"type": "Code", "props": {"text": text}, "children": []});
+                let code = blaze_data::value!(in a; {"type": "Code", "props": {"text": text}, "children": []});
                 children(part, &[&code], depth + 1, b);
             }
             Body::Note(says) => {
-                let note = serde_json::json!({"type": "Text", "props": {"text": says, "tone": "muted"}, "children": []});
+                let note = blaze_data::value!(in a; {"type": "Text", "props": {"text": says, "tone": "muted"}, "children": []});
                 children(part, &[&note], depth + 1, b);
             }
         }
@@ -102,18 +103,18 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
 /// else a note that it is still running or made nothing.
 fn body_of(d: &wire::Detail) -> Body<'_> {
     let draws = match &*d.ui {
-        wire::Value::List(a) => a.iter().any(|r| r.as_map().is_some()),
+        Value::List(a) => a.iter().any(|r| r.as_map().is_some()),
         r => r.as_map().is_some(),
     };
     if draws {
-        return Body::View(crate::proto::to_json(&d.ui), &d.cell);
+        return Body::View(&d.ui, &d.cell);
     }
     let v = &d.value;
-    let field = |k: &str| v.get(k).and_then(wire::Value::as_str).unwrap_or("");
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
     let printed = if d.logs.trim().is_empty() {
         match field("t") {
             "text" => field("v").to_owned(),
-            "scalar" => super::super::cell_text(&v.get("v").map_or(Value::Null, crate::proto::to_json)),
+            "scalar" => super::super::cell_text(v.get("v").unwrap_or(&Value::Null)),
             "error" => Some(field("stack")).filter(|s| !s.is_empty()).unwrap_or_else(|| field("message")).to_owned(),
             _ => String::new(),
         }

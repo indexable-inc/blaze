@@ -16,9 +16,6 @@ repository.workspace = true
 scripts = ["dep:flecs-snapshot"]
 
 [dependencies]
-ipld-core.workspace = true
-serde_ipld_dagcbor.workspace = true
-regex-lite.workspace = true
 # `encodeURIComponent`'s `%XX` digits: hex, its one home.
 blaze-hex.workspace = true
 # Pinned to a commit of indexable-inc/flecs-opinionated (public; cargo fetches its vendor/flecs submodule), so CI and

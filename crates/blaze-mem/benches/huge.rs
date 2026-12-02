@@ -40,32 +40,17 @@ fn cycle() -> Vec<u32> {
 mod walks {
     use std::io;
 
-    /// `perf_event_attr` up to `config1`: `PERF_ATTR_SIZE_VER0`, which every kernel takes.
-    #[repr(C)]
-    struct Attr {
-        kind: u32,
-        size: u32,
-        config: u64,
-        sample_period: u64,
-        sample_type: u64,
-        read_format: u64,
-        flags: u64,
-        wakeup_events: u32,
-        bp_type: u32,
-        config1: u64,
-    }
-
-    const _: () = assert!(size_of::<Attr>() == 64);
+    use blaze_sys::linux::{
+        OwnedFd, PerfAttrFlags, PerfEventAttr, PerfOpenFlags, perf_event_open,
+    };
 
     const PERF_TYPE_RAW: u32 = 4;
-    /// `disabled`, `exclude_kernel` and `exclude_hv`.
-    const FLAGS: u64 = 1 | 1 << 5 | 1 << 6;
     const IOC_ENABLE: u32 = 0x2400;
     const IOC_DISABLE: u32 = 0x2401;
     const IOC_RESET: u32 = 0x2403;
 
     pub struct Walks {
-        fd: core::ffi::c_int,
+        fd: OwnedFd,
         pub event: &'static str,
     }
 
@@ -102,67 +87,49 @@ mod walks {
                     "no page walk event known for this architecture",
                 ));
             };
-            let attr = Attr {
+            let flags =
+                PerfAttrFlags::DISABLED | PerfAttrFlags::EXCLUDE_KERNEL | PerfAttrFlags::EXCLUDE_HV;
+            let attr = PerfEventAttr {
                 kind,
-                size: size_of::<Attr>() as u32,
                 config,
-                sample_period: 0,
-                sample_type: 0,
-                read_format: 0,
-                flags: FLAGS,
-                wakeup_events: 0,
-                bp_type: 0,
-                config1: 0,
+                flags: flags.bits(),
+                ..PerfEventAttr::ZERO
             };
-            let (this_thread, any_cpu, no_group, no_flags): (
-                core::ffi::c_long,
-                core::ffi::c_long,
-                core::ffi::c_long,
-                core::ffi::c_long,
-            ) = (0, -1, -1, 0);
-            // SAFETY: the kernel reads `size` bytes of `attr`, a live value of that size; every
-            // other argument is a full-width integer, as the variadic `syscall` reads them.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_perf_event_open,
-                    &raw const attr,
-                    this_thread,
-                    any_cpu,
-                    no_group,
-                    no_flags,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Walks { fd: fd as core::ffi::c_int, event })
+            let fd = perf_event_open(&attr, 0, -1, None, PerfOpenFlags::NONE)
+                .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+            Ok(Walks { fd, event })
         }
 
         /// The walks while `f` runs.
         pub fn count(&self, f: impl FnOnce()) -> u64 {
-            let none: core::ffi::c_ulong = 0;
+            let fd = self.fd.fd();
             // SAFETY: `fd` is this counter's; the ioctls read no argument memory.
             unsafe {
-                libc::ioctl(self.fd, IOC_RESET as _, none);
-                libc::ioctl(self.fd, IOC_ENABLE as _, none);
+                let _ = blaze_sys::posix::io::ioctl(
+                    fd,
+                    core::ffi::c_ulong::from(IOC_RESET),
+                    core::ptr::null_mut(),
+                );
+                let _ = blaze_sys::posix::io::ioctl(
+                    fd,
+                    core::ffi::c_ulong::from(IOC_ENABLE),
+                    core::ptr::null_mut(),
+                );
             }
             f();
             let mut count = 0u64;
             // SAFETY: as above; the ioctl takes no argument memory.
-            unsafe { libc::ioctl(self.fd, IOC_DISABLE as _, none) };
+            unsafe {
+                let _ = blaze_sys::posix::io::ioctl(
+                    fd,
+                    core::ffi::c_ulong::from(IOC_DISABLE),
+                    core::ptr::null_mut(),
+                );
+            }
             // SAFETY: `count` is a live eight-byte integer and the kernel writes exactly those bytes.
             let buf = unsafe { core::slice::from_raw_parts_mut((&raw mut count).cast::<u8>(), 8) };
-            let _ = blaze_sys::posix::io::read(blaze_sys::Fd::new(self.fd), buf);
+            let _ = blaze_sys::posix::io::read(fd, buf);
             count
-        }
-    }
-
-    impl Drop for Walks {
-        fn drop(&mut self) {
-            // SAFETY: this value owns the counter descriptor and closes it once.
-            let _ = unsafe {
-                blaze_sys::posix::io::close(blaze_sys::posix::io::OwnedFd::from_raw(self.fd))
-            };
         }
     }
 }

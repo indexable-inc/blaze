@@ -1,10 +1,10 @@
 //! `harness` client: talks to harnessd (starting it if needed), shows the session tree, and
 //! attaches to a session with raw passthrough. Ctrl-] inside a session returns to the tree.
+use crate::err::{Context, Error, Result, bail, err};
 use crate::frame_io;
 use crate::paths;
 use crate::proto::{self, Down, H, Reply, Request, SessionInfo, Up};
 use harness_proto::frame::{T_CBOR, T_DATA};
-use anyhow::{Context, Result, anyhow, bail};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -49,11 +49,11 @@ impl Ctl {
         }
     }
 
-    /// A request whose reply is an open record (runs, objects), as serde_json for the code still on it.
-    pub async fn record(&mut self, r: Request) -> Result<serde_json::Value> {
+    /// A request whose reply is an open record (runs, objects), in `self.a`.
+    pub async fn record(&mut self, r: Request) -> Result<proto::Value> {
         match self.req(r).await? {
-            Reply::Record(m) => Ok(serde_json::Value::Object(proto::map_to_json(&m))),
-            Reply::Ok => Ok(serde_json::json!({"ok": true})),
+            Reply::Record(m) => Ok(proto::Value::Map(m)),
+            Reply::Ok => Ok(blaze_data::value!(in self.a; {"ok": true})),
             r => bail!("harnessd answered with {} where a record belongs", proto::describe(&r, self.a)),
         }
     }
@@ -67,7 +67,7 @@ pub async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> 
 
 /// The daemon's next message (a T_CBOR frame), read into `a`.
 pub async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Down> {
-    let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| anyhow!("harnessd closed the connection"))?;
+    let (t, payload) = frame_io::read(r, a).await?.ok_or_else(|| err!("harnessd closed the connection"))?;
     if t != T_CBOR {
         bail!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs");
     }
@@ -251,7 +251,7 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
             }
             match tree(&mut ui, &mut status).await? {
                 Some(id) => target = Some(id),
-                None => return Ok::<_, anyhow::Error>(()),
+                None => return Ok::<_, Error>(()),
             }
         }
     }
@@ -299,7 +299,7 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
                 None => bail!("daemon closed the attach stream"),
             },
             k = ui.keys.recv() => {
-                let k = k.ok_or_else(|| anyhow!("stdin closed"))?;
+                let k = k.ok_or_else(|| err!("stdin closed"))?;
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
                     if pos > 0 { frame_io::write(&mut w, T_DATA, &k[..pos], a).await?; }
                     send(&mut w, &Up::Detach, a).await?;
@@ -429,7 +429,7 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
             );
         })?;
         let key = tokio::select! {
-            k = ui.keys.recv() => k.ok_or_else(|| anyhow!("stdin closed"))?,
+            k = ui.keys.recv() => k.ok_or_else(|| err!("stdin closed"))?,
             _ = tick.tick() => continue,
             _ = ui.winch.recv() => { terminal.autoresize()?; continue }
         };

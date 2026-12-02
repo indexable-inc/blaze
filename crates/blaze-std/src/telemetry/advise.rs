@@ -662,7 +662,7 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
                     Grouped(jit.tier2_fns)
                 ),
                 suggestion: String::from_str_in(
-                    "Use --aot for cold-start workloads, enable persistent code caching, or warm up PGO tiers once.",
+                    "Enable persistent code caching, warm up PGO tiers once, or try --aot-experimental for standalone cold-start binaries.",
                     alloc,
                 ),
             });

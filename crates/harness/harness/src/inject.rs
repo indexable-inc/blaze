@@ -8,7 +8,7 @@
 //! press Enter, then keep pressing Enter while the message is still in the box. While it is busy,
 //! Enter queues the message (the box clears), so this also covers sends during a turn.
 use crate::daemon::Session;
-use anyhow::{Result, bail};
+use crate::err::{Result, bail};
 use std::time::{Duration, Instant};
 
 pub fn send(s: &Session, text: &str, submit: bool) -> Result<()> {

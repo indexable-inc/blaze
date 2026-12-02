@@ -315,8 +315,8 @@ pub(crate) fn command(
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
     }
-    if flags.jit || flags.aot || flags.release {
-        return Err(CliError::Usage("--jit, --aot and --release are `blaze build`'s"));
+    if flags.jit || flags.aot_experimental || flags.release {
+        return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
     if command != Command::Test && (flags.test_lib || !flags.test_targets.is_empty()) {
         return Err(CliError::Usage("--lib and --test are `blaze test`'s"));

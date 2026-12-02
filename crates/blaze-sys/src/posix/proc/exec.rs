@@ -55,15 +55,32 @@ unsafe extern "C" {
 }
 
 /// The kernel's forms on Linux, by raw system call: `fork` (`clone(SIGCHLD)`: unsafe, its
-/// child's limits in `crate::linux::task`'s doc), `execve` (with the environment handed over:
-/// the replacement of `execv` too, as Linux has no `environ` here), `chdir`, `pause`.
+/// child's limits in `crate::linux::task`'s doc), `execve` and `execve_raw` (with the environment
+/// handed over: the replacement of `execv` too, as Linux has no `environ` here), `chdir`, `pause`.
 /// replaces libc::fork
 /// replaces libc::execve
 /// replaces libc::execv
 /// replaces libc::chdir
 /// replaces libc::pause
 #[cfg(target_os = "linux")]
-pub use crate::linux::task::{chdir, execve, fork, pause};
+pub use crate::linux::task::{chdir, execve, execve_raw, fork, pause};
+
+/// `getenv(name)` (stdlib.h), from the table of calls found at first use on macOS: returns a
+/// pointer to the environment value for `name` or null if unset, without allocating.
+/// replaces libc::getenv
+#[cfg(target_os = "macos")]
+pub use crate::macos::cold::getenv;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `char *getenv(const char *name)` (stdlib.h): returns a pointer to the environment value
+    /// for `name` or null if unset, without allocating. Declaration only (never called from
+    /// blaze-sys itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::getenv
+    #[blaze::noalloc(trusted = "POSIX getenv C query")]
+    #[blaze::nopanic(trusted = "POSIX getenv C query")]
+    pub fn getenv(name: *const core::ffi::c_char) -> *mut core::ffi::c_char;
+}
 
 /// `chdir`: the working directory made `path`. Used by a spawned child between its fork and
 /// its exec (async-signal-safe: one call, no memory). On Linux the system call itself.

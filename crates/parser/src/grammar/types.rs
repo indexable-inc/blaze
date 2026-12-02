@@ -94,7 +94,9 @@ fn at_union_bar<S: Sink>(p: &Parser<'_, S>) -> bool {
 }
 
 fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
-    stdx::ensure_sufficient_stack(|| type_with_bounds_cond_here(p, allow_bounds))
+    if p.with_depth(|p| type_with_bounds_cond_here(p, allow_bounds)).is_none() {
+        depth_limit_error(p);
+    }
 }
 
 fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {

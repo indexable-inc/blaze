@@ -110,29 +110,28 @@ pub(super) struct Wire<'v> {
 
 /// A Shader's wire props, or why they are not what the kernel sends (props.rs draws it as a refusal).
 pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
-    let p = &node["props"];
-    let msl = match &p["msl"] {
-        Value::String(s) if !s.is_empty() => s.as_str(),
+    let p = at(node, "props");
+    let msl = match at(p, "msl") {
+        Value::Text(s) if !s.is_empty() => s.as_str(),
         v => return Err(format!("<Shader> msl is {}, not the kernel's compiled MSL", control::describe(v))),
     };
-    let key = match &p["key"] {
-        Value::String(k) if k.len() == 16 => u64::from_str_radix(k, 16).map_err(|_| format!("<Shader> key \u{201C}{k}\u{201D} is not 16 hex digits"))?,
-        Value::String(k) => {
+    let key = match at(p, "key") {
+        Value::Text(k) if k.len() == 16 => u64::from_str_radix(k.as_str(), 16).map_err(|_| format!("<Shader> key \u{201C}{k}\u{201D} is not 16 hex digits"))?,
+        Value::Text(k) => {
             let said: String = k.chars().take(32).collect();
             return Err(format!("<Shader> key \u{201C}{said}\u{201D} is not 16 hex digits"));
         }
         v => return Err(format!("<Shader> key is {}, not 16 hex digits", control::describe(v))),
     };
-    let flag = |name: &str| match &p[name] {
+    let flag = |name: &str| match at(p, name) {
         Value::Bool(b) => Ok(*b),
         Value::Null => Ok(false),
         v => Err(format!("<Shader> {name} is {}, not true or false", control::describe(v))),
     };
     let (animate, pointer) = (flag("animate")?, flag("pointer")?);
-    let empty = Vec::new();
-    let list = |name: &str| match &p[name] {
-        Value::Null => Ok(&empty),
-        Value::Array(a) => Ok(a),
+    let list = |name: &str| match at(p, name) {
+        Value::Null => Ok(&[][..]),
+        Value::List(a) => Ok(a.as_slice()),
         v => Err(format!("<Shader> {name} is {}, not a list", control::describe(v))),
     };
     let (us, ts) = (list("uniforms")?, list("textures")?);
@@ -142,29 +141,29 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
     if ts.len() > MAX_TEXTURES {
         return Err(format!("<Shader> has {} textures: at most {MAX_TEXTURES}", ts.len()));
     }
-    let name_of = |what: &str, i: usize, u: &Value| match &u["name"] {
-        Value::String(n) if !n.is_empty() => Ok(n.clone()),
+    let name_of = |what: &str, i: usize, u: &Value| match at(u, "name") {
+        Value::Text(n) if !n.is_empty() => Ok(n.as_str().to_owned()),
         v => Err(format!("<Shader> {what}[{i}].name is {}, not a name", control::describe(v))),
     };
     let mut uniforms = Vec::with_capacity(us.len());
     for (i, u) in us.iter().enumerate() {
         let name = name_of("uniforms", i, u)?;
-        let lanes = match u["lanes"].as_u64() {
+        let lanes = match at(u, "lanes").as_u64() {
             Some(n @ 1..=4) => n as usize,
-            _ => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(&u["lanes"]))),
+            _ => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(at(u, "lanes")))),
         };
         let mut value = [0.0f32; 4];
-        match &u["value"] {
-            Value::Array(a) if a.len() == 4 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) => {
-                for (lane, x) in value.iter_mut().zip(a).take(lanes) {
+        match at(u, "value") {
+            Value::List(a) if a.len() == 4 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) => {
+                for (lane, x) in value.iter_mut().zip(a.iter()).take(lanes) {
                     *lane = x.as_f64().unwrap_or(0.0) as f32;
                 }
             }
             v => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} value is {}, not 4 numbers", control::describe(v))),
         }
-        let from = match &u["from"] {
+        let from = match at(u, "from") {
             Value::Null => None,
-            Value::String(id) if !id.is_empty() => Some(id.clone()),
+            Value::Text(id) if !id.is_empty() => Some(id.as_str().to_owned()),
             v => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} from is {}, not an id", control::describe(v))),
         };
         uniforms.push(Uniform { name, value, from });
@@ -172,8 +171,8 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
     let mut textures = Vec::with_capacity(ts.len());
     for (i, t) in ts.iter().enumerate() {
         let name = name_of("textures", i, t)?;
-        let text = |k: &str| t[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        let tex = match (t["kind"].as_str(), text("src"), text("ref")) {
+        let text = |k: &str| at(t, k).as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let tex = match (at(t, "kind").as_str(), text("src"), text("ref")) {
             (Some("image"), Some(src), _) if src.starts_with('/') => Tex::Image(src),
             (Some("video"), Some(src), _) if src.starts_with('/') || src.starts_with("http://") || src.starts_with("https://") => Tex::Video(src),
             (Some("ref"), _, Some(id)) => Tex::Ref(id),
@@ -194,10 +193,10 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
 
 /// Why Shader `node` is drawn as a refusal: Media failed its MSL (it did not build, or ran too long on the GPU).
 pub(super) fn failed(node: &Value, live: Option<&Live>) -> Option<String> {
-    if node["type"].as_str() != Some("Shader") {
+    if at(node, "type").as_str() != Some("Shader") {
         return None;
     }
-    let key = u64::from_str_radix(node["props"]["key"].as_str()?, 16).ok()?;
+    let key = u64::from_str_radix(prop(node, "key").as_str()?, 16).ok()?;
     let why = live?.surf.failed.get(&key)?;
     Some(format!("This shader could not be drawn: {why}"))
 }
@@ -321,11 +320,11 @@ impl Surfaces {
 
     /// Video `e`'s state, made from `node`'s props the first time (paused as the wire says, else unless it autoplays; a
     /// `currentTime` asked as a seek) and after that following the wire's changes only. `at` is the playhead Media has.
-    fn video(&mut self, e: u64, cell: &str, node: &Value, at: Option<f64>) -> &mut VideoEl {
-        let p = &node["props"];
-        let wire_paused = p["paused"].as_bool();
-        let wire_time = p["currentTime"].as_f64().filter(|t| t.is_finite() && *t >= 0.0);
-        let wire_muted = p["muted"].as_bool().unwrap_or(true);
+    fn video(&mut self, e: u64, cell: &str, node: &Value, at_time: Option<f64>) -> &mut VideoEl {
+        let p = at(node, "props");
+        let wire_paused = at(p, "paused").as_bool();
+        let wire_time = at(p, "currentTime").as_f64().filter(|t| t.is_finite() && *t >= 0.0);
+        let wire_muted = at(p, "muted").as_bool().unwrap_or(true);
         let made = !matches!(self.els.get(&e), Some(El::Video(_)));
         if made {
             let seek = wire_time.filter(|t| *t > SEEK_SLACK);
@@ -335,7 +334,7 @@ impl Surfaces {
                     cell: cell.to_owned(),
                     src: String::new(),
                     looped: false,
-                    paused: wire_paused.unwrap_or(p["autoplay"] != true),
+                    paused: wire_paused.unwrap_or(*at(p, "autoplay") != true),
                     muted: wire_muted,
                     wire_paused,
                     wire_time,
@@ -364,7 +363,7 @@ impl Surfaces {
             if v.wire_time != wire_time {
                 v.wire_time = wire_time;
                 if let Some(t) = wire_time
-                    && (t - at.unwrap_or(0.0)).abs() > SEEK_SLACK
+                    && (t - at_time.unwrap_or(0.0)).abs() > SEEK_SLACK
                 {
                     v.seek = Some(t);
                     v.told = Some(t);
@@ -375,14 +374,14 @@ impl Surfaces {
                 v.muted = wire_muted;
             }
         }
-        let text = |k: &str| p[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let text = |k: &str| at(p, k).as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         cell.clone_into(&mut v.cell);
         if let Some(src) = text("src")
             && src != v.src
         {
             v.src = src;
         }
-        v.looped = p["loop"] == true;
+        v.looped = *at(p, "loop") == true;
         v.on_time = text("onTimeUpdate");
         v.on_ended = text("onEnded");
         v.on_play = text("onPlay");
@@ -623,7 +622,7 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
                     }
                 }
                 // Scrubbed once its length is known.
-                let scrubs = (st.duration > 0.0).then(|| control::scrub_action(cell, e, st.duration));
+                let scrubs = (st.duration > 0.0).then(|| control::scrub_action(cell, e, st.duration, b.fx.shared()));
                 arm(rail, scrubs.as_deref());
             }
             if let Some(t) = plate.part("elapsed") {
@@ -848,7 +847,7 @@ impl App {
                     let st = m.video(e).unwrap_or_default();
                     let tell = |v: &VideoEl, t: f64, out: &mut Vec<(String, String, Value)>| {
                         if let Some(h) = &v.on_time {
-                            out.push((v.cell.clone(), h.clone(), serde_json::json!(t)));
+                            out.push((v.cell.clone(), h.clone(), if t.is_finite() { Value::Float(t) } else { Value::Null }));
                         }
                     };
                     // Scrubbed: it seeks as the rail is dragged (telling at most every TU_EVERY), and says where it

@@ -431,6 +431,8 @@ pub mod cold {
         fn dispatch_time(when: u64, delta: i64) -> u64;
         /// stdlib.h. Called once, at the end; its first call is that one.
         fn exit(status: c_int) -> !;
+        /// stdio.h; `stream` is a `FILE *` (null flushes every open output stream).
+        fn fflush(stream: *mut c_void) -> c_int;
         /// sys/stat.h.
         fn fchmod(fd: c_int, mode: u16) -> c_int;
         /// dirent.h; returns a `DIR`.
@@ -439,6 +441,8 @@ pub mod cold {
         fn flock(fd: c_int, operation: c_int) -> c_int;
         /// unistd.h.
         fn ftruncate(fd: c_int, len: i64) -> c_int;
+        /// stdlib.h.
+        fn getenv(name: *const c_char) -> *mut c_char;
         /// unistd.h.
         #[blaze::nonblocking(trusted = "getpid is a non-blocking process id query")]
         fn getpid() -> i32;

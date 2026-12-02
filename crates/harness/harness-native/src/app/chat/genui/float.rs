@@ -121,7 +121,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
     } else {
         // A hover popover opens without a press; a click one's trigger toggles it.
         let events: Vec<(String, Value)> = toggle.iter().filter(|_| !hover).map(|h| (h.clone(), Value::Bool(!open))).collect();
-        arm(trigger, (!events.is_empty()).then(|| sends(cell, &events)).as_deref());
+        arm(trigger, (!events.is_empty()).then(|| sends(cell, &events, b.fx.shared())).as_deref());
         b.next = Within::Trigger(events);
         children(trigger, &kids[..kids.len().min(1)], depth + 1, b);
     }
@@ -154,7 +154,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         f.set(side);
     }
     if menu {
-        rows(f, node, cell, toggle.as_deref(), context.then_some(id));
+        rows(f, node, cell, toggle.as_deref(), context.then_some(id), b.fx.shared());
     } else {
         children(f, kids.get(1..).unwrap_or_default(), depth + 1, b);
     }
@@ -171,8 +171,8 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
 /// A Menu's rows on its plate: a pick sends onSelect(value) and then onToggle(false) (the kernel closes it on a pick as
 /// well), and a context menu (`shut`, its element) shuts here; a disabled row is faded and takes no press; a separator is
 /// a hairline.
-fn rows(f: View<'_>, node: &Value, cell: &str, toggle: Option<&str>, shut: Option<u64>) {
-    let items = props::items(node).unwrap_or_default();
+fn rows(f: View<'_>, node: &Value, cell: &str, toggle: Option<&str>, shut: Option<u64>, a: crate::proto::H) {
+    let items = props::items(node, a).unwrap_or_default();
     let pick = handler(node, "onSelect");
     let rows = items.iter().enumerate().map(|(i, it)| {
         let prefab = match it {
@@ -195,8 +195,8 @@ fn rows(f: View<'_>, node: &Value, cell: &str, toggle: Option<&str>, shut: Optio
             pick.iter().map(|p| (p.clone(), value.clone())).chain(toggle.map(|t| (t.to_owned(), Value::Bool(false)))).collect();
         let takes = !*disabled && pick.is_some();
         let action = || match shut {
-            Some(el) => control::then(cell, &events, None, Some(el)),
-            None => sends(cell, &events),
+            Some(el) => control::then(cell, &events, None, Some(el), a),
+            None => sends(cell, &events, a),
         };
         arm(row, takes.then(action).as_deref());
         inert(row, *disabled);
@@ -214,7 +214,7 @@ fn modal(v: View<'_>, node: &Value, sheet: bool, kids: &[&Value], depth: usize, 
     let Some(s) = v.part("scrim") else { return };
     let dismissable = prop(node, "dismissable") != &Value::Bool(false);
     let close: Vec<(String, Value)> = handler(node, "onClose").filter(|_| dismissable).map(|h| (h, Value::Bool(false))).into_iter().collect();
-    arm(s, (!close.is_empty()).then(|| sends(cell, &close)).as_deref());
+    arm(s, (!close.is_empty()).then(|| sends(cell, &close, b.fx.shared())).as_deref());
     view::for_each_of(s, [("plate", plate, ())], |_, (), _| {});
     let Some(p) = s.part("plate") else { return };
     let title = words(node, "title");
@@ -274,5 +274,5 @@ fn toast(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     {
         m.set(f);
     }
-    arm(p, Some(&control::toast_action(cell, v.id(), dismiss)));
+    arm(p, Some(&control::toast_action(cell, v.id(), dismiss, b.fx.shared())));
 }

@@ -19,9 +19,5 @@ blaze-core.workspace = true
 [dev-dependencies]
 blaze-sim.workspace = true
 
-# `ensure_sufficient_stack`'s segments, until its callers bound their recursion (rule 18).
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-stacker.workspace = true
-
 [lints]
 workspace = true

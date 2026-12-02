@@ -47,23 +47,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "annotate-snippets"
-version = "0.12.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f211a51805bc641f3ad5b7664c77d2547af685cc33b4cd8d31964027a46f13f1"
-dependencies = [
- "anstyle",
- "memchr",
- "unicode-width",
-]
-
-[[package]]
-name = "anstyle"
-version = "1.0.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -161,7 +144,6 @@ dependencies = [
  "astlog-engine",
  "blaze-hash",
  "edit-applier",
- "tempfile",
  "tree-sitter",
 ]
 
@@ -675,8 +657,8 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-std",
+ "blaze-sys",
  "blaze-trace",
- "libc",
 ]
 
 [[package]]
@@ -727,7 +709,6 @@ dependencies = [
  "blaze-alloc-count",
  "blaze-rng",
  "blaze-sys",
- "libc",
 ]
 
 [[package]]
@@ -1211,7 +1192,6 @@ dependencies = [
 name = "blaze-fmt"
 version = "0.0.0"
 dependencies = [
- "annotate-snippets",
  "blaze-core",
  "blaze-data",
  "blaze-hash",
@@ -1223,7 +1203,6 @@ dependencies = [
  "blaze-toml",
  "blaze-trace",
  "blaze-unicode",
- "diff",
  "edition",
  "intern",
  "parser",
@@ -1328,7 +1307,6 @@ dependencies = [
  "blaze-sys",
  "corosensei",
  "crossbeam-deque",
- "libc",
  "stdx",
  "test-utils",
 ]
@@ -1421,7 +1399,6 @@ dependencies = [
 name = "blaze-ids"
 version = "0.0.0"
 dependencies = [
- "blake3",
  "blaze-alloc-count",
  "blaze-blake3",
  "blaze-check",
@@ -1462,7 +1439,6 @@ dependencies = [
  "blaze-mem",
  "blaze-spin",
  "blaze-sys",
- "libc",
 ]
 
 [[package]]
@@ -1475,7 +1451,6 @@ dependencies = [
  "blaze-spin",
  "blaze-sys",
  "libc",
- "parking_lot",
 ]
 
 [[package]]
@@ -1581,7 +1556,6 @@ dependencies = [
  "blaze-typeck",
  "blaze-unit-graph",
  "edition",
- "libc",
  "parser",
 ]
 
@@ -1639,7 +1613,6 @@ dependencies = [
  "blaze-own",
  "blaze-std",
  "blaze-sys",
- "libc",
 ]
 
 [[package]]
@@ -1795,7 +1768,6 @@ dependencies = [
  "blaze-sim",
  "blaze-swiss",
  "blaze-sys",
- "libc",
 ]
 
 [[package]]
@@ -1843,7 +1815,6 @@ dependencies = [
  "blaze-own",
  "blaze-toml",
  "edition",
- "pathdiff",
 ]
 
 [[package]]
@@ -1865,7 +1836,7 @@ dependencies = [
  "blaze-kit",
  "blaze-leb128",
  "blaze-own",
- "zstd",
+ "blaze-zstd",
 ]
 
 [[package]]
@@ -1949,12 +1920,12 @@ dependencies = [
  "blaze-std",
  "blaze-surface",
  "blaze-toolchain",
+ "blaze-trace",
  "blaze-typeck",
  "blaze-unit-graph",
  "blaze-world",
  "edition",
  "libc",
- "tracing",
 ]
 
 [[package]]
@@ -2642,7 +2613,6 @@ name = "blaze-trace"
 version = "0.0.0"
 dependencies = [
  "blaze-own",
- "tracing",
 ]
 
 [[package]]
@@ -3298,12 +3268,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3335,12 +3299,6 @@ dependencies = [
  "quote",
  "syn 2.0.117",
 ]
-
-[[package]]
-name = "dissimilar"
-version = "1.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeda16ab4059c5fd2a83f2b9c9e9c981327b18aa8e3b313f7e6563799d4f093e"
 
 [[package]]
 name = "document-features"
@@ -3455,12 +3413,6 @@ name = "fastcdc"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0431c3132902a1bed6fe77dcfa5d03844e083f263b81288246a2d43dd7d4b2ad"
-
-[[package]]
-name = "fastrand"
-version = "2.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
 name = "fdeflate"
@@ -3682,27 +3634,22 @@ dependencies = [
 name = "harness"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "blaze-base64",
  "blaze-data",
  "blaze-json",
  "blaze-own",
  "blaze-sim",
  "blaze-text",
- "bytes",
  "crossterm",
  "harness-chat",
  "harness-ghostty-config",
  "harness-proto",
  "harness-vt",
  "libc",
- "parking_lot",
  "parquet",
  "portable-pty",
  "ratatui",
  "rusqlite",
- "serde",
- "serde_json",
  "tiktoken-rs",
  "tokio",
 ]
@@ -3846,7 +3793,6 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "read-fonts",
- "serde_json",
  "unicode-bidi",
 ]
 
@@ -3934,7 +3880,6 @@ dependencies = [
  "harness-native-api",
  "harness-native-flecs",
  "harness-vt",
- "serde_json",
 ]
 
 [[package]]
@@ -5387,15 +5332,8 @@ dependencies = [
  "blaze-trace",
  "edition",
  "rustc_lexer",
- "stdx",
  "test-utils",
 ]
-
-[[package]]
-name = "pathdiff"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
 
 [[package]]
 name = "paths"
@@ -6314,17 +6252,12 @@ version = "0.0.0"
 dependencies = [
  "blaze-hex",
  "flecs-snapshot",
- "ipld-core",
- "regex-lite",
- "serde_ipld_dagcbor",
 ]
 
 [[package]]
 name = "site-snapshot"
 version = "0.0.0"
 dependencies = [
- "serde",
- "serde_json",
  "site-render",
 ]
 
@@ -6332,7 +6265,6 @@ dependencies = [
 name = "site-wasm"
 version = "0.0.0"
 dependencies = [
- "serde_json",
  "site-render",
 ]
 
@@ -6399,7 +6331,6 @@ version = "0.0.0"
 dependencies = [
  "blaze-core",
  "blaze-sim",
- "stacker",
 ]
 
 [[package]]
@@ -6553,19 +6484,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tempfile"
-version = "3.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
-dependencies = [
- "fastrand",
- "getrandom 0.4.3",
- "once_cell",
- "rustix",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "termina"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6648,7 +6566,6 @@ dependencies = [
  "blaze-core",
  "blaze-sim",
  "blaze-text-size",
- "dissimilar",
  "paths",
 ]
 
@@ -6791,25 +6708,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "tracing"
-version = "0.1.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
-dependencies = [
- "pin-project-lite",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-core"
-version = "0.1.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
-dependencies = [
- "once_cell",
 ]
 
 [[package]]
@@ -7545,7 +7443,3 @@ dependencies = [
  "libzstd-rs-sys",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "cranelift-codegen"
-version = "0.137.1"

@@ -21,31 +21,18 @@ fn session_names_from_the_wire_shape() {
     assert!(session_name(&read(SUB), alloc).as_str() == "reviewer", "a sub-agent by its spawn name, before its title");
 }
 
+/// [`Msg::rows`] copies a list answer into the inbox's heap and refuses records that are not a list, naming the answer.
 #[test]
-fn the_bridge_reads_what_blaze_json_reads() {
-    let alloc = blaze_own::testing::heap().alloc();
-    for text in [CHAT, NAMED, SUB, RUN] {
-        let old: serde_json::Value = serde_json::from_str(text).expect("a fixture is JSON");
-        assert!(bridge::record_of(&old, alloc) == read(text), "{text}");
-    }
-}
-
-/// The new form (`Msg::rows`) reads into the same records the old `serde_json` variants did, and refuses records that
-/// are not a list, naming the answer.
-#[test]
-fn rows_read_what_the_serde_json_variants_read() {
+fn rows_copy_into_mail_and_refuse_non_list() {
     let shared = blaze_own::testing::heap().shared();
     let alloc = shared.local();
-    let list = || blaze_json::read_in(format!("[{CHAT}, {NAMED}, {SUB}]").as_bytes(), Limits::SHIPPED, shared).expect("JSON");
-    let old: std::vec::Vec<serde_json::Value> = [CHAT, NAMED, SUB].iter().map(|t| serde_json::from_str(t).expect("JSON")).collect();
-    let (crate::Mail::List(want), crate::Mail::List(got)) = (
-        bridge::mail_of(crate::Msg::List(old), alloc),
-        // `expect_ok` prints a refusal by reflection: `NotAList` derives no `Debug`.
-        bridge::mail_of(bstd::test::expect_ok(crate::Msg::rows(crate::Answer::List, list())), alloc),
-    ) else {
-        panic!("both forms are a list answer");
+    let list = blaze_json::read_in(format!("[{CHAT}, {NAMED}, {SUB}]").as_bytes(), Limits::SHIPPED, shared).expect("JSON");
+    let want = [read(CHAT), read(NAMED), read(SUB)];
+    // `expect_ok` prints a refusal by reflection: `NotAList` derives no `Debug`.
+    let crate::Mail::List(got) = bridge::mail_of(bstd::test::expect_ok(crate::Msg::rows(crate::Answer::List, list)), alloc) else {
+        panic!("a list answer yields Mail::List");
     };
-    assert!(want.as_slice() == got.as_slice(), "the two forms give the same records");
+    assert!(got.as_slice() == want.as_slice(), "rows copy into the same records");
     let one = blaze_json::read_in(CHAT.as_bytes(), Limits::SHIPPED, shared).expect("JSON");
     assert!(crate::Msg::rows(crate::Answer::Runs, one).err() == Some(crate::NotAList { answer: crate::Answer::Runs }));
 }

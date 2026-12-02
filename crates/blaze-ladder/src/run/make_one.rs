@@ -233,7 +233,7 @@ fn blaze_stats_env_enabled() -> bool {
         _ => {
             // SAFETY: `"BLAZE_STATS"` is a static NUL-terminated C string; `getenv` returns null
             // or a NUL-terminated C string pointer.
-            let ptr = unsafe { libc::getenv(c"BLAZE_STATS".as_ptr()) };
+            let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_STATS".as_ptr()) };
             let enabled = if ptr.is_null() {
                 false
             } else {
@@ -3738,7 +3738,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     //   no `SharedLazyFront`): `Full` depth-4 BFS over checked bodies (`Unused`, `OpaquePtr`,
     //   `LayoutOnly`).
     // - Parallel `SharedLazyFront` builds, LIR-capturing / AOT entry builds (`--standalone` /
-    //   `--release` / `--aot`), and `BuildSink::Lir`: `WitnessFree` (`Unused` / `OpaquePtr` only),
+    //   `--release` / `--aot-experimental`), and `BuildSink::Lir`: `WitnessFree` (`Unused` / `OpaquePtr` only),
     //   derived purely from immutable head/sig/item-text and memoized in
     //   `SharedLazyFront::poly_witness_free` (zero `NeedPoly` retries, zero speculative
     //   `core.try_ensure`, 100% worker-order independent, 100% LIR-signature-invariant).
@@ -4537,7 +4537,7 @@ enum InterprocPolyMode {
     /// Witness-free (`Unused` / `OpaquePtr` only) derived purely from immutable head/signature/item
     /// text and memoized in `SharedLazyFront::poly_witness_free` (zero `NeedPoly` retries, zero
     /// speculative `core.try_ensure`, 100% worker-order independent, 100% LIR-signature-invariant
-    /// for parallel, `BuildSink::Lir`, and `--aot` / `--standalone` / `--release` builds).
+    /// for parallel, `BuildSink::Lir`, and `--aot-experimental` / `--standalone` / `--release` builds).
     WitnessFree,
     /// Full depth-4 BFS over checked bodies (`Unused`, `OpaquePtr`, `LayoutOnly`) via `NeedPoly`
     /// and `compute_poly_summary` (single-worker non-LIR-capture JIT entry builds).
@@ -4550,7 +4550,7 @@ enum InterprocPolyMode {
 /// - Single-worker non-LIR-capture entry builds with `allow_full_bfs == true`: `Full` (depth-4
 ///   checked-body BFS over `Unused`, `OpaquePtr`, and `LayoutOnly`).
 /// - All other `BuildSink::Entry` builds (including production `Maker::of_roots`/`of_start`,
-///   parallel `SharedLazyFront` builds, and `--aot` / `--standalone` / `--release` LIR-capturing
+///   parallel `SharedLazyFront` builds, and `--aot-experimental` / `--standalone` / `--release` LIR-capturing
 ///   builds) and `BuildSink::Lir`: `WitnessFree` (`Unused` / `OpaquePtr` only, zero `try_ensure`,
 ///   zero `NeedPoly` retries, 100% worker-order independent, 100% LIR-signature-invariant).
 #[inline]
@@ -5299,7 +5299,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         if !cached.can_canon {
             return Ok(PolyReusePlan::Direct { count_unique: true });
         }
-        // In LIR-capturing modes (`variant != 0`, i.e. `--aot` / `--standalone` / `--release`),
+        // In LIR-capturing modes (`variant != 0`, i.e. `--aot-experimental` / `--standalone` / `--release`),
         // `canonicalize_instance_key` below computes `lir_signature_invariant` precisely for
         // `Unused`, `OpaquePtr`, AND LIR-`Ty`-preserving `LayoutOnly` shapes (blocking only
         // `AbiClass::Int64` conversions that would cross `LirTy::PTR` <-> `LirTy::I64`).
@@ -8058,7 +8058,7 @@ pub extern "C" fn main() -> i32 {
             assert_eq!(
                 interproc_poly_mode_for(&sink, false, false),
                 InterprocPolyMode::WitnessFree,
-                "EmitMode::Full with LIR capture (--standalone / --aot) uses WitnessFree by default"
+                "EmitMode::Full with LIR capture (--standalone / --aot-experimental) uses WitnessFree by default"
             );
             assert_eq!(
                 interproc_poly_mode_for(&sink, true, false),
@@ -8079,7 +8079,7 @@ pub extern "C" fn main() -> i32 {
             assert_eq!(
                 interproc_poly_mode_for(&sink, false, false),
                 InterprocPolyMode::WitnessFree,
-                "EmitMode::LirOnly (--standalone / --release / --aot) uses WitnessFree by default"
+                "EmitMode::LirOnly (--standalone / --release / --aot-experimental) uses WitnessFree by default"
             );
             assert_eq!(
                 interproc_poly_mode_for(&sink, true, false),

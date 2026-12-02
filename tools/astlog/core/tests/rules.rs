@@ -4,10 +4,37 @@
 //! have no rewrites), and every `good*.fixture` reports nothing and needs no fix.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use astlog_core::Analysis;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("astlog-core-rules-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Every rules file with a test below.
 const TESTED: &[&str] = &["expand-hand-extent", "rust-locks"];
@@ -23,8 +50,8 @@ fn analyze(
     rules: &str,
     fixture: &Path,
     place: &Path,
-) -> Result<(tempfile::TempDir, Analysis), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
+) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
     let source = dir.path().join(place);
     if let Some(parent) = source.parent() {
         std::fs::create_dir_all(parent)?;

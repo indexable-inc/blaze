@@ -16,14 +16,15 @@
 //! were written (`run_read` with stream "ordered"). Runs from before the index have no .idx and read as before.
 //! The caller-visible stdout ("final") is the last stage of each executed pipeline, in order;
 //! the caller-visible stderr is final.err (every stage's stderr, as it arrived).
-use crate::proto::{self, H, Map, RunReq};
+use crate::err::{Context, Result, bail, err};
+use crate::json::{self, J};
+use crate::proto::{self, H, Map, RunReq, Value};
+use crate::sync::Mutex;
 use crate::{archive, db, paths};
-use anyhow::{Context, Result, anyhow, bail};
-use serde_json::{Value, json};
+use blaze_data::{ToValue, value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use core::sync::atomic::{AtomicU64, Ordering};
-use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
@@ -299,10 +300,10 @@ fn script(parts: &[(Op, Vec<String>)], dir: &Path, exe: &Path) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
-    parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool,
+    parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
     let _g = tokio::runtime::Handle::current().enter();
-    start(cmd, cwd, env, clear_env, session, parent, stdin, name, live_stdin)
+    start(cmd, cwd, env, clear_env, session, parent, stdin, name, live_stdin, a)
 }
 
 /// The live run holding `name`, if any.
@@ -311,13 +312,13 @@ pub fn live_named(name: &str) -> Option<String> {
 }
 
 /// Write `data` to a live run's stdin (also appended to its `stdin` stream), then close it if asked.
-fn write_stdin(id: &str, data: Option<&str>, close: bool) -> Result<Value> {
+fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value> {
     use std::io::Write;
     let d = run_dir(id)?;
-    let l = store().live.lock().get(id).cloned().ok_or_else(|| anyhow!("run {id} is not running"))?;
+    let l = store().live.lock().get(id).cloned().ok_or_else(|| err!("run {id} is not running"))?;
     let mut w = l.stdin.lock();
     if let Some(data) = data.filter(|s| !s.is_empty()) {
-        let pipe = w.as_mut().ok_or_else(|| anyhow!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))?;
+        let pipe = w.as_mut().ok_or_else(|| err!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))?;
         pipe.write_all(data.as_bytes()).with_context(|| format!("write stdin of {id}"))?;
         pipe.flush()?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("stdin"))?;
@@ -326,21 +327,21 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool) -> Result<Value> {
     if close {
         *w = None;
     }
-    Ok(json!({ "ok": true, "open": w.is_some() }))
+    Ok(value!(in a; { "ok": true, "open": w.is_some() }))
 }
 
 /// Send a signal to a live run's process group.
-pub fn signal(id: &str, sig: i32) -> Result<Value> {
+pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     run_dir(id)?;
-    let Some(l) = store().live.lock().get(id).cloned() else { return Ok(json!({ "ok": true, "running": false })) };
+    let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
     unsafe { libc::kill(-(l.pid as i32), sig) };
-    Ok(json!({ "ok": true, "running": true }))
+    Ok(value!(in a; { "ok": true, "running": true }))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn start(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
-    parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool,
+    parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
     let st = store();
     let n = st.next.fetch_add(1, Ordering::Relaxed);
@@ -354,9 +355,11 @@ fn start(
     for (pi, (op, st)) in parts.iter().enumerate() {
         let first = stages.len();
         for t in st {
-            stages.push(json!({ "text": t, "pipeline": pi }));
+            stages.push(value!(in a; { "text": t, "pipeline": pi }));
         }
-        pipelines.push(json!({ "op": if pi == 0 { Value::Null } else { json!(op.text()) }, "stages": (first..stages.len()).collect::<Vec<_>>() }));
+        let op_val = if pi == 0 { Value::Null } else { op.text().to_value(a) };
+        let stage_ids: Vec<usize> = (first..stages.len()).collect();
+        pipelines.push(value!(in a; { "op": op_val, "stages": stage_ids }));
     }
     let exe = std::env::current_exe()?;
     let body = script(&parts, &d, &exe);
@@ -395,17 +398,18 @@ fn start(
         // After spawn, so text past the pipe buffer drains into the child instead of blocking.
         let _ = std::io::Write::write_all(w, text.as_bytes());
     }
-    let meta = json!({
+    let split_flag = parts.len() > 1 || parts[0].1.len() > 1;
+    let meta = value!(in a; {
         "id": id, "cmd": cmd, "name": name, "cwd": cwd, "session": session, "parent": parent, "repl": env.get("HARNESS_REPL"), "pid": pid, "start_ms": now_ms(),
-        "end_ms": null, "exit_code": null, "signal": null, "split": parts.len() > 1 || parts[0].1.len() > 1,
+        "end_ms": null, "exit_code": null, "signal": null, "split": split_flag,
         "pipelines": pipelines, "stages": stages,
     });
-    write_meta(&d, &meta)?;
+    write_meta(&d, &meta, a)?;
     let (tx, rx) = watch::channel(false);
     st.live.lock().insert(id.clone(), Arc::new(Live { pid, done: rx, name, stdin: Mutex::new(stdin_pipe) }));
-    index(&id);
+    index(&id, a);
     crate::daemon::changed();
-    let mut err = child.stderr.take().ok_or_else(|| anyhow!("no stderr pipe"))?;
+    let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
     let id2 = id.clone();
     tokio::spawn(async move {
         let mut f = match tokio::fs::File::create(d.join("final.err")).await {
@@ -439,24 +443,24 @@ fn start(
             Ok(s) => (s.code(), s.signal()),
             Err(_) => (None, None),
         };
-        if let Ok(mut m) = read_meta(&d) {
-            m["end_ms"] = json!(now_ms());
-            m["exit_code"] = json!(code);
-            m["signal"] = json!(sig.map(sig_name));
-            overlay(&d, &mut m, false);
-            let _ = write_meta(&d, &m);
+        if let Ok(mut m) = read_meta(&d, a) {
+            json::set(&mut m, "end_ms", &now_ms(), a);
+            json::set(&mut m, "exit_code", &code, a);
+            json::set(&mut m, "signal", &sig.map(sig_name), a);
+            overlay(&d, &mut m, false, a);
+            let _ = write_meta(&d, &m, a);
         }
         store().live.lock().remove(&id2);
         let id3 = id2.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            index(&id3);
+            index(&id3, a);
             archive::compact_bg(id3);
         })
         .await;
         crate::daemon::changed();
         let _ = tx.send(true);
     });
-    Ok(json!({ "id": id, "pid": pid }))
+    Ok(value!(in a; { "id": id, "pid": pid }))
 }
 
 fn sig_name(n: i32) -> String {
@@ -470,14 +474,17 @@ fn sig_name(n: i32) -> String {
     }
 }
 
-fn write_meta(d: &Path, m: &Value) -> Result<()> {
+fn write_meta(d: &Path, m: &Value, a: H) -> Result<()> {
     let tmp = d.join("meta.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(m)?)?;
+    let text = blaze_json::to_string_in(m, blaze_json::WriteOptions::PRETTY, a)?;
+    std::fs::write(&tmp, text.as_str().as_bytes())?;
     std::fs::rename(tmp, d.join("meta.json"))?;
     Ok(())
 }
 
-fn read_meta(d: &Path) -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(d.join("meta.json"))?)?) }
+fn read_meta(d: &Path, a: H) -> Result<Value> {
+    Ok(json::read_bytes(&std::fs::read(d.join("meta.json"))?, a)?)
+}
 
 fn mtime_ms(p: &Path) -> Option<u64> {
     Some(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
@@ -486,46 +493,48 @@ fn mtime_ms(p: &Path) -> Option<u64> {
 fn size(p: &Path) -> u64 { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
 
 /// Fill per-stage pid/exit/bytes/times from the stage files and the run's status.
-fn overlay(d: &Path, m: &mut Value, live: bool) {
+fn overlay(d: &Path, m: &mut Value, live: bool, a: H) {
     let ended = !live;
-    m["status"] = json!(if live {
+    let status_str = if live {
         "running"
-    } else if m["end_ms"].is_null() {
+    } else if J::of(m).k("end_ms").is_null() {
         "lost" // the daemon stopped while it ran
-    } else if !m["signal"].is_null() {
+    } else if !J::of(m).k("signal").is_null() {
         "killed"
     } else {
         "exited"
-    });
-    if let Some(stages) = m["stages"].as_array_mut() {
+    };
+    json::set(m, "status", status_str, a);
+    if let Some(stages) = m.get_mut("stages").and_then(Value::as_list_mut) {
         for (k, s) in stages.iter_mut().enumerate() {
             let pidf = d.join(format!("s{k}.pid"));
             let rcf = d.join(format!("s{k}.rc"));
             let pid = std::fs::read_to_string(&pidf).ok().and_then(|t| t.trim().parse::<u64>().ok());
             let rc = std::fs::read_to_string(&rcf).ok().and_then(|t| t.trim().parse::<i32>().ok());
-            s["pid"] = json!(pid);
-            s["exit_code"] = json!(rc);
+            json::set(s, "pid", &pid, a);
+            json::set(s, "exit_code", &rc, a);
             // bash reports a signal death as 128+N
-            s["signal"] = json!(rc.filter(|c| (129..160).contains(c)).map(|c| sig_name(c - 128)));
-            s["start_ms"] = json!(mtime_ms(&pidf));
-            s["end_ms"] = json!(mtime_ms(&rcf));
-            s["status"] = json!(match (pid.is_some(), rc.is_some(), ended) {
+            json::set(s, "signal", &rc.filter(|c| (129..160).contains(c)).map(|c| sig_name(c - 128)), a);
+            json::set(s, "start_ms", &mtime_ms(&pidf), a);
+            json::set(s, "end_ms", &mtime_ms(&rcf), a);
+            let st_str = match (pid.is_some(), rc.is_some(), ended) {
                 (_, true, _) => "done",
                 (true, false, false) => "running",
                 (true, false, true) => "unknown",
                 (false, _, false) => "pending",
                 (false, _, true) => "skipped",
-            });
-            s["stdout_bytes"] = json!(size(&d.join(format!("s{k}.out"))));
-            s["stderr_bytes"] = json!(size(&d.join(format!("s{k}.err"))));
+            };
+            json::set(s, "status", st_str, a);
+            json::set(s, "stdout_bytes", &size(&d.join(format!("s{k}.out"))), a);
+            json::set(s, "stderr_bytes", &size(&d.join(format!("s{k}.err"))), a);
         }
     }
 }
 
 /// Write the run's current state into the object index.
-fn index(id: &str) {
-    match (run_dir(id), status(id, false)) {
-        (Ok(d), Ok(m)) => db::upsert_run(&m, &d),
+fn index(id: &str, a: H) {
+    match (run_dir(id), status(id, false, a)) {
+        (Ok(d), Ok(m)) => db::upsert_run(&m, &d, a),
         (_, Err(e)) => eprintln!("index {id}: {e:#}"),
         _ => {}
     }
@@ -533,7 +542,7 @@ fn index(id: &str) {
 
 /// Startup: index every run on disk that isn't compacted yet (older runs, runs the last daemon
 /// lost mid-flight), so the index covers runs from before it existed.
-pub fn backfill() {
+pub fn backfill(a: H) {
     let ids: Vec<String> = std::fs::read_dir(dir())
         .into_iter()
         .flatten()
@@ -542,26 +551,27 @@ pub fn backfill() {
         .collect();
     for id in ids {
         if run_dir(&id).is_ok() && !db::is_compacted(&id) && !store().live.lock().contains_key(&id) {
-            index(&id);
+            index(&id, a);
         }
     }
 }
 
-fn status(id: &str, with_procs: bool) -> Result<Value> {
+fn status(id: &str, with_procs: bool, a: H) -> Result<Value> {
     let d = run_dir(id)?;
-    let mut m = read_meta(&d)?;
+    let mut m = read_meta(&d, a)?;
     let live = store().live.lock().get(id).cloned();
-    overlay(&d, &mut m, live.is_some());
-    m["final_out_bytes"] = json!(terminal_files(&m, &d).iter().map(|p| size(p)).sum::<u64>());
-    m["final_err_bytes"] = json!(size(&d.join("final.err")));
+    overlay(&d, &mut m, live.is_some(), a);
+    let final_out: u64 = terminal_files(&m, &d).iter().map(|p| size(p)).sum();
+    json::set(&mut m, "final_out_bytes", &final_out, a);
+    json::set(&mut m, "final_err_bytes", &size(&d.join("final.err")), a);
     if let (Some(l), true) = (live, with_procs) {
-        m["procs"] = json!(descendants(l.pid));
+        json::set(&mut m, "procs", &descendants(l.pid, a), a);
     }
     Ok(m)
 }
 
 /// Live processes under `root` (inclusive), from ps.
-fn descendants(root: u32) -> Vec<Value> {
+fn descendants(root: u32, a: H) -> Vec<Value> {
     let Ok(o) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="]).output() else { return vec![] };
     let text = String::from_utf8_lossy(&o.stdout);
     let mut rows = vec![];
@@ -576,7 +586,7 @@ fn descendants(root: u32) -> Vec<Value> {
     let mut walk = vec![(root, 0usize)];
     while let Some((p, depth)) = walk.pop() {
         if let Some(r) = rows.iter().find(|r| r.0 == p) {
-            out.push(json!({ "pid": r.0, "ppid": r.1, "depth": depth, "stat": r.2, "etime": r.3, "command": r.4 }));
+            out.push(value!(in a; { "pid": r.0, "ppid": r.1, "depth": depth, "stat": r.2, "etime": r.3, "command": r.4 }));
         }
         for r in rows.iter().filter(|r| r.1 == p) {
             walk.push((r.0, depth + 1));
@@ -587,7 +597,7 @@ fn descendants(root: u32) -> Vec<Value> {
 
 /// Each run's meta as `status` gives it; a REPL's run (no session) also gets `owner`, the session its REPL's cells
 /// were posted under, when the index knows one.
-fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>) -> Result<Value> {
+fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> Result<Value> {
     let q = q.map(str::trim).filter(|q| !q.is_empty()).map(str::to_lowercase);
     let mut ids: Vec<u64> = std::fs::read_dir(dir())
         .into_iter()
@@ -604,35 +614,36 @@ fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>
             break;
         }
         let id = format!("r{n}");
-        let Ok(m) = status(&id, false) else { continue };
-        if session.is_some() && m["session"].as_u64() != session {
+        let Ok(mut m) = status(&id, false, a) else { continue };
+        if session.is_some() && J::of(&m).k("session").u64() != session {
             continue;
         }
         if let Some(q) = &q
             && id != *q
-            && !m["cmd"].as_str().is_some_and(|c| c.to_lowercase().contains(q.as_str()))
+            && !J::of(&m).k("cmd").str().is_some_and(|c| c.to_lowercase().contains(q.as_str()))
         {
             continue;
         }
-        let mut m = m;
-        if m["session"].is_null()
-            && let Some(repl) = m["repl"].as_str().map(str::to_owned)
-        {
+        let repl = J::of(&m)
+            .k("session")
+            .is_null()
+            .then(|| J::of(&m).k("repl").str().map(str::to_owned))
+            .flatten();
+        if let Some(repl) = repl {
             let owner = *owners.entry(repl.clone()).or_insert_with(|| crate::db::repl_owner(&repl));
-            m["owner"] = json!(owner);
+            json::set(&mut m, "owner", &owner, a);
         }
         out.push(m);
     }
-    Ok(json!({ "runs": out }))
+    Ok(value!(in a; { "runs": out }))
 }
 
 /// Files making up the caller-visible stdout: the last stage of each pipeline, in order.
 fn terminal_files(m: &Value, d: &Path) -> Vec<PathBuf> {
-    m["pipelines"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["stages"].as_array()?.last()?.as_u64())
+    J::of(m)
+        .k("pipelines")
+        .items()
+        .filter_map(|p| p.k("stages").list().last()?.as_u64())
         .map(|k| d.join(format!("s{k}.out")))
         .collect()
 }
@@ -711,17 +722,18 @@ pub fn chunk_times(path: &Path) -> Option<Vec<(u64, u64)>> {
 
 /// stdout and stderr together in the order they were written: the stage's (or, for None, every terminal stage's
 /// stdout and every stage's stderr), as `chunks` of `{err, data}`; `offset` counts bytes of that merged sequence.
-fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms: u64) -> Result<Value> {
+fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms: u64, a: H) -> Result<Value> {
     let d = run_dir(id)?;
-    let m = read_meta(&d)?;
-    let n = m["stages"].as_array().map_or(0, Vec::len);
+    let m = read_meta(&d, a)?;
+    let jm = J::of(&m);
+    let n = jm.k("stages").list().len();
     let terminal: Vec<usize> = match stage {
         Some(k) if k >= n => bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1)),
         Some(k) => vec![k],
-        None => m["pipelines"].as_array().into_iter().flatten().filter_map(|p| p["stages"].as_array()?.last()?.as_u64()).map(|k| k as usize).collect(),
+        None => jm.k("pipelines").items().filter_map(|p| p.k("stages").list().last()?.as_u64()).map(|k| k as usize).collect(),
     };
     let stages: Vec<usize> = stage.map_or_else(|| (0..n).collect(), |k| vec![k]);
-    if !stages.iter().any(|k| d.join(format!("s{k}.idx")).exists()) && m["end_ms"].is_u64() {
+    if !stages.iter().any(|k| d.join(format!("s{k}.idx")).exists()) && jm.k("end_ms").u64().is_some() {
         bail!("run {id} has no chunk index (it ran before the index existed): read out and err");
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -768,19 +780,25 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
         let next = offset + taken as u64;
         let eof = next >= total;
         if taken > 0 || done || Instant::now() >= deadline {
-            let chunks: Vec<Value> = out.iter().map(|(e, b)| json!({ "err": e, "data": String::from_utf8_lossy(b) })).collect();
-            return Ok(json!({ "chunks": chunks, "offset": offset, "next_offset": next, "size": total, "eof": eof, "done": done }));
+            let chunks: Vec<Value> = out
+                .iter()
+                .map(|(e, b)| {
+                    let s: &str = &String::from_utf8_lossy(b);
+                    value!(in a; { "err": e, "data": s })
+                })
+                .collect();
+            return Ok(value!(in a; { "chunks": chunks, "offset": offset, "next_offset": next, "size": total, "eof": eof, "done": done }));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, wait_ms: u64) -> Result<Value> {
+fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, wait_ms: u64, a: H) -> Result<Value> {
     if stream == "ordered" {
-        return read_ordered(id, stage, offset, max, wait_ms);
+        return read_ordered(id, stage, offset, max, wait_ms, a);
     }
     let d = run_dir(id)?;
-    let m = read_meta(&d)?;
+    let m = read_meta(&d, a)?;
     let files = match (stage, stream) {
         (Some(k), "out" | "stdout") => vec![d.join(format!("s{k}.out"))],
         (Some(k), "err" | "stderr") => vec![d.join(format!("s{k}.err"))],
@@ -789,7 +807,7 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         (_, s) => bail!("bad stream {s:?} (out | err | final)"),
     };
     if let Some(k) = stage {
-        let n = m["stages"].as_array().map_or(0, Vec::len);
+        let n = J::of(&m).k("stages").list().len();
         if k >= n {
             bail!("run {id} has {n} stages (0..{})", n.saturating_sub(1));
         }
@@ -809,8 +827,9 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         let next = offset + data.len() as u64;
         let eof = next >= total;
         if !data.is_empty() || done || Instant::now() >= deadline {
-            return Ok(json!({
-                "data": String::from_utf8_lossy(&data), "offset": offset, "next_offset": next, "size": total,
+            let text: &str = &String::from_utf8_lossy(&data);
+            return Ok(value!(in a; {
+                "data": text, "offset": offset, "next_offset": next, "size": total,
                 "eof": eof, "done": done,
             }));
         }
@@ -818,9 +837,9 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
     }
 }
 
-fn kill(id: &str) -> Result<Value> {
+fn kill(id: &str, a: H) -> Result<Value> {
     run_dir(id)?;
-    let Some(l) = store().live.lock().get(id).cloned() else { return Ok(json!({ "ok": true, "running": false })) };
+    let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
     let pg = l.pid as i32;
     unsafe { libc::kill(-pg, libc::SIGTERM) };
     let mut done = l.done.clone();
@@ -829,10 +848,10 @@ fn kill(id: &str) -> Result<Value> {
             unsafe { libc::kill(-pg, libc::SIGKILL) };
         }
     });
-    Ok(json!({ "ok": true, "running": true }))
+    Ok(value!(in a; { "ok": true, "running": true }))
 }
 
-async fn wait(id: &str, timeout_ms: Option<u64>) -> Result<Value> {
+async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
     run_dir(id)?;
     let live = store().live.lock().get(id).cloned();
     if let Some(l) = live {
@@ -847,18 +866,18 @@ async fn wait(id: &str, timeout_ms: Option<u64>) -> Result<Value> {
             }
         }
     }
-    status(id, false)
+    status(id, false, a)
 }
 
 /// Called from the daemon's blocking request handler (inside the tokio runtime's blocking pool): the answer as the
 /// record a `Reply::Record` carries, in `a`.
 pub fn handle(req: RunReq, a: H) -> Result<Map> {
-    let v = handle_json(req)?;
-    proto::record(&v, a)
+    let v = handle_value(req, a)?;
+    proto::record(v, a)
 }
 
 /// [`handle`]'s answer as the JSON object the run's internals build.
-fn handle_json(req: RunReq) -> Result<Value> {
+fn handle_value(req: RunReq, a: H) -> Result<Value> {
     match req {
         RunReq::Run { cmd, cwd, env, clear_env, session, parent, stdin, repl } => {
             let mut env: BTreeMap<String, String> = env.iter().map(|(k, v)| (proto::owned(k), proto::owned(v))).collect();
@@ -876,41 +895,42 @@ fn handle_json(req: RunReq) -> Result<Value> {
                 stdin.as_ref().map(proto::owned),
                 None,
                 false,
+                a,
             )
         }
-        RunReq::RunStdin { id, data, close } => run_stdin(&id, data.as_deref(), close),
-        RunReq::RunStatus { id } => run_status(&id),
-        RunReq::Runs { session, limit, before, q } => list(session, limit.unwrap_or(50), before, q.as_deref()),
+        RunReq::RunStdin { id, data, close } => run_stdin(&id, data.as_deref(), close, a),
+        RunReq::RunStatus { id } => run_status(&id, a),
+        RunReq::Runs { session, limit, before, q } => list(session, limit.unwrap_or(50), before, q.as_deref(), a),
         RunReq::RunRead { id, stage, stream, offset, max_bytes, wait_ms } => {
-            run_read(&id, stage, stream.as_str(), offset, max_bytes, wait_ms)
+            run_read(&id, stage, stream.as_str(), offset, max_bytes, wait_ms, a)
         }
-        RunReq::RunKill { id } => run_kill(&id),
-        RunReq::RunWait { id, timeout_ms } => run_wait(&id, timeout_ms),
+        RunReq::RunKill { id } => run_kill(&id, a),
+        RunReq::RunWait { id, timeout_ms } => run_wait(&id, timeout_ms, a),
     }
 }
 
 /// `run_status`: the run's meta with its live processes (object.rs's `info` reads it too).
-pub fn run_status(id: &str) -> Result<Value> { status(id, true) }
+pub fn run_status(id: &str, a: H) -> Result<Value> { status(id, true, a) }
 
 /// `run_stdin`: write to a live run's stdin, then close it if asked.
-pub fn run_stdin(id: &str, data: Option<&str>, close: bool) -> Result<Value> { write_stdin(id, data, close) }
+pub fn run_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value> { write_stdin(id, data, close, a) }
 
 /// `run_kill`: TERM the run's process group, KILL it 3 s later if it still runs. Call inside the runtime's blocking pool.
-pub fn run_kill(id: &str) -> Result<Value> {
+pub fn run_kill(id: &str, a: H) -> Result<Value> {
     let _g = tokio::runtime::Handle::current().enter();
-    kill(id)
+    kill(id, a)
 }
 
 /// `run_wait`: block until the run ends (or `timeout_ms` passes), then its status. Call inside the runtime's blocking
 /// pool.
-pub fn run_wait(id: &str, timeout_ms: Option<u64>) -> Result<Value> {
-    tokio::runtime::Handle::current().block_on(wait(id, timeout_ms))
+pub fn run_wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
+    tokio::runtime::Handle::current().block_on(wait(id, timeout_ms, a))
 }
 
 /// `run_read`: up to `max_bytes` (1 MiB when None, at most 16 MiB) of a stream at `offset`, waiting up to `wait_ms`
 /// (at most a minute) for data.
-pub fn run_read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max_bytes: Option<usize>, wait_ms: u64) -> Result<Value> {
-    read(id, stage, stream, offset, max_bytes.unwrap_or(1 << 20).min(16 << 20), wait_ms.min(60_000))
+pub fn run_read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max_bytes: Option<usize>, wait_ms: u64, a: H) -> Result<Value> {
+    read(id, stage, stream, offset, max_bytes.unwrap_or(1 << 20).min(16 << 20), wait_ms.min(60_000), a)
 }
 
 /// `harness tee FILE`: copy stdin to FILE and stdout. When stdout's reader goes away (EPIPE),

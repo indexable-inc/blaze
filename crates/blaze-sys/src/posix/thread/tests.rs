@@ -43,6 +43,8 @@ fn the_layouts_are_libcs() {
 fn the_linux_layouts_are_libcs() {
     same_offsets!(utsname, libc::utsname, domainname);
     same_shape!(cpu_set_t, libc::cpu_set_t);
+    same_shape!(pthread_key_t, libc::pthread_key_t);
+    assert_eq!(RTLD_DEFAULT, libc::RTLD_DEFAULT);
 }
 
 #[cfg(target_os = "macos")]
@@ -323,7 +325,6 @@ fn a_key_holds_this_threads_value() {
     key_delete(key).unwrap();
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_stack_holds_a_local() {
     let local = 0u8;

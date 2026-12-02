@@ -260,13 +260,7 @@ fn maxrss_mb() -> f64 {
 }
 
 fn load() -> f64 {
-    let mut l = [0f64; 3];
-    // SAFETY: getloadavg writes at most 3 doubles into the array.
-    #[cfg(target_os = "macos")]
-    let n = unsafe { blaze_sys::posix::proc::getloadavg(l.as_mut_ptr(), 3) };
-    #[cfg(not(target_os = "macos"))]
-    let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
-    if n < 1 { -1.0 } else { l[0] }
+    blaze_sys::posix::proc::load_average().map_or(-1.0, |[one, _, _]| one)
 }
 
 /// p-th percentile (nearest rank) of sorted values.

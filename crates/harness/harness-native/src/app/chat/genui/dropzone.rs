@@ -69,7 +69,7 @@ impl App {
         let live = self.genui.borrow();
         let Some(z) = live.drops.zones.get(&id) else { return false };
         if let Some(h) = &z.handler {
-            self.link.ui_event(&z.cell, h, serde_json::json!(paths));
+            self.link.ui_event(&z.cell, h, blaze_data::value!(in self.shared; paths));
         }
         drop(live);
         self.poke();

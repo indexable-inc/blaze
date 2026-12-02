@@ -1,11 +1,11 @@
 //! Page compression, one of the codecs every Parquet reader knows: none, LZ4_RAW ([`crate::lz4`],
-//! blaze-parquet's own) and ZSTD (the store's zstd, the workspace's `zstd` crate over the vendored zstd-sys, C zstd 1.5.7, as `blaze-cas`
-//! reaches it, so the tree holds one zstd). Which a file takes is the crate
-//! doc's table.
+//! blaze-parquet's own) and ZSTD (`blaze-zstd`, pure `#![no_std]` zero-unsafe RFC 8878 zstd).
+//! Which a file takes is the crate doc's table.
 
 use core::alloc::Allocator;
 
 use blaze_own::Vec;
+use blaze_zstd::{CompressOpts, Level, ZstdDecoder, ZstdEncoder, ZstdError, ZstdLimits};
 
 use crate::{ParquetError, column_name, lz4, meta::codec};
 
@@ -38,7 +38,7 @@ impl Compression {
     }
 
     /// `body` compressed, appended to `out`; false when the page is written as it is.
-    pub(crate) fn compress<A: Allocator>(self, body: &[u8], out: &mut Vec<u8, A>) -> Result<bool, ParquetError> {
+    pub(crate) fn compress<A: Allocator + Copy>(self, body: &[u8], out: &mut Vec<u8, A>) -> Result<bool, ParquetError> {
         match self {
             Compression::None => Ok(false),
             Compression::Lz4 => {
@@ -46,11 +46,17 @@ impl Compression {
                 Ok(true)
             }
             Compression::Zstd { level } => {
+                let opts = CompressOpts {
+                    level: if level <= 1 { Level::Fast } else { Level::Default },
+                    checksum: false,
+                };
                 let start = out.len();
-                out.resize(start + zstd::zstd_safe::compress_bound(body.len()), 0);
-                let len = zstd::bulk::compress_to_buffer(body, &mut out[start..], level)
+                let mut encoder = ZstdEncoder::try_new_in(*out.allocator())
                     .map_err(|_| ParquetError::TooLarge { column: column_name("a page"), what: "a page zstd refused" })?;
-                out.truncate(start + len);
+                if encoder.compress_into(body, opts, out).is_err() {
+                    out.truncate(start);
+                    return Err(ParquetError::TooLarge { column: column_name("a page"), what: "a page zstd refused" });
+                }
                 Ok(true)
             }
         }
@@ -62,7 +68,7 @@ pub(crate) const MOST_PAGE: usize = 1 << 30;
 
 /// A page of codec `codec`, `size` bytes uncompressed, from `body`, appended to `out`: false
 /// when uncompressed (`out` untouched; read `body`).
-pub(crate) fn decompress<A: Allocator>(
+pub(crate) fn decompress<A: Allocator + Copy>(
     name: &str,
     codec: i32,
     body: &[u8],
@@ -84,11 +90,35 @@ pub(crate) fn decompress<A: Allocator>(
             Ok(true)
         }
         codec::ZSTD => {
-            out.resize(start + size, 0);
-            let len = zstd::bulk::decompress_to_buffer(body, &mut out[start..])
-                .map_err(|_| ParquetError::Corrupt { column: column_name(name), what: "a zstd page that does not decompress" })?;
-            if len != size {
-                return Err(ParquetError::Corrupt { column: column_name(name), what: "a zstd page of another size than its header's" });
+            let limits = ZstdLimits {
+                most_output_bytes: size,
+                most_window_bytes: MOST_PAGE,
+                most_frames: ZstdLimits::USUAL.most_frames,
+            };
+            let mut decoder = ZstdDecoder::new_in(*out.allocator());
+            if let Err(err) = decoder.decompress_into(body, limits, out) {
+                out.truncate(start);
+                return Err(match err {
+                    ZstdError::OutputTooLarge { .. } => ParquetError::Corrupt {
+                        column: column_name(name),
+                        what: "a zstd page of another size than its header's",
+                    },
+                    ZstdError::WindowTooLarge { .. } | ZstdError::Alloc(_) => ParquetError::TooLarge {
+                        column: column_name(name),
+                        what: "a zstd page past its memory limit",
+                    },
+                    _ => ParquetError::Corrupt {
+                        column: column_name(name),
+                        what: "a zstd page that does not decompress",
+                    },
+                });
+            }
+            if out.len() - start != size {
+                out.truncate(start);
+                return Err(ParquetError::Corrupt {
+                    column: column_name(name),
+                    what: "a zstd page of another size than its header's",
+                });
             }
             Ok(true)
         }

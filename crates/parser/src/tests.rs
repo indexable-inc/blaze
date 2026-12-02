@@ -697,3 +697,129 @@ fn trait_item_reparser_handles_rust_2015_anonymous_and_pattern_params() {
         assert!(errs > 0, "2015 top_level_item `{src}` must reject anonymous param");
     }
 }
+
+/// Parses `text` and verifies every byte was consumed and every entered node was exited,
+/// returning all parse and lex error messages without building an indented tree dump.
+fn parse_errors_only(entry: TopEntryPoint, text: &str) -> Vec<String> {
+    let lexed = LexedStr::new(Edition::CURRENT, text);
+    let input = lexed.to_input(Edition::CURRENT);
+    let output = entry.parse(&input);
+
+    let mut errors = Vec::new();
+    let mut depth = 0usize;
+    let mut len = 0usize;
+    lexed.intersperse_trivia(&output, &mut |step| match step {
+        crate::StrStep::Token { text, .. } => {
+            assert!(depth > 0);
+            len += text.len();
+        }
+        crate::StrStep::Enter { .. } => {
+            assert!(depth > 0 || len == 0);
+            depth += 1;
+        }
+        crate::StrStep::Exit => {
+            assert!(depth > 0);
+            depth -= 1;
+        }
+        crate::StrStep::Error { msg, .. } => {
+            assert!(depth > 0);
+            errors.push(msg.to_owned());
+        }
+    });
+    assert_eq!(depth, 0, "unbalanced Enter/Exit steps");
+    assert_eq!(len, text.len(), "didn't parse all text");
+    for (_, msg) in lexed.errors() {
+        errors.push(msg.to_owned());
+    }
+    errors
+}
+
+/// Long `else if` chains and deeply nested macro token trees parse iteratively in O(1) call
+/// stack without hitting the recursion depth limit or overflowing a 2 MiB thread stack.
+#[test]
+fn deep_iterative_constructs_parse_without_errors() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            // 5,204-arm `else if` chain (matches rustc's stress test).
+            let mut else_if = String::from("fn f(x: u32) -> u32 {\n    if x == 0 { 0 }");
+            for i in 1..5_204 {
+                writeln!(else_if, " else if x == {i} {{ {i} }}").unwrap();
+            }
+            else_if.push_str(" else { 0 }\n}\n");
+            let errors = parse_errors_only(TopEntryPoint::SourceFile, &else_if);
+            assert!(
+                errors.is_empty(),
+                "5,204-arm else-if had errors: {:?}",
+                &errors[..errors.len().min(5)]
+            );
+
+            // Deeply nested macro token tree (`token_tree` is iterative).
+            let mut tt = String::from("m!");
+            tt.push_str(&"(".repeat(2_000));
+            tt.push('x');
+            tt.push_str(&")".repeat(2_000));
+            tt.push(';');
+            let errors = parse_errors_only(TopEntryPoint::SourceFile, &tt);
+            assert!(
+                errors.is_empty(),
+                "deep token tree had errors: {:?}",
+                &errors[..errors.len().min(5)]
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Hostile deeply nested syntax in every recursive grammar family stops cleanly at the parser's
+/// recursion limit with `"recursion limit exceeded"` instead of overflowing a 2 MiB stack.
+#[test]
+fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let cases: [(&str, String); 10] = [
+                (
+                    "paren_expr",
+                    format!("fn f() {{ {}1{} }}", "(".repeat(2_000), ")".repeat(2_000)),
+                ),
+                (
+                    "block_expr",
+                    format!("fn f() {{ {}1{} }}", "{".repeat(2_000), "}".repeat(2_000)),
+                ),
+                ("unary_expr", format!("fn f() {{ {}x; }}", "&".repeat(2_000))),
+                ("nested_fn", format!("{}{}", "fn f() { ".repeat(500), "}".repeat(500))),
+                (
+                    "nested_let_else",
+                    format!(
+                        "fn f() {{ {}1{} }}",
+                        "let _ = 1 else { ".repeat(500),
+                        "; }".repeat(500)
+                    ),
+                ),
+                ("nested_mod", format!("{}{}", "mod m { ".repeat(500), "}".repeat(500))),
+                ("paren_type", format!("type T = {}u8{};", "(".repeat(2_000), ")".repeat(2_000))),
+                (
+                    "generic_arg",
+                    format!("type T = {}u8{};", "Foo<".repeat(2_000), ">".repeat(2_000)),
+                ),
+                (
+                    "paren_pat",
+                    format!("fn f({}_{}: ()) {{}}", "(".repeat(2_000), ")".repeat(2_000)),
+                ),
+                ("use_tree", format!("use {}a{};", "{".repeat(2_000), "}".repeat(2_000))),
+            ];
+
+            for (name, src) in &cases {
+                let errors = parse_errors_only(TopEntryPoint::SourceFile, src);
+                assert!(
+                    errors.iter().any(|e| e == "recursion limit exceeded"),
+                    "{name}: expected recursion limit error, got {errors:?}"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

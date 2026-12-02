@@ -433,7 +433,7 @@ impl Runtime {
         let deadline = started + LOAD_DEADLINE;
         let mut state = lock(&slot.state);
         let _span = matches!(*state, SlotState::Loading)
-            .then(|| tracing::info_span!("proc_macro_module_wait", module = %label()).entered());
+            .then(|| blaze_trace::info_span!("proc_macro_module_wait", module = %label()).entered());
         loop {
             match &*state {
                 SlotState::Ready(loaded) => return Ok(loaded.share_arc()),

@@ -40,13 +40,13 @@ pub fn load_genui(app: &App, strip: f32) -> Result<u64, String> {
     Ok(root_id)
 }
 
-/// The tree `HARNESS_NATIVE_GENUI` (as `config` read it) names, read.
-pub fn genui_tree(config: &crate::config::Config) -> Result<serde_json::Value, String> {
+/// The tree `HARNESS_NATIVE_GENUI` (as `config` read it) names, read into `a`.
+pub fn genui_tree(config: &crate::config::Config, a: crate::proto::H) -> Result<crate::proto::Value, String> {
     let path = config
         .get(crate::config::Var::Genui)
         .ok_or_else(|| "HARNESS_NATIVE_GALLERY=genui needs HARNESS_NATIVE_GENUI=<tree.json>".to_owned())?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_GENUI {path}: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("HARNESS_NATIVE_GENUI {path}: {e}"))
+    crate::proto::parse_json(&text, a).map_err(|e| format!("HARNESS_NATIVE_GENUI {path}: {e}"))
 }
 
 /// A transcript's cell in the protocol allocator.
@@ -61,22 +61,23 @@ pub type Details = blaze_own::BTreeMap<crate::proto::Str, Detail, crate::proto::
 /// (src/app/chat.rs), named here since that module is the app's own.
 pub fn genui_cells(config: &crate::config::Config, a: crate::proto::H) -> Result<Option<&'static Details>, String> {
     use blaze_own::DefaultIn;
-    use crate::proto::{from_json, text};
+    use crate::proto::{Value, parse_json, text};
     static CELLS: std::sync::OnceLock<Result<Option<Details>, String>> = std::sync::OnceLock::new();
     let read = || -> Result<Option<_>, String> {
         let Some(path) = config.get(crate::config::Var::GenuiCells) else { return Ok(None) };
         let words = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_GENUI_CELLS {path}: {e}"))?;
-        let all: serde_json::Value = serde_json::from_str(&words).map_err(|e| format!("HARNESS_NATIVE_GENUI_CELLS {path}: {e}"))?;
-        let serde_json::Value::Object(m) = all else { return Err(format!("HARNESS_NATIVE_GENUI_CELLS {path}: not an object of cells by call")) };
-        let word = |d: &serde_json::Value, k: &str| text(d[k].as_str().unwrap_or(""), a);
+        let all = parse_json(&words, a).map_err(|e| format!("HARNESS_NATIVE_GENUI_CELLS {path}: {e}"))?;
+        let Some(m) = all.into_map() else { return Err(format!("HARNESS_NATIVE_GENUI_CELLS {path}: not an object of cells by call")) };
+        let word = |d: &Value, k: &str| text(d.get(k).and_then(Value::as_str).unwrap_or(""), a);
+        let part = |d: &Value, k: &str| d.get(k).map_or(Value::Null, |v| v.copy_in(a));
         let mut cells = Details::new_in(a);
-        for (call, d) in &m {
+        for (call, d) in m.iter() {
             let detail = Detail {
                 cell: word(d, "cell"),
                 status: word(d, "status"),
                 logs: word(d, "logs"),
-                ui: blaze_own::Arc::new_in(from_json(&d["ui"], a), a),
-                value: blaze_own::Arc::new_in(from_json(&d["value"], a), a),
+                ui: blaze_own::Arc::new_in(part(d, "ui"), a),
+                value: blaze_own::Arc::new_in(part(d, "value"), a),
                 ..Detail::default_in(a)
             };
             cells.insert(text(call, a), detail);

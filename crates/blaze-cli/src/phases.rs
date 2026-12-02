@@ -15,7 +15,7 @@ pub(crate) mod byte_rows;
 /// `program_run`); 64 leaves ample headroom so no phase is ever merged into the last row.
 const MOST: usize = 64;
 
-/// Structured `blaze build` (`--aot` or `--jit`) phase timings and counts persisted into
+/// Structured `blaze build` (`--jit` or `--aot-experimental`) phase timings and counts persisted into
 /// `.blaze/start.txt` by [`Phases`].
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ExportProfile {
@@ -77,7 +77,7 @@ pub struct Phases {
     /// `blaze run`'s parent's reads for its names records (run_names.rs `NamesRead`): the crates'
     /// records read in place, the bytes copied (0), the trees opened at their first read.
     pub(crate) run_names: Option<crate::run_names::NamesRead>,
-    /// `blaze build` (`--aot` or `--jit`) phase timings and counts, written to `.blaze/start.txt`.
+    /// `blaze build` (`--jit` or `--aot-experimental`) phase timings and counts, written to `.blaze/start.txt`.
     pub(crate) export: Option<ExportProfile>,
     /// Bounded top-10 slowest and largest compiled functions from `blaze build` or `blaze run`,
     /// written to `.blaze/start.txt` and `--stats`.

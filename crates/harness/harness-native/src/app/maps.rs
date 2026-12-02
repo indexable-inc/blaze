@@ -9,7 +9,7 @@
 //! What a map shows is [`Places`], read from the element's own props as the kernel sends them (mcp/src/ui/map.ts
 //! `mapWire`): the pins, the person's place, and where it looks ([`Places::region`]).
 use super::*;
-use serde_json::Value;
+use crate::proto::Value;
 
 /// A web map's zoom a lone place (or `here` alone) is shown at, and the deepest a fit to the places goes: a few streets.
 const NEAR_ZOOM: f64 = 14.0;
@@ -65,17 +65,17 @@ pub struct Places {
 }
 
 /// `[lat, lon]` when both are numbers on the earth.
-fn coords(lat: &Value, lon: &Value) -> Option<[f64; 2]> {
-    let (lat, lon) = (lat.as_f64()?, lon.as_f64()?);
+fn coords(lat: Option<&Value>, lon: Option<&Value>) -> Option<[f64; 2]> {
+    let (lat, lon) = (lat?.as_f64()?, lon?.as_f64()?);
     ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some([lat, lon])
 }
 
 /// `[lat, lon]` from `v`, or the problem with it as prop `what`.
 fn point(v: &Value, what: &str) -> Result<[f64; 2], String> {
-    v.as_array()
+    v.as_list()
         .filter(|a| a.len() == 2)
-        .and_then(|a| coords(&a[0], &a[1]))
-        .ok_or_else(|| format!("<Map> {what} is {v}, not [lat, lon] (a latitude from -90 to 90, a longitude from -180 to 180)"))
+        .and_then(|a| coords(Some(&a[0]), Some(&a[1])))
+        .ok_or_else(|| format!("<Map> {what} is {v:?}, not [lat, lon] (a latitude from -90 to 90, a longitude from -180 to 180)"))
 }
 
 /// The degrees of latitude and longitude a view `w` by `h` points shows at a web map's `zoom` (256-pixel tiles: the
@@ -92,35 +92,35 @@ impl Places {
     /// The places `props` (a `Map` element's, as mcp/src/ui/map.ts `mapWire` sends them) say, or why they are none.
     pub fn parse(props: &Value) -> Result<Self, String> {
         let mut out = Self::default();
-        match &props["markers"] {
-            Value::Null => {}
-            Value::Array(list) => {
+        match props.get("markers") {
+            None | Some(Value::Null) => {}
+            Some(Value::List(list)) => {
                 for (i, m) in list.iter().enumerate() {
-                    let Some([lat, lon]) = coords(&m["lat"], &m["lon"]) else {
-                        let said: String = m.to_string().chars().take(48).collect();
+                    let Some([lat, lon]) = coords(m.get("lat"), m.get("lon")) else {
+                        let said: String = format!("{m:?}").chars().take(48).collect();
                         return Err(format!(
                             "<Map> markers[{i}] is {said}, not a place {{lat, lon, label?, detail?, href?, place?}} (a latitude from -90 to 90, a longitude from -180 to 180)"
                         ));
                     };
-                    let words = |name: &str| m[name].as_str().unwrap_or("").to_owned();
+                    let words = |name: &str| m.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
                     out.pins.push(Pin { lat, lon, label: words("label"), detail: words("detail"), href: words("href"), place: words("place") });
                 }
             }
-            v => {
-                let said: String = v.to_string().chars().take(48).collect();
+            Some(v) => {
+                let said: String = format!("{v:?}").chars().take(48).collect();
                 return Err(format!("<Map> markers is {said}, not a list of places: markers={{[{{lat, lon, label}}]}}"));
             }
         }
         for (name, into) in [("here", &mut out.here), ("center", &mut out.center)] {
-            if !props[name].is_null() {
-                *into = Some(point(&props[name], name)?);
+            if let Some(v) = props.get(name).filter(|v| !v.is_null()) {
+                *into = Some(point(v, name)?);
             }
         }
-        match &props["zoom"] {
-            Value::Null => {}
-            v => match v.as_f64().filter(|z| (0.0..=19.0).contains(z)) {
+        match props.get("zoom") {
+            None | Some(Value::Null) => {}
+            Some(v) => match v.as_f64().filter(|z| (0.0..=19.0).contains(z)) {
                 Some(z) => out.zoom = Some(z),
-                None => return Err(format!("<Map> zoom is {v}, not a number from 0 (the world) to 19 (a building)")),
+                None => return Err(format!("<Map> zoom is {v:?}, not a number from 0 (the world) to 19 (a building)")),
             },
         }
         if out.pins.is_empty() && out.here.is_none() && out.center.is_none() {
@@ -197,14 +197,15 @@ mod tests {
     /// One place alone is shown a few streets wide, never at the deepest zoom; places apart are all inside the span.
     #[test]
     fn a_fit_holds_every_place() {
-        let one = Places::parse(&serde_json::json!({"markers": [{"lat": 34.1, "lon": -118.1, "label": "A", "place": "I8EE01663EF4733A0"}]})).unwrap();
+        let a = blaze_own::testing::heap().shared();
+        let one = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.1, "lon": -118.1, "label": "A", "place": "I8EE01663EF4733A0"}]})).unwrap();
         assert_eq!((one.pins[0].place.as_str(), one.pins[0].href.as_str()), ("I8EE01663EF4733A0", ""));
         assert_eq!(one.region(800.0, 480.0), ([34.1, -118.1], span_of(NEAR_ZOOM, 800.0, 480.0, 34.1)));
-        let two = Places::parse(&serde_json::json!({"markers": [{"lat": 34.0, "lon": -118.0}, {"lat": 36.0, "lon": -122.0}], "here": [35.0, -120.0]})).unwrap();
+        let two = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.0, "lon": -118.0}, {"lat": 36.0, "lon": -122.0}], "here": [35.0, -120.0]})).unwrap();
         let (c, span) = two.region(800.0, 480.0);
         assert_eq!(c, [35.0, -120.0]);
         assert!(span[0] > 2.0 && span[1] > 4.0, "{span:?}");
-        assert!(Places::parse(&serde_json::json!({"markers": []})).is_err());
-        assert!(Places::parse(&serde_json::json!({"center": [91.0, 0.0]})).is_err());
+        assert!(Places::parse(&blaze_data::value!(in a; {"markers": []})).is_err());
+        assert!(Places::parse(&blaze_data::value!(in a; {"center": [91.0, 0.0]})).is_err());
     }
 }

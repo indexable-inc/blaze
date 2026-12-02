@@ -70,7 +70,7 @@ pub struct Concat<B: AsRef<[u8]>, A: Allocator + Copy> {
 /// The pages of the column chunk `raw` (of codec `codec`) appended to `out` in `to`, each page
 /// decompressed and compressed again with its header's sizes rewritten (its encoding as it
 /// was); where its first data page and its dictionary page now start in `out`.
-fn recode<A: Allocator>(
+fn recode<A: Allocator + Copy>(
     name: &str,
     raw: &[u8],
     codec: i32,

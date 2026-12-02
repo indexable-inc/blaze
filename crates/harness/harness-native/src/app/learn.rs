@@ -391,7 +391,7 @@ impl App {
                                 n += 1;
                             }
                             let (cid, first) = (owned(&course.id), owned(&course.lessons[0].id));
-                            l.saved.courses.insert(0, course);
+                            l.saved.courses.insert_shift(0, course);
                             l.draft = Draft::default();
                             l.save();
                             self.learn_open(&mut l, &cid, &first);

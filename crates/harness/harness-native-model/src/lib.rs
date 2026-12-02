@@ -366,32 +366,21 @@ pub type Chats = Rc<RefCell<HashMap<u64, chat::Transcript<SharedAlloc<'static>>>
 /// Rows of scrollback a terminal keeps.
 pub const SCROLLBACK: usize = 10_000;
 
-/// What the daemon link sends the world. The record lists are still `serde_json` values: the link (harness-native's
-/// `link.rs`) builds them so, and [`bridge::mail_of`] reads each into a [`Record`] once on arrival. When the link sends
-/// [`Record`]s these variants carry `blaze_own::Vec<Record, Alloc<'static>>` and the bridge goes.
+/// What the daemon link sends the world. Each daemon record list arrives as [`Msg::Rows`] (blaze-data values in the
+/// link's heap), copied into the inbox's heap by [`bridge::mail_of`] on arrival.
 pub enum Msg {
     Link(LinkState),
     /// The daemon took the connection but the app cannot speak to it: the link is [`Refused`] for this reason.
     Refused(String),
-    /// Every session the daemon has, as its `list` op returns them.
-    List(Vec<serde_json::Value>),
     /// The attach stream's bytes (the snapshot first).
     Data { id: u64, bytes: Vec<u8> },
     Exit { id: u64, code: i32 },
     /// The attach stream ended.
     Detached { id: u64 },
-    /// The daemon's recent shell runs, as its `runs` op returns them (newest first).
-    Runs(Vec<serde_json::Value>),
-    /// A page of older runs (`runs` with `before`), and whether it was a full page (more may be older).
-    RunsPage { runs: Vec<serde_json::Value>, full: bool },
-    /// Runs from all of history matching a search (`runs` with `q`, the palette's): added like a page, paging untouched.
-    RunsFound(Vec<serde_json::Value>),
     /// Output of run `r{run}` (of its stage `stage`, or the caller-visible streams), as `run_read` returned it.
     RunData { run: u64, stage: Option<u32>, err: bool, bytes: Vec<u8> },
-    /// The new form of [`Msg::List`], [`Msg::Runs`], [`Msg::RunsPage`] and [`Msg::RunsFound`]: the answer's records as the
-    /// link decoded them (blaze-data, in the link's heap), so nothing goes through `serde_json`. Made by [`Msg::rows`].
-    /// When the link sends only these, the four `serde_json` variants, [`bridge`]'s conversion and the crate's
-    /// `serde_json` row go.
+    /// A daemon answer's records (`list`, `runs`, a runs page or a runs search) as the link decoded them (blaze-data, in
+    /// the link's heap). Made by [`Msg::rows`].
     Rows { answer: Answer, rows: Rows },
 }
 
@@ -406,6 +395,20 @@ pub enum Answer {
     RunsPage { full: bool },
     /// Runs from all of history matching a search (`runs` with `q`).
     RunsFound,
+}
+
+impl blaze_text::DebugForm for Answer {
+    fn debug_form(&self, out: &mut dyn blaze_text::Put) {
+        use blaze_text::Writes as _;
+        match self {
+            Answer::List => { out.str("Answer::List"); }
+            Answer::Runs => { out.str("Answer::Runs"); }
+            Answer::RunsPage { full } => {
+                out.debug_struct("Answer::RunsPage", |s| s.field("full", full));
+            }
+            Answer::RunsFound => { out.str("Answer::RunsFound"); }
+        }
+    }
 }
 
 /// A daemon answer's records: a blaze-data list in the link's heap, checked to be one by [`Msg::rows`].
@@ -453,8 +456,8 @@ impl Msg {
     /// Which waiting slot of the [`Mailbox`] this replaces: a whole-tree answer (`list`, `runs`), or none.
     fn slot(&self) -> Slot {
         match self {
-            Msg::List(_) | Msg::Rows { answer: Answer::List, .. } => Slot::List,
-            Msg::Runs(_) | Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
+            Msg::Rows { answer: Answer::List, .. } => Slot::List,
+            Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
             _ => Slot::None,
         }
     }
@@ -468,10 +471,10 @@ enum Slot {
 }
 
 /// Where the daemon link's threads post [`Msg`]s for the `DaemonInbox` system to take, in the order posted, except that
-/// a [`Msg::List`] or [`Msg::Runs`] is the whole tree as the daemon tells it: a new one replaces the one still waiting
-/// (in its place), since applying the older first would change nothing the newer does not. So however long nothing
-/// takes (a window the display link stopped drawing), at most one of each waits, not one per change the daemon
-/// announced (up to 20 a second, each a copy of every session and the last 100 runs).
+/// a [`Msg::Rows`] for [`Answer::List`] or [`Answer::Runs`] is the whole tree as the daemon tells it: a new one replaces
+/// the one still waiting (in its place), since applying the older first would change nothing the newer does not. So
+/// however long nothing takes (a window the display link stopped drawing), at most one of each waits, not one per change
+/// the daemon announced (up to 20 a second, each a copy of every session and the last 100 runs).
 #[derive(Clone, Default)]
 pub struct Mailbox(Arc<Mutex<Waiting>>);
 
@@ -904,7 +907,7 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             d.set(LinkError { text: why.as_str().into() });
         }
         // Read into records by `bridge::mail_of`: never here.
-        Msg::List(_) | Msg::Runs(_) | Msg::RunsPage { .. } | Msg::RunsFound(_) | Msg::Rows { .. } => {}
+        Msg::Rows { .. } => {}
         Msg::Data { id, bytes } => {
             let Some(e) = by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             if e.has(ChatMode::id()) {

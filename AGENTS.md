@@ -2,9 +2,9 @@
 # blaze
 
 blaze owns every layer of a Rust stack: language, comptime reflection, pinned std, bstd, MIR/LIR,
-ABI, JIT/PGO/AOT, builder, linter, runtime and unikernel VMs. It has two goals, met by one code path
-on 128-core servers and Apple Silicon Macs: the shortest time from an edit to its result, and
-execution at the hardware's floor.
+ABI, slot-based JIT/PGO, builder, linter, runtime and unikernel VMs. It has two goals, met by one
+code path on 128-core servers and Apple Silicon Macs: the shortest time from an edit to its result,
+and execution at the hardware's floor.
 
 - **Tradeoff order:** earlier wins: incremental + lints (huge crates/files, post-reboot, tests) >
   remote/P2P cache (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache, allocate, or
@@ -16,8 +16,8 @@ execution at the hardware's floor.
   `blaze prof` before grepping; design `-p` queries & CBOR/JSON output.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** content-addressed item records
   written once, read in place (page cache only); stateless commands + expiry helper; forward wake
-  (no in-memory dep graph); JIT on first call + persisted PGO (`build` default); fetched `std`
-  opt-in; no home migration.
+  (no dep graph); **JIT-first:** slot-based JIT + persisted `CodeRecord`s + PGO (`BPG1`) for
+  `build`/`run`/`test`/dogfooding (`--aot-experimental` opt-in only); opt-in `std`; no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal &
   unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd`
   + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
@@ -27,15 +27,18 @@ execution at the hardware's floor.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
-- **Before work:** Read `.agents/skills/must_read_blaze/SKILL.md` and `agents/LIVE_REALITY.md`
-  first; log gaps in `agents/feature-requests.md`; use subagents by default; ask if sandbox-blocked.
-  Docs/skills: [docs/contributing.md](docs/contributing.md), [docs/README.md](docs/README.md),
-  `.agents/skills/` (`authoring-prompts` before editing rules/skills).
-- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, small fork edits allowed)
-  compiles & tests the core compiler (`blaze-cli`, `blaze-launcher`, core crates) in seconds;
-  `blaze` compiles everything else (user code, demos, extension crates, self-host tests) and NEVER
-  invokes `rustc`/`cargo` at runtime. Tier 0: `#[comptime]`. Tier 1, built: native ARM64 proc macros
-  & pure-Rust `build.rs`. Tier 2: C/process build scripts in blaze's hermetic micro-VM. 🚀
+- **Before work:** **Root coordinator:** ONLY `invoke_subagent`/`send_message` — NO direct
+  read/edit/search/shell calls (delegate all reading, research, planning, editing, builds, tests,
+  and PR landing so root context stays tiny & responsive). **Subagents:** read
+  `.agents/skills/must_read_blaze/SKILL.md` & `agents/LIVE_REALITY.md`; log gaps in
+  `agents/feature-requests.md`; ask if sandbox-blocked. Docs: [contributing](docs/contributing.md),
+  [README](docs/README.md), `.agents/skills/` (`authoring-prompts` for rules/skills).
+- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, fork edits ok) builds/tests
+  core compiler in seconds; `blaze` compiles everything else (never `rustc`/`cargo`). Tier 0:
+  `#[comptime]` reflection. Tier 1: safe `build.rs`/proc macros (0 `unsafe` in closure) run natively
+  (`blaze-lir` → native, zero Wasm) on Blaze's instrumented `std` (`blaze-comptime-sys`) for
+  hermetic sandboxing + exact read-tracing. Tier 2: `unsafe` or C/cmd needs explicit allowlist
+  (refused by default) + OS confinement/micro-VM. 🚀
 
 ## Core Rules
 
@@ -53,7 +56,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
-- **9. sandbox-everything**: Proc macros & pure build.rs run native in-process (pinned std/bstd); cmd build.rs in micro-VM.
+- **9. sandbox-everything**: Safe build.rs/proc macros run natively on instrumented std; unsafe/C needs allowlist + VM/sandbox.
 - **21. keys-cover-every-input**: Item-grained, item-relative, deterministic keys cover every input; `TwoValues` is a key bug.
 - **55. own-the-language**: Own the stack (language/std/bstd): build primitives to kill boilerplate, zero compat baggage.
 - **74. verify-once**: A check happens once and returns a proof type that later code takes; nothing is verified twice.
@@ -92,14 +95,14 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **93. no-manual-enum-from**: Use `bstd::define_union!`/`bstd::enum_from!` (or comptime) for enum variants; no manual `From`.
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: Pinned nightly rustc builds/tests core compiler in seconds; blaze builds/tests everything else.
+- **2. blaze-builds-blaze**: Pinned nightly rustc builds core; blaze JIT+PGO runs/tests/dogfoods all else (--aot-experimental).
 - **34. work-on-the-mac**: Agent builds, tests, smokes and benches run on the Mac; Linux-only work runs in CI; no VM, no AWS.
-- **48. agents-are-a-cost**: Sketch blueprint, then fan out parallel write-only subagents in one dir; build/test once at end.
+- **48. agents-are-a-cost**: Root coordinator: ONLY subagents (no read/edit/search/shell); fan out write-only lanes + verifier.
 - **69. every-command-has-a-timeout**: Put a timeout on every command; verify on real projects first; a hang is a bug to report.
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.
-- **68. proof-before-merge**: The PR quotes a blaze (JIT or AOT) built from the exact tree running/checking/testing hello-world.
+- **68. proof-before-merge**: The PR quotes a blaze (JIT-first) built from the exact tree running/checking/testing hello-world.
 
 ### Docs and scripts (skill `docs-and-scripts`)
 - **41. docs-say-what-they-are**: Names and front matter state the exact role/action (current|plan|record|superseded); no vague nouns.

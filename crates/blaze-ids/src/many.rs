@@ -4,7 +4,7 @@
 //! last block, of any length, through the same lane-wise compression, 16 at a time on AVX-512
 //! and 8 elsewhere: `blaze_blake3::lanes::compress`, the one that also hashes the hasher's
 //! whole chunks side by side. `of_many_is_of_for_each` holds every path to the hasher at every
-//! length and grouping, and the tests here hold one lane from the key to the `blake3` crate,
+//! length and grouping, and the tests here hold one lane from the key to `blaze-blake3`,
 //! so a change in any fails there and not in an ID.
 
 use core::alloc::Allocator;

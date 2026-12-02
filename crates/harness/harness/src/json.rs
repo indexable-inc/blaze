@@ -74,6 +74,13 @@ pub fn put<T: ToValue<H> + ?Sized>(m: &mut Map, key: &str, v: &T, a: H) {
     m.insert(crate::proto::text(key, a), v.to_value(a));
 }
 
+/// Set `key` on `v` when `v` is a map (serde_json's `v["key"] = json!(val)`).
+pub fn set<T: ToValue<H> + ?Sized>(v: &mut Value, key: &str, val: &T, a: H) {
+    if let Some(m) = v.as_map_mut() {
+        put(m, key, val, a);
+    }
+}
+
 /// A place in a JSON value read loosely, as serde_json's `v["k"]` read it: a missing key, a key of a value that is no
 /// map, an index past a list are all nothing, and every read of nothing is `None` (or empty, or false).
 #[derive(Clone, Copy)]
@@ -142,7 +149,7 @@ impl<'v> J<'v> {
     }
 
     /// Each element of the list here, none when this is no list.
-    pub fn items(self) -> impl Iterator<Item = J<'v>> {
+    pub fn items(self) -> impl DoubleEndedIterator<Item = J<'v>> + ExactSizeIterator {
         self.list().iter().map(J::of)
     }
 

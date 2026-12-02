@@ -6,7 +6,7 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
-use anyhow::{Context, Result};
+use crate::err::{Context, Result};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;

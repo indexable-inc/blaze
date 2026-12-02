@@ -1,11 +1,11 @@
 //! Persisted cross-run `BPG1` PGO profile storage in the CAS store (Rule 86, Rule 30).
 //!
-//! Unifies JIT-on-call execution (`blaze run` and default `blaze build` executables) with
-//! standalone AOT release builds (`blaze build --release` / `--standalone`):
+//! Unifies primary slot-based JIT + persisted PGO execution (`blaze run`, `blaze test`, and
+//! `blaze build --jit`) with opt-in experimental standalone AOT export (`blaze build --aot-experimental`):
 //! - Every JIT run merges its executed function symbols into a content-addressed `BPG1` record
 //!   under `pgo_ptr_key(program_shape)` using exponential decay (`7/8`), keeping both the pointer
 //!   and record rooted under the program's CAS root.
-//! - `blaze build --release` / `--standalone` loads the persisted `BPG1` record under that same
+//! - `blaze build --aot-experimental` loads the persisted `BPG1` record under that same
 //!   checkout-path-free key and hands it to `export_lto::optimize_export_all_par_with_calls` (as
 //!   `ExportLtoOpts::pgo_bytes`).
 

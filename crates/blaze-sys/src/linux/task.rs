@@ -118,6 +118,35 @@ pub fn execve(path: Path<'_>, argv: super::Args<'_>, envp: super::Args<'_>) -> E
     super::execveat(CWD, path, argv, envp, AtFlags::NONE)
 }
 
+/// `execve(path, argv, envp)` taking raw NULL-terminated C string arrays (for callers that pass
+/// through the process's own `environ` without copying it into a slice of [`super::Arg`]). Made as
+/// `execveat(AT_FDCWD, path, argv, envp, 0)`. Returns only when refused, with why.
+///
+/// # Safety
+///
+/// `path` is a live NUL-terminated C string; `argv` and `envp` are live NULL-terminated arrays of
+/// pointers to live NUL-terminated C strings, all valid across the call.
+/// replaces libc::execv (with the caller's `environ`)
+/// replaces libc::execve
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn execve_raw(
+    path: *const core::ffi::c_char,
+    argv: *const *const core::ffi::c_char,
+    envp: *const *const core::ffi::c_char,
+) -> Errno {
+    // SAFETY: the caller's contract for `path`, `argv`, and `envp`; on success this process's
+    // memory is replaced by the new program.
+    let result = unsafe {
+        raw::syscall5(nr::EXECVEAT, arg(CWD), path as usize, argv as usize, envp as usize, 0)
+    };
+    match raw::check(result) {
+        Err(errno) => errno,
+        // `execveat` does not return on success: a non-error value cannot occur.
+        Ok(_) => Errno::Inval,
+    }
+}
+
 /// `chdir(path)`: the working directory made `path`. Async-signal-safe (one call, no memory):
 /// a spawned child's step between its fork and its exec. [`Errno::NoEnt`],
 /// [`Errno::NotDir`], [`Errno::Acces`].

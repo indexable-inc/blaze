@@ -384,24 +384,22 @@ fn step_detail(d: &str) -> String {
 
 /// The rows a shown value (mcp/src/shown.ts) is drawn as, by its kind: search results as links, words as words, an
 /// error as its sentence, anything else as one line of it that opens (by `key`) to its table.
-fn value_outs(key: &str, v: &wire::Value, al: wire::Al, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
+fn value_outs(key: &str, v: &blaze_own::Arc<Value, wire::Al>, al: wire::Al, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
     if empty_value(v) {
         return;
     }
-    // Opened only: the rows below and the grid read serde_json (see [`json_of`]).
-    let v = &json_of(v);
-    if v["kind"] == "search" {
+    if field(v, "kind") == "search" {
         out.extend(results(v).into_iter().map(|(query, items, more)| Row::Out(Out::Results { query, items: Rc::new(items), more })));
         return;
     }
-    match v["t"].as_str().unwrap_or("") {
+    match field(v, "t") {
         "text" => {
-            let s = v["v"].as_str().unwrap_or("").trim_end();
+            let s = field(v, "v").trim_end();
             // Lines of it are a file's or a program's: the code face; a sentence reads as words.
             out.push(Row::Out(if s.lines().count() > 1 { Out::Code(head_lines(s, OUTPUT_LINES)) } else { Out::Text(s.to_owned()) }));
         }
-        "scalar" => out.push(Row::Out(Out::Text(cell_text(&v["v"])))),
-        "error" => out.push(Row::Out(Out::Fail(plain(v["message"].as_str().unwrap_or(""), al)))),
+        "scalar" => out.push(Row::Out(Out::Text(cell_text(v.get("v").unwrap_or(&Value::Null))))),
+        "error" => out.push(Row::Out(Out::Fail(plain(field(v, "message"), al)))),
         "table" | "record" | "list" => {
             let open = fold.get(key).copied().unwrap_or(false);
             out.push(Row::Out(Out::Value { key: key.to_owned(), preview: preview(v), open }));
@@ -415,24 +413,28 @@ fn value_outs(key: &str, v: &wire::Value, al: wire::Al, fold: &HashMap<String, b
 
 /// One line of a table, record or list: a list's items, a record's fields, a table's size and first column.
 fn preview(v: &Value) -> String {
-    let rows: &[Value] = v["rows"].as_array().map_or(&[], Vec::as_slice);
-    let total = v["total"].as_u64().map_or(rows.len(), |t| t as usize);
+    let rows: &[Value] = v.get("rows").and_then(Value::as_list).unwrap_or(&[]);
+    let total = v.get("total").and_then(Value::as_u64).map_or(rows.len(), |t| t as usize);
     let one = |x: &Value| {
         let s = cell_text(x).split_whitespace().collect::<Vec<_>>().join(" ");
         if s.is_empty() { "\u{2014}".to_owned() } else { s }
     };
     let more = |shown: usize| if total > shown { format!(" +{} more", total - shown) } else { String::new() };
-    let s = match v["t"].as_str().unwrap_or("") {
+    let s = match field(v, "t") {
         "list" => {
-            let items: Vec<String> = rows.iter().take(6).map(|r| one(&r[0])).collect();
+            let items: Vec<String> = rows.iter().take(6).map(|r| one(r.at(0).unwrap_or(&Value::Null))).collect();
             format!("{}{}", items.join(", "), more(items.len()))
         }
         "record" => {
-            let fields: Vec<String> = rows.iter().take(4).map(|r| format!("{}: {}", cell_text(&r[0]), one(&r[1]))).collect();
+            let fields: Vec<String> = rows
+                .iter()
+                .take(4)
+                .map(|r| format!("{}: {}", cell_text(r.at(0).unwrap_or(&Value::Null)), one(r.at(1).unwrap_or(&Value::Null))))
+                .collect();
             format!("{}{}", fields.join(" \u{00B7} "), more(fields.len()))
         }
         _ => {
-            let firsts: Vec<String> = rows.iter().take(3).map(|r| one(&r[0])).collect();
+            let firsts: Vec<String> = rows.iter().take(3).map(|r| one(r.at(0).unwrap_or(&Value::Null))).collect();
             format!("{total} {}: {}", if total == 1 { "row" } else { "rows" }, firsts.join(", "))
         }
     };
@@ -445,11 +447,11 @@ fn preview(v: &Value) -> String {
 /// Search results (title, url, site, an optional query) grouped by their query in the order each first came: each
 /// group's first [`RESULTS`], and how many more it had.
 fn results(v: &Value) -> Vec<(String, Vec<view::table::Result>, usize)> {
-    let cols: Vec<&str> = v["cols"].as_array().into_iter().flatten().map(|c| c["name"].as_str().unwrap_or("")).collect();
+    let cols: Vec<&str> = v.get("cols").and_then(Value::as_list).into_iter().flatten().map(|c| field(c, "name")).collect();
     let at = |name: &str| cols.iter().position(|c| *c == name);
     let (title, url, site, query) = (at("title"), at("url"), at("site"), at("query"));
-    let rows: &[Value] = v["rows"].as_array().map_or(&[], Vec::as_slice);
-    let get = |r: &Value, c: Option<usize>| c.map(|c| cell_text(&r[c])).filter(|s| s != "null").unwrap_or_default();
+    let rows: &[Value] = v.get("rows").and_then(Value::as_list).unwrap_or(&[]);
+    let get = |r: &Value, c: Option<usize>| c.map(|c| cell_text(r.at(c).unwrap_or(&Value::Null))).filter(|s| s != "null").unwrap_or_default();
     let mut groups: Vec<(String, Vec<view::table::Result>, usize)> = Vec::new();
     for r in rows {
         let q = get(r, query);
@@ -473,7 +475,7 @@ fn results(v: &Value) -> Vec<(String, Vec<view::table::Result>, usize)> {
         };
         g.1.push(view::table::Result { title: get(r, title), url, host, snippet: String::new() });
     }
-    let total = v["total"].as_u64().map_or(rows.len(), |t| t as usize);
+    let total = v.get("total").and_then(Value::as_u64).map_or(rows.len(), |t| t as usize);
     if let Some(last) = groups.last_mut() {
         last.2 += total.saturating_sub(rows.len());
     }
@@ -653,14 +655,15 @@ mod tests {
     /// A failed step says what it could not do; a value of no known kind is one line; grouped results keep their query.
     #[test]
     fn steps_say_outcomes_and_values_in_a_line() {
+        let a = wire::test_al();
         assert_eq!(tried("Searching Google for \"x\"", "Searched Google for \"x\""), "Couldn't search Google for \"x\"");
         assert_eq!(tried("Frobbing", "Frobbed"), "Frobbed");
-        let list = serde_json::json!({"t": "list", "total": 1, "rows": [["WebSocket"]], "cols": [{"name": "value", "type": "string"}]});
+        let list = blaze_data::value!(in a; {"t": "list", "total": 1, "rows": [["WebSocket"]], "cols": [{"name": "value", "type": "string"}]});
         assert_eq!(preview(&list), "WebSocket");
-        let rec = serde_json::json!({"t": "record", "total": 2, "rows": [["web", "No browser is connected"], ["mail", ""]],
+        let rec = blaze_data::value!(in a; {"t": "record", "total": 2, "rows": [["web", "No browser is connected"], ["mail", ""]],
             "cols": [{"name": "key", "type": "string"}, {"name": "value", "type": "string"}]});
         assert_eq!(preview(&rec), "web: No browser is connected \u{00B7} mail: \u{2014}");
-        let hits = serde_json::json!({"t": "table", "kind": "search", "total": 3,
+        let hits = blaze_data::value!(in a; {"t": "table", "kind": "search", "total": 3,
             "cols": [{"name": "title"}, {"name": "url"}, {"name": "query"}],
             "rows": [["A", "https://a.com/x", "q1"], ["B", "https://b.com", "q1"], ["C", "https://c.com", "q2"]]});
         let g = results(&hits);

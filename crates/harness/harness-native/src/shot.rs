@@ -38,7 +38,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let mut genui = None;
     if let Some(g) = cfg.get(Var::Gallery) {
         if g == "genui" {
-            genui = Some((crate::gallery::load_genui(&app, 32.0)?, crate::gallery::genui_tree(&cfg)?));
+            genui = Some((crate::gallery::load_genui(&app, 32.0)?, crate::gallery::genui_tree(&cfg, app.shared())?));
             crate::gallery::genui_cells(&cfg, app.shared())?;
         } else {
             crate::gallery::load(&app, 32.0, g == "prims")?;
@@ -227,7 +227,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
             let (path, secs) = v.rsplit_once(',').ok_or_else(|| format!("HARNESS_NATIVE_GENUI_NEXT={v}: not <tree.json>,<secs>"))?;
             let secs: f32 = secs.trim().parse().map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT={v}: {secs}: {e}"))?;
             let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT {path}: {e}"))?;
-            Some((secs, serde_json::from_str::<serde_json::Value>(&text).map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT {path}: {e}"))?))
+            Some((secs, crate::proto::parse_json(&text, app.shared()).map_err(|e| format!("HARNESS_NATIVE_GENUI_NEXT {path}: {e}"))?))
         }
         None => None,
     };

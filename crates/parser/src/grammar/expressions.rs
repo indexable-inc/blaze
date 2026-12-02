@@ -70,16 +70,33 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
     attributes::outer_attrs(p);
 
     if p.at(T![let]) || (p.at(T![super]) && p.nth_at(1, T![let])) {
-        let_stmt(p, semicolon);
-        m.complete(p, LET_STMT);
+        p.with_depth_or(
+            m,
+            |p, m| {
+                let_stmt(p, semicolon);
+                m.complete(p, LET_STMT);
+            },
+            |p, m| {
+                m.abandon(p);
+                depth_limit_error(p);
+            },
+        );
         return;
     }
 
     // test block_items
     // fn a() { fn b() {} }
-    let m = match items::opt_item(p, m, false, false) {
-        Ok(()) => return,
-        Err(m) => m,
+    let m = match p.with_depth_or(
+        m,
+        |p, m| Some(items::opt_item(p, m, false, false)),
+        |p, m| {
+            m.abandon(p);
+            depth_limit_error(p);
+            None
+        },
+    ) {
+        Some(Ok(())) | None => return,
+        Some(Err(m)) => m,
     };
 
     if !p.at_ts(EXPR_FIRST) {
@@ -281,7 +298,17 @@ fn expr_bp<S: Sink>(
     r: Restrictions,
     bp: u8,
 ) -> Option<(CompletedMarker, BlockLike)> {
-    stdx::ensure_sufficient_stack(|| expr_bp_here(p, m, r, bp))
+    p.with_depth_or(
+        m,
+        |p, m| expr_bp_here(p, m, r, bp),
+        |p, m| {
+            if let Some(m) = m {
+                m.abandon(p);
+            }
+            depth_limit_error(p);
+            None
+        },
+    )
 }
 
 fn expr_bp_here<S: Sink>(

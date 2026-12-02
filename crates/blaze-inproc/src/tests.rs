@@ -1359,9 +1359,22 @@ mod linux {
         let copy = unsafe { std::slice::from_raw_parts(at as *const u8, page as usize) };
         let word = |offset: usize| u64::from_le_bytes(copy[offset..offset + 8].try_into().unwrap());
         assert_eq!(word(8), 0x1234);
+        // SAFETY: `RTLD_DEFAULT` searches loaded images for `"getpid"`, a live NUL-terminated C
+        // string; the returned pointer is `extern "C" fn() -> i32`, which returns this process's
+        // pid without touching user memory.
+        let getpid_addr = unsafe {
+            let ptr = blaze_sys::posix::thread::dlsym(
+                blaze_sys::posix::thread::RTLD_DEFAULT,
+                c"getpid".as_ptr(),
+            );
+            assert!(!ptr.is_null(), "getpid in global scope");
+            let getpid: unsafe extern "C" fn() -> i32 = core::mem::transmute(ptr);
+            assert_eq!(getpid() as u32, std::process::id(), "resolved getpid matches process id");
+            ptr as usize as u64
+        };
         assert_eq!(
             word(0x13),
-            libc::getpid as usize as u64 + 4,
+            getpid_addr + 4,
             "the global scope's getpid, unaligned"
         );
         assert_eq!(word(0x20), 0, "a weak miss");

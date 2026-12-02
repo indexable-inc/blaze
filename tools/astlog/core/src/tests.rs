@@ -1,6 +1,35 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{Severity, Value, analyze};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("astlog-core-test-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 const RUST_SAMPLE: &str = r"
 fn fallible() -> Result<u32, String> {
@@ -42,7 +71,7 @@ const UNWRAP_RULES: &str = r#"
   (replace call "{e}?"))
 "#;
 
-fn write_sample(dir: &tempfile::TempDir, name: &str, content: &str) -> TestResult {
+fn write_sample(dir: &TempDir, name: &str, content: &str) -> TestResult {
     std::fs::write(dir.path().join(name), content)?;
     Ok(())
 }
@@ -53,7 +82,7 @@ fn only_node_text(
     rules: &str,
     relation: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, name, source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     let rows = analysis.database.relations[relation].rows();
@@ -66,7 +95,7 @@ fn only_node_text(
 
 #[test]
 fn unwrap_join_finds_only_result_functions() -> TestResult {
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", RUST_SAMPLE)?;
     let analysis = analyze(UNWRAP_RULES, &[dir.path().to_path_buf()])?;
 
@@ -84,7 +113,7 @@ fn unwrap_join_finds_only_result_functions() -> TestResult {
 
 #[test]
 fn rewrite_splices_template() -> TestResult {
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", RUST_SAMPLE)?;
     let analysis = analyze(UNWRAP_RULES, &[dir.path().to_path_buf()])?;
 
@@ -110,7 +139,7 @@ fn insertions_at_one_offset_keep_rule_then_action_order_whatever_their_text() ->
              (rewrite first (item f) (insert-before f \"// {first}\\n\") (insert-before f \"// {second}\\n\"))
              (rewrite then (item f) (insert-before f \"// {third}\\n\"))"
         );
-        let dir = tempfile::tempdir()?;
+        let dir = TempDir::new()?;
         write_sample(&dir, "sample.rs", "fn x() {}\n")?;
         let analysis = analyze(&rules, &[dir.path().to_path_buf()])?;
         let [rewritten] = analysis.rewritten().try_into().map_err(|_| "one file rewritten")?;
@@ -150,7 +179,7 @@ fn main() {
   (env-bound w)
   (same-text v w))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
 
@@ -178,7 +207,7 @@ fn recursive_rules_reach_fixpoint() -> TestResult {
 (rule (reaches f b) (fun f) (brk b) (up f b))
 (rule (reaches-builtin f b) (fun f) (brk b) (ancestor f b))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
 
@@ -223,7 +252,7 @@ fn query_comments_are_not_predicates() -> TestResult {
     ; matches #break statements, reported as @b
     (break_expression) @b\"))
 ";
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", "fn main() { loop { break; } }\n")?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     assert_eq!(analysis.database.relations["brk"].rows().len(), 1);
@@ -248,7 +277,7 @@ fn text_match_filters_by_regex() -> TestResult {
   (match rust "(call_expression arguments: (arguments (identifier) @x))")
   (text-match x "^fetch_"))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     let fetchy = &analysis.database.relations["fetchy"];
@@ -263,7 +292,7 @@ fn text_match_rejects_invalid_regex() -> TestResult {
   (match rust "(identifier) @x")
   (text-match x "(unclosed"))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", "fn main() {}\n")?;
     let Err(error) = analyze(rules, &[dir.path().to_path_buf()]) else {
         return Err("invalid regex must be rejected".into());
@@ -465,7 +494,7 @@ fn lint_template_var_must_be_a_head_variable() {
 
 #[test]
 fn scan_emits_located_findings_with_spliced_message() -> TestResult {
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", RUST_SAMPLE)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
@@ -496,7 +525,7 @@ fn scan_requires_a_node_column() -> TestResult {
   (kind b k))
 (lint kinds error "saw kind {k}")
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", "fn main() { loop { break; } }\n")?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     let Err(error) = analysis.findings() else {
@@ -520,7 +549,7 @@ fn f() -> u32 {
     0
 }
 ";
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
@@ -545,7 +574,7 @@ fn f() -> u32 {
     0
 }
 ";
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
 
@@ -578,7 +607,7 @@ fn f() -> u32 {
     0
 }
 ";
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
@@ -601,7 +630,7 @@ fn f() -> u32 {
     0
 }
 ";
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(LINT_RULES, &[dir.path().to_path_buf()])?;
 
@@ -620,7 +649,7 @@ fn warning_severity_is_carried_through() -> TestResult {
 (rule (brk b) (match rust "(break_expression) @b"))
 (lint brk warning "loop break")
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", "fn main() { loop { break; } }\n")?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     let findings = analysis.findings()?;
@@ -632,7 +661,7 @@ fn warning_severity_is_carried_through() -> TestResult {
 
 #[test]
 fn file_path_scopes_a_rule_to_a_tree() -> TestResult {
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     std::fs::create_dir(dir.path().join("tests"))?;
     write_sample(&dir, "lib.rs", "fn a() {}\n")?;
     write_sample(&dir, "tests/it.rs", "fn b() {}\n")?;
@@ -663,7 +692,7 @@ fn no_descendant_is_strict() -> TestResult {
   (text x "x")
   (no-descendant x "identifier" "x"))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.rs", source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     let rows = analysis.database.relations["ident-without-self"].rows();
@@ -692,7 +721,7 @@ quoted = "100000"
 (rewrite regroup (needs-grouping n fixed)
   (replace n "{fixed}"))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.toml", source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
 
@@ -738,7 +767,7 @@ applied = [100000, true]
   (match toml "[(integer) (float) (array)] @n")
   (misgrouped-digits n fixed))
 "#;
-    let dir = tempfile::tempdir()?;
+    let dir = TempDir::new()?;
     write_sample(&dir, "sample.toml", source)?;
     let analysis = analyze(rules, &[dir.path().to_path_buf()])?;
     let rows = analysis.database.relations["misgrouped-number"].rows();
@@ -776,5 +805,19 @@ fn a_negated_match_filters_rows_it_holds_for() -> TestResult {
 "#;
     let text = only_node_text("sample.rs", "fn a() { b(); }\nfn b() {}\n", rules, "calls-nothing")?;
     assert_eq!(text, "fn b() {}");
+    Ok(())
+}
+
+#[test]
+fn temp_dir_creates_and_removes_on_drop() -> TestResult {
+    let path = {
+        let dir = TempDir::new()?;
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir());
+        write_sample(&dir, "probe.rs", "fn probe() {}\n")?;
+        assert!(path.join("probe.rs").is_file());
+        path
+    };
+    assert!(!path.exists(), "TempDir must clean up its directory on drop");
     Ok(())
 }

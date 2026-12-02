@@ -12,6 +12,16 @@ pub(super) fn use_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 // test use_tree
 // use outer::tree::{inner::tree};
 fn use_tree<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
+    match p.with_depth(|p| use_tree_here(p, top_level)) {
+        Some(res) => res,
+        None => {
+            depth_limit_error(p);
+            false
+        }
+    }
+}
+
+fn use_tree_here<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
     let m = p.start();
     match p.current() {
         // test use_tree_star

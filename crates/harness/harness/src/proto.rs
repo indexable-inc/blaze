@@ -1,13 +1,13 @@
 //! harness's edge to harness-proto's and harness-chat's allocator-generic types (W1's contract: every text in an
 //! allocator `A`, the open records as blaze-data's `Map`/`Value`, `ToValue`/`FromValue` for the wire): the one
 //! allocator the daemon and the client hold those values in, the names every module uses for them, and the conversions
-//! at the edge with the modules still on std (`std::string::String`, serde_json, anyhow).
+//! at the edge with the modules still on std (`std::string::String`).
 //!
 //! The allocator is the process heap's shared handle ([`H`]): `Send` and `Copy`, so a message may cross tokio's
 //! threads and be handed down by value. `main` takes it once (`blaze_own::Heap::process().shared()`) and passes it
-//! on; nothing here names it. The serde_json conversions ([`from_json`], [`to_json`], [`record`]) go when runs.rs,
-//! object.rs and db.rs build blaze-data values themselves.
+//! on; nothing here names it.
 
+use crate::err::{Result, bail, err};
 use blaze_data::{FromValue, ToValue};
 use blaze_own::SharedAlloc;
 
@@ -76,9 +76,9 @@ pub fn encode<T: ToValue<H> + ?Sized>(v: &T, a: H) -> Bytes {
 ///
 /// # Errors
 /// Bytes that are not deterministic CBOR of `T`'s shape.
-pub fn decode<T: FromValue<H>>(bytes: &[u8], a: H) -> anyhow::Result<T> {
+pub fn decode<T: FromValue<H>>(bytes: &[u8], a: H) -> Result<T> {
     harness_proto::cbor::decode(bytes, a)
-        .map_err(|e| anyhow::anyhow!("a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA))
+        .map_err(|e| err!("a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA))
 }
 
 /// A value as compact JSON text: what an error that names a message shows (the protocol types have no `Debug`).
@@ -90,76 +90,14 @@ pub fn describe<T: ToValue<H> + ?Sized>(v: &T, a: H) -> String {
     }
 }
 
-/// A serde_json value as a blaze-data one in `a`. A number that is neither an integer nor finite cannot be in JSON, so
-/// every serde_json number is an `Int` or a `Float`.
-#[must_use]
-pub fn from_json(v: &serde_json::Value, a: H) -> Value {
-    match v {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                Value::Int(blaze_data::Int::from_u64(u))
-            } else if let Some(i) = n.as_i64() {
-                Value::Int(blaze_data::Int::from_i64(i))
-            } else {
-                // serde_json's number is u64, i64 or f64: past the two above it is an f64.
-                Value::Float(n.as_f64().unwrap_or(f64::NAN))
-            }
-        }
-        serde_json::Value::String(s) => Value::Text(text(s, a)),
-        serde_json::Value::Array(items) => {
-            let mut out = List::with_capacity_in(items.len(), a);
-            for item in items {
-                out.push(from_json(item, a));
-            }
-            Value::List(out)
-        }
-        serde_json::Value::Object(m) => Value::Map(map_from_json(m, a)),
-    }
-}
-
-fn map_from_json(m: &serde_json::Map<String, serde_json::Value>, a: H) -> Map {
-    let mut out = Map::new_in(a);
-    for (k, v) in m {
-        out.insert(text(k, a), from_json(v, a));
-    }
-    out
-}
-
 /// A JSON object as a [`Map`]: a run's or an object's record (`Reply::Record`, `Request::SpawnObject`'s options).
 ///
 /// # Errors
-/// `v` is not an object, naming what it is.
-pub fn record(v: &serde_json::Value, a: H) -> anyhow::Result<Map> {
-    match v {
-        serde_json::Value::Object(m) => Ok(map_from_json(m, a)),
-        other => anyhow::bail!("a record must be a JSON object, not {other}"),
+/// `v` is not a map, naming what it is.
+pub fn record(v: Value, a: H) -> Result<Map> {
+    if v.as_map().is_some() {
+        Ok(v.into_map().expect("checked map"))
+    } else {
+        bail!("a record must be a JSON object, not {}", crate::json::line(&v, a))
     }
-}
-
-/// A blaze-data value as serde_json, for the modules still on it. Bytes become an array of numbers (JSON has no
-/// bytes); an integer past i64 and u64 cannot be in a harness message (the CBOR reader takes 64 bits).
-#[must_use]
-pub fn to_json(v: &Value) -> serde_json::Value {
-    match v {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Int(i) => match (i.as_u64(), i.as_i64()) {
-            (Some(u), _) => serde_json::Value::from(u),
-            (None, Some(n)) => serde_json::Value::from(n),
-            (None, None) => serde_json::Value::from(i.as_i128() as f64),
-        },
-        Value::Float(f) => serde_json::Value::from(*f),
-        Value::Text(s) => serde_json::Value::String(owned(s)),
-        Value::Bytes(b) => serde_json::Value::from(b.as_slice().to_vec()),
-        Value::List(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
-        Value::Map(m) => serde_json::Value::Object(map_to_json(m)),
-    }
-}
-
-/// A [`Map`] as a serde_json object.
-#[must_use]
-pub fn map_to_json(m: &Map) -> serde_json::Map<String, serde_json::Value> {
-    m.iter().map(|(k, v)| (k.to_owned(), to_json(v))).collect()
 }

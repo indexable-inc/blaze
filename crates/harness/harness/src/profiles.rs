@@ -1,6 +1,7 @@
 //! How each agent kind is launched: binary, locked-down default flags and environment.
 //! Defaults strip built-in tools, plugins, skills, other MCP servers and auto-update, so the
 //! only tool an agent has is the harness `ts` REPL. User args are appended after the defaults.
+use crate::err::{Result, bail, err};
 use crate::json::{self, J};
 use crate::paths;
 use crate::proto::{self, H, List, Map, Value};
@@ -56,7 +57,7 @@ struct Note {
 }
 
 impl Note {
-    fn of(ctx: &Ctx) -> anyhow::Result<Note> {
+    fn of(ctx: &Ctx) -> Result<Note> {
         let cwd = std::path::Path::new(ctx.cwd);
         let skills = crate::skills::Skills::discover(cwd, ctx.a)?;
         let instructions = crate::instructions::Instructions::discover(cwd)?.note();
@@ -97,7 +98,7 @@ fn env_value(env: &BTreeMap<String, String>, a: H) -> Value {
     Value::Map(m)
 }
 
-fn mcp_args() -> anyhow::Result<Vec<String>> {
+fn mcp_args() -> Result<Vec<String>> {
     Ok(vec!["run".into(), paths::root()?.join("src/mcp.ts").display().to_string()])
 }
 
@@ -118,7 +119,7 @@ fn common_env(ctx: &Ctx) -> BTreeMap<String, String> {
     env
 }
 
-pub fn launch(kind: &str, ctx: &Ctx) -> anyhow::Result<Launch> {
+pub fn launch(kind: &str, ctx: &Ctx) -> Result<Launch> {
     let mut l = match kind {
         "claude" => claude(ctx, &Note::of(ctx)?)?,
         "codex" => codex(ctx, &Note::of(ctx)?)?,
@@ -129,7 +130,7 @@ pub fn launch(kind: &str, ctx: &Ctx) -> anyhow::Result<Launch> {
             env: common_env(ctx),
             effort: None,
         },
-        other => anyhow::bail!("unknown agent kind {other:?} (expected one of {KINDS:?})"),
+        other => bail!("unknown agent kind {other:?} (expected one of {KINDS:?})"),
     };
     // A codex chat already took the user's args into its app-server config (codex()).
     if !(ctx.chat && kind == "codex") {
@@ -168,7 +169,7 @@ fn claude_effort(user_args: &[String], a: H) -> (String, bool) {
     (user.unwrap_or_else(|| CLAUDE_EFFORT.to_owned()), true)
 }
 
-fn claude(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
+fn claude(ctx: &Ctx, note: &Note) -> Result<Launch> {
     let mut out: Vec<String> = Vec::new();
     if ctx.chat {
         out.extend(crate::chat::claude::ARGS.iter().map(|a| (*a).to_owned()));
@@ -223,7 +224,7 @@ const CODEX_DISABLE: &[&str] = &[
     "sleep_tool", "tool_suggest", "view_image", "hooks", "goals", "shell_snapshot",
 ];
 
-fn codex(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
+fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // A private CODEX_HOME keeps the user's config.toml, AGENTS.md, MCP servers, skills and plugins out;
     // only auth is shared (symlinked).
     let home = paths::home().join("codex-home");
@@ -264,7 +265,7 @@ fn codex(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
         while let Some(a) = user.next() {
             match a.as_str() {
                 "-m" | "--model" => {
-                    let m = user.next().ok_or_else(|| anyhow::anyhow!("codex {a} needs a model name after it"))?;
+                    let m = user.next().ok_or_else(|| err!("codex {a} needs a model name after it"))?;
                     args.extend(["-c".to_owned(), format!("model={}", toml_str(m))]);
                 }
                 _ => args.push(a.clone()),
@@ -295,10 +296,10 @@ fn codex(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
 /// `functions.exec`/`wait`, `multi_agent_version` adds `collaboration.*`, plus apply_patch, clock and
 /// web search). Rewrite the cached catalog so every model runs tools directly and gets none of those,
 /// leaving only MCP tools. Returns None until Codex has fetched its catalog once.
-fn codex_catalog(home: &std::path::Path, a: H) -> anyhow::Result<Option<PathBuf>> {
+fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let path = home.join("models_cache.json");
     let Ok(raw) = std::fs::read_to_string(&path) else { return Ok(None) };
-    let mut doc = json::read(&raw, a).map_err(|e| anyhow::anyhow!("codex's model catalog {}: {e}", path.display()))?;
+    let mut doc = json::read(&raw, a).map_err(|e| err!("codex's model catalog {}: {e}", path.display()))?;
     let Some(models) = doc.get_mut("models").and_then(Value::as_list_mut) else { return Ok(None) };
     for m in models.iter_mut().filter_map(Value::as_map_mut) {
         m.insert(proto::text("tool_mode", a), "direct_model_only".to_value(a));
@@ -318,7 +319,7 @@ fn codex_catalog(home: &std::path::Path, a: H) -> anyhow::Result<Option<PathBuf>
 /// the server requires alongside `mcp`.
 const CURSOR_TOOLS: &str = "mcp_tool_call,get_mcp_tools_tool_call";
 
-fn cursor(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
+fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // cursor-agent reads mcp.json, plugins, skills and cli-config.json from `homedir()/.cursor`, so it
     // runs with a private HOME. Auth lives in the macOS login keychain, found via $HOME/Library/Keychains.
     let real_home = PathBuf::from(std::env::var("HOME")?);
@@ -373,7 +374,7 @@ fn cursor(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
         Value::Map(c)
     });
     let Some(m) = cfg.as_map_mut() else {
-        anyhow::bail!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())
+        bail!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())
     };
     m.insert(
         proto::text("permissions", a),
@@ -422,7 +423,7 @@ fn cursor(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
 /// Account-installed marketplace plugins (synced into the private home) bring their own MCP servers,
 /// named `plugin-<plugin>-<server>`. Cursor has no global switch, so list them in the per-project
 /// disabled file (`~/.cursor/projects/<slug of git root>/mcp-disabled.json`) for `cwd`.
-fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H) -> anyhow::Result<()> {
+fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H) -> Result<()> {
     let mut names = std::collections::BTreeSet::new();
     // The private cache fills on cursor's first start, so also read the user's real one.
     let caches = [dot.join("plugins/cache"), PathBuf::from(std::env::var("HOME")?).join(".cursor/plugins/cache")];

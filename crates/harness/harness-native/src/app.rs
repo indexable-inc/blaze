@@ -3264,14 +3264,16 @@ mod tests {
     }
 
     /// The tree as the daemon's `list` and `runs` tell it, at change `n` (the title and the newest run move each time).
-    fn tree(n: usize) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-        let sessions = (1..=3)
-            .map(|id| serde_json::json!({"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0}))
-            .collect();
-        let runs = (0..100)
-            .map(|r| serde_json::json!({"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []}))
-            .collect();
-        (sessions, runs)
+    fn tree(n: usize, a: crate::proto::H) -> (crate::proto::Value, crate::proto::Value) {
+        let mut sessions = crate::proto::List::with_capacity_in(3, a);
+        for id in 1..=3usize {
+            sessions.push(blaze_data::value!(in a; {"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0}));
+        }
+        let mut runs = crate::proto::List::with_capacity_in(100, a);
+        for r in 0..100usize {
+            runs.push(blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []}));
+        }
+        (crate::proto::Value::List(sessions), crate::proto::Value::List(runs))
     }
 
     /// The invariant: a device fold hides every descendant, including a selected agent, without changing runtime,
@@ -3310,14 +3312,16 @@ mod tests {
     /// List metadata covers all agents without attaching any transcript; a legacy daemon's absent field stays unknown.
     #[test]
     fn list_context_updates_every_agent_without_transcript_subscriptions() {
+        let a = blaze_own::testing::heap().shared();
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail = model::Mailbox::default();
-        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
-        let rows = |used: u64| vec![
-            serde_json::json!({"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}}),
-            serde_json::json!({"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}}),
-        ];
-        mail.send(model::Msg::List(rows(10000)));
+        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
+        let rows = |used: u64| blaze_data::value!(in a; [
+            {"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}},
+            {"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}},
+        ]);
+        let list_msg = |v: crate::proto::Value| bstd::test::expect_ok(model::Msg::rows(model::Answer::List, v));
+        mail.send(list_msg(rows(10000)));
         world.progress_time(1.0 / 60.0);
         let context = |sid: u64| {
             let mut found = None;
@@ -3329,33 +3333,33 @@ mod tests {
         assert_eq!(context(1), Some(model::AgentContext { used: 10000, window: 200000, updated_ms: 100 }));
         assert_eq!(context(2), Some(model::AgentContext { used: 30000, window: 160000, updated_ms: 200 }));
         assert!(chats.borrow().is_empty(), "summary metadata needs no full transcript events");
-        mail.send(model::Msg::List(rows(12000)));
+        mail.send(list_msg(rows(12000)));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.used), Some(12000));
         assert_eq!(context(2).map(|c| c.used), Some(30000));
         // The list fingerprint must cover every field reconciliation reads, including nested context and unrelated
         // metadata-only edits. Keep the rest identical so no other field can accidentally invalidate the cache for it.
         let mut changed = rows(12000);
-        changed[0]["context"]["updated_ms"] = serde_json::json!(101);
-        mail.send(model::Msg::List(changed.clone()));
+        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a).unwrap();
+        mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.updated_ms), Some(101));
-        changed[0]["context"]["window"] = serde_json::json!(240000);
-        mail.send(model::Msg::List(changed.clone()));
+        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a).unwrap();
+        mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.window), Some(240000));
         let mut first = None;
         world.new_query::<&model::Object>().each_entity(|e, o| { if o.id == 1 { first = Some(*e.id()); } });
         let first = world.entity_from_id(first.expect("the first agent remains listed"));
-        changed[0]["effort"] = serde_json::json!("high");
-        mail.send(model::Msg::List(changed.clone()));
+        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a).unwrap();
+        mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(first.try_cloned::<&model::AgentModel>().map(|m| m.effort.as_str().to_owned()).as_deref(), Some("high"));
-        changed[0]["label"] = serde_json::json!("Renamed chat");
-        mail.send(model::Msg::List(changed));
+        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a).unwrap();
+        mail.send(list_msg(changed));
         world.progress_time(1.0 / 60.0);
         assert_eq!(first.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).as_deref(), Some("Renamed chat"));
-        mail.send(model::Msg::List(vec![serde_json::json!({"id": 1, "kind": "claude", "mode": "chat", "status": "running"})]));
+        mail.send(list_msg(blaze_data::value!(in a; [{"id": 1, "kind": "claude", "mode": "chat", "status": "running"}])));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1), None, "old daemons omit usage, rather than reporting zero percent");
         assert!(chats.borrow().is_empty());
@@ -3368,15 +3372,16 @@ mod tests {
     /// as after a frame per change.
     #[test]
     fn stalled_inbox_holds_one_tree() {
+        let a = blaze_own::testing::heap().shared();
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail = model::Mailbox::default();
-        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
+        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail.send(model::Msg::Link(model::LinkState::Up));
         let changes = 20 * 600;
         for n in 0..changes {
-            let (sessions, runs) = tree(n);
-            mail.send(model::Msg::List(sessions));
-            mail.send(model::Msg::Runs(runs));
+            let (sessions, runs) = tree(n, a);
+            mail.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::List, sessions)));
+            mail.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::Runs, runs)));
             mail.send(model::Msg::Data { id: 1, bytes: b"x".to_vec() });
             assert!(mail.len() <= 3 + n + 1, "change {n}: {} messages wait", mail.len());
         }
@@ -3393,12 +3398,12 @@ mod tests {
         // The same changes, a frame after each: the world ends with as many entities.
         let world2 = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail2 = model::Mailbox::default();
-        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
+        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail2.send(model::Msg::Link(model::LinkState::Up));
         for n in 0..changes {
-            let (sessions, runs) = tree(n);
-            mail2.send(model::Msg::List(sessions));
-            mail2.send(model::Msg::Runs(runs));
+            let (sessions, runs) = tree(n, a);
+            mail2.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::List, sessions)));
+            mail2.send(bstd::test::expect_ok(model::Msg::rows(model::Answer::Runs, runs)));
             world2.progress_time(1.0 / 60.0);
         }
         assert_eq!(world2.world_ref().alive_count(), stalled, "a stalled inbox ends with the same world");

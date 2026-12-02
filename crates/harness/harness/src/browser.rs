@@ -5,11 +5,11 @@
 //!
 //! One start at a time: a request that comes while another starts the host waits behind it and shares its outcome (the
 //! host it started, or the error it got), instead of starting a second one.
+use crate::err::{Context, Error, Result, bail, err};
 use crate::paths;
 use crate::proto::{H, Reply, Str};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::sync::Mutex;
 use blaze_own::HostPath;
-use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
@@ -122,7 +122,7 @@ fn reply(pid: u32, a: H) -> Result<Reply> {
     let home = paths::home();
     let dir = harness_proto::browser::dir(host_path(&home), a);
     let mut sock = Str::from_utf8(dir).map_err(|e| {
-        anyhow!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display())
+        err!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display())
     })?;
     sock.push('/');
     sock.push_str(harness_proto::browser::SOCK);
@@ -144,7 +144,7 @@ fn find_app() -> Result<PathBuf> {
     let exe = std::env::current_exe()
         .and_then(|e| e.canonicalize())
         .context("harness browser (embedded Chromium): the daemon's own path, to find Harness Browser.app beside it")?;
-    let dir = exe.parent().ok_or_else(|| anyhow!("harness browser: the daemon's path {} has no directory", exe.display()))?;
+    let dir = exe.parent().ok_or_else(|| err!("harness browser: the daemon's path {} has no directory", exe.display()))?;
     let mut looked = vec![dir.join(APP)];
     if matches!(dir.file_name().and_then(|n| n.to_str()), Some("deps" | "examples"))
         && let Some(up) = dir.parent()
@@ -200,7 +200,7 @@ fn start_host(a: H) -> Result<Host> {
         .stderr(err_file)
         .spawn()
         .with_context(|| format!("harness browser: starting {}", exe.display()))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("harness browser: {} has no stdout pipe", exe.display()))?;
+    let stdout = child.stdout.take().ok_or_else(|| err!("harness browser: {} has no stdout pipe", exe.display()))?;
     let (tx, rx) = channel();
     let child_pid = child.id();
     std::thread::Builder::new().name("browser-stdout".into()).spawn(move || {
@@ -214,8 +214,8 @@ fn start_host(a: H) -> Result<Host> {
         }
         let _ = tx.send(Out::End);
     })?;
-    let why = |what: String| -> anyhow::Error {
-        anyhow!(
+    let why = |what: String| -> Error {
+        err!(
             "harness browser (embedded Chromium) {} {what}; its log is {}{}",
             exe.display(),
             log.display(),
