@@ -283,9 +283,15 @@ impl<'a> ProgressReporter<'a> {
                 }
                 let active_str = (!item_label.as_str().is_empty()).then_some(item_label.as_str());
                 let built = format_slot_label(prefix, phase, done, total, active_str);
-                handle.set_label(|dst| {
-                    *dst = built;
-                });
+                let done_u32 = u32::try_from(done).unwrap_or(u32::MAX);
+                let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
+                handle.set_label_and_progress(
+                    |dst| {
+                        *dst = built;
+                    },
+                    done_u32,
+                    total_u32,
+                );
             }
             WalkProgress::Screen { watch, verb, hint, bin } => {
                 let mut labels = [Label::EMPTY; MAX_GROUP_ITEMS];
