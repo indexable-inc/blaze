@@ -382,6 +382,49 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
         let mut steps = 0usize;
         schema_to_value_bounded(self, &mut steps, alloc)
     }
+
+    /// Construct a [`SchemaDesc`] directly from reflected comptime field descriptors
+    /// (e.g. yielded by `for const f in bstd::reflect::fields_of::<T>()`), eliminating manual
+    /// `state_schema!` boilerplate while producing the exact same deterministic [`SchemaHash`].
+    pub fn from_reflected_fields(
+        name: &str,
+        version: u32,
+        fields: &[ReflectedSchemaField<A>],
+        alloc: A,
+    ) -> Result<Self, StateError>
+    where
+        A: Clone,
+    {
+        let mut out_fields = OwnVec::try_with_capacity_in(fields.len(), alloc)?;
+        for rf in fields {
+            let field_name = OwnString::try_from_str_in(rf.name, alloc)?;
+            let id = rf.id.unwrap_or_else(|| FieldId::from_name(rf.name));
+            let renamed_from = match rf.renamed_from {
+                Some(old) => Some(OwnString::try_from_str_in(old, alloc)?),
+                None => None,
+            };
+            out_fields
+                .try_push(FieldDesc {
+                    id,
+                    name: field_name,
+                    ty: rf.ty.clone(),
+                    default: rf.default.as_ref().map(|v| v.copy_in(alloc)),
+                    renamed_from,
+                })
+                .map_err(|r| StateError::Alloc(r.why))?;
+        }
+        Self::new(OwnString::try_from_str_in(name, alloc)?, version, out_fields, alloc)
+    }
+}
+
+/// One reflected field input to [`SchemaDesc::from_reflected_fields`], bridging Blaze's
+/// `for const f in fields_of::<T>()` comptime reflection directly to [`SchemaDesc`].
+pub struct ReflectedSchemaField<A: Allocator> {
+    pub name: &'static str,
+    pub id: Option<FieldId>,
+    pub ty: TypeDesc<A>,
+    pub default: Option<Value<A>>,
+    pub renamed_from: Option<&'static str>,
 }
 
 /// Compute the canonical [`SchemaHash`] of a struct schema iteratively (zero recursion on deep

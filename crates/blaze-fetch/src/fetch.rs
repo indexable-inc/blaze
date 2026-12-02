@@ -438,6 +438,7 @@ pub struct Machine<'p, 'l, 'a> {
     puts: VecDeque<(u32, ContentId, Vec<u8, Alloc<'a>>), Alloc<'a>>,
     reserves: VecDeque<(u32, ContentId, u64), Alloc<'a>>,
     left: usize,
+    settled: u64,
     stale: u64,
     /// Bytes in flight: requests' `most`s and records not yet stored ([`Limits::bytes_most`]).
     in_flight: u64,
@@ -501,6 +502,7 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
             puts: VecDeque::new_in(alloc),
             reserves: VecDeque::new_in(alloc),
             left: 0,
+            settled: 0,
             stale: 0,
             in_flight: 0,
             in_flight_peak: 0,
@@ -1180,6 +1182,12 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         self.left == 0
     }
 
+    /// Number of units that have transitioned to a terminal [`Outcome`] so far (strictly
+    /// monotonic: used by drivers to verify per-unit forward progress under rule 18).
+    pub fn settled(&self) -> u64 {
+        self.settled
+    }
+
     pub fn outcome(&self, unit: u32) -> &Outcome {
         &self.outcomes[unit as usize]
     }
@@ -1399,5 +1407,6 @@ impl<'p, 'l, 'a> Machine<'p, 'l, 'a> {
         self.states[unit as usize].phase = Phase::Done;
         self.outcomes[unit as usize] = outcome;
         self.left -= 1;
+        self.settled += 1;
     }
 }

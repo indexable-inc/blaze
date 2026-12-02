@@ -524,3 +524,139 @@ fn control_skip_state_size_check_plant_bypasses_budget() {
     verify::verify_in(split.step.view(), alloc).expect("lowered step is valid LIR");
     verify::verify_in(split.on_cancel.view(), alloc).expect("lowered on_cancel is valid LIR");
 }
+
+#[test]
+fn durable_suspend_point_ids_are_deterministic_and_frame_verifies() {
+    use crate::coroutine::SuspendPointId;
+    use crate::coroutine_machine::{
+        DurableViolation, check_durable_frame, check_durable_frame_with_handles,
+        split_machine_stamped,
+    };
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func_a, shape_a) = build_two_suspend_body(alloc);
+    let (func_b, shape_b) = build_two_suspend_body(alloc);
+    let fn_id = blaze_ids::ContentId::of("test fn id", b"tenant::order_workflow");
+
+    let split_a = split_machine_stamped(
+        func_a.view(),
+        shape_a,
+        MachineBudget::UNBOUNDED,
+        fn_id,
+        MachinePlant::None,
+        alloc,
+    )
+    .expect("first split");
+    let split_b = split_machine_stamped(
+        func_b.view(),
+        shape_b,
+        MachineBudget::UNBOUNDED,
+        fn_id,
+        MachinePlant::None,
+        alloc,
+    )
+    .expect("second split");
+
+    // SuspendPointIds are deterministic across distinct allocations/builds and unique per ordinal.
+    assert_eq!(split_a.layout.suspend_point_ids.len(), 2);
+    assert_eq!(split_a.layout.suspend_point_ids, split_b.layout.suspend_point_ids);
+    assert_ne!(split_a.layout.suspend_point_ids[0], split_a.layout.suspend_point_ids[1]);
+
+    // Changing function identity changes the stamped SuspendPointIds.
+    let other_id = blaze_ids::ContentId::of("test fn id", b"tenant::other_workflow");
+    let split_other = split_machine_stamped(
+        func_a.view(),
+        shape_a,
+        MachineBudget::UNBOUNDED,
+        other_id,
+        MachinePlant::None,
+        alloc,
+    )
+    .expect("other split");
+    assert_ne!(split_a.layout.suspend_point_ids, split_other.layout.suspend_point_ids);
+
+    // Durable frame verifier accepts the pure-value two-suspend machine.
+    let proof = check_durable_frame(&split_a.layout).expect("pure-value frame is durable");
+    assert_eq!(proof.state_bytes(), split_a.layout.size);
+    assert_eq!(proof.points(), 2);
+    assert_eq!(proof.layout_digest(), split_a.layout.layout_digest());
+
+    // Rejects ephemeral Handle<'io, K> crossing suspend.
+    let err = check_durable_frame_with_handles(&split_a.layout, 1)
+        .expect_err("ephemeral handles must be rejected");
+    assert_eq!(err, DurableViolation::EphemeralHandleAcrossSuspend { count: 1 });
+
+    // Rejects missing SuspendPointId stamp.
+    let mut missing_stamp = split_a.layout.clone();
+    missing_stamp.suspend_point_ids.pop();
+    assert_eq!(
+        check_durable_frame(&missing_stamp),
+        Err(DurableViolation::MissingSuspendPointId { point: 1 })
+    );
+
+    // Rejects duplicate SuspendPointId stamp.
+    let mut dup_stamp = split_a.layout.clone();
+    dup_stamp.suspend_point_ids[1] = SuspendPointId(dup_stamp.suspend_point_ids[0].0);
+    assert_eq!(
+        check_durable_frame(&dup_stamp),
+        Err(DurableViolation::DuplicateSuspendPointId {
+            point: 1,
+            id: dup_stamp.suspend_point_ids[0],
+        })
+    );
+}
+
+#[test]
+fn check_durable_frame_rejects_pinned_slot_and_raw_pointer_across_suspend() {
+    use crate::coroutine_machine::{DurableViolation, check_durable_frame};
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Pinned slot (via AllowEscapedSlotAddr plant) is caught by check_durable_frame.
+    let (escaping_fn, escaping_shape, slot) = build_escaping_slot_body(alloc);
+    let planted = split_machine_with_plant(
+        escaping_fn.view(),
+        escaping_shape,
+        MachinePlant::AllowEscapedSlotAddr,
+        alloc,
+    )
+    .expect("plant bypasses zero-pin");
+    match check_durable_frame(&planted.layout) {
+        Err(DurableViolation::PinnedSlotInState { slot: found, .. }) => assert_eq!(found, slot),
+        other => panic!("expected PinnedSlotInState({slot}), got {other:?}"),
+    }
+
+    // 2. Raw pointer (`Ty::PTR`) loaded from state and kept live across `Op::Suspend` is caught.
+    let mut b = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
+    set_machine_sig(&mut b);
+    let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let (state, _cx) = (b.param(Ty::PTR), b.param(Ty::I64));
+    let raw_ptr = b.load(Ty::PTR, Flags::NONE, state, 0, MemAttrs::default());
+    let pending = b.iconst(Ty::I64, u128::from(PENDING));
+    b.suspend(0, resume, cancel, &[pending, pending]);
+
+    b.begin(resume);
+    let val = b.load(Ty::I64, Flags::NONE, raw_ptr, 0, MemAttrs::default());
+    let ready = b.iconst(Ty::I64, u128::from(READY));
+    b.ret(&[ready, val]);
+
+    b.begin(cancel);
+    b.cancelled();
+    b.begin(unresumed);
+    b.cancelled();
+
+    let ptr_fn = b.finish_checked().expect("valid raw-ptr coroutine LIR");
+    let ptr_shape = MachineShape {
+        state_param: STATE,
+        prefix_size: PREFIX,
+        prefix_align: 3,
+        unresumed: Block(3),
+        grace_max_steps: 1,
+    };
+    let ptr_split = split_machine(ptr_fn.view(), ptr_shape, alloc).expect("splits with spilled ptr");
+    match check_durable_frame(&ptr_split.layout) {
+        Err(DurableViolation::RawPointerAcrossSuspend { ty, .. }) => assert_eq!(ty, Ty::PTR),
+        other => panic!("expected RawPointerAcrossSuspend(ptr), got {other:?}"),
+    }
+}

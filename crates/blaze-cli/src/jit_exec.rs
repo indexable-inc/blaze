@@ -94,6 +94,7 @@ pub(crate) fn command(
         err,
         select: run_package::Select::NONE,
         open: blaze_run::viewer::OpenExplore::No,
+        live: false,
         grants: &[],
         grants_specs: &[],
         raw_grants: &[],

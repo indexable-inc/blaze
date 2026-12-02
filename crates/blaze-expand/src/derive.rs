@@ -56,6 +56,12 @@ pub(crate) fn expand(
     if union && unions_refused {
         return refuse(out, UNIONS);
     }
+    if which == BuiltinDerive::Copy && adt.immovable {
+        return refuse(
+            out,
+            "`Copy` cannot be derived for an `#[blaze::immovable]` type; copying duplicates bits to a new address",
+        );
+    }
     let mut w = W { out, input, adt: &adt, facts };
     match which {
         BuiltinDerive::Copy => w.marker("$crate::marker::Copy", false),
@@ -816,5 +822,65 @@ impl<'a> W<'_, '_, 'a> {
         } else {
             "$crate::cmp::Ordering::Equal"
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_id::{ContentId, CrateItemKey};
+
+    use crate::{
+        Call, CallSite, Ctx, DefAt, DefSite, DeriveFacts, Diagnostic, Edition, Export, LocalInner,
+        MacroDefinition,
+        def::BuiltinDerive,
+        expand::Out,
+        expansion::Expansion,
+        tokens::lex,
+    };
+
+    fn expand_copy(src: &str) -> Expansion<'static> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let input = lex(src, Edition::E2021, alloc).expect("lex");
+        let def = MacroDefinition::builtin_derive(
+            BuiltinDerive::Copy,
+            DefAt {
+                site: DefSite {
+                    krate: CrateItemKey(ContentId([1; 32])),
+                    module: None,
+                },
+                edition: Edition::E2021,
+                export: Export::Local,
+                local_inner: LocalInner::No,
+                transparency: None,
+            },
+            alloc,
+        );
+        let call = Call::derive(
+            &input,
+            DeriveFacts::PLAIN,
+            CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) },
+        );
+        let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
+        super::expand(BuiltinDerive::Copy, &mut out).expect("expand");
+        out.exp
+    }
+
+    #[test]
+    fn derive_copy_rejects_immovable_struct() {
+        let bad = expand_copy("#[blaze::immovable] struct Doc { val: u32 }");
+        assert!(
+            bad.diagnostics.iter().any(|d| matches!(d, Diagnostic::Derive { .. })),
+            "expected derive diagnostic rejecting `#[derive(Copy)]` on `#[blaze::immovable]`, got {:?}",
+            bad.diagnostics
+        );
+        assert!(bad.tokens.tokens().is_empty(), "rejected derive must emit no impl tokens");
+
+        let ok = expand_copy("struct Plain { val: u32 }");
+        assert!(
+            ok.diagnostics.is_empty(),
+            "plain struct `#[derive(Copy)]` must succeed, got {:?}",
+            ok.diagnostics
+        );
+        assert!(!ok.tokens.tokens().is_empty(), "plain struct `#[derive(Copy)]` must emit impl");
     }
 }

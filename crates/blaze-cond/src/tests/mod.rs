@@ -507,12 +507,12 @@ fn eval_ops(ops: &[Op<'_>], n: usize, j: usize) -> bool {
 #[test]
 fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
     check(Config::cases(400), |tape| -> Result<(), Broken<CondBroken>> {
+        let mut text = String::new();
         let frame = case_frame()?;
         let arena = frame.arena();
         let n = 1 + tape.index(7, "variables");
         let space = switches(arena, n);
         let mut bdd = Bdd::new_in(arena, n, Limits::SHIPPED).map_err(harness)?;
-        let mut text = String::new();
         draw_predicate(tape, n, &mut text, 4);
         let expr = cfg::parse(arena, &text).map_err(|e| {
             Broken::Oracle(CondBroken::CfgUnparsed { text: text.clone(), error: format!("{e}") })

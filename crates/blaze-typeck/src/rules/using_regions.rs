@@ -23,7 +23,7 @@ use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId, StmtId};
 use crate::machine::Machine;
 use crate::rules::region_escape::RegionEnv;
 use crate::ty::{Goal, Ty, TyList, TyView, TypeCtx};
-use crate::world::World;
+use crate::world::{Def, World};
 
 /// Maximum iterative work-stack steps in one body pass (Rule 18).
 const MAX_STEPS: usize = 1 << 16;
@@ -53,6 +53,10 @@ enum Action {
     ExitExpr(ExprId),
     EnterStmt(StmtId),
     ExitStmt(StmtId),
+    BindPat {
+        pat: PatId,
+        from_expr: ExprId,
+    },
     ExitBlock {
         expr: ExprId,
         ctx_mark: usize,
@@ -270,6 +274,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut pat_decl_region: Vec<Option<LexicalRegionId>, Alloc<'a>> =
             Vec::with_capacity_in(n_pats, alloc);
         pat_decl_region.resize(n_pats, None);
+        // Lexical closure/async-block nesting depth where each pattern binding was declared
+        // (`0` = function root body, `1+` = inside nested closure/async block).
+        let mut pat_closure_depth: Vec<u16, Alloc<'a>> = Vec::with_capacity_in(n_pats, alloc);
+        pat_closure_depth.resize(n_pats, 0);
+        // Per enclosing closure/async block frame (index `k` = closure depth `k + 1`):
+        // outer-declared region types and owner pats captured by that closure/async block.
+        let mut closure_captures: Vec<Vec<(RegionTyId, Option<PatId>), Alloc<'a>>, Alloc<'a>> =
+            Vec::new_in(alloc);
 
         let mut expr_region_ty: Vec<RegionTyId, Alloc<'a>> = Vec::with_capacity_in(n_exprs, alloc);
         expr_region_ty.resize(n_exprs, scalar_rty);
@@ -364,9 +376,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let reg_mark = active_regions.len();
                             let local_regions_start = local_region_stack.len();
                             return_region_base.push(local_regions_start);
+                            closure_captures.push(Vec::new_in(alloc));
+                            let cur_closure_depth =
+                                u16::try_from(closure_captures.len()).unwrap_or(u16::MAX);
                             let cur_local_reg = local_region_stack.last().copied();
                             for &p in self.body.pat_list(params)? {
-                                record_pat_decl_region(&self.body, p, cur_local_reg, &mut pat_decl_region);
+                                record_pat_decl_info(
+                                    &self.body,
+                                    p,
+                                    cur_local_reg,
+                                    cur_closure_depth,
+                                    &mut pat_decl_region,
+                                    &mut pat_closure_depth,
+                                );
                             }
                             work.push(Action::ExitBlock {
                                 expr: e,
@@ -382,6 +404,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let reg_mark = active_regions.len();
                             let local_regions_start = local_region_stack.len();
                             return_region_base.push(local_regions_start);
+                            closure_captures.push(Vec::new_in(alloc));
                             work.push(Action::ExitBlock {
                                 expr: e,
                                 ctx_mark,
@@ -416,7 +439,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Action::ExitStmt(s) => {
                     let Stmt::Let { pat, init, .. } = self.body.stmt(s)? else { continue };
                     let cur_local_reg = local_region_stack.last().copied();
-                    record_pat_decl_region(&self.body, pat, cur_local_reg, &mut pat_decl_region);
+                    let cur_closure_depth =
+                        u16::try_from(closure_captures.len()).unwrap_or(u16::MAX);
+                    record_pat_decl_info(
+                        &self.body,
+                        pat,
+                        cur_local_reg,
+                        cur_closure_depth,
+                        &mut pat_decl_region,
+                        &mut pat_closure_depth,
+                    );
 
                     let (init_rty, init_owner) = match init {
                         Some(ini) => (expr_region_ty[ini.ix()], expr_owner_region[ini.ix()]),
@@ -522,18 +554,47 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 );
                             }
                         }
-                        pat_region_ty[pat.ix()] = combined_rty;
-                        pat_owner_region[pat.ix()] = first_owner;
-                        if let Some(owner_pat) = first_owner {
-                            self.local_region_owners.push((pat, owner_pat));
-                        }
+                        self.propagate_pat_region(
+                            pat,
+                            combined_rty,
+                            first_owner,
+                            scalar_rty,
+                            &mut pat_region_ty,
+                            &mut pat_owner_region,
+                        );
                     } else {
-                        pat_region_ty[pat.ix()] = init_rty;
-                        pat_owner_region[pat.ix()] = init_owner;
-                        if let Some(owner_pat) = init_owner {
-                            self.local_region_owners.push((pat, owner_pat));
-                        }
+                        self.propagate_pat_region(
+                            pat,
+                            init_rty,
+                            init_owner,
+                            scalar_rty,
+                            &mut pat_region_ty,
+                            &mut pat_owner_region,
+                        );
                     }
+                }
+                Action::BindPat { pat, from_expr } => {
+                    let cur_local_reg = local_region_stack.last().copied();
+                    let cur_closure_depth =
+                        u16::try_from(closure_captures.len()).unwrap_or(u16::MAX);
+                    record_pat_decl_info(
+                        &self.body,
+                        pat,
+                        cur_local_reg,
+                        cur_closure_depth,
+                        &mut pat_decl_region,
+                        &mut pat_closure_depth,
+                    );
+                    let src_rty = expr_region_ty[from_expr.ix()];
+                    let src_owner = expr_owner_region[from_expr.ix()];
+                    self.propagate_pat_region(
+                        pat,
+                        src_rty,
+                        src_owner,
+                        scalar_rty,
+                        &mut pat_region_ty,
+                        &mut pat_owner_region,
+                    );
                 }
                 Action::ExitBlock { expr, ctx_mark, reg_mark, local_regions_start } => {
                     let (tail_rty, tail_owner, tail_expr, is_closure_like) = match self.body.expr(expr)? {
@@ -572,8 +633,29 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let _ = ctx_frames.pop();
                     if is_closure_like {
                         let _ = return_region_base.pop();
-                        expr_region_ty[expr.ix()] = scalar_rty;
-                        expr_owner_region[expr.ix()] = None;
+                        // A closure/async block's environment carries the region provenance of
+                        // every outer binding (and outer local `region`) it captures, so returning
+                        // or storing the closure past a captured region's scope is rejected as
+                        // `RegionEscape`.
+                        if let Some(caps) = closure_captures.pop()
+                            && !caps.is_empty()
+                        {
+                            let mut kids: Vec<RegionTyId, Alloc<'a>> =
+                                Vec::with_capacity_in(caps.len(), alloc);
+                            let mut first_owner: Option<PatId> = None;
+                            for &(crty, cown) in caps.iter() {
+                                kids.push(crty);
+                                if first_owner.is_none() {
+                                    first_owner = cown;
+                                }
+                            }
+                            expr_region_ty[expr.ix()] =
+                                region_env.analysis.struct_ty(None, kids.as_slice());
+                            expr_owner_region[expr.ix()] = first_owner;
+                        } else {
+                            expr_region_ty[expr.ix()] = scalar_rty;
+                            expr_owner_region[expr.ix()] = None;
+                        }
                     } else {
                         expr_region_ty[expr.ix()] = tail_rty;
                         expr_owner_region[expr.ix()] = tail_owner;
@@ -582,11 +664,59 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Action::ExitExpr(e) => {
                     let expr = self.body.expr(e)?;
                     let (mut rty, mut owner) = match expr {
-                        Expr::Local(p) => (pat_region_ty[p.ix()], pat_owner_region[p.ix()]),
-                        Expr::Paren(inner)
-                        | Expr::Ref { operand: inner, .. }
-                        | Expr::RawRef { operand: inner, .. } => {
+                        Expr::Local(p) => {
+                            let loc_rty = pat_region_ty[p.ix()];
+                            let loc_owner = pat_owner_region[p.ix()];
+                            // If `p` is itself an active local `region` binding, capturing `p`
+                            // inside a closure ties the closure to `p`'s region lifetime.
+                            let cap_rty_owner = if loc_rty != scalar_rty {
+                                Some((loc_rty, loc_owner))
+                            } else if let Some(ar) = active_regions
+                                .iter()
+                                .rev()
+                                .find(|r| r.pat == p && !r.is_caller)
+                                .copied()
+                            {
+                                Some((
+                                    region_env.analysis.region_ref(ar.id, scalar_rty, None),
+                                    Some(ar.pat),
+                                ))
+                            } else {
+                                None
+                            };
+                            if !closure_captures.is_empty()
+                                && let Some((crty, cown)) = cap_rty_owner
+                            {
+                                let p_depth = pat_closure_depth[p.ix()] as usize;
+                                for (k, frame) in closure_captures.iter_mut().enumerate() {
+                                    if k + 1 > p_depth {
+                                        frame.push((crty, cown));
+                                    }
+                                }
+                            }
+                            (loc_rty, loc_owner)
+                        }
+                        Expr::Paren(inner) => {
                             (expr_region_ty[inner.ix()], expr_owner_region[inner.ix()])
+                        }
+                        Expr::Ref { operand: inner, .. } | Expr::RawRef { operand: inner, .. } => {
+                            let irty = expr_region_ty[inner.ix()];
+                            let iown = expr_owner_region[inner.ix()];
+                            if irty == scalar_rty
+                                && let Some(p) = self.peel_local_expr(inner)?
+                                && let Some(ar) = active_regions
+                                    .iter()
+                                    .rev()
+                                    .find(|r| r.pat == p && !r.is_caller)
+                                    .copied()
+                            {
+                                (
+                                    region_env.analysis.region_ref(ar.id, scalar_rty, None),
+                                    Some(ar.pat),
+                                )
+                            } else {
+                                (irty, iown)
+                            }
                         }
                         Expr::Cast { operand: inner, .. }
                         | Expr::Unary { operand: inner, .. }
@@ -663,7 +793,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                             (region_env.analysis.enum_ty(None, kids.as_slice()), first_owner)
                         }
-                        Expr::Call { args, .. } => {
+                        Expr::Call { callee, args } => {
                             let arg_list = self.body.expr_list(args)?;
                             let target = self.call_target_from_call(
                                 arg_list,
@@ -679,6 +809,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 &ctx_bindings,
                                 &active_regions,
                                 &local_region_stack,
+                                &pat_closure_depth,
+                                &mut closure_captures,
+                                &mut region_env,
+                                scalar_rty,
                                 alloc,
                             )?;
                             if target.recv_is_mut && arg_list.len() > 1 {
@@ -691,13 +825,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     &region_env,
                                 )?;
                             }
-                            self.propagate_call_return_region(
-                                e,
-                                args,
-                                &active_regions,
-                                &mut region_env,
-                                scalar_rty,
-                            )?
+                            let is_ctor = self
+                                .defs
+                                .iter()
+                                .rev()
+                                .find(|&&(at, _)| at == At::Expr(callee))
+                                .is_some_and(|&(_, d)| matches!(d, Def::Ctor { .. }));
+                            if is_ctor {
+                                let mut kids: Vec<RegionTyId, Alloc<'a>> =
+                                    Vec::with_capacity_in(arg_list.len(), alloc);
+                                let mut first_owner = None;
+                                for &a in arg_list {
+                                    kids.push(expr_region_ty[a.ix()]);
+                                    if first_owner.is_none() {
+                                        first_owner = expr_owner_region[a.ix()];
+                                    }
+                                }
+                                (region_env.analysis.struct_ty(None, kids.as_slice()), first_owner)
+                            } else {
+                                self.propagate_call_return_region(
+                                    e,
+                                    args,
+                                    &active_regions,
+                                    &mut region_env,
+                                    scalar_rty,
+                                )?
+                            }
                         }
                         Expr::MethodCall { receiver, args, .. } => {
                             let target = self.call_target_from_receiver(
@@ -714,6 +867,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 &ctx_bindings,
                                 &active_regions,
                                 &local_region_stack,
+                                &pat_closure_depth,
+                                &mut closure_captures,
+                                &mut region_env,
+                                scalar_rty,
                                 alloc,
                             )?;
                             if target.recv_is_mut {
@@ -839,9 +996,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | Expr::Await(x)
             | Expr::Do(x)
             | Expr::Defer(x)
-            | Expr::Become { value: x }
-            | Expr::Let { init: x, .. } => {
+            | Expr::Become { value: x } => {
                 work.push(Action::EnterExpr(x));
+            }
+            Expr::Let { pat, init } => {
+                work.push(Action::BindPat { pat, from_expr: init });
+                work.push(Action::EnterExpr(init));
             }
             Expr::Return { value: Some(x) } | Expr::Break { value: Some(x), .. } => {
                 work.push(Action::EnterExpr(x));
@@ -870,6 +1030,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some(g) = arm.guard {
                         work.push(Action::EnterExpr(g));
                     }
+                    work.push(Action::BindPat { pat: arm.pat, from_expr: scrutinee });
                 }
                 work.push(Action::EnterExpr(scrutinee));
             }
@@ -1150,6 +1311,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         ctx_bindings: &[ActiveCap],
         active_regions: &[ActiveRegion],
         local_region_stack: &[LexicalRegionId],
+        pat_closure_depth: &[u16],
+        closure_captures: &mut [Vec<(RegionTyId, Option<PatId>), Alloc<'a>>],
+        region_env: &mut RegionEnv<'a>,
+        scalar_rty: RegionTyId,
         alloc: Alloc<'a>,
     ) -> Result<(), Stop> {
         let Some(&(_, callee, using_tys)) =
@@ -1313,6 +1478,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             resolved_here.push((cap.pat, req_is_mut));
+            if !closure_captures.is_empty()
+                && let Some(ar) = active_regions
+                    .iter()
+                    .rev()
+                    .find(|r| r.pat == cap.pat && !r.is_caller)
+                    .copied()
+            {
+                let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
+                let cap_rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);
+                for (k, frame) in closure_captures.iter_mut().enumerate() {
+                    if k + 1 > p_depth {
+                        frame.push((cap_rty, Some(ar.pat)));
+                    }
+                }
+            }
             if let Some((provide_trait, provide_args)) = provide_sel {
                 self.projected.push((call, provide_trait, None, provide_args));
             }
@@ -1423,13 +1603,96 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         Ok(None)
     }
+    /// Propagates `(rty, owner)` into every non-primitive `Pat::Bind` reachable inside `root`
+    /// (covering destructuring `let (a, b) = ...`, `match ... { Some(x) => ... }`, `if let`).
+    fn propagate_pat_region(
+        &mut self,
+        root: PatId,
+        rty: RegionTyId,
+        owner: Option<PatId>,
+        scalar_rty: RegionTyId,
+        pat_region_ty: &mut [RegionTyId],
+        pat_owner_region: &mut [Option<PatId>],
+    ) {
+        let mut stack = [PatId(0); 32];
+        let mut sp = 1usize;
+        stack[0] = root;
+        let mut steps = 0usize;
+        while sp > 0 && steps < 128 {
+            sp -= 1;
+            steps += 1;
+            let p = stack[sp];
+            let Ok(pat) = self.body.pat(p) else { continue };
+            match pat {
+                Pat::Bind { sub, .. } => {
+                    let is_prim = p != root
+                        && self
+                            .local_ty
+                            .get(p.ix())
+                            .copied()
+                            .is_some_and(|t| self.is_region_free_primitive(t));
+                    if !is_prim {
+                        if let Some(slot) = pat_region_ty.get_mut(p.ix()) {
+                            *slot = rty;
+                        }
+                        if let Some(slot) = pat_owner_region.get_mut(p.ix()) {
+                            *slot = owner;
+                        }
+                        if let Some(owner_pat) = owner {
+                            self.local_region_owners.push((p, owner_pat));
+                        }
+                    } else if let Some(slot) = pat_region_ty.get_mut(p.ix()) {
+                        *slot = scalar_rty;
+                    }
+                    if let Some(s) = sub
+                        && sp < stack.len()
+                    {
+                        stack[sp] = s;
+                        sp += 1;
+                    }
+                }
+                Pat::Ref { inner: s, .. } => {
+                    if sp < stack.len() {
+                        stack[sp] = s;
+                        sp += 1;
+                    }
+                }
+                Pat::Tuple { elems, .. }
+                | Pat::TupleStruct { elems, .. }
+                | Pat::Slice { elems, .. }
+                | Pat::Or { alts: elems } => {
+                    if let Ok(list) = self.body.pat_list(elems) {
+                        for &sub in list {
+                            if sp < stack.len() {
+                                stack[sp] = sub;
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    if let Ok(list) = self.body.field_pat_list(fields) {
+                        for fp in list {
+                            if sp < stack.len() {
+                                stack[sp] = fp.pat;
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
-fn record_pat_decl_region(
+fn record_pat_decl_info(
     body: &crate::body::BodyView<'_>,
     root: PatId,
     reg: Option<LexicalRegionId>,
-    out: &mut [Option<LexicalRegionId>],
+    closure_depth: u16,
+    out_reg: &mut [Option<LexicalRegionId>],
+    out_depth: &mut [u16],
 ) {
     let mut stack = [PatId(0); 32];
     let mut sp = 1usize;
@@ -1439,8 +1702,11 @@ fn record_pat_decl_region(
         sp -= 1;
         steps += 1;
         let p = stack[sp];
-        if let Some(slot) = out.get_mut(p.ix()) {
+        if let Some(slot) = out_reg.get_mut(p.ix()) {
             *slot = reg;
+        }
+        if let Some(slot) = out_depth.get_mut(p.ix()) {
+            *slot = closure_depth;
         }
         let Ok(pat) = body.pat(p) else { continue };
         match pat {
@@ -1450,11 +1716,24 @@ fn record_pat_decl_region(
                     sp += 1;
                 }
             }
-            Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
+            Pat::Tuple { elems, .. }
+            | Pat::TupleStruct { elems, .. }
+            | Pat::Slice { elems, .. }
+            | Pat::Or { alts: elems } => {
                 if let Ok(list) = body.pat_list(elems) {
                     for &sub in list {
                         if sp < stack.len() {
                             stack[sp] = sub;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                if let Ok(list) = body.field_pat_list(fields) {
+                    for fp in list {
+                        if sp < stack.len() {
+                            stack[sp] = fp.pat;
                             sp += 1;
                         }
                     }

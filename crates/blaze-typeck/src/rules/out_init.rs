@@ -87,6 +87,16 @@ pub enum OutFlowOp {
     Escape { expr: ExprId, param: OutParamId },
     /// Two-way conditional branch whose live paths merge linearly via [`join_states`].
     Branch { expr: ExprId, then_block: OutBlockId, else_block: OutBlockId },
+    /// Structured loop (`loop { ... }`): checks back-edge consistency with entry state and joins
+    /// all reachable `Break` paths targeting this loop as the post-loop state.
+    Loop { expr: ExprId, body: OutBlockId },
+    /// Structured labeled block that is targeted by `break 'label`: joins fallthrough (if live)
+    /// and all reachable `Break` paths targeting this block.
+    LabeledBlock { expr: ExprId, body: OutBlockId },
+    /// Breaks out of the enclosing loop/labeled block at `depth` (`0` = innermost).
+    Break { expr: ExprId, depth: u32 },
+    /// Continues the enclosing loop at `depth` (`0` = innermost), verifying back-edge state.
+    Continue { expr: ExprId, depth: u32 },
     /// Early normal `return`: every `&out` parameter must already be `InitState::Init`.
     EarlyReturn { expr: ExprId },
     /// Potential unwind / panic edge whose non-unwinding path continues to the next op.
@@ -242,6 +252,15 @@ enum FlowFrame {
     RunBlock { block: OutBlockId, pc: usize },
     AfterThen { expr: ExprId, else_block: OutBlockId, entry_states_start: usize },
     AfterElse { expr: ExprId, then_live: bool, then_states_start: usize },
+    AfterScope { expr: ExprId, is_loop: bool },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScopeFrame {
+    entry_states_start: usize,
+    break_pool_mark: usize,
+    break_states_start: Option<usize>,
+    is_loop: bool,
 }
 
 fn find_param_index(
@@ -339,6 +358,8 @@ pub fn check_out_ref_flow<'a>(
     }
     let mut saved_states: Vec<InitState, Alloc<'a>> =
         Vec::with_capacity_in(param_count.saturating_mul(4), alloc);
+    let mut break_states: Vec<InitState, Alloc<'a>> = Vec::new_in(alloc);
+    let mut scope_stack: Vec<ScopeFrame, Alloc<'a>> = Vec::new_in(alloc);
     let mut unwind_plans: Vec<UnwindSitePlan, Alloc<'a>> = Vec::new_in(alloc);
     let mut frames: Vec<FlowFrame, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     frames.push(FlowFrame::RunBlock { block: body.entry, pc: 0 });
@@ -522,6 +543,107 @@ pub fn check_out_ref_flow<'a>(
                         });
                         frames.push(FlowFrame::RunBlock { block: then_block, pc: 0 });
                     }
+                    OutFlowOp::Loop { expr, body: loop_blk } => {
+                        if branch_depth >= MAX_FLOW_DEPTH {
+                            return Err(FlowDepthLimit { max_depth: MAX_FLOW_DEPTH }.into());
+                        }
+                        let _ = validate_block(body.blocks, loop_blk)?;
+                        let entry_states_start = saved_states.len();
+                        saved_states.extend_from_slice(states.as_slice());
+                        let break_pool_mark = break_states.len();
+                        scope_stack.push(ScopeFrame {
+                            entry_states_start,
+                            break_pool_mark,
+                            break_states_start: None,
+                            is_loop: true,
+                        });
+                        branch_depth += 1;
+                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        frames.push(FlowFrame::AfterScope { expr, is_loop: true });
+                        frames.push(FlowFrame::RunBlock { block: loop_blk, pc: 0 });
+                    }
+                    OutFlowOp::LabeledBlock { expr, body: blk_id } => {
+                        if branch_depth >= MAX_FLOW_DEPTH {
+                            return Err(FlowDepthLimit { max_depth: MAX_FLOW_DEPTH }.into());
+                        }
+                        let _ = validate_block(body.blocks, blk_id)?;
+                        let entry_states_start = saved_states.len();
+                        let break_pool_mark = break_states.len();
+                        scope_stack.push(ScopeFrame {
+                            entry_states_start,
+                            break_pool_mark,
+                            break_states_start: None,
+                            is_loop: false,
+                        });
+                        branch_depth += 1;
+                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
+                        frames.push(FlowFrame::AfterScope { expr, is_loop: false });
+                        frames.push(FlowFrame::RunBlock { block: blk_id, pc: 0 });
+                    }
+                    OutFlowOp::Break { expr, depth } => {
+                        let target_idx = scope_stack
+                            .len()
+                            .checked_sub(1usize.saturating_add(depth as usize));
+                        if let Some(idx) = target_idx
+                            && let Some(sf) = scope_stack.get_mut(idx)
+                        {
+                            if let Some(bs) = sf.break_states_start {
+                                for ix in 0..param_count {
+                                    let (Some(slot), Some(&cur), Some(param_info)) = (
+                                        break_states.get_mut(bs + ix),
+                                        states.get(ix),
+                                        body.params.get(ix),
+                                    ) else {
+                                        continue;
+                                    };
+                                    let joined = join_states(*slot, cur).map_err(|error| {
+                                        OutInitDiagnostic::Violation {
+                                            expr,
+                                            param: param_info.id,
+                                            name: param_info.name,
+                                            error,
+                                        }
+                                    })?;
+                                    *slot = joined;
+                                }
+                            } else {
+                                let start = break_states.len();
+                                break_states.extend_from_slice(states.as_slice());
+                                sf.break_states_start = Some(start);
+                            }
+                        } else {
+                            verify_normal_exit(body.params, states.as_slice(), expr)?;
+                        }
+                        live = false;
+                    }
+                    OutFlowOp::Continue { expr, depth } => {
+                        let target_idx = scope_stack
+                            .len()
+                            .checked_sub(1usize.saturating_add(depth as usize));
+                        if let Some(idx) = target_idx
+                            && let Some(sf) = scope_stack.get(idx)
+                            && sf.is_loop
+                        {
+                            for ix in 0..param_count {
+                                let (Some(&entry_s), Some(&cur_s), Some(param_info)) = (
+                                    saved_states.get(sf.entry_states_start + ix),
+                                    states.get(ix),
+                                    body.params.get(ix),
+                                ) else {
+                                    continue;
+                                };
+                                let _ = join_states(entry_s, cur_s).map_err(|error| {
+                                    OutInitDiagnostic::Violation {
+                                        expr,
+                                        param: param_info.id,
+                                        name: param_info.name,
+                                        error,
+                                    }
+                                })?;
+                            }
+                        }
+                        live = false;
+                    }
                     OutFlowOp::EarlyReturn { expr } => {
                         verify_normal_exit(body.params, states.as_slice(), expr)?;
                         normal_exits_verified = normal_exits_verified.saturating_add(1);
@@ -596,6 +718,80 @@ pub fn check_out_ref_flow<'a>(
                     }
                 }
                 saved_states.truncate(then_states_start);
+            }
+            FlowFrame::AfterScope { expr, is_loop } => {
+                branch_depth = branch_depth.saturating_sub(1);
+                let Some(sf) = scope_stack.pop() else {
+                    continue;
+                };
+                if is_loop {
+                    // Verify implicit loop back-edge agrees with loop-entry state.
+                    if live {
+                        for ix in 0..param_count {
+                            let (Some(&entry_s), Some(&cur_s), Some(param_info)) = (
+                                saved_states.get(sf.entry_states_start + ix),
+                                states.get(ix),
+                                body.params.get(ix),
+                            ) else {
+                                continue;
+                            };
+                            let _ = join_states(entry_s, cur_s).map_err(|error| {
+                                OutInitDiagnostic::Violation {
+                                    expr,
+                                    param: param_info.id,
+                                    name: param_info.name,
+                                    error,
+                                }
+                            })?;
+                        }
+                    }
+                    // Post-loop state is the join of all reachable `break` paths targeting this loop.
+                    if let Some(bs) = sf.break_states_start {
+                        let end = bs + param_count;
+                        if let Some(bs_slice) = break_states.as_slice().get(bs..end) {
+                            states.as_mut_slice().copy_from_slice(bs_slice);
+                        }
+                        live = true;
+                    } else {
+                        live = false;
+                    }
+                } else {
+                    // Labeled block: join fallthrough (if live) with any `break 'lbl` paths.
+                    match (live, sf.break_states_start) {
+                        (true, Some(bs)) => {
+                            for ix in 0..param_count {
+                                let (Some(&brk_s), Some(slot), Some(param_info)) = (
+                                    break_states.get(bs + ix),
+                                    states.get_mut(ix),
+                                    body.params.get(ix),
+                                ) else {
+                                    continue;
+                                };
+                                let joined = join_states(*slot, brk_s).map_err(|error| {
+                                    OutInitDiagnostic::Violation {
+                                        expr,
+                                        param: param_info.id,
+                                        name: param_info.name,
+                                        error,
+                                    }
+                                })?;
+                                *slot = joined;
+                            }
+                            live = true;
+                        }
+                        (false, Some(bs)) => {
+                            let end = bs + param_count;
+                            if let Some(bs_slice) = break_states.as_slice().get(bs..end) {
+                                states.as_mut_slice().copy_from_slice(bs_slice);
+                            }
+                            live = true;
+                        }
+                        (true, None) => live = true,
+                        (false, None) => live = false,
+                    }
+                }
+                saved_states.truncate(sf.entry_states_start);
+                break_states.truncate(sf.break_pool_mark);
             }
         }
     }
@@ -696,6 +892,135 @@ fn index_out_param(
 enum LowerTask {
     Expr { block: OutBlockId, expr: ExprId },
     Op { block: OutBlockId, op: OutFlowOp },
+    PopScope,
+}
+
+/// Iteratively collects all `&out` parameters referenced anywhere inside a closure or async block
+/// body (bounded by `MAX_FLOW_STEPS`), so capturing an uninitialized `&out` param is rejected as
+/// `EscapesUninit`.
+fn collect_out_params_in_subtree(
+    body: &crate::body::BodyView<'_>,
+    pat_map: &[(PatId, OutParamId)],
+    root: ExprId,
+    out: &mut Vec<OutParamId, Alloc<'_>>,
+    alloc: Alloc<'_>,
+) {
+    let mut stack: Vec<ExprId, Alloc<'_>> = Vec::with_capacity_in(16, alloc);
+    stack.push(root);
+    let mut steps = 0usize;
+    while let Some(e) = stack.pop() {
+        steps += 1;
+        if steps > MAX_FLOW_STEPS {
+            break;
+        }
+        let Some(&node) = body.exprs.get(e.ix()) else { continue };
+        match node {
+            Expr::Local(pat) => {
+                if let Some(param) = lookup_out_param(pat_map, pat)
+                    && !out.contains(&param)
+                {
+                    out.push(param);
+                }
+            }
+            Expr::Paren(x)
+            | Expr::Unary { operand: x, .. }
+            | Expr::Ref { operand: x, .. }
+            | Expr::RawRef { operand: x, .. }
+            | Expr::OutRef { operand: x }
+            | Expr::Cast { operand: x, .. }
+            | Expr::Field { base: x, .. }
+            | Expr::TupleField { base: x, .. }
+            | Expr::Loop { body: x }
+            | Expr::Repeat { elem: x, .. }
+            | Expr::Let { init: x, .. }
+            | Expr::Await(x)
+            | Expr::Do(x)
+            | Expr::Defer(x)
+            | Expr::Become { value: x }
+            | Expr::Closure { body: x, .. }
+            | Expr::AsyncBlock { body: x, .. } => stack.push(x),
+            Expr::Return { value: Some(x) } | Expr::Break { value: Some(x), .. } => stack.push(x),
+            Expr::Binary { lhs, rhs, .. }
+            | Expr::Assign { lhs, rhs }
+            | Expr::AssignOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Expr::Index { base, index } => {
+                stack.push(index);
+                stack.push(base);
+            }
+            Expr::If { cond, then, else_ } => {
+                if let Some(el) = else_ {
+                    stack.push(el);
+                }
+                stack.push(then);
+                stack.push(cond);
+            }
+            Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
+                if let Some(t) = tail {
+                    stack.push(t);
+                }
+                if let Ok(slist) = body.stmt_list(stmts) {
+                    for &sid in slist {
+                        if let Ok(st) = body.stmt(sid) {
+                            match st {
+                                Stmt::Let { init, else_, .. } => {
+                                    if let Some(i) = init {
+                                        stack.push(i);
+                                    }
+                                    if let Some(el) = else_ {
+                                        stack.push(el);
+                                    }
+                                }
+                                Stmt::Expr { expr: se, .. } => stack.push(se),
+                                Stmt::Item => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                stack.push(scrutinee);
+                if let Ok(alist) = body.arm_list(arms) {
+                    for a in alist {
+                        if let Some(g) = a.guard {
+                            stack.push(g);
+                        }
+                        stack.push(a.body);
+                    }
+                }
+            }
+            Expr::Call { callee, args } => {
+                stack.push(callee);
+                if let Ok(alist) = body.expr_list(args) {
+                    stack.extend_from_slice(alist);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                stack.push(receiver);
+                if let Ok(alist) = body.expr_list(args) {
+                    stack.extend_from_slice(alist);
+                }
+            }
+            Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
+                if let Ok(elist) = body.expr_list(elems) {
+                    stack.extend_from_slice(elist);
+                }
+            }
+            Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                if let Some(b) = base.expr() {
+                    stack.push(b);
+                }
+                if let Ok(flist) = body.field_init_list(fields) {
+                    for fi in flist {
+                        stack.push(fi.expr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
@@ -735,6 +1060,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         block_ops.push(Vec::new_in(self.alloc));
         let entry = OutBlockId(0);
 
+        // Pre-scan break targets so labeled blocks targeted by `break 'lbl` get structured
+        // `LabeledBlock` scopes just like `Loop`.
+        let mut break_targets: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        for &node in self.body.exprs {
+            if let Expr::Break { target, .. } = node
+                && !break_targets.contains(&target)
+            {
+                break_targets.push(target);
+            }
+        }
+        let mut active_scopes: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+
         let mut tasks: Vec<LowerTask, Alloc<'a>> = Vec::with_capacity_in(32, self.alloc);
         tasks.push(LowerTask::Expr { block: entry, expr: self.body.root });
 
@@ -753,6 +1090,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             }
             match task {
+                LowerTask::PopScope => {
+                    let _ = active_scopes.pop();
+                }
                 LowerTask::Op { block, op } => {
                     if let Some(ops) = block_ops.get_mut(block.0 as usize) {
                         ops.push(op);
@@ -774,8 +1114,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             tasks.push(LowerTask::Expr { block, expr: inner });
                         }
                         Expr::Block { stmts, tail, .. } => {
+                            let is_break_target = break_targets.contains(&expr);
+                            let blk = if is_break_target {
+                                let sub = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
+                                block_ops.push(Vec::new_in(self.alloc));
+                                tasks.push(LowerTask::Op {
+                                    block,
+                                    op: OutFlowOp::LabeledBlock { expr, body: sub },
+                                });
+                                active_scopes.push(expr);
+                                tasks.push(LowerTask::PopScope);
+                                sub
+                            } else {
+                                block
+                            };
                             if let Some(t) = tail {
-                                tasks.push(LowerTask::Expr { block, expr: t });
+                                tasks.push(LowerTask::Expr { block: blk, expr: t });
                             }
                             let stmt_ids = self.body.stmt_list(stmts)?;
                             for &sid in stmt_ids.iter().rev() {
@@ -787,7 +1141,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                             let else_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
                                             block_ops.push(Vec::new_in(self.alloc));
                                             tasks.push(LowerTask::Op {
-                                                block,
+                                                block: blk,
                                                 op: OutFlowOp::Branch {
                                                     expr: else_e,
                                                     then_block: then_blk,
@@ -801,11 +1155,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                             tasks.push(LowerTask::Expr { block: else_blk, expr: else_e });
                                         }
                                         if let Some(init_e) = init {
-                                            tasks.push(LowerTask::Expr { block, expr: init_e });
+                                            tasks.push(LowerTask::Expr { block: blk, expr: init_e });
                                         }
                                     }
                                     Stmt::Expr { expr: se, .. } => {
-                                        tasks.push(LowerTask::Expr { block, expr: se });
+                                        tasks.push(LowerTask::Expr { block: blk, expr: se });
                                     }
                                     Stmt::Item => {}
                                 }
@@ -928,11 +1282,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::OutRef { operand } => {
-                            // `&out *dst` / `&out x`: forwarding or creating an output borrow does
-                            // not read uninitialized storage.
-                            if deref_out_param(&self.body, &pat_map, operand).is_none()
-                                && direct_out_param(&self.body, &pat_map, operand).is_none()
+                            // Direct call forwarding (`init(&out *dst)`) is handled in `Expr::Call`
+                            // before recursing here. Any OTHER `&out *dst` / `&out dst` (binding to
+                            // an alias local, returning, storing in a tuple/struct) escapes `dst`
+                            // and MUST require `dst` to already be initialized (`EscapesUninit`).
+                            if let Some(param) = deref_out_param(&self.body, &pat_map, operand)
+                                .or_else(|| direct_out_param(&self.body, &pat_map, operand))
                             {
+                                tasks.push(LowerTask::Op { block, op: OutFlowOp::Escape { expr, param } });
+                            } else {
                                 tasks.push(LowerTask::Expr { block, expr: operand });
                             }
                         }
@@ -1054,19 +1412,54 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                         }
                         Expr::Loop { body: loop_body } => {
-                            if is_never {
-                                tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
-                            }
-                            tasks.push(LowerTask::Expr { block, expr: loop_body });
+                            let loop_blk = OutBlockId(u32::try_from(block_ops.len()).unwrap_or(u32::MAX));
+                            block_ops.push(Vec::new_in(self.alloc));
+                            tasks.push(LowerTask::Op {
+                                block,
+                                op: OutFlowOp::Loop { expr, body: loop_blk },
+                            });
+                            active_scopes.push(expr);
+                            tasks.push(LowerTask::PopScope);
+                            tasks.push(LowerTask::Expr { block: loop_blk, expr: loop_body });
                         }
-                        Expr::Break { value, .. } => {
+                        Expr::Break { value, target } => {
+                            let depth = active_scopes
+                                .iter()
+                                .rev()
+                                .position(|&s| s == target)
+                                .and_then(|d| u32::try_from(d).ok())
+                                .unwrap_or(0);
+                            // LIFO order: push `Break` first, then `value`, so `value` (e.g.
+                            // `break *dst`) is checked BEFORE control exits the loop!
+                            tasks.push(LowerTask::Op { block, op: OutFlowOp::Break { expr, depth } });
                             if let Some(v) = value {
                                 tasks.push(LowerTask::Expr { block, expr: v });
                             }
-                            tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
                         }
-                        Expr::Continue { .. } => {
-                            tasks.push(LowerTask::Op { block, op: OutFlowOp::DivergeUnwind { expr } });
+                        Expr::Continue { target } => {
+                            let depth = active_scopes
+                                .iter()
+                                .rev()
+                                .position(|&s| s == target)
+                                .and_then(|d| u32::try_from(d).ok())
+                                .unwrap_or(0);
+                            tasks.push(LowerTask::Op { block, op: OutFlowOp::Continue { expr, depth } });
+                        }
+                        Expr::Closure { body: inner_body, .. } | Expr::AsyncBlock { body: inner_body, .. } => {
+                            let mut captured: Vec<OutParamId, Alloc<'a>> = Vec::new_in(self.alloc);
+                            collect_out_params_in_subtree(
+                                &self.body,
+                                &pat_map,
+                                inner_body,
+                                &mut captured,
+                                self.alloc,
+                            );
+                            for &param in captured.iter().rev() {
+                                tasks.push(LowerTask::Op {
+                                    block,
+                                    op: OutFlowOp::Escape { expr, param },
+                                });
+                            }
                         }
                         Expr::Let { init, .. } | Expr::Await(init) | Expr::Do(init) | Expr::Defer(init) => {
                             tasks.push(LowerTask::Expr { block, expr: init });

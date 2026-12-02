@@ -290,11 +290,13 @@ dependencies = [
  "blaze-code",
  "blaze-emit",
  "blaze-flow-lower",
+ "blaze-format-core",
  "blaze-ids",
  "blaze-inproc",
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
+ "blaze-state",
  "blaze-tier",
  "blaze-typeck",
 ]
@@ -943,6 +945,7 @@ dependencies = [
 name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
+ "blaze-blake3",
  "blaze-fixed",
  "blaze-lir",
  "blaze-own",
@@ -2164,6 +2167,15 @@ dependencies = [
 name = "blaze-url"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-verify"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
  "blaze-own",
  "blaze-sim",
 ]

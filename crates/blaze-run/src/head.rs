@@ -626,6 +626,7 @@ mod tests {
             benches: false,
             filter: Filter::All,
             skip: &[],
+            fail_fast: crate::plan::FailFast::Off,
         };
         let mut kept = Own::new_in(blaze_own::testing::heap().alloc());
         head.kept_into(&mut kept);

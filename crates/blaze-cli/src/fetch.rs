@@ -1189,11 +1189,11 @@ mod net {
     const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
     /// How long one step waits when no deadline is due: the machine's own bound.
     const STEP_MOST_NS: u64 = 1_000_000_000;
-    /// Steps past which a unit that has not settled is a hang (rule 18): the machine's requests
-    /// each end by their deadline (`Limits::REAL.ask_ns`, each tried once, D172), so a unit
-    /// settles within that many seconds' steps: the advert's and the pack's for a git unit, a
-    /// resized ask past `most` at most twice.
-    const STEPS_MOST: u64 = 4 * 120;
+    /// Steps without any unit settling past which the current unit is considered hung (rule 18):
+    /// the machine's requests each end by their deadline (`Limits::REAL.ask_ns`, each tried once,
+    /// D172), so a unit settles within that many seconds' steps: the advert's and the pack's for
+    /// a git unit, a resized ask past `most` at most twice.
+    pub(super) const STEPS_MOST: u64 = 4 * 120;
 
     /// Why the fetch IO drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
     #[derive(Clone, Copy)]
@@ -1258,7 +1258,6 @@ mod net {
     pub(super) struct Net<'f> {
         machine: Machine<'f, 'f, 'static>,
         io: Io,
-        steps: u64,
     }
 
     impl<'f> Net<'f> {
@@ -1303,7 +1302,6 @@ mod net {
                     tried: blaze_own::Vec::new_in(alloc),
                     peer_off: None,
                 },
-                steps: 0,
             }
         }
 
@@ -1338,6 +1336,7 @@ mod net {
         ) -> Result<Result<Outcome, Untrusted>, CliError> {
             self.machine.want(at);
             let mut scope = Scope { io: &mut self.io, cx, root, cargo, env, units, index, failed: None };
+            let mut budget = StepBudget::new(&self.machine, STEPS_MOST);
             loop {
                 if !matches!(self.machine.outcome(at), Outcome::Pending) {
                     return Ok(Ok(self.machine.outcome(at).clone()));
@@ -1345,16 +1344,78 @@ mod net {
                 if let Some(Err(untrusted)) = &scope.io.client {
                     return Ok(Err(untrusted.clone()));
                 }
-                if self.steps >= STEPS_MOST {
-                    return Err(CliError::Text { what: "the fetch machine did not settle a unit within its steps (rule 18)" });
-                }
-                self.steps += 1;
+                budget.check(&self.machine, at, env.heap)?;
                 blaze_fetch::drive::step(&mut self.machine, &mut scope, STEP_MOST_NS);
+                budget.after_step(&self.machine);
                 match scope.failed {
                     Some(error) => return Err(error),
                     None => scope.failed = None,
                 }
             }
+        }
+    }
+
+    /// Per-unit / forward-progress step bound for driving [`Machine`] (rule 18).
+    ///
+    /// Progress is tracked by [`Machine::settled`]: every time any unit transitions to a terminal
+    /// outcome, `stalled_steps` resets to zero. A large workspace fetching hundreds or thousands
+    /// of units therefore never exhausts a single-unit budget across unrelated units, while a
+    /// genuinely stuck unit that fails to advance fails loudly naming the stuck unit.
+    pub(super) struct StepBudget {
+        stalled_steps: u64,
+        last_settled: u64,
+        limit: u64,
+    }
+
+    impl StepBudget {
+        pub(super) fn new(machine: &Machine<'_, '_, '_>, limit: u64) -> Self {
+            Self { stalled_steps: 0, last_settled: machine.settled(), limit }
+        }
+
+        pub(super) fn check(
+            &self,
+            machine: &Machine<'_, '_, '_>,
+            at: u32,
+            heap: &'static blaze_own::Heap,
+        ) -> Result<(), CliError> {
+            if self.stalled_steps >= self.limit {
+                let mut unit = blaze_own::String::new_in(heap.shared());
+                blaze_text::Writes::show(&mut unit, machine.unit(at));
+                return Err(CliError::FetchStalled { unit, steps: self.stalled_steps });
+            }
+            Ok(())
+        }
+
+        pub(super) fn after_step(&mut self, machine: &Machine<'_, '_, '_>) {
+            let now_settled = machine.settled();
+            if now_settled > self.last_settled {
+                self.last_settled = now_settled;
+                self.stalled_steps = 0;
+            } else {
+                self.stalled_steps += 1;
+            }
+        }
+    }
+
+    /// Drives `machine` over `io` until unit `at` settles using [`StepBudget`] (rule 18).
+    #[cfg(test)]
+    pub(super) fn settle_unit<I: FetchIo + ?Sized>(
+        machine: &mut Machine<'_, '_, '_>,
+        io: &mut I,
+        at: u32,
+        wait_most_ns: u64,
+        limit: u64,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<Outcome, CliError> {
+        machine.want(at);
+        let mut budget = StepBudget::new(machine, limit);
+        loop {
+            if !matches!(machine.outcome(at), Outcome::Pending) {
+                return Ok(machine.outcome(at).clone());
+            }
+            budget.check(machine, at, heap)?;
+            blaze_fetch::drive::step(machine, io, wait_most_ns);
+            budget.after_step(machine);
         }
     }
 

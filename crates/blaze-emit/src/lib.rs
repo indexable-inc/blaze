@@ -192,6 +192,8 @@ use core::fmt;
 use blaze_lir::{Op, Verified};
 
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
+/// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
+pub mod aarch64_spectre;
 mod asm;
 mod compose;
 mod enc;

@@ -49,7 +49,7 @@ impl HeldWorld {
         let param = types.intern(PNode::Param(0)).unwrap();
         let fields = types.intern_list(&[param]).unwrap();
         let env = types.intern(PNode::Tuple(fields)).unwrap();
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global) };
+        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global), suspend_point_ids: std::vec::Vec::new_in(Global) };
         let held_fields = [Field { name: Name(0), ty: param }];
         let held = Variant { key: ItemKey(HELD.0 * 64), name: Name(0), ctor: CtorKind::Tuple, fields: List { start: 0, len: 1 } };
         HeldWorld { types, env, output: param, state: StateShape::of(&layout), answers, held_variants: [held], held_fields }

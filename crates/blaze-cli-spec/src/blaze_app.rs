@@ -399,6 +399,17 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the run program", .. },
+    FlagSpec {
+        long: "live",
+        help: "Watch workspace sources and atomically hot-patch edited functions in the running process",
+        ..
+    },
+    FlagSpec {
+        long: "hot",
+        help: "Alias for --live (watch and hot-patch edited functions in place)",
+        hidden: true,
+        ..
+    },
     FlagSpec { long: "open", help: "Open Explore viewer in browser", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
@@ -535,6 +546,8 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
+    FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
+    FlagSpec { long: "no-fail-fast", help: "Run all selected tests regardless of failures (default)", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in tests", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
@@ -1210,6 +1223,57 @@ const RPC_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const DEPLOY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
+    long: "dry-run",
+    help: "Compute the deterministic manifest digest and target URL without making network calls",
+    ..
+}];
+
+const DEPLOY_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "app",
+        value_name: "NAME",
+        help: "Application DNS label (`[a-z0-9-]`, max 63 chars; defaults to normalized `[package] name` in `Cargo.toml`)",
+        ..
+    },
+    OptSpec {
+        long: "server",
+        value_name: "URL",
+        help: "Deploy server base URL (defaults to `$BLAZE_DEPLOY_URL` or `http://127.0.0.1:8080`)",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
+        long: "domain",
+        value_name: "DOMAIN",
+        help: "Target deployment base domain (defaults to `app.ix.dev`)",
+        ..
+    },
+];
+
+const DEPLOY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "PATH",
+    help: "Project directory to deploy (defaults to `.`)",
+    value_hint: ValueHint::DirPath,
+    ..
+}];
+
+const DEPLOY_CMD: CommandSpec<'static> = CommandSpec {
+    name: "deploy",
+    about: "Sync content-addressed source blobs and deploy via server-side proof-carrying build & hot-swap",
+    usage_args: "[path] [--app <name>] [--server <url>] [--domain <app.ix.dev>] [--dry-run]",
+    flags: DEPLOY_FLAGS,
+    opts: DEPLOY_OPTS,
+    positionals: DEPLOY_POSITIONALS,
+    examples: &[
+        "blaze deploy",
+        "blaze deploy ./my-app --app my-app --server http://127.0.0.1:8080",
+        "blaze deploy --dry-run",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const VERSION_CMD: CommandSpec<'static> = CommandSpec {
     name: "version",
     about: "Print blaze and toolchain versions",
@@ -1420,6 +1484,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "query", about: QUERY_CMD.about, spec: &QUERY_CMD, .. },
     SubcommandSpec { name: "codemod", about: CODEMOD_CMD.about, spec: &CODEMOD_CMD, .. },
     SubcommandSpec { name: "rpc", about: RPC_CMD.about, spec: &RPC_CMD, .. },
+    SubcommandSpec { name: "deploy", about: DEPLOY_CMD.about, spec: &DEPLOY_CMD, .. },
     SubcommandSpec { name: "version", about: VERSION_CMD.about, spec: &VERSION_CMD, .. },
     // Hidden internal commands
     SubcommandSpec {
@@ -1912,6 +1977,20 @@ mod tests {
         assert!(help.as_str().contains("--lib"));
         assert!(help.as_str().contains("--test <NAME>"));
         assert!(help.as_str().contains("--bin <NAME>"));
+        assert!(help.as_str().contains("--fail-fast"));
+        assert!(help.as_str().contains("--no-fail-fast"));
+
+        let ParseOutcome::Matched(ff) = parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc).expect("test --fail-fast") else {
+            panic!("expected Matched for test --fail-fast");
+        };
+        assert!(ff.flag("fail-fast"));
+        assert!(!ff.flag("no-fail-fast"));
+
+        let ParseOutcome::Matched(nff) = parse_in(&BLAZE_APP, &["test", "--no-fail-fast"], alloc).expect("test --no-fail-fast") else {
+            panic!("expected Matched for test --no-fail-fast");
+        };
+        assert!(!nff.flag("fail-fast"));
+        assert!(nff.flag("no-fail-fast"));
     }
 
     #[test]
@@ -2001,6 +2080,64 @@ mod tests {
     }
 
     #[test]
+    fn deploy_subcommand_parses_options_flags_and_positional() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let entry = find_subcommand("deploy").expect("deploy subcommand");
+        assert!(entry.aliases.is_empty(), "deploy must have zero aliases");
+
+        let Ok(ParseOutcome::Matched(bare)) = parse_in(&BLAZE_APP, &["deploy"], alloc) else {
+            panic!("expected Matched for bare `blaze deploy`");
+        };
+        assert_eq!(bare.positional(0), None);
+        assert_eq!(bare.opt("app"), None);
+        assert_eq!(bare.opt("server"), None);
+        assert_eq!(bare.opt("domain"), None);
+        assert!(!bare.flag("dry-run"));
+
+        let Ok(ParseOutcome::Matched(full)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "deploy",
+                "./apps/payments",
+                "--app",
+                "payments",
+                "--server",
+                "http://127.0.0.1:9090",
+                "--domain",
+                "staging.ix.dev",
+                "--dry-run",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for full `blaze deploy`");
+        };
+        assert_eq!(full.positional(0), Some("./apps/payments"));
+        assert_eq!(full.opt("app"), Some("payments"));
+        assert_eq!(full.opt("server"), Some("http://127.0.0.1:9090"));
+        assert_eq!(full.opt("domain"), Some("staging.ix.dev"));
+        assert!(full.flag("dry-run"));
+
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["deploy", "--unknown-flag"], alloc),
+            Err(CliError::UnknownFlag { flag: "unknown-flag", .. })
+        ));
+
+        let help = format_help_with_path_in(entry.spec, &["blaze", "deploy"], false, alloc)
+            .expect("render deploy help");
+        assert!(help.as_str().contains("--app <NAME>"));
+        assert!(help.as_str().contains("--server <URL>"));
+        assert!(help.as_str().contains("--domain <DOMAIN>"));
+        assert!(help.as_str().contains("--dry-run"));
+
+        let mut usage = String::new_in(alloc);
+        render_usage(&mut usage).expect("usage");
+        assert!(usage.as_str().contains("deploy"));
+        let root_cli = to_cli_spec_in(None, alloc);
+        assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "deploy"));
+    }
+
+    #[test]
     fn blaze_app_did_you_mean_suggestions_and_fix_box_rendering() {
         let alloc = blaze_own::testing::heap().alloc();
 
@@ -2056,7 +2193,7 @@ mod tests {
             "\n",
             "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer,\n",
             "            toolchain, warm-toolchain, store, completions, man, prof, query,\n",
-            "            codemod, rpc, version\n",
+            "            codemod, rpc, deploy, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2077,7 +2214,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, query, codemod, rpc, version\n",
+            "  commands: check, build, run, test, ci, inspect, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, query, codemod, rpc, deploy, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
@@ -2103,5 +2240,27 @@ mod tests {
         .expect("gib plain");
         assert!(!gib_rich.as_str().contains("Did you mean") && !gib_rich.as_str().contains("╭─ fix"));
         assert!(!gib_plain.as_str().contains("Did you mean") && !gib_plain.as_str().contains("fix:"));
+    }
+
+    #[test]
+    fn run_accepts_live_and_hot_flags_and_other_commands_refuse_them() {
+        let alloc = blaze_own::Alloc::global();
+        match parse_in(&BLAZE_APP, &["run", "--live", "--", "--flag"], alloc) {
+            Ok(ParseOutcome::Matched(m)) => {
+                assert!(m.flag("live"));
+                assert!(!m.flag("hot"));
+                assert_eq!(m.passthrough(), ["--flag"]);
+            }
+            other => panic!("expected matched `run --live`, got {other:?}"),
+        }
+        match parse_in(&BLAZE_APP, &["run", "--hot"], alloc) {
+            Ok(ParseOutcome::Matched(m)) => {
+                assert!(m.flag("hot"));
+            }
+            other => panic!("expected matched `run --hot`, got {other:?}"),
+        }
+        assert!(parse_in(&BLAZE_APP, &["check", "--live"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["test", "--live"], alloc).is_err());
+        assert!(parse_in(&BLAZE_APP, &["build", "--hot"], alloc).is_err());
     }
 }

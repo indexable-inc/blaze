@@ -303,6 +303,9 @@ pub(super) struct Edit<A: Allocator> {
     /// Per instruction: `Some([a, b, c])` when an `fadd(fmul(a, b), c)` with `Flags::CONTRACT`
     /// is fused into a single hardware `Op::Fma(a, b, c)`.
     pub(super) fma_fuse: Vec<Option<[u32; 3]>, A>,
+    /// Per instruction: bitmask ANDed into `view.flags[inst]` (`0xFF` keeps all flags; GVN
+    /// clears promise flags not shared by all merged duplicates, matching LLVM's `andIRFlags`).
+    pub(super) flags_and: Vec<u8, A>,
 }
 
 /// The function `view` with `edit` made, in `alloc`, verified.
@@ -641,7 +644,8 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
     fn inst(&mut self, inst: usize) -> Result<(), SimplifyError> {
         let view = self.view;
         let op = view.op(inst);
-        let (flags, ty, attrs, loc) = (view.flags[inst], view.tys[inst], view.attrs[inst], view.locs[inst]);
+        let flags = view.flags[inst] & self.edit.flags_and.get(inst).copied().unwrap_or(u8::MAX);
+        let (ty, attrs, loc) = (view.tys[inst], view.attrs[inst], view.locs[inst]);
         if let Some(value) = self.edit.constant[inst] {
             self.constant(Ty(ty), value, loc);
             return Ok(());
@@ -1037,6 +1041,7 @@ fn dead_inner<A: Allocator + Copy>(
         devirt: filled(len, NONE, &alloc),
         merge_next,
         fma_fuse: filled(len, None, &alloc),
+        flags_and: filled(len, u8::MAX, &alloc),
     };
     rebuild(view, &edit, alloc)
 }
@@ -1104,6 +1109,7 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         devirt: filled(len, NONE, &alloc),
         merge_next,
         fma_fuse: filled(len, None, &alloc),
+        flags_and: filled(len, u8::MAX, &alloc),
     };
     rebuild(view, &edit, alloc)
 }

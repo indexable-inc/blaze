@@ -75,7 +75,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `blaze::coarse_key_in_item_query`, and `blaze::unsafe_disallowed`.) Then blaze-lint's 14
     // module rules (`blaze::discarded_error` .. `blaze::no_expect_too_many_args`), less the unimplemented
     // `blaze::dropped_error` that `blaze::discarded_error` replaced.
-    assert_eq!(blaze_lints().len(), 284);
+    assert_eq!(blaze_lints().len(), 286);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
     let built: Vec<&str> =
@@ -144,6 +144,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::suspend_in_sans_io",
         "blaze::coarse_key_in_item_query",
         "blaze::unsafe_disallowed",
+        "blaze::pod_invariant",
+        "blaze::zeroable_invariant",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",

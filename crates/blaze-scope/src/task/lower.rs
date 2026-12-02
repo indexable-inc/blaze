@@ -682,6 +682,10 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // `blaze_provide` lang item for implicit `using` capability coercion.
                     attrs.provide |=
                         name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "provide");
+                    // `#[blaze::immovable]` on ADTs: address-stable immovable type (never `Copy`,
+                    // never moved after initialization; constructed in place via `let` or `&out T`).
+                    attrs.immovable |=
+                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "immovable");
                     // An attribute macro: a path no tool owns, or a name neither built in nor
                     // written after a derive (there it is the derive's helper, inert). The
                     // first one, outermost, takes the item (the Reference's order).
@@ -960,6 +964,8 @@ pub struct Attrs<'t, 'a> {
     pub drop_with: bool,
     /// `#[blaze::provide]` (`Provide<C>` capability coercion trait).
     pub provide: bool,
+    /// `#[blaze::immovable]` (address-stable immovable ADT).
+    pub immovable: bool,
     /// `#![recursion_limit = "N"]`: `Ok(limit)` when valid, `Err(content)` when malformed.
     pub recursion_limit: Option<Result<u32, &'t str>>,
     pub tools: AVec<'a, &'t str>,
@@ -1078,6 +1084,7 @@ impl<'a> Attrs<'_, 'a> {
             arbitrary_ints: false,
             drop_with: false,
             provide: false,
+            immovable: false,
             recursion_limit: None,
             tools: AVec::new_in(alloc),
             features: AVec::new_in(alloc),

@@ -3883,6 +3883,204 @@ pub fn allocate_mfunc<'a>(
     if opts.fast_mode {
         allocate_linear_scan_fast(vreg_meta, max_half_pt, &pools, alloc_loc, &mut spills, alloc)?;
     } else {
+        allocate_linear_scan_full(
+            raw_copy_edges.as_mut_slice(),
+            vreg_meta,
+            &vreg_ranges,
+            copy_cursor,
+            copy_edge_len,
+            max_half_pt,
+            &pools,
+            alloc_loc,
+            &mut spills,
+            &mut stats,
+            alloc,
+        )?;
+    }
+
+    // Tally final per-`VReg` allocation stats accurately (after any retroactive evictions).
+    for (vi, &loc) in alloc_loc.iter().enumerate() {
+        if !vreg_meta.get(vi).is_some_and(|m| m.range_len > 0) {
+            continue;
+        }
+        match loc {
+            AllocLoc::Reg(_) => {
+                stats.vregs_allocated = stats.vregs_allocated.saturating_add(1);
+            }
+            AllocLoc::Remat { .. } => {
+                stats.vregs_rematerialized = stats.vregs_rematerialized.saturating_add(1);
+            }
+            AllocLoc::Spill { .. } | AllocLoc::Unassigned => {}
+        }
+    }
+    stats.spill_slots_used = spills.count;
+
+    // -------------------------------------------------------------------------
+    // Phase 5: Rewrite Every Block (ParallelCopy Lowering + Spills/Remats)
+    // -------------------------------------------------------------------------
+    let mut out = RewriteOut::new(
+        func.ops.len().saturating_add(to_idx(spills.count).saturating_mul(3)),
+        &func.notes,
+        opts.spill_base_off,
+        spills.cur_rel_off,
+        alloc,
+    );
+    let mut new_block_insts: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    for _ in 0..n_blocks {
+        new_block_insts.push((0, 0));
+    }
+
+    let mut transitive_call_clobbers = RegSet::EMPTY;
+
+    for &blk in func.block_order.iter() {
+        let b = to_idx(blk.0);
+        let new_s = u32_of(out.ops.len()).ok_or(MRaError::FunctionTooLarge)?;
+        let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
+
+        for orig in to_idx(orig_s)..to_idx(orig_e) {
+            let Some(&op) = func.ops.get(orig) else {
+                continue;
+            };
+            let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
+            let vdef = slice_at(&func.vflag_def, orig, NO_VFLAG);
+            let vuse = slice_at(&func.vflag_use, orig, NO_VFLAG);
+            let note = slice_at(&func.note_idx, orig, NO_NOTE);
+
+            if is_call_op(&op, fl) {
+                let orig_u32 = u32_of(orig).ok_or(MRaError::FunctionTooLarge)?;
+                let clob = call_clobbers_bound.of(orig_u32);
+                transitive_call_clobbers = transitive_call_clobbers
+                    .union(clob.clobbered)
+                    .with(Reg(30));
+            }
+
+            if let MOp::ParallelCopy { start, len } = op {
+                let ps = to_idx(start);
+                let pe = ps.saturating_add(usize::from(len)).min(func.copy_pairs.len());
+                let inst = MInst(u32_of(orig).unwrap_or(NONE_U32));
+                lower_parallel_copy(
+                    inst,
+                    subslice(&func.copy_pairs, ps, pe),
+                    alloc_loc,
+                    vreg_meta,
+                    &func.ops,
+                    &func.note_idx,
+                    &mut out,
+                    alloc,
+                )?;
+                stats.parallel_copies_lowered = stats.parallel_copies_lowered.saturating_add(1);
+            } else {
+                rewrite_single_inst(
+                    orig,
+                    op,
+                    fl,
+                    vdef,
+                    vuse,
+                    note,
+                    alloc_loc,
+                    vreg_meta,
+                    &func.ops,
+                    &func.note_idx,
+                    &mut out,
+                )?;
+            }
+        }
+
+        let new_e = u32_of(out.ops.len()).ok_or(MRaError::FunctionTooLarge)?;
+        slice_set(&mut new_block_insts, b, (new_s, new_e));
+    }
+
+    // Soundness invariant (Rule 53): every spill slot loaded anywhere in the function MUST have
+    // at least one spill store writing it.
+    for (slot_idx, &flags) in out.spill_flags.iter().enumerate() {
+        if flags.has(SpillFlags::READ) && !flags.has(SpillFlags::WRITTEN) {
+            let rel = u32_of(slot_idx).unwrap_or(0).saturating_mul(8);
+            return Err(MRaError::UninitializedSpillSlot {
+                off: opts.spill_base_off.saturating_add(rel),
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 6: Finalize `MFunc` (`is_ssa = false`) & Compute Exact `CallClobbers`
+    // -------------------------------------------------------------------------
+    func.ops = out.ops;
+    func.flags = out.flags;
+    func.vflag_def = out.vflag_def;
+    func.vflag_use = out.vflag_use;
+    func.note_idx = out.note_idx;
+    func.notes = out.notes;
+    func.block_insts = new_block_insts;
+    func.copy_pairs.clear();
+    func.is_ssa = false;
+
+    let mut touched_gprs: u32 = 0;
+    let mut touched_fps: u32 = 0;
+    for &blk in func.block_order.iter() {
+        let (s, e) = slice_at(&func.block_insts, to_idx(blk.0), (0, 0));
+        for i in to_idx(s)..to_idx(e) {
+            let Some(op) = func.ops.get(i) else {
+                continue;
+            };
+            if let MOp::RawWord { defs_gpr, defs_fp, .. } = *op {
+                touched_gprs |= defs_gpr;
+                touched_fps |= defs_fp;
+            } else {
+                visit_op_defs(op, &[], |r| {
+                    if let MReg::P(p) = r {
+                        match p {
+                            PReg::Gpr(g) if g <= 30 => touched_gprs |= 1u32 << u32::from(g),
+                            PReg::V(v) if v <= 31 => touched_fps |= 1u32 << u32::from(v),
+                            PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv => {}
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    let callee_gpr_mask = if opts.allow_x29_leaf && !has_calls {
+        CALLEE_SAVED_GPR_LEAF_LR_MASK
+    } else {
+        CALLEE_SAVED_GPR_MASK
+    };
+    let used_callee_saved_gprs = touched_gprs & callee_gpr_mask;
+    let used_callee_saved_fps = touched_fps & CALLEE_SAVED_FP_MASK;
+    let body_clobbers = RegSet(u64::from(touched_gprs) | (u64::from(touched_fps) << 32));
+    let clobbers = CallClobbers {
+        clobbered: body_clobbers.union(transitive_call_clobbers),
+    };
+    let spill_bytes = spills.total_bytes_aligned16()?;
+
+    mverify(func).map_err(MRaError::OutputMalformed)?;
+
+    Ok(MRaOut {
+        clobbers,
+        used_callee_saved_gprs,
+        used_callee_saved_fps,
+        spill_bytes,
+        stats,
+    })
+    })
+}
+
+/// Full CSR coalescing, multi-hop hint propagation, and Belady-eviction linear scan register
+/// allocator (Phase 4 of [`allocate_mfunc`]).
+#[expect(clippy::too_many_arguments, reason = "Phase 4 register-allocation tables and scratch state")]
+fn allocate_linear_scan_full<'a>(
+    raw_copy_edges: &mut [(u32, u32, u64)],
+    vreg_meta: &mut [VRegMeta],
+    vreg_ranges: &[(u32, u32)],
+    copy_cursor: &mut [u32],
+    copy_edge_len: &mut [u16],
+    max_half_pt: usize,
+    pools: &RegPools,
+    alloc_loc: &mut [AllocLoc],
+    spills: &mut SpillSlots,
+    stats: &mut MRaStats,
+    alloc: Alloc<'a>,
+) -> Result<(), MRaError> {
+    let n_vregs = vreg_meta.len();
     // Build deduplicated, non-overlapping CSR coalescing adjacency list (top `MAX_COPY_EDGES_PER_VREG`
     // partners per `VReg` sorted by descending weight).
     let mut write_e = 0usize;
@@ -3906,20 +4104,20 @@ pub fn allocate_mfunc<'a>(
         {
             continue;
         }
-        let ur = meta_ranges(&vreg_ranges, um);
-        let vr = meta_ranges(&vreg_ranges, vm);
+        let ur = meta_ranges(vreg_ranges, um);
+        let vr = meta_ranges(vreg_ranges, vm);
         if !ranges_overlap(ur, vr) {
-            slice_set(&mut raw_copy_edges, write_e, (u, v, w));
+            slice_set(raw_copy_edges, write_e, (u, v, w));
             write_e += 1;
         }
     }
-    raw_copy_edges.truncate(write_e);
+    let valid_copy_edges = raw_copy_edges.get(..write_e).unwrap_or(&[]);
 
     let mut copy_edge_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs + 1, alloc);
     for _ in 0..=n_vregs {
         copy_edge_off.push(0);
     }
-    for &(u, v, _) in raw_copy_edges.iter() {
+    for &(u, v, _) in valid_copy_edges.iter() {
         let ui = to_idx(u);
         let vi = to_idx(v);
         if let Some(slot) = copy_edge_off.get_mut(ui) {
@@ -3945,7 +4143,7 @@ pub fn allocate_mfunc<'a>(
     for _ in 0..to_idx(dir_edge_total) {
         copy_edges.push((NONE_U32, 0));
     }
-    for &(u, v, w) in raw_copy_edges.iter() {
+    for &(u, v, w) in valid_copy_edges.iter() {
         let ui = to_idx(u);
         let vi = to_idx(v);
         let upos = to_idx(slice_at(copy_cursor, ui, u32::MAX));
@@ -4208,7 +4406,7 @@ pub fn allocate_mfunc<'a>(
             continue;
         };
         let cur_start = meta.first_start;
-        let cur_ranges = meta_ranges(&vreg_ranges, meta);
+        let cur_ranges = meta_ranges(vreg_ranges, meta);
 
         // Expire finished intervals (swap-with-last, zero `Vec::remove`).
         let mut idx = 0usize;
@@ -4263,7 +4461,7 @@ pub fn allocate_mfunc<'a>(
                     && let Some(&am) = vreg_meta.get(to_idx(av))
                     && am.bank == meta.bank
                 {
-                    let ar = meta_ranges(&vreg_ranges, am);
+                    let ar = meta_ranges(vreg_ranges, am);
                     if ranges_overlap(cur_ranges, ar) {
                         return false;
                     }
@@ -4372,7 +4570,7 @@ pub fn allocate_mfunc<'a>(
                             == AllocLoc::Unassigned
                         && let Some(&rm) = vreg_meta.get(to_idx(res.vreg))
                     {
-                        let rr = meta_ranges(&vreg_ranges, rm);
+                        let rr = meta_ranges(vreg_ranges, rm);
                         if ranges_overlap(cur_ranges, rr) {
                             cost = cost.saturating_add(res.weight);
                         }
@@ -4411,7 +4609,7 @@ pub fn allocate_mfunc<'a>(
                         if um.first_start > meta.last_end {
                             break;
                         }
-                        let ur = meta_ranges(&vreg_ranges, um);
+                        let ur = meta_ranges(vreg_ranges, um);
                         if ranges_overlap(cur_ranges, ur) {
                             cost = cost.saturating_add(fw);
                         }
@@ -4544,7 +4742,7 @@ pub fn allocate_mfunc<'a>(
                         && let Some(&am) = vreg_meta.get(to_idx(av))
                         && am.bank == meta.bank
                     {
-                        let ar = meta_ranges(&vreg_ranges, am);
+                        let ar = meta_ranges(vreg_ranges, am);
                         if ranges_overlap(cur_ranges, ar) {
                             overlaps_any = true;
                             let d = am.spill_density();
@@ -4594,7 +4792,7 @@ pub fn allocate_mfunc<'a>(
                     && let Some(&am) = vreg_meta.get(to_idx(av))
                     && am.bank == meta.bank
                 {
-                    let ar = meta_ranges(&vreg_ranges, am);
+                    let ar = meta_ranges(vreg_ranges, am);
                     if ranges_overlap(cur_ranges, ar) {
                         if am.is_remat {
                             slice_set(
@@ -4659,172 +4857,7 @@ pub fn allocate_mfunc<'a>(
             slice_set(alloc_loc, vi, AllocLoc::Spill { off, size: sz });
         }
     }
-    }
-
-    // Tally final per-`VReg` allocation stats accurately (after any retroactive evictions).
-    for (vi, &loc) in alloc_loc.iter().enumerate() {
-        if !vreg_meta.get(vi).is_some_and(|m| m.range_len > 0) {
-            continue;
-        }
-        match loc {
-            AllocLoc::Reg(_) => {
-                stats.vregs_allocated = stats.vregs_allocated.saturating_add(1);
-            }
-            AllocLoc::Remat { .. } => {
-                stats.vregs_rematerialized = stats.vregs_rematerialized.saturating_add(1);
-            }
-            AllocLoc::Spill { .. } | AllocLoc::Unassigned => {}
-        }
-    }
-    stats.spill_slots_used = spills.count;
-
-    // -------------------------------------------------------------------------
-    // Phase 5: Rewrite Every Block (ParallelCopy Lowering + Spills/Remats)
-    // -------------------------------------------------------------------------
-    let mut out = RewriteOut::new(
-        func.ops.len().saturating_add(to_idx(spills.count).saturating_mul(3)),
-        &func.notes,
-        opts.spill_base_off,
-        spills.cur_rel_off,
-        alloc,
-    );
-    let mut new_block_insts: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        new_block_insts.push((0, 0));
-    }
-
-    let mut transitive_call_clobbers = RegSet::EMPTY;
-
-    for &blk in func.block_order.iter() {
-        let b = to_idx(blk.0);
-        let new_s = u32_of(out.ops.len()).ok_or(MRaError::FunctionTooLarge)?;
-        let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
-
-        for orig in to_idx(orig_s)..to_idx(orig_e) {
-            let Some(&op) = func.ops.get(orig) else {
-                continue;
-            };
-            let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
-            let vdef = slice_at(&func.vflag_def, orig, NO_VFLAG);
-            let vuse = slice_at(&func.vflag_use, orig, NO_VFLAG);
-            let note = slice_at(&func.note_idx, orig, NO_NOTE);
-
-            if is_call_op(&op, fl) {
-                let orig_u32 = u32_of(orig).ok_or(MRaError::FunctionTooLarge)?;
-                let clob = call_clobbers_bound.of(orig_u32);
-                transitive_call_clobbers = transitive_call_clobbers
-                    .union(clob.clobbered)
-                    .with(Reg(30));
-            }
-
-            if let MOp::ParallelCopy { start, len } = op {
-                let ps = to_idx(start);
-                let pe = ps.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                let inst = MInst(u32_of(orig).unwrap_or(NONE_U32));
-                lower_parallel_copy(
-                    inst,
-                    subslice(&func.copy_pairs, ps, pe),
-                    alloc_loc,
-                    vreg_meta,
-                    &func.ops,
-                    &func.note_idx,
-                    &mut out,
-                    alloc,
-                )?;
-                stats.parallel_copies_lowered = stats.parallel_copies_lowered.saturating_add(1);
-            } else {
-                rewrite_single_inst(
-                    orig,
-                    op,
-                    fl,
-                    vdef,
-                    vuse,
-                    note,
-                    alloc_loc,
-                    vreg_meta,
-                    &func.ops,
-                    &func.note_idx,
-                    &mut out,
-                )?;
-            }
-        }
-
-        let new_e = u32_of(out.ops.len()).ok_or(MRaError::FunctionTooLarge)?;
-        slice_set(&mut new_block_insts, b, (new_s, new_e));
-    }
-
-    // Soundness invariant (Rule 53): every spill slot loaded anywhere in the function MUST have
-    // at least one spill store writing it.
-    for (slot_idx, &flags) in out.spill_flags.iter().enumerate() {
-        if flags.has(SpillFlags::READ) && !flags.has(SpillFlags::WRITTEN) {
-            let rel = u32_of(slot_idx).unwrap_or(0).saturating_mul(8);
-            return Err(MRaError::UninitializedSpillSlot {
-                off: opts.spill_base_off.saturating_add(rel),
-            });
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Phase 6: Finalize `MFunc` (`is_ssa = false`) & Compute Exact `CallClobbers`
-    // -------------------------------------------------------------------------
-    func.ops = out.ops;
-    func.flags = out.flags;
-    func.vflag_def = out.vflag_def;
-    func.vflag_use = out.vflag_use;
-    func.note_idx = out.note_idx;
-    func.notes = out.notes;
-    func.block_insts = new_block_insts;
-    func.copy_pairs.clear();
-    func.is_ssa = false;
-
-    let mut touched_gprs: u32 = 0;
-    let mut touched_fps: u32 = 0;
-    for &blk in func.block_order.iter() {
-        let (s, e) = slice_at(&func.block_insts, to_idx(blk.0), (0, 0));
-        for i in to_idx(s)..to_idx(e) {
-            let Some(op) = func.ops.get(i) else {
-                continue;
-            };
-            if let MOp::RawWord { defs_gpr, defs_fp, .. } = *op {
-                touched_gprs |= defs_gpr;
-                touched_fps |= defs_fp;
-            } else {
-                visit_op_defs(op, &[], |r| {
-                    if let MReg::P(p) = r {
-                        match p {
-                            PReg::Gpr(g) if g <= 30 => touched_gprs |= 1u32 << u32::from(g),
-                            PReg::V(v) if v <= 31 => touched_fps |= 1u32 << u32::from(v),
-                            PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv => {}
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    let callee_gpr_mask = if opts.allow_x29_leaf && !has_calls {
-        CALLEE_SAVED_GPR_LEAF_LR_MASK
-    } else {
-        CALLEE_SAVED_GPR_MASK
-    };
-    let used_callee_saved_gprs = touched_gprs & callee_gpr_mask;
-    let used_callee_saved_fps = touched_fps & CALLEE_SAVED_FP_MASK;
-    let body_clobbers = RegSet(u64::from(touched_gprs) | (u64::from(touched_fps) << 32));
-    let clobbers = CallClobbers {
-        clobbered: body_clobbers.union(transitive_call_clobbers),
-    };
-    let spill_bytes = spills.total_bytes_aligned16()?;
-
-    mverify(func).map_err(MRaError::OutputMalformed)?;
-
-    Ok(MRaOut {
-        clobbers,
-        used_callee_saved_gprs,
-        used_callee_saved_fps,
-        spill_bytes,
-        stats,
-    })
-    })
+    Ok(())
 }
 
 /// Fast single-pass `O(N + V)` bitmask linear-scan register allocator for [`super::EmitProfile::Fast`].

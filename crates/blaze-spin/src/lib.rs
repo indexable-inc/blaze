@@ -14,8 +14,8 @@
 //! themselves (blaze-sys's `clock_gettime`) and are deprecated for [`SpinWait::within_on`] and
 //! [`busy_on`].
 //!
-//! Yielding the thread is blaze-sys's `sched_yield` (or blaze-check's schedule point). Only
-//! unix targets have one in blaze-sys; any other target is refused at compile time, naming
+//! Yielding the thread is blaze-sys's `sched_yield` on unix, `SwitchToThread` on Windows (or
+//! blaze-check's schedule point). Any other non-wasm target is refused at compile time, naming
 //! what is missing (no fallback to a spin that never yields).
 
 #![no_std]
@@ -36,9 +36,9 @@ use core::hint;
 #[cfg(all(not(blaze_check), target_family = "wasm"))]
 fn yield_thread() {}
 
-#[cfg(all(not(blaze_check), not(unix), not(target_family = "wasm")))]
+#[cfg(all(not(blaze_check), not(unix), not(windows), not(target_family = "wasm")))]
 compile_error!(
-    "blaze-spin: no thread yield on this target: blaze-sys has `sched_yield` for unix only (a Windows `SwitchToThread` is not built)"
+    "blaze-spin: no thread yield on this target: blaze-sys has `sched_yield` (unix) and `SwitchToThread` (windows) only"
 );
 
 /// Gives the CPU to another runnable thread, if one waits: blaze-check's schedule point under
@@ -58,6 +58,13 @@ fn yield_thread() {
     }
 }
 
+/// Gives the CPU to another runnable thread on the current processor, if one waits
+/// (`SwitchToThread`).
+#[cfg(all(not(blaze_check), windows))]
+fn yield_thread() {
+    blaze_sys::windows::threading::switch_to_thread();
+}
+
 /// The system's monotonic clock as a length since its fixed start: the deprecated wrappers'
 /// own reading (rule 75 is why they are deprecated). An unreadable clock is a panic naming it.
 #[cfg(unix)]
@@ -71,6 +78,14 @@ fn monotonic() -> Duration {
         panic!("blaze-spin: CLOCK_MONOTONIC read a negative time ({}s {}ns)", now.sec, now.nsec);
     };
     Duration::new(sec, nsec)
+}
+
+#[cfg(windows)]
+fn monotonic() -> Duration {
+    match blaze_sys::windows::system::monotonic_nanos() {
+        Ok(nanos) => Duration::from_nanos(nanos),
+        Err(err) => panic!("blaze-spin: QueryPerformanceCounter could not be read ({err})"),
+    }
 }
 
 /// Rounds that spin, the `n`th `2^n` times, before rounds yield.
@@ -177,7 +192,7 @@ impl SpinWait {
     /// Deprecated: reads the clock itself (rule 75); use [`SpinWait::within_on`] with the
     /// caller's clock. Goes with its last caller (blaze-core's uring and kqueue tests,
     /// blaze-inproc's tests).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn within(what: &str, long: Duration, done: impl FnMut() -> bool) {
         let start = monotonic();
         SpinWait::within_on(what, long, || monotonic().saturating_sub(start), done);
@@ -198,7 +213,7 @@ pub fn busy_on(until: Duration, mut now: impl FnMut() -> Duration) {
 /// Deprecated: reads the clock itself (rule 75); use [`busy_on`] with the caller's clock. Goes
 /// with its last caller (blaze-core's iocp.rs and process spawn tests, syntax-tree's flat.rs,
 /// blaze-graph's re-export).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn busy(long: Duration) {
     let start = monotonic();
     busy_on(long, || monotonic().saturating_sub(start));

@@ -81,10 +81,13 @@ use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{CodeView, DecodeError, Space, Symbol as CodeSymbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_launch::observe::{Kind as ObserveKind, Observe, ObserveWrite, Slotword};
-use blaze_launch::wire::run::{BYTES_HELD_MOST, Declared, Down, Failure, HookKind, Needed, Symbol as WireSymbol, Up};
+use blaze_launch::wire::run::{
+    BYTES_HELD_MOST, Declared, Down, Failure, FnSigHash, HookKind, HotPatchRefuse, HotPatchUp,
+    MAX_HOT_BLOB_BYTES, MAX_PATCH_BINDS, Needed, PatchBind, SlotSig, Symbol as WireSymbol, Up,
+};
 use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpRequest, TierUpUp, is_tier_up_frame};
 use blaze_launch::wire::{RecordId, WireError, split};
-use blaze_launch::{Slot, Thread, Tier};
+use blaze_launch::{Slot, Thread, Tier, Txn};
 use blaze_own::{ADeque, AVec, Alloc, Vec, VecDeque};
 use blaze_run::first_call::{self, Do, FirstCall, Woken};
 use blaze_run::{CodeRef, FindingsRef, Nanos, SlotId, ThreadId, Why};
@@ -221,6 +224,12 @@ pub enum Act {
     /// Toggle a live observe stub on or off for `slot` (`Down::Hooks`): installs/removes the
     /// stub and automatically retreats/re-promotes any optimized caller that inlined `slot`.
     Hook { slot: SlotId, kind: HookKind },
+    /// Apply the next queued live [`Down::PatchSlot`] transaction atomically
+    /// ([`RunMode::apply_hot_patch`]).
+    HotPatch,
+    /// Apply the next queued live [`Down::UpdateBlob`] update atomically
+    /// ([`RunMode::apply_update_blob`]).
+    UpdateBlob,
 }
 
 /// Where a record's code is placed: the area in first-call order, or the hot region in the order
@@ -385,6 +394,29 @@ pub trait Memory {
     /// Drains non-zero observed call counts (`threshold - counter.left > 0`) from all remaining
     /// `ObserveKind::Count` stubs on child exit so persisted `BPG1` ranks real execution heat.
     fn drain_call_counts(&mut self, _out: &mut AVec<'_, (SlotId, u32)>) {}
+    /// Allocates and flushes a transactional multi-function commit gate (`flag = 0` followed by
+    /// one `arch::gate_entry` per `(old_addr, new_addr)` pair), appending each entry's run-view
+    /// address into `out_entries` and returning the gate flag's run-view address.
+    fn install_gate(
+        &mut self,
+        pairs: &[(u64, u64)],
+        out_entries: &mut AVec<'_, u64>,
+    ) -> Result<u64, RunModeError> {
+        let _ = (pairs, out_entries);
+        Err(RunModeError::NotBuilt { what: "transactional hot-patch gate on this memory implementation" })
+    }
+    /// Atomically flips the gate flag at `gate_at` from `0` to `1` (`SeqCst`), switching every
+    /// gated function in the transaction to its new body simultaneously.
+    fn commit_gate(&mut self, gate_at: u64) -> Result<(), RunModeError> {
+        let _ = gate_at;
+        Err(RunModeError::NotBuilt { what: "transactional hot-patch gate commit on this memory implementation" })
+    }
+    /// Atomically publishes a live comptime/shader blob under `asset_id`, returning its new
+    /// generation.
+    fn publish_hot_blob(&mut self, asset_id: u64, bytes: &[u8]) -> Result<u64, RunModeError> {
+        let _ = (asset_id, bytes);
+        Ok(1)
+    }
 }
 
 /// Where a static's datum lies (blaze-code datum.rs `Place`): never written, in the code area
@@ -898,9 +930,67 @@ impl<'a> TierUpTracker<'a> {
         prev
     }
 
+    fn reset_cold(&mut self, slot: SlotId) {
+        self.ensure_slot(slot);
+        if let Some(cell) = self.states.get(slot.index()) {
+            let prev = TierState::from_u8(cell.swap(TierState::Cold.as_u8(), Ordering::AcqRel));
+            if prev == TierState::Queued {
+                self.inflight = self.inflight.saturating_sub(1);
+            }
+        }
+    }
+
     fn can_arm_counter(&self) -> bool {
         self.enabled && self.counted < MAX_COUNTED_SLOTS
     }
+}
+
+/// Hard cap on retired code/gate entries retained in the hot-patch generation ring (Rule 18).
+/// Replaced code remains pinned in the append-only JIT code area so any in-flight call frames
+/// executing old instructions return safely.
+pub const MAX_RETIRED_PAGES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RetiredCodeEntry {
+    generation: u64,
+    slot: SlotId,
+    addr: u64,
+}
+
+struct RetiredCodeRing<'a> {
+    entries: AVec<'a, RetiredCodeEntry>,
+    head: usize,
+    total_retired: u64,
+}
+
+impl<'a> RetiredCodeRing<'a> {
+    fn new(alloc: Alloc<'a>) -> RetiredCodeRing<'a> {
+        RetiredCodeRing { entries: Vec::new_in(alloc), head: 0, total_retired: 0 }
+    }
+
+    fn push(&mut self, generation: u64, slot: SlotId, addr: u64) {
+        if addr == 0 {
+            return;
+        }
+        let entry = RetiredCodeEntry { generation, slot, addr };
+        if self.entries.len() < MAX_RETIRED_PAGES {
+            self.entries.push(entry);
+        } else {
+            self.entries[self.head] = entry;
+            self.head = (self.head + 1) % MAX_RETIRED_PAGES;
+        }
+        self.total_retired = self.total_retired.saturating_add(1);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct PendingPatch<'a> {
+    txn: Txn,
+    binds: AVec<'a, PatchBind>,
+    together: bool,
 }
 
 /// Verified SOTA `CodeRecord` bytes delivered via `TierUpDown::Ready`, held under `BYTES_HELD_MOST`.
@@ -984,6 +1074,16 @@ pub struct RunMode<'a> {
     tier_up: TierUpTracker<'a>,
     /// Verified SOTA `CodeRecord` bytes delivered inline via `TierUpDown::Ready`.
     tier_up_records: TierUpRecords<'a>,
+    /// Per-local-slot live `FnSigHash` enforced on every `Down::PatchSlot` transaction.
+    sig_hashes: AVec<'a, Option<FnSigHash>>,
+    /// Queued live `Down::PatchSlot` transactions waiting for `Act::HotPatch`.
+    pending_patches: ADeque<'a, PendingPatch<'a>>,
+    /// Queued live `Down::UpdateBlob` updates waiting for `Act::UpdateBlob`.
+    pending_blobs: ADeque<'a, (u64, AVec<'a, u8>)>,
+    /// Bounded generation ring of retired code/gate addresses pinned for in-flight call frames.
+    retired_code: RetiredCodeRing<'a>,
+    /// Monotonic hot-reload generation counter incremented on each committed `Down::PatchSlot`.
+    hot_generation: u64,
     alloc: Alloc<'a>,
 }
 
@@ -1027,8 +1127,23 @@ impl<'a> RunMode<'a> {
             received: received::Received::new(alloc),
             tier_up: TierUpTracker::new(alloc),
             tier_up_records: TierUpRecords::new(alloc),
+            sig_hashes: Vec::new_in(alloc),
+            pending_patches: VecDeque::new_in(alloc),
+            pending_blobs: VecDeque::new_in(alloc),
+            retired_code: RetiredCodeRing::new(alloc),
+            hot_generation: 0,
             alloc,
         }
+    }
+
+    /// Current live hot-patch generation (0 before any hot patch commits).
+    pub fn hot_generation(&self) -> u64 {
+        self.hot_generation
+    }
+
+    /// Number of retired code/gate entries currently pinned in the bounded generation ring.
+    pub fn retired_code_count(&self) -> usize {
+        self.retired_code.len()
     }
 
     /// Current tiering state of `slot` (`Cold`, `Queued`, or `Sota`).
@@ -1176,6 +1291,37 @@ impl<'a> RunMode<'a> {
         }
         match down {
             Down::Bytes { record, at, total, part } => self.received.part(record, at, total, part),
+            Down::SlotSig { pairs } => {
+                for SlotSig { slot, sig_hash } in pairs.iter() {
+                    let local = self.slots.local(slot)?;
+                    self.set_sig_hash(local, sig_hash);
+                }
+                Ok(())
+            }
+            Down::PatchSlot { txn, binds, together } => {
+                let mut owned: AVec<'a, PatchBind> = Vec::new_in(self.alloc);
+                for bind in binds.iter() {
+                    if owned.len() <= MAX_PATCH_BINDS {
+                        owned.push(bind);
+                    }
+                }
+                self.pending_patches.push_back(PendingPatch { txn, binds: owned, together });
+                out.push(Act::HotPatch);
+                Ok(())
+            }
+            Down::UpdateBlob { asset_id, bytes } => {
+                if bytes.len() > MAX_HOT_BLOB_BYTES {
+                    return Err(RunModeError::Wire(WireError::Range {
+                        at: 0,
+                        what: "UpdateBlob payload exceeds MAX_HOT_BLOB_BYTES",
+                    }));
+                }
+                let mut owned: AVec<'a, u8> = Vec::new_in(self.alloc);
+                owned.extend_from_slice(bytes);
+                self.pending_blobs.push_back((asset_id, owned));
+                out.push(Act::UpdateBlob);
+                Ok(())
+            }
             Down::Declare { pairs } => {
                 for Declared { symbol, slot: wire } in pairs.iter() {
                     let (local, new) = self.declare_pair(symbol, wire)?;
@@ -1741,6 +1887,359 @@ impl<'a> RunMode<'a> {
             memory.note(fault_report::Row::new(fault_report::Kind::Relro, relro_at, relro.len() as u64, symbol, record));
         }
         Ok(())
+    }
+
+    fn set_sig_hash(&mut self, slot: SlotId, sig_hash: FnSigHash) {
+        let idx = slot.index();
+        if self.sig_hashes.len() <= idx {
+            self.sig_hashes.resize(idx + 1, None);
+        }
+        self.sig_hashes[idx] = Some(sig_hash);
+    }
+
+    fn sig_hash(&self, slot: SlotId) -> Option<FnSigHash> {
+        self.sig_hashes.get(slot.index()).copied().flatten()
+    }
+
+    fn emit_hot_patch_up(&mut self, msg: HotPatchUp) -> Result<(), RunModeError> {
+        msg.encode(self.next_id, &mut self.outbox)?;
+        self.next_id += 1;
+        Ok(())
+    }
+
+    /// Carries [`Act::HotPatch`]: validates every bind in the queued [`Down::PatchSlot`]
+    /// transaction (including the [`FnSigHash`] ABI safety gate) BEFORE mutating any live slot,
+    /// places new machine code into fresh code-area pages (`Step::Copy -> Flush -> Register`),
+    /// swaps slot words atomically (via a commit gate when `together && binds.len() > 1`),
+    /// retreats any SOTA caller that inlined an edited callee, pins retired body/gate addresses
+    /// in the bounded generation ring, and emits [`HotPatchUp::HotPatchAck`] or
+    /// [`HotPatchUp::HotPatchRefused`] without killing the running child process.
+    pub fn apply_hot_patch(
+        &mut self,
+        source: &impl RecordSource,
+        memory: &mut impl Memory,
+        plant: Plant,
+    ) -> Result<(), RunModeError> {
+        let Some(pending) = self.pending_patches.pop_front() else {
+            return Ok(());
+        };
+        let txn = pending.txn;
+        let binds = pending.binds;
+        let together = pending.together;
+
+        if binds.is_empty() || binds.len() > MAX_PATCH_BINDS {
+            return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                txn,
+                slot: Slot(0),
+                reason: HotPatchRefuse::InvalidBatch,
+            });
+        }
+
+        // Phase 1: Validate ALL binds atomically before placing or mutating anything.
+        let mut resolved: AVec<'_, (SlotId, PatchBind)> = Vec::with_capacity_in(binds.len(), self.alloc);
+        for &bind in binds.iter() {
+            let Ok(local) = self.slots.local(bind.slot) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::SlotNotDeclared,
+                });
+            };
+            if resolved.iter().any(|&(prev, _)| prev == local) {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::DuplicateSlot,
+                });
+            }
+            if let Some(expected) = self.sig_hash(local)
+                && expected != bind.sig_hash
+            {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::SigMismatch { expected, got: bind.sig_hash },
+                });
+            }
+            // Verify record bytes exist and decode cleanly before reserving or modifying anything.
+            let mut scratch = std::vec::Vec::new();
+            let raw = match self.tier_up_records.get(bind.record) {
+                Some(bytes) => bytes,
+                None => match self.received.bytes_of(bind.record, source, &mut scratch) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordUnavailable,
+                        });
+                    }
+                },
+            };
+            let Ok(view) = CodeView::read(raw) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            };
+            if blaze_code::unwind::read(view).is_err() {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            }
+            resolved.push((local, bind));
+        }
+
+        // Phase 2: Place every new body into fresh code pages (`Copy -> Flush -> Register`),
+        // without changing any live slot word yet.
+        struct PlacedPatch {
+            local: SlotId,
+            wire: Slot,
+            symbol: CodeSymbol,
+            record: RecordId,
+            sig_hash: FnSigHash,
+            old_body: u64,
+            new_body: u64,
+            code_len: u64,
+            relro_at: u64,
+            relro_len: u64,
+        }
+        let mut placed: AVec<'_, PlacedPatch> = Vec::with_capacity_in(resolved.len(), self.alloc);
+        let personality = self.personality_at(&*memory);
+        for &(local, bind) in resolved.iter() {
+            let mut scratch = std::vec::Vec::new();
+            let raw = match self.tier_up_records.get(bind.record) {
+                Some(bytes) => bytes,
+                None => match self.received.bytes_of(bind.record, source, &mut scratch) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordUnavailable,
+                        });
+                    }
+                },
+            };
+            let Ok(view) = CodeView::read(raw) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            };
+            let Ok(unwind) = blaze_code::unwind::read(view) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            };
+            let code_at = match memory.reserve(view.code().len(), 1 << view.code_align()) {
+                Ok(at) => at,
+                Err(RunModeError::AreaFull { .. }) => {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: bind.slot,
+                        reason: HotPatchRefuse::AreaFull,
+                    });
+                }
+                Err(why) => return Err(why),
+            };
+            let relro_at = match memory.reserve(view.relro().len(), 1 << view.relro_align()) {
+                Ok(at) => at,
+                Err(RunModeError::AreaFull { .. }) => {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: bind.slot,
+                        reason: HotPatchRefuse::AreaFull,
+                    });
+                }
+                Err(why) => return Err(why),
+            };
+            let mut code: AVec<'_, u8> = Vec::from_elem_in(0, view.code().len(), self.alloc);
+            let mut relro: AVec<'_, u8> = Vec::from_elem_in(0, view.relro().len(), self.alloc);
+            let symbol = self.slots.symbol(local);
+            {
+                let mut binder = Binder {
+                    slots: &mut self.slots,
+                    statics: &self.statics,
+                    thread_locals: &mut self.thread_locals,
+                    memory: &mut *memory,
+                    names: Names::Code(view),
+                    record: bind.record,
+                    refused: None,
+                };
+                let ok = blaze_code::place::place_resolved(
+                    &view,
+                    symbol,
+                    At { code: code_at, relro: relro_at },
+                    &mut binder,
+                    &mut code,
+                    &mut relro,
+                    &[],
+                );
+                if binder.refused.is_some() || ok.is_err() {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: bind.slot,
+                        reason: HotPatchRefuse::RecordInvalid,
+                    });
+                }
+            }
+            let mut entry_bytes: AVec<'_, u8> = Vec::new_in(self.alloc);
+            let entry = match unwind.frame() {
+                None => None,
+                Some(_) => {
+                    if eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut entry_bytes).is_err() {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordInvalid,
+                        });
+                    }
+                    let entry_at = match memory.reserve(entry_bytes.len(), 8) {
+                        Ok(at) => at,
+                        Err(RunModeError::AreaFull { .. }) => {
+                            return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                                txn,
+                                slot: bind.slot,
+                                reason: HotPatchRefuse::AreaFull,
+                            });
+                        }
+                        Err(why) => return Err(why),
+                    };
+                    let Ok(parts) = eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut entry_bytes) else {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordInvalid,
+                        });
+                    };
+                    Some((entry_at, parts))
+                }
+            };
+            let placing = Placing {
+                slot: local,
+                code_at,
+                code: &code,
+                relro_at,
+                relro: &relro,
+                entry: entry.map(|(at, parts)| (at, &entry_bytes[..], parts)),
+            };
+            // Exact `code_unwind` ordering: Copy -> Flush -> Register before ANY slot store.
+            let _ = plant;
+            memory.carry(Step::Copy, &placing)?;
+            memory.carry(Step::Flush, &placing)?;
+            memory.carry(Step::Register, &placing)?;
+
+            let old_body = if local.0 < self.observe.len() {
+                self.observe.body(Slot(local.0)).unwrap_or(0)
+            } else {
+                0
+            };
+            placed.push(PlacedPatch {
+                local,
+                wire: bind.slot,
+                symbol,
+                record: bind.record,
+                sig_hash: bind.sig_hash,
+                old_body,
+                new_body: code_at,
+                code_len: code.len() as u64,
+                relro_at,
+                relro_len: relro.len() as u64,
+            });
+        }
+
+        // Phase 3: Atomic slot-word commit!
+        // When `together && placed.len() > 1` and every slot has a live `old_body`, install a
+        // transactional commit gate (`flag = 0 -> point slots to gate -> store 1 -> direct slots`)
+        // so all patched functions switch together in one atomic `SeqCst` store.
+        let mut gate_to_retire: Option<u64> = None;
+        if together && placed.len() > 1 && placed.iter().all(|p| p.old_body != 0) {
+            let mut pairs: AVec<'_, (u64, u64)> = Vec::with_capacity_in(placed.len(), self.alloc);
+            for p in placed.iter() {
+                pairs.push((p.old_body, p.new_body));
+            }
+            let mut gate_entries: AVec<'_, u64> = Vec::with_capacity_in(placed.len(), self.alloc);
+            let gate_at = match memory.install_gate(pairs.as_slice(), &mut gate_entries) {
+                Ok(at) => at,
+                Err(RunModeError::AreaFull { .. }) => {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: placed[0].wire,
+                        reason: HotPatchRefuse::AreaFull,
+                    });
+                }
+                Err(why) => return Err(why),
+            };
+            let mut obs_writes = empty_obs_writes(self.alloc);
+            for (p, &entry_addr) in placed.iter().zip(gate_entries.iter()) {
+                self.observe.route_via_gate(Slot(p.local.0), entry_addr, &mut obs_writes);
+            }
+            apply_observe_writes(memory, &obs_writes)?;
+            memory.commit_gate(gate_at)?;
+            gate_to_retire = Some(gate_at);
+        }
+
+        self.hot_generation = self.hot_generation.saturating_add(1);
+        let generation = self.hot_generation;
+        let mut retreated_total = 0u32;
+        let mut obs_writes = empty_obs_writes(self.alloc);
+        for p in placed.iter() {
+            obs_writes.clear();
+            self.observe.publish(Slot(p.local.0), p.new_body, &mut obs_writes);
+            retreated_total = retreated_total.saturating_add(
+                self.observe.invalidate_inliners(Slot(p.local.0), &mut obs_writes),
+            );
+            apply_observe_writes(memory, &obs_writes)?;
+            self.set_sig_hash(p.local, p.sig_hash);
+            self.tier_up.reset_cold(p.local);
+            if p.old_body != 0 {
+                self.retired_code.push(generation, p.local, p.old_body);
+            }
+            memory.note(fault_report::Row::new(
+                fault_report::Kind::Code,
+                p.new_body,
+                p.code_len,
+                p.symbol,
+                p.record,
+            ));
+            if p.relro_len > 0 {
+                memory.note(fault_report::Row::new(
+                    fault_report::Kind::Relro,
+                    p.relro_at,
+                    p.relro_len,
+                    p.symbol,
+                    p.record,
+                ));
+            }
+        }
+        if let Some(gate_at) = gate_to_retire {
+            self.retired_code.push(generation, placed[0].local, gate_at);
+        }
+
+        let patched_count = u32::try_from(placed.len()).unwrap_or(u32::MAX);
+        self.emit_hot_patch_up(HotPatchUp::HotPatchAck {
+            txn,
+            generation,
+            patched: patched_count,
+            retreated: retreated_total,
+        })
+    }
+
+    /// Carries [`Act::UpdateBlob`]: atomically swaps the live comptime/shader blob under
+    /// `asset_id` and emits [`HotPatchUp::BlobUpdated`].
+    pub fn apply_update_blob(&mut self, memory: &mut impl Memory) -> Result<(), RunModeError> {
+        let Some((asset_id, bytes)) = self.pending_blobs.pop_front() else {
+            return Ok(());
+        };
+        let generation = memory.publish_hot_blob(asset_id, bytes.as_slice())?;
+        self.emit_hot_patch_up(HotPatchUp::BlobUpdated { asset_id, generation })
     }
 }
 
@@ -2790,6 +3289,53 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             }
         }
     }
+
+    fn install_gate(
+        &mut self,
+        pairs: &[(u64, u64)],
+        out_entries: &mut AVec<'_, u64>,
+    ) -> Result<u64, RunModeError> {
+        let head = crate::arch::GATE_HEAD as usize;
+        let entry_size = crate::arch::GATE_ENTRY as usize;
+        let align = crate::arch::GATE_ALIGN as usize;
+        let total = head
+            .checked_add(pairs.len().saturating_mul(entry_size))
+            .ok_or(RunModeError::AreaFull { want: u64::MAX, left: 0 })?;
+        let gate_at = self.reserve(total, align)?;
+        let gate_off = self.offset(gate_at);
+        // Flag = 0: every call routed through the gate executes `old_body` until `commit_gate`.
+        self.code.copy_raw(gate_off, &[0u8; 8]).map_err(RunModeError::Sys)?;
+        for (idx, &(old_body, new_body)) in pairs.iter().enumerate() {
+            let entry_at = gate_at + (head + idx * entry_size) as u64;
+            let bytes = crate::arch::gate_entry(entry_at, gate_at, old_body, new_body)
+                .map_err(RunModeError::Reach)?;
+            self.code
+                .copy_raw(gate_off + head + idx * entry_size, &bytes)
+                .map_err(RunModeError::Sys)?;
+            out_entries.push(entry_at);
+        }
+        self.code.flush_range(gate_off, total).map_err(RunModeError::Sys)?;
+        Ok(gate_at)
+    }
+
+    fn commit_gate(&mut self, gate_at: u64) -> Result<(), RunModeError> {
+        self.code.store(self.offset(gate_at), 1).map_err(RunModeError::Sys)
+    }
+
+    fn publish_hot_blob(&mut self, asset_id: u64, bytes: &[u8]) -> Result<u64, RunModeError> {
+        crate::hot_blob::LIVE_BLOBS.publish(asset_id, bytes).map_err(|err| match err {
+            crate::hot_blob::BlobError::TableFull { .. }
+            | crate::hot_blob::BlobError::RetiredFull { .. } => {
+                RunModeError::DataFull { want: bytes.len() as u64, left: 0 }
+            }
+            crate::hot_blob::BlobError::TooLarge { .. } => {
+                RunModeError::Wire(WireError::Range {
+                    at: 0,
+                    what: "UpdateBlob payload exceeds MAX_HOT_BLOB_BYTES",
+                })
+            }
+        })
+    }
 }
 
 /// The driver's clock: `CLOCK_MONOTONIC`, read at its edge.
@@ -3445,6 +3991,8 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 Act::Statics => mode.place_statics(source, &mut memory),
                 Act::ThreadLocals => mode.make_thread_locals(&mut memory),
                 Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
+                Act::HotPatch => mode.apply_hot_patch(source, &mut memory, Plant::None),
+                Act::UpdateBlob => mode.apply_update_blob(&mut memory),
                 Act::Wake { thread, slot } => {
                     match waiting.iter().position(|(at, who, _)| *at == slot && *who == thread) {
                         Some(index) => {
@@ -3551,6 +4099,8 @@ mod native;
 mod personality;
 mod received;
 mod thread_locals;
+#[cfg(all(test, target_arch = "aarch64"))]
+mod hot_patch_tests;
 
 /// Carries `Act::Native`: the library `mode` was told opened from `source`'s folder and its words
 /// and pointer cells filled ([`RunMode::load_native`] through [`crate::native_lib::DlNatives`]),

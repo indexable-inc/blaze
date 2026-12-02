@@ -1273,31 +1273,78 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
-            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`, `#![blaze::sans_io]`, and `#[blaze::coarse_key]` marks.
+            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`,
+            // `#![blaze::sans_io]`, `#[blaze::coarse_key]`, `#[blaze::pod]`, `#[blaze::zeroable]`,
+            // and `#[blaze::immovable]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
             let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
             let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
             let sans_io = if a.sans_io { TypeAttrs::SANS_IO } else { 0 };
             let coarse_key = if a.coarse_key { TypeAttrs::COARSE_KEY } else { 0 };
-            let base = args | capability | handle | sans_io | coarse_key;
+            let pod = if a.pod { TypeAttrs::POD } else { 0 };
+            let zeroable = if a.zeroable { TypeAttrs::ZEROABLE } else { 0 };
+            let immovable = if a.immovable { TypeAttrs::IMMOVABLE } else { 0 };
+            let repr_c = if a.repr.c { TypeAttrs::REPR_C } else { 0 };
+            let repr_transparent = if a.repr.transparent { TypeAttrs::REPR_TRANSPARENT } else { 0 };
+            let interior_mut = if a.repr.hide_niche { TypeAttrs::INTERIOR_MUT } else { 0 };
+            let valid_restricted = if a.valid.start.is_some() || a.valid.end.is_some() {
+                TypeAttrs::SCALAR_VALID_RANGE_RESTRICTED
+            } else {
+                0
+            };
+            let valid_nonzero = if a.valid.start.is_some_and(|s| s > 0) {
+                TypeAttrs::SCALAR_VALID_RANGE_NONZERO
+            } else {
+                0
+            };
+            let enum_no_zero = if a.kind == tc::AdtKind::Enum
+                && !a.discrs.is_empty()
+                && !a.discrs.iter().any(|&d| d == 0)
+            {
+                TypeAttrs::ENUM_NO_ZERO_DISCR
+            } else {
+                0
+            };
+            let base = args
+                | capability
+                | handle
+                | sans_io
+                | coarse_key
+                | pod
+                | zeroable
+                | immovable
+                | repr_c
+                | repr_transparent
+                | interior_mut
+                | valid_restricted
+                | valid_nonzero
+                | enum_no_zero;
             // `repr(packed)` in any form (`packed(N)`, `C, packed`): the layout's own fact
-            // (`ReprAttrs::packed`), answered for the capture analysis (TypeAttrs::PACKED).
+            // (`ReprAttrs::packed`), answered for the capture analysis (`TypeAttrs::PACKED`)
+            // and exact POD layout checking (`with_repr_packed_log2`).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };
             let auto_copy = if a.kind == tc::AdtKind::Struct && self.store.is_auto_copy_pub(self.names, self.keys, item) {
                 TypeAttrs::AUTO_COPY_PUB
             } else {
                 0
             };
-            return Ok(match a.kind {
+            let attrs = match a.kind {
                 tc::AdtKind::Enum => TypeAttrs(base).with_discr(super::heads::discr_ty(a.repr)),
                 tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | auto_copy),
                 _ => TypeAttrs(base | packed | auto_copy),
-            });
+            };
+            return Ok(attrs.with_repr_align_log2(a.repr.align).with_repr_packed_log2(a.repr.packed));
         }
         if let Some(f) = self.store.fns.get(&item) {
             let mut attrs = super::fn_attrs::fn_type_attrs(f);
             if self.names.in_sans_io_scope(f.lib, f.module) {
                 attrs = TypeAttrs(attrs.0 | TypeAttrs::SANS_IO);
+            }
+            if matches!(
+                super::item_shown::ItemShown::of(self.names, &*self.keys, item).path(),
+                Some("core::mem::swap" | "core::mem::replace" | "core::mem::take")
+            ) {
+                attrs = TypeAttrs(attrs.0 | TypeAttrs::MOVES_POINTED_MUT);
             }
             return Ok(attrs);
         }

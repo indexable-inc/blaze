@@ -48,6 +48,8 @@ pub use const_block::lower_const_block;
 /// Step 1 of an `.await` whose future is not its operand: `into_future` by its recorded head.
 mod await_call;
 #[cfg(test)]
+mod adversarial_soundness_tests;
+#[cfg(test)]
 mod hidden_call_tests;
 /// A const argument in a declared type holds no position (tempo 1120's two largest groups).
 #[cfg(test)]
@@ -2077,7 +2079,7 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
         | PNode::ConstValue { .. }
         | PNode::ConstParam(_)
         | PNode::Ref(Mutbl::Not, _) => Some(true),
-        PNode::Ref(Mutbl::Mut, _) => Some(false),
+        PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) => Some(false),
         PNode::Param(i) => Some(walk.facts.param_copy(i)),
         PNode::Alias { .. } | PNode::Opaque(..) => Some(walk.facts.alias_copy(root)),
         PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) if l.len == 0 => Some(true),
@@ -2129,7 +2131,7 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
             | PNode::ConstValue { .. }
             | PNode::ConstParam(_)
             | PNode::Ref(Mutbl::Not, _) => {}
-            PNode::Ref(Mutbl::Mut, _) => return set_false(),
+            PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) => return set_false(),
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                 let s = list(l).ok_or_else(|| on_err(CopyWalkError::Malformed))?;
                 stack.extend_from_slice(s);
@@ -2971,7 +2973,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 },
             }
             match node {
-                PNode::Ref(_, i) => stack.push(i),
+                PNode::Ref(_, i) | PNode::OutRef(i) => stack.push(i),
                 PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) => stack.push(i),
                 PNode::Array(i, _) => stack.push(i),
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) => stack.extend_from_slice(self.list(l, e)?),
@@ -3343,7 +3345,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 DropMode::Glue | DropMode::Strict => OriginLive::Full,
             };
             match self.node(ty, e)? {
-                PNode::Ref(_, i) => {
+                PNode::Ref(_, i) | PNode::OutRef(i) => {
                     if mode == DropMode::Strict {
                         todo.push(Step::Ty(i, DropMode::Strict));
                         todo.push(Step::Pos(OriginLive::Full));
@@ -3660,6 +3662,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         let len = self.npos_d(child, e)?;
                         info = PInfo { start: pi.start + 1, len, exact: true, deref: if m == Mutbl::Mut { 2 } else { 1 }, ..info };
                     }
+                    (Proj::Deref, PNode::OutRef(_)) => {
+                        let len = self.npos_d(child, e)?;
+                        info = PInfo { start: pi.start + 1, len, exact: true, deref: 2, ..info };
+                    }
                     (Proj::Deref, PNode::Ptr(..)) => {
                         let len = self.npos_d(child, e)?;
                         info = PInfo { start: pi.start, len, exact: len == pi.len, deref: 3, ..info };
@@ -3723,6 +3729,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             // stopped here and dropped `'a: 'r` for `&'r mut *(*s).f` with `s: &'a mut W`.
             let mutbl = match (parent_ty.wrap, self.node(parent_ty.ty, e)?) {
                 (Some(m), _) | (None, PNode::Ref(m, _)) => Some(m),
+                (None, PNode::OutRef(_)) => Some(Mutbl::Mut),
                 _ => None,
             };
             info.deref = if mutbl == Some(Mutbl::Mut) { 2 } else { 1 };
@@ -4964,6 +4971,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for (i, &p) in body.params.iter().enumerate() {
             let l = Local(1 + i as u32);
             let ty = self.local_ty[l.0 as usize];
+            if ty.wrap.is_none() && matches!(self.tys.node(ty.ty), Ok(PNode::OutRef(_))) {
+                self.b.mark_out_param(l);
+            }
             let pl = self.place_of(l);
             match body.pats.get(p.ix()) {
                 Some(Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none() => {
@@ -5105,7 +5115,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse(Form::Bound, e);
             }
             match self.node(t, e)? {
-                PNode::Ref(_, i) => {
+                PNode::Ref(_, i) | PNode::OutRef(i) => {
                     out.push((at, self.npos(i, e)?));
                     stack.push((i, at + 1));
                 }
@@ -5156,7 +5166,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         }
                     }
                 }
-                PNode::Ref(_, i) => stack.push((i, at + 1, Some(at))),
+                PNode::Ref(_, i) | PNode::OutRef(i) => stack.push((i, at + 1, Some(at))),
                 PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push((i, at, ref_at)),
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                     let mut off = at;
@@ -5573,7 +5583,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse(Form::Bound, e);
             }
             match self.head_node(x, e)? {
-                PNode::Ref(_, i) => {
+                PNode::Ref(_, i) | PNode::OutRef(i) => {
                     regular += 1;
                     stack.push(i);
                 }
@@ -5626,7 +5636,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse(Form::Bound, e);
             }
             match self.head_node(x, e)? {
-                PNode::Ref(_, i) => {
+                PNode::Ref(_, i) | PNode::OutRef(i) => {
                     let Some(&r) = slots.get(at) else { return Ok(false) };
                     out.push(Some(r));
                     at += 1;
@@ -5761,6 +5771,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let opens = matches!(
                 (dn, bn),
                 (PNode::Ref(..), PNode::Ref(..))
+                    | (PNode::OutRef(_), PNode::OutRef(_))
                     | (PNode::Ptr(..), PNode::Ptr(..))
                     | (PNode::Slice(_), PNode::Slice(_))
                     | (PNode::Pat(..), PNode::Pat(..))
@@ -5819,7 +5830,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         out.push(None);
                     }
                 }
-                (PNode::Ref(_, di), PNode::Ref(_, bi)) => {
+                (PNode::Ref(_, di), PNode::Ref(_, bi)) | (PNode::OutRef(di), PNode::OutRef(bi)) => {
                     let Some(&r) = laid.get(at) else { return Ok(false) };
                     out.push(r);
                     at += 1;
@@ -7761,7 +7772,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.project(p, v.ty, Proj::Deref, out, false, e);
             }
             match self.node(v.ty.ty, e)? {
-                PNode::Ref(..) | PNode::Ptr(..) => {
+                PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                     let p = self.as_place(v, e)?;
                     return self.project(p, v.ty, Proj::Deref, out, false, e);
                 }
@@ -8439,7 +8450,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             At::Place(p) => {
-                let kind = if m == Mutbl::Mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                let kind = if matches!(self.expr(e)?, Expr::OutRef { .. }) {
+                    BorrowKind::Out
+                } else if m == Mutbl::Mut {
+                    BorrowKind::Mut
+                } else {
+                    BorrowKind::Shared
+                };
                 let view = self.take_arg_view(e);
                 let _ = self.borrow_with_view(p, v.ty, kind, view, t, e)?;
                 // Temporary lifetime extension: the operand of an extending borrow in a `let`
@@ -13457,8 +13474,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return Ok(true);
         }
         let (na, nb) = (self.node(a, e)?, self.node(b, e)?);
-        if matches!(na, PNode::Alias { .. } | PNode::Opaque(..) | PNode::Ref(..))
-            || matches!(nb, PNode::Alias { .. } | PNode::Opaque(..) | PNode::Ref(..))
+        if matches!(na, PNode::Alias { .. } | PNode::Opaque(..) | PNode::Ref(..) | PNode::OutRef(_))
+            || matches!(nb, PNode::Alias { .. } | PNode::Opaque(..) | PNode::Ref(..) | PNode::OutRef(_))
         {
             return Ok(false);
         }
@@ -13493,7 +13510,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             {
                 continue;
             }
-            if matches!(na, PNode::Ref(..)) != matches!(nb, PNode::Ref(..)) {
+            if matches!(na, PNode::Ref(..)) != matches!(nb, PNode::Ref(..))
+                || matches!(na, PNode::OutRef(_)) != matches!(nb, PNode::OutRef(_))
+            {
                 return Ok(false);
             }
             if matches!(na, PNode::Alias { .. } | PNode::Opaque(..))
@@ -13514,6 +13533,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             };
             match (na, nb) {
                 (PNode::Ref(_, pa), PNode::Ref(_, pb))
+                | (PNode::OutRef(pa), PNode::OutRef(pb))
                 | (PNode::Ptr(_, pa), PNode::Ptr(_, pb))
                 | (PNode::Slice(pa), PNode::Slice(pb)) => {
                     if !push_pair(pa, pb) {

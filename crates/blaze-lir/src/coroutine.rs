@@ -121,6 +121,38 @@ pub struct Shape {
     pub unresumed: Block,
 }
 
+/// Deterministic identity of one durable coroutine suspension point, hashed via BLAKE3 from
+/// item-relative function identity + suspend ordinal + field layout (never memory addresses;
+/// rules 21 & 25).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct SuspendPointId(pub u64);
+
+impl SuspendPointId {
+    /// Derives a deterministic `SuspendPointId` from `fn_identity`, suspend `ordinal`, and
+    /// `layout_digest` under the domain `"blaze serverless suspend point v1"`.
+    pub fn derive(
+        fn_identity: blaze_ids::ContentId,
+        ordinal: u32,
+        layout_digest: blaze_ids::ContentId,
+    ) -> Self {
+        let mut hasher = blaze_ids::Hasher::new("blaze serverless suspend point v1");
+        hasher.id(&fn_identity);
+        hasher.update(&ordinal.to_le_bytes());
+        hasher.id(&layout_digest);
+        let digest = hasher.finish();
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&digest.0[..8]);
+        Self(u64::from_le_bytes(bytes))
+    }
+}
+
+impl fmt::Display for SuspendPointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sp#{:016x}", self.0)
+    }
+}
+
 /// What a field of the state holds, by its name in the body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Saved {
@@ -136,6 +168,8 @@ pub struct StateField {
     pub size: u32,
     /// The log2 of its alignment.
     pub align: u8,
+    /// The LIR type of a saved SSA value (`Ty::NONE` for an untyped `Saved::Slot`).
+    pub ty: Ty,
 }
 
 /// The state's layout: what the seam's `LayoutFacts::coroutine` answers from.
@@ -151,6 +185,118 @@ pub struct StateLayout<A: Allocator> {
     pub points: u32,
     /// The kept slots and values, in offset order.
     pub fields: Vec<StateField, A>,
+    /// Deterministic `SuspendPointId(u64)` stamped for each suspend ordinal `0..points`.
+    pub suspend_point_ids: Vec<SuspendPointId, A>,
+}
+
+impl<A: Allocator> StateLayout<A> {
+    /// Deterministic BLAKE3 digest of this layout's structural shape and field types (item-relative,
+    /// independent of host memory addresses).
+    pub fn layout_digest(&self) -> blaze_ids::ContentId {
+        let mut h = blaze_ids::Hasher::new("blaze serverless state layout v1");
+        h.update(&self.size.to_le_bytes());
+        h.update(&[self.align]);
+        h.update(&self.tag_offset.to_le_bytes());
+        h.update(&self.tag_ty.0.to_le_bytes());
+        h.update(&self.points.to_le_bytes());
+        h.update(&(self.fields.len() as u32).to_le_bytes());
+        for f in self.fields.iter() {
+            let kind_tag: u8 = match f.what {
+                Saved::Slot(_) => 0,
+                Saved::Value(_) => 1,
+            };
+            h.update(&[kind_tag]);
+            h.update(&f.offset.to_le_bytes());
+            h.update(&f.size.to_le_bytes());
+            h.update(&[f.align]);
+            h.update(&f.ty.0.to_le_bytes());
+        }
+        h.finish()
+    }
+
+    /// Deterministically stamps `suspend_point_ids` for all ordinals `0..self.points` from
+    /// `fn_identity` and this layout's structural digest.
+    pub fn stamp_suspend_point_ids(&mut self, fn_identity: blaze_ids::ContentId) {
+        let layout_digest = self.layout_digest();
+        self.suspend_point_ids.clear();
+        self.suspend_point_ids.reserve(self.points as usize);
+        for ordinal in 0..self.points {
+            self.suspend_point_ids
+                .push(SuspendPointId::derive(fn_identity, ordinal, layout_digest));
+        }
+    }
+
+    /// Returns the stamped [`SuspendPointId`] for suspend ordinal `ordinal`, if present.
+    #[inline]
+    pub fn suspend_point_id(&self, ordinal: u32) -> Option<SuspendPointId> {
+        self.suspend_point_ids.get(ordinal as usize).copied()
+    }
+}
+
+/// Deterministic, item-relative BLAKE3 digest over a LIR [`View`]'s semantic columns (excluding
+/// debug spans/source positions/host paths). Shared by `coroutine` and `tenant_cert` (rule 30).
+pub(crate) fn canonical_view_digest(view: &View<'_>) -> blaze_ids::ContentId {
+    let mut h = blaze_ids::Hasher::new("blaze serverless lir code v1");
+    h.update(&crate::VERSION.to_le_bytes());
+    h.update(&view.head.ptr_bits.to_le_bytes());
+    h.update(&view.head.sig.to_le_bytes());
+    h.update(&view.head.attrs.to_le_bytes());
+
+    h.part(view.ops);
+    h.part(view.flags);
+    h.update(&(view.tys.len() as u32).to_le_bytes());
+    for &t in view.tys {
+        h.update(&t.to_le_bytes());
+    }
+    h.update(&(view.data.len() as u32).to_le_bytes());
+    for &d in view.data {
+        h.update(&d.to_le_bytes());
+    }
+    h.update(&(view.extra.len() as u32).to_le_bytes());
+    for &e in view.extra {
+        h.update(&e.to_le_bytes());
+    }
+    h.update(&(view.block_starts.len() as u32).to_le_bytes());
+    for &bs in view.block_starts {
+        h.update(&bs.to_le_bytes());
+    }
+    h.part(view.block_kinds);
+    h.update(&(view.compounds.len() as u32).to_le_bytes());
+    for c in view.compounds {
+        h.update(&c.first.to_le_bytes());
+        h.update(&c.len.to_le_bytes());
+    }
+    h.update(&(view.compound_tys.len() as u32).to_le_bytes());
+    for &t in view.compound_tys {
+        h.update(&t.to_le_bytes());
+    }
+    h.update(&(view.sigs.len() as u32).to_le_bytes());
+    for s in view.sigs {
+        h.update(&s.first.to_le_bytes());
+        h.update(&s.params.to_le_bytes());
+        h.update(&s.rets.to_le_bytes());
+        h.update(&[s.conv, s.bits]);
+    }
+    h.update(&(view.sig_params.len() as u32).to_le_bytes());
+    for p in view.sig_params {
+        h.update(&p.facts.to_le_bytes());
+        h.update(&p.ty.to_le_bytes());
+        h.update(&[p.ext, p.kind]);
+    }
+    h.update(&(view.refs.len() as u32).to_le_bytes());
+    for r in view.refs {
+        h.update(&r.place.to_le_bytes());
+        h.update(&r.kind.to_le_bytes());
+    }
+    h.update(&(view.slots.len() as u32).to_le_bytes());
+    for s in view.slots {
+        h.update(&s.size.to_le_bytes());
+        h.update(&[s.align, s.kind]);
+    }
+    h.part(view.data_bytes);
+    h.part(view.names);
+    h.part(view.features);
+    h.finish()
 }
 
 /// What [`split`] makes of a body.
@@ -827,7 +973,7 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
     true
 }
 
-fn plan<S: Allocator + Copy, A: Allocator>(
+fn plan<S: Allocator + Copy, A: Allocator + Clone>(
     body: &Body<'_, S>,
     kept: &[bool],
     conflicts: &[u64],
@@ -841,7 +987,7 @@ fn plan<S: Allocator + Copy, A: Allocator>(
     let mut slot_offset = filled(kept.len(), NONE, alloc);
     let mut slot_row = filled(kept.len(), NONE, alloc);
     let mut home = filled(view.len(), DIRECT, alloc);
-    let mut fields = Vec::new_in(out_alloc);
+    let mut fields = Vec::new_in(out_alloc.clone());
     let mut sizes = Vec::new_in(*alloc);
     let mut rows = 0u32;
     for (slot, &keep) in kept.iter().enumerate() {
@@ -851,7 +997,7 @@ fn plan<S: Allocator + Copy, A: Allocator>(
                 return Err(CoroutineError::TooLarge);
             }
             sizes.push((rec.size, rec.align));
-            fields.push(StateField { what: Saved::Slot(SlotId(slot as u32)), offset: 0, size: rec.size, align: rec.align });
+            fields.push(StateField { what: Saved::Slot(SlotId(slot as u32)), offset: 0, size: rec.size, align: rec.align, ty: Ty::NONE });
         } else {
             slot_row[slot] = rows;
             rows += 1;
@@ -901,7 +1047,7 @@ fn plan<S: Allocator + Copy, A: Allocator>(
         // A scalar is aligned to its size; a vector to at most 16, since the state's own
         // accesses claim no alignment.
         let align = (size.next_power_of_two().trailing_zeros() as u8).min(4);
-        fields.push(StateField { what: Saved::Value(Value(value as u32)), offset: 0, size, align });
+        fields.push(StateField { what: Saved::Value(Value(value as u32)), offset: 0, size, align, ty });
     }
     // The values past the slots, one field each, by falling alignment then value. The key is
     // total, so the order is the same on any machine.
@@ -958,7 +1104,17 @@ fn plan<S: Allocator + Copy, A: Allocator>(
     if size > i32::MAX as u64 {
         return Err(CoroutineError::TooLarge);
     }
-    let layout = StateLayout { size: size as u32, align, tag_offset: tag_offset as u32, tag_ty, points, fields };
+    let suspend_point_ids = Vec::with_capacity_in(points as usize, out_alloc);
+    let mut layout = StateLayout {
+        size: size as u32,
+        align,
+        tag_offset: tag_offset as u32,
+        tag_ty,
+        points,
+        fields,
+        suspend_point_ids,
+    };
+    layout.stamp_suspend_point_ids(canonical_view_digest(&body.view));
     Ok(Plan { slot_offset, slot_row, home, layout })
 }
 

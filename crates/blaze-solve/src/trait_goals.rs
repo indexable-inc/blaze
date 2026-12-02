@@ -50,10 +50,24 @@ pub struct State {
     pub prefer_alias_bounds: bool,
     /// Assembly returned early (forced ambiguity, unknowable): no impls after.
     pub early: bool,
+    /// Goal arguments are global ground (non-coherence, non-alias self type, no params/infer/
+    /// non-rigid aliases): every `bound == 0` `ParamEnv` candidate is `global: true`, which
+    /// `merge` discards whenever any `Builtin`/`Impl` candidate succeeds, so we defer them until
+    /// after `assemble_impls` and skip them whenever `dones` is non-empty (#2964).
+    pub defer_global_env: bool,
+    /// Whether deferred global `ParamEnv` candidates have been checked/assembled.
+    pub global_env_done: bool,
 }
 
 impl State {
-    pub const NEW: State = State { self_ty: Ty::NONE, marker: false, prefer_alias_bounds: false, early: false };
+    pub const NEW: State = State {
+        self_ty: Ty::NONE,
+        marker: false,
+        prefer_alias_bounds: false,
+        early: false,
+        defer_global_env: false,
+        global_env_done: false,
+    };
 }
 
 #[track_caller]
@@ -111,19 +125,58 @@ pub fn assemble<T: Tys, F: Facts>(
         st.early = true;
         return Ok(AStep::Done);
     }
-    crate::alias::assemble_alias_bounds(cx, g, out)?;
-    assemble_env(cx, g, out)?;
-    crate::builtin::assemble(cx, g, def, out)?;
+    st.defer_global_env = is_global_ground_goal(cx, g);
+    // For `Sized`/`MetaSized`, assemble the `BuiltinSource::Trivial` candidate ahead of alias
+    // bounds and `ParamEnv` so `end_probe` can short-circuit trivial sizedness (e.g. primitives)
+    // and rigid alias self-bounds before probing unrelated `ParamEnv` alias clauses (#2964).
+    if matches!(def.lang, Some(Lang::Sized | Lang::MetaSized)) {
+        crate::builtin::assemble(cx, g, def, out)?;
+        crate::alias::assemble_alias_bounds(cx, g, out)?;
+        assemble_env(cx, g, st.defer_global_env, out)?;
+    } else {
+        crate::alias::assemble_alias_bounds(cx, g, out)?;
+        assemble_env(cx, g, st.defer_global_env, out)?;
+        crate::builtin::assemble(cx, g, def, out)?;
+    }
     Ok(AStep::Done)
+}
+
+/// Whether `g` is a non-coherence, non-alias global ground goal: every `bound == 0` `ParamEnv`
+/// assumption matching `g` necessarily normalizes to `g.args` (global), so `merge` discards all
+/// of them whenever any `Builtin`/`Impl` candidate succeeds.
+fn is_global_ground_goal<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, g: TraitGoal) -> bool {
+    if cx.mode == TypingMode::Coherence || matches!(cx.kind(g.self_ty), TyKind::Alias(..)) {
+        return false;
+    }
+    let non_global = Flags::HAS_PARAM
+        | Flags::HAS_PLACEHOLDER
+        | Flags::HAS_FREE_REGION
+        | Flags::HAS_INFER
+        | Flags::HAS_RE_INFER
+        | Flags::HAS_NON_RIGID_ALIAS
+        | Flags::HAS_BOUND;
+    if cx.tys.flags(g.self_ty).has(non_global) {
+        return false;
+    }
+    (0..g.args.len).all(|i| !cx.tys.flags(cx.resolve(cx.arg(g.args, i))).has(non_global))
 }
 
 /// `assemble_param_env_candidates`: every clause of the env the goal may match
 /// (`fast_reject_assumption`: the same trait and polarity, or a `MetaSized` goal against a
-/// `Sized` clause).
-fn assemble_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, g: TraitGoal, out: &mut Vec<Cand, Alloc<'_>>) -> Result<(), Stop> {
+/// `Sized` clause). When `skip_unquantified` is true, `bound == 0` clauses are deferred to
+/// [`assemble_deferred_global_env`].
+fn assemble_env<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>,
+    g: TraitGoal,
+    skip_unquantified: bool,
+    out: &mut Vec<Cand, Alloc<'_>>,
+) -> Result<(), Stop> {
     let meta = cx.lang(Lang::MetaSized)? == Some(g.trait_);
     let sized = if meta { cx.lang(Lang::Sized)? } else { None };
     for (i, c) in cx.env.iter().enumerate() {
+        if skip_unquantified && c.bound == 0 {
+            continue;
+        }
         let Pred::Trait { trait_, polarity, .. } = c.pred else { continue };
         let same = trait_ == g.trait_ && polarity == g.polarity;
         let sizedness = meta && Some(trait_) == sized && g.polarity == Polarity::Positive;
@@ -132,6 +185,31 @@ fn assemble_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, g: TraitGoal, out: 
         }
         // The probe classifies the matched assumption in its parameter environment.
         out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(i as u32))));
+    }
+    Ok(())
+}
+
+/// Assembles the `bound == 0` `ParamEnv` candidates deferred by [`assemble_env`] for a global
+/// ground goal when no `Builtin`/`Impl` candidate succeeded (last-resort global `ParamEnv` match).
+pub fn assemble_deferred_global_env<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>,
+    st: &State,
+    out: &mut Vec<Cand, Alloc<'_>>,
+) -> Result<(), Stop> {
+    let g = goal_of(cx, st)?;
+    let meta = cx.lang(Lang::MetaSized)? == Some(g.trait_);
+    let sized = if meta { cx.lang(Lang::Sized)? } else { None };
+    for (i, c) in cx.env.iter().enumerate() {
+        if c.bound != 0 {
+            continue;
+        }
+        let Pred::Trait { trait_, polarity, .. } = c.pred else { continue };
+        let same = trait_ == g.trait_ && polarity == g.polarity;
+        let sizedness = meta && Some(trait_) == sized && g.polarity == Polarity::Positive;
+        if !same && !sizedness {
+            continue;
+        }
+        out.push(Cand::new(Source::ParamEnv { global: true }, crate::assembly::Rule::Trait(Rule::Env(i as u32))));
     }
     Ok(())
 }
@@ -222,7 +300,7 @@ fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32
         if !ok {
             return Ok(Step::No);
         }
-        if clause.bound > 0 {
+        if clause.bound > 0 || matches!(cand.source, Source::ParamEnv { global: true }) {
             return Ok(Step::Done(Certainty::Yes));
         }
     }

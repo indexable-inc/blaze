@@ -74,11 +74,13 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
 /// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
 /// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
-/// 2026-11-27), `max_state_bytes` and `syscalls` (sans-IO machine state budget and syscall
-/// policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key boundary and
-/// effect checking, 2026-11-29). A stage that starts to check one, or the verdict that removes
-/// one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 66] = {
+/// 2026-11-27), `hot_state` (comptime-safe hot-reload state root, 2026-12-02), `immovable`
+/// (immovable self-referential types, 2026-12-02), `pod` and `zeroable` (compiler-verified
+/// plain-old-data, 2026-12-02), `max_state_bytes` and `syscalls` (sans-IO machine state budget
+/// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
+/// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
+/// that removes one, changes its `state` here and nowhere else.
+pub const KNOWN: [KnownAttr; 70] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -136,6 +138,14 @@ pub const KNOWN: [KnownAttr; 66] = {
         // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
         // `host-target-fact` reads it (rules.rs FILE_MARKS).
         known("host_glue", Effects),
+        // Hot-reloadable state root struct (`#[blaze::hot_state]`): lowered into a deterministic
+        // `HotTypeSchema` record (`blaze-build::hot_schema`) agreeing bit-for-bit with comptime
+        // reflection (`bstd::reflect::type_schema_hash_u128::<T>()`).
+        KnownAttr { name: "hot_state", state: State::Checked(Comptime), planned: Comptime },
+        // `#[blaze::immovable]` on ADTs: address-stable immovable value that may be constructed
+        // in place (`let x = ...` or via `&out T`) and borrowed (`&T`/`&mut T`), never moved
+        // after initialization (`blaze-typeck` rules/immovable.rs, `AdtFlags::IMMOVABLE`).
+        KnownAttr { name: "immovable", state: State::Checked(Ownership), planned: Ownership },
         known("invariant", Proofs),
         // Item-grained query function (`#[blaze::item_query]` on fns): checked by
         // `coarse-key-in-item-query` (`blaze-typeck` rules/capability.rs, `TypeAttrs::ITEM_QUERY`)
@@ -162,6 +172,10 @@ pub const KNOWN: [KnownAttr; 66] = {
         known("norefcount", Ownership),
         known("pairs_with", Effects),
         known("pattern_types", Syntax),
+        // Compiler-verified plain-old-data invariant (`#[blaze::pod]` on structs): requires
+        // `#[repr(C)]` or `#[repr(transparent)]`, zero padding bytes, all bit patterns valid,
+        // no pointers/references, no `Drop`, and no interior mutability (`blaze-typeck` rules/pod_check.rs).
+        KnownAttr { name: "pod", state: State::Checked(Proofs), planned: Proofs },
         known("policy", Effects),
         known("program_lifetime", Effects),
         // `#[blaze::provide]` on `Provide<C>`: capability coercion trait supplying `using` params.
@@ -187,6 +201,9 @@ pub const KNOWN: [KnownAttr; 66] = {
         known("trust", Effects),
         known("uniq", Syntax),
         known("views", Syntax),
+        // Compiler-verified all-zeroes bit-pattern validity (`#[blaze::zeroable]` on ADTs):
+        // every field must permit the all-zero bit pattern (`blaze-typeck` rules/pod_check.rs).
+        KnownAttr { name: "zeroable", state: State::Checked(Proofs), planned: Proofs },
     ]
 };
 
@@ -273,7 +290,9 @@ mod tests {
         let cases = [
             ("coarse_key", Stage::Ownership),
             ("item_query", Stage::Effects),
+            ("pod", Stage::Proofs),
             ("pure", Stage::Effects),
+            ("zeroable", Stage::Proofs),
         ];
         for (name, stage) in cases {
             let BlazeAttr::Known(idx) = classify(name) else {
@@ -284,5 +303,16 @@ mod tests {
                 KnownAttr { name, state: State::Checked(stage), planned: stage },
             );
         }
+    }
+
+    #[test]
+    fn hot_state_is_checked_comptime_attr() {
+        let BlazeAttr::Known(idx) = classify("hot_state") else {
+            panic!("expected `blaze::hot_state` to classify as Known");
+        };
+        assert_eq!(
+            KNOWN[usize::from(idx)],
+            KnownAttr { name: "hot_state", state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
+        );
     }
 }

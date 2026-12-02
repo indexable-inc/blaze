@@ -308,9 +308,9 @@ fn count_in<T: RegionTypes + ?Sized>(types: &T, root: PTy) -> Result<SlotCount, 
 pub fn rule_variance<T: RegionTypes + ?Sized>(types: &T, ty: PTy, at: Pos) -> Result<Variance, Unknown> {
     let node = types.node(ty)?;
     Ok(match (node, at) {
-        (PNode::Ref(..), Pos::Own(_)) | (PNode::Dynamic(_), Pos::Own(_)) => Variance::Co,
+        (PNode::Ref(..) | PNode::OutRef(_), Pos::Own(_)) | (PNode::Dynamic(_), Pos::Own(_)) => Variance::Co,
         (PNode::Ref(Mutbl::Not, _) | PNode::Ptr(Mutbl::Not, _), Pos::Kid(_)) => Variance::Co,
-        (PNode::Ref(Mutbl::Mut, _) | PNode::Ptr(Mutbl::Mut, _), Pos::Kid(_)) => Variance::In,
+        (PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) | PNode::Ptr(Mutbl::Mut, _), Pos::Kid(_)) => Variance::In,
         (PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..), _) => Variance::Co,
         (PNode::Adt(adt, _), at) => {
             let i = match at {

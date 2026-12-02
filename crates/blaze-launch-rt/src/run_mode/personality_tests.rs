@@ -221,6 +221,8 @@ fn run(bind: bool) -> Seen {
             Act::Statics => panic!("the personality tests send no static"),
             Act::ThreadLocals => panic!("the personality tests send no thread-local"),
             Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory).expect("hook"),
+            Act::HotPatch => mode.apply_hot_patch(&source, &mut memory, Plant::None).expect("hot patch"),
+            Act::UpdateBlob => mode.apply_update_blob(&mut memory).expect("update blob"),
         }
     }
     Seen { placed, memory, p_local }

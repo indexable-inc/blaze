@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-273 invariants, 51 refinements, 13 reference models.
-By level: 225 tested, 83 simulated, 1 model-checked, 15 proved.
+277 invariants, 51 refinements, 13 reference models.
+By level: 228 tested, 84 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -316,6 +316,8 @@ By level: 225 tested, 83 simulated, 1 model-checked, 15 proved.
 
 ### blaze-machine
 
+- **`durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run`** *tested* (`crates/blaze-machine/src/durable.rs`): running a `#![blaze::sans_io]` Machine for N steps, serializing its `DurableJournal` to canonical CBOR, dropping the machine completely (scale-to-zero / crash), restoring from bytes, replaying via `DurableReplayHandler`, and continuing to completion produces bit-for-bit identical output AND identical final CBOR journal bytes to an uninterrupted run — with zero duplicate calls to the live handler for steps `0..N`.
+  Controls: `corrupted_journal_bytes_and_planted_bugs`.
 - **`run_task_frame_dma_dst`** *tested* (`crates/blaze-machine/src/tests.rs`): a `TaskFrame` arena is NEVER reset while any submitted or cancelled DMA buffer remains in flight; once every `DmaTicket` drains, reset succeeds cleanly.
   Controls: `short_send_mishandling`, `skipped_close_on_error`, `frame_reset_with_in_flight_dma`.
 
@@ -394,7 +396,9 @@ By level: 225 tested, 83 simulated, 1 model-checked, 15 proved.
 - **`one_compile_one_answer_and_failures_fail_only_their_callers`** *tested* (`crates/blaze-run/src/sim/parent.rs`): at most one compile per function is in flight, a compile resumes only after all lacking records are ready, and a single compile failure fails only its own callers.
   Controls: `a_second_compile_of_one_function`, `a_run_stopped_by_one_failure`, `a_compile_entered_before_what_it_lacked`.
 - **`a_kept_pass_is_exactly_a_pass_a_run_now_would_give`** *simulated* (`crates/blaze-run/src/sim/plan.rs`): see the module's documentation.
-  Controls: `candidates_from_the_first_moved_ask_only`, `a_failure_kept_as_a_pass`, `a_run_never_killed`.
+  Controls: `candidates_from_the_first_moved_ask_only`, `a_failure_kept_as_a_pass`, `a_run_never_killed`, `fail_fast_starting_more_tests`.
+- **`fail_fast_stops_starting_queued_tests_and_lets_inflight_finish`** *simulated* (`crates/blaze-run/src/sim/plan.rs`): under `--fail-fast`, once any test fails (panic or signal), zero additional queued tests are started while already in-flight tests finish cleanly; under `--no-fail-fast` (default, Rule 20), all sibling tests still run.
+  Controls: `candidates_from_the_first_moved_ask_only`, `a_failure_kept_as_a_pass`, `a_run_never_killed`, `fail_fast_starting_more_tests`.
 - **`a_sampled_hot_function_is_promoted_once_into_the_hot_region`** *simulated* (`crates/blaze-run/src/sim/promote.rs`): a sampled hot slot is promoted into the hot region at most once, with aligned non-overlapping placement inside the region. Prints `test sim::promote::a_sampled_hot_function_is_promoted_once_into_the_hot_region ... ok`.
   Controls: `a_slot_promoted_twice`.
 - **`a_read_never_lists_a_dead_run`** *tested* (`crates/blaze-run/src/sim/registry.rs`): reading the run registry never lists a dead process's run even under PID reuse.
@@ -627,6 +631,13 @@ By level: 225 tested, 83 simulated, 1 model-checked, 15 proved.
 
 - **`an_answer_not_read_changes_nothing`** *tested* (`crates/blaze-typeck/src/tests.rs`): type checking is deterministic and changing any world answer not recorded in the read list changes nothing in the resulting record.
   Controls: `an_unrecorded_read`.
+
+### blaze-verify
+
+- **`check_boxed_soundness_and_completeness_oracle`** *tested* (`crates/blaze-verify/src/tests.rs`): for EVERY 3-variable difference-logic + disequality formula over boxed integer sorts `[-3, 3]`, `prove_pred` is BOTH sound (never proves a falsifiable formula) AND complete (proves every valid formula), and every counterexample genuinely falsifies the formula.
+  Controls: `planted_skip_negative_cycle_check`, `planted_ignore_disequality`, `planted_drop_loop_inductive_step_and_skip_congruence`.
+- **`sim_unbounded_soundness_oracle_256_cases`** *tested* (`crates/blaze-verify/src/tests.rs`): for 256 randomized UNBOUNDED (`IntSort::Int`) difference-logic + disequality formulas, whenever `prove_pred` returns `Verdict::Proved`, NO random assignment in `[-100, 100]` ever falsifies the formula.
+  Controls: `planted_skip_negative_cycle_check`, `planted_ignore_disequality`, `planted_drop_loop_inductive_step_and_skip_congruence`.
 
 ### blaze-vt
 
@@ -925,7 +936,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-5422 claims. By level: 32 none, 481 unverified, 397 obligation, 4463 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
+5481 claims. By level: 32 none, 481 unverified, 398 obligation, 4521 checked, 9 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -954,7 +965,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-mem | 0 | 0 | 30 | 0 | 0 | 0 | 0 | 0 |
-| blaze-own | 22 | 22 | 74 | 143 | 9 | 0 | 0 | 0 |
+| blaze-own | 22 | 22 | 75 | 143 | 9 | 0 | 0 | 0 |
 | blaze-pg | 0 | 0 | 0 | 185 | 0 | 0 | 0 | 0 |
 | blaze-proc-macro | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-queue | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
@@ -969,7 +980,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-std | 0 | 70 | 19 | 1554 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 359 | 90 | 1775 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 359 | 90 | 1833 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 5 | 0 | 53 | 0 | 0 | 0 | 0 |
@@ -1130,17 +1141,17 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::image::png::encode#2`** *unverified* trusted (`crates/blaze-std/src/image/png.rs:347`): `encode` is nonblocking Unverified: Allocator::clone copies an allocator handle without blocking.
 - **`blaze-std::io::clone#1`** *unverified* trusted (`crates/blaze-std/src/io.rs:371`): `clone` is nopanic Unverified: Arc::clone only aborts on isize::MAX refcount overflow.
 - **`blaze-std::kv::of#2`** *unverified* trusted (`crates/blaze-std/src/kv.rs:68`): `of` is nopanic Unverified: str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics.
-- **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:423`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:417`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::as_slice#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:283`): `as_slice` is pure Unverified: borrows the backing byte slice via from_raw_parts without mutating ambient state.
-- **`blaze-std::mem::clear#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:304`): `clear` is nopanic Unverified: Vec<u8>::clear truncates to 0 without underflow or Drop panics.
-- **`blaze-std::mem::grow_zeroed#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:264`): `grow_zeroed` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::grow_zeroed#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:264`): `grow_zeroed` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::truncate#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:275`): `truncate` is nopanic Unverified: blaze_own::Vec::truncate only shrinks len and never panics for u8.
-- **`blaze-std::mem::try_extend#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:244`): `try_extend` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::try_extend#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:244`): `try_extend` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
-- **`blaze-std::mem::try_reserve#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:253`): `try_reserve` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
-- **`blaze-std::mem::try_reserve#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:253`): `try_reserve` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::alloc_slice_copy#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:424`): `alloc_slice_copy` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::alloc_str#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:418`): `alloc_str` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::as_slice#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:284`): `as_slice` is pure Unverified: borrows the backing byte slice via from_raw_parts without mutating ambient state.
+- **`blaze-std::mem::clear#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:305`): `clear` is nopanic Unverified: Vec<u8>::clear truncates to 0 without underflow or Drop panics.
+- **`blaze-std::mem::grow_zeroed#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:265`): `grow_zeroed` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::grow_zeroed#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:265`): `grow_zeroed` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::truncate#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:276`): `truncate` is nopanic Unverified: blaze_own::Vec::truncate only shrinks len and never panics for u8.
+- **`blaze-std::mem::try_extend#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:245`): `try_extend` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::try_extend#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:245`): `try_extend` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
+- **`blaze-std::mem::try_reserve#1`** *unverified* trusted (`crates/blaze-std/src/mem.rs:254`): `try_reserve` is noalloc Unverified: allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow).
+- **`blaze-std::mem::try_reserve#2`** *unverified* trusted (`crates/blaze-std/src/mem.rs:254`): `try_reserve` is nonblocking Unverified: Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O.
 - **`blaze-std::narrow::allows#1`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is nopanic Unverified: capability key PartialEq impls never panic.
 - **`blaze-std::narrow::allows#2`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is noalloc Unverified: capability key PartialEq impls never allocate.
 - **`blaze-std::narrow::allows#3`** *unverified* trusted (`crates/blaze-std/src/narrow.rs:28`): `allows` is nonblocking Unverified: capability key PartialEq impls never block.

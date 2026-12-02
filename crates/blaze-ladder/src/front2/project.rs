@@ -1067,6 +1067,21 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
             }
             text.push_str(": pass an item-grained key instead of a coarse crate/file container");
         }
+        blaze_typeck::TypedFinding::PodInvariant { adt, kind, violation, .. } => {
+            use core::fmt::Write as _;
+            let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, adt);
+            text.push_str("`");
+            match shown.path() {
+                Some(path) => text.push_str(path),
+                None => text.push_str(&shown.boxed()),
+            }
+            text.push_str("` violates `#[blaze::");
+            match kind {
+                blaze_typeck::PodAttrKind::Pod => text.push_str("pod"),
+                blaze_typeck::PodAttrKind::Zeroable => text.push_str("zeroable"),
+            }
+            let _ = write!(text, "]`: {violation}");
+        }
     }
     BodyLintFinding { lint: f.lint(), text, start: at.start, end: at.end }
 }

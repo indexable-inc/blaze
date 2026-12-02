@@ -2347,6 +2347,9 @@ fn export_walk_blzlir02_survives_mid_walk_concurrent_gc_without_missing_built_li
         fn wall_ns(&self) -> u64 {
             self.0.borrow().wall_ns()
         }
+        fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
+            self.0.borrow().boot()
+        }
     }
 
     #[derive(Clone, Copy)]

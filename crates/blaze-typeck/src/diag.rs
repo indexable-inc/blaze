@@ -263,8 +263,15 @@ pub enum DiagCode {
     ViewMutatingShared,
     /// Passing a partial view where a wider view or whole `&S`/`&mut S` borrow is required.
     ViewInvalidNarrowing,
+    /// Two call arguments borrow overlapping fields of the same base place where at least one
+    /// requires mutable access (e.g. `&self.{a}` + `&self.{mut a}` or `&self.{mut a}` + `&self.{mut a}`).
+    ViewConflict,
     /// Unknown or duplicate field name in a `.{...}` view type annotation (signature-level).
     ViewUnknownField,
+    /// Attempted to move an `#[blaze::immovable]` value (directly or wrapped in a struct/enum/
+    /// tuple/array) after initialization, or passed `&mut T` of an immovable type to `mem::swap`/
+    /// `mem::replace`/`mem::take`, or implemented `Copy` for an immovable type (`rules/immovable.rs`).
+    ImmovableMove,
 }
 
 impl DiagCode {
@@ -364,12 +371,14 @@ impl DiagCode {
             | DiagCode::MissingCapability
             | DiagCode::AmbiguousCapability
             | DiagCode::RegionEscape
-            | DiagCode::UnknownRegion => "E0000",
+            | DiagCode::UnknownRegion
+            | DiagCode::ImmovableMove => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
             DiagCode::ViewFieldOutside => "E0609",
             DiagCode::ViewMutatingShared => "E0596",
             DiagCode::ViewInvalidNarrowing => "E0308",
+            DiagCode::ViewConflict => "E0499",
             DiagCode::ViewUnknownField => "E0609",
         }
     }

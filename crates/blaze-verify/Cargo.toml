@@ -1,0 +1,25 @@
+[package]
+name = "blaze-verify"
+description = "Fast `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, and deterministic SMT-LIB2 emitter) for `requires` / `ensures` / `invariant` contracts"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

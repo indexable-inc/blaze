@@ -21,6 +21,27 @@ impl Bb {
         List { start, len: elems.len() as u32 }
     }
 
+    /// `lit` pattern (`true`, `false`, `0`, ...).
+    pub fn lit_pat(&mut self, lit: crate::body::Lit) -> PatId {
+        self.push_pat(Pat::Lit(lit))
+    }
+
+    /// Unit-variant or const path pattern `segments[0]::segments[1]::..`.
+    pub fn path_pat(&mut self, segments: &[&str]) -> PatId {
+        let start = self.segments.len() as u32;
+        for s in segments {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        let path = self.paths.len() as u32;
+        self.paths.push(BodyPath {
+            scope: ScopeId(0),
+            segments: List { start, len: segments.len() as u32 },
+            lang: None,
+            anchor: None,
+        });
+        self.push_pat(Pat::Path(PathIdx(path)))
+    }
+
     /// `(elems..)`, no `..`.
     pub fn tuple_pat(&mut self, elems: &[PatId]) -> PatId {
         let elems = self.pat_list(elems);
@@ -74,5 +95,27 @@ impl Bb {
             self.arms.push(Arm { pat, guard, body });
         }
         self.e(Expr::Match { scrutinee, arms: List { start, len: arms.len() as u32 } })
+    }
+
+    /// `*operand`.
+    pub fn deref_expr(&mut self, operand: ExprId) -> ExprId {
+        self.e(Expr::Unary { op: crate::body::UnOp::Deref, operand })
+    }
+
+    /// `base.name`.
+    pub fn field_expr(&mut self, base: ExprId, name: &str) -> ExprId {
+        self.e(Expr::Field { base, name: Name::of(name) })
+    }
+
+    /// `lhs = rhs`.
+    pub fn assign_expr(&mut self, lhs: ExprId, rhs: ExprId) -> ExprId {
+        self.e(Expr::Assign { lhs, rhs })
+    }
+
+    /// Patches the `target` loop/block of an `Expr::Break`.
+    pub fn patch_break_target(&mut self, brk: ExprId, target: ExprId) {
+        if let Some(Expr::Break { target: t, .. }) = self.exprs.get_mut(brk.ix()) {
+            *t = target;
+        }
     }
 }

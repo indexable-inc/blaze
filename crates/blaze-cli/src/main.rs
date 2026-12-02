@@ -33,6 +33,7 @@ mod item_name;
 mod checkout;
 mod clean;
 mod data_include;
+mod deploy;
 mod fetch;
 mod fix;
 mod front_load;
@@ -79,6 +80,8 @@ mod codemod_command;
 mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
 mod host_grants;
+// Live incremental hot-reload watcher & atomic slot-patching driver (`blaze run --live` / `--hot`).
+mod hot_reload;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
 mod own_process;
 // The run parent's sans-IO half; its driver loop waits on the bstd surface its head names.
@@ -266,6 +269,9 @@ pub enum CliError {
     Leaves(WireError),
     /// A file the outline cannot read: not UTF-8, or past 4 GiB.
     Text { what: &'static str },
+    /// The fetch state machine failed to settle `unit` after `steps` consecutive steps without
+    /// any unit settling (rule 18).
+    FetchStalled { unit: blaze_own::String<blaze_own::SharedAlloc<'static>>, steps: u64 },
     /// `blaze-fact-shim` beside blaze is there but could not be read to digest it, while the
     /// sweep followed a native build-script probe (sweep.rs): the OS's reason kept.
     FactShim { kind: std::io::ErrorKind },
@@ -349,6 +355,8 @@ pub enum CliError {
     RunLine(run_line::RunLineError),
     /// `blaze peer` failed (peer.rs).
     Peer(peer::PeerError),
+    /// `blaze deploy` failed (deploy.rs). Boxed in the process heap (`CliError`'s size cap).
+    Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -430,6 +438,10 @@ impl fmt::Display for CliError {
             CliError::MacroFiles(error) => write!(f, "{error}"),
             CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of {}), of this build's form, is malformed: {error}", blaze_paths::checkout::AT),
             CliError::Text { what } => write!(f, "{what}"),
+            CliError::FetchStalled { unit, steps } => write!(
+                f,
+                "the fetch machine did not settle {unit} within {steps} steps without progress (rule 18)"
+            ),
             CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
             CliError::Sdk(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
@@ -466,6 +478,7 @@ impl fmt::Display for CliError {
             CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
+            CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -586,8 +599,13 @@ pub(crate) struct Flags<'a> {
     pub(crate) test_targets: std::vec::Vec<&'a str>,
     /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
     pub(crate) test_bins: std::vec::Vec<&'a str>,
+    /// `--fail-fast` / `--no-fail-fast`: whether `blaze test` stops starting queued tests after the first failure.
+    pub(crate) test_fail_fast: Option<blaze_run::plan::FailFast>,
     /// `--open`: opt-in to opening the Explore web page in the browser on `blaze run` (default: off).
     open: blaze_run::viewer::OpenExplore,
+    /// `--live` (alias `--hot`): watch workspace sources and atomically hot-patch edited functions
+    /// in the already-running child process without restarting it.
+    pub(crate) live: bool,
     /// `-q` / `--quiet`: suppress `blaze run`'s persistent status lines and live TUI on stderr.
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
@@ -650,7 +668,9 @@ impl<'a> Flags<'a> {
             test_doc: false,
             test_targets: std::vec::Vec::new(),
             test_bins: std::vec::Vec::new(),
+            test_fail_fast: None,
             open: blaze_run::viewer::OpenExplore::No,
+            live: false,
             quiet: false,
             output: None,
             target: None,
@@ -677,6 +697,7 @@ impl<'a> Flags<'a> {
             || !self.packages.is_empty()
             || self.select.package.is_some()
             || self.test_lib
+            || self.test_fail_fast.is_some()
             || !self.test_targets.is_empty()
             || !self.test_bins.is_empty()
             || self.select.bin.is_some()
@@ -686,6 +707,7 @@ impl<'a> Flags<'a> {
             || self.aot_experimental
             || self.opt_all
             || self.compile_all
+            || self.live
             || !self.allow_unsafe_scripts.is_empty()
             || !self.program.is_empty();
         if !has_extra {
@@ -711,6 +733,11 @@ impl<'a> Flags<'a> {
         }
         if self.test_lib {
             out.push_str(" --lib");
+        }
+        match self.test_fail_fast {
+            Some(blaze_run::plan::FailFast::On) => out.push_str(" --fail-fast"),
+            Some(blaze_run::plan::FailFast::Off) => out.push_str(" --no-fail-fast"),
+            None => {}
         }
         for &target in &self.test_targets {
             out.push_str(" --test");
@@ -744,6 +771,9 @@ impl<'a> Flags<'a> {
         }
         if self.compile_all {
             out.push_str(" --compile-all");
+        }
+        if self.live {
+            out.push_str(" --live");
         }
         for &spec in &self.allow_unsafe_scripts {
             out.push_str(" --allow-unsafe-script=");
@@ -895,6 +925,14 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("doc") {
         flags.test_doc = true;
     }
+    match (parsed.flag("fail-fast"), parsed.flag("no-fail-fast")) {
+        (true, true) => {
+            return Err(CliError::Usage("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"));
+        }
+        (true, false) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::On),
+        (false, true) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::Off),
+        (false, false) => {}
+    }
     for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
         flags.test_targets.push(name);
     }
@@ -942,6 +980,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("open") {
         flags.open = blaze_run::viewer::OpenExplore::Open;
+    }
+    if parsed.flag("live") || parsed.flag("hot") {
+        flags.live = true;
     }
     if parsed.flag("quiet") {
         flags.quiet = true;
@@ -1471,6 +1512,7 @@ fn command(
         "query" => query_command::command(cx, args, fs, out, heap),
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
         "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
         _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
             name: sub,
@@ -1857,6 +1899,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::MacroFiles(_)
         | CliError::Leaves(_)
         | CliError::Text { .. }
+        | CliError::FetchStalled { .. }
         | CliError::FactShim { .. }
         | CliError::Sdk(_)
         | CliError::RemoteCheckout(_)
@@ -1876,6 +1919,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Draw(_)
         | CliError::Lints(_)
         | CliError::Peer(_)
+        | CliError::Deploy(_)
         | CliError::Inspect(_)
         | CliError::ShellAssets(_)
         | CliError::ClangShelf(_)
@@ -3159,6 +3203,17 @@ mod tests {
         let parsed = flags(&open_run).expect("--open run flags");
         assert_eq!(parsed.open, OpenExplore::Open);
         assert_eq!(parsed.program, ["--open"]);
+
+        let live_run = args_of(&["blaze", "run", "--live"]);
+        assert!(flags(&live_run).expect("--live run flags").live);
+
+        let hot_run = args_of(&["blaze", "run", "--hot", "--", "--hot"]);
+        let parsed_hot = flags(&hot_run).expect("--hot run flags");
+        assert!(parsed_hot.live);
+        assert_eq!(parsed_hot.program, ["--hot"]);
+
+        let check_live = args_of(&["blaze", "check", "--live"]);
+        assert!(flags(&check_live).is_err(), "`blaze check --live` must be refused");
 
         let open_check = args_of(&["blaze", "check", "--open"]);
         match flags(&open_check) {

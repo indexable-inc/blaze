@@ -51,6 +51,8 @@ impl bstd::error::Why for Ignore {
 
 /// The longest the ticker sleeps with nothing due; it reads the terminal's width when it wakes.
 const IDLE: Duration = Duration::from_secs(1);
+/// Cadence (ms) for live per-core CPU & per-worker-slot utilization sampling on the ticker thread.
+const CORE_SAMPLE_EVERY_MS: u64 = 200;
 /// The ticker's own context's scratch: it allocates nothing.
 const TICKER_SCRATCH: usize = 1 << 16;
 /// The widest line drawn: a full-screen truecolor `200x50` frame fits [`FRAME_BYTES`].
@@ -449,6 +451,76 @@ struct Line<'a> {
     began: Instant,
 }
 
+/// Zero-allocation, bounded live per-core OS CPU & per-worker-slot duty sampler driven on the
+/// TUI ticker thread every [`CORE_SAMPLE_EVERY_MS`] ms.
+struct CoreLoadSampler {
+    prev_ticks: [blaze_sys::CoreTicks; blaze_sys::MAX_CORES],
+    prev_count: usize,
+    has_prev: bool,
+    last_sample_ms: Option<u64>,
+    worker_duty: blaze_screen::WorkerDutyTracker,
+}
+
+impl CoreLoadSampler {
+    fn new() -> Self {
+        let mut prev_ticks = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
+        let (prev_count, has_prev) = match blaze_sys::sample_per_core_ticks(&mut prev_ticks) {
+            Ok(n) if n > 0 => (n, true),
+            _ => (0, false),
+        };
+        Self {
+            prev_ticks,
+            prev_count,
+            has_prev,
+            last_sample_ms: None,
+            worker_duty: blaze_screen::WorkerDutyTracker::EMPTY,
+        }
+    }
+
+    fn is_due(&self, now_ms: u64) -> bool {
+        match self.last_sample_ms {
+            None => now_ms >= CORE_SAMPLE_EVERY_MS,
+            Some(prev) => now_ms.saturating_sub(prev) >= CORE_SAMPLE_EVERY_MS,
+        }
+    }
+
+    fn sample(
+        &mut self,
+        now_ms: u64,
+        workers: Option<blaze_screen::WorkerCounts>,
+    ) -> Option<blaze_screen::CoreUtilization> {
+        self.last_sample_ms = Some(now_ms);
+        let mut util = blaze_screen::CoreUtilization::EMPTY;
+
+        if let Some(wc) = workers {
+            self.worker_duty.record_active_count(usize::from(wc.active), usize::from(wc.total));
+            let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
+            let wn = usize::from(self.worker_duty.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
+            if wn > 0 {
+                util.set_worker_busy_pct(&wpcts[..wn]);
+            }
+        }
+
+        let mut curr = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
+        if let Ok(n) = blaze_sys::sample_per_core_ticks(&mut curr)
+            && n > 0
+        {
+            if self.has_prev && self.prev_count == n {
+                let mut pcts = [0u8; blaze_sys::MAX_CORES];
+                let got = blaze_sys::compute_per_core_pct(&self.prev_ticks[..n], &curr[..n], &mut pcts);
+                if got > 0 {
+                    util.set_os_pct(&pcts[..got]);
+                }
+            }
+            self.prev_ticks[..n].copy_from_slice(&curr[..n]);
+            self.prev_count = n;
+            self.has_prev = true;
+        }
+
+        if util.is_empty() { None } else { Some(util) }
+    }
+}
+
 impl Line<'_> {
     fn now_ms(&self) -> u64 {
         let since = self.clock.now().since(self.began).unwrap_or(Duration::ZERO);
@@ -468,9 +540,22 @@ impl Line<'_> {
                 return;
             }
         };
+        let mut sampler = CoreLoadSampler::new();
         let mut shared = self.shared.lock();
         while !shared.core.is_over() {
             let now = self.now_ms();
+            if sampler.is_due(now) {
+                let workers = shared.core.worker_counts();
+                drop(shared);
+                let sampled = sampler.sample(now, workers);
+                shared = self.shared.lock();
+                if shared.core.is_over() {
+                    break;
+                }
+                if let Some(util) = sampled {
+                    shared.core.set_core_utilization(util);
+                }
+            }
             shared.core.at(now);
             if let Some(size) = shared.err.size() {
                 let rows = if shared.allow_alt_screen { size.rows } else { size.rows.min(13) };
@@ -480,8 +565,16 @@ impl Line<'_> {
             if !shared.core.is_drawn() {
                 self.erased.notify_all();
             }
-            let wait = shared.core.next_ms().map_or(IDLE, |at| Duration::from_millis(at.saturating_sub(now).max(1)));
-            self.woken.wait_for(&mut shared, wait.min(IDLE));
+            let max_sleep = if shared.core.worker_counts().is_some() {
+                Duration::from_millis(CORE_SAMPLE_EVERY_MS)
+            } else {
+                IDLE
+            };
+            let wait = shared
+                .core
+                .next_ms()
+                .map_or(max_sleep, |at| Duration::from_millis(at.saturating_sub(now).max(1)));
+            self.woken.wait_for(&mut shared, wait.min(max_sleep));
         }
         self.erased.notify_all();
     }
@@ -1551,5 +1644,35 @@ mod tests {
         let leave_pos = stderr.rfind("\x1b[?1049l").expect("Over::drop must leave alt-screen");
         let clear_pos = stderr.rfind("\x1b]9;4;0\x07").expect("Over::drop must emit OSC 9;4 clear");
         assert!(leave_pos > enter_pos && clear_pos > enter_pos);
+    }
+
+    #[test]
+    fn core_load_sampler_samples_os_cpu_and_worker_duty_cycle() {
+        let mut sampler = CoreLoadSampler::new();
+        assert!(!sampler.is_due(0));
+        assert!(!sampler.is_due(199));
+        assert!(sampler.is_due(200));
+
+        // Brief real work so live OS scheduler ticks advance cleanly on macOS / Linux.
+        let mut acc = 0u64;
+        for i in 0..100_000u64 {
+            acc = acc.wrapping_add(i.wrapping_mul(17));
+        }
+        core::hint::black_box(acc);
+        std::thread::sleep(Duration::from_millis(20));
+
+        let util = sampler
+            .sample(200, Some(blaze_screen::WorkerCounts { active: 13, total: 18 }))
+            .expect("sampler produces CoreUtilization");
+        assert_eq!(util.worker_slot_count, 18);
+        assert_eq!(util.worker_aggregate_pct(), Some(72));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            assert_eq!(util.source, blaze_screen::CoreSampleSource::OsCpu);
+            assert!(util.count > 0, "expected real OS core count > 0");
+            assert!(util.aggregate_pct() <= 100);
+        }
+        assert!(!sampler.is_due(399));
+        assert!(sampler.is_due(400));
     }
 }

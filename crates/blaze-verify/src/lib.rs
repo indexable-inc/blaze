@@ -1,0 +1,49 @@
+//! `blaze-verify`: fast `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`
+//! unbounded inductive deductive verifier and SMT-LIB2 bridge for `requires` / `ensures` /
+//! `invariant` contracts (`#[blaze::verified]`).
+//!
+//! - [`ir`]: flat-arena IR (`VerifyIr`, `Expr`, `Pred`, `Stmt`, `FnContract`) with dense typed
+//!   IDs (`VarId`, `ExprId`, `PredId`, `StmtId`), `i128` internal arithmetic, and **zero stored
+//!   allocators** (`UnmanagedVec` + `&BrandedAlloc<'id, Alloc<'_>>` + `DropWith`).
+//! - [`vc`]: unbounded inductive Hoare/WP VC generator (`generate_vcs`) proving loop invariants
+//!   and safety obligations for ALL `N ∈ 0..usize::MAX` without loop unrolling, with
+//!   frame-preserving havoc over loop-modified variables.
+//! - [`solver`]: fast in-process difference-logic (Bellman-Ford negative-cycle detection) +
+//!   0-slack SCC congruence closure + disequality split-on-demand + interval arithmetic prover
+//!   returning unforgeable [`VerifiedProof`] (Rule 74), self-verified concrete
+//!   [`Verdict::Counterexample`], or explicit [`Verdict::Unknown`] (Rule 3).
+//! - [`smtlib2`]: deterministic `#![no_std]` SMT-LIB2 emitter (`QF_LIA` / `QF_BV`) writing into
+//!   a bounded caller buffer for any `Unknown` obligation or external solver audit.
+//! - [`plant`]: typed planted-bug seam (`VerifyPlant`) for `blaze-sim` soundness oracle controls.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+
+pub mod ir;
+pub mod plant;
+pub mod smtlib2;
+pub mod solver;
+pub mod vc;
+
+#[cfg(test)]
+mod tests;
+
+pub use ir::{
+    CmpOp, Expr, ExprId, FnContract, FuncArity, FuncSymId, FuncSymInfo, IntSort, Model,
+    ModelBinding, ModelKey, Pred, PredId, StepBudget, Stmt, StmtId, VarId, VarInfo, VcId,
+    VerifyError, VerifyIr, VerifyLimits,
+};
+pub use plant::VerifyPlant;
+pub use smtlib2::{SmtEmitError, SmtLogic, emit_smtlib2};
+pub use solver::{
+    AssumeWitness, ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred,
+    prove_pred_planted, verify_contract, verify_contract_planted,
+};
+pub use vc::{VcKind, VcObligation, VcSet, generate_vcs, generate_vcs_planted};

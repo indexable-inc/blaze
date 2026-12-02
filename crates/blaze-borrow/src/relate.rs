@@ -2118,6 +2118,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             n,
                             PNode::FnPtr(..)
                                 | PNode::Ref(..)
+                                | PNode::OutRef(_)
                                 | PNode::Ptr(..)
                                 | PNode::Slice(_)
                                 | PNode::Array(..)
@@ -2130,7 +2131,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         if !descend || self.fits(s).is_err() {
                             continue;
                         }
-                        let next_under = if matches!(n, PNode::Ref(..)) {
+                        let next_under = if matches!(n, PNode::Ref(..) | PNode::OutRef(_)) {
                             match self.slot(s, 0) {
                                 Ok(RegAt::Known(r @ (Reg::Static | Reg::Owner(_)))) => Some(r),
                                 _ => None,
@@ -2521,7 +2522,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     Resolved::Unbound { param, .. } => return Err(self.malformed(cur.ty, Bad::Unconstrained { index: param })),
                 };
                 let n = self.node(cur)?;
-                let descend = matches!(n, PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..));
+                let descend = matches!(n, PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..));
                 if !descend {
                     continue;
                 }
@@ -2533,7 +2534,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     let Some(slot) = stack.get_mut(sp) else {
                         return Err(self.malformed(cur.ty, Bad::StepBound));
                     };
-                    *slot = Some(WfFrame { s: cur, is_ref: matches!(n, PNode::Ref(..)), rest, next_k: 0, depth: d });
+                    *slot = Some(WfFrame { s: cur, is_ref: matches!(n, PNode::Ref(..) | PNode::OutRef(_)), rest, next_k: 0, depth: d });
                     sp += 1;
                 }
                 continue;
@@ -5309,6 +5310,7 @@ pub fn head_eq(a: PNode, b: PNode) -> bool {
         (PNode::Tuple(_), PNode::Tuple(_)) | (PNode::Union(_), PNode::Union(_)) | (PNode::Slice(_), PNode::Slice(_)) | (PNode::Dynamic(_), PNode::Dynamic(_)) => true,
         (PNode::Record(s1, _), PNode::Record(s2, _)) => s1 == s2,
         (PNode::Ref(m, _), PNode::Ref(n, _)) | (PNode::Ptr(m, _), PNode::Ptr(n, _)) => m == n,
+        (PNode::OutRef(_), PNode::OutRef(_)) => true,
         // The length is a const: equal by the type checker.
         (PNode::Array(..), PNode::Array(..)) | (PNode::Pat(..), PNode::Pat(..)) => true,
         (PNode::Adt(x, _), PNode::Adt(y, _))

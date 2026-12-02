@@ -17,6 +17,7 @@
 
 mod caps;
 mod command;
+mod core_meter;
 mod dashboard;
 mod encode;
 mod osc_progress;
@@ -29,6 +30,10 @@ mod dashboard_tests;
 
 pub use caps::{Caps, alt_screen, live, unicode};
 pub use command::Command;
+pub use core_meter::{
+    CORE_ACTIVE_THRESHOLD_PCT, CoreSampleSource, CoreUtilization, MAX_CORES, WORKER_DUTY_WINDOW,
+    WorkerDutyTracker, core_load_glyph, core_load_heat_token, write_core_meter,
+};
 pub use dashboard::{
     CRATE_NAME_BYTES, CrateProgress, DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, MAX_CRATES,
     MAX_PHASES, MAX_SLOWEST, MAX_WORKERS, PHASE_NAME_BYTES, PhaseProgress, PhaseState, ROOT_CAUSE_BYTES,
@@ -43,8 +48,8 @@ pub use run_line::{
     ALT_SCREEN_QUIET_MS, ActiveGroupRef, ActiveItemRef, Activity, Answered, HINT_BYTES, ITEM_LABEL_BYTES,
     LEAVE_ALT_EMERGENCY, LineBuf, MAX_GROUP_ITEMS, PATH_BYTES, RUN_EVERY_MS, RUN_QUIET_MS, RunStatus,
     RunStatusOpts, STATUS_VERB_WIDTH, Stage, StatusBlock, StatusFrame, StatusGroup, StatusItem, StatusLine,
-    StatusVerb, Step, TARGET_BYTES, Unwatched, WORK_KINDS, Watch, WorkKind, write_command_line,
-    write_elapsed_secs, write_status_line,
+    StatusVerb, Step, TARGET_BYTES, Unwatched, WORK_KINDS, Watch, WorkKind, WorkerCounts,
+    write_command_line, write_elapsed_secs, write_status_line,
 };
 pub use split_pane::{
     ActiveWorkerSlots, DEFAULT_DOCK_ROWS, JitTier, LEAVE_SPLIT_EMERGENCY, MAX_DOCK_ROWS, MAX_DOCK_WORKERS,

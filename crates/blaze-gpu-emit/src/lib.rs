@@ -24,6 +24,7 @@
 extern crate std;
 
 pub mod error;
+pub mod hot_gpu;
 pub mod msl;
 pub mod plant;
 pub mod spirv;
@@ -34,6 +35,14 @@ pub mod wgsl;
 mod tests;
 
 pub use error::EmitError;
+pub use hot_gpu::{
+    COMPTIME_CONST_DOMAIN, CompiledShaderBlob, ComptimeConstBlob, ConstTableDeltaEntry,
+    SHADER_CONTENT_DOMAIN, SHADER_ID_DOMAIN, ShaderBlobOpts, ShaderChangeKind, ShaderContentHash,
+    ShaderDelta, ShaderDeltaEntry, ShaderId, ShaderStage, ShaderTarget, UNIFORM_LAYOUT_DOMAIN,
+    UniformFieldDiff, UniformFieldDiffKind, UniformFieldOwned, UniformFieldSpec,
+    UniformLayoutChange, UniformLayoutSnapshot, UniformLayoutSpec, UniformSchemaHash,
+    compile_shader_blob, diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout,
+};
 pub use msl::{MSL_STD_FLAG, MslOpts, emit_msl};
 pub use plant::StructurizePlant;
 pub use spirv::{

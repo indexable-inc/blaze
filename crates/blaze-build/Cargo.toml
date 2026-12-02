@@ -17,7 +17,7 @@ doctest = false
 # `blaze-consteval` and `blaze-ladder`'s front2 body checking only call `blaze-build`'s
 # `layout`, `instance`, `data`, and `FnTrait` modules; they never invoke `blaze-emit`,
 # `blaze-inproc` (testing-only optional deps), `blaze-lir`, or `blaze-code`.
-body-checker = ["blaze-emit", "blaze-inproc", "blaze-lir", "blaze-code"]
+body-checker = ["blaze-emit", "blaze-inproc", "blaze-lir", "blaze-code", "blaze-state"]
 
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
@@ -30,6 +30,10 @@ blaze-own.workspace = true
 blaze-flow-lower.workspace = true
 # `ContentId` and `Hasher`: an instance's key.
 blaze-ids.workspace = true
+# Shared `SCHEMA_DOMAIN` ("blaze v2 schema 1") for `#[blaze::hot_state]` schema hashes.
+blaze-format-core.workspace = true
+# Shared `FIELD_ID_DOMAIN` and `FN_SIG_DOMAIN` for hot-reload state & signature hashes.
+blaze-state.workspace = true
 # `tls`: the thread-local descriptor, row and table forms (one home with the emitter and the
 # launcher's run mode).
 blaze-code.workspace = true
