@@ -638,7 +638,9 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     let allow_facts_reuse = !allow_diags
         && r.store.inferring_output_stack.is_empty()
         && r.store.inferred_outputs.is_empty()
-        && r.store.provisional_impls.is_empty();
+        && r.store.provisional_impls.is_empty()
+        && r.store.stretch_facts_crate.is_some()
+        && r.store.stretch_facts_crate == r.names.crate_of(scope.module);
     let mut round_cx = RoundCx::new(round_alloc, owner, allow_facts_reuse, &mut r.store.stretch_facts);
     let world = world_at(r, scope);
     if root_keys.is_some() {

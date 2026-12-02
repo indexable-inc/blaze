@@ -1792,4 +1792,69 @@ fn for_indices_elides_assert_bounds_and_emits_stmt_assume_with_unguarded_control
     }
 }
 
+/// A coercion `as` cast whose operand was already adjusted to the target type (`self as &[u64]`
+/// on `&[u64; 8]`, matching `core::array::<const impl Index<I> for [T; N]>::index`) must lower
+/// cleanly via `CastKind::Unsize` + `Value::Use`, never failing with `Construct::Cast`.
+#[test]
+fn coercion_as_cast_array_ref_to_slice_ref_lowers_and_verifies() {
+    use blaze_body::{CastKind, StmtKind, Value};
+    use blaze_typeck::{BindAnn, Mutbl, PNode, Pat, PatId, PortableTys, Range, UintTy};
+
+    let mut fx = Fx::new();
+    let u64_t = fx.ty(PNode::Uint(UintTy::U64));
+    let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+    let len_8 = fx.ty(PNode::ConstValue { ty: usize_t, bits: 8 });
+    let arr_t = fx.ty(PNode::Array(u64_t, len_8));
+    let ref_arr_t = fx.ty(PNode::Ref(Mutbl::Not, arr_t));
+    let slice_t = fx.ty(PNode::Slice(u64_t));
+    let ref_slice_t = fx.ty(PNode::Ref(Mutbl::Not, slice_t));
+    let owner = fx.func("as_slice", 0, &[ref_arr_t], ref_slice_t, Default::default());
+    fx.finish();
+
+    let mut body_tys = PortableTys::new_in(heap());
+    let b_u64 = body_tys.intern(PNode::Uint(UintTy::U64)).expect("u64");
+    let b_slice = body_tys.intern(PNode::Slice(b_u64)).expect("[u64]");
+    let b_ref_slice = body_tys.intern(PNode::Ref(Mutbl::Not, b_slice)).expect("&[u64]");
+    let pats = [Pat::Bind {
+        ann: BindAnn { by_ref: None, mutable: false },
+        name: Name::of("self"),
+        sub: None,
+        ty: None,
+    }];
+    let pat_ranges = [Range { start: 0, end: 4 }];
+    let params = [PatId(0)];
+    let exprs = [
+        Expr::Local(PatId(0)),
+        Expr::Cast { operand: ExprId(0), ty: b_ref_slice },
+    ];
+    let expr_ranges = [Range { start: 0, end: 4 }, Range { start: 0, end: 14 }];
+    let mut bv = empty_body_view(owner, body_tys.view(), ExprId(1));
+    bv.params = &params;
+    bv.pats = &pats;
+    bv.pat_ranges = &pat_ranges;
+    bv.exprs = &exprs;
+    bv.expr_ranges = &expr_ranges;
+
+    let mut cx = InferCtx::new_in(heap());
+    let c = match blaze_typeck::check(&bv, &fx, &mut cx, &Needs::new_in(heap()), heap()) {
+        Ok(Outcome::Done(c)) => c,
+        Ok(Outcome::Need(n)) => panic!("world missed {:?}", n.questions),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+
+    let body = lower(&bv, &c, &Plain, heap()).expect("coercion `as &[u64]` must lower cleanly");
+    blaze_body::verify(&body).expect("lowered body must verify");
+    let bv_ir = body.view();
+    let mut saw_unsize = false;
+    for s in 0..bv_ir.stmts() {
+        if let StmtKind::Assign { value: Value::Cast { kind: CastKind::Unsize, .. }, .. } =
+            bv_ir.stmt(blaze_body::Stmt(s)).expect("stmt").kind
+        {
+            saw_unsize = true;
+        }
+    }
+    assert!(saw_unsize, "coercion `as &[u64]` must emit CastKind::Unsize");
+}
+
 mod become_refusals;

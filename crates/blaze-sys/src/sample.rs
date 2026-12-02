@@ -539,7 +539,7 @@ mod tests {
             match at.checked_sub(self.base).map(|off| off / 8).and_then(|i| self.words.get(i as usize)) {
                 Some(word) if at % 8 == 0 => *word,
                 _ => {
-                    self.outside.set(self.outside.get() + 1);
+                    self.outside.set(self.outside.get().wrapping_add(1));
                     0
                 }
             }
