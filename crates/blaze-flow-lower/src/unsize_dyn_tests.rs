@@ -1377,3 +1377,235 @@ fn unsize_pin_box_async_move_separates_captures_from_output() {
     let (_, bad_obj_b, _) = run(fn_bad_obj, false);
     assert!(bad_obj_b > 0, "NEGATIVE 2: async move capturing `&'b R` as `+ 'static` MUST fail borrow check");
 }
+
+/// Issue #1609 (`rust-lang/rust#25860` through higher-ranked `Fn` bounds & `&dyn for<'x> Fn`):
+///
+/// `fn helper<'a, 'b, T>(_: &'a &'b (), v: &'b T) -> &'a T { v }` implies `'b: 'a` from `&'a &'b ()`.
+/// - `expand_only_unsize`: `fn<'a, 'b, T>() -> &'static dyn for<'x> Fn(&'static &'static (), &'x T) -> &'b T { &helper }`
+///   MUST fail borrow check (rigid return-position `for<'x>` placeholder outlives `'b`).
+/// - `expand`: `fn<'a, 'b, T>(x: &'a T) -> &'b T { let f: &dyn for<'x> Fn(&'static &'static (), &'x T) -> &'b T = &helper; f(&&(), x) }`
+///   MUST lower cleanly (no `CalleeValueUnknown`) and fail borrow check!
+/// - `bad_generic`: `fn<'a, 'b, T>(x: &'a T) -> &'b T { expand_generic(helper, x) }`
+///   MUST fail borrow check!
+/// - `ok_row_return_dyn` & `ok_row_dyn`: `&Row::name` unsized to `&dyn for<'a> Fn(&'a Row<'r>) -> &'a u8`
+///   MUST check CLEAN (goal's `&'a Row<'r>` discharges `'r: '!a`).
+#[test]
+fn issue_1609_hrtb_fn_and_dyn_unsize_closes_25860() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, vec![], &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, vec![], &[]);
+    fx.lang(LangItem::Copy, copy);
+    let unsize = fx.tr("Unsize", 2, vec![], &[]);
+    fx.lang(LangItem::Unsize, unsize);
+    let coerce = fx.tr("CoerceUnsized", 2, vec![], &[]);
+    fx.lang(LangItem::CoerceUnsized, coerce);
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let fn_once = fx.tr("FnOnce", 2, vec![], &["Output"]);
+    let b_once = fx.bound(fn_once, &[p0, p1]);
+    let fn_mut = fx.tr("FnMut", 2, vec![b_once], &[]);
+    let b_mut = fx.bound(fn_mut, &[p0, p1]);
+    let fn_tr = fx.tr("Fn", 2, vec![b_mut], &[]);
+    fx.lang(LangItem::FnOnce, fn_once);
+    fx.lang(LangItem::FnMut, fn_mut);
+    fx.lang(LangItem::Fn, fn_tr);
+
+    let unit = fx.unit();
+    let u8_ = fx.u8();
+    fx.imp("impl Copy for ()", 0, unit, Some((copy, &[])), &[], vec![]);
+    fx.imp("impl Copy for u8", 0, u8_, Some((copy, &[])), &[], vec![]);
+    let r_unit = fx.r(Mutbl::Not, unit);
+    let r_r_unit = fx.r(Mutbl::Not, r_unit);
+    let r_p0 = fx.r(Mutbl::Not, p0);
+    let r_u8 = fx.r(Mutbl::Not, u8_);
+
+    let row_k = fx.strukt("Row", 0, &[("s", r_u8)]);
+    let row_ty = fx.adt(row_k, &[]);
+    let r_row = fx.r(Mutbl::Not, row_ty);
+
+    let helper_k = fx.func("helper", 1, &[r_r_unit, r_p0], r_p0, vec![]);
+    let row_name_k = fx.func("row_name", 0, &[r_row], r_u8, vec![]);
+
+    let args_helper = fx.tuple(&[r_r_unit, r_p0]);
+    let args_h_list = fx.list(&[args_helper]);
+    let ex_fn_h = fx.ty(PNode::ExTrait(fn_tr, args_h_list));
+    let ex_out_h = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: args_h_list, term: r_p0 });
+    let dyn_h_preds = fx.list(&[ex_fn_h, ex_out_h]);
+    let dyn_h = fx.ty(PNode::Dynamic(dyn_h_preds));
+    let ref_dyn_h = fx.r(Mutbl::Not, dyn_h);
+
+    let args_row = fx.tuple(&[r_row]);
+    let args_r_list = fx.list(&[args_row]);
+    let ex_fn_r = fx.ty(PNode::ExTrait(fn_tr, args_r_list));
+    let ex_out_r = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: args_r_list, term: r_u8 });
+    let dyn_r_preds = fx.list(&[ex_fn_r, ex_out_r]);
+    let dyn_r = fx.ty(PNode::Dynamic(dyn_r_preds));
+    let ref_dyn_r = fx.r(Mutbl::Not, dyn_r);
+
+    let fn_bound_h = fx.bound(fn_tr, &[p1, args_helper]);
+    let proj_bound_h = fx.proj(fn_once, &[p1, args_helper], "Output", r_p0);
+    let expand_generic_k = fx.func("expand_generic", 2, &[p1, r_p0], r_p0, vec![fn_bound_h, proj_bound_h]);
+
+    let fn_expand_unsize = fx.func("expand_only_unsize", 1, &[], ref_dyn_h, vec![]);
+    let fn_expand = fx.func("expand", 1, &[r_p0], r_p0, vec![]);
+    let fn_bad_generic = fx.func("bad_generic", 1, &[r_p0], r_p0, vec![]);
+    let fn_ok_row_ret = fx.func("ok_row_return_dyn", 0, &[], ref_dyn_r, vec![]);
+    let fn_ok_row_dyn = fx.func("ok_row_dyn", 0, &[r_row], r_u8, vec![]);
+
+    // Clause types for `decls.clause` (subject-first: `[F, Args]`) created before `fx.finish()`.
+    let clause_h_list = fx.list(&[p1, args_helper]);
+    let clause_fn_h = fx.ty(PNode::ExTrait(fn_tr, clause_h_list));
+    let clause_out_h = fx.ty(PNode::ExProj { trait_: fn_once, name: Name::of("Output"), args: clause_h_list, term: r_p0 });
+
+    // Blanket `CoerceUnsized<&U> for &T where T: Unsize<U>` so `&helper -> &dyn Fn(...)` type-checks.
+    let ref_p0 = fx.r(Mutbl::Not, p0);
+    let ref_p1 = fx.r(Mutbl::Not, p1);
+    let unsize_bound = fx.bound(unsize, &[p0, p1]);
+    fx.imp("impl CoerceUnsized for &T", 2, ref_p0, Some((coerce, &[ref_p1])), &[], vec![unsize_bound]);
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(row_k, 1);
+    decls.trait_(fn_tr, 0);
+    decls.trait_(fn_mut, 0);
+    decls.trait_(fn_once, 0);
+    decls.alias(fn_once, "Output", 0);
+
+    let l0 = Region::Late { binder: 0, var: 0 };
+    let l1 = Region::Late { binder: 1, var: 0 };
+    // `helper<'a, 'b, T>(_: &'a &'b (), v: &'b T) -> &'a T`
+    decls.func(helper_k, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[r_r_unit, r_p0], output: r_p0, slots: &[P0, P1, P1, P0] });
+    // `row_name<'r, 'a>(_: &'a Row<'r>) -> &'a u8`
+    decls.func(row_name_k, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[r_row], output: r_u8, slots: &[P1, P0, P1] });
+    // `expand_generic<'a, 'b, T, F: for<'x> Fn(&'static &'static (), &'x T) -> &'b T>(f: F, x: &'a T) -> &'b T`
+    decls.func(expand_generic_k, FnHead { lifetimes: 2, late: &[], outlives: &[], inputs: &[p1, r_p0], output: r_p0, slots: &[P0, P1] });
+    decls.clause(expand_generic_k, 0, 1, clause_fn_h, &[Region::Static, Region::Static, l0]);
+    decls.clause(expand_generic_k, 1, 1, clause_out_h, &[Region::Static, Region::Static, l0, P1]);
+
+    // `expand_only_unsize<'a, 'b, T>() -> &'static dyn for<'x> Fn(&'static &'static (), &'x T) -> &'b T + 'static`
+    // Output slots of `ref_dyn_h`: outer `&'static`, dyn `+'static`, ExTrait(`'static`, `'static`, `for<'x>`), ExProj(`'static`, `'static`, `for<'x>`, `'b`).
+    decls.func(
+        fn_expand_unsize,
+        FnHead {
+            lifetimes: 2,
+            late: &[],
+            outlives: &[],
+            inputs: &[],
+            output: ref_dyn_h,
+            slots: &[Region::Static, Region::Static, Region::Static, Region::Static, l1, Region::Static, Region::Static, l1, P1],
+        },
+    );
+    decls.func(fn_expand, FnHead { lifetimes: 2, late: &[], outlives: &[], inputs: &[r_p0], output: r_p0, slots: &[P0, P1] });
+    decls.func(fn_bad_generic, FnHead { lifetimes: 2, late: &[], outlives: &[], inputs: &[r_p0], output: r_p0, slots: &[P0, P1] });
+    // `ok_row_return_dyn<'r>() -> &'static dyn for<'a> Fn(&'a Row<'r>) -> &'a u8 + 'static`
+    decls.func(
+        fn_ok_row_ret,
+        FnHead {
+            lifetimes: 1,
+            late: &[],
+            outlives: &[],
+            inputs: &[],
+            output: ref_dyn_r,
+            slots: &[Region::Static, Region::Static, l1, P0, l1, P0, l1],
+        },
+    );
+    // `ok_row_dyn<'r, 'q>(r: &'q Row<'r>) -> &'q u8`
+    decls.func(fn_ok_row_dyn, FnHead { lifetimes: 2, late: &[], outlives: &[], inputs: &[r_row], output: r_u8, slots: &[P1, P0, P1] });
+
+    let make_facts = || {
+        let mut facts = UnsizeFacts::new();
+        facts.adts.push((row_k, 1, false));
+        facts.traits.push((fn_tr, 0));
+        facts.traits.push((fn_mut, 0));
+        facts.traits.push((fn_once, 0));
+        facts.aliases.push((fn_once, Name::of("Output"), 0));
+        facts.fn_traits = [Some(fn_tr), Some(fn_mut), Some(fn_once)];
+        facts
+    };
+
+    // 1. NEGATIVE: `expand_only_unsize`: `&helper` returned as `&'static dyn for<'x> Fn(&'static &'static (), &'x T) -> &'b T`
+    {
+        let mut b = Bb::new();
+        let h = b.path(&["helper"]);
+        let rh = b.borrow(Mutbl::Not, h);
+        let root = b.block(&[], Some(rh));
+        let view = b.view(fn_expand_unsize, root);
+        let mut ck = region_fixture::checked(&fx, &view);
+        let res = region_fixture::lower(&fx, &view, &mut ck, &make_facts(), &decls, Plant::None)
+            .expect("expand_only_unsize must lower cleanly");
+        assert!(!res.lines.is_empty(), "NEGATIVE #1609 (expand_only_unsize): MUST fail borrowck: {:?}", res.lines);
+    }
+
+    // 2. NEGATIVE: `expand`: `let f: &dyn for<'x> Fn(...) = &helper; f(&&(), x)`
+    {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let h = b.path(&["helper"]);
+        let rh = b.borrow(Mutbl::Not, h);
+        let f = b.bind("f");
+        let s1 = b.let_(f, Some(ref_dyn_h), rh);
+        let u = b.tuple(&[]);
+        let ru = b.borrow(Mutbl::Not, u);
+        let rru = b.borrow(Mutbl::Not, ru);
+        let lf = b.local(f);
+        let lx = b.local(x);
+        let call = b.call(lf, &[rru, lx]);
+        let root = b.block(&[s1], Some(call));
+        let mut view = b.view(fn_expand, root);
+        view.types = fx.t.view();
+        let mut ck = region_fixture::checked(&fx, &view);
+        let res = region_fixture::lower(&fx, &view, &mut ck, &make_facts(), &decls, Plant::None)
+            .expect("expand must lower cleanly (not CalleeValueUnknown)");
+        assert!(!res.lines.is_empty(), "NEGATIVE #1609 (expand): MUST fail borrowck: {:?}", res.lines);
+    }
+
+    // 3. NEGATIVE: `bad_generic`: `expand_generic(helper, x)`
+    {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let eg = b.path(&["expand_generic"]);
+        let h = b.path(&["helper"]);
+        let lx = b.local(x);
+        let call = b.call(eg, &[h, lx]);
+        let root = b.block(&[], Some(call));
+        let view = b.view(fn_bad_generic, root);
+        let mut ck = region_fixture::checked(&fx, &view);
+        let res = region_fixture::lower(&fx, &view, &mut ck, &make_facts(), &decls, Plant::None)
+            .expect("bad_generic must lower cleanly");
+        assert!(!res.lines.is_empty(), "NEGATIVE #1609 (bad_generic): MUST fail borrowck: {:?}", res.lines);
+    }
+
+    // 4. POSITIVE: `ok_row_return_dyn`: `&row_name` returned as `&'static dyn for<'a> Fn(&'a Row<'r>) -> &'a u8`
+    {
+        let mut b = Bb::new();
+        let rn = b.path(&["row_name"]);
+        let rrn = b.borrow(Mutbl::Not, rn);
+        let root = b.block(&[], Some(rrn));
+        let view = b.view(fn_ok_row_ret, root);
+        let mut ck = region_fixture::checked(&fx, &view);
+        let res = region_fixture::lower(&fx, &view, &mut ck, &make_facts(), &decls, Plant::None)
+            .expect("ok_row_return_dyn must lower cleanly");
+        assert!(res.lines.is_empty(), "POSITIVE #1609 (ok_row_return_dyn): must pass borrowck cleanly: {:?}", res.lines);
+    }
+
+    // 5. POSITIVE: `ok_row_dyn`: `let f: &dyn for<'a> Fn(&'a Row<'r>) -> &'a u8 = &row_name; f(r)`
+    {
+        let mut b = Bb::new();
+        let r = b.param("r");
+        let rn = b.path(&["row_name"]);
+        let rrn = b.borrow(Mutbl::Not, rn);
+        let f = b.bind("f");
+        let s1 = b.let_(f, Some(ref_dyn_r), rrn);
+        let lf = b.local(f);
+        let lr = b.local(r);
+        let call = b.call(lf, &[lr]);
+        let root = b.block(&[s1], Some(call));
+        let mut view = b.view(fn_ok_row_dyn, root);
+        view.types = fx.t.view();
+        let mut ck = region_fixture::checked(&fx, &view);
+        let res = region_fixture::lower(&fx, &view, &mut ck, &make_facts(), &decls, Plant::None)
+            .expect("ok_row_dyn must lower cleanly");
+        assert!(res.lines.is_empty(), "POSITIVE #1609 (ok_row_dyn): must pass borrowck cleanly: {:?}", res.lines);
+    }
+}

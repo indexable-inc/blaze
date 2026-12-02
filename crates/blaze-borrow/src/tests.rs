@@ -181,11 +181,18 @@ struct Facts {
     opaques: SVec<(ItemKey, u32)>,
     traits: SVec<(ItemKey, u32)>,
     aliases: SVec<(ItemKey, Name, u32)>,
+    fn_defs: SVec<(ItemKey, u32)>,
 }
 
 impl Default for Facts {
     fn default() -> Facts {
-        Facts { adts: SVec::new_in(alloc()), opaques: SVec::new_in(alloc()), traits: SVec::new_in(alloc()), aliases: SVec::new_in(alloc()) }
+        Facts {
+            adts: SVec::new_in(alloc()),
+            opaques: SVec::new_in(alloc()),
+            traits: SVec::new_in(alloc()),
+            aliases: SVec::new_in(alloc()),
+            fn_defs: SVec::new_in(alloc()),
+        }
     }
 }
 
@@ -206,6 +213,10 @@ impl Facts {
         self.aliases.push((trait_, name, lifetimes));
         self
     }
+    fn fn_def(mut self, k: ItemKey, lifetimes: u32) -> Facts {
+        self.fn_defs.push((k, lifetimes));
+        self
+    }
 }
 
 fn known(n: Option<u32>) -> Count {
@@ -224,6 +235,9 @@ impl Arity for Facts {
     }
     fn trait_lifetimes(&self, trait_: ItemKey) -> Count {
         known(self.traits.iter().find(|a| a.0 == trait_).map(|a| a.1))
+    }
+    fn fn_def_lifetimes(&self, item: ItemKey) -> Count {
+        known(self.fn_defs.iter().find(|a| a.0 == item).map(|a| a.1))
     }
 }
 
@@ -3385,4 +3399,243 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         Err(Refused::Malformed { item: F, node: fut_out, what: Bad::ColumnLength { want: SlotCount::new(1), got: SlotCount::ZERO } }),
         "CONTROL: PNode::Future shorter than count(output) must refuse Malformed::ColumnLength",
     );
+}
+
+/// Issue #1609 (`rust-lang/rust#25860` through higher-ranked `Fn` bounds):
+///
+/// `fn helper<'a, 'b, T>(_: &'a &'b (), v: &'b T) -> &'a T { v }` implies `'b: 'a` from `&'a &'b ()`.
+/// 1. NEGATIVE (`expand_generic(helper, x)`): proving `helper: for<'x> Fn(&'static &'static (), &'x T) -> &'b T`
+///    MUST emit a path from the rigid `for<'x>` placeholder to `'b` (unsatisfiable in borrowck!).
+/// 2. NEGATIVE (`FnPtr` indirect): proving `for<'c, 'd> fn(&'c &'d (), &'d T) -> &'c T` against the
+///    same goal MUST also force the `for<'x>` placeholder to outlive `'b`.
+/// 3. POSITIVE (`ok_hrtb`): proving `helper: for<'a, 'b> Fn(&'a &'b (), &'b T) -> &'a T` discharges
+///    `'?b: '?a` from the goal's own `&'a &'b ()`, so placeholder `'!b` is NOT forced to outlive `'!a`.
+/// 4. POSITIVE (`Row::name`): proving `Row::name<'r, 'a>(&'a Row<'r>) -> &'a str` against
+///    `for<'a> Fn(&'a Row<'r>) -> &'a str` discharges `'r: '?a` from the goal's own `&'a Row<'r>`,
+///    so `'r` is NOT forced to outlive placeholder `'!a`.
+#[test]
+fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
+    use blaze_typeck::region_facts::ColView;
+    use blaze_typeck::regions::RegionCol;
+
+    const T_FN: ItemKey = ItemKey(0x9160);
+    const T_FN_ONCE: ItemKey = ItemKey(0x9161);
+    const F_HELPER: ItemKey = ItemKey(0x9162);
+    const F_EXPAND_GENERIC: ItemKey = ItemKey(0x9163);
+    const F_VALID_HRTB: ItemKey = ItemKey(0x9164);
+    const A_ROW: ItemKey = ItemKey(0x9165);
+    const F_ROW_NAME: ItemKey = ItemKey(0x9166);
+    const F_VALID_ROW: ItemKey = ItemKey(0x9167);
+
+    let mut t = Tys::new();
+    let unit = t.n(PNode::Tuple(List::EMPTY));
+    let u8_ = t.u8();
+    let r_unit = t.r(unit);
+    let r_r_unit = t.r(r_unit);
+    let p0 = t.param(0); // T (or F / Row's caller param)
+    let p1 = t.param(1); // F
+    let r_p0 = t.r(p0);
+    let r_u8 = t.r(u8_);
+    let helper_sig_ty = t.fnptr(&[r_r_unit, r_p0, r_p0]);
+    let helper_args_l = t.list(&[p0]);
+    let helper_def_ty = t.n(PNode::FnDef(F_HELPER, helper_args_l));
+    let args_helper_l = t.list(&[r_r_unit, r_p0]);
+    let args_helper_ty = t.n(PNode::Tuple(args_helper_l));
+    let fn_clause_helper = t.extrait(T_FN, &[p1, args_helper_ty]);
+    let proj_clause_helper = t.exproj(T_FN_ONCE, OUTPUT, &[p1, args_helper_ty], r_p0);
+
+    let row_ty = t.adt(A_ROW, &[]);
+    let r_row = t.r(row_ty);
+    let row_name_sig_ty = t.fnptr(&[r_row, r_u8]);
+    let row_name_def_ty = t.n(PNode::FnDef(F_ROW_NAME, List::EMPTY));
+    let args_row_l = t.list(&[r_row]);
+    let args_row_ty = t.n(PNode::Tuple(args_row_l));
+    let fn_clause_row = t.extrait(T_FN, &[p0, args_row_ty]);
+    let proj_clause_row = t.exproj(T_FN_ONCE, OUTPUT, &[p0, args_row_ty], r_u8);
+
+    let facts = Facts::default()
+        .trait_(T_FN, 0)
+        .trait_(T_FN_ONCE, 0)
+        .alias(T_FN_ONCE, OUTPUT, 0)
+        .fn_def(F_HELPER, 0)
+        .adt(A_ROW, 1, &[Variance::Co])
+        .fn_def(F_ROW_NAME, 1);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let helper_params = params(2, &[0, 1]); // 'a, 'b both late-bound
+    let helper_sig_col = RegionCol::lay(
+        t.t.view(),
+        helper_sig_ty,
+        &facts,
+        &[Region::Param(0), Region::Param(1), Region::Param(1), Region::Param(0)],
+        alloc(),
+    )
+    .expect("helper sig col");
+    let row_params = params(2, &[0, 1]); // 'r (0) and 'a (1) instantiated from goal's `&'a Row<'r>`
+    let row_sig_col = RegionCol::lay(
+        t.t.view(),
+        row_name_sig_ty,
+        &facts,
+        &[Region::Param(1), Region::Param(0), Region::Param(1)],
+        alloc(),
+    )
+    .expect("row sig col");
+
+    struct FnDefSel<'a> {
+        helper_params: ParamsView<'a>,
+        helper_col: ColView<'a>,
+        row_params: ParamsView<'a>,
+        row_col: ColView<'a>,
+    }
+    impl Selected for FnDefSel<'_> {
+        fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
+        fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN || trait_ == T_FN_ONCE }
+        fn fn_def_sig(&self, item: ItemKey) -> Result<(ParamsView<'_>, ColView<'_>, ImplWhere<'_>), NotSelected> {
+            if item == F_HELPER {
+                Ok((self.helper_params, self.helper_col, ImplWhere::NONE))
+            } else if item == F_ROW_NAME {
+                Ok((self.row_params, self.row_col, ImplWhere::NONE))
+            } else {
+                Err(NotSelected::Builtin)
+            }
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    struct ParamOwn {
+        rho_t: Origin,
+    }
+    impl Owner for ParamOwn {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, _: Region) -> Option<Origin> { None }
+        fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(self.rho_t) }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { Some(&[]) }
+    }
+
+    let sel = FnDefSel {
+        helper_params: ParamsView::of(&helper_params),
+        helper_col: ColView::of(&helper_sig_col),
+        row_params: ParamsView::of(&row_params),
+        row_col: ColView::of(&row_sig_col),
+    };
+    let own = ParamOwn { rho_t: Origin(90) };
+
+    // 1. NEGATIVE: `expand_generic<'a, 'b, T, F: for<'x> Fn(&'static &'static (), &'x T) -> &'b T>(f: F, x: &'a T) -> &'b T`
+    // Called with `f = helper`, `x: &'0 T`, `dest: &'1 T` (origin 1 is `'b`).
+    let eg_params = params(2, &[]);
+    let eg_inputs = [ty(p1, NONE), ty(r_p0, P0)];
+    const BAD_TRAIT_COL: &[Region] = &[Region::Static, Region::Static, Region::Late { binder: 0, var: 0 }];
+    const BAD_PROJ_COL: &[Region] = &[Region::Static, Region::Static, Region::Late { binder: 0, var: 0 }, Region::Param(1)];
+    let eg_clauses = [
+        ClauseIn::TraitOf { trait_ref: ty(fn_clause_helper, BAD_TRAIT_COL), binders: 1 },
+        ClauseIn::ProjOf { proj: ty(proj_clause_helper, BAD_PROJ_COL), binders: 1 },
+    ];
+    let eg_sig = Sig { item: F_EXPAND_GENERIC, params: ParamsView::of(&eg_params), inputs: &eg_inputs, output: ty(r_p0, P1), clauses: &eg_clauses };
+    let (res_bad, rec_bad) = run(
+        &cols,
+        &sel,
+        &own,
+        2,
+        Callee::Fn(eg_sig),
+        GenericArgs { lifetimes: SlotRange::new(Slot::new(0), SlotCount::new(2)).unwrap(), types: &[arg(p0, 0, 0), arg(helper_def_ty, 0, 0)] },
+        &[arg(helper_def_ty, 0, 0), arg(r_p0, 0, 1)],
+        arg(r_p0, 1, 1),
+    );
+    assert_eq!(res_bad, Ok(()), "expand_generic(helper, x) must lower cleanly: {res_bad:?}");
+    assert!(
+        rec_bad.placeholders.iter().any(|&ph| reach(&rec_bad, ph).contains(&1)),
+        "NEGATIVE (#25860): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)): phs={:?}, subsets={:?}",
+        rec_bad.placeholders,
+        rec_bad.subsets,
+    );
+
+    // 2. NEGATIVE (`FnPtr` indirect): `expand_generic(p, x)` where `p: fn(&'2 &'3 (), &'3 T) -> &'2 T`
+    // (slots `[2, 3, 3, 2]`): `&'2 &'3 ()` implies `'3: '2`, so `'!x -> '3 -> '2 -> '1`!
+    let fp_origins = [Origin(0), Origin(1), Origin(2), Origin(3), Origin(3), Origin(2)];
+    let mut rec_fp = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let res_fp = {
+        let mut cx = Cx { types: &cols, sig_types: &cols, selected: &sel, owner: &own, origins: &fp_origins, out: &mut rec_fp };
+        call(
+            &mut cx,
+            Callee::Fn(eg_sig),
+            GenericArgs { lifetimes: SlotRange::new(Slot::new(0), SlotCount::new(2)).unwrap(), types: &[arg(p0, 0, 0), arg(helper_sig_ty, 2, 4)] },
+            &[arg(helper_sig_ty, 2, 4), arg(r_p0, 0, 1)],
+            arg(r_p0, 1, 1),
+            alloc(),
+        )
+    };
+    assert_eq!(res_fp, Ok(()), "expand_generic(fn_ptr, x) must lower cleanly: {res_fp:?}");
+    assert!(
+        rec_fp.placeholders.iter().any(|&ph| reach(&rec_fp, ph).contains(&1)),
+        "NEGATIVE (#25860 FnPtr): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)): phs={:?}, subsets={:?}",
+        rec_fp.placeholders,
+        rec_fp.subsets,
+    );
+
+    // 3. POSITIVE (`ok_hrtb`): `valid_hrtb<T, F: for<'a, 'b> Fn(&'a &'b (), &'b T) -> &'a T>(f: F, x: &'0 T) -> &'0 T`
+    // Called with `f = helper`: goal's `&'a &'b ()` implies `'!b: '!a`, so NO placeholder-to-placeholder
+    // constraint may be emitted.
+    let vh_params = params(1, &[0]);
+    let vh_inputs = [ty(p1, NONE), ty(r_p0, P0)];
+    const GOOD_TRAIT_COL: &[Region] = &[Region::Late { binder: 0, var: 0 }, Region::Late { binder: 0, var: 1 }, Region::Late { binder: 0, var: 1 }];
+    const GOOD_PROJ_COL: &[Region] = &[Region::Late { binder: 0, var: 0 }, Region::Late { binder: 0, var: 1 }, Region::Late { binder: 0, var: 1 }, Region::Late { binder: 0, var: 0 }];
+    let vh_clauses = [
+        ClauseIn::TraitOf { trait_ref: ty(fn_clause_helper, GOOD_TRAIT_COL), binders: 2 },
+        ClauseIn::ProjOf { proj: ty(proj_clause_helper, GOOD_PROJ_COL), binders: 2 },
+    ];
+    let vh_sig = Sig { item: F_VALID_HRTB, params: ParamsView::of(&vh_params), inputs: &vh_inputs, output: ty(r_p0, P0), clauses: &vh_clauses };
+    let (res_hrtb, rec_hrtb) = run(
+        &cols,
+        &sel,
+        &own,
+        1,
+        Callee::Fn(vh_sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(helper_def_ty, 0, 0)] },
+        &[arg(helper_def_ty, 0, 0), arg(r_p0, 0, 1)],
+        arg(r_p0, 0, 1),
+    );
+    assert_eq!(res_hrtb, Ok(()), "valid_hrtb(helper, x) must succeed: {res_hrtb:?}");
+    for &ph1 in rec_hrtb.placeholders.iter() {
+        for &ph2 in rec_hrtb.placeholders.iter() {
+            if ph1 != ph2 {
+                assert!(
+                    !reach(&rec_hrtb, ph1).contains(&ph2),
+                    "POSITIVE (ok_hrtb): goal's own `&'a &'b ()` discharges `'?b: '?a`, so {ph1:?} must not be forced to outlive {ph2:?}: subsets={:?}",
+                    rec_hrtb.subsets,
+                );
+            }
+        }
+    }
+
+    // 4. POSITIVE (`Row::name`): `valid_row<'r, 'q, F: for<'a> Fn(&'a Row<'r>) -> &'a u8>(f: F, r: &'q Row<'r>) -> &'q u8`
+    // Called with `f = Row::name<'r>` (Origin(0) is `'r`, Origin(1) is `'q`): goal's `&'a Row<'r>`
+    // implies `'r: '!a`, so `'r` (Origin(0)) must NOT be forced to outlive any `for<'a>` placeholder!
+    let vr_params = params(2, &[1]); // 'r early (0), 'q late (1)
+    let vr_inputs = [ty(p0, NONE), ty(r_row, &[Region::Param(1), Region::Param(0)])];
+    const ROW_TRAIT_COL: &[Region] = &[Region::Late { binder: 0, var: 0 }, Region::Param(0)];
+    const ROW_PROJ_COL: &[Region] = &[Region::Late { binder: 0, var: 0 }, Region::Param(0), Region::Late { binder: 0, var: 0 }];
+    let vr_clauses = [
+        ClauseIn::TraitOf { trait_ref: ty(fn_clause_row, ROW_TRAIT_COL), binders: 1 },
+        ClauseIn::ProjOf { proj: ty(proj_clause_row, ROW_PROJ_COL), binders: 1 },
+    ];
+    let vr_sig = Sig { item: F_VALID_ROW, params: ParamsView::of(&vr_params), inputs: &vr_inputs, output: ty(r_u8, P1), clauses: &vr_clauses };
+    let (res_row, rec_row) = run(
+        &cols,
+        &sel,
+        &own,
+        3,
+        Callee::Fn(vr_sig),
+        GenericArgs { lifetimes: SlotRange::new(Slot::new(0), SlotCount::new(1)).unwrap(), types: &[arg(row_name_def_ty, 0, 0)] },
+        &[arg(row_name_def_ty, 0, 0), arg(r_row, 1, 2)],
+        arg(r_u8, 1, 1),
+    );
+    assert_eq!(res_row, Ok(()), "valid_row(Row::name, r) must succeed: {res_row:?}");
+    for &ph in rec_row.placeholders.iter() {
+        assert!(
+            !reach(&rec_row, 0).contains(&ph),
+            "POSITIVE (Row::name): goal's own `&'a Row<'r>` discharges `'r: '?a`, so 'r (Origin(0)) must not be forced to outlive placeholder {ph:?}: subsets={:?}",
+            rec_row.subsets,
+        );
+    }
 }

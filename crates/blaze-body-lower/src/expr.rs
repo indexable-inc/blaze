@@ -1839,6 +1839,46 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         Ok(())
     }
 
+    /// Returns the `UsePath` of struct-update base `b` when the enclosing closure holds only
+    /// places below `b` (`Cover::Above`).
+    fn fru_above_env(&self, b: ExprId) -> Option<blaze_typeck::env_fields::UsePath> {
+        if self.env_fields.is_empty() {
+            return None;
+        }
+        let path = blaze_typeck::env_fields::use_path(self.body, self.ck, b, u32::MAX).ok().flatten()?;
+        (blaze_typeck::env_fields::cover(self.ck, &self.env_fields, &path) == blaze_typeck::env_fields::Cover::Above).then_some(path)
+    }
+
+    /// Resolves taken field `index` of a struct/record update from either the closure's projected
+    /// environment (`above` is `Some`) or the lowered base place `bp`.
+    fn fru_field_place(
+        &mut self,
+        above: Option<blaze_typeck::env_fields::UsePath>,
+        bp: Option<Place>,
+        index: u32,
+        fty: PTy,
+        e: ExprId,
+    ) -> Result<Place, LowerError> {
+        if let Some(base_path) = above {
+            let Ok(field_path) = base_path.with_step(blaze_typeck::env_fields::Step::Field { variant: 0, field: index }) else {
+                return self.refuse(Construct::Malformed, e);
+            };
+            return match blaze_typeck::env_fields::cover(self.ck, &self.env_fields, &field_path) {
+                blaze_typeck::env_fields::Cover::Exact(j) => match self.env_places.get(j).copied() {
+                    Some(p) => Ok(p),
+                    None => self.refuse(Construct::Malformed, e),
+                },
+                blaze_typeck::env_fields::Cover::RefOf(j) => match self.env_raw_places.get(j).copied() {
+                    Some(p) => Ok(p),
+                    None => self.refuse(Construct::Malformed, e),
+                },
+                _ => self.refuse(Construct::Malformed, e),
+            };
+        }
+        let Some(bp) = bp else { return self.refuse(Construct::Malformed, e) };
+        Ok(self.b.project(bp, Proj::Field { index, ty: fty }))
+    }
+
     /// `S { f: x, .. }`: the fields' values in written order, then the base's remaining fields
     /// (`Checked::fru_fields`) moved or copied out of its place, as one aggregate.
     /// `S { f: x, .. }` with no base (RFC 3681): each unwritten field is its default
@@ -1893,12 +1933,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             }
         }
         if let Some(b) = base.expr() {
-            let bp = self.place(b)?;
+            let above = self.fru_above_env(b);
+            let bp = if above.is_none() { Some(self.place(b)?) } else { None };
             let ck: &'b blaze_typeck::Checked<'c> = self.ck;
             let (idx, tys) = ck.fru_fields_of(e);
             for (k, &i) in idx.iter().enumerate() {
                 let Some(&fty) = tys.get(k) else { return self.refuse(Construct::Malformed, e) };
-                let fp = self.b.project(bp, Proj::Field { index: i, ty: fty });
+                let fp = self.fru_field_place(above, bp, i, fty, e)?;
                 let o = if self.is_copy(fty, at)? { Operand::Copy(fp) } else { Operand::Move(fp) };
                 match slots.get_mut(i as usize) {
                     Some(s) => *s = Some(o),
@@ -1957,12 +1998,13 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
             }
         }
         if let Some(b) = base.expr() {
-            let bp = self.place(b)?;
+            let above = self.fru_above_env(b);
+            let bp = if above.is_none() { Some(self.place(b)?) } else { None };
             let ck: &'b blaze_typeck::Checked<'c> = self.ck;
             let (idx, tys) = ck.fru_fields_of(e);
             for (k, &i) in idx.iter().enumerate() {
                 let Some(&fty) = tys.get(k) else { return self.refuse(Construct::Malformed, e) };
-                let fp = self.b.project(bp, Proj::Field { index: i, ty: fty });
+                let fp = self.fru_field_place(above, bp, i, fty, e)?;
                 let o = if self.is_copy(fty, at)? { Operand::Copy(fp) } else { Operand::Move(fp) };
                 let Ok(ix) = usize::try_from(i) else { return self.refuse(Construct::Malformed, e) };
                 match slots.get_mut(ix) {

@@ -62,7 +62,7 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, '_, A> {
                     return Err(unsupported(e, "a struct update of a zero-sized struct whose base needs drop"));
                 }
                 self.work.push(Task::PushNone);
-                if self.is_uncaptured_outer_place(base)? {
+                if self.is_uncaptured_outer_place(base)? || self.above_env_place(base)?.is_some() {
                     self.discard_uncaptured_place_effects(base)?;
                 } else {
                     self.work.push(Task::Discard);
@@ -102,7 +102,7 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, '_, A> {
                     }
                     _ => false,
                 };
-                if base_all_written && self.is_uncaptured_outer_place(base)? {
+                if (base_all_written && self.is_uncaptured_outer_place(base)?) || self.above_env_place(base)?.is_some() {
                     self.work.push(Task::PushNone);
                     self.discard_uncaptured_place_effects(base)?;
                 } else {
@@ -161,7 +161,8 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, '_, A> {
             .iter()
             .any(|row| !inits.iter().any(|f| f.name == row.0));
         if any_taken {
-            let src = self.place_any(v)?;
+            let above_base = self.above_env_place(base)?;
+            let src = if above_base.is_none() { Some(self.place_any(v)?) } else { None };
             let f_start = usize::try_from(first).map_err(|_| malformed("a field offset past `usize`"))?;
             let f_len = usize::try_from(len).map_err(|_| malformed("a field count past `usize`"))?;
             let f_end = f_start.checked_add(f_len).ok_or(malformed("a field range overflow"))?;
@@ -182,16 +183,25 @@ impl<'x, A: Allocator + Copy> Walk<'x, '_, '_, '_, A> {
                     return Err(malformed("a struct update taking a field held differently in its base and its result"));
                 }
                 let g = *self.layout_field_tys.get(row_idx).ok_or(malformed("a struct update's base field type past `layout_field_tys`"))?;
-                if self.needs_drop(g).map_err(|error| Self::ty_err(base, error))? {
-                    if srepr == Repr::None {
-                        return Err(unsupported(e, "a struct update taking a zero-sized field that needs drop"));
-                    }
-                    self.take_field(e, base, bl, row, src)?;
-                }
-                let soff_i32 = i32::try_from(soff).map_err(|_| malformed("a struct update's base field offset past `i32`"))?;
                 let doff_i32 = i32::try_from(doff).map_err(|_| malformed("a struct update's result field offset past `i32`"))?;
-                let v = self.load(srepr, (src.0, src.1 + soff_i32));
-                self.store(v, drepr, (p, at + doff_i32))?;
+                if let Some(base_path) = above_base {
+                    let field_idx = row - bfirst;
+                    let field_path = base_path
+                        .with_step(blaze_typeck::env_fields::Step::Field { variant: 0, field: field_idx })
+                        .map_err(|_| unsupported(e, "not lowered: a struct update field deeper than 32 projections"))?;
+                    self.store_env_fru_field(e, &field_path, srepr, drepr, g, (p, at + doff_i32))?;
+                } else {
+                    let src = src.ok_or(malformed("a struct update without its base place"))?;
+                    if self.needs_drop(g).map_err(|error| Self::ty_err(base, error))? {
+                        if srepr == Repr::None {
+                            return Err(unsupported(e, "a struct update taking a zero-sized field that needs drop"));
+                        }
+                        self.take_field(e, base, bl, row, src)?;
+                    }
+                    let soff_i32 = i32::try_from(soff).map_err(|_| malformed("a struct update's base field offset past `i32`"))?;
+                    let v = self.load(srepr, (src.0, src.1 + soff_i32));
+                    self.store(v, drepr, (p, at + doff_i32))?;
+                }
             }
         }
         // Whole now: owned as one value (walk/val_stack.rs).

@@ -1536,6 +1536,9 @@ enum Task {
     /// A struct update's base, its value on the stack: replaced by the fields it gives
     /// (`struct_base`).
     StructBase(ExprId),
+    /// A struct update's base is a `Cover::Above` captured place whose taken fields are held
+    /// directly in the closure's projected environment (`struct_base_from_env`).
+    StructBaseEnv(ExprId, ExprId),
     /// A base-less struct expression's defaulted fields (`S { a: 1, .. }`): one constant
     /// operand per field it takes from its defaults (`field_defaults`).
     FieldDefaults(ExprId),
@@ -4874,6 +4877,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if n > 0 && !async_body {
             self.origin_live_mask(t, &mut live_mask, root)?;
         }
+        let mut out_late_phs: Vec<(Region, Origin), A> = Vec::new_in(self.alloc);
         for k in 0..n as usize {
             let o = if async_body {
                 self.future_region(regions)
@@ -4896,7 +4900,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.b.origin(false)
             } else {
                 match laid.get(k) {
-                    Some(&Some(r)) => self.universal(r),
+                    Some(&Some(r)) => {
+                        if input.is_none() && matches!(r, Region::Late { .. }) && self.facts.fn_binders() {
+                            // Return-position higher-ranked binder (`-> for<'x> fn(...)` or
+                            // `-> &dyn for<'x> Fn(...)`): supertype position requires a rigid
+                            // placeholder (rust-lang/rust#25860), never an existential.
+                            if let Some(&(_, existing)) = out_late_phs.iter().find(|&&(k_r, _)| k_r == r) {
+                                existing
+                            } else {
+                                let ph = self.b.origin(true);
+                                let st = self.universal(Region::Static);
+                                self.b.known(st, ph);
+                                out_late_phs.push((r, ph));
+                                ph
+                            }
+                        } else {
+                            self.universal(r)
+                        }
+                    }
                     // An opaque type's or a projection's one position (`lay_positions`).
                     Some(&None) => self.hidden_placeholder(),
                     None => return self.refuse(Form::Malformed, root),
@@ -6140,6 +6161,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             Task::FieldDone(e) => self.field_done(e),
             Task::StructBase(e) => self.struct_base(e),
+            Task::StructBaseEnv(e, b) => self.struct_base_from_env(e, b),
             Task::FieldDefaults(e) => {
                 self.field_defaults(e);
                 Ok(())
@@ -6781,8 +6803,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     self.tasks.push(Task::FieldDefaults(e));
                 }
                 if let Some(b) = base.expr() {
-                    self.tasks.push(Task::StructBase(e));
-                    self.tasks.push(Task::Eval(b, false));
+                    if self.fru_base_from_env(b, e)?.is_some() {
+                        self.tasks.push(Task::StructBaseEnv(e, b));
+                    } else {
+                        self.tasks.push(Task::StructBase(e));
+                        self.tasks.push(Task::Eval(b, false));
+                    }
                 }
                 // Each written field's value but the last read where it is evaluated
                 // ([`Lower::settle_operand`]).
@@ -8313,6 +8339,58 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for &t in tys {
             self.vals.push(Val { at: At::Const, ty: TyD::of(t) });
         }
+    }
+
+    /// When lowering inside a closure with projected captures, returns the `UsePath` of struct
+    /// update base `b` if the closure holds only fields below `b` (`Cover::Above`).
+    fn fru_base_from_env(&self, b: ExprId, e: ExprId) -> Result<Option<blaze_typeck::env_fields::UsePath>, Refusal> {
+        if !self.env_now.iter().any(|f| !f.is_whole()) {
+            return Ok(None);
+        }
+        let path = match blaze_typeck::env_fields::use_path(self.body, self.ck, b, u32::MAX) {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(None),
+            Err(_) => return self.refuse(Form::Malformed, e),
+        };
+        if !self.env_now.iter().any(|f| f.base == path.root && !f.is_whole()) {
+            return Ok(None);
+        }
+        if blaze_typeck::env_fields::cover(self.ck, &self.env_now, &path) == blaze_typeck::env_fields::Cover::Above {
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Pushes each field struct update `e` takes from a `Cover::Above` base `b` directly from the
+    /// closure's projected environment (`self.field_places`), without evaluating `b` as a whole.
+    fn struct_base_from_env(&mut self, e: ExprId, b: ExprId) -> Result<(), Refusal> {
+        let Some(base_path) = self.fru_base_from_env(b, e)? else {
+            return self.refuse(Form::CapturePlace, e);
+        };
+        let ck = self.ck;
+        let (idx, tys) = ck.fru_fields_of(e);
+        for (&i, &t) in idx.iter().zip(tys.iter()) {
+            let Ok(field_path) = base_path.with_step(blaze_typeck::env_fields::Step::Field { variant: 0, field: i }) else {
+                return self.refuse(Form::CapturePlace, e);
+            };
+            match blaze_typeck::env_fields::cover(ck, &self.env_now, &field_path) {
+                blaze_typeck::env_fields::Cover::Exact(j) => match self.field_places.get(j).copied().flatten() {
+                    Some((place, _, _)) => self.push_place(place, TyD::of(t)),
+                    None => return self.refuse(Form::Malformed, e),
+                },
+                blaze_typeck::env_fields::Cover::RefOf(j) => match self.field_places.get(j).copied().flatten() {
+                    Some((_, pty, Some(m))) => {
+                        let Ok(j32) = u32::try_from(j) else { return self.refuse(Form::Malformed, e) };
+                        let at = self.place_of(Local(1 + j32));
+                        self.push_place(at, TyD { wrap: Some(m), ty: pty.ty });
+                    }
+                    _ => return self.refuse(Form::CapturePlace, e),
+                },
+                _ => return self.refuse(Form::CapturePlace, e),
+            }
+        }
+        Ok(())
     }
 
     fn struct_base(&mut self, e: ExprId) -> Result<(), Refusal> {
@@ -10888,7 +10966,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return Ok(false);
         }
         let Ok(c_ty) = self.expr_ty(c) else { return Ok(false) };
-        let Some((c_fp, _)) = self.peel_body_fn_ptr(TyD::of(c_ty), c)? else { return Ok(false) };
+        let c_fp = self.peel_body_fn_ptr(TyD::of(c_ty), c)?.map(|(fp, _)| fp);
+        let is_dyn_fn = c_fp.is_none()
+            && self.peel_body_dyn(c_ty, c)?.is_some_and(|d| {
+                let Ok(PNode::Dynamic(l)) = self.node(d, c) else { return false };
+                self.list(l, c)
+                    .is_ok_and(|ps| ps.iter().any(|&p| matches!(self.node(p, c), Ok(PNode::ExTrait(tr, _)) if self.facts.is_fn_trait(tr))))
+            });
+        if c_fp.is_none() && !is_dyn_fn {
+            return Ok(false);
+        }
         if !self.local_is_immutable(p) {
             return Ok(false);
         }
@@ -10960,6 +11047,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         let Some(&el) = usize::try_from(k).ok().and_then(|idx| es.get(idx)) else { return Ok(false) };
                         stack.push((el, None));
                     } else {
+                        let Some(c_fp) = c_fp else { return Ok(false) };
                         let mut matched = false;
                         for &el in es.iter().rev() {
                             if let Ok(adj) = self.adjusted_ty(el)

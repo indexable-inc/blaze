@@ -70,6 +70,7 @@ mod fn_item_lub;
 mod fn_lub_earlier;
 mod fn_lub_gates;
 mod fn_traits;
+mod fru_capture;
 mod gat;
 mod holes;
 mod impl_const_params;

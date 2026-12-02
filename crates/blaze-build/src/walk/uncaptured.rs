@@ -272,7 +272,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Verifies that every adjustment along place expression `e`'s chain is a builtin dereference
     /// or `Box`'s dereference (never a user `Deref::deref` call, which runs code and borrows its
     /// receiver in `capture_places.rs`).
-    fn place_chain_has_no_overloaded_deref(&mut self, e: ExprId) -> Result<bool, BuildError> {
+    pub(in crate::walk) fn place_chain_has_no_overloaded_deref(&mut self, e: ExprId) -> Result<bool, BuildError> {
         let mut x = e;
         let owned_box = self.adts.lang_adt(LangItem::OwnedBox);
         for _ in 0..=self.body.exprs.len() {
