@@ -1,6 +1,6 @@
 [package]
 name = "blaze-cunit"
-description = "C and C++ translation units as code records (docs/v2/plan/design/c.md, part 3; D174, D176): the unit's key from its text, headers, flags, target and toolchain; the split of the relocatable object the pinned clang writes into one atom a function and one a data object, each referring to other symbols by name; the lowering of an atom to a blaze-code code record or datum; and the symbol index (a C name to the unit that defines it, with the deterministic choice among weak and COMDAT definitions). Sans-IO: bytes in, records out"
+description = "C and C++ translation units as code records (docs/plan/design/c.md, part 3; D174, D176): the unit's key from its text, headers, flags, target and toolchain; the split of the relocatable object the pinned clang writes into one atom a function and one a data object, each referring to other symbols by name; the lowering of an atom to a blaze-code code record or datum; and the symbol index (a C name to the unit that defines it, with the deterministic choice among weak and COMDAT definitions). Sans-IO: bytes in, records out"
 publish = false
 
 version.workspace = true

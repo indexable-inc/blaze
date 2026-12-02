@@ -1,6 +1,6 @@
 //! The native backend's reads of its host's facts: the one place outside `rt` that asks the
 //! system who and where the process is. Each fact never changes within a run, so it is read
-//! once, when the world is opened, and kept in the world (docs/v2/plan/design/std.md, "Every
+//! once, when the world is opened, and kept in the world (docs/plan/design/std.md, "Every
 //! reach goes through the driver"); a record keeps them as one entry, and a replay supplies
 //! them.
 

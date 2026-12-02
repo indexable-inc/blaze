@@ -1,5 +1,5 @@
 //! ambient: what each crate takes from Rust's `std` and `alloc`, and from their collections, only
-//! goes down (docs/v2/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no
+//! goes down (docs/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no
 //! third-party crate; AGENTS.md nothing-ambient, rule 75). `DOC` below is what its usage error
 //! prints; it says what each count is, what the text scan misses, which code is a test's, and
 //! the rule.
@@ -21,7 +21,7 @@
 //! (AGENTS.md one-concept-one-home). A manifest is read by the small TOML reader here.
 
 /// What the usage error prints.
-const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and from their collections, only goes down (docs/v2/plan/design/bottom.md; AGENTS.md nothing-ambient, rule 75).
+const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and from their collections, only goes down (docs/plan/design/bottom.md; AGENTS.md nothing-ambient, rule 75).
 
     blaze run -q -p scripts --bin ambient -- '{"command": "check", "base": "<rev>"}'
     blaze run -q -p scripts --bin ambient -- '{"command": "write"}'
@@ -179,7 +179,7 @@ const DEFINING: [&str; 5] = ["struct", "enum", "union", "trait", "type"];
 /// The two forms of a crate root's attribute that make it `#![no_std]`.
 const NO_STD: [&str; 2] = ["#![no_std]", "#![cfg_attr(not(test), no_std)]"];
 /// What every message about a crate over its row ends with.
-const RULE: &str = "docs/v2/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no third-party crate; \
+const RULE: &str = "docs/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no third-party crate; \
                     AGENTS.md nothing-ambient (rule 75): the allocator is passed in and named";
 /// What to write instead, for each column's message.
 const INSTEAD_STD: &str = "take the item from `core` (`core::fmt`, `core::mem`), or from blaze's own crate for it \
@@ -202,7 +202,7 @@ const HEADER: &str = "# What each crate takes from Rust's `std` and `alloc`, out
                       # collection or owning pointer (`Vec`, `Box`, `String`, `Rc`, `Arc`, `BTreeMap`, `BTreeSet`,\n\
                       # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only shrinks;\n\
                       # a crate with no row is held to 0 in every column, except by a file moved in whole from another crate,\n\
-                      # counted as it stood at the base (docs/v2/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
+                      # counted as it stood at the base (docs/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
                       # crate\tstd\tis_std\talloc\tvec_box\n";
 
 struct Args {

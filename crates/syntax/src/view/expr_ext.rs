@@ -344,8 +344,8 @@ impl<'t> ast::BlockExpr<'t> {
     }
 
     /// Whether the block is `const static { .. }` (blaze's `#![feature(blaze_comptime)]`,
-    /// docs/v2/plan/design/comptime.md): a `const` block evaluated with no const checking. Its
-    /// [`Self::modifier`] is `Const`, as it is a `const { .. }` block to everything else.
+    /// docs/plan/design/comptime.md): a `const` block evaluated with no const checking. Its
+        /// [`Self::modifier`] is `Const`, as it is a `const { .. }` block to everything else.
     pub fn is_comptime(self) -> bool {
         self.const_token().is_some() && self.static_token().is_some()
     }

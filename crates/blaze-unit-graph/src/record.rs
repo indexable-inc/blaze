@@ -1,4 +1,4 @@
-//! The unit graph as a record (docs/v2/plan/design/units.md, "The record").
+//! The unit graph as a record (docs/plan/design/units.md, "The record").
 //!
 //! - [`encode`]: the graph's bytes, a function of the graph alone: units in their order (by
 //!   package, kind and configuration), each list sorted, every number little-endian, every text

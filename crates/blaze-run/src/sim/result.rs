@@ -1,4 +1,4 @@
-//! The result record and the `Flaky` finding (docs/v2/plan/design/test.md, "End state", piece
+//! The result record and the `Flaky` finding (docs/plan/design/test.md, "End state", piece
 //! 4; rules 25, 26 and 3): every value round-trips to equal bytes; every cut of a record is a
 //! typed refusal; a failure is filed beside a pass at one address, both stay readable, and the
 //! pair is exactly one `Flaky` finding, never a retry.

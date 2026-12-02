@@ -1,5 +1,5 @@
 //! The linearity check: a value of a `#[blaze::linear]` type, or an error of a
-//! `#[blaze::must_handle]` type, is never dropped implicitly (docs/v2/plan/design/linear.md,
+//! `#[blaze::must_handle]` type, is never dropped implicitly (docs/plan/design/linear.md,
 //! errors-must-be-handled.md phase 2). It runs once per checked body, after the borrow check
 //! lowered it, from front2's borrow_linear.rs, and its findings refuse the item as a borrow
 //! error does.

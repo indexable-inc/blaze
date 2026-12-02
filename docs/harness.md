@@ -86,7 +86,7 @@ job of the gate runs on Linux AArch64 on an ix runner ([ix runners](#ix-runners)
 |---|---|---|
 | `blaze.yaml` (`changes`) | pull request, merge-queue entry, push to main | a path filter in the job's shell: whether the change touches a file the `blaze` job reads (below) |
 | `blaze.yaml` (`scripts`) | every change | `scripts/src/bin/gate.rs` over every row of `tools/gate.txt` (as `just lint`), no Python: the agent rules, the docs, `rustcsites`, `changed`, the invariants, the Lean sources, the lint table, the hash domains, and the ratchets of `tools/ratchets` and of persisted layouts |
-| `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](v2/plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
+| `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
 | `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
 | `blaze.yaml` (`blaze`) | a change of code | on a 64-vCPU ix runner, with pinned v2 `blaze` (`.github/blaze-cli-version`, `.github/actions/blaze`, persistent `$HOME/.blaze`): `blaze check . --stats` and `blaze test . --stats` |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |

@@ -220,7 +220,7 @@ impl AttrSpan {
 }
 
 /// What an entry's own tokens are that a program given capabilities by type must not hold
-/// (docs/v2/plan/design/run.md, "What a program is given"): each bit is read from the tokens,
+/// (docs/plan/design/run.md, "What a program is given"): each bit is read from the tokens,
 /// so the word in a string, a comment or an identifier (`unsafe_code`, `r#unsafe`) is none.
 /// An entry's own tokens are those of its range outside its child entries (a `fn` body's
 /// nested items are the `fn`'s, as they are no entries); [`FileItemsView::flags`] answers for

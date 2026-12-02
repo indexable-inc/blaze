@@ -1,4 +1,4 @@
-//! The flow census (docs/v2/plan/design/flow.md, "The census"): every fn body of bstd checked by
+//! The flow census (docs/plan/design/flow.md, "The census"): every fn body of bstd checked by
 //! THE ENGINE'S OWN move and borrow check, `ProjectWorld::check_borrows` (front2/borrows.rs), the
 //! function `blaze check`'s body tasks call (blaze-cli body_types.rs): its types, then, when they
 //! were checked clean, its facts read from the heads, its own flow and each closure's and async

@@ -1,4 +1,4 @@
-//! Calls in the reference evaluator (docs/v2/plan/design/backend-next.md, "Evidence, gap and
+//! Calls in the reference evaluator (docs/plan/design/backend-next.md, "Evidence, gap and
 //! pieces", C1): a direct `call` whose callee [`Bodies`] gives is run, so a function with a
 //! callee inlined into it can be compared with itself before the inlining.
 //!

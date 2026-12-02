@@ -1,4 +1,4 @@
-//! Code records on the run path, keyed in full (docs/v2/plan/design/run.md, "End state",
+//! Code records on the run path, keyed in full (docs/plan/design/run.md, "End state",
 //! "The code record"; pieces 3 and 7).
 //!
 //! ONE INSTANCE, ONE RECORD. [`make_entry`] is the unit the run's parent makes when a stub's

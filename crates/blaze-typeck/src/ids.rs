@@ -6,7 +6,7 @@ use crate::hash::{ContentHash, StableHasher};
 /// A fn pointer's ABI and safety: the solver's type, one home for both type forms.
 pub use blaze_solve::{Abi, FnPtrHeader, Safety};
 
-/// An item's portable identity (docs/v2/plan/design/bottom.md, section 3 "Identity and keys"). Becomes `blaze_id::ItemKey`
+/// An item's portable identity (docs/plan/design/bottom.md, section 3 "Identity and keys"). Becomes `blaze_id::ItemKey`
 /// when blaze-id is at zero third-party crates; until then a 128-bit content id the caller
 /// computes from the key's parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

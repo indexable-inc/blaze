@@ -118,7 +118,7 @@ pub enum CheckFail {
 /// body's check. Still a root of its own, and a bound no parent holds: the scratch lives in the
 /// long-lived `Store` (front2 heads.rs), which no body's task frame outlives, so it cannot be
 /// that frame's child until the store takes its scratch from the body's frame
-/// (docs/v2/plan/design/bounds-have-parents.md, "Not built").
+/// (docs/plan/design/bounds-have-parents.md, "Not built").
 const ROUND_SCRATCH: usize = 1 << 30;
 
 impl core::fmt::Display for CheckFail {

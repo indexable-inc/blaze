@@ -1,4 +1,4 @@
-# blaze's Lean side (docs/v2/plan/design/formal-verification.md): the library the models are
+# blaze's Lean side (docs/plan/design/formal-verification.md): the library the models are
 # written against, the checked-in models the golden tests hold to the translator's output, and
 # the proofs that live beside each crate's `src/`. No dependency: core Lean only.
 name = "blaze"
@@ -36,7 +36,7 @@ globs = ["BlazeGraph.+"]
 
 # blaze-core's proofs, beside its `src/`: over the models of its own functions, which the deleted
 # hir-ty-lean emitted from the crate's source (lean/BlazeModel/blaze_core). When `blaze prove` is the gate, the models are its outputs
-# and this library goes (docs/v2/plan/design/proofs-for-sans-io.md, section 5).
+# and this library goes (docs/plan/design/proofs-for-sans-io.md, section 5).
 [[lean_lib]]
 name = "BlazeCore"
 srcDir = "../crates/blaze-core/lean"

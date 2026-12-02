@@ -1,4 +1,4 @@
-//! Records under `#![blaze::records]` (docs/v2/plan/design/records.md; the grammar is in
+//! Records under `#![blaze::records]` (docs/plan/design/records.md; the grammar is in
 //! `parser`'s `grammar/types.rs`, `expressions.rs` and `patterns.rs`): each form parses with no
 //! error and prints back as written, every near miss of a record value is the block it is
 //! without the extension, a program that writes no record parses the same with it, and without

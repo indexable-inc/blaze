@@ -1,5 +1,5 @@
 //! The flow, one mid-level form per body, and the move and borrow checks over it
-//! (docs/v2/plan/design/flow.md, decision D61).
+//! (docs/plan/design/flow.md, decision D61).
 //!
 //! - [`flow`]: typed ids, the body as flat tables (places interned by parent, statements in one
 //!   array, blocks as ranges of it), a builder for hand-made flows and a printer with a stable text.

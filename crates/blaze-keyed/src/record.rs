@@ -6,7 +6,7 @@
 //! version. The store's index may key by fewer bits; [`open`] checks the full key against the
 //! head, so an index collision is a typed refusal, never a wrong record.
 //!
-//! **Read-addressed records** (docs/v2/plan/design/read-addressed.md). A body's and a surface's
+//! **Read-addressed records** (docs/plan/design/read-addressed.md). A body's and a surface's
 //! record is filed at its *address*: [`address`] of its key (what it is: its own text and
 //! settings) and its *shape* with the digests its work saw (the facts it asked for, sorted by id,
 //! each once, absences included). Its root is a [`Traced`]: `reads` is the shape with those

@@ -1,6 +1,6 @@
 [package]
 name = "blaze-body-drops"
-description = "Drop elaboration over the body (docs/v2/plan/design/backend-next.md, \"One lowering\", D119, rule 3): one body-to-body pass that turns each un-elaborated `Drop` into nothing, a drop, a drop behind a drop flag, or the remaining fields' drops with their unwind ladder, from the move check's answer read through a small seam"
+description = "Drop elaboration over the body (docs/plan/design/backend-next.md, \"One lowering\", D119, rule 3): one body-to-body pass that turns each un-elaborated `Drop` into nothing, a drop, a drop behind a drop flag, or the remaining fields' drops with their unwind ladder, from the move check's answer read through a small seam"
 publish = false
 
 version.workspace = true

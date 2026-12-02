@@ -1,5 +1,5 @@
 //! A Rust source file's text to the list of items it declares: [`outline`], one pure function
-//! with no tree kept and no database (docs/v2/plan/design/bottom.md, the `FileItems` row and
+//! with no tree kept and no database (docs/plan/design/bottom.md, the `FileItems` row and
 //! design point 2).
 //!
 //! The file is lexed and parsed once, and the parser's event stream is walked with a stack of

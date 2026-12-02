@@ -1,4 +1,4 @@
-//! Unique-binding lexical scope resolver for `DropWith<C>` (`docs/v2/plan/design/drop-with.md`,
+//! Unique-binding lexical scope resolver for `DropWith<C>` (`docs/plan/design/drop-with.md`,
 //! section 1):
 //!
 //! When a `#[blaze::linear]` type implements `DropWith<C>`, every implicit drop point in MIR
@@ -256,7 +256,7 @@ pub const fn can_supply(binding: &ScopeBinding, need: ContextNeed) -> bool {
 }
 
 /// Resolves the unique live lexical binding in `bindings` that can supply `need` for
-/// `DropWith<C>` drop elaboration (`docs/v2/plan/design/drop-with.md`, section 1).
+/// `DropWith<C>` drop elaboration (`docs/plan/design/drop-with.md`, section 1).
 ///
 /// Always scans every live binding across all enclosing lexical scopes with zero shadowing or
 /// tie-breaking fallback (Rule 3).

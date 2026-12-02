@@ -1,5 +1,5 @@
 //! `capability-in-sans-io` (`#[blaze::capability]` firewall for `#![blaze::sans_io]` ADTs;
-//! `docs/v2/plan/design/drop-with.md`, section 6):
+//! `docs/plan/design/drop-with.md`, section 6):
 //!
 //! Any `struct`, `enum`, or `union` defined inside a `#![blaze::sans_io]` crate or module (or
 //! marked `#[blaze::sans_io]`) must satisfy `NoCapability`: no field may directly or transitively

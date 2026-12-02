@@ -1,6 +1,6 @@
 [package]
 name = "blaze-producers"
-description = "Each producer's source digest (decision D105, docs/v2/plan/design/producer-id.md): a sans-IO walk over the workspace's manifests and files, given as values, that finds each producer's crates from `[package.metadata.blaze] producer` and digests them; the entry's build step drives it"
+description = "Each producer's source digest (decision D105, docs/plan/design/producer-id.md): a sans-IO walk over the workspace's manifests and files, given as values, that finds each producer's crates from `[package.metadata.blaze] producer` and digests them; the entry's build step drives it"
 publish = false
 
 version.workspace = true

@@ -1,4 +1,4 @@
-//! What a TEST FUNCTION's entry is (docs/v2/plan/design/test.md, "End state", piece 8): fixed
+//! What a TEST FUNCTION's entry is (docs/plan/design/test.md, "End state", piece 8): fixed
 //! here, by its signature alone, before the suite's walk starts.
 //!
 //! A test is a row of its unit's tests record (blaze-scope tests_record.rs); no harness is

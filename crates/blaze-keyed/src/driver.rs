@@ -2,7 +2,7 @@
 //! the store, answers facts now over a universe of mapped tables, runs a task, files a record)
 //! and gives back the answer as an [`Input`], in any order.
 //!
-//! Records are read-addressed (docs/v2/plan/design/read-addressed.md): a body or a surface is
+//! Records are read-addressed (docs/plan/design/read-addressed.md): a body or a surface is
 //! filed at the address of its key and the answers its work saw, so a record is found by what
 //! it read, nothing is refiled under a moved key, and an undone edit finds its old record at its
 //! old address. One request, in one [`Snapshot`]:

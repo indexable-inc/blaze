@@ -14,10 +14,10 @@ and execution at the hardware's floor.
   `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` over `blaze-api`,
   `blaze-tab`/Parquet; 0 TS/Py SDKs), NOT CLI-flag-first; use `blaze
   query`/`inspect`/`codemod`/`prof`.
-- **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** content-addressed item records
-  written once, read in place (page cache only); stateless commands + expiry helper; forward wake
-  (no dep graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all`
-  (eager parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
+- **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
+  once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
+  graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
+  parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels;
   `check`/`build`/`run`/`test`. End state: ALL crates `#![no_std]` sans-IO on `bstd` + branded
   allocs (0 `<A: Allocator>` ADTs). **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
@@ -42,7 +42,7 @@ and execution at the hardware's floor.
 
 ## Core Rules
 
-The 29 rules below apply to every task. All 84 rules, in full, are in the skill each heading names
+The 30 rules below apply to every task. All 84 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
 versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merged numbers points at
 the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
@@ -60,7 +60,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 
 ### Runtime code (skill `runtime-code`)
 - **3. no-fallback**: No fallback, legacy module, retry, or stub: always refuse unbuilt stubs; error naming what/where.
-- **14. sans-io-cores**: Put all logic in `#![blaze::sans_io]` cores over standard structures under thin drivers.
+- **14. sans-io-cores**: Functional-first #![blaze::sans_io] cores (Soa/transforms, using {}); mut only at stateful seams.
 - **75. nothing-ambient**: Pass in and name the allocator, clock, environment, randomness, hash seed and IO; no hidden default.
 
 ### Testing and proof (skill `testing`)
@@ -80,6 +80,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 - **30. one-concept-one-home**: DRY: one home/enum/const table per concept, vocab (wire/flag/env/key), & helper; zero aliases.
 - **62. sota-first**: LLM era = infinite time: build true SOTA on latest specs/APIs in one sweep; no lag; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
+- **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
 
 ### Building, lanes and machines (skill `build-and-test`)

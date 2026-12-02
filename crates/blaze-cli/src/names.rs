@@ -1,5 +1,5 @@
 //! The `CrateScope` task: one crate's names resolved from its dependencies' records
-//! (docs/v2/plan/design/drive.md).
+//! (docs/plan/design/drive.md).
 //!
 //! The world (blaze-world: every crate's `CrateInput`, its key and where its files are) is
 //! made once a command from the `UnitGraph` record, the lock, the pinned toolchain on the

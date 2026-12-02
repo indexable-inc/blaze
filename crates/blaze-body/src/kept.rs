@@ -1,4 +1,4 @@
-//! The kept body: what the Bodies stage leaves beside its facts record (docs/v2/plan/design/
+//! The kept body: what the Bodies stage leaves beside its facts record (docs/plan/design/
 //! run.md, section R, piece R4; D119): the checked generic body in the flat form of
 //! [`crate::record`] with the portable type table it indexes, in one blaze-format buffer. A
 //! run builds a called instance from it (`blaze_body_build::build(kept.verified(),

@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/*",
-    # The repository's scripts, built by the pinned released blaze (docs/v2/plan/design/scripts.md).
+    # The repository's scripts, built by the pinned released blaze (docs/plan/design/scripts.md).
     "scripts",
 ]
 exclude = [
@@ -45,8 +45,8 @@ exclude = [
     "crates/intern",
     "crates/syntax",
     "crates/syntax-tree",
-    # Parked (docs/v2/plan/parked.md): kept on disk, out of the build until the new item layer
-    # (docs/v2/plan/design/bottom.md) gives what each waits on. The list there says why.
+    # Parked (docs/plan/parked.md): kept on disk, out of the build until the new item layer
+    # (docs/plan/design/bottom.md) gives what each waits on. The list there says why.
     "demo",
     "harness",
     # The standard library's own workspace (docs/toolchain.md).
@@ -64,12 +64,12 @@ resolver = "2"
 
 [workspace.metadata.blaze]
 # `sandboxed-tests` sandboxes every member's tests on macOS, where tests are sandboxed only on
-# an opt-in (docs/v2/plan/design/test.md), and on the stage 0 at `version` below, which
+# an opt-in (docs/plan/design/test.md), and on the stage 0 at `version` below, which
 # predates sandboxed tests by default. On Linux a blaze since notes that it does nothing there.
 experimental = ["sandboxed-tests"]
 version = "0.20261105.4"
 # A build may not change Cargo.lock or blaze.lock, here as under CI: `blaze lock` changes them,
-# saying what moved (docs/v2/plan/design/lock-policy.md).
+# saying what moved (docs/plan/design/lock-policy.md).
 lock = "required"
 # Every internal workspace member's shipped code must name no Rust `std` (blaze-cli units.rs
 # `std_look`): a member on `edition = "blaze-2026.11"` (its `std` is bstd), a pure proc macro, or
@@ -350,7 +350,7 @@ codegen-units = 1
 # Upstream with every `tracing` site deleted, as patch series tools/vendor/sync.py replays on each
 # bump (vendor/<crate>/PATCHES.md, 0001-no-tracing). quinn, quinn-udp and
 # wtransport are out of the graph: blaze-http's h3 core drives quinn-proto itself
-# (docs/v2/plan/design/http3-sans-io.md).
+# (docs/plan/design/http3-sans-io.md).
 quinn-proto = { path = "vendor/quinn-proto" }
 # 0.23.46 plus a TLS 1.3 client ticket as bytes, so a process resumes (and sends 0-RTT) with a
 # ticket an earlier one got: the remote cache's HTTP/3 reads (vendor/rustls/SOURCE.md).
@@ -555,7 +555,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
     "cfg(blaze_check)",
     # Set by blaze for every crate it compiles: what needs blaze's extensions (crates/blaze-std;
-    # docs/v2/plan/design/std.md, "Two builders").
+    # docs/plan/design/std.md, "Two builders").
     "cfg(blaze)",
 ] }
 unused_extern_crates = "warn"
@@ -601,7 +601,7 @@ type_complexity = "allow"
 wrong_self_convention = "allow"
 
 ## deny: allocation, dyn and clones are controlled mechanically
-## (docs/v2/plan.md). The lints marked `no baseline yet` were lowered from deny until their
+## (docs/plan.md). The lints marked `no baseline yet` were lowered from deny until their
 ## findings are fixed.
 redundant_clone = "warn" # no baseline yet; back to deny at zero findings
 clone_on_ref_ptr = "warn" # no baseline yet; back to deny at zero findings
@@ -620,7 +620,7 @@ useless_vec = "warn" # no baseline yet; back to deny at zero findings
 useless_borrows_in_formatting = "warn" # no baseline yet; back to deny at zero findings
 
 ## deny: every unsafe block says why it is sound, one operation each
-## (docs/v2/plan/design/unsafe.md)
+## (docs/plan/design/unsafe.md)
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "warn" # no baseline yet; back to deny at zero findings
 

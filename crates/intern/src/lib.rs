@@ -1,9 +1,9 @@
-//! Global interning in sharded, append-only arenas (docs/v2/plan/design/bottom.md section 3, "Identity and
+//! Global interning in sharded, append-only arenas (docs/plan/design/bottom.md section 3, "Identity and
 //! keys"): an interned value is stored once, never moves and is never freed while the process
 //! runs. An [`Interned`]'s handle is a `Copy` pointer compared by address. A [`Symbol`]'s is a
 //! `u32` ID into the process's symbol table.
 //!
-//! Unsafe code lives in two modules with safe APIs (docs/v2/plan/design/unsafe.md): `space`, the
+//! Unsafe code lives in two modules with safe APIs (docs/plan/design/unsafe.md): `space`, the
 //! raw region memory (claims, zeroed tables, placed values, published pointers, the ID column's
 //! words), and `typed`, the typed values of a store (a `T`, a header and items, a table's
 //! record). The symbol table's one view of its bytes as text is `symbol`'s `text` module.

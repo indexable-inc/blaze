@@ -1,4 +1,4 @@
-//! Vtables (docs/v2/plan/design/codegen.md, "Trait objects: vtables and dynamic calls"): the
+//! Vtables (docs/plan/design/codegen.md, "Trait objects: vtables and dynamic calls"): the
 //! table a wide pointer to `dyn Tr` carries in its second word, one record per
 //! `(concrete type, principal trait with its arguments)`.
 //!

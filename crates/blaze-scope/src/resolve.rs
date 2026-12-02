@@ -1,4 +1,4 @@
-//! Names of a graph of crates, end to end (docs/v2/plan/design/bottom.md, section 6): one call,
+//! Names of a graph of crates, end to end (docs/plan/design/bottom.md, section 6): one call,
 //! [`resolve_crates`], from each crate's root file to every module's finished scope.
 //!
 //! Per crate, after the crates it depends on: its files read through the caller's

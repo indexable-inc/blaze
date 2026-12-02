@@ -1,4 +1,4 @@
-//! Driving other applications (docs/v2/plan/design/std.md, "The rest of the set",
+//! Driving other applications (docs/plan/design/std.md, "The rest of the set",
 //! `Automation`): synthesize input into them, read their UI. Narrowed to one application by
 //! [`Automation::only`], which never widens. A program's own windows are
 //! [`crate::window::Window`].

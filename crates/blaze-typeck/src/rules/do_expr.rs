@@ -1,5 +1,5 @@
 //! Postfix `.do` one-shot lexical algebraic effect suspension (`Expr::Do`,
-//! `docs/v2/plan/design/sans-io-machines.md`):
+//! `docs/plan/design/sans-io-machines.md`):
 //!
 //! 1. **Typing (`expr_do`)**: mirrors `.await` (`rules/async_fmt.rs`). Evaluates `operand` to
 //!    type `T`, proves `T: Request` (via `LangItem::Request`, or a unique `Request`-shaped trait

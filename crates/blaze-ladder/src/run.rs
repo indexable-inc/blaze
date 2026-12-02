@@ -1,5 +1,5 @@
 //! The straight line: source files to a status, each stage the shape of the task the request
-//! machine will ask for (docs/v2/plan/design/bottom.md section 9): lower the files, check each
+//! machine will ask for (docs/plan/design/bottom.md section 9): lower the files, check each
 //! body, build it to LIR, emit it, place every body behind its slot, call the entry.
 //!
 //! Every stage's refusal is a [`RunError`] naming the function it is about (rule 19); nothing
@@ -1678,7 +1678,7 @@ pub fn entry_start_of<'n, 'a, S: crate::front2::source::NamesSource<'n>>(names: 
 }
 
 /// [`build_over`] for a run that starts although some reached function cannot be built: a
-/// function not yet compiled is a stub (docs/v2/plan/design/bottom.md, section 11), and the
+/// function not yet compiled is a stub (docs/plan/design/bottom.md, section 11), and the
 /// first call of a stub whose function blaze cannot build stops the program AT THAT CALL with
 /// an error naming the function and the refusal (crate::stub; [`RunError::NotBuilt`]).
 ///

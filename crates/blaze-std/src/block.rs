@@ -506,8 +506,8 @@ pub enum BlockKind {
     /// The facts the device gave cannot be a device's.
     Facts(FactsError),
     /// What the operation needs is not built yet: the effect or call it names
-    /// (docs/v2/plan/design/store-next.md, "D182").
-    Unbuilt { needs: &'static str },
+    /// (docs/plan/design/store-next.md, "D182").
+        Unbuilt { needs: &'static str },
     /// The context stopped the wait.
     Stopped(Stopped),
     /// Both alternating superblock slots are corrupt or unusable; never silently starts empty.

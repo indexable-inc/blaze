@@ -1,4 +1,4 @@
-//! The terminal as a device (docs/v2/plan/design/std.md, "The rest of the set", `Term`): its
+//! The terminal as a device (docs/plan/design/std.md, "The rest of the set", `Term`): its
 //! size, raw mode, styled text and key events. `Out` is only bytes; this is the device behind
 //! them, which a program may use only if it was handed one.
 //!

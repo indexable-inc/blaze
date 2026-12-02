@@ -1,6 +1,6 @@
 [package]
 name = "blaze-body-eval"
-description = "The constant evaluator over the one body (docs/v2/plan/design/backend-next.md, \"The body: one lowering\", D119, P5): an interpreter of a verified `blaze_body::Body` at ground type arguments, its rows run as written (blocks and terminators, locals, drops), over blaze-consteval's memory with provenance, layouts, arithmetic and typed refusals; an explicit frame stack, a step bound and a depth bound"
+description = "The constant evaluator over the one body (docs/plan/design/backend-next.md, \"The body: one lowering\", D119, P5): an interpreter of a verified `blaze_body::Body` at ground type arguments, its rows run as written (blocks and terminators, locals, drops), over blaze-consteval's memory with provenance, layouts, arithmetic and typed refusals; an explicit frame stack, a step bound and a depth bound"
 publish = false
 
 version.workspace = true

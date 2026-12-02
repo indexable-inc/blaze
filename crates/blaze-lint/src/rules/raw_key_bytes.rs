@@ -1,4 +1,4 @@
-//! `raw-key-bytes` (`blaze::raw_key_bytes`; class 4, docs/v2/plan/design/key-parts.md): a key
+//! `raw-key-bytes` (`blaze::raw_key_bytes`; class 4, docs/plan/design/key-parts.md): a key
 //! digest fed by hand. Two token shapes, each only inside a function that names a digest type
 //! (`Hasher`, `ContentId`, `blake3`, `Digest`), so a CRC, a checksum or a length check elsewhere
 //! stays quiet:

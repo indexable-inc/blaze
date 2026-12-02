@@ -1,6 +1,6 @@
 //! The run wire's [`super::run::Down::Data`]: the statics a record about to be published names,
 //! each by its symbol and its datum record (blaze-code datum.rs), told after the `Declare` of the
-//! slots that record and its data name and before its `Publish` (docs/v2/plan/design/run.md,
+//! slots that record and its data name and before its `Publish` (docs/plan/design/run.md,
 //! "Statics in the run").
 //!
 //! A static has no stub: a load through its word must find its bytes, so it is placed before

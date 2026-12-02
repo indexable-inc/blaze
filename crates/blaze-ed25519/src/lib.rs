@@ -1,6 +1,6 @@
 //! Ed25519 signature verification, written here (RFC 8032, section 5.1.7), with the strict
 //! choices made explicit: the check the shared cache's reader makes of a namespace's signed head
-//! before it believes a fetched byte (docs/v2/plan/design/remote-read.md, "Ed25519, written
+//! before it believes a fetched byte (docs/plan/design/remote-read.md, "Ed25519, written
 //! here"; the seam is `HeadCheck` in crates/blaze-remote/src/read/form.rs).
 //!
 //! # Verification only

@@ -1,4 +1,4 @@
-//! Names across crates (docs/v2/plan/design/bottom.md, section 6): resolves a graph of real
+//! Names across crates (docs/plan/design/bottom.md, section 6): resolves a graph of real
 //! crates end to end through `blaze_scope::resolve::resolve_crates`, each crate after its
 //! dependencies, a lookup that leaves a crate reading the other crate's finished `ModuleScope`
 //! records (never resolving it again).

@@ -1,4 +1,4 @@
-//! A key-value store (docs/v2/plan/design/std.md, "The rest of the set", `Kv`): get, put,
+//! A key-value store (docs/plan/design/std.md, "The rest of the set", `Kv`): get, put,
 //! delete and list by a typed [`Key`], values as bytes in the caller's allocator. Made from a
 //! [`Dir`] ([`Kv::beneath`]) and never reaching further than it: a lower capability makes the
 //! higher one. It is what a host with no files may offer in their place.

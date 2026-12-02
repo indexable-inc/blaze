@@ -1,5 +1,5 @@
 //! The lifetime part of a head: what the erased types of [`super::heads`] leave out and the
-//! borrow check needs (docs/v2/plan/design/flow.md, "What the signature must say (H1)").
+//! borrow check needs (docs/plan/design/flow.md, "What the signature must say (H1)").
 //!
 //! Three records, each made when first asked for, from the item's own lowered syntax (the
 //! generics, parameters and types the head builder walks) lined up with the head's erased types,

@@ -1,11 +1,11 @@
-//! What a crate SEES as its own root (decision D96, docs/v2/plan/decisions.json): the one value
+//! What a crate SEES as its own root (decision D96, docs/plan/decisions.json): the one value
 //! `env!("CARGO_MANIFEST_DIR")`, a proc macro and a build script are given, and the root an
 //! absolute `include!` path is read under. It never depends on the workspace that uses the
 //! crate, so a dependency's records are equal in every workspace:
 //! - a registry or toolchain dependency sees ONE constant root, [`PACKAGE_ROOT`];
 //! - a git dependency sees [`REPO_ROOT`]`/<package dir>`, with its repository above it (and
 //!   the repository's submodules in it), as Cargo's checkout of the whole repository gives it
-//!   (decision D230, docs/v2/plan/design/git-dep-root.md): the dir is the package's path in its
+//!   (decision D230, docs/plan/design/git-dep-root.md): the dir is the package's path in its
 //!   repository, a fact of the commit the lock pins, so the root is still the same in every
 //!   workspace;
 //! - a workspace member sees [`WORKSPACE_ROOT`]`/<member dir>`, with its workspace above it;

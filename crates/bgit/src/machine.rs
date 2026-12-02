@@ -1,6 +1,6 @@
 //! Explicit typestate sans-IO machine for lock-protected atomic Git ref updates
 //! (`.git/refs/heads/<branch>`) over [`blaze_core::request::FsRequest`]
-//! (`docs/v2/plan/design/sans-io-machines.md`).
+//! (`docs/plan/design/sans-io-machines.md`).
 //!
 //! Durability & lock sequence:
 //! 1. `Lock(lock_path, Exclusive)` -> acquires linear `Lock<'io>` handle (`Contended` fails

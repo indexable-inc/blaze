@@ -1,5 +1,5 @@
 //! Explicit typestate sans-IO machine for fetching, verifying, and storing a single pinned crate
-//! archive (`docs/v2/plan/design/sans-io-machines.md`, D172).
+//! archive (`docs/plan/design/sans-io-machines.md`, D172).
 //!
 //! Trust-step order:
 //! 1. [`FetchUnitReq::StoreLookup`] — if the store already holds `key`, finish immediately with

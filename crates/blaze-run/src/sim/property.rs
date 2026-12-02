@@ -1,4 +1,4 @@
-//! The parent's machine over a tape-search test's boards (docs/v2/plan/design/test.md, "End
+//! The parent's machine over a tape-search test's boards (docs/plan/design/test.md, "End
 //! state: property, differential and end-to-end tests", A, "The case board"; G, piece 3). Each
 //! child is simulated by the real child side, blaze-sim's `search_on_board`, on a fresh board in
 //! a buffer: the first child runs the given tapes (a few passing, then one failing), and every

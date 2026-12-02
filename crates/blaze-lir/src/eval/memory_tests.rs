@@ -2,7 +2,7 @@
 //! pointers stored and loaded with their provenance, a value stored whole and loaded by parts,
 //! pointers passed into and out of calls, a call's several values, the bulk operations, and
 //! undefined behaviour refused by name. Each expectation is from LIR's own semantics
-//! (docs/v2/plan/design/lir.md), quoted at the test.
+//! (docs/plan/design/lir.md), quoted at the test.
 
 use blaze_own::testing::TestHeap;
 

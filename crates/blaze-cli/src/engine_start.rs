@@ -1,4 +1,4 @@
-//! `blaze run` and `blaze test` start from the engine's answer (docs/v2/plan/design/run.md,
+//! `blaze run` and `blaze test` start from the engine's answer (docs/plan/design/run.md,
 //! "Run and test read the engine's answer", D147; "THE CONTRACT OF E3", piece R1).
 //!
 //! The command is the engine's check ([`check_for_start`]), its answer printed, then the start

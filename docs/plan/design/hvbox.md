@@ -21,7 +21,7 @@ by. It is gVisor's shape on the Mac: no Seatbelt, no root, no macOS VM.
 ## What it is for (decision D92)
 
 The owner, 2026-11-16: a build script itself runs inside blaze's own execution (a wasm module
-in most classes, docs/v2/plan/design/build-scripts.md); hvbox is the executor for what a script
+in most classes, docs/plan/design/build-scripts.md); hvbox is the executor for what a script
 **spawns**: a C compiler, a linker, any command, native code, picked by the target
 architecture, under the determinism contract below: the same outputs for anyone on any host.
 The seam is a spawn request from a build script: program, arguments, the whole environment, the

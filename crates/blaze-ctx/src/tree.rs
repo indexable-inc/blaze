@@ -378,8 +378,8 @@ pub struct CrateSnapshot<'s> {
 
 /// Sans-IO input for one raw file (doc or KB JSONL).
 pub struct FileSnapshot<'s> {
-    /// Repo-relative POSIX path, e.g. `"docs/v2/plan/design/ctx.md"`.
-    pub path: &'s str,
+    /// Repo-relative POSIX path, e.g. `"docs/plan/design/ctx.md"`.
+        pub path: &'s str,
     pub bytes: &'s [u8],
 }
 

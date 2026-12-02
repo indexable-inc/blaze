@@ -1,4 +1,4 @@
-//! The producer-string ratchet (decision D105, docs/v2/plan/design/producer-id.md "The gate"):
+//! The producer-string ratchet (decision D105, docs/plan/design/producer-id.md "The gate"):
 //! the heap's and the reach's sibling. A producer's identity is handed down from the entry
 //! (`blaze_ids::producer::Producers`, a `ProducerId<P>` per producer); a version string a person
 //! types and bumps ("blaze body checker 2026-11-16.8") is the class it replaces. It counts each
@@ -48,7 +48,7 @@ use super::*;
 
 /// What ambient.rs's `DOC` says of the producer-string ratchet, appended to it in the usage error.
 pub(super) const PRODUCERS_DOC: &str = r#"
-The producer-string ratchet (decision D105, docs/v2/plan/design/producer-id.md): a producer's
+The producer-string ratchet (decision D105, docs/plan/design/producer-id.md): a producer's
 identity is a `blaze_ids::producer::ProducerId<P>` from the table the entry makes, never a
 version string a person bumps. Its own list tools/ratchets/producer-strings.txt, rows
 `<crate><TAB><count>`, each the typed-in producer strings in key code outside test code: a hash
@@ -81,7 +81,7 @@ const PRODUCERS_HEADER: &str = "# The typed-in producer strings in key code (dec
 
 /// What a refusal tells the writer to do instead.
 const INSTEAD: &str = "take the producer's id from the table the entry hands down (`blaze_ids::producer::ProducerId`, \
-                       docs/v2/plan/design/producer-id.md); a domain separator names its key and at most one layout number";
+                       docs/plan/design/producer-id.md); a domain separator names its key and at most one layout number";
 
 /// The functions whose first argument is a hash domain, called by name (a path's last segment).
 const HASH_CALLS: [&str; 4] = ["digest", "derive_key", "new_derive_key", "producer"];

@@ -7,7 +7,7 @@ import BlazeModel.closures.sums_two
 
 /-!
 The first proofs over closures (crates/hir-ty-lean/src/tests.rs, `CLOSURES`;
-docs/v2/plan/design/proofs-for-sans-io.md, section 3, step c). A closure is a structure of its
+docs/plan/design/proofs-for-sans-io.md, section 3, step c). A closure is a structure of its
 captures and its body a function of that structure and its arguments; a generic function or a
 method of `Option` that takes a closure is its own body at the closure's instance.
 

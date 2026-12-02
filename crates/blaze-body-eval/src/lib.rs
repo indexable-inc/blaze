@@ -1,4 +1,4 @@
-//! The constant evaluator over the one body (docs/v2/plan/design/backend-next.md, "The body:
+//! The constant evaluator over the one body (docs/plan/design/backend-next.md, "The body:
 //! one lowering", D119, rule 7 and step P5): an interpreter of a [`blaze_body::Verified`] body
 //! at ground type arguments, over blaze-consteval's memory with provenance, layouts, integer
 //! and float rules and typed refusals (rule 30: one machine, two walks until P7 deletes the

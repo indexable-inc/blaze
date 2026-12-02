@@ -1,4 +1,4 @@
-//! The task's context (docs/v2/plan/design/std.md, "Cx: the task's context"): on whose
+//! The task's context (docs/plan/design/std.md, "Cx: the task's context"): on whose
 //! behalf code runs. Every call that can wait takes `cx: &Cx` first. It is a parameter, never
 //! a thread-local.
 //!
@@ -768,8 +768,8 @@ impl Cx {
     /// A scope of tasks inside this one: spawn its tasks with [`Scope::spawn`], then
     /// [`Scope::join`] it, which returns once each has ended, with the first that failed. A
     /// task may borrow from the frame that holds the scope. The scope is linear: leaving it
-    /// unjoined is a compile error (docs/v2/plan/design/std.md, "Tasks and waiting").
-    #[track_caller]
+    /// unjoined is a compile error (docs/plan/design/std.md, "Tasks and waiting").
+        #[track_caller]
     pub fn scope(&self) -> Scope<'_> {
         Scope::new(self.scoped())
     }

@@ -1,4 +1,4 @@
-//! The request arena (docs/v2/plan/design/memory.md, "a request"): memory for everything one
+//! The request arena (docs/plan/design/memory.md, "a request"): memory for everything one
 //! edit, build or test run makes and drops together, freed at once when the request ends.
 //!
 //! An [`Arena`] is shared by the request's tasks on every worker. It holds 2 MB chunks from the

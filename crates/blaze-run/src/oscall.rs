@@ -1,4 +1,4 @@
-//! What one operating-system call a test made means for its result (docs/v2/plan/design/test.md,
+//! What one operating-system call a test made means for its result (docs/plan/design/test.md,
 //! "End state", piece 11; "Not kept, refused, own"): an ASK (an outside read, whose identity
 //! is digested now and again before the next run), the test's OWN business (its temporary
 //! folder, its own loopback port, `/dev/null`), NOT KEPT by a named reason (the real clock, a

@@ -1,4 +1,4 @@
-//! A file's bytes and its text, held without a copy (docs/v2/plan/design/bottom.md).
+//! A file's bytes and its text, held without a copy (docs/plan/design/bottom.md).
 //! [`Bytes`] are a heap
 //! `Arc<[u8]>`, an `Arc<[u8]>` in [`blaze_mem::Kept`] (a fetched source's files: [`Bytes::kept`]),
 //! a range of something that keeps them in place (the daemon's mapped image), or a `'static`
@@ -7,7 +7,7 @@
 //! file's bytes in the VFS, its text in the database and the source of its tree are one
 //! allocation, or one range of the image, from the disk to the parse.
 //!
-//! The crate's one unsafe module (docs/v2/plan/design/unsafe.md). The unsafe lines are the
+//! The crate's one unsafe module (docs/plan/design/unsafe.md). The unsafe lines are the
 //! owner's bytes lent as a `&'static [u8]` held beside the owner, [`Bytes::held`]'s contract
 //! for an owner this crate cannot name, the `&[u8]` to `&str` view of checked bytes, and
 //! [`Text::shared`]'s cast of a heap `Arc<[u8]>` to `Arc<str>`. The safe versions check UTF-8

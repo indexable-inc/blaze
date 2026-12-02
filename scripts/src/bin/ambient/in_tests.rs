@@ -1,4 +1,4 @@
-//! The tests' count (decision D72, docs/v2/plan/decisions.json: test code is held to bstd too).
+//! The tests' count (decision D72, docs/plan/decisions.json: test code is held to bstd too).
 //! It counts exactly the code ambient.rs's own count skips, by the same walk (`walk`) and the
 //! same definition of test code (`scan_file`, `test_path`, the modules test code declares):
 //! one definition, one home, read the other way round. `TESTS_DOC` below says what it counts.
@@ -68,7 +68,7 @@ const EXCEPTIONS: &str = "# EXCEPTIONS";
 /// The crate every rebuilt-path crate is reached from.
 const REBUILT_FROM: &str = "blaze-cli";
 /// What every message about a crate's tests over their row ends with.
-const TESTS_RULE: &str = "D72 (docs/v2/plan/decisions.json): a test's world is passed in like any other code's: \
+const TESTS_RULE: &str = "D72 (docs/plan/decisions.json): a test's world is passed in like any other code's: \
                           `blaze_core::sim::Sim` for files, the clock and crashes, `blaze_sim::check`'s tape for \
                           every choice, blaze-own's and blaze-hash's collections with a fixed seed";
 /// The exceptions the first snapshot writes, from D72's three kinds.
@@ -89,7 +89,7 @@ const TESTS_HEADER: &str = "# What each crate's TEST code takes from Rust's `std
                             # test targets' roots without `#![no_std]`), then lines naming the real file system, the real\n\
                             # clock, OS threads, the environment, randomness not from the test's tape, and a `std` hash\n\
                             # map. Only shrinks; a crate with no row is held to 0, except by a file moved in whole from another\n\
-                            # crate, counted as it stood at the base (decision D72, docs/v2/plan/decisions.json).\n\
+                            # crate, counted as it stood at the base (decision D72, docs/plan/decisions.json).\n\
                             # Written once by scripts/src/bin/ambient.rs (`{\"command\": \"tests-write\"}`), then lowered by\n\
                             # hand; checked by `{\"command\": \"tests-check\"}`.\n\
                             # crate\tstd\tis_std\talloc\tvec_box\tfs\tclock\tthreads\tenv\trandom\tstd_hash\n";

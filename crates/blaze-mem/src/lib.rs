@@ -1,4 +1,4 @@
-//! Memory the way a game engine manages it (docs/v2/plan/design/memory.md): every byte comes
+//! Memory the way a game engine manages it (docs/plan/design/memory.md): every byte comes
 //! from an allocator chosen by how long it lives, and the warm loop never calls the
 //! general-purpose allocator.
 //!
@@ -45,7 +45,7 @@
 //!
 //! Unsafe code is confined to [`os`] (the kernel's virtual memory), [`racy`], the few lines in each
 //! allocator that turn a committed address into a typed place; every block says which
-//! invariant holds and where it is upheld (docs/v2/plan/design/unsafe.md).
+//! invariant holds and where it is upheld (docs/plan/design/unsafe.md).
 
 #![feature(allocator_ext)]
 // Each allocator's own account of a refusal (`blaze_own::alloc_ref::Describe` for `Frame`,

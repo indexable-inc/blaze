@@ -15,7 +15,7 @@ doctest = false
 
 # Adapters to crates from outside the workspace, which the crates above turn on (the root
 # manifest's `blaze-hash` entry): with none on, this crate's dependencies are blaze-own and
-# blaze-swiss, workspace crates with no dependency from outside it (docs/v2/plan/design/bottom.md,
+# blaze-swiss, workspace crates with no dependency from outside it (docs/plan/design/bottom.md,
 # "Also decided on 2026-11-15").
 [features]
 # (`serde`, serde's forms of `Map` and `Set`, was removed on 2026-11-20: `hash_set` says why.)

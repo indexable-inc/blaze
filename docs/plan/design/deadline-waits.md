@@ -87,7 +87,7 @@ Adopted now:
   more capable here (absolute deadline), so it wins.
 
 Every macOS interface in use, each one decided against and what is still to measure is the
-audit in [docs/macos.md](../../../macos.md).
+audit in [docs/macos.md](../../macos.md).
 
 Later, where each wins:
 - `thread_selfcounts` (private, per-thread cycles and instructions): `self_cpu_ns` and an

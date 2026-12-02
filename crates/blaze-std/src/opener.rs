@@ -1,4 +1,4 @@
-//! Handing a URL to the user's default application (docs/v2/plan/design/std.md, "The rest of
+//! Handing a URL to the user's default application (docs/plan/design/std.md, "The rest of
 //! the set", `Opener`). Narrowed to one scheme by [`Opener::only`], which never widens: an
 //! opener of `https` cannot open a `file:`.
 //!

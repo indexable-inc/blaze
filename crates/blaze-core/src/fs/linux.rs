@@ -1,5 +1,5 @@
 //! The file effects' calls on Linux, on `blaze-sys`: raw system calls, no `libc` and no
-//! `std::fs` (docs/v2/plan/design/sys.md, "Migration": the first rows off the ban list).
+//! `std::fs` (docs/plan/design/sys.md, "Migration": the first rows off the ban list).
 //!
 //! Each function here is one effect's work behind the boundary it had (`fs::truncate`,
 //! `fs::write_at`, `fs::read`, `fs::append`, `fs::sync`), so the `threads` driver and what the

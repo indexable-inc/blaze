@@ -1,5 +1,5 @@
 //! deps: the third-party packages each workspace crate depends on only go down, to none
-//! (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15"). `DOC` below is what its usage
+//! (docs/plan/design/bottom.md, "Also decided on 2026-11-15"). `DOC` below is what its usage
 //! error prints; it says what each count is, what a workspace crate is, how a dependency is
 //! resolved, what the TOML reader refuses, and the rule.
 //!
@@ -11,13 +11,13 @@
 //! third party"). Measured on main that day: 413 third-party packages in the lock graph, 102 named
 //! directly by workspace crates. This holds the count per crate and lets it only fall, as
 //! `allocs` and `untyped` hold theirs: a gate step of the `scripts` job
-//! (.github/workflows/blaze.yaml). docs/v2/plan/third-party.md says what replaces each package.
+//! (.github/workflows/blaze.yaml). docs/plan/third-party.md says what replaces each package.
 //!
 //! It adds nothing to the graph it counts: it starts no cargo and reads the manifests and
 //! Cargo.lock with blaze-toml (through blaze-script's `toml`), the workspace's own reader.
 
 /// What the usage error prints.
-const DOC: &str = r#"deps: the third-party packages each workspace crate depends on only go down, to none (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15").
+const DOC: &str = r#"deps: the third-party packages each workspace crate depends on only go down, to none (docs/plan/design/bottom.md, "Also decided on 2026-11-15").
 
     blaze run -q -p scripts --bin thirdparty-- '{"command": "check", "base": "<rev>"}'
     blaze run -q -p scripts --bin thirdparty-- '{"command": "write"}'
@@ -103,20 +103,20 @@ const OURS: &str = "ours";
 const ROOT: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
 /// What every message about a count over its row ends with.
-const RULE: &str = "docs/v2/plan/design/bottom.md, \"Also decided on 2026-11-15\": no third-party crates in the compiler; \
+const RULE: &str = "docs/plan/design/bottom.md, \"Also decided on 2026-11-15\": no third-party crates in the compiler; \
                     every crate depends only on crates of this workspace, and a new crate starts at zero";
 /// What to do instead, for a message.
-const INSTEAD: &str = "use the workspace's own crate for what the package does (docs/v2/plan/third-party.md says what \
+const INSTEAD: &str = "use the workspace's own crate for what the package does (docs/plan/third-party.md says what \
                        replaces each), or write it where it is needed; a workspace crate brings its own closure with it, \
                        so take the need from one at zero";
 /// The list's first lines.
 const HEADER: &str = "# The third-party packages each workspace crate depends on, by its package name\n\
-                      # (docs/v2/plan/design/bottom.md, \"Also decided on 2026-11-15\": none, in the end). `direct`:\n\
+                      # (docs/plan/design/bottom.md, \"Also decided on 2026-11-15\": none, in the end). `direct`:\n\
                       # named in its normal and build dependencies; `dev`: in its dev-dependencies only; `closure`:\n\
                       # reached by its normal and build dependencies, through the workspace's crates and Cargo.lock.\n\
                       # A package is a name and a version. `(all)` is the workspace's, each package once. Only\n\
                       # shrinks; a crate with no row is held to 0. Written by scripts/src/bin/thirdparty.rs\n\
-                      # (`{\"command\": \"write\"}`), checked in CI; docs/v2/plan/third-party.md says what replaces each.\n\
+                      # (`{\"command\": \"write\"}`), checked in CI; docs/plan/third-party.md says what replaces each.\n\
                       # crate\tdirect\tdev\tclosure\n";
 
 struct Args {

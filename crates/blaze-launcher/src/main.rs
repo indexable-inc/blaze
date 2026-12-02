@@ -1,5 +1,5 @@
 //! blaze's launcher: the process a program runs in under `blaze run` and `blaze test`
-//! (docs/v2/plan/design/launcher.md, section 2).
+//! (docs/plan/design/launcher.md, section 2).
 //!
 //! The file a program runs from is a clone of this binary; beside it, the sidecar
 //! `<exe>.blaze-program` names the program and the socket of the process that serves its code
@@ -379,7 +379,7 @@ const EXCHANGE: usize = 4096;
 /// wire carries no file effect yet (run.md, "The hosted world": `Timer` and `Random` alone).
 const HOSTED_FILE_THREADS: usize = 1;
 
-/// The run path's mode (docs/v2/plan/design/run.md, piece 5): the parent, `blaze run`, set
+/// The run path's mode (docs/plan/design/run.md, piece 5): the parent, `blaze run`, set
 /// `BLAZE_LAUNCH_FD=3` (its socket pair's end), `BLAZE_LAUNCH_STORE` (the folder of code records)
 /// and `BLAZE_LAUNCH_ENTRY` (`<unit|c-main|hosted|comptime>:<symbol>`), and for a hosted entry
 /// `BLAZE_LAUNCH_GRANTS` (blaze-launch grants.rs: the `(kind, name)` pairs the command line

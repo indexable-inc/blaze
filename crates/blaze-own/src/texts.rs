@@ -1,7 +1,7 @@
 //! Many short strings as one byte buffer and one array of ends: in place of `Vec<String>`
 //! (24 bytes of header and an allocation per string, the bytes scattered). [`Texts`] keeps
 //! push order; [`SortedTexts`] is sorted and deduplicated, with lookup by text.
-//! docs/v2/plan/design/std.md, "What std makes easy to get slow".
+//! docs/plan/design/std.md, "What std makes easy to get slow".
 //!
 //! The ends are `u32`: four bytes of overhead per string; a buffer past `u32::MAX` bytes is
 //! refused with [`AllocFailure::CapacityOverflow`].

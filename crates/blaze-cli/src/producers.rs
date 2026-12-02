@@ -1,4 +1,4 @@
-//! The producers' table, made once at the entry (decision D105; docs/v2/plan/design/producer-id.md).
+//! The producers' table, made once at the entry (decision D105; docs/plan/design/producer-id.md).
 //!
 //! - All 5 compiler-stage rows (`Expander`, `Lowering`, `Names`, `BodyChecker`, `CodeBuilder`)
 //!   are keyed by their compile-time `blaze-producers` transitive crate-closure digests

@@ -1,6 +1,6 @@
 //! docs: every document under docs/ says what it is, and the current ones are held to the tree.
 //! The port of `tools/docs.py`, deleted once both were run on the same tree and agreed byte for
-//! byte (docs/v2/plan/design/scripts.md, "Ports and their parity"): the same commands, text
+//! byte (docs/plan/design/scripts.md, "Ports and their parity"): the same commands, text
 //! printed, exit status and bytes written.
 //!
 //!     blaze run -q -p scripts --bin docs -- check      fail naming each problem (CI); else print
@@ -94,7 +94,7 @@ const SWITCHES_FILE: &str = "tools/switches.txt";
 /// the harness's vendored crates (as vendor/) and the flecs skills, about other projects.
 const NOT_OURS: [&str; 6] =
     ["docs/", "library/", "vendor/", "crates/harness/vendor/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
-const ALLOWED_HEAD: &str = "# The Python files left (docs/v2/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
+const ALLOWED_HEAD: &str = "# The Python files left (docs/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
 # check` fails for a .py file that is not here; `... --bin docs -- write` takes out the lines whose
 # file is gone and never adds one. A new script is written in Rust.
 ";
@@ -1006,7 +1006,7 @@ fn python_problems(files: &[String], listed: &[String]) -> Vec<String> {
         .filter(|path| !listed.contains(path))
         .map(|path| {
             format!(
-                "{path}: a new Python file: write it as a Rust script (docs/v2/plan/design/scripts.md); \
+                "{path}: a new Python file: write it as a Rust script (docs/plan/design/scripts.md); \
                  tools/python-allowed.txt only shrinks"
             )
         })
@@ -1443,7 +1443,7 @@ fn selftest(p: &Patterns) {
     );
     expect(unquote("a%20b%C3%A9%zz") == "a b\u{e9}%zz", "a link's path is unquoted");
     expect(
-        join_normal(Path::new("/r/docs/v2"), "../a/./b.md") == Path::new("/r/docs/a/b.md")
+        join_normal(Path::new("/r/docs/plan"), "../a/./b.md") == Path::new("/r/docs/a/b.md")
             && join_normal(Path::new("/r/docs"), "/abs/x.md") == Path::new("/abs/x.md"),
         "a link is resolved from its doc's directory",
     );
@@ -1613,10 +1613,10 @@ fn selftest(p: &Patterns) {
         sw_errs.len() == 1 && sw_errs[0].contains("switch landed; update plan"),
         "a landed switch not in tools/switches.txt is refused",
     );
-    let legacy_path = format!("{d}/v2/plan/design/legacy.md");
-    let phased_path = format!("{d}/v2/plan/design/phased.md");
-    let new_path = format!("{d}/v2/plan/design/new.md");
-    let gone_path = format!("{d}/v2/plan/design/gone.md");
+    let legacy_path = format!("{d}/plan/design/legacy.md");
+    let phased_path = format!("{d}/plan/design/phased.md");
+    let new_path = format!("{d}/plan/design/new.md");
+    let gone_path = format!("{d}/plan/design/gone.md");
     let legacy_doc = Doc {
         path: legacy_path.clone(),
         front: Some(Front {
@@ -1675,8 +1675,8 @@ fn selftest(p: &Patterns) {
         "new unphased plan docs and stale ratchet entries are each refused",
     );
     expect(
-        index(&docs_slice[..2]).contains("- [v2/plan/design/phased.md](v2/plan/design/phased.md) [partial] (2026-11-27): phased")
-            && index(&docs_slice[..2]).contains("- [v2/plan/design/legacy.md](v2/plan/design/legacy.md) (2026-11-01): legacy"),
+        index(&docs_slice[..2]).contains("- [plan/design/phased.md](plan/design/phased.md) [partial] (2026-11-27): phased")
+            && index(&docs_slice[..2]).contains("- [plan/design/legacy.md](plan/design/legacy.md) (2026-11-01): legacy"),
         "index renders [phase] badges on plan docs that declare phase",
     );
     // A table's key: two rows with one key are refused.

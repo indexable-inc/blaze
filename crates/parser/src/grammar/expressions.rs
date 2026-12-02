@@ -785,7 +785,7 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
 }
 
 /// Whether the `{` the parser is at, where an expression starts, opens a record value
-/// (`#![blaze::records]`, docs/v2/plan/design/records.md) and not a block. It does exactly when
+/// (`#![blaze::records]`, docs/plan/design/records.md) and not a block. It does exactly when
 /// the tokens after it are
 ///
 /// - an identifier, a `:` and a token that is not a second `:` (`{ a: 1 }`),

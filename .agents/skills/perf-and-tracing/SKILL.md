@@ -69,7 +69,7 @@ Linting (`blaze-lint::pgo`), and consume persisted PGO by default in `blaze buil
 `bstd::sync::CachePadded` (128B) for contended atomics and `bstd::mem::{SmallVec, GenMap, KindSet,
 interp_search_by_prefix}` on hot paths so one code path scales from Macs to 128-core servers.
 
-See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md).
+See [docs/plan/design/auto-perf.md](../../../docs/plan/design/auto-perf.md).
 
 ## sharpen-your-tools (rule 88)
 

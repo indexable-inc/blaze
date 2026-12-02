@@ -1,5 +1,5 @@
 //! The atomics the lock-free stacks, pools and counters use: `core`'s, or under
-//! `cfg(blaze_check)` the model checker's (docs/v2/plan/design/model-checker.md "The switch");
+//! `cfg(blaze_check)` the model checker's (docs/plan/design/model-checker.md "The switch");
 //! and the cells made once below every parking lock ([`Once`], blaze-own's spinning
 //! `OnceCell` over this crate's [`OsYield`]).
 

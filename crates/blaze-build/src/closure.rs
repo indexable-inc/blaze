@@ -1,4 +1,4 @@
-//! Closures (docs/v2/plan/design/codegen.md, "Closures and the Fn traits"): a child module of
+//! Closures (docs/plan/design/codegen.md, "Closures and the Fn traits"): a child module of
 //! walk.rs, so it reads the walk's own state.
 //!
 //! The Reference, "Closure types": "A closure expression produces a closure value with a unique,
@@ -1094,8 +1094,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.check_lir_error()
     }
 
-    /// The test report shim of `#[test]` fn `test` (docs/v2/plan/design/test.md, piece 8;
-    /// lib.rs `build_test_report_shim`): has C `main`'s signature
+    /// The test report shim of `#[test]` fn `test` (docs/plan/design/test.md, piece 8;
+        /// lib.rs `build_test_report_shim`): has C `main`'s signature
     /// `extern "C" fn(argc: i32, argv: *const *const c_char) -> i32`, ignores `argc`/`argv`,
     /// calls `test()` -> `r: R`, calls `<R as Termination>::report(r)` -> `ExitCode`, and
     /// returns the status byte zero-extended to `i32` (`0` = success, non-zero = failure).

@@ -1,4 +1,4 @@
-//! Sound (docs/v2/plan/design/std.md, "Sound, and the device capabilities"): [`Audio`], from
+//! Sound (docs/plan/design/std.md, "Sound, and the device capabilities"): [`Audio`], from
 //! [`Io::audio`], gives [`AudioOut`] and, separately, [`AudioIn`]: a microphone is as sensitive
 //! as the file system, so listening is its own capability, which a host may withhold while it
 //! offers playing ([`Audio::input`]). Each is narrowed to a device by its `only`, which never

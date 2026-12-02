@@ -1,5 +1,5 @@
 """lean_differential.py: the Lean model of a function, compiled, against the function blaze built,
-on drawn inputs (docs/v2/plan/design/formal-verification.md, "How the translator is checked";
+on drawn inputs (docs/plan/design/formal-verification.md, "How the translator is checked";
 the second half of the first proof). A proof is about the model; this is what ties the model to the code.
 
 The function is `blaze_graph::ledger::fnv1a_from` (crates/blaze-graph/src/ledger.rs), the first

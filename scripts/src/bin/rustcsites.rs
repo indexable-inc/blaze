@@ -1,6 +1,6 @@
 //! rustcsites: the places in crates/ that start rustc, rustdoc, cargo or rustup, held to
 //! `harness/norustc/sites.json`. The port of `harness/rustcsites.py`, deleted once both were run
-//! on the same tree and agreed (docs/v2/plan/design/scripts.md, "Ports and their parity").
+//! on the same tree and agreed (docs/plan/design/scripts.md, "Ports and their parity").
 //!
 //!     blaze run -q -p scripts --bin rustcsites [-- --record]
 //!

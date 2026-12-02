@@ -1,6 +1,6 @@
 [package]
 name = "blaze-body-lower"
-description = "The one lowering (docs/v2/plan/design/backend-next.md, \"One lowering\", D119): a checked body to a blaze-body Body, generic, with every value written out and unwind edges and cleanup blocks from the start"
+description = "The one lowering (docs/plan/design/backend-next.md, \"One lowering\", D119): a checked body to a blaze-body Body, generic, with every value written out and unwind edges and cleanup blocks from the start"
 publish = false
 
 version.workspace = true

@@ -1,4 +1,4 @@
-//! Standard output and standard error (docs/v2/plan/design/std.md, `Out`): what a program
+//! Standard output and standard error (docs/plan/design/std.md, `Out`): what a program
 //! says to whoever started it. A program can write to either only if it was handed its
 //! [`Out`]: [`Io::out`] for standard output, [`Io::err`] for standard error, two capabilities
 //! of one type, so a function that takes `&Out` writes where its caller chose.

@@ -1,5 +1,5 @@
 /-!
-The monad of blaze's models (docs/v2/plan/design/formal-verification.md, v0): a computation
+The monad of blaze's models (docs/plan/design/formal-verification.md, v0): a computation
 gives a value (`ok`), panics (`fail`), or runs out of the fuel its loops were given (`div`).
 As Aeneas's `Result`.
 -/

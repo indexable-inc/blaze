@@ -1,5 +1,5 @@
 //! blaze: the field binders of compile-time reflection (`#![feature(blaze_comptime)]`,
-//! docs/v2/plan/design/comptime.md, phase 2).
+//! docs/plan/design/comptime.md, phase 2).
 //!
 //! `where for<F: Field<T>> F::Type: Hash` is an ordinary binder whose variable `F` is a
 //! [`BoundVariableKind::Reflected`]: it ranges over the fields of `T` (the variable's
@@ -57,7 +57,7 @@ pub enum ReflectContainer<I: Interner> {
 }
 
 /// What `Interner::reflect_type_of` answers for `Described<'a, D, Args>`
-/// (`core::reflect::TypeOf`, `type_of!`; docs/v2/plan/design/type-of.md).
+/// (`core::reflect::TypeOf`, `type_of!`; docs/plan/design/type-of.md).
 #[derive_where(Clone, Copy, PartialEq, Eq, Debug, Hash; I: Interner)]
 pub enum TypeOfAnswer<I: Interner> {
     /// The type the description describes.

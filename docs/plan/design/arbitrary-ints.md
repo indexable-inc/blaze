@@ -5,7 +5,7 @@ date: 2026-11-02
 ---
 # Integers of any width (`#![blaze::arbitrary_ints]`)
 
-A blaze extension ([no-rustc.md](../../../no-rustc.md#what-counts-as-running-rustc), rule
+A blaze extension ([no-rustc.md](../../no-rustc.md#what-counts-as-running-rustc), rule
 4 superset-of-rust): a crate that says `#![blaze::arbitrary_ints]` gets the integer types
 `u1`..`u128` and `i1`..`i128`, as in Zig. A crate that doesn't say it is unchanged, including
 one that defines its own `struct u3` or `mod i7`.

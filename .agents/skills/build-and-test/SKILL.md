@@ -120,14 +120,14 @@ running for it (a build's helper, by pid), and its merged branch.
 
 ## ledger-decides (rule 46)
 
-Decisions are rows in `docs/v2/plan/decisions.json`. A task is a named piece of one decision, or of
-one design doc's unbuilt part, with its outcome and the check that decides it written as a command.
+Decisions are rows in `docs/plan/decisions.json`. A task is a named piece of one decision, or of one
+design doc's unbuilt part, with its outcome and the check that decides it written as a command.
 Before starting a piece, run its check on main's exact tree. A piece with no check gets one written
 first, as part of the work. Done means the check passes on a named commit and has joined the gate or
 the release train, so it cannot regress silently; nobody types "done" for code nobody ran. A piece
 that fails twice records what blocks it and stops.
 
-See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
+See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
 ## every-agent-has-a-task (rule 47)
 
@@ -136,7 +136,7 @@ its outcome and its check in one line each, the paths it may touch and what done
 takes its parent's task unless given its own. The agent app's sidebar lists tasks with their agents
 under them, so name the task for a person reading that list: what is being done, not who does it.
 
-See [docs/v2/plan/design/tasks.md](../../../docs/v2/plan/design/tasks.md).
+See [docs/plan/design/tasks.md](../../../docs/plan/design/tasks.md).
 
 ## agents-are-a-cost (rule 48)
 
@@ -161,7 +161,7 @@ intermediate piecemeal waves when the full ideal end-state can be written in one
 When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is missing,
 start it instead.
 
-See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
+See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
 
 ## every-command-has-a-timeout (rule 69)
 

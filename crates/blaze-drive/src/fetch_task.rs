@@ -1,4 +1,4 @@
-//! The `Fetch` task (docs/v2/plan/design/fetch.md; drive.md, "Tasks and Need"): one lock entry's
+//! The `Fetch` task (docs/plan/design/fetch.md; drive.md, "Tasks and Need"): one lock entry's
 //! sources in the store. One task a unit of blaze-fetch's plan: a crates.io crate, or a git
 //! commit once however many of the lock's packages it holds.
 //!

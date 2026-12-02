@@ -1,4 +1,4 @@
-//! `blaze::freestanding_bound` (docs/v2/plan/design/bounds-have-parents.md): a memory or time
+//! `blaze::freestanding_bound` (docs/plan/design/bounds-have-parents.md): a memory or time
 //! bound that stands alone, sized by nobody's budget.
 //!
 //! - `root-constructor`: a root allocator made outside the places a root belongs (the program's

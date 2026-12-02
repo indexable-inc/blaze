@@ -1,5 +1,5 @@
 //! One level of a directory as columns: what [`crate::Effect::Entries`] completes with
-//! ([`crate::Done::Entries`]). docs/v2/plan/design/std.md, "What std makes easy to get slow".
+//! ([`crate::Done::Entries`]). docs/plan/design/std.md, "What std makes easy to get slow".
 //!
 //! In place of `Vec<(FileName, Stamp)>` (an `Arc<str>` allocated per entry, the directory's name
 //! copied into each, 56 bytes of pair), a [`Listing`] holds the entries' own names (one part

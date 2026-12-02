@@ -1,4 +1,4 @@
-//! The crate's vector routines in `core::simd` (docs/v2/plan/design/std.md, "SIMD"), each with
+//! The crate's vector routines in `core::simd` (docs/plan/design/std.md, "SIMD"), each with
 //! its scalar twin, which the tests hold equal on random input at every alignment and which
 //! `examples/cost.rs` measures against:
 //!

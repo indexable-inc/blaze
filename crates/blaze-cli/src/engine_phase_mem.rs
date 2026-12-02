@@ -1,5 +1,5 @@
 //! A phase's memory is an arena the driver makes and drops; the profile says who broke the rule
-//! (rules 11, 16, 50, 51, 70, 75; docs/v2/plan/design/bottom.md: what outlives a task is a record
+//! (rules 11, 16, 50, 51, 70, 75; docs/plan/design/bottom.md: what outlives a task is a record
 //! written once and read in place, everything else lives in an allocator chosen by its lifetime
 //! and handed in).
 //!

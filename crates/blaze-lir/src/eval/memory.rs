@@ -1,5 +1,5 @@
 //! The reference evaluator's memory: one store of bytes for the whole run, every stack slot of
-//! every frame an allocation in it, and pointers as provenance plus offset (docs/v2/plan/design
+//! every frame an allocation in it, and pointers as provenance plus offset (docs/plan/design
 //! /lir.md, "Memory, pointers and provenance": "`ptr` [is] the target's pointer, distinct from
 //! its integer. This is what carries provenance"; "Bytes may be uninitialized and pointers carry
 //! provenance, as in Rust's abstract machine").

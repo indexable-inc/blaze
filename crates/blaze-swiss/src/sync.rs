@@ -2,7 +2,7 @@
 //! value written once and read with one acquire load, and [`Spin`], a named lock held for a
 //! few instructions. They are here, beside the probe, because [`crate::Index`] needs the first
 //! and every crate below `blaze-core`'s named locks (`blaze-ids`, `blaze-hash`) needs both,
-//! and this crate depends on nothing (docs/v2/plan/design/bottom.md, "Also decided on
+//! and this crate depends on nothing (docs/plan/design/bottom.md, "Also decided on
 //! 2026-11-15").
 //!
 //! Neither parks a thread: `core` has no way to, and each wait here is on a few instructions
@@ -20,7 +20,7 @@
 //!
 //! In a model build (`cfg(blaze_check)`) both cells are the model checker's, and a backoff
 //! round is its `spin_loop`, a yield to every other thread, so a model explores their
-//! interleavings (docs/v2/plan/design/model-checker.md, "The switch").
+//! interleavings (docs/plan/design/model-checker.md, "The switch").
 
 use core::fmt;
 

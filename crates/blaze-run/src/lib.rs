@@ -1,4 +1,4 @@
-//! `blaze run` and `blaze test` (docs/v2/plan/design/run.md): a program runs from code records
+//! `blaze run` and `blaze test` (docs/plan/design/run.md): a program runs from code records
 //! placed in its own process, each function compiled on its first call and optimized across
 //! functions in the background while the program runs. There is no executable and no link.
 //!

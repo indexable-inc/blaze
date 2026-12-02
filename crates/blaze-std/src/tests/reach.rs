@@ -1,4 +1,4 @@
-//! Every reach outside the program's memory goes through the driver (docs/v2/plan/design/std.md,
+//! Every reach outside the program's memory goes through the driver (docs/plan/design/std.md,
 //! "Every reach goes through the driver"): no file of the crate but the driver's backends names
 //! a system call or a std function that reaches the system. A text check, so it sees names, not
 //! calls: what it cannot see is listed on [`REACHES`].

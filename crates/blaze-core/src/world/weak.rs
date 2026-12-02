@@ -1,6 +1,6 @@
 //! The weak-memory world of threads that share atomic words, as a reference model: release and
 //! acquire by views, where a load may read a stale value. Its model is `Blaze.Threads.Weak`
-//! (`lean/Blaze/ThreadsWeak.lean`, docs/v2/plan/design/proofs-for-sans-io.md, section 8), and
+//! (`lean/Blaze/ThreadsWeak.lean`, docs/plan/design/proofs-for-sans-io.md, section 8), and
 //! this is that world, operation for operation; [`super::threads::two_weak`] runs two threads
 //! against it, each operation of a scheduled atomic one step here.
 //!

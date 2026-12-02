@@ -1,5 +1,5 @@
 //! Experimental Non-LLVM SOTA Optimizing Tier (`TierName::Sota`,
-//! `docs/v2/plan/design/sota-a64-architecture.md`).
+//! `docs/plan/design/sota-a64-architecture.md`).
 //!
 //! Default optimizing tier on AArch64 (`blaze_tier::optimizing_tier`):
 //! 1. **Fixed-point LIR mid-end (`blaze_lir::egraph::sota_optimize_fixpoint`)**: SROA +
@@ -165,8 +165,8 @@ fn frame_off_ops(dst: mfunc::MReg, base: mfunc::MReg, off: u32, mid: mfunc::MReg
 /// silent fallback; callers and PGO select the tier explicitly).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EmitProfile {
-    /// **Fast-tier (default for cold / unprofiled functions, `docs/v2/plan/design/bottom.md`):**
-    /// Skips all expensive LIR mid-end optimization passes (SROA/jump-threading, fixed-point
+    /// **Fast-tier (default for cold / unprofiled functions, `docs/plan/design/bottom.md`):**
+        /// Skips all expensive LIR mid-end optimization passes (SROA/jump-threading, fixed-point
     /// `aegraph` GVN/LICM/strength-reduction, auto-vectorization, GEMM/AMAC/SLP, unrolling,
     /// modulo scheduling, mach-egraph, superopt, DAG scheduling, cold splitting), uses `O(V + E)`
     /// RPO block layout (skipping Ext-TSP), skips pre-RA & post-RA `mopt` and `msched`, and runs
@@ -1957,7 +1957,7 @@ pub fn emit_sota_record_for_machine<'a>(
 
 /// Default AArch64 cold/unprofiled record emitter for `blaze-ladder` (`blaze build` / `blaze run` /
 /// `blaze test`): derives the target [`Machine`] from `isa` and emits via [`EmitProfile::Fast`]
-/// (per `docs/v2/plan/design/bottom.md`, "Tiers": first code is fast-tier; PGO-hot and release
+/// (per `docs/plan/design/bottom.md`, "Tiers": first code is fast-tier; PGO-hot and release
 /// export functions explicitly opt into [`EmitProfile::Sota`]).
 pub fn emit_sota_record_measured<'a>(
     func: Verified<'_>,

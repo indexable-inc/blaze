@@ -1,4 +1,4 @@
-//! The sans-IO gate (decision D170, convention C7, docs/v2/plan/design/end-state.md): per crate,
+//! The sans-IO gate (decision D170, convention C7, docs/plan/design/end-state.md): per crate,
 //! what stands between it and "a sans-IO state machine on bstd with nothing ambient", counted
 //! from the tree's TOKENS (blaze-lex's `tokenize`, the lexer blaze compiles with), never from
 //! lines of text: comments, strings, characters and raw strings are tokens the count never reads,
@@ -2102,7 +2102,7 @@ fn sans_problems(
         let package = facts.package.as_deref().unwrap_or(krate.as_str());
         if let Some([direct, dev, closure]) = third_party.get(package).copied().filter(|it| *it != [0; 3]) {
             over.push(format!(
-                "`{krate}` is in {DONE_LIST} but depends on third-party packages ({direct} direct, {dev} dev, {closure} reached; {THIRD_PARTY_LIST}): replace each (docs/v2/plan/third-party.md)"
+                "`{krate}` is in {DONE_LIST} but depends on third-party packages ({direct} direct, {dev} dev, {closure} reached; {THIRD_PARTY_LIST}): replace each (docs/plan/third-party.md)"
             ));
         }
         if let Some((path, marks)) = &facts.root {

@@ -1,6 +1,6 @@
 //! invariants: blaze's invariants, refinements and reference models as a list people and tools
 //! read. The port of `harness/v2/invariants.py`, deleted once both were run on the same tree and
-//! agreed (docs/v2/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what its
+//! agreed (docs/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what its
 //! usage error prints; it says what a statement is and what the commands do.
 //!
 //!     blaze run -q -p scripts --bin invariants -- '{"command": "check"}'
@@ -11,8 +11,8 @@
 
 /// What the usage error prints: harness/v2/invariants.py's docstring, with this script's commands.
 const DOC: &str = r#"invariants.py: blaze's invariants, refinements and reference models as a list people and tools
-read (docs/v2/plan.md, "Proof by check"). The code is their one home; this script finds them,
-holds each to its proof, and writes the list, docs/v2/plan/invariants.md.
+read (docs/plan.md, "Proof by check"). The code is their one home; this script finds them,
+holds each to its proof, and writes the list, docs/plan/invariants.md.
 
 A statement is a doc comment on the item that states or checks it, opening with one of
 
@@ -39,7 +39,7 @@ oracle proves nothing).
 
 An entry's id is `<crate>::<item>`, so it moves only when the item is renamed.
 
-Each invariant and refinement has a level, the strength of the evidence for it (docs/v2/plan.md,
+Each invariant and refinement has a level, the strength of the evidence for it (docs/plan.md,
 "The ladder"):
 
     tested         a property test found no counterexample
@@ -51,7 +51,7 @@ The level is read from the file (it uses the simulation, or the model checker), 
 statement's opening, which wins: `/// The invariant (proved: proofs/Store/Map.lean): ...`. A proof
 named must be a file in the tree.
 
-The claims (docs/v2/plan/design/claims.md): every promise of a doc comment and how it is held.
+The claims (docs/plan/design/claims.md): every promise of a doc comment and how it is held.
 
     an item of `# Guarantees` or `# Invariants`   evidenced: ends `Evidence: [`a_test`]` or
                                                   `Evidence: Lean `Name``; unverified: ends
@@ -87,7 +87,7 @@ use blaze_script::{
 };
 
 const SCRIPT: &str = "invariants.py";
-const LIST: &str = "docs/v2/plan/invariants.md";
+const LIST: &str = "docs/plan/invariants.md";
 const KINDS: [(&str, &str); 3] =
     [("invariant", "Invariants"), ("refinement", "Refinements"), ("model", "Reference models")];
 const LEVELS: [&str; 4] = ["tested", "simulated", "model-checked", "proved"];
@@ -119,8 +119,8 @@ impl Patterns {
             item: re(r"^\s*(?:pub(?:\([^)]*\))? )?(?:(?:unit|property|simulation|model) )?(?:const |async |unsafe )*(?:fn|struct|enum|trait|type) (\w+)"),
             control: re(r"^\s*(?:(?:unit|property|simulation|model) )?fn (the_oracle_catches_\w+)\("),
             // `#[bstd::test]` (in bstd itself, `#[crate::test]`) runs its test on the simulation
-            // without the file naming it (docs/v2/plan/design/bstd-sim-test.md); a blaze-sim
-            // simulation holds its answers in a `Flight` (docs/v2/plan/design/sim.md). The engine
+            // without the file naming it (docs/plan/design/bstd-sim-test.md); a blaze-sim
+            // simulation holds its answers in a `Flight` (docs/plan/design/sim.md). The engine
             // alone (`blaze_sim::check`) marks a property test, which is tested, not simulated.
             sim: re(r"\bsim::|\bSim\b|\bFlight\b|#\[(?:bstd|crate)::test\b"),
             effect: re(r"^\s*#\[blaze::(nopanic|noalloc|nonblocking|pure)(?:\((.*)\))?\]"),
@@ -545,7 +545,7 @@ fn claims_listing(found: &Found) -> String {
         "## Claims".to_owned(),
         String::new(),
         "Every promise of a doc comment or an effect attribute and how it is held".to_owned(),
-        "(docs/v2/plan/design/claims.md): an item of `# Guarantees` or `# Invariants` ending in".to_owned(),
+        "(docs/plan/design/claims.md): an item of `# Guarantees` or `# Invariants` ending in".to_owned(),
         "`Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.".to_owned(),
         "A checked attribute and an obligation are counted, not listed.".to_owned(),
         String::new(),

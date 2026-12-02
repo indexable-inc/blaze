@@ -1,5 +1,5 @@
 //! One drop-elaborated body at one instance's ground arguments to one LIR function
-//! (docs/v2/plan/design/backend-next.md, "One lowering", D119 point 5): a linear pass with a
+//! (docs/plan/design/backend-next.md, "One lowering", D119 point 5): a linear pass with a
 //! substitution. Blocks become LIR blocks and rows become instructions; nothing the body already
 //! says (scopes, temporaries, match lowering, drop flags, overflow checks) is decided again here.
 //!

@@ -41,7 +41,7 @@ use crate::store::Store;
 use crate::work::Made;
 
 /// The most one crate's resolution holds, its task frame and that frame's children together
-/// (docs/v2/plan/design/bounds-have-parents.md): committed as used, never reserved. Derived
+/// (docs/plan/design/bounds-have-parents.md): committed as used, never reserved. Derived
 /// from the four 4 GiB bounds that sat side by side until 2026-11-27 (the task frame, the macro
 /// calls' scratch, the cell solver's scratch, the parallel arena): their sum, now one bound the
 /// children are shares of ([`CALL_SHARE`], [`SOLVE_SHARE`], [`PAR_SHARE`]), each still 4 GiB.

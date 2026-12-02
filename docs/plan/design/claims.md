@@ -68,7 +68,7 @@ low by design, and the rest of a doc's promises go into `# Guarantees`.
 `Address`, `Random`); what the walk can't follow (`Unchecked`, `Open`, `Foreign*`, `Indirect`,
 `Loop`, `Recursion`, `Unsafe`) is undecided, so the sentence needs evidence. `nopanic` is
 derived only in a crate built with overflow checks. Not built: `# Errors` against the error
-set (docs/v2/plan/design/error-sets.md is a plan; nothing infers a set), complexity (nothing
+set (docs/plan/design/error-sets.md is a plan; nothing infers a set), complexity (nothing
 decides it exactly); both are evidenced items.
 
 **Reach.** A pointer must name a declaration from the item's module (module segments, then
@@ -84,7 +84,7 @@ which these lints check.
 ## The ledger (built)
 
 scripts/src/bin/invariants.rs (`check`, `write`, `claims`) reads every claim with its evidence and
-level into the Claims section of docs/v2/plan/invariants.md, and its `check` holds the gate: every
+level into the Claims section of docs/plan/invariants.md, and its `check` holds the gate: every
 pointer found, no crate's unverified count up, no claim's level down.
 
 ## Floor

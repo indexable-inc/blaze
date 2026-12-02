@@ -1,4 +1,4 @@
-//! The impl index, lang items and crate graph of the item layer (docs/v2/plan/design/bottom.md,
+//! The impl index, lang items and crate graph of the item layer (docs/plan/design/bottom.md,
 //! the rows `ImplIndex` bucket, `LangItems`, `CrateGraph` and `NoImplsOf`).
 //!
 //! Each is a blaze-format record, written once by a pure builder and read in place by a view:

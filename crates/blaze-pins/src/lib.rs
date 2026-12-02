@@ -1,4 +1,4 @@
-//! The pinned toolchain's facts as constants (D162, docs/v2/plan/design/end-state.md): the one
+//! The pinned toolchain's facts as constants (D162, docs/plan/design/end-state.md): the one
 //! Rust reader of the repository's `pins/` folder (`pins/README.md` says what each file is).
 //!
 //! Every fact is made at compile time: the files are `include_str!`ed here, the only include of

@@ -1,5 +1,5 @@
 //! A minimal Parquet writer and reader (https://parquet.apache.org/docs/file-format/), in place
-//! of the parquet and arrow crates (docs/v2/plan/third-party.md). It was the format of the
+//! of the parquet and arrow crates (docs/plan/third-party.md). It was the format of the
 //! profile crate's history, deleted with that crate on 2026-11-27 (end-state.md D178); its one
 //! user left is blaze-squeeze's tests, and DuckDB still reads its files
 //! (`read_parquet(..., union_by_name = true)`).

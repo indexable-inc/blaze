@@ -1,4 +1,4 @@
-//! Kept failures (docs/v2/plan/design/test.md, "End state: the search itself", piece S3;
+//! Kept failures (docs/plan/design/test.md, "End state: the search itself", piece S3;
 //! decision D95): a failure found once is replayed forever.
 //!
 //! A failing check's report ends with ONE line to keep:

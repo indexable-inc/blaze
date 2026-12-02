@@ -8,7 +8,7 @@ A local holds a structured value (`Slot`); a reference is a `Pointer`, a path to
 frame, a local of it, and the fields and indices down to the part. This is enough for safe
 code that borrows locals and their parts, and it is what the functional models read a `&mut`
 as. It cannot express raw pointers, transmutes, unions, the heap (`Box`, `Vec`) or anything
-that depends on layout; docs/v2/plan/design/formal-verification.md says how it grows.
+that depends on layout; docs/plan/design/formal-verification.md says how it grows.
 -/
 
 namespace Blaze.Mir

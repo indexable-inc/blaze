@@ -106,8 +106,8 @@ impl fmt::Display for Edition {
     }
 }
 
-/// A blaze edition (docs/v2/plan/design/std.md, "The blaze edition: opting in";
-/// docs/v2/plan/design/edition.md): a package opts in with `edition = "blaze-2026.11"` in
+/// A blaze edition (docs/plan/design/std.md, "The blaze edition: opting in";
+/// docs/plan/design/edition.md): a package opts in with `edition = "blaze-2026.11"` in
 /// its manifest, which is the Rust edition [`BlazeEdition::rust`] plus the crate attribute
 /// [`BlazeEdition::crate_attr`] on each of the package's crates (but its build script and a
 /// proc-macro target). Under it the crate's `std` is the dependency named
@@ -308,7 +308,7 @@ impl fmt::Display for BlazeEdition {
 }
 
 /// blaze's syntax extensions a crate turns on with a crate attribute, which change what the
-/// parser accepts (docs/v2/plan/design/edition.md): with none on, the parser is Rust's, error
+/// parser accepts (docs/plan/design/edition.md): with none on, the parser is Rust's, error
 /// for error. A file's tree is a function of its text, its [`Edition`] and this set, and every
 /// key of a parse holds all three (the `span` crate's `EditionedFileId` carries the set beside
 /// the edition). Each bit is one extension; the set is closed, and an unknown bit is refused
@@ -323,15 +323,15 @@ impl Extensions {
     pub const NONE: Extensions = Extensions { bits: 0 };
     /// `#![blaze::uniq]`: `&uniq T`, `&'a uniq T`, `&uniq expr`, `&uniq self`, `ref uniq x`
     /// and the pattern `&uniq pat` are the unique reference, spelled for what it guarantees; each is exactly
-    /// its `mut` spelling from the syntax tree on (docs/v2/plan/design/edition.md, change 10).
-    pub const UNIQ: Extensions = Extensions { bits: 1 << 0 };
-    /// `#![blaze::error_unions]`: `A | B` in type position (docs/v2/plan/design/edition.md,
-    /// change 2).
+    /// its `mut` spelling from the syntax tree on (docs/plan/design/edition.md, change 10).
+        pub const UNIQ: Extensions = Extensions { bits: 1 << 0 };
+    /// `#![blaze::error_unions]`: `A | B` in type position (docs/plan/design/edition.md,
+        /// change 2).
     pub const ERROR_UNIONS: Extensions = Extensions { bits: 1 << 1 };
     /// `#![blaze::records]`: the record type `{ a: T, b: U }`, the record value
     /// `{ a: x, b: y }`, the record pattern `{ a, b: p, .. }` and a record parameter's field
-    /// defaults (docs/v2/plan/design/records.md; docs/v2/plan/design/edition.md, change 4).
-    pub const RECORDS: Extensions = Extensions { bits: 1 << 2 };
+    /// defaults (docs/plan/design/records.md; docs/plan/design/edition.md, change 4).
+        pub const RECORDS: Extensions = Extensions { bits: 1 << 2 };
     /// Every extension, in bit order: what a test walks to cover each set.
     pub const ALL: [Extensions; 3] =
         [Extensions::UNIQ, Extensions::ERROR_UNIONS, Extensions::RECORDS];

@@ -1,4 +1,4 @@
-//! The run spec (docs/v2/plan/design/run.md, "What a program is given"): the one value that
+//! The run spec (docs/plan/design/run.md, "What a program is given"): the one value that
 //! says everything a started program is given. It is std.md's sandbox spec ("Sandboxes: the
 //! one way to run a program"), so there is one such type: [`RunSpec`].
 //!

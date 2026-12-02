@@ -1,4 +1,4 @@
-//! blaze v2's IDs (docs/v2/plan/design/bottom.md section 3, "Identity and keys").
+//! blaze v2's IDs (docs/plan/design/bottom.md section 3, "Identity and keys").
 //!
 //! - A [`ContentId`] is the BLAKE3 hash of what a thing is, under a domain that names the
 //!   kind of thing and its schema. It is the identity used in every hash, key and output.
@@ -7,7 +7,7 @@
 //!   output. It may be kept in the daemon's image, which is one run's state.
 //! - An [`Interner`] holds one arena and maps each way between the two; [`Sharded`] is the
 //!   one blaze uses.
-//! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff (docs/v2/plan/design/bottom.md
+//! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff (docs/plan/design/bottom.md
 //!   section 3).
 
 // `min_specialization`: implementing `blaze_hash::PlainKey`, a specialization trait, needs it.
@@ -18,7 +18,7 @@
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
 
 // The once-cell, the spin lock and the atomics are blaze-swiss's: `core`'s atomics, or the
-// model checker's in a model build (docs/v2/plan/design/model-checker.md, "The switch").
+// model checker's in a model build (docs/plan/design/model-checker.md, "The switch").
 use blaze_swiss::{
     Index,
     sync::{
@@ -37,7 +37,7 @@ pub mod crc32c;
 mod each;
 pub mod fuse;
 /// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
-/// (docs/v2/plan/design/key-parts.md).
+/// (docs/plan/design/key-parts.md).
 pub mod key;
 pub mod keyed;
 mod many;
@@ -449,8 +449,8 @@ pub struct Shards(u32);
 impl Shards {
     /// Shards per worker: four times as many shards as writers, so two writers rarely want
     /// one shard at once, as in `blaze-hashcons`. Not measured yet: change 8's bench in
-    /// docs/v2/plan/design/parallel.md decides it.
-    pub const PER_WORKER: usize = 4;
+    /// docs/plan/design/parallel.md decides it.
+        pub const PER_WORKER: usize = 4;
 
     /// `workers` (the scheduler's worker count) rounded up to a power of two, times
     /// [`Shards::PER_WORKER`]: at least 4.
@@ -491,8 +491,8 @@ struct Line<T>(T);
 struct Shard<A: Allocator + Clone> {
     /// The one lock of `Sharded`, held only to probe again, insert into the index and claim a
     /// block of indices: O(1), never the copy of a growth, never across a call
-    /// (docs/v2/plan/design/end-state.md D179), and a find never takes it. A spin lock, as
-    /// nothing below this crate parks a thread.
+    /// (docs/plan/design/end-state.md D179), and a find never takes it. A spin lock, as
+        /// nothing below this crate parks a thread.
     lock: Line<Spin<Claimed>>,
     /// How many values the shard has, written under `lock`.
     len: AtomicU32,

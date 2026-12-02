@@ -1,5 +1,5 @@
 //! The borrow check's one call rule: the contract of decision D156
-//! (docs/v2/plan/design/end-state.md, "Regions are inside types; one call rule"; the audit
+//! (docs/plan/design/end-state.md, "Regions are inside types; one call rule"; the audit
 //! `rounds/wave-1122-arch/A1-borrow-check.md`, sections C3 to C5 and the sketch in D).
 //!
 //! ONE GRAIN. A value's origins are its type's region slots, one for one, in the type's

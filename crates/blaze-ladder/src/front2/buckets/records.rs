@@ -1,4 +1,4 @@
-//! E3, the impl tables (docs/v2/plan/design/end-state.md, D157, D131): each crate's impls filed ONCE,
+//! E3, the impl tables (docs/plan/design/end-state.md, D157, D131): each crate's impls filed ONCE,
 //! by a pure function of its impl rows and the names, into blaze-surface's records (the
 //! buckets, the directory and `NoImplsOf`), and read through blaze-impls' lookups. They replace
 //! the per-job [`Buckets`] filing and the items record's bucket section, which go when the

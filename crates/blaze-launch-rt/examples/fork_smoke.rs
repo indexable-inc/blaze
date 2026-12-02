@@ -1,4 +1,4 @@
-//! The test zygote on the host, end to end (docs/v2/plan/design/test.md, "End state", piece 9):
+//! The test zygote on the host, end to end (docs/plan/design/test.md, "End state", piece 9):
 //! this process is the zygote; it forks three sandboxed children, one per row, three at once.
 //! Row 0 returns (a pass), row 1 aborts (a signal), row 2 sleeps 5 s against a 1 s deadline
 //! (asked for its stacks by `SIGQUIT`, then killed with its group).

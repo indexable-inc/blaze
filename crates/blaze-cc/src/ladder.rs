@@ -1,4 +1,4 @@
-//! The acceptance ladder's toolchain rungs (docs/v2/plan/design/c.md "Proof on real libraries"):
+//! The acceptance ladder's toolchain rungs (docs/plan/design/c.md "Proof on real libraries"):
 //! the real blaze-cfront helper, the pinned clang and the target's headers, run over the real
 //! corpus, every file served from the roots by [`driver::run_native`] and nothing else. Each rung
 //! is a process test (`::kind_process`): its request, what it asserts, and the counts it prints.

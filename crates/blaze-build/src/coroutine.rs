@@ -1,4 +1,4 @@
-//! Coroutines, the builder's side (docs/v2/plan/design/coroutines.md, "The builder's two emit
+//! Coroutines, the builder's side (docs/plan/design/coroutines.md, "The builder's two emit
 //! points"; decision D73): a child module of walk.rs, the sibling of closure.rs.
 //!
 //! The Reference, "Async blocks": "An async block is a variant of a block expression which

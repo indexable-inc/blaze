@@ -1,4 +1,4 @@
-//! The pinned base tool set (D192, docs/v2/plan/design/base-tools.md): what a sandboxed build
+//! The pinned base tool set (D192, docs/plan/design/base-tools.md): what a sandboxed build
 //! step (a build script's spawned programs, a deferred C compile, a process tree's `sh
 //! configure` and `make`, a native script module) may run, the same bytes on every machine.
 //! Nothing it runs comes from the machine unless it has to, and what has to is a closed list

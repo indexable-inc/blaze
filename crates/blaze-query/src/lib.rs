@@ -1,4 +1,4 @@
-//! The one answer of a query against the world (docs/v2/plan/design/query-answers.md, decision
+//! The one answer of a query against the world (docs/plan/design/query-answers.md, decision
 //! D224): a looked-up fact is [`Answer<T, Q>`], one of three, and an error is outside it.
 //!
 //! - **have**: the record is made and holds the fact (`T`);

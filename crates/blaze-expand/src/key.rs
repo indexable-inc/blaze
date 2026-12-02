@@ -29,7 +29,7 @@ unsafe impl Portable for CallKey {}
 // SAFETY: a content hash.
 unsafe impl Portable for ExpansionKey {}
 
-/// The key an expansion is KEPT under (decision D105, docs/v2/plan/design/producer-id.md): the
+/// The key an expansion is KEPT under (decision D105, docs/plan/design/producer-id.md): the
 /// call's key (what is asked) and the expander's code identity (what answers, rule 52), which
 /// the program's entry hands down ([`blaze_ids::producer::Producers`]). A set of kept
 /// expansions is filed and searched by it alone, so an expansion made by other expander code

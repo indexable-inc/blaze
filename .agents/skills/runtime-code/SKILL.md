@@ -1,6 +1,6 @@
 ---
 name: runtime-code
-description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), sans-IO cores, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
+description: "How code inside blaze is written: no fallbacks or unbuilt trap stubs (refused by default everywhere), the one standard data structure per need (locks, maps, queues, channels, waits), functional-first 85/15 sans-IO cores (pure transforms over Soa+Idx with mutation confined to stateful seams and thin drivers), <T> layout/comptime generics vs using/&dyn runtime capabilities, all OS syscalls and kernel FFI in blaze-sys, named and bounded waits, hangs turned into typed failures by the watchdog, errors that name the thing, panics that fail one job, nothing thread-bound across a `Need` park. Allocation by lifetime, what is persisted and why no state lives between requests are the `memory-and-data` skill. Load before writing or reviewing Rust in blaze's crates, especially OS/syscall FFI, the scheduler, the request loop, a build's helper process, the store or anything concurrent."
 ---
 
 # Writing blaze's runtime code
@@ -71,10 +71,14 @@ is part of the output.
 
 ## sans-io-cores (rule 14)
 
-Every core (a scheduler decision, a protocol, a retry or backoff policy, a lease, a maintainer's
-plan) is a synchronous state machine that reads time only from an injected clock
-(`advance_clock(now)`), owns no socket, file, thread, timer or sleep, and hands back decisions and
-deadlines (`take_decisions`, `next_deadline`). Drivers do the IO and stay thin. A test replays a
+**Functional-first 85/15 core idiom:** prefer pure functional data transforms (~85% of core logic:
+`using {}` / `using out: Alloc`, `Soa`+`Idx` pipelines, `map`/`filter`/`reduce`/`tabulate`, linear
+FBIP, `bstd::automaton`/Datalog) inside `#![blaze::sans_io]` cores, confining explicit mutation
+(`&self.{mut a}`, `region`, `x.do`) to the ~15% inherently stateful seams (hash tables, rings,
+WAL/CAS, OS drivers). Every core (a scheduler decision, a protocol, a retry or backoff policy, a
+lease, a maintainer's plan) is a synchronous state machine that reads time only from an injected
+clock (`advance_clock(now)`), owns no socket, file, thread, timer or sleep, and hands back decisions
+and deadlines (`take_decisions`, `next_deadline`). Drivers do the IO and stay thin. A test replays a
 transcript with no real clock, and a deterministic simulation test drives the core through
 `blaze_core::sim::Sim` (`testing` skill): a core that does its own IO cannot be simulated, so it
 cannot be proven. Protocol code is a core too: an HTTP client or server, TLS (through rustls's own
@@ -91,17 +95,17 @@ tear what was not synced; its durability is the order of the effects it emits, n
 functions, and refuses the clock, `std::fs`, `std::thread`, `std::net`, `std::process`, `std::env`,
 OS randomness and `libc`/`rustix`/`nix`. What a core needs of its process beyond IO (its pid,
 whether another process lives, symbols to name a stack) comes through a trait the driver implements,
-taken as a type parameter: calls through it are the driver's, not the core's. Drivers are separate,
-unmarked modules, so the exemption is by module, never by an allow on a line. A core's errors carry
-the path the driver will report, and a step that waits on no effect is a typed error
-(`bounded-progress`). There is no part of blaze this does not cover: the request loop (one command's
-process), a build's helper process (no `watch`: nothing builds unless asked), the build plan and the
-scheduler, the file watcher, the store, the linker's writes, the launcher, the client, the hub.
-Logic that does its own IO (reads a file, the clock or the environment, starts a thread or a
-process, opens a socket, sleeps) is not finished work, whoever wrote it and however long it has been
-there. When you meet such code in what you are changing, cut the seam in the same change without
-being asked: the decisions go into a core, the IO into a driver that only performs effects and
-returns completions; when it is too large for the change, record a fact/gotcha in
+passed via `using` / `&dyn` or a strategy parameter: calls through it are the driver's, not the
+core's. Drivers are separate, unmarked modules, so the exemption is by module, never by an allow on
+a line. A core's errors carry the path the driver will report, and a step that waits on no effect is
+a typed error (`bounded-progress`). There is no part of blaze this does not cover: the request loop
+(one command's process), a build's helper process (no `watch`: nothing builds unless asked), the
+build plan and the scheduler, the file watcher, the store, the linker's writes, the launcher, the
+client, the hub. Logic that does its own IO (reads a file, the clock or the environment, starts a
+thread or a process, opens a socket, sleeps) is not finished work, whoever wrote it and however long
+it has been there. When you meet such code in what you are changing, cut the seam in the same change
+without being asked: the decisions go into a core, the IO into a driver that only performs effects
+and returns completions; when it is too large for the change, record a fact/gotcha in
 `agents/kb/facts.jsonl` via `scripts/src/bin/kb.rs` naming the file and what blocks it, and record a
 decision row if it needs one. One implementation, the real one: the code that ships is the code the
 simulation runs. A fake, mock, stub, test double or second model written because the real code could
@@ -162,7 +166,7 @@ helper. Nothing sends a signal to a pool or driver thread: the sampler reads the
 `crates/blaze-core/src/wait/tests.rs` interrupts every wait and checks that it ends by its deadline,
 with a planted relative-timeout retry it must catch.
 
-See [docs/v2/plan/design/deadline-waits.md](../../../docs/v2/plan/design/deadline-waits.md).
+See [docs/plan/design/deadline-waits.md](../../../docs/plan/design/deadline-waits.md).
 
 ## errors-name-the-thing (rule 19)
 
@@ -199,9 +203,9 @@ absolute deadline over `__ulock_wait2`'s relative one). Each use carries a comme
 and why it wins, and a test that resolves the symbol at run time and fails naming it if it is gone,
 so an OS update that removes it fails loudly in CI. There is no public-API fallback (`no-fallback`):
 a missing symbol is an error naming it. Which are in use and which are next is in
-docs/v2/plan/design/deadline-waits.md.
+docs/plan/design/deadline-waits.md.
 
-See [docs/v2/plan/design/deadline-waits.md#macos-private-apis-rule-macos-private-apis](../../../docs/v2/plan/design/deadline-waits.md#macos-private-apis-rule-macos-private-apis).
+See [docs/plan/design/deadline-waits.md#macos-private-apis-rule-macos-private-apis](../../../docs/plan/design/deadline-waits.md#macos-private-apis-rule-macos-private-apis).
 
 ## type-then-lint-then-rule (rule 73)
 
@@ -255,6 +259,21 @@ take the thing as a parameter or a type parameter; read each ambient source in e
 and pass the value on; ban the ambient form in `.clippy.toml` with the explicit replacement
 (`edit-rust-by-syntax`); an item that must keep one says why with `#[expect(.., reason = "..")]`.
 
+## strategy-is-a-type-parameter (rule 78)
+
+**Generics vs capabilities (`<T>` vs `using`/`&dyn`):** use `<T>` generics for data layout,
+constructors, value types, `comptime`, and static strategy/oracle seams (planted-bug controls,
+equality-tested pairs); use `using` / `&dyn` for runtime capabilities, IO drivers, and dynamic seams
+(`Sota` CHA/PIC devirtualizes hot sites, avoiding monomorphization bloat without paying
+indirect-call overhead on hot paths). Where blaze can do one thing several ways (keep results
+resident or not, run a task here or on a remote worker, how outputs are placed, or a planted-bug
+control), put the choice behind one seam so code on either side does not know which implementation
+runs, choose once up front from stated facts and report it (`no-fallback`, never switch mid-run,
+never a `cfg` split that leaves one side uncompiled), and test every implementation observationally
+equal under simulation: the same requests give byte-identical records and answers (`Resident`
+refines `RecordsOnly`), with a planted divergence the test catches. How: name the trait for the
+decision or capability, not for an implementation, and put the equality test beside it.
+
 ## options-struct (rule 83)
 
 A type made from more than one input, or with any tunable, has ONE constructor, `T::new(opts)`
@@ -298,7 +317,7 @@ private symbols also follow `macos-private-apis`). Higher-level OS framework bin
 kernel syscalls (UI/GPU/AppKit/Metal/IOKit/CoreGraphics) stay in their thin macOS host driver crate
 rather than `blaze-sys`.
 
-See [docs/v2/plan/design/sys.md](../../../docs/v2/plan/design/sys.md).
+See [docs/plan/design/sys.md](../../../docs/plan/design/sys.md).
 
 ## flag-jank-or-monumentous-in-all-caps (rule 89)
 

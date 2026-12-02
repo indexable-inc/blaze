@@ -1,5 +1,5 @@
 //! Columns of rows in memory, in place of Arrow's arrays and record batches
-//! (docs/v2/plan/third-party.md, "The profile's file"): what blaze-parquet writes and reads,
+//! (docs/plan/third-party.md, "The profile's file"): what blaze-parquet writes and reads,
 //! and blaze-arrow-ipc sends to the explorer and the live feed's clients.
 //!
 //! A [`Column`] is one plain buffer of values ([`Values`]: numbers, text as offsets into one
@@ -29,7 +29,7 @@ use core::{alloc::Allocator, fmt, ops::Range};
 use blaze_int::Int;
 use blaze_own::{String, Vec};
 
-/// Lightweight encodings read in place (docs/v2/plan/design/columns.md).
+/// Lightweight encodings read in place (docs/plan/design/columns.md).
 pub mod enc;
 #[cfg(test)]
 mod tests;

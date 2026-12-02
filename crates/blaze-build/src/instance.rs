@@ -449,7 +449,7 @@ pub fn vtable_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scra
 }
 
 /// Synthetic item key naming the test report shim of a `#[test]` fn returning a `T: Termination`
-/// other than `()` (docs/v2/plan/design/test.md, piece 8):
+/// other than `()` (docs/plan/design/test.md, piece 8):
 /// `Instance { item: TEST_REPORT_SHIM_ITEM, args: [PNode::FnDef(test, List::EMPTY)] }`.
 ///
 /// The shim has C `main`'s signature `extern "C" fn(argc: i32, argv: *const *const c_char) -> i32`,

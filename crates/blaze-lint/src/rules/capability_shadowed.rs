@@ -1,4 +1,4 @@
-//! `blaze::capability_shadowed` (docs/v2/plan/design/identity-not-spelling.md, "Hidden
+//! `blaze::capability_shadowed` (docs/plan/design/identity-not-spelling.md, "Hidden
 //! capabilities"): a binding in a function's body that takes the name of one of the function's
 //! capabilities (an allocator, the context, a heap or frame, a file system or directory, a
 //! clock, the environment, the network, randomness, the output). After it the name means the

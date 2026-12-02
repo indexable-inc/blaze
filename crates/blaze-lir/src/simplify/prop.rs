@@ -1,4 +1,4 @@
-//! Copy and constant propagation with folding (docs/v2/plan/design/backend-next.md, D100
+//! Copy and constant propagation with folding (docs/plan/design/backend-next.md, D100
 //! point 1: the third pass of the linear simplify stage).
 //!
 //! Facts, each a true invariant of every run, found over the reached blocks until none is new

@@ -1,5 +1,5 @@
 //! The drive's names, keys, records and task types on the new item layer
-//! (docs/v2/plan/design/drive.md), which the engine (crates/blaze-engine, blaze-cli engine_*.rs)
+//! (docs/plan/design/drive.md), which the engine (crates/blaze-engine, blaze-cli engine_*.rs)
 //! builds on. The request machine that once stepped them (request.rs and its simulation) is
 //! gone: `check`, `run` and `test` start from the engine. Nothing here touches the system, keeps
 //! a clock or picks an allocator: each is passed in (rule 75).

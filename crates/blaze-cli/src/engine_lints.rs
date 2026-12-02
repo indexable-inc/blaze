@@ -1,4 +1,4 @@
-//! The `Lints` stage of `blaze engine-check` (docs/v2/plan/design/lints-stage.md, D135): ONE
+//! The `Lints` stage of `blaze engine-check` (docs/plan/design/lints-stage.md, D135): ONE
 //! task a FILE, every selected token rule in one walk of each unit it relints, its record the
 //! file's units' keys with their findings SPARSE (rule 77): a clean unit holds no row and no
 //! record of its own.

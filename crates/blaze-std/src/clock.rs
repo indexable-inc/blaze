@@ -1,4 +1,4 @@
-//! The clock (docs/v2/plan/design/std.md, `Clock`): monotonic time on the driver's clock (the
+//! The clock (docs/plan/design/std.md, `Clock`): monotonic time on the driver's clock (the
 //! simulation's is virtual), deadlines on it, and sleeps that end by the task's deadline; the
 //! wall clock on the file system's time base ([`Clock::wall`]), and time since the process
 //! began ([`Clock::since_process_start`]).

@@ -1,7 +1,7 @@
 //! A run that starts although a reached function cannot be built (`run::build_stubbed`, then
 //! `run::ran_built`; this file's `stubbed`): the function's slot holds a stub (src/stub.rs), a program that never
 //! calls it runs to its own status, and one that calls it is stopped at that call with the
-//! function's refusal by name. docs/v2/plan/design/bottom.md, section 11: "a function not yet
+//! function's refusal by name. docs/plan/design/bottom.md, section 11: "a function not yet
 //! compiled is a stub". It needs no toolchain: the programs are `#![no_core]`.
 //!
 //! The function the builder refuses here holds an `f16` local: blaze-build's `float_ty`

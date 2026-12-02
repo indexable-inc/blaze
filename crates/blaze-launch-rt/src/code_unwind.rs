@@ -1,5 +1,5 @@
 //! A code record's unwind entry told to the unwinder before its slot's word is published
-//! (docs/v2/plan/design/run.md, "End state", "Panics"; piece 11, part C).
+//! (docs/plan/design/run.md, "End state", "Panics"; piece 11, part C).
 //!
 //! The bytes are blaze-code eh.rs's ([`blaze_code::eh::entry`]: one CIE, one FDE, the LSDA),
 //! made sans-IO from the record's unwind rows at the address the entry is copied to. This file

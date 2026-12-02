@@ -36,7 +36,7 @@ blaze-base64.workspace = true
 # FSEvents cookie folder (`blaze_paths::checkout::FSEVENTS`).
 blaze-paths.workspace = true
 
-# The one home of system calls (docs/v2/plan/design/sys.md): direct syscalls on Linux,
+# The one home of system calls (docs/plan/design/sys.md): direct syscalls on Linux,
 # libSystem/Mach (`blaze_sys::macos::cold`) on macOS, and system DLL declarations
 # (`blaze_sys::windows`, D180) on Windows.
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]

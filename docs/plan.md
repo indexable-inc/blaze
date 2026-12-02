@@ -17,7 +17,7 @@ shares; a command answers and exits ([bottom](plan/design/bottom.md)). This page
   here. A spec is deleted, or becomes a `current` doc, when its design is built.
 
 "v2" is only this directory's name. It merged into main on 2026-11-01; there is one blaze. The
-415 lane notes this page replaces are in git at `fed1eb428d` (`git show fed1eb428d:docs/v2/plan.md`).
+415 lane notes this page replaces are in git at `fed1eb428d` (`git show fed1eb428d:docs/plan.md`).
 
 ## Rules
 
@@ -94,7 +94,7 @@ around it. Trust is by verification: a sampled share of hits is
 recomputed and compared, and a crash simulation drives the real store through power cuts and
 failed syncs.
 Specs: [bottom](plan/design/bottom.md) (section 10), [store-next](plan/design/store-next.md),
-[remote-cache](../remote-cache.md).
+[remote-cache](remote-cache.md).
 
 ### 6. One scheduler, one memory measure
 
@@ -126,7 +126,7 @@ compiled optimized once, shared by every checkout through the store, and arrive 
 image. A release build goes
 through blaze's pinned LLVM with per-function summaries, and blaze's own linker writes ELF
 and Mach-O in parallel (`blaze build`). blaze never runs rustc; what still does is listed in
-[no-rustc](../no-rustc.md).
+[no-rustc](no-rustc.md).
 Specs: [backend-next](plan/design/backend-next.md), [codegen](plan/design/codegen.md),
 [icf](plan/design/icf.md), [polymorph](plan/design/polymorph.md),
 [constspec](plan/design/constspec.md), [devirt](plan/design/devirt.md),
@@ -205,7 +205,7 @@ planted-bug control beside it or names a proof that is not there. So what blaze 
 is read in one place; dropping or weakening a guarantee is a visible line in a pull request; and
 generated code is judged against that list, not against itself.
 
-How each harness is run is in [harness.md](../harness.md).
+How each harness is run is in [harness.md](harness.md).
 
 ### 12. Extensions are opt-in and rest on few primitives
 
@@ -219,7 +219,7 @@ may-suspend ([extensions](plan/design/extensions.md)), then [linear](plan/design
 [bits](plan/design/bits.md), [sealed-orphan](plan/design/sealed-orphan.md),
 [specialization](plan/design/specialization.md), the borrow check's [flow](plan/design/flow.md)
 and the lints [vecreport](plan/design/vecreport.md) and
-[borrow-workarounds](plan/design/lint-borrow-workarounds.md). Further out: [future/](../future/).
+[borrow-workarounds](plan/design/lint-borrow-workarounds.md). Further out: [future/](future/).
 blaze's own crates use each extension as soon as it exists.
 
 ### 13. Its own standard library

@@ -1,5 +1,5 @@
 //! The compiler line a build script's probe hands `rustc`, read, keyed and, where blaze can
-//! decide it from the snippet alone, answered (docs/v2/plan/design/build-scripts.md, "A,
+//! decide it from the snippet alone, answered (docs/plan/design/build-scripts.md, "A,
 //! probing the compiler"; rule 1: never the real rustc). Sans-IO: words and bytes in, a typed
 //! ask and a verdict out.
 //!

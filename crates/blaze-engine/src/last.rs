@@ -1,5 +1,5 @@
 //! The seam between a request and the answer the checkout kept from the last one
-//! (docs/v2/plan/design/runtime.md, "The answer's stored form", pieces F0 and D5): what a request
+//! (docs/plan/design/runtime.md, "The answer's stored form", pieces F0 and D5): what a request
 //! asks of the last answer ([`LastAnswer`]) and what it writes for the next ([`NextAnswer`]).
 //!
 //! Every question names one task or one cell, so an implementation answers it from the rows and

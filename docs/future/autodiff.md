@@ -103,7 +103,7 @@ for layer 1's output where a region lifts.
 ## What is built
 
 Layers 2 and 3 as libraries, described in
-[symbolic-algebra.md](../v2/plan/design/symbolic-algebra.md):
+[symbolic-algebra.md](../plan/design/symbolic-algebra.md):
 
 - `crates/blaze-algebra` (`bstd::algebra`): the hash-consed expression DAG, differentiation
   (`diff`, `grad`, `hessian`, `taylor`) checked against a forward-mode `Dual` oracle, the

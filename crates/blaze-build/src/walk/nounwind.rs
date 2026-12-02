@@ -1,4 +1,4 @@
-//! Nounwind bodies (docs/v2/plan design "UNWIND" 3.4, piece P4): a body whose own ABI does not
+//! Nounwind bodies (docs/plan design "UNWIND" 3.4, piece P4): a body whose own ABI does not
 //! permit unwinding ends a panic that reaches it, through core's `panic_cannot_unwind`.
 //!
 //! The rule, from the Reference, "Functions", the unwinding table: with "panic=unwind", a

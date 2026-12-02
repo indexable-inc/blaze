@@ -5,7 +5,7 @@ on den's flecs stack, libghostty for terminal state). Imported with its history 
 `indexable-inc/harness` repository on 2026-11-03.
 
 Every `harness*` crate here is a member of blaze's one workspace (the root `Cargo.toml` lists each; one
-`Cargo.lock` and `blaze.lock` at the root; docs/v2/plan/decisions.json D223, 2026-11-27). Build it with the
+`Cargo.lock` and `blaze.lock` at the root; docs/plan/decisions.json D223, 2026-11-27). Build it with the
 current blaze, on the Mac, from the repository root:
 
     blaze build --release -p harness -p harness-native -p harness-video

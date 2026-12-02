@@ -1,4 +1,4 @@
-//! The other records name resolution reads (docs/v2/plan/design/bottom.md, "The other records
+//! The other records name resolution reads (docs/plan/design/bottom.md, "The other records
 //! names need"): [`TextualEntry`] and [`ModuleFile`]; the crate root
 //! ([`crate::CrateRootBuilder`]) and [`crate::MacroDef`] are in their own modules.
 

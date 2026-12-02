@@ -598,8 +598,8 @@ impl TypeAttrs {
     pub const DEPRECATED_SAFE_2024: u32 = 1 << 24;
     /// `#[blaze::handle]` on a struct/enum/union: an inert generational request-builder handle
     /// token (`Handle<'io, K>`, `File`, `Dir`, `Conn`, `Child`, `Lock`) with zero executing
-    /// authority (`docs/v2/plan/design/sans-io-machines.md`, section 2). Allowed inside
-    /// `#![blaze::sans_io]` ADTs, and itself checked by `capability-in-sans-io` to store no
+    /// authority (`docs/plan/design/sans-io-machines.md`, section 2). Allowed inside
+        /// `#![blaze::sans_io]` ADTs, and itself checked by `capability-in-sans-io` to store no
     /// `#[blaze::capability]` field directly or transitively. Bit 25.
     pub const HANDLE: u32 = 1 << 25;
     /// `#[blaze::coarse_key]` on a struct/enum/union/type alias: a coarse/graph-level key or

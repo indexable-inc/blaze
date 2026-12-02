@@ -5,7 +5,7 @@ A sans-IO core is a step function: from a state, asked something, it ends in a n
 Its author proves three facts about a well-formedness predicate `wf` (it holds of a new state;
 from a `wf` state an allowed ask succeeds and keeps `wf`; `wf` implies the property), and this
 file turns them into: the property holds after every step of every allowed run, and no step of
-such a run fails (docs/v2/plan/design/proofs-for-sans-io.md, "The idea").
+such a run fails (docs/plan/design/proofs-for-sans-io.md, "The idea").
 -/
 
 namespace Blaze.Machine

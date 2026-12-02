@@ -1,6 +1,6 @@
 [package]
 name = "blaze-export"
-description = "`blaze export` (docs/v2/plan/design/bottom.md, section 11; run.md, \"Export\"): the code records of everything a program reaches laid out as one whole program (equal records folded, every call in reach a direct `bl`, C names through the platform's own binding) and written as one native executable, Mach-O for arm64 macOS with its ad-hoc code signature or ELF for arm64 Linux; sans-IO, byte-equal on every machine"
+description = "`blaze export` (docs/plan/design/bottom.md, section 11; run.md, \"Export\"): the code records of everything a program reaches laid out as one whole program (equal records folded, every call in reach a direct `bl`, C names through the platform's own binding) and written as one native executable, Mach-O for arm64 macOS with its ad-hoc code signature or ELF for arm64 Linux; sans-IO, byte-equal on every machine"
 publish = false
 
 version.workspace = true

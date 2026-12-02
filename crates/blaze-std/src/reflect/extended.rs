@@ -1,7 +1,7 @@
 //! Compiler-backed enum reflection intrinsics and blanket trait impls (`cfg(blaze)` only).
 //!
 //! Rustc cannot parse `inline for` or `where const { ... }`; this submodule is gated on
-//! `#[cfg(blaze)]` per `docs/v2/plan/design/std.md` ("Two builders").
+//! `#[cfg(blaze)]` per `docs/plan/design/std.md` ("Two builders").
 
 use super::{
     Enum, EnumMeta, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr, FromVariantStr,

@@ -1,5 +1,5 @@
 #![blaze::spelling_table = "Rust's keywords and the accessor names the rule reads: spellings the language and the tree define, not names it resolves"]
-//! `blaze::path_by_spelling` (class 5 of docs/v2/plan/design/identity-not-spelling.md): a name's
+//! `blaze::path_by_spelling` (class 5 of docs/plan/design/identity-not-spelling.md): a name's
 //! spelling compared to a string literal to decide what the name IS. `name == "format_args"`
 //! decides a built-in by how a user can spell it; `matches!(seg, "core" | "std")` decides a
 //! crate by its name, which `extern crate x as core` changes; `path.ends_with("::fmt")` a module

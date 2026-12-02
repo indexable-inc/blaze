@@ -1,5 +1,5 @@
 //! Pools: a slab per type with free lists, a cache per worker in front, refilled and returned
-//! 64 objects at a time (docs/v2/plan/design/memory.md, "fixed-size objects that come and
+//! 64 objects at a time (docs/plan/design/memory.md, "fixed-size objects that come and
 //! go").
 //!
 //! A [`Pool<T>`] owns a reserved region of slots that never moves, so a slot's address and its
@@ -677,7 +677,7 @@ struct Retired {
 }
 
 /// Objects of one pool that were unlinked while readers may still hold them, each kept in its
-/// slot until its grace has passed (docs/v2/plan/design/end-state.md D179: task boundaries
+/// slot until its grace has passed (docs/plan/design/end-state.md D179: task boundaries
 /// reclaim memory), then dropped and its slot returned through the limbo's own cache. For
 /// one owner (a writer of the table they were unlinked from).
 ///

@@ -1,6 +1,6 @@
 [package]
 name = "blaze-body"
-description = "The body, one complete typed generic form per body (docs/v2/plan/design/backend-next.md, \"One lowering\", D119): locals, places, constants, statements and terminators with unwind edges as fixed-width rows, the borrow facts of the flow, a builder, a text form, a verifier that returns a proof, and the record read in place"
+description = "The body, one complete typed generic form per body (docs/plan/design/backend-next.md, \"One lowering\", D119): locals, places, constants, statements and terminators with unwind edges as fixed-width rows, the borrow facts of the flow, a builder, a text form, a verifier that returns a proof, and the record read in place"
 publish = false
 
 version.workspace = true

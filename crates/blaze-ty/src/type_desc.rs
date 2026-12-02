@@ -1,7 +1,7 @@
 //! Ergonomic Compile-Time Type Descriptions (`blaze-ty::type_desc`).
 //!
 //! Replaces positional `Arg(0)` / numeric `FieldOf(&FieldOf(&Arg(0), t), c)` indirection in
-//! `type_of!` (`docs/v2/plan/design/type-of.md`) with direct opaque compiler-interned type
+//! `type_of!` (`docs/plan/design/type-of.md`) with direct opaque compiler-interned type
 //! handles (`TypeDescNode::Of(Ty)` / `TypeDesc::of::<T>()`), named field projections
 //! (`FieldByName`), and first-class construction of records, unions, and pattern types.
 //!

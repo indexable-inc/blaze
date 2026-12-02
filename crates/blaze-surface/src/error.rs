@@ -5,7 +5,7 @@ use core::fmt;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey, NoItem};
 
-/// A question the new layer cannot answer yet (docs/v2/plan/design/bottom.md, "How it is built
+/// A question the new layer cannot answer yet (docs/plan/design/bottom.md, "How it is built
 /// and proven"): which method, about which item. The stops a run counts are the work list.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NotBuilt {

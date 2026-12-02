@@ -1,4 +1,4 @@
-//! The crate's one unsafe module (docs/v2/plan/design/unsafe.md): a text built straight into
+//! The crate's one unsafe module (docs/plan/design/unsafe.md): a text built straight into
 //! its shared allocation. The safe way, a `String` and then `Arc::<str>::from`, copies the
 //! whole file twice per edit and allocates twice; this copies it once.
 

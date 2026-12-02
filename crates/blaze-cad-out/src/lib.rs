@@ -1,4 +1,4 @@
-//! WHAT THE CAD LIBRARY HANDS TO THE WORLD (docs/v2/plan/design/end-state.md, D183): parts as a
+//! WHAT THE CAD LIBRARY HANDS TO THE WORLD (docs/plan/design/end-state.md, D183): parts as a
 //! binary glTF, verified solids as binary STL, 2D cross-sections as vector SVG, images as PNG,
 //! and a one-line-per-part summary for a person or an agent.
 //!

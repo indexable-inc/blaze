@@ -1,4 +1,4 @@
-//! The item layer's schema and its two traits (docs/v2/plan/design/bottom.md).
+//! The item layer's schema and its two traits (docs/plan/design/bottom.md).
 //!
 //! A question about one item reads a few small records keyed from text before the work; a
 //! crate is never resolved whole, and a dependency is only its records. This crate is the one

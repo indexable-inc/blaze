@@ -1,4 +1,4 @@
-//! The answer's stored form (docs/v2/plan/design/runtime.md, piece F0 and "The answer's stored
+//! The answer's stored form (docs/plan/design/runtime.md, piece F0 and "The answer's stored
 //! form"): what one checkout keeps between requests of the engine, as immutable byte segments
 //! under a small root, read in place.
 //!

@@ -1,6 +1,6 @@
 //! [`OrderMap`] and [`OrderSet`] against a model (a `Vec` of pairs under the same operations),
 //! their allocations counted, their order across hashers, capacities and processes, the keyed
-//! tables, and the cost rows of docs/v2/plan/design/std.md's collections chapter.
+//! tables, and the cost rows of docs/plan/design/std.md's collections chapter.
 
 use std::{
     alloc::{AllocError, Allocator, Global, Layout},

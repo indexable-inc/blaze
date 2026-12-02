@@ -1,6 +1,6 @@
 [package]
 name = "blaze-expand"
-description = "Macro expansion for the item layer (docs/v2/plan/design/bottom.md, `Expansion` and `MacroDef`): one pure function from a macro's definition and one call's tokens to a portable expansion record, its key, its outside reads and its errors as values"
+description = "Macro expansion for the item layer (docs/plan/design/bottom.md, `Expansion` and `MacroDef`): one pure function from a macro's definition and one call's tokens to a portable expansion record, its key, its outside reads and its errors as values"
 publish = false
 
 version.workspace = true
@@ -11,7 +11,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 # The producers this crate's code makes values for (decision D105,
-# docs/v2/plan/design/producer-id.md): its source and its workspace dependencies' are the row.
+# docs/plan/design/producer-id.md): its source and its workspace dependencies' are the row.
 [package.metadata.blaze]
 producer = ["expander"]
 

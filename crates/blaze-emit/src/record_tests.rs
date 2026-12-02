@@ -1,4 +1,4 @@
-//! The record form ([`crate::emit_record`]; docs/v2/plan/design/run.md, "End state", piece 5):
+//! The record form ([`crate::emit_record`]; docs/plan/design/run.md, "End state", piece 5):
 //! no literal address word is left in the code, the record round-trips through
 //! `CodeRecord::seal` and `CodeView::read`, two builds give equal bytes, and the code runs
 //! equal to the literal-word form's.

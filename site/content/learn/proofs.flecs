@@ -42,7 +42,7 @@ site {
       }
 
       Step trusted("What is still trusted") {
-        P axioms("Only Lean's three standard axioms, and a public list of what isn't proved yet: unsafe code, atomics, the code after MIR. More: [formal-verification.md](https://github.com/indexable-inc/blaze/blob/main/docs/v2/plan/design/formal-verification.md).")
+        P axioms("Only Lean's three standard axioms, and a public list of what isn't proved yet: unsafe code, atomics, the code after MIR. More: [formal-verification.md](https://github.com/indexable-inc/blaze/blob/main/docs/plan/design/formal-verification.md).")
       }
     }
   }

@@ -1,4 +1,4 @@
-//! `blaze run --grant <parameter>=<scope>` (docs/v2/plan/design/run.md, "What a program is
+//! `blaze run --grant <parameter>=<scope>` (docs/plan/design/run.md, "What a program is
 //! given": the grant's NAME is the parameter's, its VALUE the scope) read into what bstd's host
 //! checks a hosted program's asks against (`bstd::hosting::Hosting`, its list `(kind, name)`:
 //! the kind as the program's guest names it on the wire, `bstd::grant::Kind::name`, then the

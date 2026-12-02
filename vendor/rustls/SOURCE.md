@@ -16,7 +16,7 @@ private fields, a crate-private constructor and no encoding, and it holds weak r
 config's verifier and client credentials that `compatible_config` compares by pointer, so even a
 ticket kept in memory resumes only under the very `ClientConfig` that received it.
 
-blaze's remote cache is read by a process that answers and exits (docs/v2/plan/design/http3-sans-io.md,
+blaze's remote cache is read by a process that answers and exits (docs/plan/design/http3-sans-io.md,
 "Requests and the remote cache"), so every command opens its QUIC connection from cold. Without
 a ticket from an earlier process that is one round trip before the first request leaves; with
 one, the first requests leave in the first flight as 0-RTT. The ticket has to cross processes,

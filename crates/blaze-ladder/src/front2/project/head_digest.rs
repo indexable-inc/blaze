@@ -1,4 +1,4 @@
-//! A head as the drive's `Signature` record (D114, docs/v2/plan/design/drive.md, "Check times:
+//! A head as the drive's `Signature` record (D114, docs/plan/design/drive.md, "Check times:
 //! the end state in numbers", rule 4 and piece (d)).
 //!
 //! THE UNIT. One `Signature` is one [`Want`] of the head store: what the checker asks to have

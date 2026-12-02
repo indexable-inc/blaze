@@ -79,16 +79,16 @@ to a bound), proved (Lean, from the same contract and model; say it as `/// The 
 above that adds to the simulation, never replaces it (`dst-not-review`); prove the sans-IO cores and
 what must never be wrong; a disagreement between two levels is a bug in one of them.
 `scripts/src/bin/invariants.rs` (`blaze run -q -p scripts --bin invariants -- '<json>'`) collects
-every statement with its level into `docs/v2/plan/invariants.md` (`write`) and fails the gate
-(`check`) when one has no control, names a missing proof, or the list is stale. Before changing or
+every statement with its level into `docs/plan/invariants.md` (`write`) and fails the gate (`check`)
+when one has no control, names a missing proof, or the list is stale. Before changing or
 regenerating code, read the invariants its crate states: they are what the new code is judged
 against. A promise in a doc comment is either derived (an effect attribute the build checks) or a `#
 Guarantees` / `# Invariants` item ending in ``Evidence: [`test`]``, ``Evidence: Lean `Name` `` or
 `Unverified: why`; never prose alone. The `claims` lints refuse a doc the effect walk refutes, a
 promise held by nothing and a stale pointer; the ledger refuses a crate's count of open claims
-growing or any claim's level dropping (docs/v2/plan/design/claims.md).
+growing or any claim's level dropping (docs/plan/design/claims.md).
 
-See [docs/v2/plan.md#11-proof-by-check-not-by-review](../../../docs/v2/plan.md#11-proof-by-check-not-by-review).
+See [docs/plan.md#11-proof-by-check-not-by-review](../../../docs/plan.md#11-proof-by-check-not-by-review).
 
 ## verified-compiler (rule 57)
 
@@ -104,12 +104,12 @@ translation validation (a checker, itself proved sound, that accepts each run's 
 run in the gate on real crates; (4) then lowering to LIR and to machine code against machine models,
 the front end's rules, and the driver's state machines by refinement from their reference models
 (`invariants-are-stated`). Nothing counts as proved until Lean has checked it in the gate with only
-its allowed axioms and no `sorry`; `docs/v2/plan/invariants.md` gives each claim its level, and
-docs/v2/plan/design/formal-verification.md lists the trusted base (the Lean kernel, the semantics'
+its allowed axioms and no `sorry`; `docs/plan/invariants.md` gives each claim its level, and
+docs/plan/design/formal-verification.md lists the trusted base (the Lean kernel, the semantics'
 agreement with hardware, each unverified pass) and shrinks it. A change to MIR's meaning changes the
 Lean semantics in the same pull request.
 
-See [docs/v2/plan/design/formal-verification.md](../../../docs/v2/plan/design/formal-verification.md).
+See [docs/plan/design/formal-verification.md](../../../docs/plan/design/formal-verification.md).
 
 ## simulate-first (rule 64)
 
@@ -145,7 +145,7 @@ Mac: push and let CI and the harnesses catch breakage.
 ## Property tests and simulations: `blaze-sim`
 
 blaze owns its test engine (decision D37,
-[docs/v2/plan/design/sim.md](../../../docs/v2/plan/design/sim.md)): `crates/blaze-sim`. A case is
+[docs/plan/design/sim.md](../../../docs/plan/design/sim.md)): `crates/blaze-sim`. A case is
 a function of one tape of labelled, bounded choices in which 0 is the calm choice; the engine
 draws tapes from fixed seeds, shrinks a failing tape to the fewest and smallest choices that
 still fail, and prints one line that replays it.
@@ -219,7 +219,7 @@ durable).
 ### Interleaved atomics: `blaze-check`
 
 `crates/blaze-check` is blaze's model checker for lock-free code
-([docs/v2/plan/design/model-checker.md](../../../docs/v2/plan/design/model-checker.md)): under
+([docs/plan/design/model-checker.md](../../../docs/plan/design/model-checker.md)): under
 `--cfg blaze_check` a crate's `sync.rs` hands out the checker's atomics, locks and threads, every
 atomic operation is a switch point, and `blaze_check::model(..)` runs the schedules (every one
 to a bound, or a sample) on one OS thread; `CHECK_REPLAY` reruns a failing one. Two atomics that
@@ -229,7 +229,7 @@ time as an actor under `Sim`, until the two share a tape.
 
 ### Where it is going: one tape
 
-[docs/v2/plan/design/sim.md](../../../docs/v2/plan/design/sim.md), in its order: `Sim`'s generator becomes the tape, so its latencies, delivery order, tears and
+[docs/plan/design/sim.md](../../../docs/plan/design/sim.md), in its order: `Sim`'s generator becomes the tape, so its latencies, delivery order, tears and
 failures are shrunk with the plan; `blaze-check`'s sampled schedules draw from the tape, so one
 case interleaves threads and crashes a disk; `Sim`'s disk takes the three-layer crash model (a
 write durable only through a sync, a directory entry only through its directory's), with

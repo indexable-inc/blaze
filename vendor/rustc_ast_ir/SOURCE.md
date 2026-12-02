@@ -10,7 +10,7 @@
 Changes, marked `blaze:` in src/lib.rs:
 
 1. The integer types of blaze's extension `#![blaze::arbitrary_ints]` (`u1`..`u127`,
-   `i1`..`i127`; docs/v2/plan/lanes/frontend/arbitrary-ints.md): `IntWidth` (1 to 127 bits,
+   `i1`..`i127`; docs/plan/lanes/frontend/arbitrary-ints.md): `IntWidth` (1 to 127 bits,
    never a standard width, so `u8` keeps one spelling) and the variants `IntTy::Bits` and
    `UintTy::Bits`, with `of_width`, `storage` (the standard type a width is stored as) and
    `arbitrary_width`. `bit_width` is the value's width (3 for `u3`), never its storage's.

@@ -1,4 +1,4 @@
-//! The composer's scratch registers as values (docs/v2/plan/design/end-state.md D193 point 6): a
+//! The composer's scratch registers as values (docs/plan/design/end-state.md D193 point 6): a
 //! scratch register is TAKEN from a set and GIVEN BACK to it, so two uses of one register cannot
 //! overlap. The class this makes impossible was found in the Reference tier on 2026-11-21: an
 //! overflow operation kept its flag in x12 while the far-frame store used x12 as its address

@@ -33,7 +33,7 @@
 //! environment's reference, a region the expecting clause binds, or a signature not read
 //! ([`requirement`] gives `None`) is still filed as a refusal, never as a finding.
 //!
-//! THE SIGNATURE'S REGIONS (D148, docs/v2/plan/design/flow.md "Lifetimes are produced once and
+//! THE SIGNATURE'S REGIONS (D148, docs/plan/design/flow.md "Lifetimes are produced once and
 //! carried beside the types", piece L5). The type check records WHERE a closure's signature was
 //! expected from (`Checked::closures` column 4, `SigFrom`), never a copy of regions; this module
 //! reads the region column of the expecting clause (`Lower::sig_slots`):

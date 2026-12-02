@@ -1,4 +1,4 @@
-//! A static's entry (docs/v2/plan/design/run.md, "Statics in the run"): the one allocation a
+//! A static's entry (docs/plan/design/run.md, "Statics in the run"): the one allocation a
 //! `static` item is, as a datum record (blaze-code datum.rs) the run's child places before any
 //! code that names it, and what the datum's words reach, so the parent can send those too.
 //!

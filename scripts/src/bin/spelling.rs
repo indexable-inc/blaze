@@ -1,4 +1,4 @@
-//! spelling: the four identity lints of docs/v2/plan/design/identity-not-spelling.md only go
+//! spelling: the four identity lints of docs/plan/design/identity-not-spelling.md only go
 //! down, per crate, each against its own list. `DOC` below is what its usage error prints.
 //!
 //!     blaze run -q -p scripts --bin spelling -- '{"command": "check", "base": "origin/main"}'

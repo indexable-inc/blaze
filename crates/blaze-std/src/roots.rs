@@ -1,4 +1,4 @@
-//! Whom TLS trusts (docs/v2/plan/design/std.md, "The rest of the set", `Roots`): a set of
+//! Whom TLS trusts (docs/plan/design/std.md, "The rest of the set", `Roots`): a set of
 //! trust anchors, chosen explicitly, so no connection trusts the machine's store unasked.
 //! Narrowed to named authorities by [`Roots::only`], which never widens; [`Roots::none`] trusts
 //! no one and needs no authority to make.

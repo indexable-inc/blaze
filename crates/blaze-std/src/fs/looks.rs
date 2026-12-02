@@ -1,5 +1,5 @@
 //! Many paths beneath a directory looked at in ONE effect: the batched stat a repeat's sweep
-//! asks for (docs/v2/plan/design/std.md, "End state: efficiency", piece 4).
+//! asks for (docs/plan/design/std.md, "End state: efficiency", piece 4).
 //!
 //! A [`Dir::stat`] is one trip through the effect layer per path: the world's lock taken
 //! several times, and on macOS a hop to a kqueue file thread and back. On tempo the sweep's

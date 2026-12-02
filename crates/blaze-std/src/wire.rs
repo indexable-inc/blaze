@@ -1,4 +1,4 @@
-//! The wire between a hosted program and its host (docs/v2/plan/design/run.md, "The hosted
+//! The wire between a hosted program and its host (docs/plan/design/run.md, "The hosted
 //! world"): a versioned `#[repr(C)]` table of function pointers the host hands to the
 //! program's `bstd_hosted_start`, and the plain answer every entry returns.
 //!

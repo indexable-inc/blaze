@@ -1,5 +1,5 @@
 //! The move and borrow check of one of the program's own bodies, for `blaze check`'s BORROWS
-//! stage (docs/v2/plan/design/flow.md): the body type checked by [`ProjectWorld::check`]'s
+//! stage (docs/plan/design/flow.md): the body type checked by [`ProjectWorld::check`]'s
 //! path, its `Checked` record lowered to the flow form (crates/blaze-flow-lower), then the
 //! move check and the two loans tiers (crates/blaze-flow `check`: tier two only for a body
 //! tier one cannot accept). One [`BorrowVerdict`] per body: its findings, each with a code and

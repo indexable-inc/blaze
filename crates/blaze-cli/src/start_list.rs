@@ -1,4 +1,4 @@
-//! The start list (docs/v2/plan/design/run.md, stage 7 of "End state (D113)", "Start list" in
+//! The start list (docs/plan/design/run.md, stage 7 of "End state (D113)", "Start list" in
 //! "The child and the parent", and "The cut to the lazy parent (D124)"): a HINT, one mutable
 //! root a (program, request shape) and user. It holds the certificate it was written under,
 //! then at most [`MOST_ROWS`] rows ([`Group`]s of them) in the order the parent first answered inside

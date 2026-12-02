@@ -213,10 +213,10 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// of form 45 holds keys of the old name. Same layout, new keys (rule 21).
 /// 47: `FnHead::effects`, the declared effect row (`#[blaze::pure]`, `#[blaze::expect(..)]`,
 /// `noalloc`, `nopanic`, `nonblocking`; blaze-effects marks.rs `ItemRow`), two bytes after the
-/// cost contract (docs/v2/plan/design/effect-check.md).
+/// cost contract (docs/plan/design/effect-check.md).
 /// 48: a fn's qualifiers are two bytes (`FnQualifiers` bit 8 carries `#[blaze::consumes]`), and
 /// `AdtRow::linear` (`#[blaze::linear]`, `#[blaze::must_handle]`, `#[blaze::holds]`) is one
-/// byte after `sans_io` (docs/v2/plan/design/linear.md).
+/// byte after `sans_io` (docs/plan/design/linear.md).
 /// 49: `AdtRow` carries `handle` (`#[blaze::handle]`, two-tier sans-IO firewall) after
 /// `capability` (main's form 46, renumbered past the branch's 47 and 48 in the merge).
 /// 50: `FnHead` carries `linear_type_params` (`u64`), `consumes_params` (`u64`), and

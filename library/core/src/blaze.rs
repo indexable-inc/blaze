@@ -18,7 +18,7 @@
 /// each `ensures` on what it returned. A failure names the function and the clause and notes the
 /// least case as a plain `#[test]` to paste and keep. The test calls the `blaze_sim` crate, which
 /// the crate names as a dev-dependency. `#[blaze::contract_test(skip)]` keeps the function and adds nothing
-/// (docs/v2/plan/design/contracts.md, part 2).
+/// (docs/plan/design/contracts.md, part 2).
 #[unstable(feature = "blaze_verify", issue = "none")]
 #[rustc_builtin_macro]
 pub macro contract_test($item:item) {
@@ -26,7 +26,7 @@ pub macro contract_test($item:item) {
 }
 
 /// `blaze::unreachable!()` marks a place blaze must prove no path reaches
-/// (docs/v2/plan/design/proved-unreachable.md): the lint `blaze::unreachable` refuses a call
+/// (docs/plan/design/proved-unreachable.md): the lint `blaze::unreachable` refuses a call
 /// its proof of the function (`hir_ty_pure::reach`: the variants, bounds, lengths and non-zero
 /// divisors the checks that dominate the call establish) does not rule out, naming the
 /// function and what could not be shown. A path `blaze::unreachable` that names no macro of
@@ -43,7 +43,7 @@ pub macro unreachable() {
 /// `#![feature(blaze_const_exprs)]`, in the library's table of features: a const generic
 /// argument or an array length that is an expression over generic parameters
 /// (`Shares<T, K, { N + M }, D>`), evaluated per instance and unified by a normal form by
-/// blaze's own front end (docs/v2/plan/design/ownership.md). The feature is the language's;
+/// blaze's own front end (docs/plan/design/ownership.md). The feature is the language's;
 /// no program names this type. rustc has neither, so a crate that enables the feature is
 /// refused there.
 #[unstable(feature = "blaze_const_exprs", issue = "none")]
@@ -53,7 +53,7 @@ pub struct ConstExprs;
 /// library's table of features: the bounds a struct, enum, union or trait declares
 /// (`struct C<A: X>`) hold in every function, impl and trait whose header names it
 /// (`impl<A> C<A> {}` has `A: X`) without being written again
-/// (docs/v2/plan/design/implied-bounds.md). The feature is the language's; no program names
+/// (docs/plan/design/implied-bounds.md). The feature is the language's; no program names
 /// this type. rustc has neither, so a crate that enables the feature is refused there.
 #[unstable(feature = "blaze_implied_bounds", issue = "none")]
 pub struct ImpliedBounds;
@@ -61,7 +61,7 @@ pub struct ImpliedBounds;
 /// What carries the name of blaze's anonymous parameters, `#![feature(blaze_anon_params)]`,
 /// in the library's table of features: a `_` type argument in a function's parameter types or
 /// an impl's header is a parameter of its own that no one names (`fn len<T>(v: &Vec<T, _>)`),
-/// bounded by what its position implies (docs/v2/plan/design/implied-bounds.md). The feature
+/// bounded by what its position implies (docs/plan/design/implied-bounds.md). The feature
 /// is the language's; no program names this type. rustc has neither, so a crate that enables
 /// the feature is refused there.
 #[unstable(feature = "blaze_anon_params", issue = "none")]

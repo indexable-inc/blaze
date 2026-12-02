@@ -982,7 +982,7 @@ impl<T: Hash, I: LenIdx> Hash for FrameVecIdx<'_, T, I> {
 ///
 /// Stores **no allocator** and has **no `Drop` impl**: it must be explicitly consumed via
 /// [`UnmanagedVec::free`] or [`DropWith::drop_with`] with the matching `&BrandedAlloc<'id, A>`.
-/// Under blaze's linear-type checker (`docs/v2/plan/design/drop-with.md`), teardown is inserted
+/// Under blaze's linear-type checker (`docs/plan/design/drop-with.md`), teardown is inserted
 /// automatically whenever a single live `&BrandedAlloc<'id, A>` binding is in scope.
 ///
 /// The width `I` is named by the aliases, as [`FrameVecIdx`]'s: [`UnmanagedVec`] (`u32`),

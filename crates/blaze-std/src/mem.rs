@@ -1,4 +1,4 @@
-//! Memory is explicit (docs/v2/plan/design/std.md, "Memory is explicit"): what bstd hands back
+//! Memory is explicit (docs/plan/design/std.md, "Memory is explicit"): what bstd hands back
 //! is made in an allocator its caller handed in.
 //!
 //! | allocator | from | lives |

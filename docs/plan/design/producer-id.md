@@ -99,7 +99,7 @@ elsewhere:
 
 ```toml
 [package.metadata.blaze]
-# The producers this crate's code makes values for (docs/v2/plan/design/producer-id.md).
+# The producers this crate's code makes values for (docs/plan/design/producer-id.md).
 producer = ["expander"]
 ```
 

@@ -1,4 +1,4 @@
-//! The shapes in place of what std makes easy to get slow (docs/v2/plan/design/std.md): `Lists`
+//! The shapes in place of what std makes easy to get slow (docs/plan/design/std.md): `Lists`
 //! against `Vec<Vec<T>>` and a bucketed map, `Texts` and `SortedTexts` against `Vec<String>` and
 //! a `BTreeSet<String>`, and `get_or_insert_with` on both ordered maps against std's `BTreeMap`,
 //! counting the owned keys made (one per miss, none per hit). Every case runs under the counting

@@ -1,5 +1,5 @@
 //! A git commit's submodules, read from its record (sans-IO; decision D230,
-//! docs/v2/plan/design/git-dep-root.md): each gitlink (`0o160000` row, its pinned commit) that
+//! docs/plan/design/git-dep-root.md): each gitlink (`0o160000` row, its pinned commit) that
 //! `.gitmodules` at the same commit maps to a URL, resolved against the superproject's URL when
 //! relative, and checked as [`crate::plan`] checks a lock's repository. A submodule pinned by a
 //! gitlink is a locked source: its commit id is in the superproject's tree, which the lock's

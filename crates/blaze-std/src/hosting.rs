@@ -1,4 +1,4 @@
-//! The host's side of the hosted world (docs/v2/plan/design/run.md, "The hosted world"):
+//! The host's side of the hosted world (docs/plan/design/run.md, "The hosted world"):
 //! [`Hosting`] takes a world (any driver behind an [`Io`]: the process's real one, a
 //! simulated one) and gives the [`HostTable`] a hosted program is started with. Every entry
 //! answers from that world, so whatever holds the world (a record, a replay, a fake) holds

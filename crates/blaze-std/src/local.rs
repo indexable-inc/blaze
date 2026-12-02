@@ -1,4 +1,4 @@
-//! Local connections (docs/v2/plan/design/std.md, "The rest of the set", `Local`): pipes and
+//! Local connections (docs/plan/design/std.md, "The rest of the set", `Local`): pipes and
 //! local sockets between tasks and processes.
 //!
 //! - [`pair`] makes a connected pair in memory, a [`Pair`] of two [`End`]s: what one writes

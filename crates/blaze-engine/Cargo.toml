@@ -1,6 +1,6 @@
 [package]
 name = "blaze-engine"
-description = "The execution engine (docs/v2/plan/design/end-state.md, D157, D131) as a sans-IO core: a plan made from text in phases, a phase's results merged in bulk sorted by key, an edit dirtying forward by cell, one generation per moved cell for what a scoped request does not run, the certificate when nothing moved"
+description = "The execution engine (docs/plan/design/end-state.md, D157, D131) as a sans-IO core: a plan made from text in phases, a phase's results merged in bulk sorted by key, an edit dirtying forward by cell, one generation per moved cell for what a scoped request does not run, the certificate when nothing moved"
 publish = false
 
 version.workspace = true

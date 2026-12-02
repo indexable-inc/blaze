@@ -1,4 +1,4 @@
-//! Standard input (docs/v2/plan/design/std.md, `Out`'s row: "standard input (S5e)"): the bytes
+//! Standard input (docs/plan/design/std.md, `Out`'s row: "standard input (S5e)"): the bytes
 //! whoever started the program hands it. A program reads them only if it was handed its
 //! [`In`]: as `main`'s parameter `input: In` (a grant that fills itself, as `out: Out` does:
 //! standard input reaches nothing outside the process), or from a world by [`Io::input`].

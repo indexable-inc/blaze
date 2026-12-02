@@ -1,4 +1,4 @@
-//! blaze's launcher under the `edit` goal, step 1 (docs/v2/plan/design/launcher.md): what
+//! blaze's launcher under the `edit` goal, step 1 (docs/plan/design/launcher.md): what
 //! decides, with nothing that does.
 //!
 //! A program built for `edit` is not linked. A small launcher, the program's own process, maps
@@ -36,7 +36,7 @@
 //! (`blaze_own::planted`, [`launch::LaunchPlant`], [`observe::ObservePlant`]; `NoPlant` where it
 //! ships) and its caps are values ([`launch::Config`], which its driver chooses per program,
 //! and [`image::ImageLimits`] with its `SHIPPED`; D165; the grant text's bounds in [`grants`]
-//! are the format's, which host and program share, not caps). It is not on bstd (docs/v2/plan/design/std.md) yet: bstd
+//! are the format's, which host and program share, not caps). It is not on bstd (docs/plan/design/std.md) yet: bstd
 //! uses syntax only blaze accepts, and while cargo with the pinned nightly builds and tests
 //! blaze in the dev loop (AGENTS.md, `blaze-builds-blaze`) a crate that must be verified now
 //! cannot depend on it.
@@ -104,7 +104,7 @@ pub struct Thread(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Txn(pub u64);
 
-/// The tier of a body (`blaze_api::Goal`'s two levels; docs/v2/plan/design/backend-next.md).
+/// The tier of a body (`blaze_api::Goal`'s two levels; docs/plan/design/backend-next.md).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tier {
     /// Copy-and-patch code: what `edit` waits for.

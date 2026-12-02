@@ -1,6 +1,6 @@
 [package]
 name = "blaze-flow"
-description = "The flow, one mid-level form per body (docs/v2/plan/design/flow.md, decision D61): places, points and statements as flat tables, the move check (two initialization dataflows) and the borrow check in two tiers (location-insensitive, then the Polonius rules), over hand-built flows"
+description = "The flow, one mid-level form per body (docs/plan/design/flow.md, decision D61): places, points and statements as flat tables, the move check (two initialization dataflows) and the borrow check in two tiers (location-insensitive, then the Polonius rules), over hand-built flows"
 publish = false
 
 version.workspace = true

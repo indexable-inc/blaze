@@ -1,5 +1,5 @@
 //! An [`Expansion`] as a stored record, and read back: one blaze-format buffer of columns
-//! (docs/v2/plan/design/bottom.md, "Layout: columns"), written once and read in one pass.
+//! (docs/plan/design/bottom.md, "Layout: columns"), written once and read in one pass.
 //!
 //! The root is one [`Slice`] of bytes per [`RecordColumn`]. A token is a packed 4-byte entry of its
 //! kind ([`RecordColumn::Tokens`]); its text is in one side table ([`RecordColumn::Text`]), in token order,

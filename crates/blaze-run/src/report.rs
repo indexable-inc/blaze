@@ -1,4 +1,4 @@
-//! The run report of `blaze test` (docs/v2/plan/design/test.md, "End state", piece 5): a pure
+//! The run report of `blaze test` (docs/plan/design/test.md, "End state", piece 5): a pure
 //! formatter. It writes text into a writer it is handed; it reads no clock, no terminal and no
 //! environment: the width, whether to colour and how much output to show are a [`Style`], chosen
 //! once at the command's edge (as blaze-report's `frame::plain::view` is for findings).

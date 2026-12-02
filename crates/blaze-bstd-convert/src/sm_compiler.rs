@@ -2870,7 +2870,7 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
     );
     let _ = writeln!(
         out,
-        "//! Built on blaze's pinned C/C++ toolchain (`docs/v2/plan/design/c.md`, decisions D174/D176):"
+        "//! Built on blaze's pinned C/C++ toolchain (`docs/plan/design/c.md`, decisions D174/D176):"
     );
     let _ = writeln!(
         out,

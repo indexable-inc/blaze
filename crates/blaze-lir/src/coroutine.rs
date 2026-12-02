@@ -1,4 +1,4 @@
-//! The coroutine pass (decision D73; docs/v2/plan/design/coroutines.md): one body with
+//! The coroutine pass (decision D73; docs/plan/design/coroutines.md): one body with
 //! `suspend`s in, the state's layout and two ordinary functions out.
 //!
 //! # In

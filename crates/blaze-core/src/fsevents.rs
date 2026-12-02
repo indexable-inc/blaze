@@ -16,7 +16,7 @@
 //! was saved with (`FSEventsCopyUUIDForDevice`) and the system's IDs have not passed below it
 //! (wrapped).
 //!
-//! Memory (docs/v2/plan/design/memory.md): a [`Watch`] is made once and runs one stream after
+//! Memory (docs/plan/design/memory.md): a [`Watch`] is made once and runs one stream after
 //! another. Its directory of cookies, its dispatch queue, the CFString of its cookies and every
 //! buffer the callback uses are kept across streams, so a warm watch's start, batches and stop
 //! allocate only what a completion carries (its `Vec` and each name told once). Completions go
@@ -148,7 +148,7 @@ const ROOM: Duration = Duration::from_millis(1);
 
 /// CoreFoundation's and FSEvents' calls this driver makes, found when the first watch is made
 /// ([`Frameworks::get`]), never linked: a program that never watches loads neither framework at
-/// start (docs/v2/plan/design/std.md, "What a program pays for at start"). dyld would otherwise
+/// start (docs/plan/design/std.md, "What a program pays for at start"). dyld would otherwise
 /// load and initialise both, with everything they depend on, on every run of every program
 /// with blaze-core in it. A `Watch` holds the `&'static Frameworks` it was made with, so every
 /// call below is made only once they are loaded.
@@ -438,7 +438,7 @@ fn trace<S: Tell>(shared: &Shared<S>, journal: &Journal, flag: u32, path: *const
 type Span = (u32, u32);
 
 /// The callback's buffers, grown once to their most and reused, so a batch allocates only what
-/// its completion carries (docs/v2/plan/design/memory.md: scratch reused per worker).
+/// its completion carries (docs/plan/design/memory.md: scratch reused per worker).
 struct Heard {
     /// The cookies a batch named.
     cookies: Vec<u64>,

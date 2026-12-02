@@ -29,9 +29,9 @@ Only the latest release, and `main`, get fixes.
   does not run them outside one, unless you opt out by a documented setting. The sandbox bounds what user code of a build can read and
   write; it has not been reviewed as a security boundary against hostile code. Tests and the
   programs `blaze run` starts are your code run as you: plain `blaze test` runs them outside
-  any sandbox, as cargo does. See [docs/v2/plan.md](../docs/v2/plan.md), "8. User code is
+  any sandbox, as cargo does. See [docs/plan.md](../docs/plan.md), "8. User code is
   sandboxed, and its reads are its key", and
-  [proc-macros.md](../docs/v2/plan/design/proc-macros.md).
+  [proc-macros.md](../docs/plan/design/proc-macros.md).
 - **The daemon's socket is for one user.** It lives in a directory that must be owned by
   you with mode 0700, the socket is 0600, and a connection from another user is refused
   before its request is read. `blaze serve --http ADDR` listens on TCP only with a bearer
@@ -45,4 +45,4 @@ Only the latest release, and `main`, get fixes.
   the lock file, and the toolchain and the pinned LLVM against the sha256 blaze pins.
 - **blaze refuses what its checks find, and they are not all of rustc's.** Its borrow checker
   refuses the errors it finds, which is not yet every error rustc gives, so a program rustc
-  rejects may build. See [docs/v2/plan/design/flow.md](../docs/v2/plan/design/flow.md).
+  rejects may build. See [docs/plan/design/flow.md](../docs/plan/design/flow.md).

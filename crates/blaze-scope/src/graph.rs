@@ -1,6 +1,6 @@
 //! The crate graph names are resolved over: each crate as its dependents see it, its edition
 //! and which `std` it has, its features, its dependencies by the names its code calls them,
-//! and the order crates are resolved in (docs/v2/plan/design/bottom.md, section 6, "Across
+//! and the order crates are resolved in (docs/plan/design/bottom.md, section 6, "Across
 //! crates").
 //!
 //! A crate's names are resolved after every crate it depends on, and a lookup that leaves the
@@ -12,7 +12,7 @@
 //!
 //! What a crate has in scope from other crates without naming them ([`CrateGraph::externs`])
 //! is Rust's rule (rustc's `Resolver::new` and `std_inject`), with the blaze edition's one
-//! change (docs/v2/plan/design/std.md, "The blaze edition: opting in"):
+//! change (docs/plan/design/std.md, "The blaze edition: opting in"):
 //!
 //! - the extern prelude: every dependency by its extern name; `core` unless `#![no_core]`;
 //!   `std` unless `#![no_std]` (under a blaze edition `std` is bstd); `alloc` only by an

@@ -1,4 +1,4 @@
-//! A compile-time program's side of the launcher (D175, docs/v2/plan/design/comptime-native.md):
+//! A compile-time program's side of the launcher (D175, docs/plan/design/comptime-native.md):
 //! the `comptime:` entry form. The process is a compile-time child: its code records run
 //! natively as any program's do (run_mode, the parent's socket on descriptor 3), and every C
 //! name they bind goes through blaze-comptime-sys's table ([`blaze_launch_rt::run_mode::Table`]),

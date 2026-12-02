@@ -1,4 +1,4 @@
-//! `blaze::core_assert_eq` (docs/v2/plan/design/identity-not-spelling.md, "Asserts"): core's
+//! `blaze::core_assert_eq` (docs/plan/design/identity-not-spelling.md, "Asserts"): core's
 //! `assert_eq!` / `assert_ne!` (and the `debug_` forms) where bstd's are wanted. core's need
 //! `Debug` on both sides, so a type gets a `#[derive(Debug)]` only for its tests, and print by
 //! it; `bstd::test::assert_eq!` / `assert_ne!` (blaze-std `test_asserts.rs`) print both sides

@@ -1,5 +1,5 @@
 //! Compile-time reflection over fields, variants and functions: blaze's `blaze_comptime`
-//! extension (docs/v2/plan/design/comptime.md, phase 2).
+//! extension (docs/plan/design/comptime.md, phase 2).
 //!
 //! This module is blaze's, not the Rust project's (`library/UPSTREAM` lists it among blaze's
 //! changes to the standard library). Every item is unstable under `blaze_comptime`, so a crate
@@ -423,7 +423,7 @@ pub const fn fn_info<F: FnItem>(f: &F) -> FnInfo {
     FnInfo::of::<F>()
 }
 
-/// A type described by a value: what [`type_of!`] turns into a type (docs/v2/plan/design/type-of.md).
+/// A type described by a value: what [`type_of!`] turns into a type (docs/plan/design/type-of.md).
 /// Const code computes one (blaze-sql's checker computes a query's row and parameters); the
 /// trait solver reads its value tree, so two equal descriptions over the same arguments are one
 /// type in every crate.

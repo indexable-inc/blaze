@@ -1,5 +1,5 @@
 //! The `git` a script spawns, answered by blaze from the checkout, read-only (decision D53 in
-//! docs/v2/plan/design/build-scripts.md). Sans-IO: the files of `.git` come through
+//! docs/plan/design/build-scripts.md). Sans-IO: the files of `.git` come through
 //! [`GitFiles`], and each is a tracked read of the run's record (an absent one too), so a new
 //! commit or checkout reruns exactly the scripts that asked.
 //!

@@ -1,4 +1,4 @@
-//! ONE FRONT END (docs/v2/plan/design/one-front-end.md): the whole program (`Front2Program`,
+//! ONE FRONT END (docs/plan/design/one-front-end.md): the whole program (`Front2Program`,
 //! every fn `main` reaches tabled by a census) and the lazy one (`LazyProgram`, one body at a
 //! time, D106) answer every question the record walk asks alike, and build byte-equal code
 //! records (rule 78: one seam, each strategy tested equal).

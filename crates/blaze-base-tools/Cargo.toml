@@ -1,6 +1,6 @@
 [package]
 name = "blaze-base-tools"
-description = "The one home of the pinned base tool set a sandboxed build step runs (D192, docs/v2/plan/design/base-tools.md): pins/base-tools.json read into a `BaseSet` (a PENDING set a typed refusal), a program obtained only from the set (a missing one the `command not found` a machine without it prints), the step's guest PATH and fixed environment, the Seatbelt lines that grant the set's folder and nothing of the OS, the fixed uname and hostname answers, and the key part a step that ran a program must hold (a linear token); `no_std`, no `alloc`, sans-IO"
+description = "The one home of the pinned base tool set a sandboxed build step runs (D192, docs/plan/design/base-tools.md): pins/base-tools.json read into a `BaseSet` (a PENDING set a typed refusal), a program obtained only from the set (a missing one the `command not found` a machine without it prints), the step's guest PATH and fixed environment, the Seatbelt lines that grant the set's folder and nothing of the OS, the fixed uname and hostname answers, and the key part a step that ran a program must hold (a linear token); `no_std`, no `alloc`, sans-IO"
 publish = false
 
 version.workspace = true

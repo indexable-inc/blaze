@@ -1,5 +1,5 @@
 //! The process's start block: the command line and environment where the kernel left them
-//! (docs/v2/plan/design/std.md, "What a program pays for at start"). Nothing is copied: the
+//! (docs/plan/design/std.md, "What a program pays for at start"). Nothing is copied: the
 //! arguments are checked to be UTF-8 and kept as `&'static str`s over the kernel's bytes, and the
 //! environment's pointer array is taken as `&'static CStr`s; a variable is found by a scan when
 //! asked ([`crate::env::Env`]).

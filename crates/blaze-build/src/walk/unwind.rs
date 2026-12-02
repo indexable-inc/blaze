@@ -1,4 +1,4 @@
-//! Cleanup paths (docs/v2/plan/design/run.md, "End state", "Panics"; piece 11): what a call that
+//! Cleanup paths (docs/plan/design/run.md, "End state", "Panics"; piece 11): what a call that
 //! may unwind leaves behind it, when the build unwinds ([`crate::Panic::Unwind`]).
 //!
 //! The rule, from the Reference: "Panic" says the strategy `unwind` "unwinds the stack and is

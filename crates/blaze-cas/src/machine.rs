@@ -1,6 +1,6 @@
 //! Explicit typestate sans-IO machine for publishing a content-addressed record to a CAS
 //! segment/object file durably over [`blaze_core::request::FsRequest`]
-//! (`docs/v2/plan/design/sans-io-machines.md`).
+//! (`docs/plan/design/sans-io-machines.md`).
 //!
 //! Durability sequence:
 //! `OpenWrite(tmp)` -> `WriteFrom(tmp, record_buf)` -> `Flush(tmp)` -> `Close(tmp)` ->

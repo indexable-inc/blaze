@@ -1,6 +1,6 @@
 //! blaze's records: the type of `{ a: A, b: B }` in a crate with `#![blaze::records]`, an
 //! extension of blaze's, not the Rust project's (`library/UPSTREAM` lists this module among
-//! blaze's changes to the standard library; the design is docs/v2/plan/design/records.md).
+//! blaze's changes to the standard library; the design is docs/plan/design/records.md).
 //!
 //! hir-ty lowers `{ a: A, b: B }` to [`Record`] of the field names, sorted by their bytes and
 //! joined by `,`, over the tuple of the field types in that order: `Record<"a,b", (A, B)>`.

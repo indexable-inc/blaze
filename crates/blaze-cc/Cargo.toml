@@ -1,6 +1,6 @@
 [package]
 name = "blaze-cc"
-description = "blaze's C toolchain driver (D174, docs/v2/plan/design/c.md \"The toolchain side\"): the hermetic arguments for the pinned clang, a sans-IO job machine that serves the blaze-cfront helper every file it opens from the roots a run may see (blaze-roots) and returns the checked read list with every miss, the `cfront-decls 2` declaration codec read into blaze-c's model, the helper as blaze-c's `CFrontEnd`, and a thin driver over bstd's served child"
+description = "blaze's C toolchain driver (D174, docs/plan/design/c.md \"The toolchain side\"): the hermetic arguments for the pinned clang, a sans-IO job machine that serves the blaze-cfront helper every file it opens from the roots a run may see (blaze-roots) and returns the checked read list with every miss, the `cfront-decls 2` declaration codec read into blaze-c's model, the helper as blaze-c's `CFrontEnd`, and a thin driver over bstd's served child"
 publish = false
 
 version.workspace = true

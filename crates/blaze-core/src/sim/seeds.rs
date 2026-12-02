@@ -1,6 +1,6 @@
 //! A program run on the simulation under many seeds, its faults on unless it leaves one out by
 //! name: the one runner of a deterministic simulation test whose every choice is its seed's
-//! (docs/v2/plan/design/bstd-sim-test.md). `#[bstd::test]` is this runner over a bstd program;
+//! (docs/plan/design/bstd-sim-test.md). `#[bstd::test]` is this runner over a bstd program;
 //! a sans-IO core driven on [`Sim`] directly runs under it the same way (`seeds/tests.rs`).
 //!
 //! - [`Seeds`] says which seeds a test runs and which [`Fault`] kinds it leaves out;

@@ -1,4 +1,4 @@
-//! Integration tests, examples and benches as units (docs/v2/plan/design/test.md, "The other
+//! Integration tests, examples and benches as units (docs/plan/design/test.md, "The other
 //! targets"): each target the layout finds in `tests/`, `examples/` or `benches/` (or a
 //! `[[test]]`, `[[example]]`, `[[bench]]` table writes) is a unit of its own kind, depending on
 //! its package's plain library unit and on the package's dev-dependencies, made only when tests

@@ -1,4 +1,4 @@
-//! `blaze run`'s parent (docs/v2/plan/design/run.md, "Pieces" item 6 and "The cut to the lazy
+//! `blaze run`'s parent (docs/plan/design/run.md, "Pieces" item 6 and "The cut to the lazy
 //! parent (D124)"; bottom.md section 11): the program runs in a process of its own, the
 //! launcher's run mode (crates/blaze-launcher/src/main.rs `run_mode`), and this process answers
 //! its first calls over the socket pair on its descriptor 3 with blaze-launch's run wire

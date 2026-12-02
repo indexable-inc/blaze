@@ -1,5 +1,5 @@
 //! A finding: one place a ratchet counts, as the record `advise` ranks (AGENTS.md
-//! findings-are-records, rule 81; docs/v2/plan/design/std.md, "What an author that does not tire
+//! findings-are-records, rule 81; docs/plan/design/std.md, "What an author that does not tire
 //! can write"). Every ratchet with sites (`ambient`, `allocs`, `casts`, `clones`, `recursion`,
 //! `stops`, `untyped`) answers `{"command": "findings"}` with one [`document`] on standard output;
 //! scripts/src/bin/advise.rs reads them all, refines and ranks them. This module is the one home

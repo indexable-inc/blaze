@@ -1,5 +1,5 @@
 //! A function this build could not make, behind its slot: a STUB that stops the program when
-//! it is called (docs/v2/plan/design/bottom.md, section 11: "a function not yet compiled is a
+//! it is called (docs/plan/design/bottom.md, section 11: "a function not yet compiled is a
 //! stub"). The skeleton's first step of "compile on first call": every reached instance has a
 //! slot, a refused one's slot holds [`code`] instead of a body, and the program starts. Only a
 //! refused function that is CALLED stops the run, with its refusal by name; one nothing calls
