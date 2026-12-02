@@ -80,7 +80,7 @@ fn fold(chain: &[Link], at: impl Fn(usize) -> [f32; 5]) -> (Affine, f32) {
 /// A shape's or Group's pose: `x` and `y` (but a Rect's and words', which are where they are), `scale` (0 to 8),
 /// `rotate` and `opacity` (0 to 1).
 fn pose_of(node: &Value) -> [f32; 5] {
-    let geometry = matches!(node["type"].as_str(), Some("Rect" | "Text"));
+    let geometry = matches!(at(node, "type").as_str(), Some("Rect" | "Text"));
     let n = |k: &str| if geometry && (k == "x" || k == "y") { None } else { num(node, k) };
     [
         n("x").unwrap_or(0.0),
@@ -212,11 +212,11 @@ fn num(node: &Value, name: &str) -> Option<f32> {
 fn matrix(node: &Value, name: &str) -> Result<Affine, String> {
     match prop(node, name) {
         Value::Null => Ok(IDENTITY),
-        Value::Array(a) if a.len() == 6 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) => {
+        Value::List(a) if a.len() == 6 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) => {
             let n: Vec<f32> = a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
             Ok([n[0], n[1], n[2], n[3], n[4], n[5]])
         }
-        v => Err(format!("{name}={v} is not a transform: six numbers [a, b, c, d, e, f]")),
+        v => Err(format!("{name}={v:?} is not a transform: six numbers [a, b, c, d, e, f]")),
     }
 }
 
@@ -224,20 +224,20 @@ fn matrix(node: &Value, name: &str) -> Result<Affine, String> {
 fn view_box(node: &Value) -> Result<Option<[f32; 4]>, String> {
     let nums: Vec<f32> = match prop(node, "view") {
         Value::Null => return Ok(None),
-        Value::String(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
-        Value::Array(a) => a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect(),
+        Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
+        Value::List(a) => a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect(),
         _ => Vec::new(),
     };
     match nums[..] {
         [x, y, w, h] if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|v| v.is_finite()) => Ok(Some([x, y, w, h])),
-        _ => Err(format!("view={} is not a view box: four numbers, x y width height, the last two above 0", prop(node, "view"))),
+        _ => Err(format!("view={:?} is not a view box: four numbers, x y width height, the last two above 0", prop(node, "view"))),
     }
 }
 
 /// A shape element's path data in its own user units, and whether it is an open line (stroked, not filled, when its
 /// inks are not said).
 fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bool), String> {
-    let kind = node["type"].as_str().unwrap_or("");
+    let kind = at(node, "type").as_str().unwrap_or("");
     let n = |name: &str| num(node, name).unwrap_or(0.0);
     let need = |name: &str| num(node, name).ok_or_else(|| format!("<{kind}> needs {name}, a number"));
     Ok(match kind {
@@ -272,11 +272,11 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
         "Line" => (format!("M{} {}L{} {}", n("x1"), n("y1"), n("x2"), n("y2")), true),
         "Polyline" => {
             let pts: Vec<f32> = match prop(node, "points") {
-                Value::String(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
-                Value::Array(a) => a
+                Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
+                Value::List(a) => a
                     .iter()
                     .flat_map(|p| match p {
-                        Value::Array(xy) => xy.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<_>>(),
+                        Value::List(xy) => xy.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<_>>(),
                         x => x.as_f64().map(|x| x as f32).into_iter().collect(),
                     })
                     .collect(),
@@ -317,21 +317,21 @@ fn flatten(
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<(), String> {
     for node in nodes {
-        let kind = node["type"].as_str().unwrap_or("");
+        let kind = at(node, "type").as_str().unwrap_or("");
         if !SHAPES.contains(&kind) {
             return Err(format!("<{kind}> inside a <Canvas>: a Canvas holds {}", SHAPES.join(", ")));
         }
         if out.len() >= MAX_SHAPES {
             return Err(format!("a Canvas draws at most {MAX_SHAPES} shapes"));
         }
-        let at = |e: String| format!("<{kind}> {e}");
+        let at_kind = |e: String| format!("<{kind}> {e}");
         let mut links = chain.to_vec(); // alloc: this shape's chain of poses, kept on its Shape for the frame
-        links.push(Link { pre: matrix(node, "transform").map_err(at)?, pose: pose_of(node) });
+        links.push(Link { pre: matrix(node, "transform").map_err(at_kind)?, pose: pose_of(node) });
         if kind == "Group" {
             if depth >= MAX_DEPTH {
                 return Err(format!("Groups nest at most {MAX_DEPTH} deep"));
             }
-            let kids = node["children"].as_array().map_or(&[][..], Vec::as_slice);
+            let kids = at(node, "children").as_list().unwrap_or(&[]);
             flatten(world, kids, &links, view, out, depth + 1, alloc)?;
             continue;
         }
@@ -349,7 +349,7 @@ fn flatten(
                 "end" => 2,
                 _ => 0,
             };
-            s.fill = ink(world, &named("fill").unwrap_or_default(), fill_op).map_err(at)?;
+            s.fill = ink(world, &named("fill").unwrap_or_default(), fill_op).map_err(at_kind)?;
             s.text = Some(Words {
                 s: words(node, "text"),
                 x: num(node, "x").unwrap_or(0.0),
@@ -361,7 +361,7 @@ fn flatten(
             out.push(s);
             continue;
         }
-        let (d, open) = path_of(node, alloc).map_err(|e| if e.starts_with('<') { e } else { at(e) })?;
+        let (d, open) = path_of(node, alloc).map_err(|e| if e.starts_with('<') { e } else { at_kind(e) })?;
         let mut s = Shape::new(d, view);
         s.m = own;
         (s.chain, s.node) = (links, node.clone()); // alloc: the shape's own element, for its input
@@ -373,11 +373,11 @@ fn flatten(
             (f, k) => (f, k),
         };
         s.fill = match fill {
-            Some(f) => ink(world, &f, fill_op).map_err(at)?,
+            Some(f) => ink(world, &f, fill_op).map_err(at_kind)?,
             None => None,
         };
         s.stroke = match stroke {
-            Some(k) => ink(world, &k, stroke_op).map_err(at)?,
+            Some(k) => ink(world, &k, stroke_op).map_err(at_kind)?,
             None => None,
         };
         s.width = num(node, "strokeWidth").filter(|w| *w >= 0.0).unwrap_or(1.0);
@@ -426,7 +426,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
     }
     // No view box: one user unit a point, from the box's corner.
     let vb = view.unwrap_or([0.0; 4]);
-    let kids = node["children"].as_array().map_or(&[][..], Vec::as_slice);
+    let kids = at(node, "children").as_list().unwrap_or(&[]);
     let mut shapes = Vec::new(); // alloc: this frame's shapes of one canvas, laid onto its entities and dropped
     flatten(world, kids, &[], vb, &mut shapes, 0, alloc)?;
     if shapes.len() > b.left {
@@ -436,7 +436,8 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
     b.left -= shapes.len();
     tip(v, &words(node, "tip"));
     // A press on the Canvas sends its onClick, with its value.
-    clicks(v, node, b.cell);
+    let shared = b.fx.shared();
+    clicks(v, node, b.cell, shared);
     let feel = common::feel(world);
     let tune = Tune { omega: feel.shape_omega, zeta: feel.shape_zeta };
     let (now, cell, room) = (b.now, b.cell, v.entity().try_cloned::<&Laid>().unwrap_or_default());
@@ -451,7 +452,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
             ink.light.a *= alpha;
         }
         put_shape(sv, &s);
-        shape_input(sv, &s, cell, room, alloc);
+        shape_input(sv, &s, cell, shared, room, alloc);
     });
     if going && let Some(live) = b.live.as_deref_mut() {
         live.anim = true;
@@ -488,7 +489,7 @@ fn sprung(e: EntityView<'_>, s: &Shape, now: f32, tune: Tune) -> (Affine, f32, b
         let mut p = s.chain[i].pose;
         if i + 1 == s.chain.len() && hot > 0.0 {
             for (j, k) in ["x", "y", "scale", "rotate", "opacity"].iter().enumerate() {
-                if let Some(h) = num_of(&hover[*k]) {
+                if let Some(h) = num_of(at(hover, k)) {
                     p[j] += (h - p[j]) * hot;
                 }
             }
@@ -523,9 +524,9 @@ fn num_of(v: &Value) -> Option<f32> {
 }
 
 /// `v`'s onClick (a Canvas's or a shape's), sending its `value` (null when it has none).
-fn clicks(v: View<'_>, node: &Value, cell: &str) {
+fn clicks(v: View<'_>, node: &Value, cell: &str, a: crate::proto::H) {
     match prop(node, "onClick").as_str() {
-        Some(h) => control::arm(v, Some(&control::send(cell, h, prop(node, "value").clone()))),
+        Some(h) => control::arm(v, Some(&control::send(cell, h, prop(node, "value").clone(), a))),
         None if v.entity().has(Action::id()) => control::arm(v, None),
         None => {}
     }
@@ -533,12 +534,12 @@ fn clicks(v: View<'_>, node: &Value, cell: &str) {
 
 /// What a Canvas shape takes of the pointer: its onClick, its handlers, its hover inks and its tip, hit only over its
 /// bounds (`room`, the canvas's box as laid out last frame, is where they are drawn).
-fn shape_input(sv: View<'_>, s: &Shape, cell: &str, room: Laid, alloc: blaze_own::Alloc<'static>) {
+fn shape_input(sv: View<'_>, s: &Shape, cell: &str, a: crate::proto::H, room: Laid, alloc: blaze_own::Alloc<'static>) {
     let e = sv.entity();
     let node = &s.node;
-    clicks(sv, node, cell);
+    clicks(sv, node, cell, a);
     common::hover_ink(e, prop(node, "hover"));
-    common::handlers(e, &node["props"], cell);
+    common::handlers(e, at(node, "props"), cell, a);
     tip(sv, &words(node, "tip"));
     let hit = e.has(Hoverable::id());
     match bounds(s, room, alloc).filter(|_| hit) {
@@ -615,7 +616,7 @@ pub(super) fn check(world: WorldRef<'_>, node: &Value, alloc: blaze_own::Alloc<'
         Ok(v) => v.unwrap_or([0.0; 4]),
         Err(e) => return Some(format!("<Canvas> {e}")),
     };
-    let kids = node["children"].as_array().map_or(&[][..], Vec::as_slice);
+    let kids = at(node, "children").as_list().unwrap_or(&[]);
     let mut scratch = Vec::new(); // alloc: the shapes read once to check them, dropped
     flatten(world, kids, &[], vb, &mut scratch, 0, alloc).err()
 }

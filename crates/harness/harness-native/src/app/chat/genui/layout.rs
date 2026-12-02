@@ -12,7 +12,7 @@ const OPEN: &str = "\u{EAB4}";
 
 /// Draw tier-3 layout element `node` (of `kind`, sitting in `within`) on `v`, with its children `kids`.
 pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], depth: usize, within: &Within, b: &mut Budget<'_, '_>) {
-    let cell = b.cell;
+    let (cell, a) = (b.cell, b.fx.shared());
     match kind {
         "Grid" => grid(v, node, kids, depth, b),
         "Stack" => {
@@ -54,7 +54,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                     if let Some(l) = tab.part("head").and_then(|hd| hd.part("label")) {
                         l.text(label);
                     }
-                    arm(tab, h.as_deref().map(|h| send(cell, h, value.clone())).as_deref());
+                    arm(tab, h.as_deref().map(|h| send(cell, h, value.clone(), a)).as_deref());
                 });
             }
             if let Some(body) = v.part("body") {
@@ -80,14 +80,14 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
                     (Some(h), _) => vec![(h.clone(), Value::Bool(!open))],
                     (None, _) => Vec::new(),
                 };
-                arm(head, (!events.is_empty()).then(|| sends(cell, &events)).as_deref());
+                arm(head, (!events.is_empty()).then(|| sends(cell, &events, a)).as_deref());
             }
             if let Some(body) = v.part("body") {
                 children(body, kids, depth + 1, b);
             }
         }
         "Accordion" => {
-            let open = kids.iter().find(|k| k["props"]["open"] == true).and_then(|k| k["props"]["onToggle"].as_str()).map(str::to_owned);
+            let open = kids.iter().find(|k| *prop(k, "open") == true).and_then(|k| prop(k, "onToggle").as_str()).map(str::to_owned);
             b.next = Within::Accordion(open);
             children(v, kids, depth + 1, b);
         }
@@ -122,7 +122,7 @@ fn grid(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budget
             children(c, kid.as_slice(), depth + 1, b);
             // A card in a cell fills the cell: the row is as tall as its tallest cell, and every card in it ends on the
             // same line (a card that kept its own height left a ragged row).
-            if kid.is_some_and(|k| k["type"] == "Card")
+            if kid.is_some_and(|k| *at(k, "type") == "Card")
                 && let Some(card) = c.part("g0")
                 && let Some(mut size) = card.entity().try_cloned::<&Size>()
                 && size.h != Sizing::GROW
@@ -169,6 +169,6 @@ fn layer(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b: &mut Budge
     if v.entity().try_cloned::<&Z>() != Some(z) {
         v.set(z);
     }
-    arm(v, control::handler(node, "onClick").map(|h| send(b.cell, &h, Value::Null)).as_deref());
+    arm(v, control::handler(node, "onClick").map(|h| send(b.cell, &h, Value::Null, b.fx.shared())).as_deref());
     children(v, kids, depth + 1, b);
 }

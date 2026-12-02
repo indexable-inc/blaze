@@ -21,11 +21,12 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &Budget<'_, '_>) {
     if let Some(m) = v.part("meta") {
         m.text(&meta(node));
     }
+    let a = b.fx.shared();
     let value = match prop(node, "value") {
-        Value::Null => Value::String(name.clone()),
+        Value::Null => Value::Text(crate::proto::text(&name, a)),
         x => x.clone(),
     };
-    arm(v, handler(node, "onClick").map(|h| send(b.cell, &h, value)).as_deref());
+    arm(v, handler(node, "onClick").map(|h| send(b.cell, &h, value, a)).as_deref());
 }
 
 /// A File's quiet words (den's `detail`): its size and when it changed, a dot apart; either alone, or none.

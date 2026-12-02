@@ -78,8 +78,8 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
     }
-    if flags.jit || flags.aot || flags.release {
-        return Err(CliError::Usage("--jit, --aot and --release are `blaze build`'s"));
+    if flags.jit || flags.aot_experimental || flags.release {
+        return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
     }
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));

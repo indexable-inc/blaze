@@ -192,11 +192,11 @@ fn one_lane_from_the_key_is_blake3() {
     let key = words_of(&b3::context_key("blaze v2 many lanes 1"));
     for len in (0..=BLOCK_LEN).step_by(if cfg!(miri) { 8 } else { 1 }) {
         let input = noise(len, len as u64);
-        let mut expected = blake3::Hasher::new_derive_key("blaze v2 many lanes 1");
+        let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 many lanes 1");
         expected.update(&input);
         assert_eq!(
             last_block_alone(&input, &key, 0),
-            ContentId(*expected.finalize().as_bytes()),
+            ContentId(expected.finalize()),
             "{len} bytes"
         );
     }

@@ -10,12 +10,15 @@
 //!
 //! The daemon polls running agents every 2s and appends new turns; on its first pass after a start it
 //! rebuilds each messages file from the whole transcript, so the stream is a pure function of it.
+use crate::err::{Result, bail};
+use crate::json::{self, J};
+use crate::proto::{H, Value};
+use crate::sync::Mutex;
 use crate::{db, paths};
-use serde_json::{Value, json};
+use blaze_data::value;
 use std::collections::HashMap;
 use std::io::{BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use parking_lot::Mutex;
 
 struct Cursor {
     src: PathBuf,
@@ -47,87 +50,100 @@ fn iso_ms(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + ms)
 }
 
-fn as_text(v: &Value) -> String {
+fn as_text(v: &Value, a: H) -> String {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().map(|x| x["text"].as_str().map(str::to_string).unwrap_or_else(|| as_text(x))).collect::<Vec<_>>().join("\n"),
+        Value::Text(s) => s.as_str().to_owned(),
+        Value::List(items) => items
+            .iter()
+            .map(|x| J::of(x).k("text").str().map(str::to_string).unwrap_or_else(|| as_text(x, a)))
+            .collect::<Vec<_>>()
+            .join("\n"),
         Value::Null => String::new(),
-        v => v.to_string(),
+        v => json::line(v, a),
     }
 }
 
-fn claude_rows(o: &Value, tools: &mut HashMap<String, String>) -> Vec<Value> {
-    let ty = o["type"].as_str().unwrap_or("");
-    if ty == "system" && o["subtype"] == "turn_duration" {
-        let ts = o["timestamp"].as_str().and_then(iso_ms);
-        return vec![json!({ "role": "system", "kind": "turn_end", "tool": null, "text": "", "ts_ms": ts })];
+fn claude_rows(o: &Value, tools: &mut HashMap<String, String>, a: H) -> Vec<Value> {
+    let jo = J::of(o);
+    let ty = jo.k("type").str().unwrap_or("");
+    if ty == "system" && jo.k("subtype").is("turn_duration") {
+        let ts = jo.k("timestamp").str().and_then(iso_ms);
+        return vec![value!(in a; { "role": "system", "kind": "turn_end", "tool": null, "text": "", "ts_ms": ts })];
     }
     if ty != "user" && ty != "assistant" {
         return vec![];
     }
-    let ts = o["timestamp"].as_str().and_then(iso_ms);
-    let role = o["message"]["role"].as_str().unwrap_or(ty);
-    let row = |kind: &str, tool: Option<&str>, text: String| json!({ "role": role, "kind": kind, "tool": tool, "text": text, "ts_ms": ts });
-    match &o["message"]["content"] {
-        Value::String(s) => vec![row("text", None, s.clone())],
-        Value::Array(blocks) => blocks
+    let ts = jo.k("timestamp").str().and_then(iso_ms);
+    let role = jo.k("message").k("role").str().unwrap_or(ty);
+    let row = |kind: &str, tool: Option<&str>, text: String| value!(in a; { "role": role, "kind": kind, "tool": tool, "text": text, "ts_ms": ts });
+    match jo.k("message").k("content").get() {
+        Some(Value::Text(s)) => vec![row("text", None, s.as_str().to_owned())],
+        Some(Value::List(blocks)) => blocks
             .iter()
-            .filter_map(|b| match b["type"].as_str()? {
-                "text" => Some(row("text", None, b["text"].as_str()?.to_string())),
-                "thinking" => Some(row("thinking", None, b["thinking"].as_str().unwrap_or("").to_string())),
-                "tool_use" => {
-                    let name = b["name"].as_str().unwrap_or("");
-                    if let Some(id) = b["id"].as_str() {
-                        tools.insert(id.into(), name.into());
+            .filter_map(|b| {
+                let jb = J::of(b);
+                match jb.k("type").str()? {
+                    "text" => Some(row("text", None, jb.k("text").str()?.to_string())),
+                    "thinking" => Some(row("thinking", None, jb.k("thinking").str().unwrap_or("").to_string())),
+                    "tool_use" => {
+                        let name = jb.k("name").str().unwrap_or("");
+                        if let Some(id) = jb.k("id").str() {
+                            tools.insert(id.into(), name.into());
+                        }
+                        Some(row("tool_call", Some(name), jb.k("input").text(a)))
                     }
-                    Some(row("tool_call", Some(name), b["input"].to_string()))
+                    "tool_result" => {
+                        let name = jb.k("tool_use_id").str().and_then(|i| tools.get(i)).cloned();
+                        Some(row("tool_result", name.as_deref(), as_text(b.get("content").unwrap_or(&Value::Null), a)))
+                    }
+                    _ => None,
                 }
-                "tool_result" => {
-                    let name = b["tool_use_id"].as_str().and_then(|i| tools.get(i)).cloned();
-                    Some(row("tool_result", name.as_deref(), as_text(&b["content"])))
-                }
-                _ => None,
             })
             .collect(),
         _ => vec![],
     }
 }
 
-fn codex_rows(o: &Value, tools: &mut HashMap<String, String>) -> Vec<Value> {
-    if o["type"] == "event_msg" && o["payload"]["type"] == "task_complete" {
-        let ts = o["timestamp"].as_str().and_then(iso_ms);
-        let text = o["payload"]["last_agent_message"].as_str().unwrap_or("");
-        return vec![json!({ "role": "system", "kind": "turn_end", "tool": null, "text": text, "ts_ms": ts })];
+fn codex_rows(o: &Value, tools: &mut HashMap<String, String>, a: H) -> Vec<Value> {
+    let jo = J::of(o);
+    if jo.k("type").is("event_msg") && jo.k("payload").k("type").is("task_complete") {
+        let ts = jo.k("timestamp").str().and_then(iso_ms);
+        let text = jo.k("payload").k("last_agent_message").str().unwrap_or("");
+        return vec![value!(in a; { "role": "system", "kind": "turn_end", "tool": null, "text": text, "ts_ms": ts })];
     }
-    if o["type"] != "response_item" {
+    if !jo.k("type").is("response_item") {
         return vec![];
     }
-    let p = &o["payload"];
-    let ts = o["timestamp"].as_str().and_then(iso_ms);
-    let row = |role: &str, kind: &str, tool: Option<&str>, text: String| json!({ "role": role, "kind": kind, "tool": tool, "text": text, "ts_ms": ts });
-    match p["type"].as_str().unwrap_or("") {
-        "message" => vec![row(p["role"].as_str().unwrap_or(""), "text", None, as_text(&p["content"]))],
-        "reasoning" => vec![row("assistant", "thinking", None, as_text(&p["summary"]))],
+    let Some(p) = o.get("payload") else {
+        return vec![];
+    };
+    let jp = J::of(p);
+    let ts = jo.k("timestamp").str().and_then(iso_ms);
+    let row = |role: &str, kind: &str, tool: Option<&str>, text: String| value!(in a; { "role": role, "kind": kind, "tool": tool, "text": text, "ts_ms": ts });
+    match jp.k("type").str().unwrap_or("") {
+        "message" => vec![row(jp.k("role").str().unwrap_or(""), "text", None, as_text(p.get("content").unwrap_or(&Value::Null), a))],
+        "reasoning" => vec![row("assistant", "thinking", None, as_text(p.get("summary").unwrap_or(&Value::Null), a))],
         "function_call" | "custom_tool_call" => {
-            let name = p["name"].as_str().unwrap_or("");
-            if let Some(id) = p["call_id"].as_str() {
+            let name = jp.k("name").str().unwrap_or("");
+            if let Some(id) = jp.k("call_id").str() {
                 tools.insert(id.into(), name.into());
             }
-            let args = p.get("arguments").or(p.get("input")).map(as_text).unwrap_or_default();
+            let args = p.get("arguments").or(p.get("input")).map(|v| as_text(v, a)).unwrap_or_default();
             vec![row("assistant", "tool_call", Some(name), args)]
         }
         "function_call_output" | "custom_tool_call_output" => {
-            let name = p["call_id"].as_str().and_then(|i| tools.get(i)).cloned();
-            vec![row("tool", "tool_result", name.as_deref(), as_text(&p["output"]))]
+            let name = jp.k("call_id").str().and_then(|i| tools.get(i)).cloned();
+            vec![row("tool", "tool_result", name.as_deref(), as_text(p.get("output").unwrap_or(&Value::Null), a))]
         }
         _ => vec![],
     }
 }
 
 fn claude_transcript(meta: &Value) -> Option<PathBuf> {
-    let uuid = meta["claude_session"].as_str()?;
+    let jm = J::of(meta);
+    let uuid = jm.k("claude_session").str()?;
     let projects = home().join(".claude/projects");
-    let cwd = meta["cwd"].as_str().unwrap_or("");
+    let cwd = jm.k("cwd").str().unwrap_or("");
     let slug: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let direct = projects.join(slug).join(format!("{uuid}.jsonl"));
     if direct.exists() {
@@ -147,13 +163,14 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(p) = meta["transcript"].as_str() {
+fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf], a: H) -> Option<PathBuf> {
+    let jm = J::of(meta);
+    if let Some(p) = jm.k("transcript").str() {
         return Some(PathBuf::from(p));
     }
     let canon = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    let cwd = canon(meta["cwd"].as_str()?);
-    let created = meta["created_ms"].as_i64()?;
+    let cwd = canon(jm.k("cwd").str()?);
+    let created = jm.k("created_ms").i64()?;
     let mut files = vec![];
     walk(&paths::home().join("codex-home/sessions"), &mut files);
     files.sort();
@@ -161,42 +178,43 @@ fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf]) -> Option<Path
         let Ok(fh) = std::fs::File::open(f) else { return false };
         let mut first = String::new();
         let _ = std::io::BufReader::new(fh).read_line(&mut first);
-        let Ok(v) = serde_json::from_str::<Value>(&first) else { return false };
-        let p = &v["payload"];
-        v["type"] == "session_meta"
-            && p["cwd"].as_str().is_some_and(|c| canon(c) == cwd)
-            && p["timestamp"].as_str().and_then(iso_ms).is_some_and(|t| t >= created - 2000)
+        let Ok(v) = json::read(&first, a) else { return false };
+        let jv = J::of(&v);
+        let p = jv.k("payload");
+        jv.k("type").is("session_meta")
+            && p.k("cwd").str().is_some_and(|c| canon(c) == cwd)
+            && p.k("timestamp").str().and_then(iso_ms).is_some_and(|t| t >= created - 2000)
     })?;
-    db::set_meta(oid, "transcript", &json!(found));
+    db::set_meta(oid, "transcript", &value!(in a; found), a);
     Some(found)
 }
 
 /// Bring every (or every running) agent's messages stream up to date with its transcript.
-pub fn sync(only_running: bool) {
-    let agents = db::agent_sessions(only_running);
+pub fn sync(only_running: bool, a: H) {
+    let agents = db::agent_sessions(only_running, a);
     let claimed: Vec<PathBuf> =
-        db::agent_sessions(false).iter().filter_map(|(_, _, m)| m["transcript"].as_str().map(PathBuf::from)).collect();
+        db::agent_sessions(false, a).iter().filter_map(|(_, _, m)| J::of(m).k("transcript").str().map(PathBuf::from)).collect();
     for (oid, kind, meta) in agents {
-        if let Err(e) = sync_one(&oid, &kind, &meta, &claimed) {
+        if let Err(e) = sync_one(&oid, &kind, &meta, &claimed, a) {
             eprintln!("messages {oid}: {e:#}");
         }
     }
 }
 
 /// Bring one agent's messages stream up to date now (instead of at the next 2s poll).
-pub fn sync_object(oid: &str) -> anyhow::Result<()> {
-    let Some((kind, meta)) = db::object_kind_meta(oid) else { anyhow::bail!("no object {oid}") };
+pub fn sync_object(oid: &str, a: H) -> Result<()> {
+    let Some((kind, meta)) = db::object_kind_meta(oid, a) else { bail!("no object {oid}") };
     if kind != "claude" && kind != "codex" {
         return Ok(());
     }
     let claimed: Vec<PathBuf> =
-        db::agent_sessions(false).iter().filter_map(|(_, _, m)| m["transcript"].as_str().map(PathBuf::from)).collect();
-    sync_one(oid, &kind, &meta, &claimed)
+        db::agent_sessions(false, a).iter().filter_map(|(_, _, m)| J::of(m).k("transcript").str().map(PathBuf::from)).collect();
+    sync_one(oid, &kind, &meta, &claimed, a)
 }
 
-fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf]) -> anyhow::Result<()> {
+fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> Result<()> {
     // A chat session writes its own messages stream from its events (chat/mod.rs).
-    if meta["mode"] == "chat" {
+    if J::of(meta).k("mode").is("chat") {
         return Ok(());
     }
     let mut guard = CURSORS.lock();
@@ -204,7 +222,7 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf]) -> anyhow:
     let src = match cursors.get(oid) {
         Some(c) => c.src.clone(),
         None => {
-            let Some(src) = (if kind == "claude" { claude_transcript(meta) } else { codex_transcript(oid, meta, claimed) }) else {
+            let Some(src) = (if kind == "claude" { claude_transcript(meta) } else { codex_transcript(oid, meta, claimed, a) }) else {
                 return Ok(()); // not written yet
             };
             src
@@ -230,11 +248,12 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf]) -> anyhow:
             break; // a partial line waits for the next pass
         }
         c.offset += n as u64;
-        let Ok(o) = serde_json::from_slice::<Value>(&line) else { continue };
-        let rows = if kind == "claude" { claude_rows(&o, &mut c.tools) } else { codex_rows(&o, &mut c.tools) };
+        let Ok(o) = json::read_bytes(&line, a) else { continue };
+        let rows = if kind == "claude" { claude_rows(&o, &mut c.tools, a) } else { codex_rows(&o, &mut c.tools, a) };
         for mut row in rows {
-            row["object"] = json!(oid);
-            text.extend(serde_json::to_vec(&row)?);
+            json::set(&mut row, "object", oid, a);
+            let encoded = blaze_json::to_string_in(&row, blaze_json::WriteOptions::COMPACT, a)?;
+            text.extend_from_slice(encoded.as_str().as_bytes());
             text.push(b'\n');
         }
     }
@@ -245,11 +264,11 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf]) -> anyhow:
 }
 
 /// Poll running agents' transcripts forever (daemon background thread).
-pub fn poll() {
-    sync(false);
+pub fn poll(a: H) {
+    sync(false, a);
     loop {
         std::thread::sleep(core::time::Duration::from_secs(2));
-        sync(true);
+        sync(true, a);
     }
 }
 

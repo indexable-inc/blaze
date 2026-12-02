@@ -49,6 +49,16 @@ const GENERIC_ARG_RECOVERY_SET: TokenSet = TokenSet::new(&[T![>], T![,]]);
 // test generic_arg
 // type T = S<i32, dyn T, fn()>;
 pub(crate) fn generic_arg<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    match p.with_depth(generic_arg_here) {
+        Some(res) => res,
+        None => {
+            depth_limit_error(p);
+            false
+        }
+    }
+}
+
+fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     match p.current() {
         LIFETIME_IDENT if !p.nth_at(1, T![+]) => lifetime_arg(p),
         // blaze, under `#![blaze::records]`: `type T = Vec<{ a: u8, b: u8 }>;`

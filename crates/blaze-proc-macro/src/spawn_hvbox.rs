@@ -540,7 +540,7 @@ impl Executor for HvboxExecutor<'_> {
             memory: None,
         };
 
-        let span = tracing::info_span!("wait: sandbox spawn", program = %program).entered();
+        let span = blaze_trace::info_span!("wait: sandbox spawn", program = %program).entered();
         let Piped { child, stdout: out, stderr: err } =
             start_linked(&command, &Link { inherit: &[], own_group: true }).map_err(|e| {
                 Self::refused(program, alloc, format_args!("starting the hvbox helper {helper}: {e}"))

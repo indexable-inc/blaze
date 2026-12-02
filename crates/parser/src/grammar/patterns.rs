@@ -99,7 +99,13 @@ fn pattern_single_r<S: Sink>(
     p: &mut Parser<'_, S>,
     recovery_set: TokenSet,
 ) -> (Option<CompletedMarker>, Option<SyntaxKind>) {
-    stdx::ensure_sufficient_stack(|| pattern_single_r_here(p, recovery_set))
+    match p.with_depth(|p| pattern_single_r_here(p, recovery_set)) {
+        Some(res) => res,
+        None => {
+            depth_limit_error(p);
+            (None, None)
+        }
+    }
 }
 
 fn pattern_single_r_here<S: Sink>(

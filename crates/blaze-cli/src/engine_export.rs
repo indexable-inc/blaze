@@ -870,11 +870,11 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));
     }
-    if flags.opt_all && flags.jit {
-        return Err(CliError::Usage("--opt-all requires --aot"));
+    if flags.opt_all && !flags.aot_experimental {
+        return Err(CliError::Usage("--opt-all requires --aot-experimental"));
     }
-    if flags.deny_stubs && flags.jit {
-        return Err(CliError::Usage("--deny-stubs requires --aot"));
+    if flags.deny_stubs && !flags.aot_experimental {
+        return Err(CliError::Usage("--deny-stubs requires --aot-experimental"));
     }
     Ok(())
 }
@@ -893,32 +893,28 @@ fn parse_build_target(flag: Option<&str>) -> Result<BuildTarget, CliError> {
 }
 
 /// Build output mode selected for `blaze build`:
-/// - `--jit` native build: fast JIT-on-call + persisted PGO launcher binary (no whole-program walk/LTO/link).
-/// - `--aot` native build: full standalone AOT Mach-O/ELF export with LTO + persisted PGO.
+/// - default / `--jit` native build (primary): fast slot-based JIT + persisted PGO launcher binary (no whole-program walk/LTO/link).
+/// - `--aot-experimental` native build (opt-in/experimental): standalone AOT Mach-O/ELF export with LTO + persisted PGO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
     StandaloneAot,
 }
 
-/// Sans-IO build mode selector (Rule 14): requires explicit `--jit` or `--aot`, refuses both,
-/// and guides users who pass legacy `--release` alone.
-fn select_build_mode(target: BuildTarget, jit: bool, aot: bool, release: bool) -> Result<BuildMode, CliError> {
-    if jit && aot {
-        return Err(CliError::Usage("pass either --jit or --aot, not both"));
+/// Sans-IO build mode selector (Rule 14): defaults to slot-based JIT + persisted PGO (`--jit`),
+/// accepts opt-in `--aot-experimental`, refuses both together, and guides users who pass legacy
+/// `--release` alone.
+fn select_build_mode(target: BuildTarget, jit: bool, aot_experimental: bool, release: bool) -> Result<BuildMode, CliError> {
+    if jit && aot_experimental {
+        return Err(CliError::Usage("pass either --jit or --aot-experimental, not both"));
     }
-    if !jit && !aot {
-        if release {
-            return Err(CliError::Usage(
-                "`--release` alone is deprecated on `blaze build`: pass `--aot` for a standalone optimized AOT binary (already PGO/SOTA-optimized) or `--jit` for instant JIT-on-call builds",
-            ));
-        }
+    if !jit && !aot_experimental && release {
         return Err(CliError::Usage(
-            "blaze build requires either --jit (instant JIT-on-call, recommended for dev) or --aot (standalone AOT binary)",
+            "`--release` alone is deprecated on `blaze build`: default `blaze build` (or `--jit`) uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
         ));
     }
     match target {
-        BuildTarget::Native if aot => Ok(BuildMode::StandaloneAot),
+        BuildTarget::Native if aot_experimental => Ok(BuildMode::StandaloneAot),
         BuildTarget::Native => Ok(BuildMode::JitOnCall),
     }
 }
@@ -975,18 +971,18 @@ pub(crate) fn command(
     let flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = parse_build_target(flags.target)?;
-    let mode = select_build_mode(target, flags.jit, flags.aot, flags.release)?;
+    let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
-        if flags.aot {
+        if flags.aot_experimental {
             err.line(
                 cx,
-                "note: `--aot` compiles the full standalone binary ahead-of-time; use `--jit` for sub-second edit-run iteration",
+                "note: `--aot-experimental` compiles an experimental standalone binary ahead-of-time; use `--jit` (primary slot-based JIT + persisted PGO) for normal builds and iteration",
             )?;
             if flags.release {
                 err.line(
                     cx,
-                    "warning: `--release` is redundant with `--aot` (`--aot` already emits PGO/SOTA-optimized standalone binaries)",
+                    "warning: `--release` is redundant with `--aot-experimental` (`--aot-experimental` already emits PGO/SOTA-optimized standalone binaries)",
                 )?;
             }
         }
@@ -1000,7 +996,7 @@ pub(crate) fn command(
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
     let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
     let profile_tag = match target {
-        BuildTarget::Native if flags.aot => "aot",
+        BuildTarget::Native if flags.aot_experimental => "aot",
         BuildTarget::Native => "jit",
     };
     let init_target_name = select.bin.or(select.package);
@@ -5651,7 +5647,7 @@ fn build_jit_program<'f>(
     // Root JIT boot tables (`ids_table`, `native.key`, `pgo`) under `JIT_BUILD_SHAPE`, pin this
     // cert's `.answer`/`.reach*` roots so GC can never sweep its `UnitGraph` page, and renew
     // `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` / `jit-exec`'s
-    // JIT code/start-list root or `--aot`'s code root.
+    // JIT code/start-list root or `--aot-experimental`'s code root.
     crate::store::roots::keep_program(lent, &jit_today, None, extra_keys.as_slice())
         .map_err(|why| box_err(ExportCliError::KeepRoots { class: "jit program", why }, heap))?;
     crate::engine_check::pin_jit_cert_roots(lent, standing.answer_root, standing.root, frame)?;
@@ -8877,43 +8873,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn select_build_mode_requires_explicit_jit_or_aot_and_refuses_both_or_neither() {
+    fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_conflicts() {
+        assert_eq!(select_build_mode(BuildTarget::Native, false, false, false).expect("default"), BuildMode::JitOnCall);
         assert_eq!(select_build_mode(BuildTarget::Native, true, false, false).expect("--jit"), BuildMode::JitOnCall);
-        assert_eq!(select_build_mode(BuildTarget::Native, false, true, false).expect("--aot"), BuildMode::StandaloneAot);
-        assert_eq!(select_build_mode(BuildTarget::Native, false, true, true).expect("--aot --release"), BuildMode::StandaloneAot);
+        assert_eq!(select_build_mode(BuildTarget::Native, false, true, false).expect("--aot-experimental"), BuildMode::StandaloneAot);
+        assert_eq!(select_build_mode(BuildTarget::Native, false, true, true).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
         assert!(matches!(
             select_build_mode(BuildTarget::Native, true, true, false),
             Err(CliError::Usage(msg)) if msg.contains("not both")
         ));
         assert!(matches!(
-            select_build_mode(BuildTarget::Native, false, false, false),
-            Err(CliError::Usage(msg)) if msg.contains("--jit") && msg.contains("--aot")
-        ));
-        assert!(matches!(
             select_build_mode(BuildTarget::Native, false, false, true),
-            Err(CliError::Usage(msg)) if msg.contains("--release") && msg.contains("--aot")
+            Err(CliError::Usage(msg)) if msg.contains("--release") && msg.contains("--aot-experimental")
         ));
     }
 
     #[test]
-    fn check_export_flags_rejects_opt_all_with_jit_and_accepts_with_aot() {
+    fn check_export_flags_rejects_opt_all_without_aot_experimental_and_accepts_with_it() {
+        let default_opt_all = crate::Flags { opt_all: true, ..crate::Flags::empty() };
+        assert!(matches!(
+            check_export_flags(&default_opt_all),
+            Err(CliError::Usage("--opt-all requires --aot-experimental"))
+        ));
         let jit_opt_all = crate::Flags { jit: true, opt_all: true, ..crate::Flags::empty() };
         assert!(matches!(
             check_export_flags(&jit_opt_all),
-            Err(CliError::Usage("--opt-all requires --aot"))
+            Err(CliError::Usage("--opt-all requires --aot-experimental"))
         ));
-        let aot_opt_all = crate::Flags { aot: true, opt_all: true, ..crate::Flags::empty() };
+        let aot_opt_all = crate::Flags { aot_experimental: true, opt_all: true, ..crate::Flags::empty() };
         assert!(check_export_flags(&aot_opt_all).is_ok());
     }
 
     #[test]
-    fn check_export_flags_rejects_deny_stubs_with_jit_and_accepts_with_aot() {
+    fn check_export_flags_rejects_deny_stubs_without_aot_experimental_and_accepts_with_it() {
+        let default_deny = crate::Flags { deny_stubs: true, ..crate::Flags::empty() };
+        assert!(matches!(
+            check_export_flags(&default_deny),
+            Err(CliError::Usage("--deny-stubs requires --aot-experimental"))
+        ));
         let jit_deny = crate::Flags { jit: true, deny_stubs: true, ..crate::Flags::empty() };
         assert!(matches!(
             check_export_flags(&jit_deny),
-            Err(CliError::Usage("--deny-stubs requires --aot"))
+            Err(CliError::Usage("--deny-stubs requires --aot-experimental"))
         ));
-        let aot_deny = crate::Flags { aot: true, deny_stubs: true, ..crate::Flags::empty() };
+        let aot_deny = crate::Flags { aot_experimental: true, deny_stubs: true, ..crate::Flags::empty() };
         assert!(check_export_flags(&aot_deny).is_ok());
 
         let err = ExportCliError::UnbuiltStubs { count: 3 };

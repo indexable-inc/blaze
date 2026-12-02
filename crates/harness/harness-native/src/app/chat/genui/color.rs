@@ -100,7 +100,7 @@ fn shown(world: WorldRef<'_>, f: Fill, dark: bool) -> [f32; 3] {
 
 /// The swatches `node` offers, and the colour words `said` name (a tone, else a `#rrggbb`), in `dark`.
 fn swatches(world: WorldRef<'_>, node: &Value, dark: bool) -> Vec<Swatch> {
-    let given: Vec<&str> = prop(node, "options").as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let given: Vec<&str> = prop(node, "options").as_list().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let given = if given.is_empty() { TONES.to_vec() } else { given };
     let mut out: Vec<Swatch> = Vec::new();
     // One swatch a colour: `strong` is the ink here, so the kernel's seven tones show six.
@@ -123,6 +123,7 @@ fn swatch(world: WorldRef<'_>, s: &str, dark: bool) -> Option<Swatch> {
 
 /// Draw ColorPicker `node` on `v` (an `hn.GenColorPicker`), and arm each swatch.
 pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
+    let a = b.fx.shared();
     let world = v.entity().world();
     let id = v.id();
     let dark = dark_at(v);
@@ -151,7 +152,7 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         {
             if now - p.last >= PANEL_EVERY {
                 if let Some(h) = &p.change {
-                    live.pending.push((p.cell.clone(), h.clone(), Value::String(p.latest.clone())));
+                    live.pending.push((p.cell.clone(), h.clone(), Value::Text(crate::proto::text(&p.latest, a))));
                 }
                 p.sent = Some(p.latest.clone());
                 p.last = now;
@@ -167,11 +168,11 @@ pub(super) fn element(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let Some(row) = labelled(v, &words(node, "label"), "hn.GenColorRow", None) else { return };
     let ring = MatchedGeometry { id: format!("hn.gen.color.{id}").as_str().into(), jump: 0.0 };
     let action = |value: &str, well: bool| {
-        let mut a = serde_json::json!({"k": "color", "cell": b.cell, "node": id, "change": change, "value": value});
-        if well {
-            a["well"] = Value::Bool(true);
+        let mut act = blaze_data::value!(in a; {"k": "color", "cell": b.cell, "node": id, "change": change, "value": value});
+        if well && let Some(m) = act.as_map_mut() {
+            m.insert(crate::proto::text("well", a), Value::Bool(true));
         }
-        format!("ui:{a}")
+        format!("ui:{}", crate::proto::compact(&act, a))
     };
     let mut keyed: Vec<(String, &str, Option<&Swatch>)> = all.iter().enumerate().map(|(i, s)| (format!("s{i}"), "hn.GenSwatch", Some(s))).collect();
     keyed.push(("well".to_owned(), "hn.GenSwatch", None));
@@ -236,22 +237,26 @@ impl App {
     /// A press on a ColorPicker's swatch or well (control.rs `genui_action`, `ui:` and `{"k":"color", ...}`): a swatch's
     /// colour shows at once and goes to onChange; the well asks for the system colour panel, for this picker.
     pub(super) fn genui_color(&mut self, v: &Value) {
-        let (Some(cell), Some(node), Some(value)) = (v["cell"].as_str(), v["node"].as_u64(), v["value"].as_str().and_then(parse_hex)) else {
-            eprintln!("harness-native: genui: a ColorPicker's press names no cell, element and #rrggbb value: {v}");
+        let (Some(cell), Some(node), Some(value)) = (
+            at(v, "cell").as_str(),
+            at(v, "node").as_u64(),
+            at(v, "value").as_str().and_then(parse_hex),
+        ) else {
+            eprintln!("harness-native: genui: a ColorPicker's press names no cell, element and #rrggbb value: {v:?}");
             return;
         };
-        let change = v["change"].as_str().map(str::to_owned);
-        let at = hex(value);
+        let change = at(v, "change").as_str().map(str::to_owned);
+        let picked = hex(value);
         let mut live = self.genui.borrow_mut();
-        if v["well"] == true {
-            live.colors.panel = Some(Panel { cell: cell.to_owned(), node, change, latest: at.clone(), sent: Some(at), last: f32::NEG_INFINITY });
+        if *at(v, "well") == true {
+            live.colors.panel = Some(Panel { cell: cell.to_owned(), node, change, latest: picked.clone(), sent: Some(picked), last: f32::NEG_INFINITY });
             live.colors.ask = Some(value.map(f64::from));
             return;
         }
-        live.colors.keep(node, &at);
+        live.colors.keep(node, &picked);
         drop(live);
         if let Some(h) = change {
-            self.link.ui_event(cell, &h, Value::String(at));
+            self.link.ui_event(cell, &h, Value::Text(crate::proto::text(&picked, self.shared)));
         }
     }
 
@@ -288,7 +293,7 @@ impl App {
             }
         }
         if let Some((cell, h)) = out {
-            self.link.ui_event(&cell, &h, Value::String(at));
+            self.link.ui_event(&cell, &h, Value::Text(crate::proto::text(&at, self.shared)));
         }
         self.poke();
     }

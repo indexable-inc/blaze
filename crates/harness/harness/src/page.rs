@@ -10,7 +10,7 @@
 use crate::github::run_bounded;
 use crate::proto::{self, H};
 use blaze_own::DefaultIn;
-use parking_lot::Mutex;
+use crate::sync::Mutex;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::{Duration, Instant};

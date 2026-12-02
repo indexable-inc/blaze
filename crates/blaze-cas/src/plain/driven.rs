@@ -8,7 +8,6 @@ use core::{alloc::Allocator, ops::Range, time::Duration};
 use std::{
     alloc::Global,
     collections::BTreeMap,
-    io::Error as IoError,
     path::{Path, PathBuf},
     process,
 };
@@ -1265,22 +1264,16 @@ impl PidCheck for OsPidCheck {
     fn check_pid(&self, pid: u32) -> PidLiveness {
         #[cfg(unix)]
         {
-            let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+            let Ok(pid_i32) = i32::try_from(pid) else {
                 return PidLiveness::Unknown;
             };
             if pid_i32 <= 0 {
                 return PidLiveness::Dead;
             }
-            // SAFETY: signal 0 performs only a kernel existence/permission check on positive
-            // `pid_i32` without delivering a signal or touching user memory.
-            let rc = unsafe { libc::kill(pid_i32, 0) };
-            if rc == 0 {
-                return PidLiveness::Alive;
-            }
-            match IoError::last_os_error().raw_os_error() {
-                Some(libc::EPERM) => PidLiveness::Alive,
-                Some(libc::ESRCH) => PidLiveness::Dead,
-                _ => PidLiveness::Unknown,
+            match blaze_sys::posix::signal::kill(pid_i32, 0) {
+                Ok(()) | Err(blaze_sys::Errno::Perm) => PidLiveness::Alive,
+                Err(blaze_sys::Errno::Srch) => PidLiveness::Dead,
+                Err(_) => PidLiveness::Unknown,
             }
         }
         #[cfg(not(unix))]
@@ -1296,7 +1289,7 @@ impl PidCheck for OsPidCheck {
 /// nice 19 and the idle IO class on Linux, both per thread there. One way: an unprivileged
 /// thread cannot raise itself again.
 pub fn lower_this_thread() -> Result<(), StoreError> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     {
         // A class that cannot be read is an error, not "lower it anyway": that could raise a
         // thread already below utility (background) to utility.
@@ -1305,21 +1298,18 @@ pub fn lower_this_thread() -> Result<(), StoreError> {
             return Ok(());
         }
         // SAFETY: one call about the calling thread, no memory passed.
-        let rc = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+        let rc = unsafe { blaze_sys::posix::thread::pthread_set_qos_class_self_np(blaze_sys::posix::proc::QOS_CLASS_UTILITY, 0) };
         if rc != 0 {
             return Err(StoreError::Os { call: "pthread_set_qos_class_self_np(QOS_CLASS_UTILITY)", what: "the calling thread", errno: rc });
         }
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: one system call about the calling thread (who 0 is the caller), no memory passed.
-        if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } != 0 {
-            return Err(os("setpriority(PRIO_PROCESS, 0, 19)", "the calling thread", &std::io::Error::last_os_error()));
+        if let Err(errno) = blaze_sys::posix::proc::set_nice(19) {
+            return Err(StoreError::Os { call: "setpriority(PRIO_PROCESS, 0, 19)", what: "the calling thread", errno: i32::from(errno.raw()) });
         }
-        // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_IDLE = 3 in bits 13 and up.
-        // SAFETY: as above.
-        if unsafe { libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) } != 0 {
-            return Err(os("ioprio_set(IOPRIO_CLASS_IDLE)", "the calling thread", &std::io::Error::last_os_error()));
+        if let Err(errno) = blaze_sys::linux::task::ioprio_set(blaze_sys::linux::task::IoPriority::IDLE) {
+            return Err(StoreError::Os { call: "ioprio_set(IOPRIO_CLASS_IDLE)", what: "the calling thread", errno: i32::from(errno.raw()) });
         }
     }
     Ok(())
@@ -1330,16 +1320,16 @@ pub fn lower_this_thread() -> Result<(), StoreError> {
 /// `com.apple.backupd`), which follows the directory if it moves. `CACHEDIR.TAG` (written by
 /// the first commit) covers the tools that honour it elsewhere.
 fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
         const NAME: &core::ffi::CStr =c"com.apple.metadata:com_apple_backup_excludeItem";
         const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
         // A path the system gave holds no NUL; one that does is refused as the kernel would.
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os { call: "setxattr", what: "the plain store's directory (a path with a NUL)", errno: libc::EINVAL })?;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os { call: "setxattr", what: "the plain store's directory (a path with a NUL)", errno: i32::from(blaze_sys::Errno::Inval.raw()) })?;
         // SAFETY: both strings are NUL-terminated and live across the call; `VALUE` is
         // `VALUE.len()` bytes; position 0, no options.
-        let rc = unsafe { libc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) };
+        let rc = unsafe { blaze_sys::posix::proc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) };
         if rc != 0 {
             return Err(os("setxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &std::io::Error::last_os_error()));
         }
@@ -1361,25 +1351,26 @@ fn boot() -> Result<Option<u64>, StoreError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(os("read", "the machine's boot id (/proc/sys/kernel/random/boot_id)", &error)),
     };
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     let id: Option<Vec<u8>> = {
         let mut buf = [0u8; 64];
-        let mut len = buf.len();
-        // SAFETY: the name is NUL-terminated, `buf` is `len` bytes to write, no new value is set.
-        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0) };
-        if rc == 0 {
-            let mut out = Vec::with_capacity_in(len, Global);
-            out.extend_from_slice(&buf[..len]);
-            Some(out)
-        } else {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ENOENT) {
-                return Err(os("sysctlbyname(kern.bootsessionuuid)", "the machine's boot id", &error));
+        match blaze_sys::posix::thread::sysctl_bytes(c"kern.bootsessionuuid", &mut buf) {
+            Ok(Some(len)) => {
+                let mut out = Vec::with_capacity_in(len, Global);
+                out.extend_from_slice(&buf[..len]);
+                Some(out)
             }
-            None
+            Ok(None) => None,
+            Err(errno) => {
+                return Err(StoreError::Os {
+                    call: "sysctlbyname(kern.bootsessionuuid)",
+                    what: "the machine's boot id",
+                    errno: i32::from(errno.raw()),
+                });
+            }
         }
     };
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let id: Option<Vec<u8>> = None;
     let Some(id) = id else { return Ok(None) };
     Ok((!id.is_empty()).then(|| format::id_of("blaze plain store boot 1", &[&id])))

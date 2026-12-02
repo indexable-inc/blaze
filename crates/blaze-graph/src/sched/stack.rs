@@ -204,9 +204,7 @@ mod tests {
                     touch_deep(DEEP / (16 << 10));
                     let marker = 0u8;
                     let here = core::ptr::from_ref(core::hint::black_box(&marker)).addr();
-                    // SAFETY: reads a constant of the system.
-                    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-                        .expect("a page size");
+                    let page = blaze_mem::page_size();
                     let to = (here - MARGIN) & !(page - 1);
                     let from = (here - DEEP + MARGIN) & !(page - 1);
                     let pages = (to - from) / page;

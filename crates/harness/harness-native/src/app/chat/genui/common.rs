@@ -99,15 +99,15 @@ fn num(v: &Value) -> Option<f32> {
 }
 
 fn trans(v: &Value) -> Option<Trans> {
-    let kind = KINDS.iter().find(|k| v["kind"].as_str() == Some(**k))?;
-    let n = |k: &str, d: f32| num(&v[k]).unwrap_or(d);
+    let kind = KINDS.iter().find(|k| at(v, "kind").as_str() == Some(**k))?;
+    let n = |k: &str, d: f32| num(at(v, k)).unwrap_or(d);
     Some(Trans {
         kind,
         x: n("x", 0.0),
         y: n("y", 0.0),
         start: n("start", 0.0),
         opacity: n("opacity", 0.0).clamp(0.0, 1.0),
-        axis: if v["axis"].as_str() == Some("x") { PoseAxis::X } else { PoseAxis::Y },
+        axis: if at(v, "axis").as_str() == Some("x") { PoseAxis::X } else { PoseAxis::Y },
         ms: n("ms", 400.0).max(0.0),
         delay: n("delay", 0.0).max(0.0),
     })
@@ -132,50 +132,50 @@ pub(super) fn tone(world: WorldRef<'_>, name: &str) -> Option<Fill> {
 /// Why `node`'s common props cannot be drawn, named for the agent: one of the wrong type, a transition of no kind, a hover
 /// ink that is no tone.
 pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
-    let kind = node["type"].as_str().unwrap_or("");
-    let p = &node["props"];
-    let bad = |name: &str, want: &str| Some(format!("<{kind}> {name} is {}, not {want}", control::describe(&p[name])));
+    let kind = at(node, "type").as_str().unwrap_or("");
+    let p = at(node, "props");
+    let bad = |name: &str, want: &str| Some(format!("<{kind}> {name} is {}, not {want}", control::describe(at(p, name))));
     let own = OWN_SIZE.contains(&kind);
     for k in ["width", "height", "minWidth", "maxWidth", "minHeight", "maxHeight", "padX", "padY", "x", "y", "scale", "rotate", "opacity", "z"] {
         if own && (k == "width" || k == "height") {
             continue;
         }
-        if !matches!(p[k], Value::Null | Value::Number(_)) {
+        if !matches!(at(p, k), Value::Null | Value::Int(_) | Value::Float(_)) {
             return bad(k, "a number");
         }
     }
     for k in ["grow", "flip"] {
-        if !matches!(p[k], Value::Null | Value::Bool(_)) {
+        if !matches!(at(p, k), Value::Null | Value::Bool(_)) {
             return bad(k, "true or false");
         }
     }
-    if !matches!(p["tip"], Value::Null | Value::String(_)) {
+    if !matches!(at(p, "tip"), Value::Null | Value::Text(_)) {
         return bad("tip", "words");
     }
     for (h, _) in HANDLERS {
-        if !matches!(p[h], Value::Null | Value::String(_)) {
+        if !matches!(at(p, h), Value::Null | Value::Text(_)) {
             return bad(h, "a handler");
         }
     }
     for k in ["enter", "exit"] {
-        match &p[k] {
+        match at(p, k) {
             Value::Null => {}
-            Value::Object(_) if trans(&p[k]).is_some() => {}
-            Value::Object(_) => return bad(k, "a transition: its kind is fly, fade, scale or slide"),
+            v @ Value::Map(_) if trans(v).is_some() => {}
+            Value::Map(_) => return bad(k, "a transition: its kind is fly, fade, scale or slide"),
             _ => return bad(k, "a transition {kind, x, y, start, opacity, axis, ms, delay}"),
         }
     }
-    match &p["hover"] {
+    match at(p, "hover") {
         Value::Null => {}
-        Value::Object(h) => {
-            for (k, v) in h {
-                let ok = match k.as_str() {
-                    "x" | "y" | "scale" | "rotate" | "opacity" => matches!(v, Value::Number(_)),
+        Value::Map(h) => {
+            for (k, v) in h.iter() {
+                let ok = match k {
+                    "x" | "y" | "scale" | "rotate" | "opacity" => is_num(v),
                     "fill" | "stroke" | "tone" => v.as_str().is_some_and(|t| tone(world, t).is_some()),
                     _ => return Some(format!("<{kind}> hover has no \u{201C}{}\u{201D}: it takes x, y, scale, rotate, opacity, fill, stroke, tone", k.chars().take(32).collect::<String>())),
                 };
                 if !ok {
-                    return Some(format!("<{kind}> hover {k} is {}, not {}", control::describe(v), if matches!(k.as_str(), "fill" | "stroke" | "tone") { "a tone (ink muted strong error accent success warning, faint, series1 to series8)" } else { "a number" }));
+                    return Some(format!("<{kind}> hover {k} is {}, not {}", control::describe(v), if matches!(k, "fill" | "stroke" | "tone") { "a tone (ink muted strong error accent success warning, faint, series1 to series8)" } else { "a number" }));
                 }
             }
         }
@@ -188,12 +188,12 @@ pub(super) fn check(world: WorldRef<'_>, node: &Value) -> Option<String> {
 pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_>) {
     let e = v.entity();
     let world = e.world();
-    let p = &node["props"];
+    let p = at(node, "props");
     let mut rec = e.try_cloned::<&Common>().unwrap_or_default();
     let before = rec;
 
     // Size: the given axes, over what the element's own code (or its prefab) says. Grow is along its parent's flow.
-    let sized = !OWN_SIZE.contains(&kind) && !(kind == "Spacer" && !p["size"].is_null()) && SIZE_PROPS.iter().any(|k| !p[*k].is_null());
+    let sized = !OWN_SIZE.contains(&kind) && !(kind == "Spacer" && !at(p, "size").is_null()) && SIZE_PROPS.iter().any(|k| !at(p, k).is_null());
     let cur = e.try_cloned::<&Size>();
     if sized {
         let base = match cur {
@@ -202,22 +202,22 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
         };
         let mut want = base;
         let row = e.parent().and_then(|p| p.try_cloned::<&Flex>()).is_some_and(|f| f.axis == FlexAxis::Row);
-        if p["grow"].as_bool() == Some(true) {
+        if at(p, "grow").as_bool() == Some(true) {
             let s = if row { &mut want.w } else { &mut want.h };
             *s = Sizing { kind: SizeKind::Grow, value: 1.0, ..*s };
         }
         for (k, s) in [("width", &mut want.w), ("height", &mut want.h)] {
-            if let Some(n) = num(&p[k]) {
+            if let Some(n) = num(at(p, k)) {
                 *s = Sizing { kind: SizeKind::Fixed, value: n.max(0.0), ..*s };
             }
         }
         for (k, s) in [("minWidth", &mut want.w), ("minHeight", &mut want.h)] {
-            if let Some(n) = num(&p[k]) {
+            if let Some(n) = num(at(p, k)) {
                 s.min = n.max(0.0);
             }
         }
         for (k, s) in [("maxWidth", &mut want.w), ("maxHeight", &mut want.h)] {
-            if let Some(n) = num(&p[k]) {
+            if let Some(n) = num(at(p, k)) {
                 s.max = n.max(0.0);
             }
         }
@@ -233,7 +233,7 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     }
 
     // Padding: padX on the left and right, padY on the top and bottom.
-    let padded = !p["padX"].is_null() || !p["padY"].is_null();
+    let padded = !at(p, "padX").is_null() || !at(p, "padY").is_null();
     let cur = e.try_cloned::<&Padding>();
     if padded {
         let base = match cur {
@@ -241,10 +241,10 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
             c => c.unwrap_or_default(),
         };
         let mut want = base;
-        if let Some(n) = num(&p["padX"]) {
+        if let Some(n) = num(at(p, "padX")) {
             (want.l, want.r) = (n.max(0.0), n.max(0.0));
         }
-        if let Some(n) = num(&p["padY"]) {
+        if let Some(n) = num(at(p, "padY")) {
             (want.t, want.b) = (n.max(0.0), n.max(0.0));
         }
         (rec.padded, rec.pad_base, rec.pad_wrote) = (true, base, want);
@@ -259,7 +259,7 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     }
 
     // What is over what among its siblings.
-    match num(&p["z"]) {
+    match num(at(p, "z")) {
         Some(z) => {
             if e.try_cloned::<&Z>() != Some(Z { z }) {
                 e.set(Z { z });
@@ -277,20 +277,20 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     // laid out by layout.rs); an exit playing sends it to the exit's far end; it springs on the transition's ms, else the
     // pose spring. Seen for the first time, it starts at its enter's far end, held there for the enter's delay.
     let layer = kind == "Layer";
-    let at = |k: &str| if layer { None } else { num(&p[k]) };
+    let at_axis = |k: &str| if layer { None } else { num(at(p, k)) };
     let rest = Posed {
-        x: at("x").unwrap_or(0.0),
-        y: at("y").unwrap_or(0.0),
-        scale: num(&p["scale"]).map_or(1.0, |s| s.clamp(0.0, 8.0)),
-        opacity: num(&p["opacity"]).map_or(1.0, |o| o.clamp(0.0, 1.0)),
+        x: at_axis("x").unwrap_or(0.0),
+        y: at_axis("y").unwrap_or(0.0),
+        scale: num(at(p, "scale")).map_or(1.0, |s| s.clamp(0.0, 8.0)),
+        opacity: num(at(p, "opacity")).map_or(1.0, |o| o.clamp(0.0, 1.0)),
         ..Posed::REST
     };
-    let (enter, exit) = (trans(&p["enter"]), trans(&p["exit"]));
-    let hover = &p["hover"];
-    let flip = p["flip"].as_bool() == Some(true);
+    let (enter, exit) = (trans(at(p, "enter")), trans(at(p, "exit")));
+    let hover = at(p, "hover");
+    let flip = at(p, "flip").as_bool() == Some(true);
     let mut hp = HoverPose::default();
     for (k, bit) in [("x", HoverPose::X), ("y", HoverPose::Y), ("scale", HoverPose::SCALE), ("opacity", HoverPose::OPACITY)] {
-        if let Some(n) = num(&hover[k]) {
+        if let Some(n) = num(at(hover, k)) {
             hp.set |= bit;
             match k {
                 "x" => hp.x = n,
@@ -344,9 +344,9 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
     }
 
     hover_ink(e, hover);
-    handlers(e, p, b.cell);
+    handlers(e, p, b.cell, b.fx.shared());
     // Words shown while the pointer rests on it (a Canvas says its own, canvas.rs).
-    let tip = p["tip"].as_str().filter(|t| !t.is_empty() && kind != "Canvas");
+    let tip = at(p, "tip").as_str().filter(|t| !t.is_empty() && kind != "Canvas");
     match tip {
         Some(t) => {
             let want = Tooltip { text: t.into() };
@@ -373,7 +373,7 @@ pub(super) fn apply(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, '_
 /// outline, toward those tones; it takes the pointer and gets a hover spring of its own.
 pub(super) fn hover_ink(e: EntityView<'_>, hover: &Value) {
     let world = e.world();
-    let ink_of = |k: &str| hover[k].as_str().and_then(|t| tone(world, t));
+    let ink_of = |k: &str| at(hover, k).as_str().and_then(|t| tone(world, t));
     let mut ink = HoverInk::default();
     if let Some(f) = ink_of("fill").or_else(|| ink_of("tone")) {
         (ink.fill, ink.set) = (f, ink.set | HoverInk::FILL);
@@ -400,11 +400,11 @@ pub(super) fn hover_ink(e: EntityView<'_>, hover: &Value) {
 
 /// Element (or Canvas shape) `e`'s pointer, key and focus handlers from props `p`, for the paths in the `impl App` below,
 /// their events going to `cell`. One with any is a hit target.
-pub(super) fn handlers(e: EntityView<'_>, p: &Value, cell: &str) {
-    let mut on = serde_json::Map::new();
+pub(super) fn handlers(e: EntityView<'_>, p: &Value, cell: &str, a: crate::proto::H) {
+    let mut on = crate::proto::Map::new_in(a);
     for (wire, key) in HANDLERS {
-        if let Some(h) = p[wire].as_str() {
-            on.insert(key.to_owned(), Value::String(h.to_owned())); // alloc: the handler ids, one small map per element
+        if let Some(h) = at(p, wire).as_str() {
+            on.insert(crate::proto::text(key, a), Value::Text(crate::proto::text(h, a)));
         }
     }
     if on.is_empty() {
@@ -413,8 +413,8 @@ pub(super) fn handlers(e: EntityView<'_>, p: &Value, cell: &str) {
         }
         return;
     }
-    on.insert("cell".to_owned(), Value::String(cell.to_owned())); // alloc: the cell the events go to
-    let want = GenOn { spec: Value::Object(on).to_string().as_str().into() };
+    on.insert(crate::proto::text("cell", a), Value::Text(crate::proto::text(cell, a)));
+    let want = GenOn { spec: crate::proto::compact(&Value::Map(on), a).as_str().into() };
     if e.try_cloned::<&GenOn>().as_ref() != Some(&want) {
         e.set(want);
     }
@@ -426,13 +426,13 @@ pub(super) fn handlers(e: EntityView<'_>, p: &Value, cell: &str) {
 /// An element's handlers: which of [`HANDLERS`] it has and the cell its events go to.
 struct On {
     cell: String,
-    by: serde_json::Map<String, Value>,
+    by: crate::proto::Map,
 }
 
 impl On {
-    fn of(e: EntityView<'_>) -> Option<Self> {
+    fn of(e: EntityView<'_>, a: crate::proto::H) -> Option<Self> {
         let g = e.try_cloned::<&GenOn>()?;
-        let Ok(Value::Object(mut by)) = serde_json::from_str::<Value>(g.spec.as_str()) else { return None };
+        let mut by = crate::proto::parse_json(g.spec.as_str(), a).ok()?.into_map()?;
         let cell = by.remove("cell")?.as_str()?.to_owned();
         Some(Self { cell, by })
     }
@@ -474,9 +474,9 @@ pub struct Prims {
 }
 
 /// A point over rectangle `r` as den sends it: points from its top left, and shares of its size.
-fn point_value(r: Laid, x: f32, y: f32) -> Value {
+fn point_value(r: Laid, x: f32, y: f32, a: crate::proto::H) -> Value {
     let (px, py) = (x - r.x, y - r.y);
-    serde_json::json!({"x": round(px), "y": round(py), "u": round(if r.w > 0.0 { px / r.w } else { 0.0 }), "v": round(if r.h > 0.0 { py / r.h } else { 0.0 })})
+    blaze_data::value!(in a; {"x": round(px), "y": round(py), "u": round(if r.w > 0.0 { px / r.w } else { 0.0 }), "v": round(if r.h > 0.0 { py / r.h } else { 0.0 })})
 }
 
 /// A point or share on the wire: to a hundredth, so an f32 sends no float noise.
@@ -509,14 +509,15 @@ impl App {
     fn gen_on_under(&self, want: impl Fn(&On) -> bool) -> Option<(u64, On)> {
         let w = self.world.world_ref();
         let h = w.entity_named(APP).target(Hovered::id(), 0)?;
-        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n).filter(|o| want(o)).map(|o| (*n.id(), o)))
+        let a = self.shared;
+        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (*n.id(), o)))
     }
 
     /// Send element `el`'s handler `key` (one of [`HANDLERS`]'s) with `value`, when it has one and is still there.
     fn gen_emit(&self, el: u64, key: &str, value: Value) {
         let w = self.world.world_ref();
         let Some(e) = live(w, el) else { return };
-        if let Some(on) = On::of(e)
+        if let Some(on) = On::of(e, self.shared)
             && let Some(h) = on.by.get(key).and_then(Value::as_str)
         {
             self.link.ui_event(&on.cell, h, value);
@@ -551,7 +552,7 @@ impl App {
         let Some((el, on)) = self.gen_on_under(On::pointer) else { return keys.is_some() };
         let rect = self.gen_rect(el);
         if on.has("down") {
-            self.gen_emit(el, "down", point_value(rect, x, y));
+            self.gen_emit(el, "down", point_value(rect, x, y, self.shared));
         }
         self.gen_prims.borrow_mut().press = Some(Press { el, rect, start: (x, y), last: (x, y), sent: (x, y), moved: false, pending: false });
         self.poke();
@@ -582,10 +583,10 @@ impl App {
         let (x, y) = p.last;
         if p.moved {
             let (rx, ry) = (x - p.rect.x, y - p.rect.y);
-            let end = serde_json::json!({"dx": 0.0, "dy": 0.0, "x": round(rx), "y": round(ry), "tx": round(x - p.start.0), "ty": round(y - p.start.1), "phase": "end"});
+            let end = blaze_data::value!(in self.shared; {"dx": 0.0, "dy": 0.0, "x": round(rx), "y": round(ry), "tx": round(x - p.start.0), "ty": round(y - p.start.1), "phase": "end"});
             self.gen_emit(p.el, "drag", end);
         }
-        self.gen_emit(p.el, "up", point_value(p.rect, x, y));
+        self.gen_emit(p.el, "up", point_value(p.rect, x, y, self.shared));
         self.poke();
         true
     }
@@ -599,7 +600,7 @@ impl App {
         p.sent = p.last;
         let p = *p;
         drop(prims);
-        let v = serde_json::json!({
+        let v = blaze_data::value!(in self.shared; {
             "dx": round(x - sx), "dy": round(y - sy), "x": round(x - p.rect.x), "y": round(y - p.rect.y),
             "tx": round(x - p.start.0), "ty": round(y - p.start.1), "phase": "move",
         });
@@ -609,7 +610,7 @@ impl App {
     /// The wheel over an element with onWheel (at or around the hovered node): it hears `{dx, dy}` and keeps the wheel.
     pub(in crate::app) fn genui_common_wheel(&mut self, dx: f32, dy: f32) -> bool {
         let Some((el, _)) = self.gen_on_under(|o| o.has("wheel")) else { return false };
-        self.gen_emit(el, "wheel", serde_json::json!({"dx": round(dx), "dy": round(dy)}));
+        self.gen_emit(el, "wheel", blaze_data::value!(in self.shared; {"dx": round(dx), "dy": round(dy)}));
         true
     }
 
@@ -620,7 +621,7 @@ impl App {
         if k.mods.cmd || k.composing {
             return false;
         }
-        if live(self.world.world_ref(), el).is_none_or(|e| On::of(e).is_none_or(|o| !o.keys())) {
+        if live(self.world.world_ref(), el).is_none_or(|e| On::of(e, self.shared).is_none_or(|o| !o.keys())) {
             self.gen_prims.borrow_mut().keys = None;
             return false;
         }
@@ -629,14 +630,14 @@ impl App {
         }
         match key_name(k.code) {
             Some(name) => {
-                self.gen_emit(el, "key", serde_json::json!({"key": name}));
+                self.gen_emit(el, "key", blaze_data::value!(in self.shared; {"key": name}));
                 if name == "Escape" {
                     self.gen_focus(None);
                 }
             }
             None => {
                 for c in k.text.chars().filter(|c| !c.is_control()) {
-                    self.gen_emit(el, "key", serde_json::json!({"key": c.to_string()}));
+                    self.gen_emit(el, "key", blaze_data::value!(in self.shared; {"key": c}));
                 }
             }
         }
@@ -670,7 +671,7 @@ impl App {
             && self.gen_prims.borrow().moved_at != Some(at)
         {
             self.gen_prims.borrow_mut().moved_at = Some(at);
-            self.gen_emit(el, "moved", point_value(self.gen_rect(el), at.0, at.1));
+            self.gen_emit(el, "moved", point_value(self.gen_rect(el), at.0, at.1, self.shared));
         }
         self.gen_drag_flush();
     }

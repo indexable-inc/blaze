@@ -1,11 +1,9 @@
 //! What a span costs: ns per span (open, enter, exit, close) at 1 and 8 threads, for blaze_trace
-//! with nothing recording, blaze_trace recording into its rings, and the third-party `tracing`
-//! with no subscriber, with a subscriber that keeps nothing and with a subscriber writing the
-//! same two entries into the same rings.
+//! with nothing recording and blaze_trace recording into its rings, plus the 1-thread ladder
+//! against the raw counter + slot-write floor.
 //!
-//! `cargo run --release -p blaze-trace --example cost`. `tracing` is a dev-dependency of this
-//! crate only for this comparison; it goes once the numbers are in docs/v2/plan/design/end-state.md
-//! (D178).
+//! The historical comparison against the third-party `tracing` crate is recorded in `src/lib.rs`
+//! (D178); `tracing` has been removed from this crate's dev-dependencies.
 //!
 //! The rings are blaze_trace's: per thread, 32-byte slots (stamp, site and depth, tick, span),
 //! overwrite-oldest with an exact lost count, the tick read from the CPU counter in user space
@@ -30,75 +28,10 @@ fn edge(site: u64, began: bool) {
     black_box(record::emit([0x80 | u64::from(began) | site << 32, record::counter(), site]));
 }
 
-/// `tracing` with a subscriber that is interested in everything and keeps nothing.
-struct TheirsNothing;
-
-impl tracing::Subscriber for TheirsNothing {
-    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::always()
-    }
-
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-/// `tracing` into the same ring as [`OursRing`].
-struct TheirsRing;
-
-impl tracing::Subscriber for TheirsRing {
-    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::always()
-    }
-
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(core::ptr::from_ref(span.metadata()).addr() as u64)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, span: &tracing::span::Id) {
-        edge(span.into_u64(), true);
-    }
-
-    fn exit(&self, span: &tracing::span::Id) {
-        edge(span.into_u64(), false);
-    }
-
-    fn try_close(&self, _: tracing::span::Id) -> bool {
-        true
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Case {
     OursOff,
     OursRing,
-    TheirsNone,
-    TheirsNothing,
-    TheirsRing,
 }
 
 impl Case {
@@ -106,9 +39,6 @@ impl Case {
         match self {
             Case::OursOff => "blaze_trace, no sink",
             Case::OursRing => "blaze_trace, ring",
-            Case::TheirsNone => "tracing, no subscriber",
-            Case::TheirsNothing => "tracing, subscriber keeping nothing",
-            Case::TheirsRing => "tracing, ring",
         }
     }
 }
@@ -128,39 +58,14 @@ fn ours_ring_loop() {
     }
 }
 
-fn theirs_loop() {
-    for i in 0..SPANS {
-        let _span = tracing::info_span!("cost").entered();
-        black_box(i);
-    }
-}
-
-fn theirs_ring_loop() {
-    for i in 0..SPANS {
-        let _span = tracing::info_span!("cost_ring").entered();
-        black_box(i);
-    }
-}
-
-fn theirs_nothing_loop() {
-    for i in 0..SPANS {
-        let _span = tracing::info_span!("cost_nothing").entered();
-        black_box(i);
-    }
-}
-
 /// ns per span on this thread.
 fn one(case: Case) -> f64 {
     let start = Instant::now();
     match case {
         Case::OursOff => ours_loop(),
         Case::OursRing => ours_ring_loop(),
-        Case::TheirsNone => theirs_loop(),
-        Case::TheirsNothing => tracing::subscriber::with_default(TheirsNothing, theirs_nothing_loop),
-        Case::TheirsRing => tracing::subscriber::with_default(TheirsRing, theirs_ring_loop),
     }
-    let ns = start.elapsed().as_nanos() as f64 / SPANS as f64;
-    ns
+    start.elapsed().as_nanos() as f64 / SPANS as f64
 }
 
 /// The mean ns per span over `threads` threads running `case` at once.
@@ -367,9 +272,7 @@ fn main() {
     println!("{:<40} {:>10.2}", "empty loop", empty);
     // Nothing records until the rings are installed, once a process: the nothing-records case
     // runs first.
-    for case in [Case::OursOff, Case::TheirsNone, Case::TheirsNothing] {
-        println!("{:<40} {:>10.2} {:>10.2}", case.name(), run(case, 1), run(case, 8));
-    }
+    println!("{:<40} {:>10.2} {:>10.2}", Case::OursOff.name(), run(Case::OursOff, 1), run(Case::OursOff, 8));
     // The example is its own entry: its heap is the test capability (blaze-own's `testing`).
     let heap = blaze_own::testing::heap().shared();
     let rings: &'static Rings =
@@ -382,9 +285,7 @@ fn main() {
     })
     .expect("rings installed once");
     ladder_on(&mut ladder);
-    for case in [Case::OursRing, Case::TheirsRing] {
-        println!("{:<40} {:>10.2} {:>10.2}", case.name(), run(case, 1), run(case, 8));
-    }
+    println!("{:<40} {:>10.2} {:>10.2}", Case::OursRing.name(), run(Case::OursRing, 1), run(Case::OursRing, 8));
     let floor = {
         let start = Instant::now();
         for i in 0..SPANS {

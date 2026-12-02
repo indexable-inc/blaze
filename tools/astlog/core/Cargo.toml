@@ -17,8 +17,5 @@ blaze-hash.workspace = true
 edit-applier.workspace = true
 tree-sitter.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [lints]
 workspace = true

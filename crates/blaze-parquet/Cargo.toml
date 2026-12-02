@@ -24,9 +24,8 @@ blaze-int.workspace = true
 blaze-kit.workspace = true
 # LEB128: thrift's varints, the delta and level headers, by its one home.
 blaze-leb128.workspace = true
-# ZSTD pages, for cold files: the store's zstd (C zstd 1.5.7, vendor/zstd-sys), which the blaze
-# binary links already.
-zstd.workspace = true
+# ZSTD pages, for cold files: pure `#![no_std]` zero-unsafe RFC 8878 zstd.
+blaze-zstd.workspace = true
 
 [dev-dependencies]
 # `testing::TestHeap`: the tests' allocator, a zero-sized handle to the test heap.

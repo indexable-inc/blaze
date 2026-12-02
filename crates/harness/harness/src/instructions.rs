@@ -13,7 +13,7 @@
 //! it: a rule file that size is a skill's worth of text, and cutting it short would tell the agent half its rules.
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use crate::err::{Context, Result, bail};
 
 use crate::paths;
 
@@ -43,11 +43,11 @@ impl Instructions {
     ///
     /// # Errors
     /// A file that can't be read, isn't UTF-8 or is past [`MAX_BYTES`], named.
-    pub fn discover(cwd: &Path) -> anyhow::Result<Self> {
+    pub fn discover(cwd: &Path) -> Result<Self> {
         Self::from(&paths::home(), cwd)
     }
 
-    fn from(home: &Path, cwd: &Path) -> anyhow::Result<Self> {
+    fn from(home: &Path, cwd: &Path) -> Result<Self> {
         let mut files = Vec::new();
         if let Some(text) = read(&home.join(FILE))? {
             files.push(File { shown: format!("~/.harness/{FILE}"), text });
@@ -87,7 +87,7 @@ impl Instructions {
 }
 
 /// `path`'s text, `None` when there is no such file.
-fn read(path: &PathBuf) -> anyhow::Result<Option<String>> {
+fn read(path: &PathBuf) -> Result<Option<String>> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -510,15 +510,15 @@ pub(crate) struct Flags<'a> {
     output: Option<&'a str>,
     /// `--target <triple>`: target backend for `blaze build` (`native`).
     target: Option<&'a str>,
-    /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot`).
+    /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot-experimental`).
     release: bool,
-    /// `--jit`: build a fast JIT-on-call executable (`blaze build`).
+    /// `--jit`: build a fast slot-based JIT + persisted PGO executable (`blaze build`, primary path).
     pub(crate) jit: bool,
-    /// `--aot`: build a standalone AOT native executable (`blaze build`).
-    pub(crate) aot: bool,
-    /// `--opt-all`: optimize all functions with Sota in `blaze build --aot` (default optimizes hot/PGO paths only).
+    /// `--aot-experimental`: opt-in experimental standalone AOT native executable export (`blaze build`).
+    pub(crate) aot_experimental: bool,
+    /// `--opt-all`: optimize all functions with Sota in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
     pub(crate) opt_all: bool,
-    /// `--deny-stubs`: fail `blaze build --aot` right after walk if any unbuilt stub is emitted.
+    /// `--deny-stubs`: fail `blaze build --aot-experimental` right after walk if any unbuilt stub is emitted.
     pub(crate) deny_stubs: bool,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
@@ -565,7 +565,7 @@ impl<'a> Flags<'a> {
             target: None,
             release: false,
             jit: false,
-            aot: false,
+            aot_experimental: false,
             opt_all: false,
             deny_stubs: false,
             allow_unsafe: false,
@@ -730,8 +730,8 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("jit") {
         flags.jit = true;
     }
-    if parsed.flag("aot") {
-        flags.aot = true;
+    if parsed.flag("aot-experimental") {
+        flags.aot_experimental = true;
     }
     if parsed.flag("opt-all") {
         flags.opt_all = true;
@@ -2212,16 +2212,19 @@ mod tests {
         let jit_build = args_of(&["blaze", "build", "--jit", "--allow-unsafe", "--grants", "{\"net\":true}", "--grant", "fs=ro:."]);
         let parsed = flags(&jit_build).expect("build --jit flags");
         assert!(parsed.jit);
-        assert!(!parsed.aot);
+        assert!(!parsed.aot_experimental);
         assert!(parsed.allow_unsafe);
         assert_eq!(parsed.grants_specs, ["{\"net\":true}"]);
         assert_eq!(parsed.raw_grants, ["fs=ro:."]);
         assert_eq!(parsed.grants, [("fs", "ro:.")]);
 
-        let aot_build = args_of(&["blaze", "build", "--aot"]);
-        let parsed = flags(&aot_build).expect("build --aot flags");
-        assert!(parsed.aot);
+        let aot_build = args_of(&["blaze", "build", "--aot-experimental"]);
+        let parsed = flags(&aot_build).expect("build --aot-experimental flags");
+        assert!(parsed.aot_experimental);
         assert!(!parsed.jit);
+
+        let legacy_aot = args_of(&["blaze", "build", "--aot"]);
+        assert!(matches!(flags(&legacy_aot), Err(CliError::UsageText(_))));
 
         let bare_grants = args_of(&["blaze", "run", "--grant", "all", "--grant", "net", "--grant", "time", "--grant", "env-write", "--grant", "fs=ro:.", "--grant", "files=whole"]);
         let parsed = flags(&bare_grants).expect("run bare grants");

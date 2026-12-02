@@ -23,7 +23,7 @@ use harness_native_ui_text_api::{MarkdownText, Text};
 use model::chat::group::{self, Act};
 use wire::{Detail, Grouped, Item, Piece, Transcript};
 use blaze_own::Alloc;
-use serde_json::Value;
+use crate::proto::Value;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,12 +37,18 @@ pub(super) struct InlineCx<'a> {
     forms: &'a harness_native_ui_inline::Forms,
     formulas: &'a core::cell::RefCell<harness_native_render::math::Formulas<'static>>,
     alloc: Alloc<'static>,
+    shared: wire::Al,
 }
 
 impl<'a> InlineCx<'a> {
     /// The allocator what is read is made in.
     pub(super) fn alloc(self) -> Alloc<'static> {
         self.alloc
+    }
+
+    /// The shared allocator protocol and UI values live in.
+    pub(super) fn shared(self) -> wire::Al {
+        self.shared
     }
 
     /// `src` read as inline markdown.
@@ -57,9 +63,9 @@ impl<'a> InlineCx<'a> {
 }
 
 impl App {
-    /// The app's [`InlineCx`]: its vocabulary, its formulas and its allocator.
+    /// The app's [`InlineCx`]: its vocabulary, its formulas and its allocators.
     pub(super) fn inline_cx(&self) -> InlineCx<'_> {
-        InlineCx { forms: &self.forms, formulas: &self.formulas, alloc: self.alloc }
+        InlineCx { forms: &self.forms, formulas: &self.formulas, alloc: self.alloc, shared: self.shared }
     }
 }
 
@@ -121,7 +127,12 @@ pub(super) struct TestInline {
 #[cfg(test)]
 impl TestInline {
     pub(super) fn cx(&self) -> InlineCx<'_> {
-        InlineCx { forms: &self.forms, formulas: &self.formulas, alloc: blaze_own::testing::heap().alloc() }
+        InlineCx {
+            forms: &self.forms,
+            formulas: &self.formulas,
+            alloc: blaze_own::testing::heap().alloc(),
+            shared: blaze_own::testing::heap().shared(),
+        }
     }
 }
 
@@ -766,12 +777,12 @@ enum Row {
     /// One output of an opened line's steps ([`steps::Out`]).
     Out(steps::Out),
     /// A table, record or list (the kernel's shown value, opened from its one-line preview), its first `cap` rows.
-    Grid { v: Arc<Value>, cap: usize },
+    Grid { v: blaze_own::Arc<Value, wire::Al>, cap: usize },
     /// A markdown table in the agent's words.
     Table(Rc<view::table::Table>),
     /// What a cell draws (its Svelte markup's tree, [`genui`]), the cell (`<repl>.<task>`) its events name, and the call
     /// (`block`) whose code its hover-only code button shows (`code`: shown now).
-    Ui { v: Arc<Value>, cell: String, block: String, code: bool },
+    Ui { v: blaze_own::Arc<Value, wire::Al>, cell: String, block: String, code: bool },
     Thinking { block: String, open: bool, text: String, live: bool },
     Note(String),
     Error(String),
@@ -1099,8 +1110,11 @@ fn secs(ms: u64) -> String {
 fn cell_text(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
-        Value::String(s) => s.clone(),
-        v => v.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Text(s) => s.as_str().to_owned(),
+        v => format!("{v:?}"),
     }
 }
 
@@ -1121,14 +1135,6 @@ fn field<'v>(v: &'v wire::Value, k: &str) -> &'v str {
 /// harness-chat's plain sentence for `s` ([`group::plain`]), as a std `String` for the rows still on std.
 fn plain(s: &str, al: wire::Al) -> String {
     group::plain(s, al).as_str().to_owned()
-}
-
-/// A transcript value as serde_json, for the rows still drawn from it (a cell's view in genui, a grid, a step's opened
-/// value). JANK, SAID IN CAPS AS THE RULES ASK: A DRAWN CELL'S VIEW IS COPIED INTO SERDE_JSON EACH TIME ITS ROWS ARE
-/// MADE. IT GOES WHEN GENUI, THE GRID AND steps.rs's VALUE ROWS READ blaze-data's `Value` (the genui move waiting on
-/// W1/W5's value types).
-fn json_of(v: &wire::Value) -> Arc<Value> {
-    Arc::new(crate::proto::to_json(v))
 }
 
 /// Whether a shown value (or a genui tree) has nothing to draw: null, a grid with no rows, blank text or error, an
@@ -1160,7 +1166,7 @@ fn cell_rows(block: &str, d: &Detail, call: Option<&wire::Call>, fold: &HashMap<
     let code = fold.get(&code_key(block)).copied().unwrap_or(false);
     let draws = !empty_value(&d.ui);
     if draws && !failed {
-        out.push(Row::Ui { v: json_of(&d.ui), cell: d.cell.as_str().to_owned(), block: block.to_owned(), code });
+        out.push(Row::Ui { v: d.ui.clone(), cell: d.cell.as_str().to_owned(), block: block.to_owned(), code });
         if code {
             out.push(Row::Code { lang: "ts".into(), text: d.code.as_str().to_owned() });
         }
@@ -1171,7 +1177,7 @@ fn cell_rows(block: &str, d: &Detail, call: Option<&wire::Call>, fold: &HashMap<
         out.push(Row::Steps(steps::call_line(block, c, d, open)));
     }
     if draws {
-        out.push(Row::Ui { v: json_of(&d.ui), cell: d.cell.as_str().to_owned(), block: block.to_owned(), code: false });
+        out.push(Row::Ui { v: d.ui.clone(), cell: d.cell.as_str().to_owned(), block: block.to_owned(), code: false });
     }
     if open {
         steps::outs(block, d, fold, out);
@@ -4078,10 +4084,15 @@ fn fill_row(row: View<'_>, r: &Row, ctx: &RowCtx<'_>, measure: &mut Measure<'_>)
 /// type (numbers, bools, urls, nulls, code-ish strings in the monospace face).
 fn grid_table(v: &Value) -> view::table::Table {
     use view::table::{Align, Cell, Column, Kind};
-    let kind = v["t"].as_str().unwrap_or("");
-    let cols: Vec<(&str, &str)> =
-        v["cols"].as_array().into_iter().flatten().map(|c| (c["name"].as_str().unwrap_or(""), c["type"].as_str().unwrap_or(""))).collect();
-    let rows: &[Value] = v["rows"].as_array().map_or(&[], Vec::as_slice);
+    let kind = field(v, "t");
+    let cols: Vec<(&str, &str)> = v
+        .get("cols")
+        .and_then(Value::as_list)
+        .into_iter()
+        .flatten()
+        .map(|c| (field(c, "name"), field(c, "type")))
+        .collect();
+    let rows: &[Value] = v.get("rows").and_then(Value::as_list).unwrap_or(&[]);
     let index = kind != "record";
     let mut columns = Vec::new();
     if index {
@@ -4096,8 +4107,9 @@ fn grid_table(v: &Value) -> view::table::Table {
             if index {
                 out.push(Cell::new(Kind::Dim, r.to_string()));
             }
+            let null = Value::Null;
             for (c, (_, ty)) in cols.iter().enumerate() {
-                let x = &row[c];
+                let x = row.at(c).unwrap_or(&null);
                 out.push(if kind == "record" && c == 0 { Cell::new(Kind::Dim, cell_text(x)) } else { value_cell(x, ty) });
             }
             out
@@ -4124,14 +4136,15 @@ fn value_cell(x: &Value, ty: &str) -> view::table::Cell {
     match x {
         Value::Null => Cell::new(Kind::Dim, "null"),
         Value::Bool(b) => Cell::new(Kind::Bool, b.to_string()),
-        Value::Number(n) => Cell::new(Kind::Number, n.to_string()),
-        Value::String(s) if url(s) => Cell::new(Kind::Url, s.as_str()),
+        Value::Int(n) => Cell::new(Kind::Number, n.to_string()),
+        Value::Float(f) => Cell::new(Kind::Number, format!("{f:?}")),
+        Value::Text(s) if url(s.as_str()) => Cell::new(Kind::Url, s.as_str()),
         // A reference written as the chat's inline component (a row's source): drawn as its chip, as in a reply.
-        Value::String(s) if ["<Path ", "<Symbol ", "<Link ", "<PR ", "<Issue "].iter().any(|t| s.contains(t)) => Cell::new(Kind::Markdown, s.as_str()),
-        Value::String(s) if ty == "number" => Cell::new(Kind::Number, s.as_str()),
-        Value::String(s) if ty == "nested" || ty == "date" || codeish(s) => Cell::new(Kind::Code, s.as_str()),
-        Value::String(s) => Cell::new(Kind::Text, s.as_str()),
-        x => Cell::new(Kind::Code, x.to_string()),
+        Value::Text(s) if ["<Path ", "<Symbol ", "<Link ", "<PR ", "<Issue "].iter().any(|t| s.contains(t)) => Cell::new(Kind::Markdown, s.as_str()),
+        Value::Text(s) if ty == "number" => Cell::new(Kind::Number, s.as_str()),
+        Value::Text(s) if ty == "nested" || ty == "date" || codeish(s.as_str()) => Cell::new(Kind::Code, s.as_str()),
+        Value::Text(s) => Cell::new(Kind::Text, s.as_str()),
+        x => Cell::new(Kind::Code, format!("{x:?}")),
     }
 }
 
@@ -4166,9 +4179,9 @@ fn foot(f: View<'_>, s: &str) {
 /// A shown table, record or list (mcp/src/shown.ts) in a `ui.Table` ([`grid_table`]): its first `cap` rows, a press on a
 /// row of a table or list opening it below as a record. A foot says how many rows there are when not all show.
 fn fill_grid(row: View<'_>, v: &Value, cap: usize, ctx: &RowCtx<'_>, measure: &mut Measure<'_>) {
-    let kind = v["t"].as_str().unwrap_or("");
+    let kind = field(v, "t");
     let data = grid_table(v);
-    let total = v["total"].as_u64().map_or(data.rows.len(), |t| t as usize);
+    let total = v.get("total").and_then(Value::as_u64).map_or(data.rows.len(), |t| t as usize);
     let shown = data.rows.len().min(cap);
     if let Some(grid) = row.part("card").and_then(|c| c.part("grid")) {
         let action = ctx.row_action().filter(|_| kind != "record");
@@ -4362,8 +4375,8 @@ mod tests {
         let a = wire::test_al();
         let mut t = Transcript::new_in(a);
         for l in lines {
-            let e = wire::Event::from_json(&crate::proto::from_json(l, a), a);
-            t.apply(&e.unwrap_or_else(|| panic!("no event: {l}")));
+            let e = wire::Event::from_json(l, a);
+            t.apply(&e.unwrap_or_else(|| panic!("no event: {l:?}")));
         }
         t
     }
@@ -4386,8 +4399,8 @@ mod tests {
     /// A page a step opened is the browser pane's to show: its shown value draws nothing in the transcript.
     #[test]
     fn a_page_draws_nothing_in_the_transcript() {
-        let page = serde_json::json!({"t": "browser", "view": "4", "url": "https://x", "title": "", "pane": true});
-        let page = crate::proto::from_json(&page, wire::test_al());
+        let a = wire::test_al();
+        let page = blaze_data::value!(in a; {"t": "browser", "view": "4", "url": "https://x", "title": "", "pane": true});
         assert!(empty_value(&page));
         assert_eq!(steps::pane_view(&page), Some(4), "the browser pane's to show");
     }
@@ -4420,29 +4433,30 @@ mod tests {
     /// is its view, no line over it.
     #[test]
     fn runs_fold_to_one_line_and_open_only_when_asked() {
+        let a = wire::test_al();
         let cell = |id: &str, exec: Value, value: Value, ui: Value| {
             vec![
-                serde_json::json!({"ev": "tool_call", "block": id, "name": "ts", "input": {"code": "x"}}),
-                serde_json::json!({"ev": "tool_result", "block": id, "text": "", "error": false}),
-                serde_json::json!({"ev": "tool_detail", "block": id, "status": "done", "ms": 3, "code": "x",
+                blaze_data::value!(in a; {"ev": "tool_call", "block": id, "name": "ts", "input": {"code": "x"}}),
+                blaze_data::value!(in a; {"ev": "tool_result", "block": id, "text": "", "error": false}),
+                blaze_data::value!(in a; {"ev": "tool_detail", "block": id, "status": "done", "ms": 3, "code": "x",
                     "effects": [exec], "value": value, "ui": ui}),
             ]
         };
         let exec = |code: u8, out: &str| {
-            serde_json::json!({"kind": "exec", "done": "Ran x", "status": if code == 0 { "ok" } else { "error" },
+            blaze_data::value!(in a; {"kind": "exec", "done": "Ran x", "status": if code == 0 { "ok" } else { "error" },
                 "detail": format!("exit {code}"), "value": {"t": "text", "v": out}})
         };
-        let table = serde_json::json!({"t": "table", "total": 1, "rows": [["abc", "t"]],
+        let table = blaze_data::value!(in a; {"t": "table", "total": 1, "rows": [["abc", "t"]],
             "cols": [{"name": "hash", "type": "string"}, {"name": "author", "type": "string"}]});
-        let view = serde_json::json!({"type": "Text", "props": {}, "children": ["hi"]});
-        let mut lines = vec![serde_json::json!({"ev": "user", "text": "go"})];
+        let view = blaze_data::value!(in a; {"type": "Text", "props": {}, "children": ["hi"]});
+        let mut lines = vec![blaze_data::value!(in a; {"ev": "user", "text": "go"})];
         lines.extend(cell("a", exec(1, "boom"), Value::Null, Value::Null));
         lines.extend(cell("b", exec(0, "abc|t"), table, Value::Null));
         lines.extend(cell("c", exec(0, "ok"), Value::Null, Value::Null));
-        lines.extend(cell("d", serde_json::json!({"kind": "exec", "done": "Ran y", "status": "ok", "detail": "exit 0",
+        lines.extend(cell("d", blaze_data::value!(in a; {"kind": "exec", "done": "Ran y", "status": "ok", "detail": "exit 0",
             "value": {"t": "text", "v": ""}}), Value::Null, view));
-        lines.push(serde_json::json!({"ev": "block", "block": "m", "kind": "text", "text": "Done."}));
-        lines.push(serde_json::json!({"ev": "turn_end", "ok": true, "stop": "end_turn"}));
+        lines.push(blaze_data::value!(in a; {"ev": "block", "block": "m", "kind": "text", "text": "Done."}));
+        lines.push(blaze_data::value!(in a; {"ev": "turn_end", "ok": true, "stop": "end_turn"}));
         let t = transcript_of(&lines);
         let (fold, cut) = (HashMap::new(), HashMap::new());
         let (rows, nested) = rows_nested(&t, Shows { fold: &fold, cut: &cut, all: true, fx: memo().cx() });
@@ -4488,17 +4502,18 @@ mod tests {
     /// by what it runs), never the tool, with how long that step has run.
     #[test]
     fn the_turn_chip_names_the_step_and_its_time() {
+        let a = wire::test_al();
         assert_eq!([ran_for(12_000), ran_for(80_000), ran_for(360_000), ran_for(3_900_000)], ["12 s", "1 min 20 s", "6 min", "1 h 5 min"]);
         let lines = [
-            serde_json::json!({"ev": "session", "agent": "claude", "model": "m"}),
-            serde_json::json!({"ev": "user", "text": "check it", "ts": 1_000}),
-            serde_json::json!({"ev": "busy", "busy": true, "ts": 1_000}),
-            serde_json::json!({"ev": "tool_call", "block": "c", "name": "mcp__harness__ts", "input": {"code": "await follow('blaze check')"}, "ts": 2_000}),
-            serde_json::json!({"ev": "tool_detail", "block": "c", "cell": "repl.t1", "status": "running", "code": "",
+            blaze_data::value!(in a; {"ev": "session", "agent": "claude", "model": "m"}),
+            blaze_data::value!(in a; {"ev": "user", "text": "check it", "ts": 1_000}),
+            blaze_data::value!(in a; {"ev": "busy", "busy": true, "ts": 1_000}),
+            blaze_data::value!(in a; {"ev": "tool_call", "block": "c", "name": "mcp__harness__ts", "input": {"code": "await follow('blaze check')"}, "ts": 2_000}),
+            blaze_data::value!(in a; {"ev": "tool_detail", "block": "c", "cell": "repl.t1", "status": "running", "code": "",
                 "effects": [{"kind": "read", "doing": "Reading a.rs", "done": "Read a.rs", "status": "ok"},
                             {"kind": "exec", "doing": "Running blaze check", "target": "cd /x && blaze check", "status": "running", "started_ms": 4_000}]}),
-            serde_json::json!({"ev": "user", "text": "and then land it", "ts": 5_000}),
-            serde_json::json!({"ev": "busy", "busy": true, "ts": 5_000}),
+            blaze_data::value!(in a; {"ev": "user", "text": "and then land it", "ts": 5_000}),
+            blaze_data::value!(in a; {"ev": "busy", "busy": true, "ts": 5_000}),
         ];
         let t = transcript_of(&lines);
         let home = "/home/t";
@@ -4696,21 +4711,22 @@ mod tests {
     /// place; a url cell covered whole is its url, cut it is what shows; a card with no words of its own is taken whole.
     #[test]
     fn a_drawn_table_copies_as_tabbed_cells() {
-        let ui = serde_json::json!({"type": "Column", "props": {}, "children": [
+        let a = wire::test_al();
+        let ui = blaze_data::value!(in a; {"type": "Column", "props": {}, "children": [
             {"type": "Text", "props": {"text": "Cafes"}, "children": []},
             {"type": "Table", "props": {"columns": ["place", "away", "site"], "rows": [
                 {"place": "Onda", "away": "", "site": "https://www.onda.example/menu"},
                 {"place": "Tide", "away": "4 min", "site": null}]}, "children": []},
             {"type": "Button", "props": {"label": "More"}, "children": []}]});
         let held = memo();
-                let fx = held.cx();
+        let fx = held.cx();
         let words = genui::texts(&ui, fx);
         let paths: Vec<&str> = words.iter().map(|t| &*t.path).collect();
         assert_eq!(paths[..3], ["body/g0/g0", "body/g0/g1/card/grid/scroll/inner/head/c0/text", "body/g0/g1/card/grid/scroll/inner/head/c1/text"]);
         assert_eq!(&*words[4].path, "body/g0/g1/card/grid/scroll/inner/body/r0/c0/text");
         assert_eq!((&*words[4].alt, &*words[5].alt), ("body/g0/g1/card/grid/stack/s0/title", "body/g0/g1/card/grid/stack/s0/fields/f1/value"));
         assert_eq!(words.last().map(|t| (&*t.path, t.src.as_str())), Some(("", "More")), "a control's label is copied, not placed");
-        let rows = vec![("i0".to_owned(), Row::Ui { v: Arc::new(ui), cell: String::new(), block: String::new(), code: false })];
+        let rows = vec![("i0".to_owned(), Row::Ui { v: blaze_own::Arc::new_in(ui, a), cell: String::new(), block: String::new(), code: false })];
         let at = |part, at| Spot { row: 0, part, at };
         // From the header's second cell to the middle of the last row's first.
         assert_eq!(transcript_text(&rows, at(2, 0), at(7, 2), fx), "away\tsite\nOnda\t\thttps://www.onda.example/menu\nTi");
@@ -4721,8 +4737,8 @@ mod tests {
             transcript_text(&rows, at(0, 0), at(10, 4), fx),
             "Cafes\nplace\taway\tsite\nOnda\t\thttps://www.onda.example/menu\nTide\t4 min\tnull\nMore"
         );
-        let button = serde_json::json!({"type": "Button", "props": {"label": "Go"}, "children": []});
-        let only = Row::Ui { v: Arc::new(button), cell: String::new(), block: String::new(), code: false };
+        let button = blaze_data::value!(in a; {"type": "Button", "props": {"label": "Go"}, "children": []});
+        let only = Row::Ui { v: blaze_own::Arc::new_in(button, a), cell: String::new(), block: String::new(), code: false };
         assert!(atomic(&only, fx), "no words of its own to place a selection in");
         assert_eq!(only.markdown(fx).as_deref(), Some("Go"));
     }

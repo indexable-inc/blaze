@@ -4,7 +4,7 @@
 //!
 //! - [`ensure_daemon`] connects, or starts `harness daemon` the way the CLI's `ensure_daemon` does (setsid, output appended
 //!   to `~/.harness/daemon.log`) and waits for the socket.
-//! - A list thread asks `list` (with every past chat) and `runs` and sends the world [`Msg::List`] and [`Msg::Runs`]: again each time the
+//! - A list thread asks `list` (with every past chat) and `runs` and sends the world [`Msg::Rows`] (`Answer::List` and `Answer::Runs`): again each time the
 //!   daemon's change feed (`watch`) says something changed, or every [`POLL`] against an older daemon without one.
 //! - Each attached object has a thread reading its stream (`attach`: `attached`, then the snapshot and live terminal
 //!   bytes, or a chat's T_EVENT frames, and the exit) into [`Msg::Data`] and [`Msg::Exit`]; its write half takes the
@@ -13,12 +13,11 @@ use blaze_own::DefaultIn;
 use harness_native_model::{Answer, LinkState, Mailbox, Msg};
 use harness_proto::frame::{self, T_CBOR, T_DATA, T_EVENT};
 use harness_proto::peek::REFS_MAX;
-use serde_json::Value;
 
 use crate::frame_io;
 use crate::proto::{
-    self, Bytes, Down, GhChecks, GhItem, GhRef, H, List, ModelChoice, PageMeta, Reply, Request, RunReq, Up, describe,
-    opt_text, owned, text, texts,
+    self, Bytes, Down, GhChecks, GhItem, GhRef, H, List, ModelChoice, PageMeta, Reply, Request, RunReq, Up, Value,
+    describe, opt_text, owned, text, texts,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -193,9 +192,9 @@ fn ui_sender(a: H) -> Sender<UiEvent> {
         .name("harness-ui-events".into())
         .spawn(move || {
             for UiEvent { cell, handler, value } in rx {
-                let shown: String = value.to_string().chars().take(80).collect();
+                let shown: String = describe(&value, a).chars().take(80).collect();
                 let said = format!("harness-native: ui event {cell} {handler} {shown}");
-                let r = Request::UiEvent { cell: text(&cell, a), handler: text(&handler, a), value: proto::from_json(&value, a) };
+                let r = Request::UiEvent { cell: text(&cell, a), handler: text(&handler, a), value };
                 match request(r, a) {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => eprintln!("{said}: the daemon refused it: {e}"),
@@ -1022,7 +1021,7 @@ impl Link {
         self.run_watch.lock().unwrap().remove(&(run, stage));
     }
 
-    /// A page of [`PAGE`] runs older than `r{before}` (the Archive's history): it comes as `Msg::RunsPage`.
+    /// A page of [`PAGE`] runs older than `r{before}` (the Archive's history): it comes as `Msg::Rows` (`Answer::RunsPage`).
     pub fn runs_page(&self, before: u64) {
         let (a, tx, wake) = (self.alloc, self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
@@ -1046,7 +1045,7 @@ impl Link {
     }
 
     /// Runs from all of history whose command or id holds `q` (the palette's search; the daemon filters, newest first,
-    /// up to [`PAGE`]): they come as `Msg::RunsFound`.
+    /// up to [`PAGE`]): they come as `Msg::Rows` (`Answer::RunsFound`).
     pub fn runs_search(&self, q: &str) {
         let (a, tx, wake, q) = (self.alloc, self.tx.clone(), self.wake.clone(), q.to_owned());
         std::thread::spawn(move || match runs(PAGE, None, Some(&q), a) {

@@ -84,7 +84,7 @@ fn stop_now(status: i32, why: &str) -> ! {
     say(&[b"blaze: ", why.as_bytes(), b"\n"]);
     // SAFETY: flushes every C stdio stream; it takes no memory of ours.
     unsafe {
-        libc::fflush(core::ptr::null_mut());
+        blaze_sys::posix::io::fflush(core::ptr::null_mut());
     }
     exit_now(status)
 }
@@ -306,8 +306,7 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
     argv.push(core::ptr::null());
     // SAFETY: `blaze_c` and every element of `argv` are valid NUL-terminated C strings alive across
     // the call, and `argv` is NULL-terminated. The process environment is inherited unchanged.
-    unsafe { libc::execv(blaze_c.as_ptr(), argv.as_ptr()) };
-    let failed = std::io::Error::last_os_error();
+    let failed = unsafe { execv_inherit_env(blaze_c.as_ptr(), argv.as_ptr()) };
     stop(
         CANNOT_RUN,
         &format!(
@@ -316,6 +315,29 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
             blaze.display()
         ),
     )
+}
+
+/// Replaces this process image with `path` and `argv`, inheriting the current process environment.
+/// Returns the OS error if `exec` fails.
+///
+/// # Safety
+///
+/// `path` and every element of `argv` are valid NUL-terminated C strings alive across the call,
+/// and `argv` is NULL-terminated.
+unsafe fn execv_inherit_env(path: *const c_char, argv: *const *const c_char) -> std::io::Error {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the caller's contract for `path` and `argv`.
+        unsafe { blaze_sys::posix::proc::execv(path, argv) };
+        std::io::Error::last_os_error()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the caller's contract for `path` and `argv`; `environ` is the process's
+        // NULL-terminated environment array maintained by the runtime.
+        let errno = unsafe { blaze_sys::posix::proc::execve_raw(path, argv, environ) };
+        std::io::Error::from_raw_os_error(i32::from(errno.raw()))
+    }
 }
 
 /// Starts the program again in place: the file at the path this process was started from,
@@ -340,8 +362,7 @@ fn restart(why: &str) -> String {
     argv.push(core::ptr::null());
     // SAFETY: `path` and every element of `argv` are C strings that live across the call,
     // and `argv` ends in a null. The environment is the process's own.
-    unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
-    let failed = std::io::Error::last_os_error();
+    let failed = unsafe { execv_inherit_env(path.as_ptr(), argv.as_ptr()) };
     stop(101, &format!("the program must start again, and starting {} failed: {failed}", exe.display()))
 }
 
@@ -766,7 +787,7 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
                     // stopped.
                     // SAFETY: flushes every C stdio stream; it takes no memory of ours.
                     unsafe {
-                        libc::fflush(core::ptr::null_mut());
+                        blaze_sys::posix::io::fflush(core::ptr::null_mut());
                     }
                     exit_now(101);
                 }
@@ -1160,6 +1181,12 @@ fn main() {
     // The main thread stays a mutator to the end: `exit` runs the program's `atexit`
     // functions, which are its code.
     core::mem::forget(me);
-    // SAFETY: ends the process as a C program's return from `main` does.
-    unsafe { libc::exit(status) }
+    #[cfg(target_os = "macos")]
+    {
+        blaze_sys::posix::signal::exit(status)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::exit(status)
+    }
 }

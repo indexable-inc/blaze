@@ -14,6 +14,8 @@ mod client;
 #[cfg(target_os = "macos")]
 mod db;
 #[cfg(target_os = "macos")]
+mod err;
+#[cfg(target_os = "macos")]
 mod json;
 #[cfg(target_os = "macos")]
 mod messages;
@@ -44,10 +46,14 @@ mod instructions;
 #[cfg(target_os = "macos")]
 mod skills;
 #[cfg(target_os = "macos")]
+mod sync;
+#[cfg(target_os = "macos")]
 mod ui_feed;
 
 #[cfg(target_os = "macos")]
-use anyhow::{Result, bail};
+use err::{Error, Result, bail, err};
+#[cfg(target_os = "macos")]
+use json::J;
 #[cfg(target_os = "macos")]
 use proto::{H, Reply, Request, RunReq};
 
@@ -135,7 +141,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("set-model") => {
-            let id: u64 = arg(1).parse().map_err(|e| anyhow::anyhow!("harness set-model: {:?} is not a session id: {e}", arg(1)))?;
+            let id: u64 = arg(1).parse().map_err(|e| err!("harness set-model: {:?} is not a session id: {e}", arg(1)))?;
             let (mut model, mut effort): (Option<&str>, Option<&str>) = (None, None);
             let mut rest = args[2..].iter();
             while let Some(flag) = rest.next() {
@@ -144,14 +150,14 @@ async fn main() -> Result<()> {
                     "--effort" => &mut effort,
                     other => bail!("harness set-model: unknown argument {other:?} (expected --model <m> or --effort <e>)"),
                 };
-                *slot = Some(rest.next().ok_or_else(|| anyhow::anyhow!("harness set-model: {flag} needs a value"))?.as_str());
+                *slot = Some(rest.next().ok_or_else(|| err!("harness set-model: {flag} needs a value"))?.as_str());
             }
             let (model, effort) = (proto::opt_text(model, a), proto::opt_text(effort, a));
             client::Ctl::connect(a).await?.req(Request::SetModel { id, model, effort }).await?;
             Ok(())
         }
         Some("rename") => {
-            let id: u64 = arg(1).parse().map_err(|e| anyhow::anyhow!("harness rename: {:?} is not a session id: {e}", arg(1)))?;
+            let id: u64 = arg(1).parse().map_err(|e| err!("harness rename: {:?} is not a session id: {e}", arg(1)))?;
             let title = proto::text(&args[2..].join(" "), a);
             client::Ctl::connect(a).await?.req(Request::Rename { id, title }).await?;
             Ok(())
@@ -184,12 +190,12 @@ async fn main() -> Result<()> {
                 .await?
                 .record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before: None, q: None }))
                 .await?;
-            for r in v["runs"].as_array().into_iter().flatten().rev() {
-                let exit = r["exit_code"].as_i64().map(|c| c.to_string()).or_else(|| r["signal"].as_str().map(String::from)).unwrap_or("-".into());
-                let session = r["session"].as_u64().map(|s| s.to_string()).unwrap_or("-".into());
-                let n = r["stages"].as_array().map_or(0, Vec::len);
-                let cmd: String = r["cmd"].as_str().unwrap_or("").replace('\n', " ").chars().take(90).collect();
-                println!("{:>6}  s{:<4} {:<8} {:>4}  {}st  {}", r["id"].as_str().unwrap_or(""), session, r["status"].as_str().unwrap_or(""), exit, n, cmd);
+            for r in J::of(&v).k("runs").items().rev() {
+                let exit = r.k("exit_code").i64().map(|c| c.to_string()).or_else(|| r.k("signal").str().map(String::from)).unwrap_or("-".into());
+                let session = r.k("session").u64().map(|s| s.to_string()).unwrap_or("-".into());
+                let n = r.k("stages").list().len();
+                let cmd: String = r.k("cmd").str().unwrap_or("").replace('\n', " ").chars().take(90).collect();
+                println!("{:>6}  s{:<4} {:<8} {:>4}  {}st  {}", r.k("id").str().unwrap_or(""), session, r.k("status").str().unwrap_or(""), exit, n, cmd);
             }
             Ok(())
         }
@@ -209,9 +215,10 @@ async fn main() -> Result<()> {
                         wait_ms: 0,
                     }))
                     .await?;
-                print!("{}", v["data"].as_str().unwrap_or(""));
-                offset = v["next_offset"].as_u64().unwrap_or(offset);
-                if v["eof"].as_bool() != Some(false) {
+                let jv = J::of(&v);
+                print!("{}", jv.k("data").str().unwrap_or(""));
+                offset = jv.k("next_offset").u64().unwrap_or(offset);
+                if jv.k("eof").bool() != Some(false) {
                     break;
                 }
             }
@@ -270,7 +277,7 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
             repl: None,
         }))
         .await?;
-    let id = v["id"].as_str().unwrap_or_default().to_string();
+    let id = J::of(&v).k("id").str().unwrap_or_default().to_string();
     let pump = |stream: &'static str| {
         let id = id.clone();
         async move {
@@ -287,7 +294,8 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
                         wait_ms: 1000,
                     }))
                     .await?;
-                let data = v["data"].as_str().unwrap_or("");
+                let jv = J::of(&v);
+                let data = jv.k("data").str().unwrap_or("");
                 if !data.is_empty() {
                     if stream == "out" {
                         let mut o = std::io::stdout().lock();
@@ -298,16 +306,17 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
                         e.write_all(data.as_bytes())?;
                     }
                 }
-                offset = v["next_offset"].as_u64().unwrap_or(offset);
-                if v["done"].as_bool() == Some(true) && v["eof"].as_bool() == Some(true) {
-                    return Ok::<_, anyhow::Error>(());
+                offset = jv.k("next_offset").u64().unwrap_or(offset);
+                if jv.k("done").bool() == Some(true) && jv.k("eof").bool() == Some(true) {
+                    return Ok::<_, Error>(());
                 }
             }
         }
     };
     tokio::try_join!(pump("out"), pump("err"))?;
     let m = client::Ctl::connect(a).await?.record(Request::Runs(RunReq::RunStatus { id: proto::text(&id, a) })).await?;
-    let code = match (m["exit_code"].as_i64(), m["signal"].as_str()) {
+    let jm = J::of(&m);
+    let code = match (jm.k("exit_code").i64(), jm.k("signal").str()) {
         (Some(c), _) => c as i32,
         (None, Some(_)) => 128 + 15,
         _ => 1,
@@ -331,17 +340,17 @@ fn print_log(what: &str, a: H) -> Result<()> {
         std::path::PathBuf::from(what)
     } else {
         let n = what.strip_prefix('s').unwrap_or(what);
-        n.parse::<u64>().map_err(|_| anyhow::anyhow!("{what:?} is not a session number (s7 or 7) or a path"))?;
+        n.parse::<u64>().map_err(|_| err!("{what:?} is not a session number (s7 or 7) or a path"))?;
         db::object_dir(&format!("s{n}")).join("chat")
     };
-    let bytes = std::fs::read(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let log = harness_proto::log::read(&bytes, a).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let bytes = std::fs::read(&path).map_err(|e| err!("{}: {e}", path.display()))?;
+    let log = harness_proto::log::read(&bytes, a).map_err(|e| err!("{}: {e}", path.display()))?;
     let mut out = std::io::stdout().lock();
     for r in log.records.iter() {
         match &r.event {
             Ok(ev) => {
                 let line = blaze_json::to_string_of_in(ev, blaze_json::WriteOptions::COMPACT, a)
-                    .map_err(|e| anyhow::anyhow!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n))?;
+                    .map_err(|e| err!("{}: record {} cannot be written as JSON: {e}", path.display(), r.n))?;
                 writeln!(out, "{line}")?;
             }
             Err(e) => eprintln!("{}: record {} ({} bytes) is not an event: {e}", path.display(), r.n, r.frame.len()),

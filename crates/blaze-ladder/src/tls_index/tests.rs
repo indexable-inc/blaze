@@ -123,8 +123,8 @@ fn create_key_writes_the_key_and_the_root() {
     }
     println!("create_key: key {key}, root {root:#x}");
     // SAFETY: the key was made above; no thread holds a value under it.
-    #[cfg(target_os = "macos")]
-    { blaze_sys::posix::thread::key_delete(key as blaze_sys::posix::thread::pthread_key_t).unwrap(); }
-    #[cfg(not(target_os = "macos"))]
-    { unsafe { libc::pthread_key_delete(key as libc::pthread_key_t) }; }
+    assert_eq!(
+        unsafe { blaze_sys::posix::thread::pthread_key_delete(key as blaze_sys::posix::thread::pthread_key_t) },
+        0,
+    );
 }

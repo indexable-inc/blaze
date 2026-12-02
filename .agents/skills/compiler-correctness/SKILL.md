@@ -1,6 +1,6 @@
 ---
 name: compiler-correctness
-description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, proc macros and pure-Rust build scripts compiled natively to in-process ARM64 JIT/SOTA code, sandboxed build scripts and proc macros. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
+description: "What blaze must compile and how: never rustc, every program the pinned nightly builds behaves the same (except rustc soundness holes), usefulness over parity with rustc and cargo, semantics in the front end's crates (asking for items through `Items` and `Source`), keys that cover every input and are computed from text before the work, checks done once with a proof type later code takes, positions item-relative in every key and record, deterministic output, safe proc macros and `build.rs` (zero `unsafe` in their crate closure, verified by Blaze) compiled natively (`blaze-lir` -> native, zero Wasmtime/wasm64) against Blaze's own instrumented `std` (`blaze-comptime-sys`) for hermetic capability sandboxing and exact file/env read-tracing at native speed with zero syscall-interposition overhead, and any `build.rs` or proc macro containing `unsafe` or spawning native C tools requiring an explicit allowlist entry (refused loudly by default) plus OS confinement / micro-VM. A cache of a function's results keyed by code identity, and what the store holds, are the `memory-and-data` skill. Load before changing the front end, codegen, the linker, caching or store keys, diagnostics, proc-macro or build-script execution, or the sandbox."
 ---
 
 # Compiler correctness
@@ -66,11 +66,17 @@ See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
 
 ## sandbox-everything (rule 9)
 
-Pure-Rust proc macros and pure-Rust build scripts compile directly with blaze's own native backend
-and run in-process (`dlopen` + pinned `std` / `bstd` capability hooks + `blaze::process_static`,
-zero Wasm/Wasmtime/LFI/child processes). Only build scripts that spawn external host commands
-(`cc`/`clang`/`cmake`) or link native C run inside the hermetic/micro-VM sandbox (fail if no sandbox
-can be made). Sandboxed tests are an opt-in experiment. There is no way out for external tools or
+Safe-Rust Capability Sandbox + Explicit `unsafe` Allowlist (zero `wasm64`, zero Wasmtime). (1) Tier
+0: `#[comptime]` reflection for blaze/bstd code needs no proc macros. (2) Tier 1 (safe `build.rs` &
+proc macros, zero `unsafe` in their crate closure as verified by Blaze): safe Rust cannot make raw
+syscalls or bypass `std`, so compiling them natively to host machine code (`blaze-lir` -> native)
+against Blaze's own instrumented `std` (`blaze-comptime-sys`) gives BOTH hermetic capability
+sandboxing AND exact file/env read-tracing at native speed — with zero `wasm64`, zero Wasmtime, and
+zero syscall-interposition overhead. (3) Tier 2 (any `build.rs` or proc macro containing `unsafe` in
+its crate closure, or spawning native C tools like `cc`/`clang`/`cmake`): requires an explicit
+allowlist entry (refused loudly by default if not allowlisted) AND runs under hermetic OS
+confinement / micro-VM with deterministic prefix maps and read tracing (fail if no sandbox can be
+made). Sandboxed tests are an opt-in experiment. There is no way out for external tools or
 libraries: a library or tool from outside the package is a pinned native input
 (`[workspace.metadata.blaze.native.<name>]`, docs/v2/plan/design/native-inputs.md) mounted read-only
 at `/native/<name>`, and a spawn is answered from the pinned tool's facts or refused by name.
@@ -79,13 +85,18 @@ See [docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../.
 
 ## proc-macros-on-wasm (rule 10)
 
-A proc macro or a pure-Rust build script runs natively in-process (`ExecTier::InProcessNative`):
-blaze compiles the crate directly to native ARM64 machine code with its own front end, `blaze-lir`,
-and SOTA/JIT back end (never rustc, never WebAssembly or Wasmtime), and runs it behind the
-`blaze-native-macro` / `blaze-comptime` read-tracing bridge. A build script that spawns native tools
-or links C runs inside the hypervisor micro-VM sandbox, and until then fails with a typed error
-naming the crate. Native code comes solely from blaze's own back end. The constant evaluator stays
-for const eval and as the reference a macro's output is tested against.
+Blaze uses zero `wasm64` and zero Wasmtime for proc macros or build scripts (rule id kept stable).
+The three-tier native architecture is: (1) Tier 0: `#[comptime]` reflection for blaze/bstd code,
+which needs no proc macros; (2) Tier 1: safe proc macros and `build.rs` (zero `unsafe` in their
+crate closure, verified by Blaze) compile natively to host machine code with blaze's own front end
+and `blaze-lir` -> native back end against Blaze's own instrumented `std` (`blaze-comptime-sys`),
+giving hermetic capability sandboxing and exact file/env read-tracing at native speed with zero
+Wasmtime and zero syscall-interposition overhead; (3) Tier 2: any `build.rs` or proc macro
+containing `unsafe` in its crate closure or spawning native C tools (`clang`/`cc`/`cmake`) requires
+an explicit allowlist entry (refused loudly by default if not allowlisted) AND runs under hermetic
+OS confinement / micro-VM with deterministic prefix maps and read tracing (failing with a typed
+error naming the crate if unavailable). Native code comes solely from blaze's own back end. The
+constant evaluator stays for const eval and as the reference a macro's output is tested against.
 
 See [docs/v2/plan/design/proc-macros.md](../../../docs/v2/plan/design/proc-macros.md).
 

@@ -215,28 +215,28 @@ const CHECK_CMD: CommandSpec<'static> = CommandSpec {
 const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
         long: "jit",
-        help: "Build a fast JIT-on-call executable (recommended)",
+        help: "Build a fast slot-based JIT + persisted PGO executable (default; primary path)",
         ..
     },
     FlagSpec {
-        long: "aot",
-        help: "Build a standalone AOT native executable (no blaze runtime needed)",
+        long: "aot-experimental",
+        help: "Experimental: opt-in standalone AOT native executable export (no blaze runtime needed; default is slot-based JIT + persisted PGO)",
         ..
     },
     FlagSpec {
         long: "opt-all",
-        help: "Optimize all functions with Sota in `--aot` (default optimizes hot/PGO paths only)",
+        help: "Optimize all functions with Sota in `--aot-experimental` (default optimizes hot/PGO paths only)",
         ..
     },
     FlagSpec {
         long: "deny-stubs",
-        help: "Fail `blaze build --aot` right after walk if any unbuilt stub is emitted",
+        help: "Fail `blaze build --aot-experimental` right after walk if any unbuilt stub is emitted",
         ..
     },
     FlagSpec {
         long: "release",
         short: Some('r'),
-        help: "Deprecated: pass `--jit` (default/fastest) or `--aot` (standalone AOT)",
+        help: "Deprecated: default `blaze build` / `--jit` uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
         ..
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the built program", .. },
@@ -350,7 +350,7 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
 
 const BUILD_CMD: CommandSpec<'static> = CommandSpec {
     name: "build",
-    about: "Build an executable (`--jit` for fast JIT-on-call, or `--aot` for standalone AOT)",
+    about: "Build an executable (default/`--jit`: slot-based JIT + persisted PGO; `--aot-experimental`: experimental standalone AOT export)",
     usage_args: "[dir] [options]",
     flags: BUILD_FLAGS,
     opts: BUILD_OPTS,
@@ -475,7 +475,7 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
 
 const RUN_CMD: CommandSpec<'static> = CommandSpec {
     name: "run",
-    about: "Compile what is reached and run a binary",
+    about: "Compile what is reached and run a binary (slot-based JIT + persisted PGO)",
     usage_args: "[dir] [options] [-- <program args>...]",
     flags: RUN_FLAGS,
     opts: RUN_OPTS,
@@ -602,7 +602,7 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
 
 const TEST_CMD: CommandSpec<'static> = CommandSpec {
     name: "test",
-    about: "Run workspace tests incrementally",
+    about: "Run workspace tests incrementally (slot-based JIT + persisted PGO)",
     usage_args: "[dir] [options] [-- <test args>...]",
     flags: TEST_FLAGS,
     opts: TEST_OPTS,
@@ -1232,7 +1232,7 @@ const JIT_EXEC_OPTS: &[OptSpec<'static>] = &[
 
 const JIT_EXEC_CMD: CommandSpec<'static> = CommandSpec {
     name: "jit-exec",
-    about: "Execute a JIT-on-call binary built by `blaze build`",
+    about: "Execute a slot-based JIT + persisted PGO binary built by `blaze build`",
     usage_args: "--exe <path> --arg0 <name> --manifest <hex> [-- <args>...]",
     flags: JIT_EXEC_FLAGS,
     opts: JIT_EXEC_OPTS,
@@ -1384,7 +1384,7 @@ const EXAMPLES: &[&str] = &[
 const RENAMED: &[RenamedSpec<'static>] = &[RenamedSpec {
     old: "export",
     new_cmd: "build",
-    message: "use `blaze build` to build a standalone native executable",
+    message: "use `blaze build` (`--jit` for primary slot-based JIT + persisted PGO, or `--aot-experimental` for experimental standalone AOT export)",
 }];
 
 /// The ONE single source of truth for the `blaze` CLI (Rule 30: `bstd::cli::CommandSpec`).
@@ -1543,7 +1543,7 @@ mod tests {
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
 
     #[test]
-    fn build_requires_jit_or_aot_flags_and_removes_standalone() {
+    fn build_requires_jit_or_aot_experimental_flags_and_removes_legacy_flags() {
         let alloc = blaze_own::testing::heap().alloc();
 
         let Ok(ParseOutcome::Matched(jit)) = parse_in(
@@ -1564,21 +1564,25 @@ mod tests {
             panic!("expected Matched for build --jit");
         };
         assert!(jit.flag("jit"));
-        assert!(!jit.flag("aot"));
+        assert!(!jit.flag("aot-experimental"));
         assert!(jit.flag("allow-unsafe"));
         assert_eq!(jit.opt("grants"), Some("{\"net\":true}"));
         assert_eq!(jit.opt("grant"), Some("fs=ro:."));
         assert_eq!(jit.opt("output"), Some("./app"));
 
         let Ok(ParseOutcome::Matched(aot)) =
-            parse_in(&BLAZE_APP, &["build", "--aot", "--deny-stubs", "-r", "-o", "./app"], alloc)
+            parse_in(&BLAZE_APP, &["build", "--aot-experimental", "--deny-stubs", "-r", "-o", "./app"], alloc)
         else {
-            panic!("expected Matched for build --aot --deny-stubs -r");
+            panic!("expected Matched for build --aot-experimental --deny-stubs -r");
         };
-        assert!(aot.flag("aot"));
+        assert!(aot.flag("aot-experimental"));
         assert!(aot.flag("deny-stubs"));
         assert!(aot.flag("release"));
 
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["build", "--aot", "-o", "./app"], alloc),
+            Err(CliError::UnknownFlag { flag: "aot", .. })
+        ));
         assert!(matches!(
             parse_in(&BLAZE_APP, &["build", "--standalone", "-o", "./app"], alloc),
             Err(CliError::UnknownFlag { flag: "standalone", .. })
@@ -1588,7 +1592,7 @@ mod tests {
         let help = format_help_with_path_in(build.spec, &["blaze", "build"], false, alloc)
             .expect("render build help");
         assert!(help.as_str().contains("--jit"));
-        assert!(help.as_str().contains("--aot"));
+        assert!(help.as_str().contains("--aot-experimental"));
         assert!(help.as_str().contains("--deny-stubs"));
         assert!(help.as_str().contains("--allow-unsafe"));
         assert!(help.as_str().contains("--grants <SPEC>"));

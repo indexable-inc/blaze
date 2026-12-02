@@ -62,14 +62,14 @@ fn nice(lo: f64, hi: f64) -> (f64, f64, f64) {
 }
 
 fn nums(v: &Value) -> Option<Vec<f64>> {
-    v.as_array()?.iter().map(|x| x.as_f64().filter(|f| f.is_finite())).collect()
+    v.as_list()?.iter().map(|x| x.as_f64().filter(|f| f.is_finite())).collect()
 }
 
 fn pairs(v: &Value) -> Option<Vec<[f64; 2]>> {
-    v.as_array()?
+    v.as_list()?
         .iter()
         .map(|p| {
-            let a = p.as_array()?;
+            let a = p.as_list()?;
             match a[..] {
                 [ref x, ref y] => Some([x.as_f64()?, y.as_f64()?]),
                 _ => None,
@@ -101,8 +101,8 @@ fn read(world: WorldRef<'_>, node: &Value) -> Result<(String, Vec<String>, Strin
     };
     let unit = words(node, "unit");
     let labels: Vec<String> = prop(node, "labels")
-        .as_array()
-        .map(|a| a.iter().map(|l| l.as_str().map_or_else(|| l.to_string(), str::to_owned)).collect())
+        .as_list()
+        .map(|a| a.iter().map(super::super::cell_text).collect())
         .unwrap_or_default();
     let tone = words(node, "tone");
     if kind == "pie" || kind == "donut" || kind == "segments" {
@@ -115,18 +115,18 @@ fn read(world: WorldRef<'_>, node: &Value) -> Result<(String, Vec<String>, Strin
     // Its series: `series`, or `data` as one.
     let mut series = Vec::new(); // alloc: this frame's series, laid onto the chart and dropped
     let given = prop(node, "series");
-    if let Some(list) = given.as_array() {
+    if let Some(list) = given.as_list() {
         if list.len() > MAX_SERIES {
             return Err(format!("<Chart> has {} series: it draws at most {MAX_SERIES} (fold the rest into one)", list.len()));
         }
         for (i, s) in list.iter().enumerate() {
-            let name = s["name"].as_str().map_or_else(|| format!("series {}", i + 1), str::to_owned);
-            let t = s["tone"].as_str().map_or_else(|| format!("series{}", i + 1), str::to_owned);
+            let name = at(s, "name").as_str().map_or_else(|| format!("series {}", i + 1), str::to_owned);
+            let t = at(s, "tone").as_str().map_or_else(|| format!("series{}", i + 1), str::to_owned);
             let ink = ink(world, &t, 1.0)?.ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D} has no ink"))?;
             let (v, xy) = if kind == "scatter" {
-                (Vec::new(), pairs(&s["data"]).ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not [x, y] pairs"))?)
+                (Vec::new(), pairs(at(s, "data")).ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not [x, y] pairs"))?)
             } else {
-                (nums(&s["data"]).ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not a list of numbers"))?, Vec::new())
+                (nums(at(s, "data")).ok_or_else(|| format!("<Chart> series \u{201C}{name}\u{201D}: data is not a list of numbers"))?, Vec::new())
             };
             series.push(Series { name, ink, v, xy });
         }
@@ -532,11 +532,11 @@ fn segments(v: View<'_>, slices: Vec<(String, f64)>, unit: &str, b: &mut Budget<
 /// a legend beside with each slice's value and share, a donut's total (or `center`) in its middle.
 /// A pie's slices, largest first, one called `other...` last, past the palette's slots the smallest folded into it.
 fn slices_of(node: &Value, kind: &str, labels: &[String]) -> Result<Vec<(String, f64)>, String> {
-    let data = prop(node, "data").as_array().ok_or_else(|| format!("<Chart kind=\"{kind}\"> data is not a list: data={{[{{label: 'a', value: 3}}]}}"))?;
+    let data = prop(node, "data").as_list().ok_or_else(|| format!("<Chart kind=\"{kind}\"> data is not a list: data={{[{{label: 'a', value: 3}}]}}"))?;
     let mut slices: Vec<(String, f64)> = Vec::new(); // alloc: this frame's slices of one pie
     for (i, d) in data.iter().enumerate() {
         let (label, value) = match d {
-            Value::Object(o) => (
+            Value::Map(o) => (
                 o.get("label").and_then(Value::as_str).map_or_else(|| labels.get(i).cloned().unwrap_or_default(), str::to_owned),
                 o.get("value").and_then(Value::as_f64),
             ),
@@ -630,7 +630,7 @@ fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: 
             let big = match prop(node, "center") {
                 Value::Null if unit == "%" => with_unit(total, unit),
                 Value::Null => short(total),
-                c => c.as_str().map_or_else(|| c.to_string(), str::to_owned),
+                c => super::super::cell_text(c),
             };
             let caption = words(node, "caption");
             let caption = if caption.is_empty() && unit != "%" { unit.to_string() } else { caption };

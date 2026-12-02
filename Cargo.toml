@@ -262,8 +262,6 @@ rustc-hash.opt-level = 3
 foldhash.opt-level = 3
 blaze-hash.opt-level = 3
 blaze-text-size.opt-level = 3
-serde.opt-level = 3
-dissimilar.opt-level = 3
 miniz_oxide.opt-level = 3
 # fence::model's three_threads_two_slots explores ~2^24 states, too many for an unoptimized build
 # (the model is blaze-inproc-rt's now; blaze-inproc's own tests run the same fences).
@@ -282,7 +280,6 @@ regex-automata.opt-level = 3
 regex-syntax.opt-level = 3
 aho-corasick.opt-level = 3
 memchr.opt-level = 3
-serde_json.opt-level = 3
 indexmap.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
 # test of the new front end resolves core, alloc, std and bstd first. Unoptimized that was about two minutes a
@@ -437,8 +434,6 @@ debug = false
 incremental = false
 
 [patch.'crates-io']
-# The unwind instructions hir-ty-codegen makes `.eh_frame` rows from (vendor/cranelift-codegen/SOURCE.md).
-cranelift-codegen = { path = "vendor/cranelift-codegen" }
 # The one zstd API: C zstd 1.5.7 on native targets; on wasm, where the seed has no C,
 # libzstd-rs-sys, zstd's dev branch after 1.5.7 in Rust, whose bytes match C's as the fixtures
 # pin (vendor/zstd-sys/SOURCE.md).
@@ -462,9 +457,7 @@ cef-dll-sys = { path = "crates/harness/vendor/cef-dll-sys" }
 astlog = { path = "tools/astlog/cli" }
 gpu = { path = "crates/gpu" }
 gpu-macros = { path = "crates/gpu-macros" }
-parking_lot = "0.12.5"
 scripts = { path = "scripts" }
-tracing = { version = "0.1.44", default-features = false, features = ["std", "release_max_level_debug"] }
 blaze-glob = { path = "crates/blaze-glob" }
 # local crates
 blaze-base-tools = { path = "crates/blaze-base-tools" }
@@ -775,7 +768,6 @@ rustc_abi = { path = "crates/rustc_abi", version = "0.0.0", default-features = f
 rustc_apfloat = "0.2.3"
 
 # non-local crates
-anyhow = "1.0.104"
 # Official BLAKE3: the reference blaze-blake3 (`blaze_ids::b3`) is tested and benched against,
 # and what the crates not yet moved to blaze-blake3 call. `neon`: aarch64 picks NEON at compile
 # time; x86_64 detects AVX-512 at run time without a feature. `wasm32_simd`: its SIMD128 code
@@ -784,7 +776,6 @@ blake3 = { version = "1.8", default-features = false, features = ["std", "neon",
 # The stackful fibers blaze-graph's scheduler parks a waiting job on.
 corosensei = "0.3.4"
 crossbeam-deque = "0.8.8"
-base64 = "0.23"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # QUIC under blaze-http's h3 core: quinn-proto's sans-IO endpoint, on rustls with ring, the crypto rustls already uses here; no `log`, no
@@ -797,19 +788,13 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 # `zdict_builder` trains the store's dictionary per kind; `zstdmt` lets long cold values use workers.
 zstd = { version = "0.14.3", default-features = false, features = ["zdict_builder", "zstdmt"] }
 # `safe-decode`: a rotted pack decodes to an error, never to an out-of-bounds read.
-# rustc renders its diagnostics with exactly this version; another lays some snippets out differently.
-annotate-snippets = "=0.12.16"
 # hir-ty's MIR provider table, which hir-ty-mir registers into.
 inventory = "0.3.25"
 libc = "0.2.191"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 syntax-tree = { path = "crates/syntax-tree", version = "0.0.0" }
-serde = { version = "1.0.229" }
-serde_json = "1.0.154"
 
 # Dependencies of one member, moved to the root (dedup, 2026-10-30).
-diff = "=0.1.13"
-dissimilar = "1.0.11"
 # bstd::image's inflate (crates/blaze-std): the no-alloc core only (`inflate::core` into a buffer
 # the caller sized), the one flate2's rust backend already brings into the lock.
 miniz_oxide = { version = "0.9.1", default-features = false }
@@ -834,7 +819,6 @@ flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", r
 harfrust = "=0.14.0"
 icu_properties = "=2.3.0"
 icu_segmenter = "=2.3.0"
-ipld-core = "0.4"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 # Default features off: their defaults pull in frameworks the player and the encoder never use.
@@ -857,10 +841,8 @@ ratex-layout = "=0.1.14"
 ratex-parser = "=0.1.14"
 ratex-types = "=0.1.14"
 read-fonts = "=0.45.0"
-regex-lite = "0.1"
 # The harness daemon's index and the chat library (harness, harness-chat-library).
 rusqlite = { version = "0.41.1", features = ["bundled"] }
-serde_ipld_dagcbor = "0.7"
 tiktoken-rs = "0.12.1"
 # The harness daemon (`full`), harness-proto's framing (`io-util`, optional) and harness-native-ecs's tests.
 tokio = "1.54.1"
@@ -872,15 +854,12 @@ tree-sitter-typescript = "0.23"
 unicode-bidi = "=0.3.18"
 # blaze-hash's hasher (`crates/blaze-hash`), not a crate's own pick.
 foldhash = "0.2.0"
-pathdiff = "0.2.3"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rustc_hashes = { version = "0.179.0", package = "ra-ap-rustc_hashes" }
 rustc_index = { version = "0.179.0", package = "ra-ap-rustc_index", default-features = false }
-stacker = "0.1.25"
 syn = "2.0.117"
 tar = { version = "0.4.46", default-features = false }
-tempfile = "3.27.0"
 
 # astlog, ix's Datalog over tree-sitter trees (tools/astlog/UPSTREAM), and what only it uses. The
 # grammars are the languages blaze lints: Rust, TOML and Python.

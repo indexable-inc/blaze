@@ -40,16 +40,9 @@ blaze-own = { workspace = true, features = ["testing"] }
 # Frame-held words in the bit-set tests.
 blaze-mem.workspace = true
 blaze-sim.workspace = true
-# The reference the BLAKE3 tests and the bench hold blaze's to.
-blake3.workspace = true
 
 [target.'cfg(blaze_check)'.dependencies]
 blaze-check.workspace = true
-
-# blaze-blake3 against official BLAKE3 on blaze's shapes; prints both, run by hand.
-[[bench]]
-name = "blake3"
-harness = false
 
 [lints]
 workspace = true

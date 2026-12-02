@@ -89,9 +89,10 @@ fn hello_world_runs_from_first_calls() {
     // SAFETY: between fork and exec only `dup2`, which is async-signal-safe; the new descriptor
     // 3 is the child's end of the pair, open across the exec (dup2 clears close-on-exec).
     unsafe {
-        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(move || {
+            blaze_sys::posix::io::dup2(blaze_sys::Fd::new(theirs_fd), blaze_sys::Fd::new(3))
+                .map(|_| ())
+                .map_err(|errno| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
         });
     }
     let child = command.spawn().expect("the launcher starts");
@@ -237,10 +238,12 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
         .env("BLAZE_ALLOC_SAMPLE_BYTES", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: between fork and exec only `dup2`, which is async-signal-safe.
     unsafe {
-        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(move || {
+            blaze_sys::posix::io::dup2(blaze_sys::Fd::new(theirs_fd), blaze_sys::Fd::new(3))
+                .map(|_| ())
+                .map_err(|errno| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
         });
     }
     let child = command.spawn().expect("spawn blaze-launcher");
@@ -492,9 +495,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         .stderr(Stdio::piped());
     // SAFETY: between fork and exec only `dup2`, which is async-signal-safe.
     unsafe {
-        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
+        command.pre_exec(move || {
+            blaze_sys::posix::io::dup2(blaze_sys::Fd::new(theirs_fd), blaze_sys::Fd::new(3))
+                .map(|_| ())
+                .map_err(|errno| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
         });
     }
     let child = command.spawn().expect("spawn blaze-launcher");

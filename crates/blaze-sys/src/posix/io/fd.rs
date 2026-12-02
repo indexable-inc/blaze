@@ -835,6 +835,25 @@ pub fn readlink<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Errn
     }
 }
 
+// ---- C stdio flush (for launchers before `_exit`) ----
+
+/// `fflush(stream)` (stdio.h), from the table of calls found at first use on macOS: flushes
+/// `stream` (or every open C stdio output stream when `stream` is null).
+/// replaces libc::fflush
+#[cfg(target_os = "macos")]
+pub use crate::macos::cold::fflush;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `int fflush(FILE *stream)` (stdio.h): flushes `stream` (or every open C stdio output
+    /// stream when `stream` is null). Declaration only (never called from blaze-sys itself, so
+    /// `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::fflush
+    #[blaze::noalloc(trusted = "POSIX fflush C stdio flush")]
+    #[blaze::nopanic(trusted = "POSIX fflush C stdio flush")]
+    pub fn fflush(stream: *mut core::ffi::c_void) -> core::ffi::c_int;
+}
+
 // ---- Linux only ----
 
 /// replaces libc::FICLONE (the request; the call is `ficlone(to, from)`). Linux:

@@ -70,17 +70,17 @@ const MAX_LOOP_HEADERS: usize = 256;
 /// Hash domain for deterministic export PGO profile digests (`blaze_export::Profile::digest`).
 const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 
-/// Tiering policy for standalone `--aot` / `--release` export codegen and ThinLTO.
+/// Tiering policy for standalone `--aot-experimental` / `--release` export codegen and ThinLTO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AotTierPolicy {
-    /// Default `--aot`: `EmitProfile::Fast` for cold ~95%, full ThinLTO + Zero-ABI +
+    /// Default `--aot-experimental`: `EmitProfile::Fast` for cold ~95%, full ThinLTO + Zero-ABI +
     /// `EmitProfile::Sota` only for PGO-hot symbols (or static hot loops when no PGO exists).
     PgoGated {
         /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
         /// to promote to Sota (default: `100`, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
         min_pgo_weight: u64,
         /// When `pgo_bytes.is_none()`, promote functions containing loops (`loop_heat.max_depth > 0`)
-        /// or `#[inline(always)]` to Sota so zero-PGO `--aot` still optimizes hot loops.
+        /// or `#[inline(always)]` to Sota so zero-PGO `--aot-experimental` still optimizes hot loops.
         promote_static_loops_without_pgo: bool,
     },
     /// `--opt-all`: run Sota on every non-cold, non-noreturn function.

@@ -19,9 +19,9 @@
 //!   `/proc/thread-self/comm`.
 
 #[cfg(target_os = "macos")]
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::c_char;
+use core::ffi::{c_int, c_uint, c_void};
 
-#[cfg(target_os = "macos")]
 use crate::Errno;
 #[cfg(target_os = "macos")]
 use crate::posix::signal::sigset_t;
@@ -41,9 +41,42 @@ pub type pthread_t = *mut c_void;
 #[cfg(target_os = "macos")]
 pub type pthread_key_t = core::ffi::c_ulong;
 
+/// A key of thread-specific data: `unsigned int` on Linux (bits/pthreadtypes.h).
+///
+/// replaces libc::pthread_key_t
+#[cfg(target_os = "linux")]
+pub type pthread_key_t = c_uint;
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(size_of::<pthread_key_t>() == 4);
+    assert!(align_of::<pthread_key_t>() == 4);
+};
+
 /// A key's destructor: run with the thread's non-null value as the thread ends.
-#[cfg(target_os = "macos")]
 pub type pthread_key_destructor = Option<unsafe extern "C" fn(*mut c_void)>;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `pthread_key_create` (pthread.h, glibc): a new key written to `key`, its value null in
+    /// every thread; the error's number returned (`EAGAIN` when the process has no key left).
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_key_create
+    #[blaze::noalloc(trusted = "POSIX pthread_key_create C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_key_create C call")]
+    pub fn pthread_key_create(key: *mut pthread_key_t, destructor: pthread_key_destructor) -> c_int;
+
+    /// `pthread_key_delete` (pthread.h, glibc): `key` given back; no destructor runs.
+    /// Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib` references
+    /// no C-library symbol on Linux).
+    ///
+    /// replaces libc::pthread_key_delete
+    #[blaze::noalloc(trusted = "POSIX pthread_key_delete C call")]
+    #[blaze::nopanic(trusted = "POSIX pthread_key_delete C call")]
+    pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
+}
 
 /// A thread's entry: `void *(*)(void *)`.
 #[cfg(target_os = "macos")]
@@ -408,6 +441,148 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     let (top, size) = unsafe { (pthread_get_stackaddr_np(me), pthread_get_stacksize_np(me)) };
     let high = top.addr();
     Ok(StackRange { low: high.saturating_sub(size), high })
+}
+
+#[cfg(target_os = "linux")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == needle {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0usize;
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(digit)?;
+        i = i.saturating_add(1);
+    }
+    Some(value)
+}
+
+#[cfg(target_os = "linux")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn parse_maps_line(line: &[u8]) -> Option<StackRange> {
+    let dash = find_byte(line, b'-')?;
+    let after_dash = line.get(dash.saturating_add(1)..)?;
+    let space = find_byte(after_dash, b' ')?;
+    let low = parse_hex_usize(line.get(..dash)?)?;
+    let high = parse_hex_usize(after_dash.get(..space)?)?;
+    (low < high).then_some(StackRange { low, high })
+}
+
+/// The calling thread's stack on Linux: `[low, high)` of the mapping in `/proc/self/maps` that
+/// holds the current stack pointer, read via raw `openat`/`read` syscalls with no allocation and
+/// no C-library symbol. Because glibc places a `PROT_NONE` guard page directly below every thread
+/// stack's `rw-p` VMA, `[low, high)` excludes the guard page just as `pthread_getattr_np` +
+/// `pthread_attr_getstack` do, and for the main thread returns the actually mapped `[stack]` VMA.
+///
+/// replaces libc::pthread_getattr_np with libc::pthread_attr_getstack (Linux), the typed form
+#[cfg(target_os = "linux")]
+#[inline(never)]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn this_thread_stack() -> Result<StackRange, Errno> {
+    use crate::linux::{CWD, OpenFlags, openat, read};
+
+    let local = 0u8;
+    let sp = core::hint::black_box(&raw const local).addr();
+    let file = openat(
+        CWD,
+        crate::Path::new(c"/proc/self/maps"),
+        OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC),
+        0,
+    )?;
+
+    const BUF_LEN: usize = 4096;
+    const MAX_READS: usize = 65_536;
+    let mut buf = [0u8; BUF_LEN];
+    let mut filled = 0usize;
+    let mut skipping_long_line = false;
+
+    for _ in 0..MAX_READS {
+        let Some(dst) = buf.get_mut(filled..) else {
+            return Err(Errno::Range);
+        };
+        let got = match read(file.fd(), dst) {
+            Ok(n) => n,
+            Err(Errno::Intr) => continue,
+            Err(err) => return Err(err),
+        };
+        if got == 0 {
+            if !skipping_long_line
+                && let Some(line) = buf.get(..filled)
+                && let Some(range) = parse_maps_line(line)
+                && range.low <= sp
+                && sp < range.high
+            {
+                return Ok(range);
+            }
+            return Err(Errno::NoEnt);
+        }
+        filled = filled.saturating_add(got);
+
+        let mut start = 0usize;
+        while let Some(rest) = buf.get(start..filled) {
+            let Some(nl_offset) = find_byte(rest, b'\n') else {
+                break;
+            };
+            if skipping_long_line {
+                skipping_long_line = false;
+            } else if let Some(line) = rest.get(..nl_offset)
+                && let Some(range) = parse_maps_line(line)
+                && range.low <= sp
+                && sp < range.high
+            {
+                return Ok(range);
+            }
+            start = start.saturating_add(nl_offset).saturating_add(1);
+        }
+
+        let remaining = filled.saturating_sub(start);
+        if remaining == BUF_LEN {
+            if !skipping_long_line
+                && let Some(range) = parse_maps_line(&buf)
+                && range.low <= sp
+                && sp < range.high
+            {
+                return Ok(range);
+            }
+            skipping_long_line = true;
+            filled = 0;
+        } else if start > 0 {
+            let mut i = 0usize;
+            while i < remaining {
+                let byte = buf.get(start.saturating_add(i)).copied().unwrap_or(0);
+                if let Some(slot) = buf.get_mut(i) {
+                    *slot = byte;
+                }
+                i = i.saturating_add(1);
+            }
+            filled = remaining;
+        }
+    }
+    Err(Errno::NoEnt)
 }
 
 /// The calling thread's stack high water: the bytes from its top ([`StackRange::high`]) down to

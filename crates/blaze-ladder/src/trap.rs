@@ -547,32 +547,15 @@ fn name_slot(out: &mut String<SharedAlloc<'static>>, paths: &[Box<str>], slot: u
 
 /// The calling thread's stack: `lo..hi`.
 fn this_stack() -> Result<Bounds, TrapError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        #[cfg(target_os = "macos")]
+        const CALL: &str = "pthread_get_stacksize_np";
+        #[cfg(target_os = "linux")]
+        const CALL: &str = "this_thread_stack(/proc/self/maps)";
         match blaze_sys::posix::thread::this_thread_stack() {
             Ok(stack) => Ok(Bounds { lo: stack.low, hi: stack.high }),
-            Err(_error) => Err(TrapError::StackBounds { call: "pthread_get_stacksize_np", code: 0 }),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: an all-zero `pthread_attr_t` is a valid out-parameter for
-        // `pthread_getattr_np`, which initialises it; it is destroyed below on every path that
-        // initialised it; `addr` and `size` are written by `pthread_attr_getstack`.
-        unsafe {
-            let mut attr: libc::pthread_attr_t = core::mem::zeroed();
-            let got = libc::pthread_getattr_np(libc::pthread_self(), &mut attr);
-            if got != 0 {
-                return Err(TrapError::StackBounds { call: "pthread_getattr_np", code: got });
-            }
-            let mut addr: *mut c_void = core::ptr::null_mut();
-            let mut size: usize = 0;
-            let got = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
-            libc::pthread_attr_destroy(&mut attr);
-            if got != 0 || size == 0 {
-                return Err(TrapError::StackBounds { call: "pthread_attr_getstack", code: got });
-            }
-            Ok(Bounds { lo: addr as usize, hi: addr as usize + size })
+            Err(error) => Err(TrapError::StackBounds { call: CALL, code: i32::from(error.raw()) }),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -659,8 +642,7 @@ fn thread_token() -> usize {
     }
     #[cfg(target_os = "linux")]
     {
-        // Linux has no kernel replacement for libc's pthread handle. Keep the existing handle.
-        unsafe { libc::pthread_self() as usize }
+        blaze_sys::posix::thread::thread_id() as usize
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

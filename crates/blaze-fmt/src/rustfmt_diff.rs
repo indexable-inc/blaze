@@ -179,6 +179,51 @@ impl OutputWriter {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LineDiff<'a> {
+    Left(&'a str),
+    Right(&'a str),
+    Both(&'a str),
+}
+
+/// Line-by-line minimal diff over `stdx::myers::diff`, matching `diff::lines` as `make_diff`
+/// expects it: compares lines independent of `\r\n` vs `\n` (so newline-style-only changes
+/// produce no mismatch and `DiffEmitter` reports them as "Incorrect newline style"), and appends
+/// a trailing empty-line edit when only one non-empty side ends with `'\n'`.
+fn diff_lines<'a>(left: &'a str, right: &'a str) -> Vec<LineDiff<'a>> {
+    let left_lines: Vec<&'a str> = left.lines().collect();
+    let right_lines: Vec<&'a str> = right.lines().collect();
+    let ops = stdx::myers::diff(&left_lines, &right_lines);
+    let mut out = Vec::with_capacity(left_lines.len().max(right_lines.len()) + 1);
+    for op in ops {
+        match op.tag {
+            stdx::myers::Tag::Equal => {
+                for &line in &left_lines[op.old] {
+                    out.push(LineDiff::Both(line));
+                }
+            }
+            stdx::myers::Tag::Delete => {
+                for &line in &left_lines[op.old] {
+                    out.push(LineDiff::Left(line));
+                }
+            }
+            stdx::myers::Tag::Insert => {
+                for &line in &right_lines[op.new] {
+                    out.push(LineDiff::Right(line));
+                }
+            }
+        }
+    }
+    if !left.is_empty() && !right.is_empty() {
+        match (left.ends_with('\n'), right.ends_with('\n')) {
+            (true, false) => out.push(LineDiff::Left("")),
+            (false, true) => out.push(LineDiff::Right("")),
+            (true, true) | (false, false) => {}
+        }
+    }
+    out
+}
+
 // Produces a diff between the expected output and actual output of rustfmt.
 pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Vec<Mismatch> {
     let mut line_number = 1;
@@ -188,9 +233,9 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
     let mut results = Vec::new();
     let mut mismatch = Mismatch::new(0, 0);
 
-    for result in diff::lines(expected, actual) {
+    for result in diff_lines(expected, actual) {
         match result {
-            diff::Result::Left(str) => {
+            LineDiff::Left(str) => {
                 if lines_since_mismatch >= context_size && lines_since_mismatch > 0 {
                     results.push(mismatch);
                     mismatch = Mismatch::new(
@@ -207,7 +252,7 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
                 line_number_orig += 1;
                 lines_since_mismatch = 0;
             }
-            diff::Result::Right(str) => {
+            LineDiff::Right(str) => {
                 if lines_since_mismatch >= context_size && lines_since_mismatch > 0 {
                     results.push(mismatch);
                     mismatch = Mismatch::new(
@@ -224,7 +269,7 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
                 line_number += 1;
                 lines_since_mismatch = 0;
             }
-            diff::Result::Both(str, _) => {
+            LineDiff::Both(str) => {
                 if context_queue.len() >= context_size {
                     let _ = context_queue.pop_front();
                 }
@@ -279,5 +324,97 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_simple() {
+        let src = "one\ntwo\nthree\nfour\nfive\n";
+        let dest = "one\ntwo\ntwo\nfour\n";
+        let diff = make_diff(src, dest, 1);
+        assert_eq!(
+            diff,
+            vec![
+                Mismatch {
+                    line_number: 2,
+                    line_number_orig: 2,
+                    lines: vec![
+                        DiffLine::Context("two".to_owned()),
+                        DiffLine::Resulting("three".to_owned()),
+                        DiffLine::Expected("two".to_owned()),
+                        DiffLine::Context("four".to_owned()),
+                    ],
+                },
+                Mismatch {
+                    line_number: 5,
+                    line_number_orig: 5,
+                    lines: vec![DiffLine::Resulting("five".to_owned())],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_trailing_newline_and_crlf() {
+        assert_eq!(
+            make_diff("fn f() {}", "fn f() {}\n", 3),
+            vec![Mismatch {
+                line_number: 1,
+                line_number_orig: 1,
+                lines: vec![
+                    DiffLine::Context("fn f() {}".to_owned()),
+                    DiffLine::Expected(String::new()),
+                ],
+            }]
+        );
+        assert_eq!(
+            make_diff("fn f() {}\n", "fn f() {}", 3),
+            vec![Mismatch {
+                line_number: 1,
+                line_number_orig: 1,
+                lines: vec![
+                    DiffLine::Context("fn f() {}".to_owned()),
+                    DiffLine::Resulting(String::new()),
+                ],
+            }]
+        );
+        // Newline-style-only changes produce no line mismatch so `DiffEmitter` reports them.
+        assert!(make_diff("fn f() {}\r\n", "fn f() {}\n", 3).is_empty());
+        assert!(make_diff("", "", 3).is_empty());
+    }
+
+    #[test]
+    fn diff_empty_sides_and_zero_context() {
+        assert_eq!(
+            make_diff("", "a\n", 0),
+            vec![Mismatch {
+                line_number: 1,
+                line_number_orig: 1,
+                lines: vec![DiffLine::Expected("a".to_owned())],
+            }]
+        );
+        assert_eq!(
+            make_diff("a\n", "", 0),
+            vec![Mismatch {
+                line_number: 1,
+                line_number_orig: 1,
+                lines: vec![DiffLine::Resulting("a".to_owned())],
+            }]
+        );
+        assert_eq!(
+            make_diff("fn f(){}\n", "fn f() {}\n", 0),
+            vec![Mismatch {
+                line_number: 1,
+                line_number_orig: 1,
+                lines: vec![
+                    DiffLine::Resulting("fn f(){}".to_owned()),
+                    DiffLine::Expected("fn f() {}".to_owned()),
+                ],
+            }]
+        );
     }
 }

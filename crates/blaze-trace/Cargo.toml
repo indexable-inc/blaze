@@ -28,6 +28,3 @@ sim-clock = []
 [dev-dependencies]
 # A test's and the example's root allocator capability (`blaze_own::testing::heap`).
 blaze-own = { workspace = true, features = ["testing"] }
-# Only for examples/cost.rs, the comparison with the crate this one replaces; removed once its
-# numbers are in docs/v2/plan/design/end-state.md (D178).
-tracing = { workspace = true, features = ["std"], default-features = false }

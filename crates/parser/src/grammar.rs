@@ -472,6 +472,30 @@ fn error_let_stmt<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
     m.complete(p, ERROR);
 }
 
+/// Reports that the parser reached its recursion depth limit and skips the current token (or
+/// balanced delimiter group, iteratively in O(1) stack) inside an `ERROR` node so enclosing
+/// loops always make forward progress without overflowing the stack.
+///
+/// `EOF` and `}` are left untouched: every loop inside a nested construct stops on `EOF` or `}`
+/// (or breaks when the next token is outside its `FIRST` set, which never includes `}`), allowing
+/// enclosing blocks to close cleanly.
+fn depth_limit_error<S: Sink>(p: &mut Parser<'_, S>) {
+    match p.current() {
+        EOF | T!['}'] => {
+            p.error("recursion limit exceeded");
+        }
+        T!['{'] | T!['('] | T!['['] => {
+            let m = p.start();
+            p.error("recursion limit exceeded");
+            items::token_tree(p);
+            m.complete(p, ERROR);
+        }
+        _ => {
+            p.err_and_bump("recursion limit exceeded");
+        }
+    }
+}
+
 /// The `parser` passed this is required to at least consume one token if it returns `true`.
 /// If the `parser` returns false, parsing will stop. A `{ ... }` list stopped before a `}`
 /// closing it takes the tokens up to that `}` as an error: the `}` is the list's, as in

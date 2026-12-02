@@ -146,10 +146,10 @@ mod tests {
         lens
     }
 
-    /// Batched IDs of inputs that cross 1, 2, 4, 8 and 16 chunks, against official BLAKE3's
-    /// `derive_key` (another implementation) and against the same bytes streamed through
-    /// [`Hasher`] in drawn pieces (the lazily merged stack): a wrong tree in either path is a
-    /// different key, never a crash.
+    /// Batched IDs of inputs that cross 1, 2, 4, 8 and 16 chunks, against `blaze-blake3`'s
+    /// scalar engine (`Engine::SCALAR`, held bit for bit to official BLAKE3 by `blaze-blake3`'s
+    /// own tests) and against the same bytes streamed through [`Hasher`] in drawn pieces (the
+    /// lazily merged stack): a wrong tree in either path is a different key, never a crash.
     #[test]
     fn of_each_across_chunk_edges_is_official_and_streamed() {
         let lens = chunk_edges();
@@ -157,14 +157,19 @@ mod tests {
         let bytes: Vec<u8> = (0..most as u32).map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         let inputs: Vec<&[u8]> = lens.iter().map(|&len| &bytes[..len]).collect();
         for domain in DOMAINS {
+            let key = blaze_blake3::context_key(domain);
             let mut out = vec![ContentId::default(); inputs.len()];
             ContentId::of_each(domain, &inputs, &mut out).expect("one slot an input");
             let three: [ContentId; 3] = ContentId::of_array(domain, [inputs[0], inputs[4], inputs[inputs.len() - 1]]);
             assert_eq!(three, [out[0], out[4], out[inputs.len() - 1]], "of_array, {domain:?}");
             for (input, id) in inputs.iter().zip(&out) {
-                let official = ContentId(blake3::derive_key(domain, input));
-                assert_eq!(*id, official, "of_each against official, {domain:?}, {} B", input.len());
-                assert_eq!(ContentId::of(domain, input), official, "of, {domain:?}, {} B", input.len());
+                let scalar = ContentId(blaze_blake3::digest_on(
+                    blaze_blake3::Engine::SCALAR,
+                    blaze_blake3::Mode::DeriveKey(key),
+                    input,
+                ));
+                assert_eq!(*id, scalar, "of_each against scalar, {domain:?}, {} B", input.len());
+                assert_eq!(ContentId::of(domain, input), scalar, "of, {domain:?}, {} B", input.len());
             }
         }
         blaze_sim::check(cases(), |tape| {
@@ -185,7 +190,12 @@ mod tests {
             }
             let once = streamed.finish();
             assert_eq!(streamed.finish(), once, "finish twice, {domain:?}, {} B", input.len());
-            assert_eq!(once, ContentId(blake3::derive_key(domain, input)), "streamed, {domain:?}, {} B", input.len());
+            let scalar = ContentId(blaze_blake3::digest_on(
+                blaze_blake3::Engine::SCALAR,
+                blaze_blake3::Mode::DeriveKey(blaze_blake3::context_key(domain)),
+                input,
+            ));
+            assert_eq!(once, scalar, "streamed, {domain:?}, {} B", input.len());
         });
     }
 

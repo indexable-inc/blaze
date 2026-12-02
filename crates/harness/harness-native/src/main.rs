@@ -1,5 +1,6 @@
 //! The harness-native binary: the app in src/lib.rs, on what this `main` is granted (D104): the process's heap and its
 //! environment, read once into the app's config.
+#![feature(macro_attr)]
 #[cfg(target_vendor = "apple")]
 #[bstd::main]
 fn main(cx: &bstd::Cx, heap: bstd::mem::Heap, env: bstd::env::Env) -> Result<(), harness_native::config::ConfigError> {

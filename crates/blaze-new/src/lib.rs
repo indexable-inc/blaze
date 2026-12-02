@@ -1241,7 +1241,7 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), NewError> {
 fn get_display_path(root_manifest_path: &Path, package_path: &Path) -> Result<String, NewError> {
     let workspace_root =
         root_manifest_path.parent().ok_or_else(|| NewError::NoParent { path: root_manifest_path.to_path_buf() })?;
-    let relpath = pathdiff::diff_paths(package_path, workspace_root).ok_or_else(|| NewError::NotRelative {
+    let relpath = diff_paths(package_path, workspace_root).ok_or_else(|| NewError::NotRelative {
         package: package_path.to_path_buf(),
         workspace: workspace_root.to_path_buf(),
     })?;
@@ -1251,6 +1251,71 @@ fn get_display_path(root_manifest_path: &Path, package_path: &Path) -> Result<St
         components.push(comp);
     }
     Ok(components.join("/"))
+}
+
+/// Constructs a relative path from `base` to `path`.
+///
+/// Returns `None` if one path is absolute and the other is relative, if their prefixes differ, or
+/// if `base` has an unmatched `..` component.
+fn diff_paths(path: &Path, base: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if path.is_absolute() != base.is_absolute() {
+        return None;
+    }
+
+    let mut ita = path.components().filter(|c| !matches!(c, Component::CurDir));
+    let mut itb = base.components().filter(|c| !matches!(c, Component::CurDir));
+    let mut out = PathBuf::new();
+    loop {
+        match (ita.next(), itb.next()) {
+            (None, None) => break,
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(a), None) => {
+                if matches!(a, Component::Prefix(_) | Component::RootDir) {
+                    return None;
+                }
+                out.push(a.as_os_str());
+                for rem in ita {
+                    out.push(rem.as_os_str());
+                }
+                break;
+            }
+            (None, Some(b)) => {
+                if matches!(b, Component::Prefix(_) | Component::RootDir | Component::ParentDir) {
+                    return None;
+                }
+                out.push(Component::ParentDir.as_os_str());
+                for rem in itb {
+                    if matches!(rem, Component::Prefix(_) | Component::RootDir | Component::ParentDir) {
+                        return None;
+                    }
+                    out.push(Component::ParentDir.as_os_str());
+                }
+                break;
+            }
+            (Some(a), Some(b)) => {
+                if matches!(a, Component::Prefix(_) | Component::RootDir)
+                    || matches!(b, Component::Prefix(_) | Component::RootDir | Component::ParentDir)
+                {
+                    return None;
+                }
+                out.push(Component::ParentDir.as_os_str());
+                for rem in itb {
+                    if matches!(rem, Component::Prefix(_) | Component::RootDir | Component::ParentDir) {
+                        return None;
+                    }
+                    out.push(Component::ParentDir.as_os_str());
+                }
+                out.push(a.as_os_str());
+                for rem in ita {
+                    out.push(rem.as_os_str());
+                }
+                break;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Whether `[workspace.exclude]` leaves the package out.
@@ -1272,4 +1337,65 @@ fn can_be_workspace_member(display_path: &str, workspace_document: &Document<'_,
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{diff_paths, get_display_path};
+
+    fn diff(path: &str, base: &str) -> Option<PathBuf> {
+        diff_paths(Path::new(path), Path::new(base))
+    }
+
+    #[test]
+    fn diff_paths_handles_absolute_paths() {
+        assert_eq!(diff("/a/b", "/a/b"), Some(PathBuf::from("")));
+        assert_eq!(diff("/", "/"), Some(PathBuf::from("")));
+        assert_eq!(diff("/a/b/c", "/a/b"), Some(PathBuf::from("c")));
+        assert_eq!(diff("/a/b/c/d", "/a"), Some(PathBuf::from("b/c/d")));
+        assert_eq!(diff("/a/b", "/"), Some(PathBuf::from("a/b")));
+        assert_eq!(diff("/a/b", "/a/b/c"), Some(PathBuf::from("..")));
+        assert_eq!(diff("/", "/a/b"), Some(PathBuf::from("../..")));
+        assert_eq!(diff("/a/b", "/a/c"), Some(PathBuf::from("../b")));
+        assert_eq!(diff("/a/b/c", "/a/d/e"), Some(PathBuf::from("../../b/c")));
+        assert_eq!(diff("/x/y", "/a/b"), Some(PathBuf::from("../../x/y")));
+    }
+
+    #[test]
+    fn diff_paths_handles_relative_paths() {
+        assert_eq!(diff("a/b", "a/b"), Some(PathBuf::from("")));
+        assert_eq!(diff(".", "."), Some(PathBuf::from("")));
+        assert_eq!(diff("a/b/c", "a/b"), Some(PathBuf::from("c")));
+        assert_eq!(diff("a/b", "a/b/c"), Some(PathBuf::from("..")));
+        assert_eq!(diff("a/b", "a/c"), Some(PathBuf::from("../b")));
+        assert_eq!(diff("a/b/c", "a/d/e"), Some(PathBuf::from("../../b/c")));
+        assert_eq!(diff("./a/b", "a/c"), Some(PathBuf::from("../b")));
+        assert_eq!(diff("a/b", "."), Some(PathBuf::from("a/b")));
+        assert_eq!(diff("../a", "../b"), Some(PathBuf::from("../a")));
+        assert_eq!(diff("../a", ".."), Some(PathBuf::from("a")));
+        assert_eq!(diff("..", "../a"), Some(PathBuf::from("..")));
+        assert_eq!(diff("a/../b", "a"), Some(PathBuf::from("../b")));
+    }
+
+    #[test]
+    fn diff_paths_rejects_mismatched_roots_and_unmatched_parent_in_base() {
+        assert_eq!(diff("/a/b", "a/b"), None);
+        assert_eq!(diff("a/b", "/a/b"), None);
+        assert_eq!(diff("a", ".."), None);
+        assert_eq!(diff("a", "../b"), None);
+        assert_eq!(diff("/a", "/a/b/.."), None);
+        assert_eq!(diff("/a/x", "/a/y/.."), None);
+    }
+
+    #[test]
+    fn get_display_path_joins_relative_components() {
+        let display = get_display_path(Path::new("/ws/Cargo.toml"), Path::new("/ws/crates/foo"))
+            .expect("nested package path is relative to workspace root");
+        assert_eq!(display, "crates/foo");
+        let sibling = get_display_path(Path::new("/ws/sub/Cargo.toml"), Path::new("/ws/other/bar"))
+            .expect("sibling package path is relative to workspace root");
+        assert_eq!(sibling, "../other/bar");
+    }
 }

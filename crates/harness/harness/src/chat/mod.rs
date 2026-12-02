@@ -94,8 +94,10 @@ pub mod context;
 pub mod models;
 
 use crate::daemon::Ev;
+use crate::err::{self, Context, bail, ensure, err};
 use crate::proto::{self, Body, Event, H, Str};
-use bytes::Bytes;
+use crate::sync::Mutex;
+use blaze_data::value;
 use harness_proto::event::Kind;
 use harness_proto::{log, migrate};
 use std::collections::HashMap;
@@ -103,7 +105,6 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use core::sync::atomic::{AtomicBool, Ordering};
-use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -182,17 +183,16 @@ pub fn picture_type(head: &[u8]) -> Option<&'static str> {
 
 /// Check that each of `images` is a picture an agent takes (an absolute path to a PNG, JPEG, GIF or WebP file), so a
 /// message with one that is not is refused before it is recorded. The error names the path and what is wrong with it.
-pub fn check_pictures(images: &[String]) -> anyhow::Result<()> {
-    use anyhow::Context as _;
+pub fn check_pictures(images: &[String]) -> err::Result<()> {
     use std::io::Read;
     for p in images {
         if !p.starts_with('/') {
-            anyhow::bail!("picture {p:?} is not an absolute path");
+            bail!("picture {p:?} is not an absolute path");
         }
         let mut head = [0u8; 12];
         let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).with_context(|| format!("reading picture {p}"))?;
         if picture_type(&head[..n]).is_none() {
-            anyhow::bail!("{p} is not a PNG, JPEG, GIF or WebP picture");
+            bail!("{p} is not a PNG, JPEG, GIF or WebP picture");
         }
     }
     Ok(())
@@ -229,7 +229,7 @@ pub fn backfill_titles(a: H) {
             _ => None,
         });
         if let Some(t) = first.filter(|t| !t.is_empty()) {
-            crate::db::set_meta(&oid, "title", &serde_json::json!(t.as_str()));
+            crate::db::set_meta(&oid, "title", &value!(in a; t.as_str()), a);
         }
     }
 }
@@ -247,8 +247,7 @@ pub fn migrate_logs(a: H) {
     }
 }
 
-fn migrate_one(oid: &str, a: H) -> anyhow::Result<()> {
-    use anyhow::Context;
+fn migrate_one(oid: &str, a: H) -> err::Result<()> {
     let dir = crate::db::object_dir(oid);
     let (chat, tmp) = (dir.join("chat"), dir.join(migrate::TMP));
     let bytes = match std::fs::read(&chat) {
@@ -256,7 +255,7 @@ fn migrate_one(oid: &str, a: H) -> anyhow::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("reading {}", chat.display())),
     };
-    let steps = migrate::plan(false, bytes.as_deref(), a).map_err(|e| anyhow::anyhow!("{}: {e}", chat.display()))?;
+    let steps = migrate::plan(false, bytes.as_deref(), a).map_err(|e| err!("{}: {e}", chat.display()))?;
     let converts = steps.iter().any(|s| matches!(s, migrate::Step::WriteTmp(_)));
     for step in steps {
         match step {
@@ -264,7 +263,7 @@ fn migrate_one(oid: &str, a: H) -> anyhow::Result<()> {
             migrate::Step::SyncTmp => File::open(&tmp)?.sync_all().with_context(|| format!("fsync {}", tmp.display()))?,
             migrate::Step::Rename => std::fs::rename(&tmp, &chat).with_context(|| format!("renaming {} over {}", tmp.display(), chat.display()))?,
             migrate::Step::SyncDir => File::open(&dir)?.sync_all().with_context(|| format!("fsync {}", dir.display()))?,
-            migrate::Step::Mark => crate::db::set_meta(oid, "chat_log", &serde_json::json!(harness_proto::SCHEMA)),
+            migrate::Step::Mark => crate::db::set_meta(oid, "chat_log", &value!(in a; harness_proto::SCHEMA), a),
         }
     }
     if converts {
@@ -362,8 +361,7 @@ impl Chat {
     ///
     /// # Errors
     /// The file's IO, or a log that is not this schema's (an NDJSON one the start's migration did not convert), named.
-    pub fn open(oid: &str, dir: &Path, adapter: Box<dyn Adapter>, a: H) -> anyhow::Result<Self> {
-        use anyhow::Context;
+    pub fn open(oid: &str, dir: &Path, adapter: Box<dyn Adapter>, a: H) -> err::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join("chat");
         let bytes = std::fs::read(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(Vec::new()) } else { Err(e) })?;
@@ -371,7 +369,7 @@ impl Chat {
             // New, or cut inside its magic by a crash: nothing recorded yet.
             std::fs::write(&path, log::MAGIC).with_context(|| format!("starting {}", path.display()))?;
         }
-        let l = log::read(&bytes, a).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let l = log::read(&bytes, a).map_err(|e| err!("{}: {e}", path.display()))?;
         let file = std::fs::OpenOptions::new().append(true).open(&path)?;
         if let Some((at, len)) = l.torn {
             file.set_len(l.end as u64).with_context(|| format!("cutting the torn tail off {}", path.display()))?;
@@ -410,7 +408,7 @@ impl Chat {
     }
 
     /// The agent's process (re)starts: its protocol from here on, its raw lines appended to `objects/sN/raw`.
-    pub fn set_adapter(&self, dir: &Path, adapter: Box<dyn Adapter>) -> anyhow::Result<()> {
+    pub fn set_adapter(&self, dir: &Path, adapter: Box<dyn Adapter>) -> err::Result<()> {
         let raw = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("raw"))?;
         let mut st = self.store.lock();
         st.adapter = adapter;
@@ -458,10 +456,10 @@ impl Chat {
     /// not take (each naming the chat, the value and what it offers); the adapter's refusal.
     pub fn choose(
         &self, kind: &str, model: Option<&str>, effort: Option<&str>, live: bool, tx: &broadcast::Sender<Ev>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> err::Result<Vec<String>> {
         let oid = &self.oid;
         let (model, effort) = (model.filter(|m| !m.is_empty()), effort.filter(|e| !e.is_empty()));
-        anyhow::ensure!(model.is_some() || effort.is_some(), "set_model for chat {oid} names neither a model nor an effort");
+        ensure!(model.is_some() || effort.is_some(), "set_model for chat {oid} names neither a model nor an effort");
         let lines = {
             let mut guard = self.store.lock();
             let st = &mut *guard;
@@ -475,23 +473,23 @@ impl Chat {
                 t.models.as_slice()
             };
             if listed.is_empty() {
-                anyhow::bail!("chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts");
+                bail!("chat {oid}: no {kind} has listed its models to harness yet; the list arrives when a {kind} chat starts");
             }
             let ids = || listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ");
             let target = match model {
-                Some(m) => Some(listed.iter().find(|c| c.id == m).ok_or_else(|| anyhow::anyhow!("chat {oid}'s agent offers no model {m:?} (it offers {})", ids()))?),
+                Some(m) => Some(listed.iter().find(|c| c.id == m).ok_or_else(|| err!("chat {oid}'s agent offers no model {m:?} (it offers {})", ids()))?),
                 None => [t.chosen_model.as_str(), t.model.as_str()].into_iter().find_map(|m| listed.iter().find(|c| c.is(m))),
             };
             if let Some(e) = effort {
                 let Some(target) = target else {
-                    anyhow::bail!("chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}", t.model, ids());
+                    bail!("chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}", t.model, ids());
                 };
                 if !target.efforts.iter().any(|x| x == e) {
                     let takes = if target.efforts.is_empty() { "takes no effort".to_owned() } else { format!("takes {}", target.efforts.join(", ")) };
-                    anyhow::bail!("chat {oid}'s model {} {takes}, not {e:?}", target.id);
+                    bail!("chat {oid}'s model {} {takes}, not {e:?}", target.id);
                 }
             }
-            if live { st.adapter.choose(model, effort).map_err(|why| anyhow::anyhow!("chat {oid}: {why}"))? } else { Vec::new() }
+            if live { st.adapter.choose(model, effort).map_err(|why| err!("chat {oid}: {why}"))? } else { Vec::new() }
         };
         self.record(Body::Choice { model: proto::opt_text(model, self.a), effort: proto::opt_text(effort, self.a) }, tx);
         Ok(lines)
@@ -572,7 +570,7 @@ impl Chat {
         let retitled = title && !st.transcript.title.is_empty();
         let busy = st.transcript.busy;
         // Sent under the lock, so a reattach's history and its live events neither miss nor double one.
-        let _ = tx.send(Ev::Event(Bytes::from_owner(frame)));
+        let _ = tx.send(Ev::Event(frame));
         drop(st);
         let flipped = self.busy.swap(busy, Ordering::Relaxed) != busy;
         flipped || retitled || context_changed
@@ -673,7 +671,6 @@ impl portable_pty::ChildKiller for PidKiller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// The test heap's shared handle: what the daemon's `heap.shared()` is in a test.
     fn h() -> H {
@@ -747,37 +744,38 @@ mod tests {
     /// once, the call whole before the text), a REPL cell's detail before its call and again after, a result, and a
     /// second turn cut off with a block still streaming.
     fn events() -> Vec<Body> {
+        let a = h();
         [
-            json!({"ev": "session", "agent": "claude", "model": "opus", "session_id": "9f2c"}),
-            json!({"ev": "user", "text": "count the files\nin src"}),
-            json!({"ev": "busy", "busy": true}),
-            json!({"ev": "block_start", "block": "m1:0", "kind": "thinking"}),
-            json!({"ev": "delta", "block": "m1:0", "text": "list "}),
-            json!({"ev": "block", "block": "m1:0", "kind": "thinking", "text": "list them"}),
-            json!({"ev": "block_start", "block": "m1:1", "kind": "text"}),
-            json!({"ev": "delta", "block": "m1:1", "text": "Count"}),
-            json!({"ev": "tool_start", "block": "t1", "name": "ts"}),
-            json!({"ev": "tool_delta", "block": "t1", "json": "{\"code\":"}),
-            json!({"ev": "tool_detail", "block": "t1", "cell": "r.t1", "status": "running", "effects": [], "value": null}),
-            json!({"ev": "tool_call", "block": "t1", "name": "ts", "input": {"code": "await glob('src/*')"}}),
-            json!({"ev": "delta", "block": "m1:1", "text": "ing"}),
-            json!({"ev": "block", "block": "m1:1", "kind": "text", "text": "Counting."}),
-            json!({"ev": "tool_detail", "block": "t1", "cell": "r.t1", "status": "done", "ms": 4,
-                "effects": [{"kind": "search", "done": "Found 3", "status": "ok"}], "value": {"t": "scalar", "type": "number", "v": 3},
+            value!(in a; {"ev": "session", "agent": "claude", "model": "opus", "session_id": "9f2c"}),
+            value!(in a; {"ev": "user", "text": "count the files\nin src"}),
+            value!(in a; {"ev": "busy", "busy": true}),
+            value!(in a; {"ev": "block_start", "block": "m1:0", "kind": "thinking"}),
+            value!(in a; {"ev": "delta", "block": "m1:0", "text": "list "}),
+            value!(in a; {"ev": "block", "block": "m1:0", "kind": "thinking", "text": "list them"}),
+            value!(in a; {"ev": "block_start", "block": "m1:1", "kind": "text"}),
+            value!(in a; {"ev": "delta", "block": "m1:1", "text": "Count"}),
+            value!(in a; {"ev": "tool_start", "block": "t1", "name": "ts"}),
+            value!(in a; {"ev": "tool_delta", "block": "t1", "json": "{\"code\":"}),
+            value!(in a; {"ev": "tool_detail", "block": "t1", "cell": "r.t1", "status": "running", "effects": [], "value": null}),
+            value!(in a; {"ev": "tool_call", "block": "t1", "name": "ts", "input": {"code": "await glob('src/*')"}}),
+            value!(in a; {"ev": "delta", "block": "m1:1", "text": "ing"}),
+            value!(in a; {"ev": "block", "block": "m1:1", "kind": "text", "text": "Counting."}),
+            value!(in a; {"ev": "tool_detail", "block": "t1", "cell": "r.t1", "status": "done", "ms": 4,
+                "effects": [{"kind": "search", "done": "Found 3", "status": "ok"}], "value": {"t": "scalar", "v": 3, "type": "number"},
                 "ui": {"type": "Text", "props": {"text": "3"}, "children": []}}),
-            json!({"ev": "tool_result", "block": "t1", "text": "3", "error": false}),
-            json!({"ev": "turn_end", "ok": true, "stop": "end_turn", "duration_ms": 900, "cost_usd": 0.02, "text": "Counting."}),
-            json!({"ev": "busy", "busy": false}),
-            json!({"ev": "context", "used": 12000, "window": 200000,
+            value!(in a; {"ev": "tool_result", "block": "t1", "text": "3", "error": false}),
+            value!(in a; {"ev": "turn_end", "ok": true, "stop": "end_turn", "duration_ms": 900, "cost_usd": 0.02, "text": "Counting."}),
+            value!(in a; {"ev": "busy", "busy": false}),
+            value!(in a; {"ev": "context", "used": 12000, "window": 200000,
                 "parts": [{"id": "messages", "name": "Messages", "tokens": 10000, "of": "", "estimate": ""}]}),
-            json!({"ev": "user", "text": "and tests?"}),
-            json!({"ev": "busy", "busy": true}),
-            json!({"ev": "block_start", "block": "m2:0", "kind": "text"}),
-            json!({"ev": "delta", "block": "m2:0", "text": "Look"}),
-            json!({"ev": "context", "used": 18000, "window": 200000}),
+            value!(in a; {"ev": "user", "text": "and tests?"}),
+            value!(in a; {"ev": "busy", "busy": true}),
+            value!(in a; {"ev": "block_start", "block": "m2:0", "kind": "text"}),
+            value!(in a; {"ev": "delta", "block": "m2:0", "text": "Look"}),
+            value!(in a; {"ev": "context", "used": 18000, "window": 200000}),
         ]
         .iter()
-        .map(|v| Event::from_json(&proto::from_json(v, h()), h()).expect("a test event").body)
+        .map(|v| Event::from_json(v, a).expect("a test event").body)
         .collect()
     }
 

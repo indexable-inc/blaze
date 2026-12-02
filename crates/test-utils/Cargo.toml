@@ -14,7 +14,6 @@ doctest = false
 
 [dependencies]
 # Avoid adding deps here, this crate is widely used in tests it should compile fast!
-dissimilar.workspace = true
 blaze-text-size.workspace = true
 # `blaze_core::lock::Lock` around the files `expect!` rewrites under `UPDATE_EXPECT`.
 blaze-core.workspace = true

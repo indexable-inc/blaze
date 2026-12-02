@@ -21,7 +21,7 @@ doctest = false
 # Running a module: the native host, the bridge server, the hook and confined native build scripts.
 # Without it: a module's identity and key, the module store's lookup and the expansion records'
 # key and lookup (what a command that expands nothing asks).
-runtime = ["dep:tracing", "dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools"]
+runtime = ["dep:blaze-unit-graph", "dep:blaze-format", "dep:blaze-id", "dep:blaze-base-tools"]
 default = ["runtime"]
 
 [dependencies]
@@ -62,8 +62,9 @@ blaze-hex.workspace = true
 blaze-mem.workspace = true
 # The bridge's byte cursor (`wire.rs`).
 blaze-format = { workspace = true, optional = true }
-# The span a worker waiting on another's load of a module opens (`host.rs`).
-tracing = { workspace = true, optional = true }
+# The spans a worker waiting on a module load (`host.rs`) or an hvbox spawn (`spawn_hvbox.rs`)
+# opens. Already below blaze-std; no new crate is built.
+blaze-trace.workspace = true
 # `script_unit.rs`: a unit graph's build-script units, run for the units they serve.
 blaze-unit-graph = { workspace = true, optional = true }
 # `module.rs`: a module key's lock closure walks the lock blaze-manifest's one reader read

@@ -715,9 +715,9 @@ mod tests {
     fn a_hasher_derives_its_domain_key() {
         for domain in DOMAINS {
             for bytes in [&b""[..], b"x", &[7; 1025]] {
-                let mut expected = blake3::Hasher::new_derive_key(domain);
+                let mut expected = blaze_blake3::Hasher::new_derive_key(domain);
                 expected.update(bytes);
-                let expected = ContentId(*expected.finalize().as_bytes());
+                let expected = ContentId(expected.finalize());
                 assert_eq!(ContentId::of(domain, bytes), expected, "{domain:?}");
                 assert_eq!(ContentId::of(domain, bytes), expected, "{domain:?}, again");
                 let named = Domain::new(domain);
@@ -794,11 +794,11 @@ mod tests {
                 .collect();
             let many = of_many("blaze v2 a 1", &inputs);
             for (input, id) in inputs.iter().zip(&many) {
-                let mut expected = blake3::Hasher::new_derive_key("blaze v2 a 1");
+                let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 a 1");
                 expected.update(input);
                 assert_eq!(
                     *id,
-                    ContentId(*expected.finalize().as_bytes()),
+                    ContentId(expected.finalize()),
                     "{} bytes",
                     input.len()
                 );
@@ -851,9 +851,9 @@ mod tests {
             workers.into_iter().map(|it| it.join().unwrap()).collect()
         });
         for (name, id) in names.iter().zip(&first) {
-            let mut expected = blake3::Hasher::new_derive_key(name);
+            let mut expected = blaze_blake3::Hasher::new_derive_key(name);
             expected.update(b"x");
-            assert_eq!(*id, ContentId(*expected.finalize().as_bytes()), "{name}");
+            assert_eq!(*id, ContentId(expected.finalize()), "{name}");
         }
         for ids in threads {
             assert_eq!(ids, first);
@@ -997,11 +997,11 @@ mod tests {
                 let mut two = Hasher::new(domain);
                 two.update(&bytes[..held]).update(&(len as u64).to_le_bytes()).update(part);
                 assert_eq!(folded, two.finish(), "{held} held, a part of {len}");
-                // And the bytes fed, as official BLAKE3 hashes them in one piece.
+                // And the bytes fed, as `blaze-blake3` hashes them in one piece.
                 let mut fed = bytes[..held].to_vec();
                 fed.extend_from_slice(&(len as u64).to_le_bytes());
                 fed.extend_from_slice(part);
-                assert_eq!(folded, ContentId(blake3::derive_key(domain, &fed)), "{held} held, a part of {len}, official");
+                assert_eq!(folded, ContentId(blaze_blake3::derive_key(domain, &fed)), "{held} held, a part of {len}, one-shot");
             }
         }
     }
@@ -1342,9 +1342,9 @@ mod model {
     fn model_a_domain_key_is_derived_once() {
         const NAME: &str = "blaze v2 model 1";
         blaze_check::model(|| {
-            let mut expected = blake3::Hasher::new_derive_key(NAME);
+            let mut expected = blaze_blake3::Hasher::new_derive_key(NAME);
             expected.update(b"x");
-            let expected = ContentId(*expected.finalize().as_bytes());
+            let expected = ContentId(expected.finalize());
             let domain = Arc::new(Domain::new(NAME));
             let history = Arc::new(History::<Derived>::new());
             let other = {
@@ -1375,8 +1375,8 @@ mod model {
             };
             let one = *context_key_in(&slots, first);
             let two = other.join().unwrap();
-            assert_eq!(one, blake3::hazmat::hash_derive_key_context(first));
-            assert_eq!(two, blake3::hazmat::hash_derive_key_context(second));
+            assert_eq!(one, blaze_blake3::context_key(first));
+            assert_eq!(two, blaze_blake3::context_key(second));
             assert_eq!(*context_key_in(&slots, first), one, "found again in its slot");
             assert_eq!(*context_key_in(&slots, second), two, "found again in its slot");
         });

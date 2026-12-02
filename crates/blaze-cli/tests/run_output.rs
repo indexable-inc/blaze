@@ -194,15 +194,15 @@ fn export_no_core_c_main_runs_standalone() {
     copy_file(&ladder.join("src/main.rs"), &dir.join("src/main.rs"));
 
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["build", "--aot", "-o", "out/hello-standalone"]);
-    let built = run_with_deadline(cmd, "blaze build --aot 3-hello", secs(120));
+    cmd.args(["build", "--aot-experimental", "-o", "out/hello-standalone"]);
+    let built = run_with_deadline(cmd, "blaze build --aot-experimental 3-hello", secs(120));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
     assert!(utf8(&built.stdout).contains("built out/hello-standalone"), "unexpected summary: {}", utf8(&built.stdout));
 
-    // Also test `--aot --release` and prove both run after the CAS store is removed.
+    // Also test `--aot-experimental --release` and prove both run after the CAS store is removed.
     let mut cmd2 = blaze_cmd(&dir, &home);
-    cmd2.args(["build", "--aot", "--release", "-o", "out/hello-standalone-flag"]);
-    let built2 = run_with_deadline(cmd2, "blaze build --aot --release 3-hello", secs(120));
+    cmd2.args(["build", "--aot-experimental", "--release", "-o", "out/hello-standalone-flag"]);
+    let built2 = run_with_deadline(cmd2, "blaze build --aot-experimental --release 3-hello", secs(120));
     assert_eq!(built2.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built2.stdout), utf8(&built2.stderr));
 
     let _ = std::fs::remove_dir_all(home.join(blaze_paths::home::STORE));
@@ -228,8 +228,8 @@ fn export_std_rust_binary_runs_standalone() {
     );
 
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["build", "--aot"]);
-    let built = run_with_deadline(cmd, "blaze build --aot hello-std", secs(240));
+    cmd.args(["build", "--aot-experimental"]);
+    let built = run_with_deadline(cmd, "blaze build --aot-experimental hello-std", secs(240));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
 
     let ran = run_standalone(&dir.join("hello-std"), "run hello-std");
@@ -332,8 +332,8 @@ fn main() -> ExitCode {
 
     let out_bin = base.join("tls-standalone");
     let mut cmd = blaze_cmd(&dir, &home);
-    cmd.args(["build", "--aot", "-o"]).arg(&out_bin);
-    let built = run_with_deadline(cmd, "blaze build --aot tls-app", secs(240));
+    cmd.args(["build", "--aot-experimental", "-o"]).arg(&out_bin);
+    let built = run_with_deadline(cmd, "blaze build --aot-experimental tls-app", secs(240));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
     assert!(utf8(&built.stdout).contains("tls"), "expected TLS count in summary: {}", utf8(&built.stdout));
 
@@ -360,8 +360,8 @@ fn export_workspace_selects_package_bin_output_and_stats() {
 
     let out_bin = base.join("out-dir/second-bin");
     let mut cmd = blaze_cmd(&base, &home);
-    cmd.args(["build", "--release", "ws", "-p", "alpha", "--bin", "second", "-o"]).arg(&out_bin).args(["--workers", "2", "--stats"]);
-    let built = run_with_deadline(cmd, "blaze build --release ws -p alpha --bin second", secs(240));
+    cmd.args(["build", "--aot-experimental", "ws", "-p", "alpha", "--bin", "second", "-o"]).arg(&out_bin).args(["--workers", "2", "--stats"]);
+    let built = run_with_deadline(cmd, "blaze build --aot-experimental ws -p alpha --bin second", secs(240));
     assert_eq!(built.status.code(), Some(0), "stdout: {}\nstderr: {}", utf8(&built.stdout), utf8(&built.stderr));
     assert!(utf8(&built.stderr).contains("build stats:"), "expected --stats line on stderr: {}", utf8(&built.stderr));
 

@@ -13,11 +13,13 @@
 //! in the same query, so a card costs one `gh` run however many jobs run.
 //!
 //! Every item, check and ref is held in the allocator [`H`] handed in (the daemon's heap); the caches keep them so.
-use crate::proto::{self, H, List, Str};
+use crate::err::{self, bail};
+use crate::json::{self, J};
+use crate::proto::{self, H, List, Str, Value};
+use crate::sync::Mutex;
+use blaze_data::value;
 use blaze_own::CollectIn;
 use harness_proto::peek::{BODY_MAX, CHECKS_MAX, GhCheckState, GhCi, GhKind, GhState, REFS_MAX, STEPS_MAX};
-use parking_lot::Mutex;
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -104,17 +106,15 @@ pub fn query(refs: &[GhRef]) -> (String, Vec<Option<Alias>>, Vec<(usize, String)
 /// for its path (its repository's, else its own), or an error saying the reply has nothing for it. Each item in `a`.
 #[must_use]
 pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)], answer: &Value, a: H) -> Vec<GhItem> {
-    let errors: Vec<(Vec<String>, String)> = answer["errors"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|e| {
-                    let path = e["path"].as_array().map(|p| p.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-                    (path, e["message"].as_str().unwrap_or("GitHub refused the query").to_owned())
-                })
-                .collect()
+    let ans = J::of(answer);
+    let errors: Vec<(Vec<String>, String)> = ans
+        .k("errors")
+        .items()
+        .map(|e| {
+            let path = e.k("path").items().filter_map(|s| s.str().map(str::to_owned)).collect();
+            (path, e.k("message").str().unwrap_or("GitHub refused the query").to_owned())
         })
-        .unwrap_or_default();
+        .collect();
     refs.iter()
         .enumerate()
         .map(|(j, r)| {
@@ -123,9 +123,9 @@ pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)],
                 return GhItem::failed(r, proto::text(why, a));
             }
             let Some(at) = &aliases[j] else { return GhItem::failed(r, proto::text(&format!("{name}: not asked"), a)) };
-            let node = &answer["data"][&at.repo][&at.item];
-            if node.is_object() {
-                return item(r, node, a);
+            let node = ans.k("data").k(&at.repo).k(&at.item);
+            if let Some(n) = node.get().filter(|v| v.as_map().is_some()) {
+                return item(r, n, a);
             }
             let said = errors
                 .iter()
@@ -133,7 +133,7 @@ pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)],
                 .or_else(|| errors.iter().find(|(p, _)| p.len() == 1 && p[0] == at.repo))
                 .or_else(|| errors.iter().find(|(p, _)| p.is_empty()))
                 // No data at all: the query itself was refused (its error's path names no ref, e.g. a fragment).
-                .or_else(|| answer["data"].is_null().then(|| errors.first()).flatten())
+                .or_else(|| ans.k("data").is_null().then(|| errors.first()).flatten())
                 .map(|(_, m)| m.clone());
             let kind = match r.kind {
                 GhKind::Pr => "pull request",
@@ -147,18 +147,19 @@ pub fn parse(refs: &[GhRef], aliases: &[Option<Alias>], bad: &[(usize, String)],
 
 /// One answered node as an item, in `a`.
 fn item(r: &GhRef, n: &Value, a: H) -> GhItem {
-    let s = |k: &str| proto::text(n[k].as_str().unwrap_or_default(), a);
-    let state = match (r.kind, n["state"].as_str()) {
+    let j = J::of(n);
+    let s = |k: &str| proto::text(j.k(k).str().unwrap_or_default(), a);
+    let state = match (r.kind, j.k("state").str()) {
         (GhKind::Pr, Some("MERGED")) => Some(GhState::Merged),
         (GhKind::Pr, Some("CLOSED")) => Some(GhState::Closed),
-        (GhKind::Pr, Some("OPEN")) if n["isDraft"].as_bool() == Some(true) => Some(GhState::Draft),
+        (GhKind::Pr, Some("OPEN")) if j.k("isDraft").is_bool(true) => Some(GhState::Draft),
         (GhKind::Pr, Some("OPEN")) => Some(GhState::Open),
         (GhKind::Issue, Some("OPEN")) => Some(GhState::Open),
-        (GhKind::Issue, Some("CLOSED")) if n["stateReason"].as_str() == Some("NOT_PLANNED") => Some(GhState::NotPlanned),
+        (GhKind::Issue, Some("CLOSED")) if j.k("stateReason").is("NOT_PLANNED") => Some(GhState::NotPlanned),
         (GhKind::Issue, Some("CLOSED")) => Some(GhState::Closed),
         _ => None,
     };
-    let ci = match n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
+    let ci = match j.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("state").str() {
         Some("SUCCESS") => Some(GhCi::Success),
         Some("FAILURE" | "ERROR") => Some(GhCi::Failure),
         Some("PENDING" | "EXPECTED") => Some(GhCi::Pending),
@@ -169,12 +170,12 @@ fn item(r: &GhRef, n: &Value, a: H) -> GhItem {
     it.ci = ci;
     it.title = s("title");
     it.url = s("url");
-    it.author = proto::text(n["author"]["login"].as_str().unwrap_or_default(), a);
-    it.additions = n["additions"].as_u64().unwrap_or(0);
-    it.deletions = n["deletions"].as_u64().unwrap_or(0);
-    it.body = proto::text(cut(n["body"].as_str().unwrap_or_default(), BODY_MAX), a);
+    it.author = proto::text(j.k("author").k("login").str().unwrap_or_default(), a);
+    it.additions = j.k("additions").u64().unwrap_or(0);
+    it.deletions = j.k("deletions").u64().unwrap_or(0);
+    it.body = proto::text(cut(j.k("body").str().unwrap_or_default(), BODY_MAX), a);
     if state.is_none() {
-        it.error = proto::text(&format!("{}#{}: GitHub gave a state this does not know ({})", r.repo.as_str(), r.n, n["state"]), a);
+        it.error = proto::text(&format!("{}#{}: GitHub gave a state this does not know ({})", r.repo.as_str(), r.n, j.k("state").text(a)), a);
     }
     it
 }
@@ -225,9 +226,9 @@ fn now() -> f64 {
 
 /// `refs`' items, in order: from the cache unless `fresh`, the rest from one `gh api graphql` run. Refused past
 /// [`REFS_MAX`] refs, naming how many. Each item in `a`.
-pub fn status(refs: &[GhRef], fresh: bool, a: H) -> anyhow::Result<List<GhItem>> {
+pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
     if refs.len() > REFS_MAX {
-        anyhow::bail!("github_status: {} refs asked, at most {REFS_MAX} a request", refs.len());
+        bail!("github_status: {} refs asked, at most {REFS_MAX} a request", refs.len());
     }
     let t = now();
     let mut out: Vec<Option<GhItem>> = {
@@ -253,7 +254,7 @@ pub fn status(refs: &[GhRef], fresh: bool, a: H) -> anyhow::Result<List<GhItem>>
 /// `refs` asked of GitHub through `gh`; a failure of the run itself fails each ref, naming it and why. Each item in `a`.
 fn fetch(refs: &[GhRef], a: H) -> Vec<GhItem> {
     let (doc, aliases, bad) = query(refs);
-    let body = json!({ "query": doc }).to_string();
+    let body = json::line(&value!(in a; { "query": doc }), a);
     let fail_all =
         |why: &str| -> Vec<GhItem> { refs.iter().map(|r| GhItem::failed(r, proto::text(&format!("{}#{}: {why}", r.repo, r.n), a))).collect() };
     if aliases.iter().all(Option::is_none) {
@@ -266,7 +267,7 @@ fn fetch(refs: &[GhRef], a: H) -> Vec<GhItem> {
         Err(e) => return fail_all(&e),
     };
     // gh prints GitHub's answer on stdout even when it holds errors (and then exits 1): read that first.
-    match serde_json::from_slice::<Value>(&run.stdout) {
+    match json::read_bytes(&run.stdout, a) {
         Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => parse(refs, &aliases, &bad, &v, a),
         _ => {
             let err = String::from_utf8_lossy(&run.stderr);
@@ -301,21 +302,21 @@ pub fn checks_query(r: &GhRef) -> Result<String, String> {
 /// with no checks has none, and a reply without the pull request is its error, naming it. In `a`.
 #[must_use]
 pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
-    let pr = &answer["data"]["repository"]["pullRequest"];
-    if !pr.is_object() {
-        let said = answer["errors"][0]["message"].as_str().unwrap_or("GitHub's answer has no such pull request");
+    let ans = J::of(answer);
+    let pr = ans.k("data").k("repository").k("pullRequest");
+    if !pr.is_map() {
+        let said = ans.k("errors").i(0).k("message").str().unwrap_or("GitHub's answer has no such pull request");
         return GhChecks::failed(r, proto::text(&format!("{}#{}: {said}", r.repo, r.n), a));
     }
-    let contexts = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
-    let s = |n: &Value, k: &str| proto::text(n[k].as_str().unwrap_or_default(), a);
-    let checks: List<GhCheck> = contexts["nodes"]
-        .as_array()
-        .map(|a| a.iter().take(CHECKS_MAX))
-        .into_iter()
-        .flatten()
-        .filter_map(|n| match n["__typename"].as_str()? {
+    let contexts = pr.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("contexts");
+    let s = |n: J<'_>, k: &str| proto::text(n.k(k).str().unwrap_or_default(), a);
+    let checks: List<GhCheck> = contexts
+        .k("nodes")
+        .items()
+        .take(CHECKS_MAX)
+        .filter_map(|n| match n.k("__typename").str()? {
             "CheckRun" => {
-                let state = match (n["status"].as_str()?, n["conclusion"].as_str()) {
+                let state = match (n.k("status").str()?, n.k("conclusion").str()) {
                     ("COMPLETED", Some("SUCCESS")) => GhCheckState::Passed,
                     ("COMPLETED", Some("NEUTRAL" | "SKIPPED" | "STALE")) => GhCheckState::Skipped,
                     ("COMPLETED", _) => GhCheckState::Failed,
@@ -323,21 +324,21 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                     _ => GhCheckState::Queued,
                 };
                 let step = (state == GhCheckState::Running)
-                    .then(|| n["steps"]["nodes"].as_array()?.iter().find(|st| st["status"].as_str() == Some("IN_PROGRESS")).map(|st| s(st, "name")))
+                    .then(|| n.k("steps").k("nodes").items().find(|st| st.k("status").is("IN_PROGRESS")).map(|st| s(st, "name")))
                     .flatten()
                     .unwrap_or_else(|| Str::new_in(a));
                 Some(GhCheck {
                     name: s(n, "name"),
                     state,
-                    workflow: s(&n["checkSuite"]["workflowRun"]["workflow"], "name"),
+                    workflow: s(n.k("checkSuite").k("workflowRun").k("workflow"), "name"),
                     step,
-                    started: unix(n["startedAt"].as_str().unwrap_or_default()),
-                    completed: unix(n["completedAt"].as_str().unwrap_or_default()),
+                    started: unix(n.k("startedAt").str().unwrap_or_default()),
+                    completed: unix(n.k("completedAt").str().unwrap_or_default()),
                     url: s(n, "detailsUrl"),
                 })
             }
             "StatusContext" => {
-                let state = match n["state"].as_str()? {
+                let state = match n.k("state").str()? {
                     "SUCCESS" => GhCheckState::Passed,
                     "FAILURE" | "ERROR" => GhCheckState::Failed,
                     "PENDING" => GhCheckState::Running,
@@ -348,7 +349,7 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                     state,
                     workflow: Str::new_in(a),
                     step: Str::new_in(a),
-                    started: unix(n["createdAt"].as_str().unwrap_or_default()),
+                    started: unix(n.k("createdAt").str().unwrap_or_default()),
                     completed: 0,
                     url: s(n, "targetUrl"),
                 })
@@ -356,7 +357,7 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
             _ => None,
         })
         .collect_in(a);
-    let total = contexts["totalCount"].as_u64().unwrap_or(0).max(checks.len() as u64);
+    let total = contexts.k("totalCount").u64().unwrap_or(0).max(checks.len() as u64);
     GhChecks { checks, total, ..GhChecks::of(r, a) }
 }
 
@@ -407,11 +408,12 @@ fn fetch_checks(r: &GhRef, a: H) -> GhChecks {
     };
     let mut cmd = Command::new("gh");
     cmd.args(["api", "graphql", "--input", "-"]);
-    let run = match run_bounded(cmd, json!({ "query": doc }).to_string().as_bytes(), GH_WAIT, "gh api graphql") {
+    let body = json::line(&value!(in a; { "query": doc }), a);
+    let run = match run_bounded(cmd, body.as_bytes(), GH_WAIT, "gh api graphql") {
         Ok(run) => run,
         Err(e) => return GhChecks::failed(r, proto::text(&format!("{}#{}: {e}", r.repo, r.n), a)),
     };
-    match serde_json::from_slice::<Value>(&run.stdout) {
+    match json::read_bytes(&run.stdout, a) {
         Ok(v) if v.get("data").is_some() || v.get("errors").is_some() => parse_checks(r, &v, a),
         _ => {
             let err = String::from_utf8_lossy(&run.stderr);
@@ -513,7 +515,7 @@ mod tests {
     fn answers_become_items() {
         let refs = [pr("o/a", 1), pr("o/a", 2), issue("o/a", 3), pr("o/a", 4), pr("o/gone", 5)];
         let (_, aliases, bad) = query(&refs);
-        let answer = json!({
+        let answer = value!(in a(); {
             "data": {"r0": {
                 "i0": {"title": "Fix", "state": "OPEN", "isDraft": false, "url": "u", "additions": 3, "deletions": 1,
                        "author": {"login": "ana"}, "body": "b",
@@ -538,7 +540,7 @@ mod tests {
         let none = parse(&refs[..1], &aliases[..1], &[], &Value::Null, a());
         assert_eq!((none[0].state, none[0].error.as_str()), (None, "o/a#1: GitHub's answer has no such pull request"));
         // A refused query (no data, an error on no ref's path) names GitHub's reason, not a missing pull request.
-        let refused = json!({"errors": [{"path": ["fragment Is"], "message": "Fragment Is was defined, but not used"}]});
+        let refused = value!(in a(); {"errors": [{"path": ["fragment Is"], "message": "Fragment Is was defined, but not used"}]});
         let r = parse(&refs[..1], &aliases[..1], &[], &refused, a());
         assert_eq!(r[0].error.as_str(), "o/a#1: Fragment Is was defined, but not used");
     }
@@ -553,7 +555,7 @@ mod tests {
         assert!(doc.contains(&format!("contexts(first: {CHECKS_MAX})")) && doc.contains(&format!("steps(first: {STEPS_MAX})")));
         assert!(checks_query(&issue("o/a", 1)).is_err());
         assert!(checks_query(&pr("x\"){evil}", 2)).is_err());
-        let answer = json!({"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+        let answer = value!(in a(); {"data": {"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
             "totalCount": 60,
             "nodes": [
                 {"__typename": "CheckRun", "name": "Analyze (rust)", "status": "IN_PROGRESS", "conclusion": null,
@@ -577,7 +579,7 @@ mod tests {
         assert_eq!(states, [GhCheckState::Running, GhCheckState::Queued, GhCheckState::Failed, GhCheckState::Skipped, GhCheckState::Running]);
         assert_eq!((c.checks[1].step.as_str(), c.checks[4].name.as_str(), c.checks[4].started), ("", "ci/ext", 60));
         assert!(c.unfinished());
-        let gone = parse_checks(&r, &json!({"data": {"repository": {"pullRequest": null}}, "errors": [{"message": "Could not resolve"}]}), a());
+        let gone = parse_checks(&r, &value!(in a(); {"data": {"repository": {"pullRequest": null}}, "errors": [{"message": "Could not resolve"}]}), a());
         assert_eq!(gone.error.as_str(), "indexable-inc/blaze#1872: Could not resolve");
     }
 

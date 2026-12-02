@@ -51,15 +51,19 @@ pub(super) fn item_or_macro<S: Sink>(
     is_in_extern: bool,
     is_in_trait: bool,
 ) {
-    stdx::ensure_sufficient_stack(|| {
-        item_or_macro_here(p, stop_on_r_curly, is_in_extern, is_in_trait, true)
-    })
+    if p.with_depth(|p| item_or_macro_here(p, stop_on_r_curly, is_in_extern, is_in_trait, true))
+        .is_none()
+    {
+        depth_limit_error(p);
+    }
 }
 
 /// One item and no more, as a macro's `$i:item` takes it: a `;` after the item is the
 /// macro's next token (`($i:item ; $l:lifetime)`), not a stray one of a list of items.
 pub(super) fn item_fragment<S: Sink>(p: &mut Parser<'_, S>) {
-    stdx::ensure_sufficient_stack(|| item_or_macro_here(p, true, true, false, false))
+    if p.with_depth(|p| item_or_macro_here(p, true, true, false, false)).is_none() {
+        depth_limit_error(p);
+    }
 }
 
 fn item_or_macro_here<S: Sink>(
@@ -574,21 +578,20 @@ pub(super) fn macro_call_after_excl<S: Sink>(p: &mut Parser<'_, S>) -> BlockLike
 }
 
 pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
-    stdx::ensure_sufficient_stack(|| token_tree_here(p))
-}
-
-fn token_tree_here<S: Sink>(p: &mut Parser<'_, S>) {
-    let closing_paren_kind = match p.current() {
+    let closing = |kind| match kind {
         T!['{'] => T!['}'],
         T!['('] => T![')'],
         T!['['] => T![']'],
         _ => unreachable!(),
     };
+    let mut closing_paren_kind = closing(p.current());
     let m = p.start();
     p.bump_any();
+
+    // Fast path: flat token tree (no nested delimiters) avoids touching the scratch shelf.
     while !p.at(EOF) && !p.at(closing_paren_kind) {
         match p.current() {
-            T!['{'] | T!['('] | T!['['] => token_tree(p),
+            T!['{'] | T!['('] | T!['['] => break,
             T!['}'] => {
                 p.error("unmatched `}`");
                 m.complete(p, TOKEN_TREE);
@@ -598,6 +601,49 @@ fn token_tree_here<S: Sink>(p: &mut Parser<'_, S>) {
             _ => p.bump_any(),
         }
     }
-    p.expect(closing_paren_kind);
-    m.complete(p, TOKEN_TREE);
+    if !matches!(p.current(), T!['{'] | T!['('] | T!['[']) {
+        p.expect(closing_paren_kind);
+        m.complete(p, TOKEN_TREE);
+        return;
+    }
+
+    let mut current_marker = m.into_raw();
+    blaze_mem::scratch::with_u32s(|stack| {
+        loop {
+            while !p.at(EOF) && !p.at(closing_paren_kind) {
+                match p.current() {
+                    T!['{'] | T!['('] | T!['['] => {
+                        stack.push(current_marker);
+                        stack.push(u32::from(u16::from(closing_paren_kind)));
+                        closing_paren_kind = closing(p.current());
+                        current_marker = p.start().into_raw();
+                        p.bump_any();
+                    }
+                    T!['}'] => {
+                        p.error("unmatched `}`");
+                        Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
+                        match (stack.pop(), stack.pop()) {
+                            (Some(close_raw), Some(marker_raw)) => {
+                                closing_paren_kind = SyntaxKind::from(close_raw as u16);
+                                current_marker = marker_raw;
+                                continue;
+                            }
+                            _ => return,
+                        }
+                    }
+                    T![')'] | T![']'] => p.err_and_bump("unmatched brace"),
+                    _ => p.bump_any(),
+                }
+            }
+            p.expect(closing_paren_kind);
+            Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
+            match (stack.pop(), stack.pop()) {
+                (Some(close_raw), Some(marker_raw)) => {
+                    closing_paren_kind = SyntaxKind::from(close_raw as u16);
+                    current_marker = marker_raw;
+                }
+                _ => return,
+            }
+        }
+    });
 }

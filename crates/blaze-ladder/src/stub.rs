@@ -238,7 +238,7 @@ fn thread_token() -> usize {
     #[cfg(target_os = "macos")]
     { blaze_sys::posix::thread::pthread_self() as usize }
     #[cfg(target_os = "linux")]
-    { unsafe { libc::pthread_self() as usize } }
+    { blaze_sys::posix::thread::thread_id() as usize }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { 0 }
 }

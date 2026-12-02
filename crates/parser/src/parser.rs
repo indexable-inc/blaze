@@ -28,6 +28,9 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// nothing still starts a node or makes an error each turn (or asks to bump at `EOF`), so
     /// counting those, and not every kind test, catches it.
     steps: u32,
+    /// Current syntactic recursion depth, bounded by [`PARSER_DEPTH_LIMIT`] via
+    /// [`Parser::with_depth`] and [`Parser::with_depth_or`].
+    depth: u32,
     /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
     outline: bool,
     /// Which tokens are a `{` some `}` closes ([`Parser::curly_closes`]), made when first asked.
@@ -56,6 +59,14 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
 }
 
 const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15_000_000 };
+
+/// Maximum syntactic nesting depth before the parser stops recursing and emits an error.
+///
+/// Iterative constructs (`else if` chains, `#[cfg]`/`#[cfg_attr]`, macro token trees, left-
+/// associative binary chains, postfix chains, `|` patterns/unions) use O(1) stack and do not
+/// count against this limit. 256 levels of true nesting covers real Rust code (twice rustc's
+/// default `#![recursion_limit]`) while staying safely within a 2 MiB debug thread stack.
+const PARSER_DEPTH_LIMIT: u32 = 256;
 
 impl<'t> Parser<'t> {
     pub(super) fn new(inp: impl Into<Tokens<'t>>) -> Parser<'t> {
@@ -87,6 +98,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             pos: 0,
             sink,
             steps: 0,
+            depth: 0,
             outline,
             closed_curlies: None,
             bare_pattern_types: true,
@@ -311,6 +323,41 @@ impl<'t, S: Sink> Parser<'t, S> {
     fn step(&mut self) {
         assert!((self.steps as usize) < PARSER_STEP_LIMIT, "the parser seems stuck");
         self.steps += 1;
+    }
+
+    /// Runs `parse` one recursion level deeper, returning `Some(result)` while below
+    /// [`PARSER_DEPTH_LIMIT`], or `None` without calling `parse` once the limit is reached.
+    #[inline]
+    pub(crate) fn with_depth<R>(
+        &mut self,
+        parse: impl FnOnce(&mut Parser<'t, S>) -> R,
+    ) -> Option<R> {
+        if self.depth >= PARSER_DEPTH_LIMIT {
+            return None;
+        }
+        self.depth += 1;
+        let out = parse(self);
+        self.depth -= 1;
+        Some(out)
+    }
+
+    /// Runs `parse` one recursion level deeper, or runs `on_limit` if [`PARSER_DEPTH_LIMIT`] has
+    /// been reached. Passes `state` (such as an owned [`Marker`]) linearly to whichever branch
+    /// runs.
+    #[inline]
+    pub(crate) fn with_depth_or<T, R>(
+        &mut self,
+        state: T,
+        parse: impl FnOnce(&mut Parser<'t, S>, T) -> R,
+        on_limit: impl FnOnce(&mut Parser<'t, S>, T) -> R,
+    ) -> R {
+        if self.depth >= PARSER_DEPTH_LIMIT {
+            return on_limit(self, state);
+        }
+        self.depth += 1;
+        let out = parse(self, state);
+        self.depth -= 1;
+        out
     }
 
     /// Whether the current token starts a fragment a macro transcribed, which goes on no

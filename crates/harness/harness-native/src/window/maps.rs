@@ -634,7 +634,7 @@ impl Maps {
     /// This frame's cards (main view points at zoom `zoom`) under their maps: each placed, cut, rounded and in its
     /// appearance, its places set when they changed; the maps of cards no longer painted removed. A place card over
     /// a map that moved, changed its places or went closes.
-    pub fn sync(&mut self, window: &NSWindow, cards: &[MapCard], zoom: f32) {
+    pub fn sync(&mut self, window: &NSWindow, cards: &[MapCard], zoom: f32, alloc: crate::proto::H) {
         let delegate = &self.delegate;
         self.cards.retain(|c| {
             let keep = cards.iter().any(|m| m.id == c.id);
@@ -699,7 +699,7 @@ impl Maps {
             }
             // Its places, once it has a size to look at them in.
             if shown && card.spec.as_deref() != Some(m.spec.as_str()) {
-                match serde_json::from_str::<serde_json::Value>(&m.spec).map_err(|e| e.to_string()).and_then(|v| Places::parse(&v)) {
+                match crate::proto::parse_json(&m.spec, alloc).map_err(|e| e.to_string()).and_then(|v| Places::parse(&v)) {
                     Ok(places) => {
                         self.delegate.close_soon_on(&card.map);
                         show(card, &places, &self.delegate);

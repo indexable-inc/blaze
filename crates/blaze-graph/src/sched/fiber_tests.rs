@@ -1003,9 +1003,9 @@ fn a_wait_through_a_jobs_cx_from_another_thread_panics() {
     assert!(work.refused.load(Ordering::Relaxed), "a wait off the job's fiber went through");
 }
 
-/// Jobs recurse through `stdx::ensure_sufficient_stack` far past their fiber's 256 KiB and
-/// wait at the bottom, inside a grown segment, on two cores: the stack grows instead of
-/// overflowing, and each job finds its own limit after each wait, wherever it resumes.
+/// Jobs recurse through `stdx::ensure_sufficient_stack` inside their fiber's 256 KiB stack and
+/// wait at the bottom on two cores: each job sees its fiber stack limit, keeps it across waits
+/// wherever it resumes, and leaves the joining non-fiber thread with limit 0.
 struct Deep {
     ended: AtomicU32,
 }
@@ -1036,14 +1036,16 @@ impl Work for &'static Deep {
     fn run(&self, cx: &Cx<'_, Self>, (): ()) {
         let outer = stdx::fiber_stack_limit();
         assert_ne!(outer, 0);
-        recurse(cx, 4096);
-        assert_eq!(stdx::fiber_stack_limit(), outer, "the grown segments' limits were put back");
+        // 32 × 1 KiB frames (~40 KiB in debug) stay comfortably within the 256 KiB test fiber
+        // stack (`stacker` segment growth is gone; production fibers use 16 MiB stacks).
+        recurse(cx, 32);
+        assert_eq!(stdx::fiber_stack_limit(), outer, "the fiber stack limit was preserved");
         self.ended.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[test]
-fn a_job_recursing_past_its_fiber_stack_grows_and_keeps_its_limit_across_waits() {
+fn a_job_keeps_its_fiber_stack_limit_across_waits() {
     static WORK: OnceLock<Deep> = OnceLock::new();
     let work = WORK.get_or_init(|| Deep { ended: AtomicU32::new(0) });
     let driver = start(Cores::flat(2).unwrap(), work);

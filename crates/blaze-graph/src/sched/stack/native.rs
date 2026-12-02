@@ -289,42 +289,18 @@ impl<I, O> Drop for Stackful<I, O> {
     }
 }
 
-/// The calling thread's own stack, `[low, high)`: Linux's `pthread_getattr_np` (glibc's range
-/// leaves the guard page out), macOS's `pthread_get_stackaddr_np` (the high end) and
-/// `pthread_get_stacksize_np`. Not for a process's main thread on Linux, whose range is the
-/// stack limit's, not all of it mapped.
-#[cfg(target_os = "linux")]
+/// The calling thread's own stack, `[low, high)`: Linux's `/proc/self/maps` VMA holding the
+/// current stack pointer (excluding the `PROT_NONE` guard page), macOS's
+/// `pthread_get_stackaddr_np` and `pthread_get_stacksize_np`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn thread_stack() -> Result<(usize, usize), StackError> {
-    // The pthread calls answer an error number, 1 to 4095, which a `u16` holds.
-    let refused = |call: &'static str, rc: i32| StackError::ThreadStack {
-        call,
-        errno: blaze_sys::Errno::from_raw(rc as u16),
-    };
-    // SAFETY: an attribute object of the C library's, zeroed as `pthread_getattr_np` wants it
-    // before it fills it.
-    let mut attr: libc::pthread_attr_t = unsafe { core::mem::zeroed() };
-    // SAFETY: `attr` is a live local the call fills; the thread is the caller's own.
-    // alloc: glibc's attribute may hold a CPU set, freed by the destroy below
-    let rc = unsafe { libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) };
-    if rc != 0 {
-        return Err(refused("pthread_getattr_np", rc));
-    }
-    let (mut addr, mut size) = (core::ptr::null_mut(), 0usize);
-    // SAFETY: `attr` was filled above; both out-pointers are live locals.
-    let rc = unsafe { libc::pthread_attr_getstack(&raw const attr, &raw mut addr, &raw mut size) };
-    // SAFETY: filled by `pthread_getattr_np` above and destroyed once.
-    unsafe { libc::pthread_attr_destroy(&raw mut attr) };
-    if rc != 0 {
-        return Err(refused("pthread_attr_getstack", rc));
-    }
-    Ok((addr.addr(), addr.addr() + size))
-}
-
-#[cfg(target_os = "macos")]
-fn thread_stack() -> Result<(usize, usize), StackError> {
+    #[cfg(target_os = "linux")]
+    const CALL: &str = "this_thread_stack(/proc/self/maps)";
+    #[cfg(target_os = "macos")]
+    const CALL: &str = "pthread_get_stackaddr_np";
     blaze_sys::posix::thread::this_thread_stack()
         .map(|stack| (stack.low, stack.high))
-        .map_err(|errno| StackError::ThreadStack { call: "pthread_get_stackaddr_np", errno })
+        .map_err(|errno| StackError::ThreadStack { call: CALL, errno })
 }
 
 /// How far below the calling frame the advice stops: room for the frames of the call that
@@ -367,11 +343,10 @@ pub fn give_back_below_here() -> Result<usize, StackError> {
     if !(low..high).contains(&here) {
         return Err(StackError::Outside { here, low, high });
     }
-    // SAFETY: reads a constant of the system.
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        .ok()
-        .filter(|it| it.is_power_of_two())
-        .ok_or(StackError::PageSize)?;
+    let page = blaze_mem::page_size();
+    if !page.is_power_of_two() {
+        return Err(StackError::PageSize);
+    }
     let from = (low + page - 1) & !(page - 1);
     let to = here.saturating_sub(BELOW_HERE) & !(page - 1);
     if to <= from {

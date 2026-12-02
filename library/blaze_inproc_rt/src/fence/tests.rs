@@ -1,12 +1,11 @@
 //! The fence's real code: its rules one by one over plain words, and a stress test of threads
 //! calling through a slot the daemon keeps moving while it poisons what the fence frees.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use blaze_ids::rng::SplitMix64;
-use parking_lot::Mutex;
 
 use super::*;
 
@@ -345,12 +344,12 @@ fn threads_never_run_freed_code() {
                         break;
                     }
                     // The OS lists a thread from before it runs to after it ended.
-                    world.listed.lock().push(tid);
+                    world.listed.lock().unwrap_or_else(PoisonError::into_inner).push(tid);
                     let inner = Arc::clone(&world);
                     let abrupt = generation % 3 == 2;
                     let seed = lane * 31 + generation + 1;
                     std::thread::spawn(move || worker(&inner, tid, seed, abrupt)).join().unwrap();
-                    world.listed.lock().retain(|it| *it != tid);
+                    world.listed.lock().unwrap_or_else(PoisonError::into_inner).retain(|it| *it != tid);
                 }
             })
         })
@@ -369,7 +368,7 @@ fn threads_never_run_freed_code() {
                    listed: &mut Vec<u64>| {
         let births = fences.births();
         listed.clear();
-        listed.extend_from_slice(&world.listed.lock());
+        listed.extend_from_slice(&world.listed.lock().unwrap_or_else(PoisonError::into_inner));
         let Some(oldest) = fences.oldest(births, &[(PID, listed.as_slice())]) else { return 0 };
         let mut count = 0;
         limbo.retain(|&(grace, entry, range)| {

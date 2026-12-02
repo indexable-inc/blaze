@@ -11,8 +11,8 @@ use harness_native_ui_browser_api::BrowserView;
 /// JavaScript number). None for anything else.
 pub(in crate::app) fn view_id(v: &Value) -> Option<u64> {
     let n = match v {
-        Value::Number(n) => n.as_u64()?,
-        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
+        Value::Int(n) => n.as_u64()?,
+        Value::Text(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok()?,
         _ => return None,
     };
     (n > 0).then_some(n)
@@ -28,10 +28,10 @@ pub(super) fn check(node: &Value) -> Option<String> {
         }
         (v, Value::Null) => match view_id(v) {
             Some(_) => None,
-            None => Some(format!("<Browser> view is {v}, not a harness browser view id (page.view, a whole number above 0)")),
+            None => Some(format!("<Browser> view is {v:?}, not a harness browser view id (page.view, a whole number above 0)")),
         },
-        (Value::Null, Value::String(s)) if src_ok(s) => None,
-        (Value::Null, Value::String(s)) => {
+        (Value::Null, Value::Text(s)) if src_ok(s.as_str()) => None,
+        (Value::Null, Value::Text(s)) => {
             let said: String = s.chars().take(48).collect();
             Some(format!("<Browser> src \u{201C}{said}\u{201D} is not an http(s) URL"))
         }

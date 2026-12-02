@@ -11,7 +11,7 @@ use std::sync::Arc;
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_fetch::pack::{Builder, Kind, Limits, Mode, PackView};
 use blaze_ids::ContentId;
-use blaze_wasi::{Errno, Open, ROOT_FD, System};
+use crate::vfs::{Errno, Open, ROOT_FD, System};
 
 use super::{FetchedTreeError, Populated, Script, ScriptRoot, ScriptSandbox, Tree, fetched_tree, mem_tree};
 use crate::script_sandbox::dep_mount::DepViews;

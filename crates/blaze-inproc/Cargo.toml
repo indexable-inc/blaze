@@ -28,7 +28,6 @@ blaze-spin.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 blaze-sys.workspace = true
-libc.workspace = true
 
 [lints]
 workspace = true

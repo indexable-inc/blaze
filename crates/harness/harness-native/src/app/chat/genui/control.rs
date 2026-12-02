@@ -97,71 +97,81 @@ struct Spec {
 }
 
 impl Spec {
-    fn value(&self) -> Value {
-        let n = |x: f64| if x.is_finite() { serde_json::json!(x) } else { Value::Null };
-        serde_json::json!({
+    fn value(&self, a: crate::proto::H) -> Value {
+        let n = |x: f64| if x.is_finite() { Value::Float(x) } else { Value::Null };
+        blaze_data::value!(in a; {
             "cell": self.cell, "node": self.node, "k": self.k.name(), "change": self.change, "submit": self.submit,
             "min": n(self.min), "max": n(self.max), "step": n(self.step), "recommendation": self.recommendation,
         })
     }
 
-    fn action(&self) -> String {
-        format!("ui:{}", self.value())
+    fn action(&self, a: crate::proto::H) -> String {
+        format!("ui:{}", crate::proto::compact(&self.value(a), a))
     }
 
     fn parse(v: &Value) -> Option<Self> {
-        let text = |k: &str| v[k].as_str().map(str::to_owned);
+        let text = |k: &str| at(v, k).as_str().map(str::to_owned);
         Some(Spec {
             cell: text("cell")?,
-            node: v["node"].as_u64()?,
-            k: Kind::of(v["k"].as_str()?)?,
+            node: at(v, "node").as_u64()?,
+            k: Kind::of(at(v, "k").as_str()?)?,
             change: text("change"),
             submit: text("submit"),
             recommendation: text("recommendation"),
-            min: v["min"].as_f64().unwrap_or(f64::NEG_INFINITY),
-            max: v["max"].as_f64().unwrap_or(f64::INFINITY),
-            step: v["step"].as_f64().unwrap_or(0.0),
+            min: at(v, "min").as_f64().unwrap_or(f64::NEG_INFINITY),
+            max: at(v, "max").as_f64().unwrap_or(f64::INFINITY),
+            step: at(v, "step").as_f64().unwrap_or(0.0),
         })
     }
 
     /// The spec in entity `e`'s Action, when it is a stateful control's.
-    fn of(e: EntityView<'_>) -> Option<Self> {
-        let a = e.try_cloned::<&Action>()?;
-        let json = a.name.as_str().strip_prefix("ui:")?;
+    fn of(e: EntityView<'_>, a: crate::proto::H) -> Option<Self> {
+        let act = e.try_cloned::<&Action>()?;
+        let json = act.name.as_str().strip_prefix("ui:")?;
         if !json.starts_with('{') {
             return None;
         }
-        Self::parse(&serde_json::from_str(json).ok()?)
+        Self::parse(&crate::proto::parse_json(json, a).ok()?)
     }
 }
 
 /// The Action of a press that sends `value` to `handler` of `cell`.
-pub(super) fn send(cell: &str, handler: &str, value: Value) -> String {
-    format!("ui:{}", serde_json::json!([cell, handler, value]))
+pub(super) fn send(cell: &str, handler: &str, value: Value, a: crate::proto::H) -> String {
+    let v = blaze_data::value!(in a; [cell, handler, value]);
+    format!("ui:{}", crate::proto::compact(&v, a))
 }
 
 /// The Action of a press that sends each of `events` (handler, value) to `cell`, in order: one event as [`send`] has it,
 /// more as a list of them (an Accordion's close-then-open, a Menu's pick-then-close).
-pub(super) fn sends(cell: &str, events: &[(String, Value)]) -> String {
+pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) -> String {
     match events {
-        [(h, v)] => send(cell, h, v.clone()),
-        _ => format!("ui:{}", Value::Array(events.iter().map(|(h, v)| serde_json::json!([cell, h, v])).collect())),
+        [(h, v)] => send(cell, h, v.clone(), a),
+        _ => {
+            let mut list = crate::proto::List::with_capacity_in(events.len(), a);
+            for (h, v) in events {
+                list.push(blaze_data::value!(in a; [cell, h, v]));
+            }
+            format!("ui:{}", crate::proto::compact(&Value::List(list), a))
+        }
     }
 }
 
 /// The Action of a press that does more than send `events` (handler, value) to `cell`: opens `open` first (an `open:`
 /// target, src/open.rs; Option shows it in the Finder), and shuts the context menu `shut` here.
-pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, shut: Option<u64>) -> String {
-    let send: Vec<Value> = events.iter().map(|(h, v)| serde_json::json!([cell, h, v])).collect();
-    let mut o = serde_json::Map::new();
-    o.insert("send".to_owned(), Value::Array(send));
+pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, shut: Option<u64>, a: crate::proto::H) -> String {
+    let mut send = crate::proto::List::with_capacity_in(events.len(), a);
+    for (h, v) in events {
+        send.push(blaze_data::value!(in a; [cell, h, v]));
+    }
+    let mut o = crate::proto::Map::new_in(a);
+    o.insert(crate::proto::text("send", a), Value::List(send));
     if let Some(t) = open {
-        o.insert("open".to_owned(), Value::String(t.to_owned()));
+        o.insert(crate::proto::text("open", a), Value::Text(crate::proto::text(t, a)));
     }
     if let Some(n) = shut {
-        o.insert("shut".to_owned(), Value::from(n));
+        o.insert(crate::proto::text("shut", a), Value::Int(blaze_data::Int::from_u64(n)));
     }
-    format!("ui:{}", Value::Object(o))
+    format!("ui:{}", crate::proto::compact(&Value::Map(o), a))
 }
 
 /// The controls in use: the field that has the keys (its own words, authoritative until it lets them go), the slider
@@ -225,8 +235,8 @@ pub(super) fn scrubbing(live: &Live) -> Option<(u64, f64)> {
 
 /// The Action of video `node`'s scrub rail in cell `cell`: dragged as a slider over 0 to `duration` seconds, to a
 /// millisecond; it seeks the player and sends nothing itself (its timeupdate does: genui/surface.rs).
-pub(super) fn scrub_action(cell: &str, node: u64, duration: f64) -> String {
-    Spec { cell: cell.to_owned(), node, k: Kind::Scrub, change: None, submit: None, recommendation: None, min: 0.0, max: duration.max(0.001), step: 0.001 }.action()
+pub(super) fn scrub_action(cell: &str, node: u64, duration: f64, a: crate::proto::H) -> String {
+    Spec { cell: cell.to_owned(), node, k: Kind::Scrub, change: None, submit: None, recommendation: None, min: 0.0, max: duration.max(0.001), step: 0.001 }.action(a)
 }
 
 /// A split's ratio as dragged (`at`) while the tree still says `from`.
@@ -300,8 +310,8 @@ fn pending_text(live: &mut Live, node: u64, value: String) -> String {
     value
 }
 
-fn retire_field(live: &mut Live, f: Field) -> Option<Out> {
-    let out = commit(&f);
+fn retire_field(live: &mut Live, f: Field, a: crate::proto::H) -> Option<Out> {
+    let out = commit(&f, a);
     // Numbers commit a parsed, bounded value and restore their canonical tree representation on blur. Text fields
     // retain exactly what was typed; an asynchronous older tree must not replace it between blur and refocus.
     if matches!(f.spec.k, Kind::Input | Kind::Area | Kind::Question) {
@@ -344,46 +354,47 @@ pub(super) fn describe(v: &Value) -> &'static str {
     match v {
         Value::Null => "missing",
         Value::Bool(_) => "a bool",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "a list",
-        Value::Object(_) => "an object",
+        Value::Int(_) | Value::Float(_) => "a number",
+        Value::Text(_) => "a string",
+        Value::Bytes(_) => "bytes",
+        Value::List(_) => "a list",
+        Value::Map(_) => "an object",
     }
 }
 
 /// Why control `node` is not drawn: a prop of a kind it cannot be (a handler that is not a handler's id, a toggle's value
 /// that is not a bool, a slider's bounds the wrong way round, options that are not a list), named with the element.
 pub(super) fn check(node: &Value) -> Option<String> {
-    let kind = node["type"].as_str().unwrap_or("");
-    let p = &node["props"];
-    let bad = |name: &str, want: &str| Some(format!("<{kind}> {name} is {}, not {want}", describe(&p[name])));
+    let kind = at(node, "type").as_str().unwrap_or("");
+    let p = at(node, "props");
+    let bad = |name: &str, want: &str| Some(format!("<{kind}> {name} is {}, not {want}", describe(at(p, name))));
     for h in ["onClick", "onChange", "onSubmit"] {
-        if !matches!(p[h], Value::Null | Value::String(_)) {
+        if !matches!(at(p, h), Value::Null | Value::Text(_)) {
             return bad(h, "a handler");
         }
     }
-    if !matches!(p["disabled"], Value::Null | Value::Bool(_)) {
+    if !matches!(at(p, "disabled"), Value::Null | Value::Bool(_)) {
         return bad("disabled", "true or false");
     }
     for name in ["label", "placeholder"] {
-        if matches!(p[name], Value::Array(_) | Value::Object(_)) {
+        if matches!(at(p, name), Value::List(_) | Value::Map(_)) {
             return bad(name, "words");
         }
     }
-    let number = |name: &str| match &p[name] {
+    let number = |name: &str| match at(p, name) {
         Value::Null => Ok(None),
-        Value::Number(n) => Ok(n.as_f64()),
+        v @ (Value::Int(_) | Value::Float(_)) => Ok(v.as_f64()),
         _ => Err(bad(name, "a number")),
     };
     match kind {
-        "Button" => match &p["tone"] {
+        "Button" => match at(p, "tone") {
             Value::Null => None,
-            Value::String(t) if matches!(t.as_str(), "" | "accent" | "error" | "success" | "warning" | "muted") => None,
+            Value::Text(t) if matches!(t.as_str(), "" | "accent" | "error" | "success" | "warning" | "muted") => None,
             _ => bad("tone", "accent, error, success, warning or muted"),
         },
         "Toggle" | "Checkbox" => {
             let key = if kind == "Toggle" { "value" } else { "checked" };
-            (!matches!(p[key], Value::Null | Value::Bool(_))).then(|| bad(key, "true or false")).flatten()
+            (!matches!(at(p, key), Value::Null | Value::Bool(_))).then(|| bad(key, "true or false")).flatten()
         }
         "Slider" | "NumberField" => {
             let mut got = [None; 4];
@@ -403,7 +414,7 @@ pub(super) fn check(node: &Value) -> Option<String> {
             step.is_some_and(|s| s <= 0.0).then(|| bad("step", "a number above 0")).flatten()
         }
         "Input" | "TextArea" => {
-            if !matches!(p["value"], Value::Null | Value::String(_) | Value::Number(_)) {
+            if !matches!(at(p, "value"), Value::Null | Value::Text(_) | Value::Int(_) | Value::Float(_)) {
                 return bad("value", "words");
             }
             match number("lines") {
@@ -420,9 +431,9 @@ pub(super) fn check(node: &Value) -> Option<String> {
 /// The prefab control `node` is drawn from when its props pick one of its type's looks: a button's tone, a toggle on, a
 /// box checked, radio dots along a row.
 pub(super) fn prefab(kind: &str, node: &Value) -> Option<&'static str> {
-    let p = &node["props"];
+    let p = at(node, "props");
     Some(match kind {
-        "Button" => match p["tone"].as_str() {
+        "Button" => match at(p, "tone").as_str() {
             Some("accent") => "hn.GenButtonAccent",
             Some("error") => "hn.GenButtonError",
             Some("success") => "hn.GenButtonSuccess",
@@ -430,9 +441,9 @@ pub(super) fn prefab(kind: &str, node: &Value) -> Option<&'static str> {
             Some("muted") => "hn.GenButtonMuted",
             _ => return None,
         },
-        "Toggle" if p["value"] == true => "hn.GenToggleOn",
-        "Checkbox" if p["checked"] == true => "hn.GenCheckboxOn",
-        "Radio" if p["row"] == true => "hn.GenRadioRow",
+        "Toggle" if *at(p, "value") == true => "hn.GenToggleOn",
+        "Checkbox" if *at(p, "checked") == true => "hn.GenCheckboxOn",
+        "Radio" if *at(p, "row") == true => "hn.GenRadioRow",
         _ => return None,
     })
 }
@@ -440,16 +451,16 @@ pub(super) fn prefab(kind: &str, node: &Value) -> Option<&'static str> {
 /// A Select's, Choice's or Radio's options as (label, value), at most [`MAX_OPTIONS`]: `{label, value}` records (a
 /// record without a label shows its value) or bare values, each its own label.
 fn options(node: &Value) -> Result<Vec<(String, Value)>, String> {
-    let kind = node["type"].as_str().unwrap_or("");
+    let kind = at(node, "type").as_str().unwrap_or("");
     let given = prop(node, "options");
-    let Some(all) = given.as_array() else {
+    let Some(all) = given.as_list() else {
         return Err(format!("<{kind}> options is {}, not a list: options={{[{{label: 'A', value: 'a'}}]}}", describe(given)));
     };
     all.iter()
         .take(MAX_OPTIONS)
         .enumerate()
         .map(|(i, o)| match o {
-            Value::Object(m) => {
+            Value::Map(m) => {
                 let value = m.get("value").or_else(|| m.get("label")).filter(|v| !v.is_null());
                 let Some(value) = value else {
                     return Err(format!("<{kind}> options[{i}] has no value: {{label: 'A', value: 'a'}}"));
@@ -460,17 +471,14 @@ fn options(node: &Value) -> Result<Vec<(String, Value)>, String> {
                 };
                 Ok((label, value.clone()))
             }
-            Value::Null | Value::Array(_) => Err(format!("<{kind}> options[{i}] is {}, not an option", describe(o))),
+            Value::Null | Value::List(_) => Err(format!("<{kind}> options[{i}] is {}, not an option", describe(o))),
             v => Ok((shown(v), v.clone())),
         })
         .collect()
 }
 
 fn shown(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        v => v.to_string(),
-    }
+    super::super::cell_text(v)
 }
 
 /// Whether `a` is `b` (an option's value against `selected`): equal JSON, numbers by value (1 and 1.0 are one).
@@ -518,7 +526,13 @@ fn bounded(x: f64, min: f64, max: f64, step: f64) -> f64 {
 
 /// A number as the kernel reads it back: an integer when it is one.
 fn num_value(v: f64) -> Value {
-    if v.fract() == 0.0 && v.abs() < 9.0e15 { serde_json::json!(v as i64) } else { serde_json::json!(v) }
+    if v.fract() == 0.0 && v.abs() < 9.0e15 {
+        Value::Int(blaze_data::Int::from_i64(v as i64))
+    } else if v.is_finite() {
+        Value::Float(v)
+    } else {
+        Value::Null
+    }
 }
 
 /// A number as shown: with its step's places, or its own when it has more.
@@ -610,7 +624,7 @@ fn edge_of(world: WorldRef<'_>, prefab: &str, part: &str) -> Option<Edge> {
 /// A Button that is a Popover's or Menu's trigger (`within`) sends the trigger's toggle after its own click, and is not
 /// faded for having no onClick of its own.
 pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b: &mut Budget<'_, '_>) {
-    let cell = b.cell;
+    let (cell, a) = (b.cell, b.fx.shared());
     let label = words(node, "label");
     match kind {
         "Button" => {
@@ -625,7 +639,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
             {
                 events.extend(t.iter().cloned());
             }
-            arm(v, (!events.is_empty()).then(|| sends(cell, &events)).as_deref());
+            arm(v, (!events.is_empty()).then(|| sends(cell, &events, a)).as_deref());
             inert(v, events.is_empty());
         }
         "Toggle" | "Checkbox" => {
@@ -645,7 +659,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
                 t.icon(CHECK);
             }
             let h = handler(node, "onChange");
-            arm(v, h.as_deref().map(|h| send(cell, h, Value::Bool(!on))).as_deref());
+            arm(v, h.as_deref().map(|h| send(cell, h, Value::Bool(!on), a)).as_deref());
             inert(v, h.is_none());
         }
         "Radio" | "Choice" => {
@@ -659,7 +673,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
                 if let Some(l) = item.part("label") {
                     l.text(text);
                 }
-                arm(item, h.as_deref().map(|h| send(cell, h, value.clone())).as_deref());
+                arm(item, h.as_deref().map(|h| send(cell, h, value.clone(), a)).as_deref());
             });
         }
         "Slider" => slider(v, node, &label, b),
@@ -678,7 +692,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
                 }
                 // At a bound its sign has nowhere to go: faded, and it takes no press.
                 let moves = value.is_none_or(|v| to != v);
-                arm(s, h.as_deref().filter(|_| moves).map(|h| send(cell, h, num_value(to))).as_deref());
+                arm(s, h.as_deref().filter(|_| moves).map(|h| send(cell, h, num_value(to), a)).as_deref());
                 inert(s, h.is_some() && !moves);
             }
             let spec = Spec { cell: cell.to_owned(), node: v.id(), k: Kind::Number, change: h, submit: None, recommendation: None, min, max, step };
@@ -742,7 +756,7 @@ fn slider(v: View<'_>, node: &Value, label: &str, b: &mut Budget<'_, '_>) {
                 p.set(s);
             }
         }
-        arm(rail, spec.change.is_some().then(|| spec.action()).as_deref());
+        arm(rail, spec.change.is_some().then(|| spec.action(b.fx.shared())).as_deref());
     }
     if let Some(t) = body.part("value") {
         t.text(&fmt_num(value, step));
@@ -781,7 +795,7 @@ pub(super) fn split(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b:
         }
     }
     if let Some(rule) = v.part("rule") {
-        arm(rule, Some(&spec.action()));
+        arm(rule, Some(&spec.action(b.fx.shared())));
     }
     for (part, kid) in [("a", kids.first()), ("b", kids.get(1))] {
         if let (Some(p), Some(kid)) = (v.part(part), kid) {
@@ -791,12 +805,12 @@ pub(super) fn split(v: View<'_>, node: &Value, kids: &[&Value], depth: usize, b:
 }
 
 /// The Action of a toast's plate: a press hides it and sends its onDismiss (when it has one).
-pub(super) fn toast_action(cell: &str, node: u64, dismiss: Option<String>) -> String {
-    Spec { cell: cell.to_owned(), node, k: Kind::Toast, change: dismiss, submit: None, recommendation: None, min: 0.0, max: 0.0, step: 0.0 }.action()
+pub(super) fn toast_action(cell: &str, node: u64, dismiss: Option<String>, a: crate::proto::H) -> String {
+    Spec { cell: cell.to_owned(), node, k: Kind::Toast, change: dismiss, submit: None, recommendation: None, min: 0.0, max: 0.0, step: 0.0 }.action(a)
 }
 
 fn select(v: View<'_>, node: &Value, label: &str, b: &mut Budget<'_, '_>) {
-    let cell = b.cell;
+    let (cell, a) = (b.cell, b.fx.shared());
     let opts = options(node).unwrap_or_default();
     let sel = prop(node, "selected");
     let h = handler(node, "onChange");
@@ -816,7 +830,7 @@ fn select(v: View<'_>, node: &Value, label: &str, b: &mut Budget<'_, '_>) {
         c.icon(CHEVRON);
     }
     let spec = Spec { cell: cell.to_owned(), node: v.id(), k: Kind::Select, change: h.clone(), submit: None, recommendation: None, min: 0.0, max: 0.0, step: 0.0 };
-    arm(button, h.is_some().then(|| spec.action()).as_deref());
+    arm(button, h.is_some().then(|| spec.action(a)).as_deref());
     if let Some(menu) = v.part("menu") {
         let rows = opts.iter().enumerate().map(|(i, o)| {
             (format!("o{i}"), if same(sel, &o.1) { "hn.GenSelectOptionOn" } else { "hn.GenSelectOption" }, o)
@@ -828,7 +842,7 @@ fn select(v: View<'_>, node: &Value, label: &str, b: &mut Budget<'_, '_>) {
             if let Some(l) = o.part("label") {
                 l.text(text);
             }
-            arm(o, h.as_deref().map(|h| send(cell, h, value.clone())).as_deref());
+            arm(o, h.as_deref().map(|h| send(cell, h, value.clone(), a)).as_deref());
         });
     }
 }
@@ -903,13 +917,14 @@ fn field(bx: View<'_>, edged: View<'_>, spec: &Spec, value: String, placeholder:
         edged.set(e);
     }
     let takes = spec.change.is_some() || spec.submit.is_some();
-    arm(bx, takes.then(|| spec.action()).as_deref());
+    arm(bx, takes.then(|| spec.action(b.fx.shared())).as_deref());
     shown
 }
 
 /// A Question's response uses the same one-line editor, selection, caret, IME and focus path as Input. Its submit
 /// Action names the field, so dispatch can read the live draft even before the debounced onChange reaches the kernel.
 pub(super) fn question_field(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> (String, bool, bool) {
+    let a = b.fx.shared();
     let spec = Spec {
         cell: b.cell.to_owned(), node: v.id(), k: Kind::Question,
         change: handler(node, "onChange"), submit: handler(node, "onSubmit"),
@@ -922,37 +937,39 @@ pub(super) fn question_field(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) 
     } else { value };
     let has_text = !shown.trim().is_empty();
     let enabled = spec.submit.is_some() && (has_text || spec.recommendation.is_some());
-    let mut action = spec.value();
-    action["questionSubmit"] = Value::Bool(true);
-    (format!("ui:{action}"), enabled, has_text)
+    let mut action = spec.value(a);
+    if let Some(m) = action.as_map_mut() {
+        m.insert(crate::proto::text("questionSubmit", a), Value::Bool(true));
+    }
+    (format!("ui:{}", crate::proto::compact(&action, a)), enabled, has_text)
 }
 
 /// A recommendation is sent only by explicit submission; blank text with no recommendation sends
 /// nothing. Every text submission flushes the actual field words before its answer, in that order.
-fn question_events(spec: &Spec, text: &str) -> Vec<Out> {
+fn question_events(spec: &Spec, text: &str, a: crate::proto::H) -> Vec<Out> {
     if spec.submit.is_none() {
         return Vec::new();
     }
     let answer = if text.trim().is_empty() { spec.recommendation.as_deref() } else { Some(text) };
     let Some(answer) = answer else { return Vec::new() };
     let mut out = Vec::with_capacity(2);
-    out.extend(Out::new(spec, spec.change.as_ref(), Value::String(text.to_owned())));
-    out.extend(Out::new(spec, spec.submit.as_ref(), Value::String(answer.to_owned())));
+    out.extend(Out::new(spec, spec.change.as_ref(), Value::Text(crate::proto::text(text, a))));
+    out.extend(Out::new(spec, spec.submit.as_ref(), Value::Text(crate::proto::text(answer, a))));
     out
 }
 
-fn question_dispatch(w: WorldRef<'_>, live: &Live, spec: &Spec) -> Vec<Out> {
+fn question_dispatch(w: WorldRef<'_>, live: &Live, spec: &Spec, a: crate::proto::H) -> Vec<Out> {
     if spec.k != Kind::Question || !w.entity_from_id(spec.node).is_alive() {
         return Vec::new();
     }
     if let Some(f) = live.field.as_ref().filter(|f| f.spec.node == spec.node) {
-        return question_events(spec, &f.draft.text);
+        return question_events(spec, &f.draft.text, a);
     }
     if let Some(kept) = live.pending_text.get(&spec.node) {
-        return question_events(spec, &kept.text);
+        return question_events(spec, &kept.text, a);
     }
     let text = text_node(w, spec).and_then(|t| t.entity().try_cloned::<&Text>());
-    text.map_or_else(Vec::new, |t| question_events(spec, t.s.as_str()))
+    text.map_or_else(Vec::new, |t| question_events(spec, t.s.as_str(), a))
 }
 
 // ---- Using them ----
@@ -978,9 +995,9 @@ impl App {
 
     /// A press on a control (app.rs `actions`, `ui:` and the rest): send an event as it is, or use a stateful control.
     pub(in crate::app) fn genui_action(&mut self, payload: &str) {
-        let parsed: Result<Value, _> = serde_json::from_str(payload);
-        match parsed {
-            Ok(Value::Array(a)) if a.len() == 3 && a[0].is_string() => {
+        let parsed = crate::proto::parse_json(payload, self.shared);
+        match parsed.as_ref() {
+            Ok(Value::List(a)) if a.len() == 3 && a[0].as_str().is_some() => {
                 let (Some(cell), Some(handler)) = (a[0].as_str(), a[1].as_str()) else {
                     eprintln!("harness-native: genui: a press's event names no cell and handler: {payload}");
                     return;
@@ -990,11 +1007,15 @@ impl App {
             }
             // Events sent in order (an Accordion's close-then-open, a Menu's pick-then-close): each [cell, handler,
             // value], checked all before any is sent.
-            Ok(Value::Array(all)) if !all.is_empty() && all.iter().all(|e| e.is_array()) => {
+            Ok(Value::List(all)) if !all.is_empty() && all.iter().all(|e| e.as_list().is_some()) => {
                 let mut out = Vec::with_capacity(all.len());
-                for e in &all {
-                    match (e[0].as_str(), e[1].as_str(), e.as_array().map(Vec::len)) {
-                        (Some(cell), Some(handler), Some(3)) => out.push(Out { cell: cell.to_owned(), handler: handler.to_owned(), value: e[2].clone() }),
+                for e in all.iter() {
+                    match e.as_list() {
+                        Some([cell, handler, value]) if cell.as_str().is_some() && handler.as_str().is_some() => out.push(Out {
+                            cell: cell.as_str().unwrap_or("").to_owned(),
+                            handler: handler.as_str().unwrap_or("").to_owned(),
+                            value: value.clone(),
+                        }),
                         _ => {
                             eprintln!("harness-native: genui: a press's events hold one that is not [cell, handler, value]: {payload}");
                             return;
@@ -1004,22 +1025,26 @@ impl App {
                 flush(&self.link, out);
                 self.genui.borrow_mut().open = None;
             }
-            Ok(v @ Value::Object(_)) if v["questionSubmit"] == true => {
-                let Some(spec) = Spec::parse(&v) else {
+            Ok(v @ Value::Map(_)) if *at(v, "questionSubmit") == true => {
+                let Some(spec) = Spec::parse(v) else {
                     eprintln!("harness-native: genui: Question submit has no field: {payload}");
                     return;
                 };
-                let out = question_dispatch(self.world.world_ref(), &self.genui.borrow(), &spec);
+                let out = question_dispatch(self.world.world_ref(), &self.genui.borrow(), &spec, self.shared);
                 flush(&self.link, out);
             }
-            Ok(v @ Value::Object(_)) if v["k"] == "color" => self.genui_color(&v),
+            Ok(v @ Value::Map(_)) if *at(v, "k") == "color" => self.genui_color(v),
             // A press that does more than send (a FileRef's: open the file, then tell its onClick; a context menu's row: pick,
             // then shut the menu here): `{open?, shut?, send}` (genui/media.rs, genui/float.rs `then`).
-            Ok(Value::Object(o)) if o.contains_key("send") => {
+            Ok(Value::Map(o)) if o.contains_key("send") => {
                 let mut out = Vec::new();
-                for e in o["send"].as_array().into_iter().flatten() {
-                    match (e[0].as_str(), e[1].as_str(), e.as_array().map(Vec::len)) {
-                        (Some(cell), Some(handler), Some(3)) => out.push(Out { cell: cell.to_owned(), handler: handler.to_owned(), value: e[2].clone() }),
+                for e in o.get("send").and_then(Value::as_list).into_iter().flatten() {
+                    match e.as_list() {
+                        Some([cell, handler, value]) if cell.as_str().is_some() && handler.as_str().is_some() => out.push(Out {
+                            cell: cell.as_str().unwrap_or("").to_owned(),
+                            handler: handler.as_str().unwrap_or("").to_owned(),
+                            value: value.clone(),
+                        }),
                         _ => {
                             eprintln!("harness-native: genui: a press's events hold one that is not [cell, handler, value]: {payload}");
                             return;
@@ -1035,8 +1060,8 @@ impl App {
                 flush(&self.link, out);
                 self.genui.borrow_mut().open = None;
             }
-            Ok(v @ Value::Object(_)) => {
-                let Some(spec) = Spec::parse(&v) else {
+            Ok(v @ Value::Map(_)) => {
+                let Some(spec) = Spec::parse(v) else {
                     eprintln!("harness-native: genui: a control's action is not one: {payload}");
                     return;
                 };
@@ -1139,7 +1164,8 @@ impl App {
     pub(in crate::app) fn genui_pointer_down(&mut self, clicks: isize) -> bool {
         let w = self.world.world_ref();
         let Some(h) = w.entity_named(APP).target(Hovered::id(), 0) else { return false };
-        let spec = core::iter::successors(Some(h), |n| n.parent()).take(4).find_map(Spec::of);
+        let a = self.shared;
+        let spec = core::iter::successors(Some(h), |n| n.parent()).take(4).find_map(|n| Spec::of(n, a));
         let Some(spec) = spec.filter(|s| s.k.typed()) else { return false };
         self.genui_begin(&spec);
         let unit = Unit::of_clicks(clicks);
@@ -1209,7 +1235,7 @@ impl App {
         if live.field.as_ref().is_some_and(|f| f.spec.node == spec.node) {
             return;
         }
-        let out: Vec<Out> = live.field.take().and_then(|f| retire_field(&mut live, f)).into_iter().collect();
+        let out: Vec<Out> = live.field.take().and_then(|f| retire_field(&mut live, f, self.shared)).into_iter().collect();
         let text = text_node(w, spec).and_then(|t| t.entity().try_cloned::<&Text>()).map(|t| t.s.as_str().to_owned()).unwrap_or_default();
         live.field = Some(Field::begin(spec.clone(), text, self.time));
         drop(live);
@@ -1222,8 +1248,9 @@ impl App {
     pub(in crate::app) fn step_genui(&mut self) {
         let w = self.world.world_ref();
         let app = w.entity_named(APP);
-        let focused = app.target(Focused::id(), 0).and_then(Spec::of).filter(|s| s.k.typed());
-        let pressed = app.target(Pressed::id(), 0).and_then(Spec::of).filter(|s| s.k.drags());
+        let a = self.shared;
+        let focused = app.target(Focused::id(), 0).and_then(|e| Spec::of(e, a)).filter(|s| s.k.typed());
+        let pressed = app.target(Pressed::id(), 0).and_then(|e| Spec::of(e, a)).filter(|s| s.k.drags());
         let hovered = app.target(Hovered::id(), 0).map(|e| *e.id());
         let (now, down, went_down) = (self.time, self.pointer.down, self.pointer.went_down);
         let at = pressed.as_ref().filter(|_| down).and_then(|s| self.drag_at(s));
@@ -1238,7 +1265,7 @@ impl App {
             // press (`genui_pointer_down`), before focus reaches it.
             let settled = !went_down;
             if settled && let Some(f) = live.field.take_if(|f| focused.as_ref().is_none_or(|s| s.node != f.spec.node)) {
-                out.extend(retire_field(&mut live, f));
+                out.extend(retire_field(&mut live, f, a));
             }
             if settled
                 && live.field.is_none()
@@ -1250,7 +1277,7 @@ impl App {
             }
             if let Some(f) = live.field.as_mut().filter(|f| f.spec.k != Kind::Number) {
                 if f.draft.text != f.sent && now - f.last >= TYPE_EVERY {
-                    out.extend(Out::new(&f.spec, f.spec.change.as_ref(), Value::String(f.draft.text.clone())));
+                    out.extend(Out::new(&f.spec, f.spec.change.as_ref(), Value::Text(crate::proto::text(&f.draft.text, a))));
                     f.sent = f.draft.text.clone();
                     f.echoes.push(f.sent.clone());
                     f.last = now;
@@ -1463,12 +1490,12 @@ impl App {
     /// Submit the field that has the keys: a number is sent to onChange; words go to onChange (when they changed) and
     /// then onSubmit. It keeps the keys, and takes the next value the kernel gives (a cleared field after a send).
     fn genui_submit(&mut self) {
-        let now = self.time;
+        let (now, a) = (self.time, self.shared);
         let out = {
             let mut live = self.genui.borrow_mut();
             let Some(f) = live.field.as_mut() else { return };
             if f.spec.k == Kind::Question {
-                let out = question_events(&f.spec, &f.draft.text);
+                let out = question_events(&f.spec, &f.draft.text, a);
                 if !out.is_empty() {
                     f.sent = f.draft.text.clone();
                     f.last = now;
@@ -1479,7 +1506,7 @@ impl App {
                 self.poke();
                 return;
             }
-            let mut out: Vec<Out> = commit(f).into_iter().collect();
+            let mut out: Vec<Out> = commit(f, a).into_iter().collect();
             if f.spec.k == Kind::Number {
                 // The number as sent (bounded), or the tree's again when it was not one.
                 let text = match parse_num(&f.draft.text, &f.spec) {
@@ -1492,7 +1519,7 @@ impl App {
             } else {
                 f.echoes.push(f.draft.text.clone());
                 f.sent = f.draft.text.clone();
-                out.extend(Out::new(&f.spec, f.spec.submit.as_ref(), Value::String(f.draft.text.clone())));
+                out.extend(Out::new(&f.spec, f.spec.submit.as_ref(), Value::Text(crate::proto::text(&f.draft.text, a))));
             }
             f.last = now;
             f.since = now;
@@ -1570,13 +1597,13 @@ fn parse_num(s: &str, spec: &Spec) -> Option<f64> {
 
 /// What a field sends as it lets go of the keys (or submits): its words to onChange when they changed since last sent; a
 /// number, typed and bounded, when it is one.
-fn commit(f: &Field) -> Option<Out> {
+fn commit(f: &Field, a: crate::proto::H) -> Option<Out> {
     if f.spec.k == Kind::Number {
         let v = parse_num(&f.draft.text, &f.spec)?;
         let was = parse_num(&f.sent, &f.spec);
         return (was != Some(v)).then(|| Out::new(&f.spec, f.spec.change.as_ref(), num_value(v))).flatten();
     }
-    (f.draft.text != f.sent).then(|| Out::new(&f.spec, f.spec.change.as_ref(), Value::String(f.draft.text.clone()))).flatten()
+    (f.draft.text != f.sent).then(|| Out::new(&f.spec, f.spec.change.as_ref(), Value::Text(crate::proto::text(&f.draft.text, a)))).flatten()
 }
 
 #[cfg(test)]
@@ -1585,14 +1612,15 @@ mod tests {
 
     #[test]
     fn numbers_snap_and_show() {
+        let a = super::super::wire::test_al();
         assert_eq!(snap(0.30000000000000004, 0.0, 1.0, 0.1), 0.3);
         assert_eq!(snap(47.6, 0.0, 100.0, 5.0), 50.0);
         assert_eq!(snap(120.0, 0.0, 100.0, 1.0), 100.0);
         assert_eq!(fmt_num(0.5, 0.1), "0.5");
         assert_eq!(fmt_num(3.0, 1.0), "3");
-        assert_eq!(num_value(3.0), serde_json::json!(3));
+        assert_eq!(num_value(3.0), blaze_data::value!(in a; 3));
         assert_eq!(slider_step(0.0, 1.0), 0.01);
-        assert!(same(&serde_json::json!(1), &serde_json::json!(1.0)));
+        assert!(same(&blaze_data::value!(in a; 1), &blaze_data::value!(in a; 1.0)));
     }
 
     /// A split's rule dragged to the middle of a 413-wide split (a 13-wide rule) is half; past its ends it stops at 0.05
@@ -1610,10 +1638,11 @@ mod tests {
     /// an older onChange echo and an explicit recommendation. Its output oracle uses the editor's words, never props.
     #[test]
     fn question_submit_flushes_live_words_across_focus_and_old_echoes() {
+        let a = super::super::wire::test_al();
         let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
-        let mut ui = serde_json::json!({"type":"Question", "props": {
+        let mut ui = blaze_data::value!(in a; {"type":"Question", "props": {
             "text":"Where should this run?", "options":[{"label":"Staging","detail":"No customer traffic"}],
             "recommended":"Staging", "allowText":true, "value":"old",
             "onChoose":"choose", "onChange":"change", "onSubmit":"submit"
@@ -1623,7 +1652,7 @@ mod tests {
         fill(row, &ui, "test.question", Some(&live), false, &mut measure);
         let question = row.part("body").unwrap().part("g0").unwrap();
         let response = question.part("response").unwrap();
-        let spec = Spec::of(response.part("body").unwrap().entity()).expect("the shared editor action");
+        let spec = Spec::of(response.part("body").unwrap().entity(), a).expect("the shared editor action");
         let decode = |events: Vec<Out>| events.into_iter().map(|e| (e.handler, e.value)).collect::<Vec<_>>();
         let mut draft = Draft { text: "old".to_owned(), caret: 3, anchor: 3, ..Draft::default() };
         draft.insert(" + current 🐉");
@@ -1632,37 +1661,38 @@ mod tests {
             spec: spec.clone(), draft, sent: "intermediate".to_owned(), last: 10.0, since: 10.0,
             adopt: false, echoes: vec!["old".to_owned(), "intermediate".to_owned()], drag: None,
         });
-        let oracle = vec![("change".to_owned(), Value::String(expected.clone())), ("submit".to_owned(), Value::String(expected.clone()))];
-        assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec)), oracle, "Send uses the field before debounce");
-        assert_eq!(decode(question_events(&spec, &expected)), oracle, "Return and Send use the same submission rule");
+        let text_val = |s: &str| Value::Text(crate::proto::text(s, a));
+        let oracle = vec![("change".to_owned(), text_val(&expected)), ("submit".to_owned(), text_val(&expected))];
+        assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle, "Send uses the field before debounce");
+        assert_eq!(decode(question_events(&spec, &expected, a)), oracle, "Return and Send use the same submission rule");
         // The click moves focus before activation. The real retirement path flushes once and keeps its unacknowledged
         // words; neither the original tree nor an intermediate debounced echo may overwrite them.
         let blur = {
             let mut live = live.borrow_mut();
             let field = live.field.take().unwrap();
-            retire_field(&mut live, field)
+            retire_field(&mut live, field, a)
         };
-        assert_eq!(decode(blur.into_iter().collect()), vec![("change".to_owned(), Value::String(expected.clone()))]);
+        assert_eq!(decode(blur.into_iter().collect()), vec![("change".to_owned(), text_val(&expected))]);
         for value in ["old", "intermediate"] {
-            ui["props"]["value"] = serde_json::json!(value);
+            blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; value), a).unwrap();
             fill(row, &ui, "test.question", Some(&live), false, &mut measure);
-            assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec)), oracle, "old echo {value:?}");
+            assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle, "old echo {value:?}");
             assert_eq!(text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str(), expected);
         }
-        ui["props"]["value"] = Value::String(expected.clone());
+        blaze_data::pointer::set(&mut ui, "/props/value", text_val(&expected), a).unwrap();
         fill(row, &ui, "test.question", Some(&live), false, &mut measure);
         assert!(!live.borrow().pending_text.contains_key(&spec.node), "the latest echo releases the retained binding");
-        assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec)), oracle);
+        assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle);
         let mut no_recommendation = spec.clone();
         no_recommendation.recommendation = None;
-        assert!(question_events(&no_recommendation, "  ").is_empty(), "blank input cannot submit");
-        assert_eq!(decode(question_events(&spec, "")), vec![
-            ("change".to_owned(), Value::String(String::new())),
-            ("submit".to_owned(), Value::String("Staging".to_owned())),
+        assert!(question_events(&no_recommendation, "  ", a).is_empty(), "blank input cannot submit");
+        assert_eq!(decode(question_events(&spec, "", a)), vec![
+            ("change".to_owned(), text_val("")),
+            ("submit".to_owned(), text_val("Staging")),
         ], "an explicit confirmation may use the recommendation");
         assert!(live.borrow().pending.is_empty(), "drawing a recommendation never auto-answers");
-        ui["props"]["value"] = serde_json::json!("");
-        ui["props"].as_object_mut().unwrap().remove("recommended");
+        blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; ""), a).unwrap();
+        ui.get_mut("props").and_then(Value::as_map_mut).unwrap().remove("recommended");
         fill(row, &ui, "test.question", Some(&live), false, &mut measure);
         assert!(question.part("actions").unwrap().part("submit").unwrap().entity().try_cloned::<&Action>().is_none(), "empty answer has a disabled primary action");
     }
@@ -1672,27 +1702,28 @@ mod tests {
     /// the old kernel value; numeric fields retain their existing parse/bound/canonicalize behavior.
     #[test]
     fn typed_fields_keep_pending_words_until_the_latest_echo() {
+        let a = super::super::wire::test_al();
         let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
         let live = core::cell::RefCell::new(Live::default());
         let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
         for kind in ["Input", "TextArea"] {
-            let mut ui = serde_json::json!({"type":kind, "props":{"value":"old", "onChange":"change"}, "children":[]});
+            let mut ui = blaze_data::value!(in a; {"type":kind, "props":{"value":"old", "onChange":"change"}, "children":[]});
             fill(row, &ui, "test.field", Some(&live), false, &mut measure);
             let input = row.part("body").unwrap().part("g0").unwrap();
-            let spec = Spec::of(input.part("body").unwrap().entity()).unwrap();
+            let spec = Spec::of(input.part("body").unwrap().entity(), a).unwrap();
             let mut editing = Field::begin(spec.clone(), "old".to_owned(), 1.0);
             editing.draft.insert(" + unsent");
             let expected = editing.draft.text.clone();
-            let out = retire_field(&mut live.borrow_mut(), editing).unwrap();
-            assert_eq!(out.value, Value::String(expected.clone()));
+            let out = retire_field(&mut live.borrow_mut(), editing, a).unwrap();
+            assert_eq!(out.value, Value::Text(crate::proto::text(&expected, a)));
             fill(row, &ui, "test.field", Some(&live), false, &mut measure);
             let shown = text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str().to_owned();
             let refocused = Field::begin(spec.clone(), shown, 2.0);
             assert_eq!(refocused.draft.text, expected, "{kind} refocus before echo");
-            assert!(commit(&refocused).is_none(), "blur already flushed these words");
-            ui["props"]["value"] = Value::String(expected);
+            assert!(commit(&refocused, a).is_none(), "blur already flushed these words");
+            blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).unwrap();
             fill(row, &ui, "test.field", Some(&live), false, &mut measure);
             assert!(!live.borrow().pending_text.contains_key(&spec.node), "{kind} echo releases its pending binding");
         }
@@ -1700,7 +1731,7 @@ mod tests {
             submit: None, recommendation: None, min: 0.0, max: 3.0, step: 1.0 };
         let mut editing = Field::begin(numeric, "1".to_owned(), 3.0);
         editing.draft.text = "100".to_owned();
-        assert_eq!(retire_field(&mut live.borrow_mut(), editing).unwrap().value, serde_json::json!(3));
+        assert_eq!(retire_field(&mut live.borrow_mut(), editing, a).unwrap().value, blaze_data::value!(in a; 3));
         assert!(!live.borrow().pending_text.contains_key(&123), "a number commits its bounded value rather than retaining unparsed text");
     }
 

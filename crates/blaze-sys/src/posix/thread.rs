@@ -42,14 +42,12 @@
     reason = "the declarations keep the C names, so a port and the man page read alike"
 )]
 
-#[cfg(target_os = "macos")]
 mod dl;
 mod host;
 #[cfg(target_os = "macos")]
 mod mach;
 mod pthread;
 
-#[cfg(target_os = "macos")]
 pub use dl::*;
 pub use host::*;
 #[cfg(target_os = "macos")]

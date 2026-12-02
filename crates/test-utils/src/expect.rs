@@ -236,7 +236,7 @@ fn update_inline(expect: &Expect, actual: &str) {
 
 fn fail(position: String, expected: &str, actual: &str) -> ! {
     let help = if HELP_PRINTED.swap(true, Ordering::Relaxed) { "" } else { HELP };
-    let diff = crate::format_diff(dissimilar::diff(expected, actual));
+    let diff = crate::format_diff(crate::__diff(expected, actual));
     eprintln!(
         "\n
 \x1b[1m\x1b[91merror\x1b[97m: expect test failed\x1b[0m

@@ -4,9 +4,9 @@
 //!
 //! - core already, moves to its callers or to bstd as is: [`Either`], [`iter`] but its
 //!   allocating adaptors, the macros, [`is_ci`], [`assert`]'s `always!` and `never!`.
-//! - the stack growth of [`ensure_sufficient_stack`] (stacker, a thread-local fiber limit):
-//!   callers are parser's grammar and blaze-graph's scheduler; rule 18 replaces it with a
-//!   recursion bound (tools/ratchets/recursion.txt), not a new home.
+//! - [`ensure_sufficient_stack`] and the thread-local fiber limit (`stacker` is gone):
+//!   remaining callers are vendored trait-solver crates and blaze-graph's scheduler; rule 18
+//!   replaces it with recursion bounds (tools/ratchets/recursion.txt), not a new home.
 //! - test drivers on std (a child process, a thread-local lend, a panic's text, a text's
 //!   indent): [`JodChild`], [`child`], [`lend`], [`panic_text`], [`trim_indent`].
 //! - [`myers`]: its one caller (tools/astlog's edit-applier) moves to `bstd::diff`.
@@ -34,34 +34,15 @@ pub const fn is_ci() -> bool {
     option_env!("CI").is_some()
 }
 
-/// Runs `f` with at least 100 KiB of stack left, on a new 1 MiB segment if this one has less,
-/// as rustc's `ensure_sufficient_stack` does: that of `rustc_type_ir` does nothing outside
-/// rustc. What recurses once per level of what it walks, the trait solver or the lowering of
-/// an expression, goes as deep as the source does, and an unoptimized build overflows a 2 MB
-/// thread long before rustc's 5,204-arm `else if` is through. Unoptimized, a query's frames
-/// between two checks (a fetch through blaze-query into the solver) take more than 100 KiB,
-/// so a debug build keeps 1 MiB left and grows by 8 MiB.
+/// Runs `f` directly on the current stack.
 ///
-/// On a fiber, stacker's own limit is wrong: it keeps one per thread, from the thread's stack,
-/// so the fiber's limit is kept here instead ([`set_fiber_stack_limit`], set by the fiber
-/// driver at each job start and carried across a switch).
+/// Previously grew a new stack segment via `stacker`; `stacker` has been removed in favour of
+/// explicit recursion bounds (rule 18) and the 16 MiB native fiber stack. Kept as a pass-through
+/// while vendored trait-solver crates and `blaze-graph` still call it.
 #[cfg(not(target_family = "wasm"))]
+#[inline(always)]
 pub fn ensure_sufficient_stack<R>(f: impl FnOnce() -> R) -> R {
-    const RED_ZONE: usize = if cfg!(debug_assertions) { 1024 * 1024 } else { 100 * 1024 };
-    const SEGMENT: usize = if cfg!(debug_assertions) { 8 * 1024 * 1024 } else { 1024 * 1024 };
-    let limit = fiber_stack_limit();
-    if limit == 0 {
-        return stacker::maybe_grow(RED_ZONE, SEGMENT, f);
-    }
-    if stack_pointer().saturating_sub(limit) >= RED_ZONE {
-        return f();
-    }
-    stacker::grow(SEGMENT, || {
-        // Inside `grow` stacker's limit is the new segment's, so its remaining stack is right.
-        let remaining = stacker::remaining_stack().expect("stacker knows the segment it made");
-        let _outer = FiberLimit::set(stack_pointer() - remaining);
-        f()
-    })
+    f()
 }
 
 thread_local! {
@@ -82,29 +63,9 @@ pub fn set_fiber_stack_limit(limit: usize) {
     FIBER_STACK_LIMIT.set(limit);
 }
 
-/// The fiber limit for a grown segment, put back to the outer one when the segment's call
-/// ends, by return or by unwind.
-#[cfg(not(target_family = "wasm"))]
-struct FiberLimit(usize);
-
-#[cfg(not(target_family = "wasm"))]
-impl FiberLimit {
-    fn set(limit: usize) -> FiberLimit {
-        let outer = fiber_stack_limit();
-        set_fiber_stack_limit(limit);
-        FiberLimit(outer)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for FiberLimit {
-    fn drop(&mut self) {
-        set_fiber_stack_limit(self.0);
-    }
-}
-
-/// Where this frame's memory is: the machine stack, or on wasm the shadow stack in linear
-/// memory (an address-taken local lives there).
+/// Where this frame's memory is: on wasm, the shadow stack in linear memory (an address-taken
+/// local lives there).
+#[cfg(target_family = "wasm")]
 #[inline(always)]
 fn stack_pointer() -> usize {
     let here = 0u8;
@@ -206,19 +167,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_a_fiber_near_its_limit_the_stack_grows_and_the_limit_comes_back() {
-        // A fiber with almost no stack left, as the driver would set it at a job start.
-        let fake = stack_pointer() - 4096;
-        set_fiber_stack_limit(fake);
-        let inside = ensure_sufficient_stack(fiber_stack_limit);
-        assert_ne!(inside, fake, "the call ran on the fiber's stack instead of a new segment");
-        assert_ne!(inside, 0);
-        assert_eq!(fiber_stack_limit(), fake);
-        let unwound =
-            std::panic::catch_unwind(|| ensure_sufficient_stack(|| panic!("in a segment")));
-        assert!(unwound.is_err());
-        assert_eq!(fiber_stack_limit(), fake, "an unwind left the segment's limit behind");
-        set_fiber_stack_limit(0);
+    fn ensure_sufficient_stack_runs_directly_and_keeps_fiber_limit() {
+        assert_eq!(ensure_sufficient_stack(|| 42), 42);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            set_fiber_stack_limit(4096);
+            assert_eq!(ensure_sufficient_stack(fiber_stack_limit), 4096);
+            let unwound =
+                std::panic::catch_unwind(|| ensure_sufficient_stack(|| panic!("inside")));
+            assert!(unwound.is_err());
+            assert_eq!(fiber_stack_limit(), 4096);
+            set_fiber_stack_limit(0);
+        }
     }
 
     #[test]

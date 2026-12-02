@@ -9,14 +9,15 @@
 //! compacted: `messages`, and `chat` (a chat session's event log, which stays one file of CBOR frames for good; chat/mod.rs).
 //! The raw files stay the source of the bytes; meta.json stays authoritative for a live run.
 //! Readers (the REPL's `sql`) attach this file read-only. Write failures are logged, never fatal.
+use crate::err::{Result, bail};
+use crate::json::{self, J};
 use crate::paths;
-use crate::proto::{self, H, List, SessionInfo};
+use crate::proto::{self, H, List, SessionInfo, Value};
+use crate::sync::{Mutex, MutexGuard};
+use blaze_data::value;
 use blaze_own::DefaultIn;
-use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use parking_lot::{Mutex, MutexGuard};
 use std::sync::OnceLock;
 
 pub fn path() -> PathBuf { paths::home().join("harness.db") }
@@ -66,7 +67,6 @@ fn log<T>(what: &str, r: rusqlite::Result<T>) -> Option<T> { r.map_err(|e| eprin
 
 fn size(p: &Path) -> Option<i64> { std::fs::metadata(p).ok().map(|m| m.len() as i64) }
 
-#[derive(Default)]
 pub struct Obj<'a> {
     pub id: &'a str,
     pub kind: &'a str,
@@ -82,7 +82,26 @@ pub struct Obj<'a> {
     pub meta: Value,
 }
 
-fn put_obj(c: &Connection, o: &Obj) -> rusqlite::Result<usize> {
+impl Default for Obj<'_> {
+    fn default() -> Self {
+        Self {
+            id: "",
+            kind: "",
+            name: None,
+            parent: None,
+            cwd: None,
+            args: Value::Null,
+            created_ms: None,
+            ended_ms: None,
+            status: None,
+            exit_code: None,
+            signal: None,
+            meta: Value::Null,
+        }
+    }
+}
+
+fn put_obj(c: &Connection, o: &Obj, a: H) -> rusqlite::Result<usize> {
     c.execute(
         "insert into objects(id, kind, name, parent, cwd, args, created_ms, ended_ms, status, exit_code, signal, meta)
          values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -90,8 +109,8 @@ fn put_obj(c: &Connection, o: &Obj) -> rusqlite::Result<usize> {
            ended_ms = excluded.ended_ms,
            status = excluded.status, exit_code = excluded.exit_code, signal = excluded.signal, meta = excluded.meta",
         params![
-            o.id, o.kind, o.name, o.parent, o.cwd, o.args.to_string(), o.created_ms, o.ended_ms, o.status, o.exit_code,
-            o.signal, o.meta.to_string()
+            o.id, o.kind, o.name, o.parent, o.cwd, json::line(&o.args, a), o.created_ms, o.ended_ms, o.status, o.exit_code,
+            o.signal, json::line(&o.meta, a)
         ],
     )
 }
@@ -106,35 +125,38 @@ fn put_stream(c: &Connection, object: &str, stream: &str, path: &Path) -> rusqli
 }
 
 /// Upsert a run (`rN`, kind proc) and its stages (`rN.K`, kind stage) from runs::status output.
-pub fn upsert_run(m: &Value, dir: &Path) {
+pub fn upsert_run(m: &Value, dir: &Path, a: H) {
     let mut c = conn();
-    let id = m["id"].as_str().unwrap_or_default().to_string();
+    let jm = J::of(m);
+    let id = jm.k("id").str().unwrap_or_default().to_string();
     let r = (|| {
         let tx = c.transaction()?;
-        let session = m["session"].as_u64();
-        let parent = m["parent"].as_str().map(str::to_string).or(session.map(|s| format!("s{s}")));
+        let session = jm.k("session").u64();
+        let parent = jm.k("parent").str().map(str::to_string).or(session.map(|s| format!("s{s}")));
         put_obj(&tx, &Obj {
-            id: &id, kind: "proc", name: m["name"].as_str(), parent: parent.as_deref(), cwd: m["cwd"].as_str(), args: json!([m["cmd"]]),
-            created_ms: m["start_ms"].as_i64(), ended_ms: m["end_ms"].as_i64(), status: m["status"].as_str(),
-            exit_code: m["exit_code"].as_i64(), signal: m["signal"].as_str(),
-            meta: json!({ "session": session, "parent_run": m["parent"], "pid": m["pid"], "split": m["split"],
-                "pipelines": m["pipelines"], "final_out_bytes": m["final_out_bytes"], "dir": dir }),
+            id: &id, kind: "proc", name: jm.k("name").str(), parent: parent.as_deref(), cwd: jm.k("cwd").str(),
+            args: value!(in a; [jm.k("cmd").get()]),
+            created_ms: jm.k("start_ms").i64(), ended_ms: jm.k("end_ms").i64(), status: jm.k("status").str(),
+            exit_code: jm.k("exit_code").i64(), signal: jm.k("signal").str(),
+            meta: value!(in a; { "session": session, "parent_run": jm.k("parent").get(), "pid": jm.k("pid").get(),
+                "split": jm.k("split").get(), "pipelines": jm.k("pipelines").get(), "final_out_bytes": jm.k("final_out_bytes").get(), "dir": dir }),
             ..Default::default()
-        })?;
+        }, a)?;
         for (stream, file) in [("final_err", "final.err"), ("stdin", "stdin")] {
             if dir.join(file).exists() {
                 put_stream(&tx, &id, stream, &dir.join(file))?;
             }
         }
-        for (k, s) in m["stages"].as_array().into_iter().flatten().enumerate() {
+        for (k, s) in jm.k("stages").list().iter().enumerate() {
+            let js = J::of(s);
             let sid = format!("{id}.{k}");
             put_obj(&tx, &Obj {
-                id: &sid, kind: "stage", parent: Some(&id), cwd: m["cwd"].as_str(), args: json!([s["text"]]),
-                created_ms: s["start_ms"].as_i64(), ended_ms: s["end_ms"].as_i64(), status: s["status"].as_str(),
-                exit_code: s["exit_code"].as_i64(), signal: s["signal"].as_str(),
-                meta: json!({ "idx": k, "pipeline": s["pipeline"], "pid": s["pid"] }),
+                id: &sid, kind: "stage", parent: Some(&id), cwd: jm.k("cwd").str(), args: value!(in a; [js.k("text").get()]),
+                created_ms: js.k("start_ms").i64(), ended_ms: js.k("end_ms").i64(), status: js.k("status").str(),
+                exit_code: js.k("exit_code").i64(), signal: js.k("signal").str(),
+                meta: value!(in a; { "idx": k, "pipeline": js.k("pipeline").get(), "pid": js.k("pid").get() }),
                 ..Default::default()
-            })?;
+            }, a)?;
             put_stream(&tx, &sid, "stdout", &dir.join(format!("s{k}.out")))?;
             put_stream(&tx, &sid, "stderr", &dir.join(format!("s{k}.err")))?;
         }
@@ -230,16 +252,16 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn session_start(s: &SessionRow) {
+pub fn session_start(s: &SessionRow, a: H) {
     let id = format!("s{}", s.id);
     let mut c = conn();
     let r = (|| {
         let tx = c.transaction()?;
         put_obj(&tx, &Obj {
             id: &id, kind: s.kind, name: s.name, parent: s.parent.map(|p| format!("s{p}")).as_deref(), cwd: Some(s.cwd),
-            args: json!(s.argv), created_ms: Some(s.created_ms as i64), status: Some("running"), meta: s.meta.clone(),
+            args: value!(in a; s.argv), created_ms: Some(s.created_ms as i64), status: Some("running"), meta: s.meta.copy_in(a),
             ..Default::default()
-        })?;
+        }, a)?;
         put_stream(&tx, &id, s.stream, &object_dir(&id).join(s.stream))?;
         tx.commit()
     })();
@@ -292,9 +314,12 @@ fn session_row(r: &rusqlite::Row<'_>, a: H) -> rusqlite::Result<SessionInfo> {
     let num = |s: Option<&str>| s.and_then(|s| s.get(1..)?.parse::<u64>().ok());
     let object: String = r.get(0)?;
     let args: Option<String> = r.get(5)?;
-    let meta: Value = r.get::<_, Option<String>>(10)?.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or(Value::Null);
+    let meta: Value = r.get::<_, Option<String>>(10)?.and_then(|m| json::read(&m, a).ok()).unwrap_or(Value::Null);
+    let jm = J::of(&meta);
     let u = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok());
-    let argv: Vec<String> = args.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let argv: Vec<String> = args
+        .and_then(|s| blaze_json::from_slice_in::<Vec<String>, H>(s.as_bytes(), json::LIMITS, a).ok())
+        .unwrap_or_default();
     let parent: Option<String> = r.get(3)?;
     Ok(SessionInfo {
         id: num(Some(&object)).unwrap_or(0),
@@ -308,11 +333,11 @@ fn session_row(r: &rusqlite::Row<'_>, a: H) -> rusqlite::Result<SessionInfo> {
         created_ms: u(r.get(7)?),
         ended_ms: u(r.get(8)?),
         exit: r.get(9)?,
-        title: proto::text(meta["title"].as_str().unwrap_or(""), a),
-        label: proto::opt_text(meta["label"].as_str().filter(|l| !l.is_empty()), a),
-        mode: proto::text(meta["mode"].as_str().unwrap_or("tui"), a),
-        model: proto::opt_text(meta["model"].as_str(), a),
-        effort: proto::opt_text(meta["effort"].as_str(), a),
+        title: proto::text(jm.k("title").str().unwrap_or(""), a),
+        label: proto::opt_text(jm.k("label").str().filter(|l| !l.is_empty()), a),
+        mode: proto::text(jm.k("mode").str().unwrap_or("tui"), a),
+        model: proto::opt_text(jm.k("model").str(), a),
+        effort: proto::opt_text(jm.k("effort").str(), a),
         ..SessionInfo::default_in(a)
     })
 }
@@ -372,7 +397,7 @@ pub fn chats_without_title() -> Vec<String> {
 }
 
 /// Agent sessions with a transcript to mirror into their `messages` stream: (object id, kind, meta).
-pub fn agent_sessions(only_running: bool) -> Vec<(String, String, Value)> {
+pub fn agent_sessions(only_running: bool, a: H) -> Vec<(String, String, Value)> {
     let c = conn();
     let r = (|| {
         let mut st = c.prepare(
@@ -380,30 +405,30 @@ pub fn agent_sessions(only_running: bool) -> Vec<(String, String, Value)> {
         )?;
         let rows = st.query_map(params![only_running as i64, crate::runs::now_ms() as i64 - 10_000], |r| {
             let meta: Option<String> = r.get(2)?;
-            Ok((r.get(0)?, r.get(1)?, meta.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or(Value::Null)))
+            Ok((r.get(0)?, r.get(1)?, meta.and_then(|m| json::read(&m, a).ok()).unwrap_or(Value::Null)))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     })();
     log("agent_sessions", r).unwrap_or_default()
 }
 
-pub fn set_meta(id: &str, key: &str, v: &Value) {
-    log("set_meta", set_meta_in(&conn(), id, key, v));
+pub fn set_meta(id: &str, key: &str, v: &Value, a: H) {
+    log("set_meta", set_meta_in(&conn(), id, key, v, a));
 }
 
-fn set_meta_in(c: &Connection, id: &str, key: &str, v: &Value) -> rusqlite::Result<usize> {
+fn set_meta_in(c: &Connection, id: &str, key: &str, v: &Value, a: H) -> rusqlite::Result<usize> {
     c.execute(
         "update objects set meta = json_set(coalesce(meta, '{}'), '$.' || ?2, json(?3)) where id = ?1",
-        params![id, key, v.to_string()],
+        params![id, key, json::line(v, a)],
     )
 }
 
 /// (kind, meta) of one object.
-pub fn object_kind_meta(id: &str) -> Option<(String, Value)> {
+pub fn object_kind_meta(id: &str, a: H) -> Option<(String, Value)> {
     let r = conn()
         .query_row("select kind, meta from objects where id = ?1", [id], |r| {
             let meta: Option<String> = r.get(1)?;
-            Ok((r.get::<_, String>(0)?, meta.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or(Value::Null)))
+            Ok((r.get::<_, String>(0)?, meta.and_then(|m| json::read(&m, a).ok()).unwrap_or(Value::Null)))
         })
         .optional();
     log("object_kind_meta", r).flatten()
@@ -430,18 +455,28 @@ pub fn repl_owner(repl: &str) -> Option<u64> {
 }
 
 /// One object's index row as JSON (null when unknown).
-pub fn object(id: &str) -> Value {
+pub fn object(id: &str, a: H) -> Value {
     let r = conn()
         .query_row(
             "select id, kind, name, parent, cwd, status, exit_code, signal, created_ms, ended_ms from objects where id = ?1",
             [id],
             |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "name": r.get::<_, Option<String>>(2)?,
-                    "parent": r.get::<_, Option<String>>(3)?, "cwd": r.get::<_, Option<String>>(4)?,
-                    "status": r.get::<_, Option<String>>(5)?, "exit_code": r.get::<_, Option<i64>>(6)?,
-                    "signal": r.get::<_, Option<String>>(7)?, "created_ms": r.get::<_, Option<i64>>(8)?,
-                    "ended_ms": r.get::<_, Option<i64>>(9)?,
+                let id: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let name: Option<String> = r.get(2)?;
+                let parent: Option<String> = r.get(3)?;
+                let cwd: Option<String> = r.get(4)?;
+                let status: Option<String> = r.get(5)?;
+                let exit_code: Option<i64> = r.get(6)?;
+                let signal: Option<String> = r.get(7)?;
+                let created_ms: Option<i64> = r.get(8)?;
+                let ended_ms: Option<i64> = r.get(9)?;
+                Ok(value!(in a; {
+                    "id": id, "kind": kind, "name": name,
+                    "parent": parent, "cwd": cwd,
+                    "status": status, "exit_code": exit_code,
+                    "signal": signal, "created_ms": created_ms,
+                    "ended_ms": ended_ms,
                 }))
             },
         )
@@ -458,16 +493,22 @@ pub fn index_stream(object: &str, stream: &str, path: &Path) {
 /// A REPL cell (`<repl>.tN`, kind repl), posted by the MCP process when it starts and finishes.
 /// Code, logs and result are small; they live in meta rather than in streams. `task` is the cell as the kernel posted it
 /// (`Request::ReplTask`).
-pub fn repl_task(task: &proto::Map) -> Result<()> {
-    let v = &Value::Object(proto::map_to_json(task));
-    let id = format!("{}.{}", v["repl"].as_str().unwrap_or("repl"), v["id"].as_str().unwrap_or("t?"));
-    let parent = v["session"].as_u64().map(|s| format!("s{s}"));
+pub fn repl_task(task: &proto::Map, a: H) -> Result<()> {
+    let id = format!(
+        "{}.{}",
+        task.get("repl").and_then(Value::as_str).unwrap_or("repl"),
+        task.get("id").and_then(Value::as_str).unwrap_or("t?")
+    );
+    let parent = task.get("session").and_then(Value::as_u64).map(|s| format!("s{s}"));
     put_obj(&conn(), &Obj {
-        id: &id, kind: "repl", parent: parent.as_deref(), cwd: v["cwd"].as_str(), args: json!([v["code"]]),
-        created_ms: v["started_ms"].as_i64(), ended_ms: v["ended_ms"].as_i64(), status: v["status"].as_str(),
-        meta: json!({ "repl": v["repl"], "task": v["id"], "code": v["code"], "logs": v["logs"], "result": v["result"] }),
+        id: &id, kind: "repl", parent: parent.as_deref(), cwd: task.get("cwd").and_then(Value::as_str),
+        args: value!(in a; [task.get("code")]),
+        created_ms: task.get("started_ms").and_then(Value::as_i64),
+        ended_ms: task.get("ended_ms").and_then(Value::as_i64),
+        status: task.get("status").and_then(Value::as_str),
+        meta: value!(in a; { "repl": task.get("repl"), "task": task.get("id"), "code": task.get("code"), "logs": task.get("logs"), "result": task.get("result") }),
         ..Default::default()
-    })?;
+    }, a)?;
     Ok(())
 }
 
@@ -484,19 +525,19 @@ mod tests {
         let a = blaze_own::testing::heap().shared();
         let row = |c: &Connection| c.query_row(&format!("{SESSION_COLS} and id = ?1"), ["s7"], |r| session_row(r, a)).unwrap();
         let start = |c: &Connection, meta: Value| {
-            put_obj(c, &Obj { id: "s7", kind: "claude", status: Some("running"), meta, ..Default::default() }).unwrap();
+            put_obj(c, &Obj { id: "s7", kind: "claude", status: Some("running"), meta, ..Default::default() }, a).unwrap();
         };
-        start(&c, json!({"mode": "chat", "title": "count the files"}));
+        start(&c, value!(in a; {"mode": "chat", "title": "count the files"}));
         assert_eq!(row(&c).label, None, "a session nobody renamed has no label");
-        set_meta_in(&c, "s7", "label", &json!("tidy the build")).unwrap();
+        set_meta_in(&c, "s7", "label", &value!(in a; "tidy the build"), a).unwrap();
         let back = row(&c);
         assert_eq!(back.label.as_deref(), Some("tidy the build"));
         assert_eq!(back.title, "count the files", "the automatic title stays beside it");
         // A resume starts the row again with the meta it read (daemon.rs `resume`).
         let meta: String = c.query_row("select meta from objects where id = 's7'", [], |r| r.get(0)).unwrap();
-        start(&c, serde_json::from_str(&meta).unwrap());
+        start(&c, json::read(&meta, a).unwrap());
         assert_eq!(row(&c).label.as_deref(), Some("tidy the build"), "a resume keeps the label");
-        set_meta_in(&c, "s7", "label", &Value::Null).unwrap();
+        set_meta_in(&c, "s7", "label", &Value::Null, a).unwrap();
         assert_eq!(row(&c).label, None, "taken away, the session has its automatic name again");
     }
 }

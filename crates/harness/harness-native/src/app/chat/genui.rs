@@ -200,7 +200,7 @@ pub(super) fn fill_in(
     };
     if let Some(body) = row.part("body") {
         let nodes: Vec<&Value> = match ui {
-            Value::Array(a) => a.iter().collect(),
+            Value::List(a) => a.iter().collect(),
             v => vec![v],
         };
         children(body, &nodes, 0, &mut b);
@@ -222,11 +222,11 @@ pub(super) fn fill_in(
 pub(super) fn holds_modal(ui: &Value) -> bool {
     fn walk(node: &Value, depth: usize, left: &mut usize) -> bool {
         match node {
-            Value::Array(a) => a.iter().any(|n| walk(n, depth, left)),
-            Value::Object(_) if *left > 0 && depth < MAX_DEPTH => {
+            Value::List(a) => a.iter().any(|n| walk(n, depth, left)),
+            Value::Map(_) if *left > 0 && depth < MAX_DEPTH => {
                 *left -= 1;
-                let modal = matches!(node["type"].as_str(), Some("Dialog" | "Sheet")) && prop(node, "open") == &Value::Bool(true);
-                modal || walk(&node["children"], depth + 1, left)
+                let modal = matches!(at(node, "type").as_str(), Some("Dialog" | "Sheet")) && prop(node, "open") == &Value::Bool(true);
+                modal || walk(at(node, "children"), depth + 1, left)
             }
             _ => false,
         }
@@ -241,14 +241,14 @@ fn prefab_of(kind: &str) -> &'static str {
 
 /// The prefab `node` is drawn from: its type's, a pie's own, or [`UNKNOWN`] when it is refused ([`refusal`]).
 fn prefab_for(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>, fx: super::InlineCx<'_>) -> &'static str {
-    let kind = node["type"].as_str().unwrap_or("");
+    let kind = at(node, "type").as_str().unwrap_or("");
     if refusal(world, node, within, live, fx).is_some() {
         return UNKNOWN;
     }
     if let Some(p) = control::prefab(kind, node).or_else(|| props::prefab(kind, node)) {
         return p;
     }
-    match (kind, node["props"]["kind"].as_str()) {
+    match (kind, prop(node, "kind").as_str()) {
         ("Chart", Some("pie" | "donut")) => "hn.GenChartPie",
         ("Chart", Some("segments")) => "hn.GenChartSegments",
         _ => prefab_of(kind),
@@ -264,23 +264,23 @@ fn refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Liv
 
 /// The half of [`refusal`] that is the element's own: its type and its own props.
 fn own_refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>, fx: super::InlineCx<'_>) -> Option<String> {
-    let kind = node["type"].as_str().unwrap_or("");
+    let kind = at(node, "type").as_str().unwrap_or("");
     match kind {
-        k if props::TIER3.contains(&k) => props::check(node, within).or_else(|| surface::failed(node, live)),
+        k if props::TIER3.contains(&k) => props::check(node, within, fx.shared()).or_else(|| surface::failed(node, live)),
         "Question" => question::check(node),
         "Chart" => chart::check(world, node),
         "Canvas" => canvas::check(world, node, fx.alloc()),
         "Browser" => browser::check(node),
-        "Map" => map::check(node),
+        "Map" => map::check(node, fx.shared()),
         k if CONTROLS.contains(&k) => control::check(node),
         "Table" => match prop(node, "rows") {
-            Value::Null | Value::Array(_) => None,
+            Value::Null | Value::List(_) => None,
             v => Some(format!(
                 "<Table> rows is {}, not a list of records or lists: rows={{[{{name: 'a', n: 3}}]}}",
                 match v {
-                    Value::Object(_) => "an object",
-                    Value::String(_) => "a string",
-                    Value::Number(_) => "a number",
+                    Value::Map(_) => "an object",
+                    Value::Text(_) => "a string",
+                    Value::Int(_) | Value::Float(_) => "a number",
                     _ => "a bool",
                 }
             )),
@@ -294,15 +294,26 @@ fn own_refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<
     }
 }
 
+static NULL_VALUE: Value = Value::Null;
+
+/// Field `name` of `v`, or `Value::Null` when missing or not a map.
+fn at<'v>(v: &'v Value, name: &str) -> &'v Value {
+    v.get(name).unwrap_or(&NULL_VALUE)
+}
+
 fn prop<'v>(node: &'v Value, name: &str) -> &'v Value {
-    &node["props"][name]
+    at(at(node, "props"), name)
+}
+
+/// Whether `v` is a JSON number (`Int` or `Float`).
+fn is_num(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Float(_))
 }
 
 fn words(node: &Value, name: &str) -> String {
     match prop(node, name) {
         Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        v => v.to_string(),
+        v => super::cell_text(v),
     }
 }
 
@@ -337,8 +348,8 @@ fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
         v.text(&why);
         return;
     }
-    let kind = node["type"].as_str().unwrap_or("");
-    let kids: Vec<&Value> = node["children"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let kind = at(node, "type").as_str().unwrap_or("");
+    let kids: Vec<&Value> = at(node, "children").as_list().map(|a| a.iter().collect()).unwrap_or_default();
     match kind {
         "Question" => question::element(v, node, b),
         "Grid" | "Stack" | "Layer" | "Wrap" | "Scroll" | "Split" | "Tabs" | "Disclosure" | "Accordion" => {
@@ -355,7 +366,7 @@ fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
         "ColorPicker" => color::element(v, node, b),
         "DropZone" => dropzone::element(v, node, &kids, depth, b),
         "Browser" => browser::element(v, node),
-        "Map" => map::element(v, node),
+        "Map" => map::element(v, node, b.fx.shared()),
         "Column" | "Row" => {
             spacing(v, prefab_of(kind), node);
             children(v, &kids, depth + 1, b);
@@ -364,7 +375,7 @@ fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
             spacing(v, "hn.GenCard", node);
             // A title is its first child: words, bold.
             let title = words(node, "title");
-            let head = serde_json::json!({"type": "Text", "props": {"text": title, "bold": true}, "children": []});
+            let head = blaze_data::value!(in b.fx.shared(); {"type": "Text", "props": {"text": title, "bold": true}, "children": []});
             let all: Vec<&Value> = if title.is_empty() { kids } else { core::iter::once(&head).chain(kids).collect() };
             children(v, &all, depth + 1, b);
         }
@@ -490,14 +501,17 @@ fn toned(v: View<'_>, s: &str, tone: &str) {
 /// or `{title, key}`: the record field it shows). Drawn as the transcript's grids are (super::fill_grid), without an index:
 /// a `ui.Table` with a header, cells typed by their values, a foot saying how many rows when not all show.
 fn table(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
-    let rows = prop(node, "rows").as_array().map_or(0, Vec::len);
+    let a = b.fx.shared();
+    let rows = prop(node, "rows").as_list().map_or(0, <[Value]>::len);
     let query = words(node, "query");
     let query = query.trim();
-    let (data, kept, total) = table_data(node, b.cell);
+    let (data, kept, total) = table_data(node, b.cell, a);
     let shown = data.rows.len();
     // onSelect is sent the row's index in `rows`.
     let on_select = control::handler(node, "onSelect");
-    let presses: Option<Vec<String>> = on_select.as_deref().map(|h| kept.iter().map(|&r| control::send(b.cell, h, Value::from(r))).collect());
+    let presses: Option<Vec<String>> = on_select
+        .as_deref()
+        .map(|h| kept.iter().map(|&r| control::send(b.cell, h, Value::Int(blaze_data::Int::from_u64(r as u64)), a)).collect());
     if let Some(grid) = v.part("card").and_then(|c| c.part("grid")) {
         let opts = view::table::Opts { look: "hn.ChatTable", shown, presses: presses.as_deref(), find: query, ..view::table::Opts::default() };
         view::table(grid, &data, opts, &mut *b.measure);
@@ -517,18 +531,18 @@ fn table(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
 /// A `Table`'s data as it is drawn (its cells' presses going to cell `to`): the columns, the rows that show, each one's
 /// index in `rows`, and how many rows its `query` keeps. What [`table`] fills and [`texts`] reads, so a selection's
 /// words are the drawn ones.
-fn table_data(node: &Value, to: &str) -> (view::table::Table, Vec<usize>, usize) {
-    let rows: &[Value] = prop(node, "rows").as_array().map_or(&[], Vec::as_slice);
+fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table, Vec<usize>, usize) {
+    let rows: &[Value] = prop(node, "rows").as_list().unwrap_or(&[]);
     // (title, record key) of each column.
     let mut cols: Vec<(String, String)> = prop(node, "columns")
-        .as_array()
+        .as_list()
         .into_iter()
         .flatten()
         .map(|c| match c {
-            Value::String(s) => (s.clone(), s.clone()),
+            Value::Text(s) => (s.as_str().to_owned(), s.as_str().to_owned()),
             c => {
-                let title = c["title"].as_str().unwrap_or("").to_owned();
-                let key = c["key"].as_str().map_or_else(|| title.clone(), str::to_owned);
+                let title = at(c, "title").as_str().unwrap_or("").to_owned();
+                let key = at(c, "key").as_str().map_or_else(|| title.clone(), str::to_owned);
                 (title, key)
             }
         })
@@ -536,14 +550,14 @@ fn table_data(node: &Value, to: &str) -> (view::table::Table, Vec<usize>, usize)
     if cols.is_empty() {
         for r in rows {
             match r {
-                Value::Object(o) => {
-                    for k in o.keys() {
+                Value::Map(o) => {
+                    for (k, _) in o.iter() {
                         if !cols.iter().any(|(_, key)| key == k) {
-                            cols.push((k.clone(), k.clone()));
+                            cols.push((k.to_owned(), k.to_owned()));
                         }
                     }
                 }
-                Value::Array(a) => {
+                Value::List(a) => {
                     while cols.len() < a.len() {
                         let n = cols.len().to_string();
                         cols.push((n.clone(), n));
@@ -556,19 +570,19 @@ fn table_data(node: &Value, to: &str) -> (view::table::Table, Vec<usize>, usize)
     cols.truncate(MAX_COLS);
     let cell = |r: usize, c: usize| -> &Value {
         match &rows[r] {
-            Value::Object(o) => o.get(&cols[c].1).unwrap_or(&Value::Null),
-            Value::Array(a) => a.get(c).unwrap_or(&Value::Null),
+            Value::Map(o) => o.get(&cols[c].1).unwrap_or(&NULL_VALUE),
+            Value::List(a) => a.get(c).unwrap_or(&NULL_VALUE),
             v if c == 0 => v,
-            _ => &Value::Null,
+            _ => &NULL_VALUE,
         }
     };
     // A cell `{text, open}`: its words, and a press that sends `open` to onOpen.
     let on_open = control::handler(node, "onOpen");
     let made = |x: &Value| match x {
-        Value::Object(o) if o.contains_key("text") => {
-            let c = super::value_cell(&o["text"], "");
+        Value::Map(o) if o.contains_key("text") => {
+            let c = super::value_cell(o.get("text").unwrap_or(&NULL_VALUE), "");
             match (&on_open, o.get("open")) {
-                (Some(h), Some(open)) => c.with_press(control::send(to, h, open.clone())),
+                (Some(h), Some(open)) => c.with_press(control::send(to, h, open.clone(), a)),
                 _ => c,
             }
         }
@@ -612,7 +626,8 @@ mod tests {
         harness_native_ui_motion::install(w);
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 2000.0 });
-        let ui = serde_json::json!([
+        let a = super::wire::test_al();
+        let ui = blaze_data::value!(in a; [
             {"type": "File", "props": {"name": "src/", "modified": "today", "onClick": "h1"}, "children": []},
             {"type": "File", "props": {"name": "package.json", "size": 812, "modified": "2 hours ago", "value": "pkg", "onClick": "h2"}, "children": []},
             {"type": "File", "props": {"name": "README", "kind": "markdown", "size": 14336}, "children": []},
@@ -623,16 +638,15 @@ mod tests {
         ]);
         let printed: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
         use blaze_own::DefaultIn as _;
-        let a = super::wire::test_al();
         let s = |t: &str| super::wire::Str::from_str_in(t, a);
         let mut cells = super::wire::Details::new_in(a);
-        let inner = serde_json::json!({"type": "Column", "props": {}, "children": [
+        let inner = blaze_data::value!(in a; {"type": "Column", "props": {}, "children": [
             {"type": "File", "props": {"name": "inner.txt", "onClick": "h9"}, "children": []},
             {"type": "CellRef", "props": {"task": "t1", "call": "c1"}, "children": []}]});
         cells.insert(s("c1"), super::wire::Detail {
             cell: s("other.1"),
             status: s("running"),
-            ui: blaze_own::Arc::new_in(crate::proto::from_json(&inner, a), a),
+            ui: blaze_own::Arc::new_in(inner, a),
             ..super::wire::Detail::default_in(a)
         });
         cells.insert(s("c2"), super::wire::Detail { cell: s("other.2"), status: s("error"), logs: s(&printed.join("\n")), ..super::wire::Detail::default_in(a) });
@@ -736,7 +750,8 @@ mod tests {
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 700.0 });
         let row = View::root(w, "hn.ChatUi");
-        let ui = serde_json::json!({"type": "Column", "props": {}, "children": [
+        let a = super::wire::test_al();
+        let ui = blaze_data::value!(in a; {"type": "Column", "props": {}, "children": [
             {"type": "Table", "props": {
                 "rows": [{"": "a", "part": "system", "tokens": 1200, "share": 0.4},
                          {"": "b", "part": "tools", "tokens": 900, "share": 0.3},
@@ -785,7 +800,8 @@ mod tests {
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 1400.0 });
         let row = View::root(w, "hn.ChatUi");
-        let ui = serde_json::json!([
+        let a = super::wire::test_al();
+        let ui = blaze_data::value!(in a; [
             {"type": "Chart", "props": {"kind": "pie", "data": [{"label": "a", "value": 3}, {"label": "other", "value": 1}, {"label": "b", "value": 2}]}, "children": []},
             {"type": "Chart", "props": {"kind": "line", "data": [1, 4, 2, 8], "labels": ["q1", "q2", "q3", "q4"]}, "children": []},
             {"type": "Chart", "props": {"data": [2, 0, 5]}, "children": []},
@@ -859,8 +875,9 @@ mod tests {
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 1400.0 });
         let row = View::root(w, "hn.ChatUi");
-        let sizes = serde_json::json!([{"label": "Small", "value": "s"}, {"label": "Medium", "value": "m"}, {"label": "Large", "value": "l"}]);
-        let ui = serde_json::json!([
+        let a = super::wire::test_al();
+        let sizes = blaze_data::value!(in a; [{"label": "Small", "value": "s"}, {"label": "Medium", "value": "m"}, {"label": "Large", "value": "l"}]);
+        let ui = blaze_data::value!(in a; [
             {"type": "Button", "props": {"label": "Deploy", "onClick": "h1", "tone": "accent"}, "children": []},
             {"type": "Toggle", "props": {"label": "Dry run", "value": false, "onChange": "h2"}, "children": []},
             {"type": "Checkbox", "props": {"label": "Notify", "checked": true, "onChange": "h3"}, "children": []},
@@ -974,8 +991,9 @@ mod tests {
         harness_native_ui_motion::install(w);
         world.set(Clock::default());
         world.set(Viewport { w: 360.0, h: 1400.0 });
+        let a = super::wire::test_al();
         let long = "Mix: comet while it works, ember while it rests, and the wordmark on the splash screen until the first frame lands";
-        let ui = serde_json::json!([
+        let ui = blaze_data::value!(in a; [
             {"type": "Choice", "props": {"options": ["A", "B", "C"], "selected": "B", "onChange": "h1"}, "children": []},
             {"type": "Choice", "props": {"options": ["Comet", "Pixel art", "Ember", long], "selected": "Comet", "onChange": "h2"}, "children": []}
         ]);
@@ -1055,11 +1073,12 @@ mod tests {
         harness_native_ui_motion::install(w);
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 2600.0 });
+        let a = super::wire::test_al();
         let icon = format!("{}/../../../docs/brand/blaze-icon-dark-180.png", env!("CARGO_MANIFEST_DIR"));
-        let t = |s: &str| serde_json::json!({"type": "Text", "props": {"text": s}, "children": []});
+        let t = |s: &str| blaze_data::value!(in a; {"type": "Text", "props": {"text": s}, "children": []});
         let lines: Vec<Value> = (0..12).map(|i| t(&format!("line {i}"))).collect();
         let tree = |dialog: bool, sheet: bool, floats: bool| {
-            serde_json::json!([
+            blaze_data::value!(in a; [
                 {"type": "Grid", "props": {"columns": 2, "gap": 12, "pad": 0}, "children": [t("a"), t("b"), t("c")]},
                 {"type": "Stack", "props": {}, "children": [
                     {"type": "Image", "props": {"src": icon, "width": 96, "height": 96, "fit": "cover"}, "children": []},
@@ -1228,9 +1247,10 @@ mod tests {
         let row0 = part(el(26), "card.grid.scroll.inner.body.r0");
         assert_eq!(action(row0), Some(one("h21", "2")), "onSelect hears the row's index in rows");
         assert!(el(26).part("card").and_then(|c| part(c, "grid.scroll.inner.body").part("r1")).is_none(), "the rows without the query go");
-        assert_eq!(action(part(row0, "c1")), Some(one("h22", "\"g\"")), "a cell's open goes to onOpen");
-        assert!(is(part(row0, "c1"), "hn.ChatTableCellLink"));
-        let found = part(row0, "c1.text.match").entity().try_cloned::<&harness_native_ui_text_api::TextRange>();
+        // `blaze_data::Map` preserves key insertion order (`name`, then `n`), so the `name` cell is `c0`.
+        assert_eq!(action(part(row0, "c0")), Some(one("h22", "\"g\"")), "a cell's open goes to onOpen");
+        assert!(is(part(row0, "c0"), "hn.ChatTableCellLink"));
+        let found = part(row0, "c0.text.match").entity().try_cloned::<&harness_native_ui_text_api::TextRange>();
         assert_eq!(found, Some(harness_native_ui_text_api::TextRange { from: 0, to: 2 }), "the match is marked, case aside");
         assert_eq!(words_of(part(el(27), "foot")), "No rows match");
         assert_eq!(
@@ -1302,8 +1322,9 @@ mod tests {
         harness_native_ui_motion::install(w);
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 2600.0 });
+        let a = super::wire::test_al();
         let icon = format!("{}/../../../docs/brand/blaze-icon-dark-180.png", env!("CARGO_MANIFEST_DIR"));
-        let ui = serde_json::json!([
+        let ui = blaze_data::value!(in a; [
             {"type": "Shader", "props": {"msl": "// msl", "key": "00000000000000ab", "uniforms": [
                 {"name": "gain", "lanes": 1, "value": [0, 0, 0, 0], "from": "gain"},
                 {"name": "tint", "lanes": 4, "value": [1, 0.5, 0.25, 1]}], "textures": [
@@ -1385,7 +1406,8 @@ mod tests {
         harness_native_ui_motion::install(w);
         world.set(Clock::default());
         world.set(Viewport { w: 900.0, h: 2600.0 });
-        let ui = serde_json::json!([
+        let a = super::wire::test_al();
+        let ui = blaze_data::value!(in a; [
             {"type": "Stack", "props": {}, "children": [
                 {"type": "Layer", "props": {}, "children": [
                     {"type": "Shader", "props": {"msl": "// msl", "key": "00000000000000ad", "uniforms": [], "textures": [],
@@ -1444,22 +1466,22 @@ pub(super) fn plain(ui: &Value, fx: super::InlineCx<'_>) -> String {
 /// control's label, a chart's title) have no node named here: they are only copied.
 pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
     /// `node`'s words into `out`; `at` is its node's path (None: under an element whose nodes are not named here).
-    fn walk(node: &Value, at: Option<&str>, depth: usize, out: &mut Vec<Words>, fx: super::InlineCx<'_>) {
-        if !node.is_object() || depth >= MAX_DEPTH {
+    fn walk(node: &Value, path_at: Option<&str>, depth: usize, out: &mut Vec<Words>, fx: super::InlineCx<'_>) {
+        if node.as_map().is_none() || depth >= MAX_DEPTH {
             return;
         }
         // Words on their own line, on the node at `path` under this element's ("" : the element's own).
         let line = |path: &str, src: String, md: bool| {
-            let path = at.map_or_else(String::new, |a| if path.is_empty() { a.to_owned() } else { format!("{a}/{path}") });
+            let path = path_at.map_or_else(String::new, |a| if path.is_empty() { a.to_owned() } else { format!("{a}/{path}") });
             Words { sep: "\n", ..Words::at(path, src, md) }
         };
         let kids = |from: usize, out: &mut Vec<Words>| {
-            for (i, kid) in node["children"].as_array().into_iter().flatten().enumerate() {
-                let path = at.map(|a| format!("{a}/g{}", from + i));
+            for (i, kid) in at(node, "children").as_list().into_iter().flatten().enumerate() {
+                let path = path_at.map(|a| format!("{a}/g{}", from + i));
                 walk(kid, path.as_deref(), depth + 1, out, fx);
             }
         };
-        match node["type"].as_str().unwrap_or("") {
+        match at(node, "type").as_str().unwrap_or("") {
             "Column" | "Row" | "Stack" | "Wrap" | "Scroll" => kids(0, out),
             "Card" => {
                 // A title is its first child ([`element`]).
@@ -1478,10 +1500,10 @@ pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
                     out.push(line("heading/title", words(node, "text"), false));
                     out.push(line("heading/detail", words(node, "detail"), false));
                     let recommended = prop(node, "recommended").as_str();
-                    for (i, option) in prop(node, "options").as_array().into_iter().flatten().take(question::MAX_OPTIONS).enumerate() {
-                        if let Some(label) = option["label"].as_str() {
+                    for (i, option) in prop(node, "options").as_list().into_iter().flatten().take(question::MAX_OPTIONS).enumerate() {
+                        if let Some(label) = at(option, "label").as_str() {
                             out.push(line(&format!("options/o{i}/head/label"), label.to_owned(), false));
-                            if let Some(detail) = option["detail"].as_str() {
+                            if let Some(detail) = at(option, "detail").as_str() {
                                 out.push(line(&format!("options/o{i}/detail"), detail.to_owned(), false));
                             }
                             if Some(label) == recommended {
@@ -1518,7 +1540,7 @@ pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
                 }
             }
             "Table" => {
-                let (data, ..) = table_data(node, "");
+                let (data, ..) = table_data(node, "", fx.shared());
                 let grid = |part: String| line(&format!("card/grid/{part}"), String::new(), false).path;
                 for (c, col) in data.cols.iter().enumerate() {
                     out.push(Words { path: grid(format!("scroll/inner/head/c{c}/text")), sep: if c == 0 { "\n" } else { "\t" }, cell: true, ..Words::at("", col.name.clone(), false) });
@@ -1543,12 +1565,13 @@ pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
                 // An element whose nodes are not named here: its own words, and all under it, only copied.
                 for name in ["title", "label", "text", "value", "note"] {
                     match prop(node, name) {
-                        Value::String(s) if !s.trim().is_empty() => out.push(Words { sep: "\n", ..Words::at("", s.clone(), false) }),
-                        Value::Number(n) => out.push(Words { sep: "\n", ..Words::at("", n.to_string(), false) }),
+                        Value::Text(s) if !s.trim().is_empty() => out.push(Words { sep: "\n", ..Words::at("", s.as_str().to_owned(), false) }),
+                        Value::Int(n) => out.push(Words { sep: "\n", ..Words::at("", n.to_string(), false) }),
+                        Value::Float(f) => out.push(Words { sep: "\n", ..Words::at("", format!("{f:?}"), false) }),
                         _ => {}
                     }
                 }
-                for kid in node["children"].as_array().into_iter().flatten() {
+                for kid in at(node, "children").as_list().into_iter().flatten() {
                     walk(kid, None, depth + 1, out, fx);
                 }
             }
@@ -1556,7 +1579,7 @@ pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
     }
     let mut out = Vec::new(); // alloc: one drawn tree's words, for this frame's selection or a copy
     let nodes: Vec<&Value> = match ui {
-        Value::Array(a) => a.iter().collect(),
+        Value::List(a) => a.iter().collect(),
         v => vec![v],
     };
     for (i, node) in nodes.into_iter().enumerate() {
@@ -1572,17 +1595,18 @@ mod question_text_tests {
 
     #[test]
     fn question_copy_and_selection_follow_the_drawn_state() {
-        let mut ui = serde_json::json!({"type":"Question", "props": {
+        let a = super::wire::test_al();
+        let mut ui = blaze_data::value!(in a; {"type":"Question", "props": {
             "text":"Where should this run?", "detail":"Choose a target.",
             "options":[{"label":"Staging", "detail":"No customer traffic"},{"label":"Production", "detail":"Serves customers"}],
             "recommended":"Staging", "allowText":true, "value":"My target"
         }, "children":[]});
         let held = super::memo();
-                let fx = held.cx();
+        let fx = held.cx();
         assert_eq!(plain(&ui, fx), "Where should this run?\nChoose a target.\nStaging\nNo customer traffic\nRecommended\nProduction\nServes customers\nMy target");
         let words = texts(&ui, fx);
         assert!(words.iter().any(|t| t.path == "body/g0/options/o0/detail" && t.src == "No customer traffic"));
-        ui["props"]["answer"] = serde_json::json!("Production");
+        blaze_data::pointer::set(&mut ui, "/props/answer", blaze_data::value!(in a; "Production"), a).unwrap();
         assert_eq!(plain(&ui, fx), "Where should this run?\nProduction");
         assert_eq!(texts(&ui, fx).into_iter().map(|t| t.path).collect::<Vec<_>>(), ["body/g0/receipt/question", "body/g0/receipt/answer"]);
     }
