@@ -13,8 +13,8 @@
 //!   JSON types, out-of-range integers, and unknown variant tags with exact dotted paths (e.g.
 //!   `mode`, `mode.kind`, `safety.allow_unsafe_scripts[0]`).
 //! - **Deterministic canonical encoding**: compact UTF-8 JSON with sorted keys
-//!   ([`blaze_json::WriteOptions::COMPACT`]), matching `sdk/ts/blaze.ts` and `sdk/py/blaze.py`
-//!   byte-for-byte, plus LLM-dense [`blaze_tab`] codecs.
+//!   ([`blaze_json::WriteOptions::COMPACT`]), shared directly by `blaze repl`, `blaze rpc`, and
+//!   `blaze mcp`, plus LLM-dense [`blaze_tab`] codecs.
 //! - **Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`**: explicit allocator
 //!   parameters everywhere, zero third-party dependencies.
 

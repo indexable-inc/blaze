@@ -452,6 +452,7 @@ blaze-machine = { path = "crates/blaze-machine" }
 blaze-macro-run = { path = "crates/blaze-macro-run" }
 blaze-manifest = { path = "crates/blaze-manifest" }
 blaze-math = { path = "crates/blaze-math" }
+blaze-mcp = { path = "crates/blaze-mcp" }
 blaze-mem = { path = "crates/blaze-mem" }
 blaze-memchr = { path = "crates/blaze-memchr" }
 blaze-meter = { path = "crates/blaze-meter" }
@@ -472,6 +473,7 @@ blaze-real = { path = "crates/blaze-real" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-remote = { path = "crates/blaze-remote" }
+blaze-repl = { path = "crates/blaze-repl" }
 blaze-report = { path = "crates/blaze-report" }
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-roots = { path = "crates/blaze-roots" }

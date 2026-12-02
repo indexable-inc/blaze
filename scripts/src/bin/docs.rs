@@ -988,11 +988,7 @@ fn tracked(root: &Path) -> Vec<String> {
 /// Every .py file in the tree that git does not ignore, tracked or not.
 fn python_files(root: &Path) -> Vec<String> {
     let found = git_z(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"]);
-    // `sdk/py/` holds the shipped user-facing Python client SDK (not a repo script).
-    let found: BTreeSet<String> = found
-        .into_iter()
-        .filter(|it| !it.starts_with("sdk/py/") && root.join(it).exists())
-        .collect();
+    let found: BTreeSet<String> = found.into_iter().filter(|it| root.join(it).exists()).collect();
     found.into_iter().collect()
 }
 
