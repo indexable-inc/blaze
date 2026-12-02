@@ -1102,12 +1102,9 @@ impl UnifiedFastPathStats {
     }
 }
 
-/// Virtual reservation for a thread-local `MonoWorker` per-function bump frame (reset in O(1)
-/// before every function; untouched pages cost zero RSS).
-const UNIFIED_MONO_FRAME_RESERVE: usize = 16 << 20;
-
-/// Virtual reservation for a transient `UnifiedCatalog` assembly frame.
-const UNIFIED_CATALOG_FRAME_RESERVE: usize = 1 << 20;
+use crate::code_pool::unified::{
+    UNIFIED_CATALOG_FRAME_RESERVE, UNIFIED_MONO_FRAME_RESERVE, reset_and_trim_scratch,
+};
 
 /// Zero-copy CAS lookup for a reachable item's persisted `BZIR01` unified body IR record:
 /// - `Grain::Workspace`: reads `BodyFacts::body_ir` from the body's `BodyCheck` facts record and
@@ -1592,7 +1589,9 @@ fn try_make_unified_with<'m>(
             fn_frame.insert(frame)
         }
     };
-    try_lower_unified_code_entry(&catalog, builder, frame, tabled, name, entry, stats)
+    let ok = try_lower_unified_code_entry(&catalog, builder, frame, tabled, name, entry, stats);
+    reset_and_trim_scratch(frame);
+    ok
 }
 
 /// Wraps [`RunMaker`] with persisted `BZTV` [`crate::test_cache::VerifiedCache`] O(1) verification
@@ -1738,7 +1737,7 @@ impl<'h> VerifiedRunMaker<'h> {
                 Err(_) => false,
             }
         };
-        fn_frame.reset();
+        reset_and_trim_scratch(fn_frame);
         ok
     }
 }
