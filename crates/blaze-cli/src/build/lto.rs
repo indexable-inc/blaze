@@ -906,6 +906,9 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
             &lto_cache,
         )
         .map_err(|why| {
+            if let Some(cache_err) = lto_cache.take_error() {
+                return box_err(ExportCliError::LtoCache(cache_err), heap);
+            }
             box_err(
                 ExportCliError::Lto { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
                 heap,
