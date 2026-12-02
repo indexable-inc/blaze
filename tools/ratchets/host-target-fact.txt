@@ -6,7 +6,8 @@
 blaze-emit	2
 blaze-export	2
 blaze-ladder	50
+blaze-lint	1
 blaze-lir	1
-blaze-proc-macro	84
+blaze-proc-macro	89
 blaze-scope	31
 blaze-solve	2

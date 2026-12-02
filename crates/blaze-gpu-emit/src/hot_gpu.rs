@@ -673,7 +673,7 @@ pub fn diff_shader_and_const_blobs<'id, A: Allocator>(
     // Plan all shader changes as plain non-linear index tuples, sort them deterministically by
     // `ShaderId` (Rule 25), and materialize linear `ShaderDeltaEntry` values directly in sorted
     // order (zero swaps or moves of linear values through non-linear generic `core` routines).
-    let mut plan: UnmanagedVec<(ShaderId, Option<usize>, Option<usize>)> = UnmanagedVec::new();
+    let mut plan: UnmanagedVec<'_, (ShaderId, Option<usize>, Option<usize>)> = UnmanagedVec::new();
     let mut unchanged_shaders = 0u32;
 
     for (new_idx, nb) in new_shaders.iter().enumerate() {

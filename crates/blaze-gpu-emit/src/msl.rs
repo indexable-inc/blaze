@@ -266,7 +266,7 @@ fn emit_msl_inner<'id, 'c, A: Allocator>(
 
         // Companion runtime byte-length bindings for dynamically clamped buffers.
         if let Some(bplan) = bounds {
-            for (p_idx, p_inst) in entry_params.clone().enumerate() {
+            for (p_idx, p_inst) in (entry_params.start..entry_params.end).enumerate() {
                 if !bplan.needs_runtime_len(p_idx) {
                     continue;
                 }

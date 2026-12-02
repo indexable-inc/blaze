@@ -3061,6 +3061,7 @@ impl SimGpuBackend {
             fuel_per_workgroup: fuel_per_workgroup.max(1),
             ms_per_workgroup: ms_per_workgroup.max(1),
             plant,
+            #[blaze::lock_exception(tried = "claimed", why = "SimGpuBackend shares deterministic simulation state across &self GpuBackend trait methods")]
             state: Lock::new("bstd.gpu.sim_backend", SimGpuState::new()),
         }
     }

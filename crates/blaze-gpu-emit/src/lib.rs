@@ -45,7 +45,7 @@ pub mod wgsl;
 mod tests;
 
 pub use bounds::{
-    BoundsAction, BoundsPlan, MemAccessPlan, PtrRoot, analyze_gpu_bounds,
+    BoundsAction, BoundsPlan, MemAccessPlan, NonPodReason, PtrRoot, analyze_gpu_bounds,
     analyze_gpu_bounds_planted, is_pod_gpu_ty,
 };
 pub use error::EmitError;

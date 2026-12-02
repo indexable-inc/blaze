@@ -153,18 +153,29 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BoundsPlan<'i
     }
 }
 
+/// Typed reason why a GPU buffer element type failed the `Pod` check (Rule 19).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NonPodReason(pub &'static str);
+
+impl NonPodReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
 /// Checks whether `ty` is Plain Old Data (`Pod`) safe for GPU buffer storage/loads.
 ///
 /// Rejects raw pointers (`Scalar::Ptr`), opaque GPU handles (`Tex2d`/`Sampler`/`Tlas`),
 /// `i1` (implementation-defined bit layout in buffers), `i128`/`f64`/`f128`/`None`, scalable
 /// vectors, and compounds containing any non-`Pod` member.
-pub fn is_pod_gpu_ty(view: View<'_>, ty: Ty) -> Result<u32, &'static str> {
+pub fn is_pod_gpu_ty(view: View<'_>, ty: Ty) -> Result<u32, NonPodReason> {
     is_pod_gpu_ty_depth(view, ty, 0)
 }
 
-fn is_pod_gpu_ty_depth(view: View<'_>, ty: Ty, depth: u32) -> Result<u32, &'static str> {
+fn is_pod_gpu_ty_depth(view: View<'_>, ty: Ty, depth: u32) -> Result<u32, NonPodReason> {
     if depth > 16 {
-        return Err("compound type nesting exceeds Pod verification depth bound");
+        return Err(NonPodReason("compound type nesting exceeds Pod verification depth bound"));
     }
     match ty.form() {
         Form::Scalar => match ty.elem() {
@@ -172,38 +183,38 @@ fn is_pod_gpu_ty_depth(view: View<'_>, ty: Ty, depth: u32) -> Result<u32, &'stat
             Scalar::I16 | Scalar::F16 => Ok(2),
             Scalar::I32 | Scalar::F32 => Ok(4),
             Scalar::I64 => Ok(8),
-            Scalar::Ptr => Err("pointer type is not Pod in GPU buffers"),
-            Scalar::I1 => Err("i1/bool is not Pod in GPU buffers (use u8/u32)"),
+            Scalar::Ptr => Err(NonPodReason("pointer type is not Pod in GPU buffers")),
+            Scalar::I1 => Err(NonPodReason("i1/bool is not Pod in GPU buffers (use u8/u32)")),
             Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
-                Err("opaque GPU resource handle is not Pod in buffers")
+                Err(NonPodReason("opaque GPU resource handle is not Pod in buffers"))
             }
             Scalar::I128 | Scalar::F64 | Scalar::F128 | Scalar::None => {
-                Err("scalar type is not a portable GPU Pod element type")
+                Err(NonPodReason("scalar type is not a portable GPU Pod element type"))
             }
         },
         Form::Vector => {
             let lanes = ty.lanes();
             if lanes != 2 && lanes != 4 {
-                return Err("only 2-lane and 4-lane vectors are Pod GPU buffer elements");
+                return Err(NonPodReason("only 2-lane and 4-lane vectors are Pod GPU buffer elements"));
             }
             let elem_bytes = is_pod_gpu_ty_depth(view, Ty::scalar(ty.elem()), depth + 1)?;
             elem_bytes
                 .checked_mul(lanes)
-                .ok_or("vector byte size overflow")
+                .ok_or(NonPodReason("vector byte size overflow"))
         }
         Form::Compound => {
             let members = view.members(ty);
             if members.is_empty() {
-                return Err("empty compound type is not a valid GPU buffer element");
+                return Err(NonPodReason("empty compound type is not a valid GPU buffer element"));
             }
             let mut total = 0u32;
             for &m in members {
                 let sz = is_pod_gpu_ty_depth(view, Ty(m), depth + 1)?;
-                total = total.checked_add(sz).ok_or("compound byte size overflow")?;
+                total = total.checked_add(sz).ok_or(NonPodReason("compound byte size overflow"))?;
             }
             Ok(total)
         }
-        Form::Scalable => Err("scalable vector type is not Pod on GPU"),
+        Form::Scalable => Err(NonPodReason("scalable vector type is not Pod on GPU")),
     }
 }
 
@@ -252,7 +263,7 @@ pub fn analyze_gpu_bounds_planted<'id, A: Allocator, P: Planted<SafetyPlant>>(
     // 1. Validate entry parameters: reject generic/untyped raw pointers (`AddrSpace::Generic`),
     //    while allowing concrete GPU buffer spaces (`Global`, `Shared`, `Constant`, `Param`)
     //    and opaque GPU handles (`Tex2d`, `Sampler`, `Tlas`).
-    for p_inst in entry_params.clone() {
+    for p_inst in entry_params.start..entry_params.end {
         let ty = Ty(view.tys[p_inst]);
         if ty.is_ptr() && ty.addr_space() == AddrSpace::Generic {
             return Err(GpuSafetyError::RawPointerInSafeKernel {
@@ -351,7 +362,7 @@ pub fn analyze_gpu_bounds_planted<'id, A: Allocator, P: Planted<SafetyPlant>>(
                     GpuSafetyError::NonPodBufferElement {
                         inst: at as u32,
                         ty: elem_ty,
-                        reason,
+                        reason: reason.as_str(),
                     }
                 })?;
 
@@ -368,7 +379,7 @@ pub fn analyze_gpu_bounds_planted<'id, A: Allocator, P: Planted<SafetyPlant>>(
                 let mut const_off = i64::from(imm_offset);
                 let root = decompose_ptr(
                     view,
-                    entry_params.clone(),
+                    entry_params.start..entry_params.end,
                     ptr,
                     &mut const_off,
                     &mut tmp_dyn,
@@ -498,7 +509,7 @@ pub fn analyze_gpu_bounds_planted<'id, A: Allocator, P: Planted<SafetyPlant>>(
                     GpuSafetyError::NonPodBufferElement {
                         inst: at as u32,
                         ty: elem_ty,
-                        reason,
+                        reason: reason.as_str(),
                     }
                 })?;
                 if view.ty(ptr).addr_space() == AddrSpace::Generic {

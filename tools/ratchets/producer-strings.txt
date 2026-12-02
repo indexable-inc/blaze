@@ -8,7 +8,7 @@
 blaze-build-script	1
 blaze-cad-field	2
 blaze-cad-mesh	1
-blaze-cli	4
+blaze-cli	7
 blaze-comptime	3
 blaze-cond	1
 blaze-roots	3
