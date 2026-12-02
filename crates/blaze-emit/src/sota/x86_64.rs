@@ -3300,12 +3300,12 @@ fn emit_x64_alu_mem_inst<'a>(
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
                     match RefKind::from_word(rec.kind) {
                         Some(RefKind::Static) => {
-                            let target = resolve_x64_outside(names, Outside::Static(rec.place), Space::Static, true, &mut out, inst)?;
+                            let target = resolve_x64_outside(names, Outside::Static(rec.place), Space::Static, true, out, inst)?;
                             let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                         }
                         Some(RefKind::Vtable) => {
-                            let target = resolve_x64_outside(names, Outside::Vtable(rec.place), Space::Vtable, false, &mut out, inst)?;
+                            let target = resolve_x64_outside(names, Outside::Vtable(rec.place), Space::Vtable, false, out, inst)?;
                             let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
                             out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                         }
@@ -3339,7 +3339,7 @@ fn emit_x64_alu_mem_inst<'a>(
                 Op::FuncAddr => {
                     let (rd, sp) = dst_gpr(inst)?;
                     let rec = view.reference(RefId(at_u32(view.data, inst)));
-                    let target = resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, &mut out, inst)?;
+                    let target = resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?;
                     let disp_at = u32_of(x64::mov_rip_got(&mut code, rd));
                     out.relocs.push(Reloc { at: disp_at, in_relro: false, kind: RelocKind::GotPc32, target, addend: -4 });
                     if let Some(s) = sp {
@@ -4219,7 +4219,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let is_tail = is_explicit_tail || at_bool(&tail_calls, inst);
                     let direct_target = if is_direct {
                         let rec = view.reference(RefId(at_u32(view.extra, at)));
-                        Some(resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, &mut out, inst)?)
+                        Some(resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?)
                     } else {
                         None
                     };
@@ -4258,8 +4258,8 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                             }
                         }
                     }
-                    emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
-                    emit_parallel_x64_xmm(&mut code, &mut xmm_moves, spill_base, has_ymm);
+                    emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);
+                    emit_parallel_x64_xmm(&mut code, xmm_moves, spill_base, has_ymm);
                     for &(dst, val) in const_writes.iter() {
                         if let X64Loc::Gpr(r) = dst {
                             x64::mov_imm64(&mut code, r, val);
@@ -4330,7 +4330,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let at = to_idx(at_u32(view.data, inst));
                     let tb = at_u32(view.extra, at);
                     let argc = to_idx(at_u32(view.extra, at + 1));
-                    emit_edge_x64(&mut code, &mut gpr_moves, &mut xmm_moves, &mut const_writes, tb, at + 2, argc)?;
+                    emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, tb, at + 2, argc)?;
                     if next_block != Some(to_idx(tb)) {
                         let disp_at = x64::jmp_rel32(&mut code);
                         patches.push(Rel32Patch { disp_at, target_block: tb });
@@ -4380,12 +4380,12 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         }
                     } else {
                         let skip_then = x64::jcc_rel32(&mut code, cc.invert());
-                        emit_edge_x64(&mut code, &mut gpr_moves, &mut xmm_moves, &mut const_writes, then_b, at + 3, then_argc)?;
+                        emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, then_b, at + 3, then_argc)?;
                         let jmp_t = x64::jmp_rel32(&mut code);
                         patches.push(Rel32Patch { disp_at: jmp_t, target_block: then_b });
                         let else_off = code.len();
                         patch_rel32(&mut code, skip_then, else_off);
-                        emit_edge_x64(&mut code, &mut gpr_moves, &mut xmm_moves, &mut const_writes, else_b, else_at + 2, else_argc)?;
+                        emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, else_b, else_at + 2, else_argc)?;
                         if next_block != Some(to_idx(else_b)) {
                             let jmp_e = x64::jmp_rel32(&mut code);
                             patches.push(Rel32Patch { disp_at: jmp_e, target_block: else_b });
@@ -4409,7 +4409,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 gpr_moves.push((dst, src));
                             }
                         }
-                        emit_parallel_x64_gpr(&mut code, &mut gpr_moves, spill_base);
+                        emit_parallel_x64_gpr(&mut code, gpr_moves, spill_base);
                         for &(dst, val) in const_writes.iter() {
                             if let X64Loc::Gpr(r) = dst {
                                 x64::mov_imm64(&mut code, r, val);

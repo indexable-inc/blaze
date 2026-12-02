@@ -261,11 +261,14 @@ mod enum_from_tests {
     crate::enum_from!(Simple { A(Alpha), B(Beta) });
 
     #[derive(Debug, PartialEq, Eq)]
+    struct Wrap<T>(T);
+
+    #[derive(Debug, PartialEq, Eq)]
     enum Generic<'a, T> {
         Text(&'a str),
-        Owned(T),
+        Owned(Wrap<T>),
     }
-    crate::enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(T) });
+    crate::enum_from!(<'a, T> Generic<'a, T> { Text(&'a str), Owned(Wrap<T>) });
 
     #[test]
     fn enum_from_generates_concrete_and_generic_impls() {
@@ -276,9 +279,9 @@ mod enum_from_tests {
         assert_ne!(a, Simple::Unit);
 
         let t: Generic<'_, u64> = "hi".into();
-        let o: Generic<'_, u64> = 42u64.into();
+        let o: Generic<'_, u64> = Wrap(42u64).into();
         assert_eq!(t, Generic::Text("hi"));
-        assert_eq!(o, Generic::Owned(42));
+        assert_eq!(o, Generic::Owned(Wrap(42)));
     }
 
     crate::vocab! {

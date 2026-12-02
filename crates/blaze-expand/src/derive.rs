@@ -858,7 +858,7 @@ mod tests {
         let call = Call::derive(
             &input,
             DeriveFacts::PLAIN,
-            CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx(0) },
+            CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) },
         );
         let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
         super::expand(BuiltinDerive::Copy, &mut out).expect("expand");

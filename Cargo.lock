@@ -290,11 +290,13 @@ dependencies = [
  "blaze-code",
  "blaze-emit",
  "blaze-flow-lower",
+ "blaze-format-core",
  "blaze-ids",
  "blaze-inproc",
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
+ "blaze-state",
  "blaze-tier",
  "blaze-typeck",
 ]

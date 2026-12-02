@@ -158,7 +158,7 @@ fn is_mem_swap_or_replace_path(body: &crate::body::BodyView<'_>, e: ExprId) -> b
         && (last == Name::of("swap") || last == Name::of("replace") || last == Name::of("take"))
 }
 
-impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, '_, 'w, 'a, W, C> {
+impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     /// Checks all `#[blaze::immovable]` invariants for this body:
     /// 1. No initialized immovable value (direct or transitively wrapped) is moved by value.
     /// 2. No `&mut T` of an immovable `T` is passed to `mem::swap` / `mem::replace` / `mem::take`.

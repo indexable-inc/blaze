@@ -103,6 +103,7 @@ impl<'a> Questions<'a> {
                 Question::Impls(t, shape) => ask.impls(&mut log, t, shape).map(drop),
                 Question::ImplHeader(d) => ask.impl_header(&mut log, d).map(drop),
                 Question::Adt(d) => ask.adt(&mut log, d).map(drop),
+                Question::AdtAlwaysSized(d) => ask.adt_always_sized(&mut log, d).map(drop),
                 Question::FnSig(d) => ask.fn_sig(&mut log, d).map(drop),
                 Question::Assoc(d) => ask.assoc(&mut log, d).map(drop),
                 Question::Opaque(d) => ask.opaque(&mut log, d).map(drop),

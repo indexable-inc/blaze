@@ -305,3 +305,12 @@ fn what_is_not_a_run_message_is_refused_by_name() {
     cut_symbol.extend_from_slice(&item[at + 2 + 32..]);
     assert_eq!(Up::decode(&cut_symbol), Err(WireError::Range { at, what: "a symbol is 32 bytes" }));
 }
+
+/// Previous run wire schema 6 (before `Down::{SlotSig, PatchSlot, UpdateBlob}`) is refused by name.
+#[test]
+fn previous_run_schema_6_is_rejected() {
+    let mut prev = NEED[4..].to_vec();
+    prev[9] = 0x06;
+    assert_eq!(Up::decode(&prev), Err(WireError::RunSchema { said: 6 }));
+    assert_eq!(Down::decode(&prev), Err(WireError::RunSchema { said: 6 }));
+}

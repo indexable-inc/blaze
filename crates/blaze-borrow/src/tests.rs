@@ -3822,7 +3822,7 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     impl Selected for FnSel {
         fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
         fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_ONCE }
-        absent!(trait_clauses, assoc_clauses, opaque_clauses, fn_def_sig, rpitit_target);
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     // Closure signature: `for<'e> fn(&'e Cov<'c>) -> &'e u8` where `'c` is closure owner slot 0.

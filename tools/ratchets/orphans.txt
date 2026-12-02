@@ -30,8 +30,8 @@ crates/blaze-rung-tiers	test crate with no library code: every ladder rung at th
 crates/blaze-rungs	test data: the ladder's rungs as data, named only by blaze-rung-tiers's dev-dependencies
 crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
-crates/blaze-state	library product: Option C queryable schema state & dual-version JIT ReloadHost library, pending harness/CLI wiring
 crates/blaze-store-check	library product: BLAZE_VERIFY_STORE sampled store-hit verifier (`no_std`); sole former dep `blaze-v2-proof` deleted in Wave 3
+crates/blaze-verify	library product: `#![no_std]` `#![forbid(unsafe_code)]` `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, SMT-LIB2 emitter) for `requires`/`ensures`/`invariant` contracts, pending typeck/CLI wiring
 crates/harness/harness-native-shaders	shader module leaf: harness renderer shaders in Rust (`docs/future/gpu/shaders.md`), compiled separately from host binary via `harness-native-render`
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
 crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen)

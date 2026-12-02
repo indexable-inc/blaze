@@ -176,7 +176,7 @@ crates/blaze-launch/src/record.rs	LAYOUT	none
 crates/blaze-launch/src/telemetry.rs	MAGIC	not persisted: shared-memory ring for a live run
 crates/blaze-launch/src/telemetry.rs	VERSION	not persisted: shared-memory ring for a live run
 crates/blaze-launch/src/wire.rs	SCHEMA	not persisted: the launcher's messages
-crates/blaze-launch/src/wire/run.rs	RUN_SCHEMA	none
+crates/blaze-launch/src/wire/run.rs	RUN_SCHEMA	test previous_run_schema_6_is_rejected
 crates/blaze-lint/src/engine.rs	FORMAT_MACROS	none
 crates/blaze-lir/src/legalize/mod.rs	VERSION	none
 crates/blaze-lir/src/lib.rs	VERSION	test previous_version_3_is_rejected
@@ -437,3 +437,19 @@ crates/blaze-mem/src/chunk_bump.rs	SUB_MAGIC	none
 crates/blaze-remote/src/pack.rs	PACK_MAGIC	none
 crates/blaze-remote/src/pack.rs	PACK_VERSION	none
 crates/blaze-state/src/diff.rs	MAX_SCHEMA_WALK	not persisted: compile-time cap on schema diff traversal
+crates/blaze-lir/src/tenant_cert.rs	CERT_MAGIC	none
+crates/blaze-lir/src/tenant_cert.rs	CERT_VERSION	none
+crates/blaze-machine/src/durable.rs	ANS_SCHEMA_HASH	none
+crates/blaze-machine/src/durable.rs	JOURNAL_MAGIC	none
+crates/blaze-machine/src/durable.rs	JOURNAL_VERSION	none
+crates/blaze-machine/src/durable.rs	REQ_SCHEMA_HASH	none
+crates/blaze-machine/src/durable.rs	SCHEMA_HASH	none
+crates/blaze-state/src/layout.rs	LAYOUT_FLAGS	not persisted: compile-time bitmask flags for RawStructLayout
+crates/blaze-state/src/layout.rs	MAX_LAYOUT_FIELDS	not persisted: compile-time cap on RawStructLayout field count
+crates/blaze-state/src/layout.rs	MAX_LAYOUT_VARIANTS	not persisted: compile-time cap on RawStructLayout variant count
+crates/blaze-state/src/layout.rs	TYPE_LAYOUT_DOMAIN	not persisted: BLAKE3 domain separator for TypeLayoutId
+crates/blaze-build-script/src/git.rs	MOST_DATE_FORMAT	not persisted: compile-time cap on git date format buffer length
+crates/blaze-build/src/hot_sig.rs	ABI_TY_SCHEMA	not persisted: compile-time schema tag for ABI type hashing
+crates/blaze-gpu-emit/src/hot_gpu.rs	UNIFORM_LAYOUT_DOMAIN	not persisted: BLAKE3 domain separator for hot GPU uniform layout hash
+crates/blaze-ladder/src/hot_meta.rs	HOT_META_MAGIC	none
+crates/blaze-launch/src/wire/hot_patch.rs	HOT_PATCH_SCHEMA	not persisted: live hot-patch wire protocol schema version

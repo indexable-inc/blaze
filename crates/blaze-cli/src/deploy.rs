@@ -1836,7 +1836,7 @@ mod tests {
 
         assert!(!should_include_path(".git/HEAD"));
         assert!(!should_include_path("target/debug/app"));
-        assert!(!should_include_path(".blaze/v2/store/seg"));
+        assert!(!should_include_path(".blaze/cache/seg"));
         assert!(!should_include_path("node_modules/pkg/index.js"));
         assert!(!should_include_path("crates/sub/target/debug/lib.rlib"));
         assert!(!should_include_path("src/.git/config"));
@@ -2274,7 +2274,7 @@ mod tests {
         std::fs::create_dir_all(proj_dir.join("src")).unwrap();
         std::fs::create_dir_all(proj_dir.join(".git")).unwrap();
         std::fs::create_dir_all(proj_dir.join("target/debug")).unwrap();
-        std::fs::create_dir_all(proj_dir.join(".blaze/v2")).unwrap();
+        std::fs::create_dir_all(proj_dir.join(".blaze/cache")).unwrap();
         std::fs::create_dir_all(proj_dir.join("node_modules/pkg")).unwrap();
 
         std::fs::write(
@@ -2288,7 +2288,7 @@ mod tests {
         // Excluded files that MUST NEVER be synced:
         std::fs::write(proj_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(proj_dir.join("target/debug/bin"), "binary artifact").unwrap();
-        std::fs::write(proj_dir.join(".blaze/v2/state"), "local cache").unwrap();
+        std::fs::write(proj_dir.join(".blaze/cache/state"), "local cache").unwrap();
         std::fs::write(proj_dir.join("node_modules/pkg/index.js"), "module.exports = 1;").unwrap();
 
         let server_url = std::format!("http://{addr}");

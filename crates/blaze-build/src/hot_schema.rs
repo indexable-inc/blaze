@@ -31,12 +31,12 @@ use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema};
 /// BLAKE3 derive-key domain for canonical module-qualified type path hashes.
 pub const HOT_TYPE_PATH_DOMAIN: &str = "blaze hot type path 1";
 
-/// Exact `blaze-format-core` / `blaze-state` schema domain (kept in sync with
+/// Exact `blaze-format-core` / `blaze-state` schema domain (single source of truth from
 /// `blaze_format_core::SCHEMA_DOMAIN` for bit-identical `FieldId` and state struct hashing).
-pub const STATE_SCHEMA_DOMAIN: &str = "blaze v2 schema 1";
+pub use blaze_format_core::SCHEMA_DOMAIN as STATE_SCHEMA_DOMAIN;
 
-/// Exact `blaze-state` field-id domain (kept in sync with `blaze_state::schema::FIELD_ID_DOMAIN`).
-pub const STATE_FIELD_ID_DOMAIN: &str = "blaze state field 1";
+/// Exact `blaze-state` field-id domain (single source of truth from `blaze_state::schema::FIELD_ID_DOMAIN`).
+pub use blaze_state::schema::FIELD_ID_DOMAIN as STATE_FIELD_ID_DOMAIN;
 
 /// Maximum number of fields allowed on a single `#[blaze::hot_state]` struct (Rule 18).
 pub const MAX_HOT_FIELDS: usize = 1024;

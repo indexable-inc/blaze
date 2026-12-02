@@ -421,7 +421,8 @@ fn dashboard_snapshot_captures_all_workers_seven_phases_and_slowest_items() {
                 | blaze_screen::Step::Activity(_)
                 | blaze_screen::Step::Target(_)
                 | blaze_screen::Step::ProgressCap(_)
-                | blaze_screen::Step::Says => {}
+                | blaze_screen::Step::Says
+                | blaze_screen::Step::TestTui(_) => {}
             }
         }
         fn paths(&self) -> bool {
