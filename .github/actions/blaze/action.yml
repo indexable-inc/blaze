@@ -84,6 +84,7 @@ runs:
       shell: bash
       env:
         REQUIRE_LAUNCHER: ${{ inputs.require-launcher }}
+        SAVE_STORE: ${{ inputs.save-store }}
       run: |
         set -euo pipefail
         blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
@@ -126,12 +127,18 @@ runs:
         fi
         blaze --version
 
-        # Keep cached home store bounded on GitHub-hosted runners so actions/cache stays fast and under quota.
+        # Keep cached home store bounded on GitHub-hosted runners without forcing mid-build compaction.
         echo "BLAZE_HOME=$blaze_home" >> "$GITHUB_ENV"
         if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
           echo "BLAZE_STORE_MAX_GB=200" >> "$GITHUB_ENV"
+        elif [ "${SAVE_STORE:-true}" != "true" ]; then
+          # Ephemeral job (store not uploaded to actions/cache): disable byte-cap compaction
+          # mid-job so multi-binary builds (e.g. gate scripts) never evict records mid-run.
+          echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
         else
-          echo "BLAZE_STORE_MAX_GB=4" >> "$GITHUB_ENV"
+          # Hosted job saving ~/.blaze/v2/store via actions/cache: 12 GiB uncompressed holds a full
+          # workspace check+test without mid-build compaction and compresses to ~3-4 GiB with zstd.
+          echo "BLAZE_STORE_MAX_GB=12" >> "$GITHUB_ENV"
         fi
         mkdir -p "$blaze_home/v2"
         if [ ! -e "$blaze_home/v2/toolchain" ] && [ -d "$blaze_home/toolchain" ]; then
