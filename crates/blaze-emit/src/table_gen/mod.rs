@@ -471,7 +471,7 @@ pub struct Row {
 pub fn recipes(machine: Machine, each: &mut dyn FnMut(&Recipe<'_>) -> Result<(), GenError>) -> Result<(), GenError> {
     match machine.arch {
         Arch::Arm64 => arm64::recipes(each),
-        Arch::X86_64 => Err(GenError::Machine { machine }),
+        Arch::X86_64 | Arch::Nvptx64 | Arch::Amdgpu => Err(GenError::Machine { machine }),
     }
 }
 
@@ -535,6 +535,7 @@ pub(crate) fn generate_planted<'a>(
                 });
             }
         }
+        Arch::Nvptx64 | Arch::Amdgpu => return Err(GenError::Machine { machine }),
     }
     write_table(machine, Source::Encoders, &mut rows, &bytes, &fields, out)
 }
@@ -597,6 +598,8 @@ const fn arch_byte(arch: Arch) -> u8 {
     match arch {
         Arch::Arm64 => 0,
         Arch::X86_64 => 1,
+        Arch::Nvptx64 => 2,
+        Arch::Amdgpu => 3,
     }
 }
 
@@ -604,6 +607,7 @@ const fn os_byte(os: Os) -> u8 {
     match os {
         Os::MacOs => 0,
         Os::Linux => 1,
+        Os::Device => 2,
     }
 }
 

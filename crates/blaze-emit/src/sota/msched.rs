@@ -260,7 +260,7 @@ impl TargetModel {
     pub const fn from_machine(machine: Machine) -> Self {
         let mut model = match machine.os {
             Os::MacOs => Self::APPLE_M5,
-            Os::Linux => Self::GRAVITON5_NEOVERSE_V3,
+            Os::Linux | Os::Device => Self::GRAVITON5_NEOVERSE_V3,
         };
         model.has_lse = (machine.features & Machine::LSE) != 0;
         model.has_cssc = (machine.features & Machine::CSSC) != 0;

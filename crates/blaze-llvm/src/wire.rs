@@ -107,6 +107,8 @@ pub enum OutKind {
     Remarks = 2,
     /// Post-simplification LLVM bitcode for downstream offer sets.
     Bitcode = 3,
+    /// Target assembly text (e.g. `.ptx` for NVPTX or `.s` for AMDGPU).
+    Assembly = 4,
 }
 
 impl OutKind {
@@ -115,6 +117,7 @@ impl OutKind {
             1 => Some(OutKind::Object),
             2 => Some(OutKind::Remarks),
             3 => Some(OutKind::Bitcode),
+            4 => Some(OutKind::Assembly),
             _ => None,
         }
     }
@@ -178,6 +181,7 @@ pub struct CompileResponse<'a> {
     pub object: AVec<'a, u8>,
     pub remarks: AVec<'a, u8>,
     pub bitcode: AVec<'a, u8>,
+    pub assembly: AVec<'a, u8>,
     pub error: AString<'a>,
 }
 

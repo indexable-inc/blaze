@@ -423,6 +423,7 @@ blaze-format-core = { path = "crates/blaze-format-core" }
 blaze-git = { path = "crates/blaze-git" }
 blaze-git-fetch = { path = "crates/blaze-git-fetch" }
 blaze-glob = { path = "crates/blaze-glob" }
+blaze-gpu-emit = { path = "crates/blaze-gpu-emit" }
 blaze-h1 = { path = "crates/blaze-h1" }
 blaze-h2 = { path = "crates/blaze-h2" }
 blaze-hash = { path = "crates/blaze-hash", features = ["shared"] }

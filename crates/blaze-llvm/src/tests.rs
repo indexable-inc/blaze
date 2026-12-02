@@ -6,9 +6,11 @@
 //! - `job.rs`: reusable worker sans-IO state machine (multi-job reuse, confinement, limits, deadlines).
 
 use blaze_lir::{
-    Builder, Flags, Op, Ty,
-    builder::{Full, Param, Variadic},
-    func::{BlockKind, Conv, RefKind, SlotKind},
+    AddrSpace, Builder, Flags, GpuBuiltinKind, Op, RayQueryKind, Scalar, SubgroupKind, Ty,
+    builder::{Full, MemAttrs, Param, Variadic},
+    flags::{IntCond, Ordering},
+    func::{BlockKind, Conv, FnAttrs, RefKind, SlotKind},
+    gpu_barrier,
 };
 use blaze_own::{Alloc, Vec, planted::Plant};
 use blaze_run::{CodeId, InstanceKey, tier::Inlined};
@@ -544,4 +546,171 @@ fn session_state_serves_multiple_jobs_and_enforces_confinement_and_limits() {
         Some(SessionError::Unconfined { want: Confinement::Seatbelt, got: Confinement::None })
     );
     assert!(matches!(sm_bad.next_effect(), Some(Effect::Kill)));
+}
+
+// -------------------------------------------------------------------------------------------------
+// 5. NVPTX & AMDGPU GPU LIR -> LLVM IR (.ll) lowering & OutKind::Assembly tests.
+
+#[test]
+fn nvptx_and_amdgpu_lower_verified_gpu_kernel_ir() {
+    let mut b = Builder::<blaze_own::testing::TestHeap, Full>::new_in(64, blaze_own::testing::TestHeap);
+    let sig = b.sig(
+        Conv::GpuKernel,
+        Variadic::No,
+        &[
+            Param::of(Ty::ptr_in(AddrSpace::Global)),
+            Param::of(Ty::ptr_in(AddrSpace::Constant)),
+            Param::of(Ty::TLAS),
+        ],
+        &[],
+    );
+    b.set_signature(sig);
+    b.set_attrs(FnAttrs(FnAttrs::NOUNWIND | FnAttrs::GPU_CONVERGENT));
+    let shared_slot = b.slot(128, 4, SlotKind::WorkgroupShared);
+    let local_slot = b.slot(16, 2, SlotKind::Temp);
+
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let p_global = b.param(Ty::ptr_in(AddrSpace::Global));
+    let p_const = b.param(Ty::ptr_in(AddrSpace::Constant));
+    let tlas = b.param(Ty::TLAS);
+
+    let p_shared = b.slot_addr_in(shared_slot, AddrSpace::Shared);
+    let p_local = b.slot_addr_in(local_slot, AddrSpace::Local);
+    let p_generic = b.addrspace_cast(Ty::PTR, p_global);
+    let p_back = b.addrspace_cast(Ty::ptr_in(AddrSpace::Global), p_generic);
+
+    let gid = b.gpu_builtin(Ty::vector(Scalar::I32, 4).unwrap(), GpuBuiltinKind::GlobalId);
+    let lane = b.gpu_builtin(Ty::I32, GpuBuiltinKind::SubgroupLane);
+    let gx = b.extract(gid, 0);
+    let cval = b.load(Ty::I32, Flags::NONE, p_const, 0, MemAttrs::default());
+    let sum = b.binary(Op::Add, Flags::NONE, gx, cval);
+    let zero = b.iconst(Ty::I32, 0);
+    let cmp = b.icmp(IntCond::Ne, sum, zero);
+    let _ballot = b.subgroup_op(Ty::I64, SubgroupKind::Ballot, &[cmp]);
+    let shuf = b.subgroup_op(Ty::I32, SubgroupKind::Shuffle, &[sum, lane]);
+    let red = b.subgroup_op(Ty::I32, SubgroupKind::ReduceAdd, &[shuf]);
+    let _elect = b.subgroup_op(Ty::I1, SubgroupKind::Elect, &[]);
+
+    b.store(Flags::NONE, red, p_shared, 0, MemAttrs::default());
+    b.store(Flags::NONE, red, p_local, 0, MemAttrs::default());
+    b.gpu_barrier(
+        Flags::NONE.with_ordering(Ordering::AcqRel),
+        gpu_barrier::SCOPE_WORKGROUP | gpu_barrier::MEM_SHARED | gpu_barrier::MEM_GLOBAL,
+    );
+    let loaded = b.load(Ty::I32, Flags::NONE, p_shared, 0, MemAttrs::default());
+    let _hit = b.ray_query(Ty::I1, RayQueryKind::Occluded, &[tlas, loaded]);
+    b.store(Flags::NONE, loaded, p_back, 0, MemAttrs::default());
+    b.ret(&[]);
+
+    let func = b.finish().expect("build gpu kernel");
+    let verified = blaze_lir::verify_in(func.view(), blaze_own::testing::TestHeap).expect("verify gpu kernel");
+
+    // 1. NVPTX64 lowering.
+    let nvptx = Machine { arch: Arch::Nvptx64, os: Os::Device, features: 0 };
+    let mut nv_ir = Vec::new_in(heap());
+    let nv_in = CompileInput {
+        func: verified,
+        names: &EmptyNames,
+        machine: nvptx,
+        cpu: "sm_80",
+        callee_facts: &[],
+        offer: &[],
+        trap_sources: &[],
+    };
+    lower_to_ir(&nv_in, &mut nv_ir, heap()).expect("NVPTX64 lower succeeds");
+    let nv_text = core::str::from_utf8(nv_ir.as_slice()).expect("UTF-8 NVPTX IR");
+    assert!(nv_text.contains("target triple = \"nvptx64-nvidia-cuda\""), "{nv_text}");
+    assert!(nv_text.contains("define ptx_kernel void @__bz_root(ptr addrspace(1) %v0, ptr addrspace(4) %v1, ptr %v2)"), "{nv_text}");
+    assert!(nv_text.contains("@__bz_wg_ss0 = internal addrspace(3) global [128 x i8] undef, align 16"), "{nv_text}");
+    assert!(nv_text.contains("addrspacecast ptr addrspace(1)"), "{nv_text}");
+    assert!(nv_text.contains("addrspacecast ptr "), "{nv_text}");
+    assert!(nv_text.contains("call void @llvm.nvvm.barrier0()"), "{nv_text}");
+    assert!(nv_text.contains("call void @llvm.nvvm.membar.gl()"), "{nv_text}");
+    assert!(nv_text.contains("@llvm.nvvm.read.ptx.sreg.ctaid.x"), "{nv_text}");
+    assert!(nv_text.contains("@llvm.nvvm.vote.ballot.sync"), "{nv_text}");
+    assert!(nv_text.contains("@llvm.nvvm.shfl.sync.idx.i32"), "{nv_text}");
+    assert!(nv_text.contains("@llvm.nvvm.redux.sync.add"), "{nv_text}");
+    assert!(nv_text.contains("convergent"), "{nv_text}");
+
+    // 2. AMDGPU lowering.
+    let amdgpu = Machine { arch: Arch::Amdgpu, os: Os::Device, features: 0 };
+    let mut amd_ir = Vec::new_in(heap());
+    let amd_in = CompileInput {
+        func: verified,
+        names: &EmptyNames,
+        machine: amdgpu,
+        cpu: "gfx1100",
+        callee_facts: &[],
+        offer: &[],
+        trap_sources: &[],
+    };
+    lower_to_ir(&amd_in, &mut amd_ir, heap()).expect("AMDGPU lower succeeds");
+    let amd_text = core::str::from_utf8(amd_ir.as_slice()).expect("UTF-8 AMDGPU IR");
+    assert!(amd_text.contains("target triple = \"amdgcn-amd-amdhsa\""), "{amd_text}");
+    assert!(amd_text.contains("define amdgpu_kernel void @__bz_root(ptr addrspace(1) %v0, ptr addrspace(4) %v1, ptr %v2)"), "{amd_text}");
+    assert!(amd_text.contains("@__bz_wg_ss0 = internal addrspace(3) global [128 x i8] undef, align 16"), "{amd_text}");
+    assert!(amd_text.contains("alloca [16 x i8], align 4, addrspace(5)"), "{amd_text}");
+    assert!(amd_text.contains("call void @llvm.amdgcn.s.barrier()"), "{amd_text}");
+    assert!(amd_text.contains("fence syncscope(\"workgroup\") acq_rel"), "{amd_text}");
+    assert!(amd_text.contains("@llvm.amdgcn.workitem.id.x"), "{amd_text}");
+    assert!(amd_text.contains("@llvm.amdgcn.ballot.i64"), "{amd_text}");
+    assert!(amd_text.contains("@llvm.amdgcn.ds.bpermute"), "{amd_text}");
+    assert!(amd_text.contains("convergent"), "{amd_text}");
+
+    // 3. CPU target still refuses GPU kernel loudly (Rule 3).
+    let mut cpu_ir = Vec::new_in(heap());
+    let cpu_in = CompileInput {
+        func: verified,
+        names: &EmptyNames,
+        machine: MACOS_ARM64,
+        cpu: "apple-m1",
+        callee_facts: &[],
+        offer: &[],
+        trap_sources: &[],
+    };
+    assert!(matches!(
+        lower_to_ir(&cpu_in, &mut cpu_ir, heap()),
+        Err(LowerError::UnsupportedConv { conv: Conv::GpuKernel, .. })
+    ));
+}
+
+#[test]
+fn wire_and_session_support_out_kind_assembly_and_gpu_pipeline() {
+    let mut out = Vec::new_in(heap());
+    wire::encode_out_body(&mut out, 9, OutKind::Assembly, b".version 8.0\n.target sm_80\n");
+    assert_eq!(
+        wire::decode_from_helper(out.as_slice()),
+        Ok(FromHelper::Out { job_id: 9, kind: OutKind::Assembly, bytes: b".version 8.0\n.target sm_80\n" })
+    );
+
+    let mut sm = SessionState::new(SessionOpts::pinned(heap(), Confinement::Seatbelt, 1_000));
+    let _ = sm.next_effect();
+    sm.step(1, Event::Spawned).unwrap();
+    let mut hello = Vec::new_in(heap());
+    wire::encode_hello_body(&mut hello, VERSION, Confinement::Seatbelt, PINNED_LLVM_VERSION);
+    sm.step(2, Event::Message(hello.as_slice())).unwrap();
+
+    let req = CompileRequest {
+        job_id: 9,
+        opt_level: OptLevel::O3,
+        emit_bitcode: false,
+        triple: "nvptx64-nvidia-cuda",
+        cpu: "sm_80",
+        features: "",
+        pipeline: crate::PIPELINE_GPU_V1,
+        root_sym: "__bz_root",
+        ir_bytes: b"define ptx_kernel void @__bz_root() { ret void }",
+        offered_bc: &[],
+    };
+    sm.start_compile(&req, 5_000).unwrap();
+    let _ = sm.next_effect();
+    sm.step(10, Event::Message(out.as_slice())).unwrap();
+    let mut done = Vec::new_in(heap());
+    wire::encode_done_body(&mut done, 9, DoneStatus::Ok, "");
+    sm.step(11, Event::Message(done.as_slice())).unwrap();
+    let resp = sm.take_response().expect("assembly response ready");
+    assert_eq!(resp.status, DoneStatus::Ok);
+    assert!(resp.object.is_empty());
+    assert_eq!(resp.assembly.as_slice(), b".version 8.0\n.target sm_80\n");
 }

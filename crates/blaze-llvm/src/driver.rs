@@ -197,6 +197,7 @@ impl<C: RunChild> Worker for CellWorker<'_, C> {
             object: Vec::from_slice_in(resp.object.as_slice(), alloc),
             remarks: Vec::from_slice_in(resp.remarks.as_slice(), alloc),
             bitcode: Vec::from_slice_in(resp.bitcode.as_slice(), alloc),
+            assembly: Vec::from_slice_in(resp.assembly.as_slice(), alloc),
             error: blaze_own::String::from_str_in(resp.error.as_str(), alloc),
         })
     }

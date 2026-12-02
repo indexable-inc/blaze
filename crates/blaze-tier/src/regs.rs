@@ -12,6 +12,18 @@ pub mod x86_64;
 pub enum Arch {
     Arm64,
     X86_64,
+    /// NVIDIA PTX 64-bit GPU target (`nvptx64-nvidia-cuda`).
+    Nvptx64,
+    /// AMD GCN/CDNA/RDNA 64-bit GPU target (`amdgcn-amd-amdhsa`).
+    Amdgpu,
+}
+
+impl Arch {
+    /// Whether this target architecture is a GPU device ISA rather than a host CPU.
+    #[inline]
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Arch::Nvptx64 | Arch::Amdgpu)
+    }
 }
 
 /// The operating system a record is made for (its calling convention's variants and its traps).
@@ -19,6 +31,8 @@ pub enum Arch {
 pub enum Os {
     MacOs,
     Linux,
+    /// Bare GPU device environment (`nvptx64-nvidia-cuda` / `amdgcn-amd-amdhsa`).
+    Device,
 }
 
 /// The machine a tier compiles for. `features` is a bit set ([`Machine::LSE`], ..); it is part of

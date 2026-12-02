@@ -146,6 +146,7 @@ struct ActiveJob<'a> {
     object: AVec<'a, u8>,
     remarks: AVec<'a, u8>,
     bitcode: AVec<'a, u8>,
+    assembly: AVec<'a, u8>,
 }
 
 enum State<'a> {
@@ -242,6 +243,7 @@ impl<'a> SessionState<'a> {
                     object: Vec::new_in(self.alloc),
                     remarks: Vec::new_in(self.alloc),
                     bitcode: Vec::new_in(self.alloc),
+                    assembly: Vec::new_in(self.alloc),
                 });
             }
             Err(fault) => self.fail(SessionError::Encode(fault)),
@@ -351,6 +353,7 @@ impl<'a> SessionState<'a> {
                     OutKind::Object => (&mut active.object, self.limits.max_obj_bytes),
                     OutKind::Remarks => (&mut active.remarks, self.limits.max_remarks_bytes),
                     OutKind::Bitcode => (&mut active.bitcode, self.limits.max_bitcode_bytes),
+                    OutKind::Assembly => (&mut active.assembly, self.limits.max_obj_bytes),
                 };
                 let next_len = (buf.len() as u64).saturating_add(bytes.len() as u64);
                 if next_len > limit {
@@ -369,7 +372,7 @@ impl<'a> SessionState<'a> {
                 let State::Compiling(active) = prev else {
                     return self.fail(SessionError::OutOfStep { phase });
                 };
-                if status == DoneStatus::Ok && active.object.is_empty() {
+                if status == DoneStatus::Ok && active.object.is_empty() && active.assembly.is_empty() {
                     return self.fail(SessionError::NoObject);
                 }
                 let error = String::from_str_in(message, self.alloc);
@@ -379,6 +382,7 @@ impl<'a> SessionState<'a> {
                     object: active.object,
                     remarks: active.remarks,
                     bitcode: active.bitcode,
+                    assembly: active.assembly,
                     error,
                 });
             }

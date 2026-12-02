@@ -23,6 +23,7 @@ impl Tier for Reference {
         let os = match machine.os {
             blaze_tier::Os::MacOs => Os::MacOs,
             blaze_tier::Os::Linux => Os::Linux,
+            blaze_tier::Os::Device => return Err(TierError::Machine { tier: Self::NAME, machine }),
         };
         // Feature bits other than LSE permit code this tier never emits: base code runs on any
         // machine that has them.

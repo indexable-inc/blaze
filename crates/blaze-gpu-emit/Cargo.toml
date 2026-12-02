@@ -1,0 +1,33 @@
+[package]
+name = "blaze-gpu-emit"
+description = "Blaze-native SOTA GPU backends: zero-stored-allocator Ramsey Beyond-Relooper structurizer and direct Metal 4 / MSL 4.1, SPIR-V 1.6 (Vulkan 1.4) binary, and WGSL emitters over Verified LIR"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# Planted-bug seam (`Planted`, `NoPlant`, `Plant`) and invariant lifetime `Brand`.
+blaze-fixed.workspace = true
+# Verified columnar SSA LIR + canonical CSR CFG, dominators, post-dominators, and loop analysis.
+blaze-lir.workspace = true
+# Zero-stored-allocator branded collections (`BrandedAlloc`, `DropWith`, `UnmanagedVec`, `UnmanagedString`, `LinearGuard`).
+blaze-own.workspace = true
+
+[dev-dependencies]
+# Reference LIR evaluator for differential CFG structurizer verification.
+blaze-lir = { workspace = true, features = ["eval"] }
+# Leak-counting allocator (`Counting`) and `TestHeap` for zero-leak proofs.
+blaze-own = { workspace = true, features = ["std", "testing"] }
+# Deterministic simulation engine with shrinking choice tapes and planted-bug controls.
+blaze-sim.workspace = true
+
+[lints]
+workspace = true

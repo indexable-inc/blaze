@@ -27,6 +27,9 @@ use crate::{Arch, Machine, TierName, features::base};
 /// Recommended hot-path pipeline on AArch64: `Fast` (stencils, microseconds cold start + PGO
 /// profiling) -> [`optimizing_tier`] (`TierName::Sota` by default on AArch64, no LLVM `-O3`).
 pub fn first_tier(func: View<'_>, machine: Machine, dependency: bool) -> TierName {
+    if machine.arch.is_gpu() {
+        return TierName::Optimized;
+    }
     let target_intrinsic = Op::TargetIntrinsic as u8;
     let asm = Op::Asm as u8;
     let asm_br = Op::AsmBr as u8;
@@ -44,8 +47,12 @@ pub fn first_tier(func: View<'_>, machine: Machine, dependency: bool) -> TierNam
 ///
 /// Routes through Blaze's native non-LLVM [`TierName::Sota`] tier by default on both AArch64 and
 /// x86-64, falling back to [`TierName::Optimized`] only when the function requires raw `asm!`,
-/// target intrinsics, or non-base target features (e.g. `+sve`, `+avx512f`).
+/// target intrinsics, or non-base target features (e.g. `+sve`, `+avx512f`), or targets a GPU ISA
+/// (`Nvptx64`/`Amdgpu`).
 pub fn optimizing_tier(func: View<'_>, machine: Machine) -> TierName {
+    if machine.arch.is_gpu() {
+        return TierName::Optimized;
+    }
     let target_intrinsic = Op::TargetIntrinsic as u8;
     let asm = Op::Asm as u8;
     let asm_br = Op::AsmBr as u8;
@@ -57,6 +64,7 @@ pub fn optimizing_tier(func: View<'_>, machine: Machine) -> TierName {
     }
     match machine.arch {
         Arch::Arm64 | Arch::X86_64 => TierName::Sota,
+        Arch::Nvptx64 | Arch::Amdgpu => TierName::Optimized,
     }
 }
 

@@ -108,6 +108,8 @@ pub enum JitError {
     TooLarge { what: &'static str },
     /// The descriptor is claimed already (one writer a process).
     Taken,
+    /// The architecture does not emit a host ELF JIT debug object (e.g. GPU targets).
+    UnsupportedArch(Arch),
 }
 
 impl fmt::Display for JitError {
@@ -129,6 +131,7 @@ impl fmt::Display for JitError {
             JitError::NoFile { file } => write!(f, "no path is known for file {file} {rule}"),
             JitError::TooLarge { what } => write!(f, "the debugger object's {what} is past what its field holds {rule}"),
             JitError::Taken => write!(f, "the JIT debug descriptor is claimed already: the control thread is its one writer {rule}"),
+            JitError::UnsupportedArch(arch) => write!(f, "no ELF JIT debug object for architecture {arch:?} {rule}"),
         }
     }
 }
@@ -370,13 +373,15 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         (Some(first), Some(last)) => (first.at, last.at + u64::from(last.len)),
         _ => (0, 0),
     };
+    let em = match arch {
+        Arch::Arm64 => c::EM_AARCH64,
+        Arch::X86_64 => c::EM_X86_64,
+        Arch::Nvptx64 | Arch::Amdgpu => return Err(JitError::UnsupportedArch(arch)),
+    };
     let mut out: AVec<'a, u8> = Vec::new_in(alloc);
     out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     u16le(&mut out, c::ET_EXEC);
-    u16le(&mut out, match arch {
-        Arch::Arm64 => c::EM_AARCH64,
-        Arch::X86_64 => c::EM_X86_64,
-    });
+    u16le(&mut out, em);
     u32le(&mut out, 1);
     u64le(&mut out, 0);
     u64le(&mut out, 0);

@@ -898,10 +898,13 @@ fn hash_policy_and_opts(
     let arch_byte: u8 = match opts.machine.arch {
         Arch::Arm64 => 1,
         Arch::X86_64 => 2,
+        Arch::Nvptx64 => 3,
+        Arch::Amdgpu => 4,
     };
     let os_byte: u8 = match opts.machine.os {
         blaze_tier::Os::MacOs => 1,
         blaze_tier::Os::Linux => 2,
+        blaze_tier::Os::Device => 3,
     };
     h.update(&[arch_byte, os_byte]);
     h.update(&opts.machine.features.to_le_bytes());
