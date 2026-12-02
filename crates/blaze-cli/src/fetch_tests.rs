@@ -938,3 +938,168 @@ fn dir_reserve_crash_faults_and_interleaving_dst() {
         assert!(matches!(res, Err(err) if err.stopped().is_some()), "unsettled stop returns Stopped");
     }
 }
+
+/// Regression for #2963: a workspace with hundreds of lock entries (e.g. Aven's 462+ crates)
+/// takes more than `STEPS_MOST` total steps across all units. The step budget must reset whenever
+/// forward progress settles a unit, while a genuinely stuck unit must still fail loudly under
+/// rule 18 naming that exact unit.
+#[cfg(feature = "fetch")]
+#[test]
+fn fetch_step_budget_resets_on_progress_and_catches_stuck_unit() {
+    use std::collections::VecDeque;
+    use std::string::ToString as _;
+
+    use blaze_fetch::fetch::{Ask, Outcome};
+    use blaze_fetch::{FetchIo, Limits as FetchLimits, Machine, Method, NetFailure, Reply, Reserved, StoreFailure, Woke};
+    use blaze_ids::ContentId;
+    use blaze_manifest::lock::LockId;
+
+    struct ScriptedIo {
+        in_flight: VecDeque<Ask>,
+        waits_per_answer: u32,
+        waits_since_answer: u32,
+        total_waits: u64,
+        stuck: bool,
+    }
+
+    impl FetchIo for ScriptedIo {
+        fn now(&self) -> u64 {
+            0
+        }
+        fn lookup(&mut self, _key: &ContentId) -> bool {
+            false
+        }
+        fn put(&mut self, _key: &ContentId, _record: &[u8]) -> Result<(), StoreFailure> {
+            Ok(())
+        }
+        fn send(
+            &mut self,
+            ask: Ask,
+            _method: Method,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            _body: &[u8],
+            _most: u64,
+            _deadline_ns: u64,
+        ) {
+            self.in_flight.push_back(ask);
+        }
+        fn wait(&mut self, _until_ns: Option<u64>) -> Woke<'_> {
+            self.total_waits += 1;
+            if self.stuck {
+                return Woke::Other;
+            }
+            self.waits_since_answer += 1;
+            if self.waits_since_answer < self.waits_per_answer {
+                return Woke::Other;
+            }
+            self.waits_since_answer = 0;
+            match self.in_flight.pop_front() {
+                Some(ask) => Woke::Answer { ask, reply: Reply::Failed(NetFailure::Connect) },
+                None => Woke::Other,
+            }
+        }
+        fn keep(&mut self, _unit: u32) {}
+        fn reserve(
+            &mut self,
+            _unit: u32,
+            _key: &ContentId,
+            _room: u64,
+            _write: &mut dyn FnMut(&[u8], Result<&mut [u8], StoreFailure>) -> Option<u64>,
+        ) -> Reserved {
+            Reserved::Abandoned
+        }
+    }
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let mut limits = FetchLimits::REAL;
+    limits.peer_race = false;
+
+    // 1. 650 small units, 2 waits per unit => 1,300 total steps (> 600 and > STEPS_MOST = 480).
+    // Must pass both when driven sequentially and when all units are wanted ahead.
+    const MANY: u32 = 650;
+    let mut units = OwnVec::with_capacity_in(MANY as usize, alloc);
+    for i in 0..MANY {
+        let mut sha = [0u8; 32];
+        sha[..4].copy_from_slice(&i.to_le_bytes());
+        let mut ver = OwnString::new_in(alloc);
+        ver.str("0.1.").int(i);
+        units.push(Unit::Crate { package: LockId(i), name: "dep", version: ver, sha256: sha });
+    }
+
+    let mut machine = Machine::wanting(units.as_slice(), limits, alloc);
+    let mut io = ScriptedIo {
+        in_flight: VecDeque::new(),
+        waits_per_answer: 2,
+        waits_since_answer: 0,
+        total_waits: 0,
+        stuck: false,
+    };
+    for i in 0..MANY {
+        let settled = match super::net::settle_unit(&mut machine, &mut io, i, 1_000_000, super::net::STEPS_MOST, heap) {
+            Ok(outcome) => outcome,
+            Err(error) => panic!("progressing multi-unit fetch must not trip per-unit step limit: {error}"),
+        };
+        assert!(!matches!(settled, Outcome::Pending), "unit {i} must settle");
+    }
+    assert!(
+        io.total_waits > 600 && io.total_waits > super::net::STEPS_MOST,
+        "expected > 600 total steps across {MANY} units, got {}",
+        io.total_waits
+    );
+    assert_eq!(machine.settled(), u64::from(MANY));
+
+    // Also verify `want_ahead` where all 650 units are queued before asking for the last unit:
+    // settling earlier units resets the stalled-step counter so the last unit still settles.
+    let mut queued = Machine::wanting(units.as_slice(), limits, alloc);
+    for i in 0..MANY {
+        queued.want(i);
+    }
+    let mut queued_io = ScriptedIo {
+        in_flight: VecDeque::new(),
+        waits_per_answer: 2,
+        waits_since_answer: 0,
+        total_waits: 0,
+        stuck: false,
+    };
+    let last = match super::net::settle_unit(&mut queued, &mut queued_io, MANY - 1, 1_000_000, super::net::STEPS_MOST, heap) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("want-ahead fetch making forward progress must settle the last unit: {error}"),
+    };
+    assert!(!matches!(last, Outcome::Pending));
+    assert!(queued_io.total_waits > 600, "expected > 600 steps in want-ahead run, got {}", queued_io.total_waits);
+
+    // 2. A genuinely stuck unit makes zero progress and MUST fail loudly naming the stuck unit.
+    let stuck_units = [Unit::Crate {
+        package: LockId(0),
+        name: "stuck-dep",
+        version: OwnString::from_str_in("0.4.2", alloc),
+        sha256: [7u8; 32],
+    }];
+    let mut stuck_machine = Machine::wanting(&stuck_units, limits, alloc);
+    let mut stuck_io = ScriptedIo {
+        in_flight: VecDeque::new(),
+        waits_per_answer: 1,
+        waits_since_answer: 0,
+        total_waits: 0,
+        stuck: true,
+    };
+    match super::net::settle_unit(&mut stuck_machine, &mut stuck_io, 0, 1_000_000, super::net::STEPS_MOST, heap) {
+        Ok(other) => panic!("a genuinely stuck unit must fail under rule 18, got Ok({other:?})"),
+        Err(err) => {
+            let rendered = err.to_string();
+            match err {
+                crate::CliError::FetchStalled { unit, steps } => {
+                    assert_eq!(steps, super::net::STEPS_MOST, "expected stalled steps == STEPS_MOST");
+                    assert_eq!(unit.as_str(), "crate stuck-dep 0.4.2");
+                }
+                other => panic!("expected CliError::FetchStalled, got: {other}"),
+            }
+            assert!(
+                rendered.contains("stuck-dep") && rendered.contains("0.4.2") && rendered.contains("rule 18"),
+                "stuck-unit error must name the stuck package, version, and rule 18; got: {rendered}"
+            );
+        }
+    }
+}

@@ -376,6 +376,12 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Threading::Sleep
     pub fn Sleep(dwmilliseconds: u32);
+    /// `SwitchToThread` (processthreadsapi.h): yields execution to another thread ready to run on
+    /// the current processor; returns nonzero if execution switched, zero if none was ready
+    /// (does not set last error).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::SwitchToThread
+    pub fn SwitchToThread() -> Bool;
     /// `RegisterWaitForSingleObject` (winbase.h): a thread-pool wait on `hobject`.
     ///
     /// replaces windows_sys::Win32::System::Threading::RegisterWaitForSingleObject
@@ -616,6 +622,15 @@ pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
 pub fn sleep(ms: u32) {
     // SAFETY: the call takes a number and touches no memory of ours.
     unsafe { Sleep(ms) }
+}
+
+/// `SwitchToThread`: yields execution to another thread ready to run on the current processor,
+/// if one waits.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn switch_to_thread() {
+    // SAFETY: `SwitchToThread` takes no arguments and touches no memory of ours.
+    let _ = unsafe { SwitchToThread() };
 }
 
 /// `GetNumaHighestNodeNumber`: the highest NUMA node number (0 on a machine with one node).

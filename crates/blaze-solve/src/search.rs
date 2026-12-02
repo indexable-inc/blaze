@@ -160,6 +160,14 @@ pub struct Inputs<'a> {
     /// Maximum `p.highest` across all entries currently in `prov` (0 when `prov` is empty),
     /// enabling O(1) skip in `drop_provisional` when no entry depends on `>= head`.
     prov_max_highest: u32,
+    /// Per input: next-iteration provisional seed for an inner cycle head belonging to an active
+    /// outer SCC fixpoint (`None` when not seeded). Avoids nested 2^N fixpoint reruns when N
+    /// mutually recursive goals form one SCC (#2964).
+    seed_val: Vec<Option<Ans>, Alloc<'a>>,
+    /// Per input: lowest enclosing cycle-head stack index owning the seed, or `NONE`.
+    seed_scope: Vec<u32, Alloc<'a>>,
+    /// Active seeded input ids, for O(|SCC|) cleanup when an SCC root finishes or unwinds.
+    seeded: Vec<u32, Alloc<'a>>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -194,6 +202,9 @@ impl<'a> Inputs<'a> {
             prov_head: Vec::new_in(alloc),
             prov_next: Vec::new_in(alloc),
             prov_max_highest: 0,
+            seed_val: Vec::new_in(alloc),
+            seed_scope: Vec::new_in(alloc),
+            seeded: Vec::new_in(alloc),
         }
     }
 
@@ -229,6 +240,8 @@ impl<'a> Inputs<'a> {
         self.success.push(None);
         self.on_stack.push(NONE);
         self.prov_head.push(NONE);
+        self.seed_val.push(None);
+        self.seed_scope.push(NONE);
         Ok(id)
     }
 
@@ -344,8 +357,44 @@ impl<'a> Inputs<'a> {
         self.prov_max_highest = 0;
     }
 
-    /// Drops the provisional entries that depend on the stack entry `head` (the reference
-    /// rebases them when a head finishes; solve.md, "Not ported").
+    /// Rebases provisional entries whose highest cycle head is `head` onto `head`'s remaining
+    /// outer cycle heads (`parent_heads`, whose highest is `new_highest < head`), extending each
+    /// rebased entry's path by `path_to_head` (`rustc_type_ir` `rebase_provisional_cache_entries`).
+    ///
+    /// Called only when `head` converged to its fixpoint under `parent_heads`: every entry with
+    /// `p.highest == head` observed `head`'s converged answer, and every other head in `p.heads`
+    /// was propagated into `parent_heads` when its frame popped, so the rebased highest head is
+    /// strictly below `head`. Preserves the per-input FIFO chain without relinking.
+    pub fn rebase_provisional(
+        &mut self,
+        head: u32,
+        parent_heads: &Heads,
+        new_highest: u32,
+        path_to_head: PathKind,
+        head_overflow: bool,
+    ) {
+        if self.prov.is_empty() || self.prov_max_highest < head {
+            return;
+        }
+        let mut max_h = 0u32;
+        for p in self.prov.iter_mut() {
+            debug_assert!(p.highest <= head, "provisional entry highest {} above popping head {head}", p.highest);
+            if p.highest == head {
+                p.heads.remove(head);
+                p.heads.union(parent_heads);
+                p.highest = p.heads.highest().unwrap_or(new_highest);
+                p.path = path_to_head.extend(p.path);
+                p.overflow |= head_overflow;
+            }
+            if p.highest > max_h {
+                max_h = p.highest;
+            }
+        }
+        self.prov_max_highest = max_h;
+    }
+
+    /// Drops the provisional entries that depend on the stack entry `head` (used on cycle head
+    /// rerun, fixpoint overflow, or when an outermost cycle root finalizes into the global cache).
     pub fn drop_provisional(&mut self, head: u32) {
         if self.prov.is_empty() || self.prov_max_highest < head {
             return;
@@ -374,6 +423,54 @@ impl<'a> Inputs<'a> {
             self.prov_next[idx] = self.prov_head[inp];
             self.prov_head[inp] = idx as u32;
         }
+    }
+
+    /// Current SCC fixpoint seed for `input`, if an active outer SCC iteration recorded one.
+    #[inline]
+    pub fn seed_of(&self, input: u32) -> Option<Ans> {
+        self.seed_val[input as usize]
+    }
+
+    /// Records `ans` as the next-iteration provisional seed for inner cycle head `input`, scoped
+    /// to enclosing cycle-head stack index `scope`.
+    pub fn set_seed(&mut self, input: u32, scope: u32, ans: Ans) {
+        let idx = input as usize;
+        if self.seed_val[idx].is_none() {
+            self.seeded.push(input);
+            self.seed_scope[idx] = scope;
+        } else if scope < self.seed_scope[idx] {
+            self.seed_scope[idx] = scope;
+        }
+        self.seed_val[idx] = Some(ans);
+    }
+
+    /// Drops all SCC fixpoint seeds scoped at or above `head` (called when an SCC root at `head`
+    /// finishes).
+    pub fn drop_seeds(&mut self, head: u32) {
+        if self.seeded.is_empty() {
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.seeded.len() {
+            let inp = self.seeded[read];
+            if self.seed_scope[inp as usize] >= head {
+                self.seed_val[inp as usize] = None;
+                self.seed_scope[inp as usize] = NONE;
+            } else {
+                self.seeded[write] = inp;
+                write += 1;
+            }
+        }
+        self.seeded.truncate(write);
+    }
+
+    /// Clears all SCC fixpoint seeds (called on unwind).
+    pub fn clear_seeds(&mut self) {
+        for &inp in self.seeded.iter() {
+            self.seed_val[inp as usize] = None;
+            self.seed_scope[inp as usize] = NONE;
+        }
+        self.seeded.clear();
     }
 }
 
@@ -430,6 +527,58 @@ mod tests {
 
         // Clear unlinks everything cleanly.
         inputs.clear_provisional();
+        assert!(inputs.prov.is_empty());
+        assert_eq!(inputs.prov_head(a), NONE);
+        assert_eq!(inputs.prov_head(b), NONE);
+    }
+
+    #[test]
+    fn provisional_rebase_updates_heads_and_path() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut inputs = Inputs::new_in(alloc);
+        let a = inputs.intern(&[10]).unwrap();
+        let b = inputs.intern(&[20]).unwrap();
+
+        let mut heads_ab = Heads::default();
+        heads_ab.insert(1);
+        heads_ab.insert(3);
+        let mut heads_outer = Heads::default();
+        heads_outer.insert(1);
+
+        inputs.push_provisional(Prov {
+            input: a,
+            heads: heads_ab,
+            highest: 3,
+            path: PathKind::Unknown,
+            ans: None,
+            overflow: false,
+        });
+        inputs.push_provisional(Prov {
+            input: b,
+            heads: heads_outer,
+            highest: 1,
+            path: PathKind::Coinductive,
+            ans: None,
+            overflow: false,
+        });
+
+        // Rebase head 3 onto outer head 1 via ForcedAmbiguity path with overflow=true.
+        inputs.rebase_provisional(3, &heads_outer, 1, PathKind::ForcedAmbiguity, true);
+        assert_eq!(inputs.prov.len(), 2);
+        let pa = inputs.prov[inputs.prov_head(a) as usize];
+        assert_eq!(pa.highest, 1);
+        assert_eq!(pa.heads, heads_outer);
+        assert_eq!(pa.path, PathKind::ForcedAmbiguity);
+        assert!(pa.overflow);
+
+        // Entry already at head 1 is untouched.
+        let pb = inputs.prov[inputs.prov_head(b) as usize];
+        assert_eq!(pb.highest, 1);
+        assert_eq!(pb.path, PathKind::Coinductive);
+        assert!(!pb.overflow);
+
+        // Dropping outer head 1 drops both the original and rebased entries.
+        inputs.drop_provisional(1);
         assert!(inputs.prov.is_empty());
         assert_eq!(inputs.prov_head(a), NONE);
         assert_eq!(inputs.prov_head(b), NONE);
