@@ -191,6 +191,8 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::DoubleIndirectionArc
             | Rule::ParallelVecs
             | Rule::LinearInLoop
+            | Rule::ParallelSameKeyMaps
+            | Rule::ParallelBuckets
     )
 }
 

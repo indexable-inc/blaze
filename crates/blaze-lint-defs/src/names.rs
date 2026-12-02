@@ -102,6 +102,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::raw_key_bytes",
             "blaze::fmt_idiom",
             "blaze::string_dispatch",
+            "blaze::parallel_same_key_maps",
+            "blaze::parallel_buckets",
+            "blaze::no_expect_too_many_args",
         ],
     ),
     (

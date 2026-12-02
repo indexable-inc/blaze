@@ -391,6 +391,19 @@ pub enum Rule {
     /// where `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs:
     /// `blaze::string_dispatch`, rules/string_dispatch.rs.
     StringDispatch = 64,
+    /// Non-test struct or `fn` parameter list holding/taking `>= 3` map/set fields/params
+    /// (`ByHash`, `HashMap`, `BTreeMap`, `UnmanagedMap`, `FrameMap`, `HashSet`, `UnmanagedSet`,
+    /// `FrameSet`) sharing the exact same normalized key type: `blaze::parallel_same_key_maps`,
+    /// rules/parallel_maps.rs.
+    ParallelSameKeyMaps = 65,
+    /// Non-test struct holding `>= 3` vector fields (`Vec`, `AVec`, `UnmanagedVec`, `FrameVec`,
+    /// `SVec`) with the exact same normalized element type: `blaze::parallel_buckets`,
+    /// rules/parallel_buckets.rs.
+    ParallelBuckets = 66,
+    /// `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` /
+    /// `#[expect(too_many_arguments)]` / `#[allow(too_many_arguments)]` in non-test code:
+    /// `blaze::no_expect_too_many_args`, rules/no_expect_many_args.rs.
+    NoExpectTooManyArgs = 67,
 }
 
 impl Rule {
@@ -917,6 +930,9 @@ pub enum Template {
     RawKeyBytes = 1057,
     FmtIdiom = 1063,
     StringDispatch = 1064,
+    ParallelSameKeyMaps = 1065,
+    ParallelBuckets = 1066,
+    NoExpectTooManyArgs = 1067,
 }
 
 impl Template {

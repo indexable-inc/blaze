@@ -35,6 +35,9 @@ pub(crate) mod discarded_error;
 pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
+pub(crate) mod no_expect_many_args;
+pub(crate) mod parallel_buckets;
+pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
@@ -58,6 +61,9 @@ pub(crate) const MODULES: &[&Module] = &[
     &raw_key_bytes::RULE,
     &fmt_idiom::RULE,
     &string_dispatch::RULE,
+    &parallel_maps::RULE,
+    &parallel_buckets::RULE,
+    &no_expect_many_args::RULE,
 ];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
