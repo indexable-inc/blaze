@@ -102,7 +102,7 @@ fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
     let home_text = home.to_str().expect("utf8");
 
     // Clean 0700 dir passes.
-    let dir = fs.home(&cx, home_text, &path(blaze_paths::ROOT)).expect("clean 0700 BLAZE_HOME passes");
+    let dir = fs.private_home(&cx, home_text, &path(blaze_paths::ROOT)).expect("clean 0700 BLAZE_HOME passes");
     drop(dir);
 
     // Add a macOS extended ACL entry: must be refused with actionable `chmod -N` hint.
@@ -113,7 +113,7 @@ fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
         .expect("run /bin/chmod +a");
     assert!(added.success(), "/bin/chmod +a failed: {added}");
 
-    let refused = fs.home(&cx, home_text, &path(blaze_paths::ROOT)).expect_err("extended ACL must be refused");
+    let refused = fs.private_home(&cx, home_text, &path(blaze_paths::ROOT)).expect_err("extended ACL must be refused");
     assert!(
         matches!(refused.why, HomeWhy::NotPrivate { access: blaze_core::Access::ExtendedAcl, .. }),
         "expected NotPrivate(ExtendedAcl), got: {refused:?}"

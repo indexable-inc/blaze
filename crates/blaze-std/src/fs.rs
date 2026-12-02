@@ -1512,8 +1512,8 @@ impl Fs {
         if below.split(['/', '\\']).any(|part| part == "." || part == "..") {
             return Err(refused(HomeWhy::Dotted));
         }
-        let (tree, at, is_native) = match self.io.beside(crate::rt::RootPath::new(home)) {
-            Some(Ok(io)) => (Fs::new(io), folder.clone(), true),
+        let (tree, at) = match self.io.beside(crate::rt::RootPath::new(home)) {
+            Some(Ok(io)) => (Fs::new(io), folder.clone()),
             Some(Err(error)) => return Err(refused(HomeWhy::Open(error.why))),
             None if self.io.is_sim() => {
                 let joined = match below.is_empty() {
@@ -1521,19 +1521,25 @@ impl Fs {
                     false => Path::new(below).map_err(|_| refused(HomeWhy::Dotted))?.join(folder),
                 };
                 // clone: authority held, a refcount.
-                (self.clone(), joined, false)
+                (self.clone(), joined)
             }
             None => return Err(refused(HomeWhy::NoSecondTree)),
         };
-        let dir = tree.open_dir(cx, &at).map_err(|error| refused(HomeWhy::Fs(error)))?;
+        tree.open_dir(cx, &at).map_err(|error| refused(HomeWhy::Fs(error)))
+    }
+
+    /// Like [`Fs::home`], and additionally verifies on native worlds that `<home>/<folder>` (when
+    /// already present) is private to the current user (same owner, no group/other write bits, and
+    /// on macOS no extended ACL; issue #1617). Use for `BLAZE_HOME` and other user-private state
+    /// directories, never for shared/read-only system trees such as OS SDKs.
+    pub fn private_home(&self, cx: &Cx, home: &str, folder: &Path) -> Result<Dir<ReadWrite>, HomeError> {
+        let dir = self.home(cx, home, folder)?;
         #[cfg(any(unix, windows))]
-        if is_native {
+        if !self.io.is_sim() {
             if let Some((at, access)) = blaze_core::fs::check_home_dir_private(home, folder.as_str()) {
-                return Err(refused(HomeWhy::NotPrivate { at, access }));
+                return Err(HomeError { home: String::from(home), why: HomeWhy::NotPrivate { at, access } });
             }
         }
-        #[cfg(not(any(unix, windows)))]
-        let _ = is_native;
         Ok(dir)
     }
 

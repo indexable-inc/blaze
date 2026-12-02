@@ -824,7 +824,7 @@ impl Home {
     /// under it.
     pub fn of(cx: &Cx, fs: &Fs, home: Option<&str>) -> Result<Home, CliError> {
         let Some(home) = home else { return Err(CliError::Store(StoreFailure::NoHome)) };
-        match fs.home(cx, home, &Path::new(HOME_FOLDER)?) {
+        match fs.private_home(cx, home, &Path::new(HOME_FOLDER)?) {
             Ok(dir) => Ok(Home { dir, bg_gc: crate::gc::BgGc::None }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
