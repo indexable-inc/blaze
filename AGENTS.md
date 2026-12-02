@@ -18,9 +18,10 @@ and execution at the hardware's floor.
   once, read in place (page cache only); stateless commands + expiry helper; forward wake (no dep
   graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all` (eager
   parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels;
-  `check`/`build`/`run`/`test`. End state: ALL crates `#![no_std]` sans-IO on `bstd` + branded
-  allocs (0 `<A: Allocator>` ADTs). **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
+- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels,
+  Windows (experimental v0.2, CI-built, community-tested); `check`/`build`/`run`/`test`. End state:
+  ALL crates `#![no_std]` sans-IO on `bstd` + branded allocs (0 `<A: Allocator>` ADTs). **Not now:**
+  `blaze watch`, Buck/Bazel, remote runs.
 - **Autonomy (LLM era = infinite time):** NEVER reject the true SOTA end-state over effort; graduate
   proven PoC primitives into `bstd`. On suboptimal, WET, or drifted code, diagnose **why** it was
   written that way, fix at the highest rung (**language/`#[comptime]` or `bstd` primitive ->

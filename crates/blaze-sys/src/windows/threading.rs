@@ -77,6 +77,10 @@ pub const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u32 = 131074u32;
 ///
 /// replaces windows_sys::Win32::System::Threading::WT_EXECUTEONLYONCE
 pub const WT_EXECUTEONLYONCE: WORKER_THREAD_FLAGS = 8u32;
+/// `STILL_ACTIVE` (`STATUS_PENDING` = 259): what `GetExitCodeProcess` writes while a process is
+/// still running.
+pub const STILL_ACTIVE: u32 = 259u32;
+
 /// `INFINITE` (`0xFFFFFFFF`): a wait with no timeout.
 ///
 /// replaces windows_sys::Win32::System::Threading::INFINITE
@@ -315,6 +319,14 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Threading::GetCurrentProcess
     pub fn GetCurrentProcess() -> Handle;
+    /// `GetCurrentProcessId` (processthreadsapi.h): the calling process's PID.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetCurrentProcessId
+    pub fn GetCurrentProcessId() -> u32;
+    /// `ExitProcess` (processthreadsapi.h): terminates the calling process and all its threads.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::ExitProcess
+    pub fn ExitProcess(uexitcode: u32) -> !;
     /// `GetExitCodeProcess` (processthreadsapi.h).
     ///
     /// replaces windows_sys::Win32::System::Threading::GetExitCodeProcess
@@ -545,6 +557,57 @@ pub fn wait_for_single_object(handle: Handle, timeout_ms: u32) -> Result<Wait, W
 pub fn get_current_process() -> Handle {
     // SAFETY: the call takes nothing and returns a constant pseudo-handle.
     unsafe { GetCurrentProcess() }
+}
+
+/// `GetCurrentProcessId`: the calling process's numeric PID.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_current_process_id() -> u32 {
+    // SAFETY: `GetCurrentProcessId` reads the calling process's TEB/PEB PID and takes no arguments.
+    unsafe { GetCurrentProcessId() }
+}
+
+/// `ExitProcess`: immediately terminates the calling process with exit code `code`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn exit_process(code: u32) -> ! {
+    // SAFETY: terminates the process cleanly without returning.
+    unsafe { ExitProcess(code) }
+}
+
+/// `GetExitCodeProcess`: returns `Ok(None)` while `process` is still running (`STILL_ACTIVE`),
+/// or `Ok(Some(code))` once it has terminated.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
+    let mut code = 0u32;
+    // SAFETY: `code` is a live `u32` written by `GetExitCodeProcess`.
+    unsafe { GetExitCodeProcess(process, &raw mut code) }.ok()?;
+    if code == STILL_ACTIVE { Ok(None) } else { Ok(Some(code)) }
+}
+
+/// Probes whether a Windows process with `pid` is currently alive via
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    // SAFETY: `OpenProcess` takes only plain integers; invalid PIDs return `Handle::NULL`.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, Bool::FALSE, pid) };
+    if handle.is_null() {
+        let err = WinError::last();
+        return match err.code() {
+            super::foundation::ERROR_INVALID_PARAMETER => Ok(false),
+            super::foundation::ERROR_ACCESS_DENIED => Ok(true),
+            _ => Err(err),
+        };
+    }
+    let result = process_exit_code(handle).map(|code| code.is_none());
+    // SAFETY: `handle` was just opened by `OpenProcess` above and has no other owner.
+    let _ = unsafe { super::foundation::close_handle(handle) };
+    result
 }
 
 /// `Sleep` for `ms` milliseconds ([`INFINITE`] never returns).

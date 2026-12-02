@@ -1456,9 +1456,9 @@ impl Fs {
     pub fn home(&self, cx: &Cx, home: &str, folder: &Path) -> Result<Dir<ReadWrite>, HomeError> {
         // alloc: an error's path.
         let refused = |why| HomeError { home: String::from(home), why };
-        let Some(below) = home.strip_prefix('/') else { return Err(refused(HomeWhy::NotAbsolute)) };
-        let below = below.trim_end_matches('/');
-        if below.split('/').any(|part| part == "." || part == "..") {
+        let Some(below) = strip_absolute_home(home) else { return Err(refused(HomeWhy::NotAbsolute)) };
+        let below = below.trim_end_matches(['/', '\\']);
+        if below.split(['/', '\\']).any(|part| part == "." || part == "..") {
             return Err(refused(HomeWhy::Dotted));
         }
         let (tree, at) = match self.io.beside(crate::rt::RootPath::new(home)) {
@@ -1488,6 +1488,23 @@ impl Fs {
         // clone: authority held, a refcount.
         Dir { io: self.io.clone(), base: DirName::Root, quota: None, rights: PhantomData, scope: PhantomData }
     }
+}
+
+/// Strips a leading absolute root prefix from a home path: POSIX `/` everywhere, plus Windows
+/// drive-letter roots (`C:\...` or `C:/...`).
+fn strip_absolute_home(home: &str) -> Option<&str> {
+    if let Some(rest) = home.strip_prefix('/') {
+        return Some(rest);
+    }
+    let bytes = home.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(&home[3..]);
+    }
+    None
 }
 
 /// A directory capability: `P` is its [`Rights`] (`ReadOnly` or `ReadWrite`) and `S` is its

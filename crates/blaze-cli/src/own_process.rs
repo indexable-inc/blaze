@@ -175,7 +175,7 @@ fn decide_run_cleanup(open: blaze_run::viewer::OpenExplore, viewer_active: bool)
 pub(crate) const PROGRAM_SPAN: &str = "blaze run: the program to exit (no deadline: the program's lifetime is the user's, D103)";
 
 /// The launcher's file name, beside this binary (crates/blaze-launcher, `[[bin]] name`).
-pub(crate) const LAUNCHER: &str = "blaze-launcher";
+pub(crate) const LAUNCHER: &str = blaze_paths::LAUNCHER_BIN;
 
 /// The program's working directory: the command's own (`.` as the start resolves it in this
 /// process), as `cargo run` and every shell give a program.
@@ -334,10 +334,11 @@ fn load_pgo_weights_in<'a, D: Driver>(
 
 /// The launcher's path: [`LAUNCHER`] in the folder of `exe`, this binary's own path.
 pub(crate) fn launcher_beside<'f>(exe: &str, frame: &'f Frame) -> Result<bstd::mem::String<&'f Frame>, OwnError> {
-    let Some((folder, _)) = exe.rsplit_once('/') else {
+    let Some((folder, _)) = blaze_paths::split_parent(exe) else {
         return Err(OwnError::NoLauncherFolder { exe: std::boxed::Box::from(exe) });
     };
-    Ok(bstd::mem::format_in!(frame, "{folder}/{LAUNCHER}"))
+    let sep = blaze_paths::preferred_sep(exe);
+    Ok(bstd::mem::format_in!(frame, "{folder}{sep}{LAUNCHER}"))
 }
 
 /// Optional overrides used when `blaze jit-exec` boots a built JIT-on-call executable directly:

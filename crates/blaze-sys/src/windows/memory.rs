@@ -286,6 +286,15 @@ unsafe extern "system" {
         dwfreetype: VIRTUAL_FREE_TYPE,
     ) -> Bool;
 
+    /// `VirtualProtect` (memoryapi.h): changes protection of pages in the current process.
+    /// replaces windows_sys::Win32::System::Memory::VirtualProtect
+    pub fn VirtualProtect(
+        lpaddress: *const c_void,
+        dwsize: usize,
+        flnewprotect: PAGE_PROTECTION_FLAGS,
+        lpfloldprotect: *mut PAGE_PROTECTION_FLAGS,
+    ) -> Bool;
+
     /// `VirtualProtectEx` (memoryapi.h): the pages' new protection in `hprocess`; the old one
     /// of the first page into `lpfloldprotect`, which must not be null.
     /// replaces windows_sys::Win32::System::Memory::VirtualProtectEx
@@ -376,6 +385,10 @@ pub enum Protect {
     ReadOnly,
     /// `PAGE_READWRITE`.
     ReadWrite,
+    /// `PAGE_EXECUTE_READ`.
+    ExecuteRead,
+    /// `PAGE_EXECUTE_READWRITE`.
+    ExecuteReadWrite,
 }
 
 impl Protect {
@@ -387,6 +400,8 @@ impl Protect {
             Protect::NoAccess => PAGE_NOACCESS,
             Protect::ReadOnly => PAGE_READONLY,
             Protect::ReadWrite => PAGE_READWRITE,
+            Protect::ExecuteRead => PAGE_EXECUTE_READ,
+            Protect::ExecuteReadWrite => PAGE_EXECUTE_READWRITE,
         }
     }
 }
@@ -453,4 +468,66 @@ pub unsafe fn virtual_free(address: NonNull<c_void>, how: MemFree) -> Result<(),
     };
     // SAFETY: the caller's contract above; the size is the one each form requires.
     unsafe { VirtualFree(address.as_ptr(), bytes, kind) }.ok()
+}
+
+/// `VirtualProtect`: changes page protection in the current process, returning the prior flags.
+///
+/// # Safety
+///
+/// `[address, address + bytes)` lies in committed memory owned by this caller, and no live
+/// references violate the new protection.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn virtual_protect(
+    address: NonNull<c_void>,
+    bytes: usize,
+    protect: Protect,
+) -> Result<PAGE_PROTECTION_FLAGS, WinError> {
+    let mut old: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: the caller's contract above; `old` is a live `u32` written by `VirtualProtect`.
+    unsafe { VirtualProtect(address.as_ptr(), bytes, protect.bits(), &raw mut old) }.ok()?;
+    Ok(old)
+}
+
+/// `CreateFileMappingW`: creates an anonymous read-only file mapping covering the full file.
+/// The caller owns the returned handle and must close it with `foundation::close_handle`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn create_file_mapping_read_only(file: Handle) -> Result<Handle, WinError> {
+    // SAFETY: null security attributes and null name create an unnamed mapping over `file` with
+    // size 0 (the file's current length).
+    let mapping = unsafe {
+        CreateFileMappingW(file, core::ptr::null(), PAGE_READONLY, 0, 0, core::ptr::null())
+    };
+    if mapping.is_null() { Err(WinError::last()) } else { Ok(mapping) }
+}
+
+/// `MapViewOfFile`: maps a read-only view of `mapping` starting at `offset` (`bytes == 0` maps to
+/// the end of the mapping). `offset` must be a multiple of the system allocation granularity.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn map_view_read_only(
+    mapping: Handle,
+    offset: u64,
+    bytes: usize,
+) -> Result<NonNull<c_void>, WinError> {
+    // SAFETY: `MapViewOfFile` creates a fresh read-only address range; invalid handles or
+    // misaligned offsets return null with `GetLastError` set.
+    let view = unsafe {
+        MapViewOfFile(mapping, FILE_MAP_READ, (offset >> 32) as u32, offset as u32, bytes)
+    };
+    NonNull::new(view.Value).ok_or_else(WinError::last)
+}
+
+/// `UnmapViewOfFile`: unmaps a view previously returned by [`map_view_read_only`].
+///
+/// # Safety
+///
+/// `base` is the exact base pointer returned by `MapViewOfFile`, and no live references point
+/// into the unmapped view afterwards.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn unmap_view(base: NonNull<c_void>) -> Result<(), WinError> {
+    // SAFETY: the caller's contract above.
+    unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base.as_ptr() }) }.ok()
 }

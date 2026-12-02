@@ -68,7 +68,7 @@ pub(crate) fn run(
         #[cfg(any(test, feature = "publish"))]
         Builder::Trusted => {
             // The home and store budget, read here at the edge (rule 75).
-            let home = crate::env_var(env, "HOME")?;
+            let home = crate::user_home(env)?;
             let max_store_bytes = crate::gc::budget_from_env(env)?;
             let opened = super::open_for_command(cx, fs, host, rng, home, max_store_bytes, &fs.root(), "", clock, err, heap)?;
             trusted::publish(cx, fs, out, &words, &opened.lent, blaze_toolchain::PINNED)

@@ -45,6 +45,12 @@ pub(crate) const TRIPLE: &str = if cfg!(all(target_arch = "aarch64", target_os =
     "aarch64-unknown-linux-gnu"
 } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
     "x86_64-unknown-linux-gnu"
+} else if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc")) {
+    "x86_64-pc-windows-msvc"
+} else if cfg!(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")) {
+    "aarch64-pc-windows-msvc"
+} else if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "gnu")) {
+    "x86_64-pc-windows-gnu"
 } else {
     ""
 };

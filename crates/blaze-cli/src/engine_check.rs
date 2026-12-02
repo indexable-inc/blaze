@@ -636,7 +636,7 @@ pub(crate) fn warm_toolchain(
         }
     }
     let request = request_frame()?;
-    let home_var = crate::env_var(env, "HOME")?;
+    let home_var = crate::user_home(env)?;
     let home = crate::store::Home::of(cx, fs, home_var)?;
     let rel_ws = "warm-toolchain";
     write_warm_file(cx, home.dir(), "warm-toolchain/Cargo.toml", WARM_WORKSPACE_TOML, &request)?;
@@ -648,7 +648,7 @@ pub(crate) fn warm_toolchain(
     write_warm_file(cx, home.dir(), "warm-toolchain/pm_probe/src/lib.rs", WARM_PM_LIB, &request)?;
     let ws_dir = home.dir().subdir(&Path::new(rel_ws)?);
     let abs_at = match home_var {
-        Some(h) => bstd::mem::format_in!(&request, "{}/{}/{rel_ws}", h.trim_end_matches('/'), blaze_paths::ROOT),
+        Some(h) => bstd::mem::format_in!(&request, "{}/{}/{rel_ws}", h.trim_end_matches(['/', '\\']), blaze_paths::ROOT),
         None => bstd::mem::format_in!(&request, "{}/{rel_ws}", blaze_paths::ROOT),
     };
     let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "" };
@@ -1060,10 +1060,11 @@ fn edge_at<'l, R>(
     // miss overlaps with `locate`, `Units`, `Outlines`, and `fetch` (0 threads on warm hit /
     // `SDKROOT` / non-macOS / simulated).
     let sdkroot = var("SDKROOT")?;
+    let user_home_dir = crate::user_home(env)?;
     let xcrun_env = crate::sdk::XcrunEnv {
         path: var("PATH")?,
         developer_dir: var("DEVELOPER_DIR")?,
-        home: var("HOME")?,
+        home: user_home_dir,
         toolchains: var("TOOLCHAINS")?,
     };
     let async_sdk = crate::sdk::AsyncSdk::start(
@@ -1086,7 +1087,7 @@ fn edge_at<'l, R>(
                 let located = crate::remote_checkout::prepare(
                     cx,
                     fs,
-                    var("HOME")?,
+                    user_home_dir,
                     var("SSL_CERT_FILE")?,
                     var("SSL_CERT_DIR")?,
                     raw,
@@ -1097,7 +1098,7 @@ fn edge_at<'l, R>(
                 (located, true)
             }
             Some(raw) if why.is_none() && crate::single_file::is_script_arg(raw) => {
-                (crate::single_file::prepare(cx, fs, var("HOME")?, raw, frame)?, false)
+                (crate::single_file::prepare(cx, fs, user_home_dir, raw, frame)?, false)
             }
             _ => {
                 // `why`'s first word is its target, never a checkout: it stands where blaze was started.
@@ -1199,7 +1200,7 @@ fn edge_at<'l, R>(
             build: var("CARGO_BUILD_RUSTFLAGS")?,
             target: var(target_rustflags_var.as_str())?,
         },
-        home: var("HOME")?,
+        home: user_home_dir,
         max_store_bytes,
         cargo_home: cargo_home.as_ref().map(|cargo| cargo.as_str()),
         start: served.root_text(),

@@ -191,6 +191,11 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
+/// One-line experimental notice printed on stderr when running on Windows v0.2.
+#[cfg_attr(not(windows), allow(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
+pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
+    "note: Windows support is experimental in v0.2 — please report issues on #1389 or https://discord.gg/KWnzdyJpZ3";
+
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
 /// when there is no environment grant or the variable is unset. A name that is no variable's,
 /// or an `Env` narrowed so it may not read it, is the error naming it, never read as unset
@@ -199,6 +204,32 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
     let Some(env) = env else { return Ok(None) };
     let key = bstd::env::VarName::new(name).map_err(CliError::EnvName)?;
     env.get(&key).map_err(CliError::EnvNotAllowed)
+}
+
+/// Resolves the user's home root from the command's environment:
+/// - Unix: `HOME` (exact existing behavior).
+/// - Windows: `HOME` (if set and non-empty), else `USERPROFILE` (`%USERPROFILE%\.blaze`),
+///   else `LOCALAPPDATA` (`%LOCALAPPDATA%\.blaze`).
+pub(crate) fn user_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
+    #[cfg(not(windows))]
+    {
+        env_var(env, blaze_paths::env_vars::HOME)
+    }
+    #[cfg(windows)]
+    {
+        for name in [
+            blaze_paths::env_vars::HOME,
+            blaze_paths::env_vars::USERPROFILE,
+            blaze_paths::env_vars::LOCALAPPDATA,
+        ] {
+            if let Some(val) = env_var(env, name)? {
+                if !val.is_empty() {
+                    return Ok(Some(val));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Why a command stopped: each names its thing (rule 19).
@@ -884,6 +915,15 @@ fn set_versioned_process_name() {
 
 fn main() -> bstd::entry::Exit {
     set_versioned_process_name();
+    #[cfg(windows)]
+    {
+        let _ = blaze_sys::windows::console::enable_virtual_terminal(
+            blaze_sys::windows::console::StdStream::Output,
+        );
+        let _ = blaze_sys::windows::console::enable_virtual_terminal(
+            blaze_sys::windows::console::StdStream::Error,
+        );
+    }
     // The process's heap is a grant bstd's entry hands `main` (D102, D120), never reached for
     // here or below: every allocator under the command is its handle, a frame, or an arena.
     bstd::entry::run_with_heap_at(bstd::entry::Os::process(), telemetry_level, |cx, io, heap| run(cx, io, heap))
@@ -1132,6 +1172,10 @@ fn command(
         };
         return Err(parse_error_to_cli(cli_err));
     };
+    #[cfg(windows)]
+    if !matches!(spec.name, "__complete" | "rpc" | "toolchain") {
+        let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
+    }
     if !matches!(spec.name, "warm-toolchain" | "__complete")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {

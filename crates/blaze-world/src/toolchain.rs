@@ -44,6 +44,12 @@ const STD_SCRIPT_CFG: &[(&str, &[&str])] = &[
     ("aarch64-apple-darwin", &["backtrace_in_libstd"]),
     // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");`
     ("aarch64-unknown-linux-gnu", &["backtrace_in_libstd"]),
+    // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");`
+    ("x86_64-unknown-linux-gnu", &["backtrace_in_libstd"]),
+    // build.rs:33 (`target_os == "windows"` is non-restricted) + build.rs:80 (`backtrace_in_libstd`).
+    ("x86_64-pc-windows-msvc", &["backtrace_in_libstd"]),
+    // build.rs:33 + build.rs:80
+    ("aarch64-pc-windows-msvc", &["backtrace_in_libstd"]),
 ];
 
 /// std's build-script cfg for `triple` ([`STD_SCRIPT_CFG`]); a target with no row is refused.
@@ -351,5 +357,18 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
     pub fn proc_macro(&self) -> Option<usize> {
         self.role(Role::ProcMacro)
+    }
+}
+
+#[cfg(test)]
+mod std_script_cfg_tests {
+    use super::std_script_cfg;
+
+    #[test]
+    fn windows_msvc_targets_have_std_script_cfg() {
+        assert_eq!(std_script_cfg("x86_64-pc-windows-msvc").expect("x86_64 windows"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("aarch64-pc-windows-msvc").expect("aarch64 windows"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("x86_64-unknown-linux-gnu").expect("x86_64 linux"), &["backtrace_in_libstd"]);
+        assert!(std_script_cfg("wasm32-unknown-unknown").is_err());
     }
 }

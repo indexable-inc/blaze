@@ -330,7 +330,7 @@ pub(crate) fn run(
     if opts.max_store_bytes.is_none() {
         opts.max_store_bytes = budget_from_env(env)?;
     }
-    let home_str = crate::env_var(env, "HOME")?;
+    let home_str = crate::user_home(env)?;
     let _summary = run_with(cx, fs, host, clock, rng, home_str, opts, out, err, heap)?;
     Ok(Status::OK)
 }
@@ -843,7 +843,15 @@ impl PidProbe for OsPidProbe {
                 Err(_) => PidState::Unknown,
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            match blaze_sys::windows::threading::is_process_alive(pid) {
+                Ok(true) => PidState::Alive,
+                Ok(false) => PidState::Dead,
+                Err(_) => PidState::Unknown,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pid;
             PidState::Unknown

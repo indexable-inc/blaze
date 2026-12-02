@@ -345,7 +345,7 @@ pub fn run(
     heap: &'static blaze_own::Heap,
 ) -> Result<bstd::entry::Status, crate::CliError> {
     // The home, read here at the edge (rule 75).
-    let home = crate::env_var(env, "HOME")?;
+    let home = crate::user_home(env)?;
     run_with_store(cx, fs, args.each().skip(2), home, out, Some(StoreClean { host, rng, heap }))
 }
 

@@ -1019,11 +1019,16 @@ pub(super) fn build_jit_program<'f>(
         let sidecar_path = bstd::mem::format_in!(
             frame,
             "{}/{}/launcher-geom-{}.bin",
-            store_home.trim_end_matches('/'),
+            store_home.trim_end_matches(['/', '\\']),
             blaze_paths::home::RUN,
             blaze_hex::Hex(&path_hash[..8]),
         );
+        #[cfg(unix)]
         let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap_or(0);
+        #[cfg(windows)]
+        let pid = blaze_sys::windows::threading::get_current_process_id();
+        #[cfg(not(any(unix, windows)))]
+        let pid = 0u32;
         // Load cached 128-byte geometry keyed by `(mtime_ns, size)` so repeat builds NEVER
         // re-read, re-hash, or re-scan the ~25 MB template `blaze-launcher` binary.
         let mut cached_launcher_bytes: Option<AVec<'_, u8>> = None;

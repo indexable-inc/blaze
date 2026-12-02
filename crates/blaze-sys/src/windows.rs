@@ -44,6 +44,7 @@
 
 use core::ffi::c_void;
 
+pub mod console;
 pub mod diagnostics;
 pub mod foundation;
 pub mod fs;
