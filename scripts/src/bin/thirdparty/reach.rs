@@ -16,7 +16,7 @@ use core::fmt;
 
 use blaze_script::{Value, json};
 
-use super::{DepsError, Fixture, Tree, expect, get_table, line_of, read_toml};
+use super::{DepsError, Fixture, Tree, expect, get_table, line_of, with_toml};
 
 pub(super) const REACH_DOC: &str = r#"
     command   reach-check   the third-party packages cargo's resolve reaches (input: `metadata`,
@@ -545,37 +545,43 @@ pub(super) struct Verdict {
 fn fetched(tree: &dyn Tree) -> Result<Vec<Finding>, ReachError> {
     let mut out = Vec::new();
     if let Some(text) = tree.read(ROOT).map_err(ReachError::Deps)? {
-        let doc = read_toml(ROOT, &text).map_err(ReachError::Deps)?;
-        let root = doc.root();
-        if let Some(patch) = get_table(root, "patch", ROOT).map_err(ReachError::Deps)? {
-            for source in patch.children() {
-                for entry in source.children() {
-                    if !entry.is_table() || entry.get("path").is_none() {
-                        let key = format!("patch.{}.{}", source.key(), entry.key());
-                        out.push(Finding::Fetched { file: ROOT, line: line_of(entry), key, what: "is a patch with no `path`: it is fetched" });
+        with_toml(ROOT, &text, |doc| {
+            let root = doc.root();
+            if let Some(patch) = get_table(root, "patch", ROOT)? {
+                for source in patch.children() {
+                    for entry in source.children() {
+                        if !entry.is_table() || entry.get("path").is_none() {
+                            let key = format!("patch.{}.{}", source.key(), entry.key());
+                            out.push(Finding::Fetched { file: ROOT, line: line_of(entry), key, what: "is a patch with no `path`: it is fetched" });
+                        }
                     }
                 }
             }
-        }
-        let deps = get_table(root, "workspace", ROOT).map_err(ReachError::Deps)?.map(|ws| get_table(ws, "dependencies", ROOT)).transpose().map_err(ReachError::Deps)?.flatten();
-        for entry in deps.into_iter().flat_map(|it| it.children()) {
-            if !entry.is_table() || entry.get("path").is_none() {
-                let key = format!("workspace.dependencies.{}", entry.key());
-                out.push(Finding::Fetched { file: ROOT, line: line_of(entry), key, what: "has a version requirement and no `path`: a package from a registry or git" });
+            let deps = get_table(root, "workspace", ROOT)?.map(|ws| get_table(ws, "dependencies", ROOT)).transpose()?.flatten();
+            for entry in deps.into_iter().flat_map(|it| it.children()) {
+                if !entry.is_table() || entry.get("path").is_none() {
+                    let key = format!("workspace.dependencies.{}", entry.key());
+                    out.push(Finding::Fetched { file: ROOT, line: line_of(entry), key, what: "has a version requirement and no `path`: a package from a registry or git" });
+                }
             }
-        }
+            Ok(())
+        })
+        .map_err(ReachError::Deps)?;
     }
     if let Some(text) = tree.read(CONFIG).map_err(ReachError::Deps)? {
-        let doc = read_toml(CONFIG, &text).map_err(ReachError::Deps)?;
-        if let Some(sources) = get_table(doc.root(), "source", CONFIG).map_err(ReachError::Deps)? {
-            for source in sources.children() {
-                for key in ["registry", "git"] {
-                    if let Some(item) = source.get(key) {
-                        out.push(Finding::Fetched { file: CONFIG, line: line_of(item), key: format!("source.{}.{key}", source.key()), what: "points a source at a registry or git" });
+        with_toml(CONFIG, &text, |doc| {
+            if let Some(sources) = get_table(doc.root(), "source", CONFIG)? {
+                for source in sources.children() {
+                    for key in ["registry", "git"] {
+                        if let Some(item) = source.get(key) {
+                            out.push(Finding::Fetched { file: CONFIG, line: line_of(item), key: format!("source.{}.{key}", source.key()), what: "points a source at a registry or git" });
+                        }
                     }
                 }
             }
-        }
+            Ok(())
+        })
+        .map_err(ReachError::Deps)?;
     }
     Ok(out)
 }
