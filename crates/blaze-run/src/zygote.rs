@@ -73,6 +73,38 @@ use crate::{Nanos, Plant, TestId};
 /// how long a child that ended is waited for when something it started still holds its pipes.
 pub const GRACE: Nanos = Nanos(200_000_000);
 
+/// How `blaze test` schedules test processes (Issue #1443; `BLAZE_TEST_PROCESSES`):
+/// - [`ProcessMode::PerTest`] (default, nextest model): one isolated, sandboxed process per test,
+///   scheduled across up to `width` concurrent workers so statics, env vars, `cwd`, and crashes
+///   (`SIGABRT`/`SIGSEGV`) never leak between tests.
+/// - [`ProcessMode::One`] (`BLAZE_TEST_PROCESSES=one`): opt-out serializing execution to a single
+///   process slot (`width = 1`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ProcessMode {
+    #[default]
+    PerTest,
+    One,
+}
+
+impl ProcessMode {
+    /// Parses `BLAZE_TEST_PROCESSES` (`""` or `"per-test"` => [`ProcessMode::PerTest`],
+    /// `"one"` => [`ProcessMode::One`]); returns `None` for any unknown value (Rule 3).
+    pub fn parse(value: &str) -> Option<ProcessMode> {
+        match value {
+            "" | "per-test" => Some(ProcessMode::PerTest),
+            "one" => Some(ProcessMode::One),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProcessMode::PerTest => "per-test",
+            ProcessMode::One => "one",
+        }
+    }
+}
+
 /// How many children run at once: `--test-threads`/`threads = n` when asked, else the machine's
 /// performance cores (test.md, "Width"). The one rule; the plan's width is this number too.
 pub fn width(performance_cores: u32, asked: Option<u32>) -> Result<u32, PoolError> {

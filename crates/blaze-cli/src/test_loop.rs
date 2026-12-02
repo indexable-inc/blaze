@@ -446,7 +446,10 @@ const fn failure_group(why: Failure) -> &'static str {
         Failure::Panicked => "panicked",
         Failure::DidNotPanic => "did not panic (should_panic)",
         Failure::PanicTextMissing => "panicked without the expected text",
-        Failure::Signal { .. } => "killed by a signal",
+        Failure::Signal { number } => match blaze_run::result::signal_name(number) {
+            Some(name) => name,
+            None => "killed by a signal",
+        },
         Failure::Refused => "refused by the sandbox",
         Failure::TimedOut { .. } => "killed past its deadline",
         Failure::NoReport { .. } => "exited with no report",
@@ -481,6 +484,7 @@ pub(crate) struct TestLoop<'a, 'r> {
     flaky: AVec<'a, Finding>,
     filtered: u32,
     failed: u32,
+    fail_fast_skipped: u32,
     /// `--list`: tests and benches listed.
     listed: (u32, u32),
     checked: Option<u32>,
@@ -508,6 +512,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             flaky: Vec::new_in(alloc),
             filtered: 0,
             failed: 0,
+            fail_fast_skipped: 0,
             listed: (0, 0),
             checked: None,
             scratch: Vec::new_in(alloc),
@@ -943,6 +948,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         }
         let Some(mut current) = self.current.take() else { return Ok(()) };
         self.filtered += current.plan.filtered_out();
+        self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(current.plan.fail_fast_skipped());
         if current.owners.is_some() {
             let mut changes = Vec::with_capacity_in(current.changes.len(), self.alloc);
             for change in &current.changes {
@@ -993,6 +999,10 @@ impl<'a, 'r> TestLoop<'a, 'r> {
 
     pub(crate) fn owner_of_test(&self, test: TestId) -> Option<SuiteId> {
         self.current.as_ref()?.owner(test).ok()
+    }
+
+    pub(crate) const fn fail_fast_skipped(&self) -> u32 {
+        self.fail_fast_skipped
     }
 
     /// Builds a slice of [`Entry`] values with any recorded `not_kept_detail` strings attached
@@ -1162,6 +1172,12 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         text.extend_from_slice(last.as_slice());
         if let Some(note) = trailing_note {
             text.extend_from_slice(note.as_slice());
+        }
+        if !json && self.fail_fast_skipped > 0 {
+            let skipped = self.fail_fast_skipped;
+            let noun = if skipped == 1 { "test" } else { "tests" };
+            fmt::write(&mut Text(text), format_args!("note  {skipped} queued {noun} not started (--fail-fast)\n"))
+                .map_err(|_| LoopError::Report(ReportError::Write))?;
         }
         Ok(())
     }
@@ -1535,6 +1551,7 @@ mod filtered_cache_tests {
                 benches: false,
                 filter: Filter::All,
                 skip: &[],
+                fail_fast: plan::FailFast::Off,
             },
             style: Style::text(80, false),
             list: false,

@@ -535,6 +535,8 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
+    FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
+    FlagSpec { long: "no-fail-fast", help: "Run all selected tests regardless of failures (default)", .. },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in tests", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
@@ -1912,6 +1914,20 @@ mod tests {
         assert!(help.as_str().contains("--lib"));
         assert!(help.as_str().contains("--test <NAME>"));
         assert!(help.as_str().contains("--bin <NAME>"));
+        assert!(help.as_str().contains("--fail-fast"));
+        assert!(help.as_str().contains("--no-fail-fast"));
+
+        let ParseOutcome::Matched(ff) = parse_in(&BLAZE_APP, &["test", "--fail-fast"], alloc).expect("test --fail-fast") else {
+            panic!("expected Matched for test --fail-fast");
+        };
+        assert!(ff.flag("fail-fast"));
+        assert!(!ff.flag("no-fail-fast"));
+
+        let ParseOutcome::Matched(nff) = parse_in(&BLAZE_APP, &["test", "--no-fail-fast"], alloc).expect("test --no-fail-fast") else {
+            panic!("expected Matched for test --no-fail-fast");
+        };
+        assert!(!nff.flag("fail-fast"));
+        assert!(nff.flag("no-fail-fast"));
     }
 
     #[test]

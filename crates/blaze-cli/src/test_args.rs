@@ -30,9 +30,9 @@
 
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_run::Nanos;
-use blaze_run::plan::{Config, Filter, Ignored};
+use blaze_run::plan::{Config, FailFast, Filter, Ignored};
 use blaze_run::report::Format;
-use blaze_run::zygote::{self, PoolError};
+use blaze_run::zygote::{self, PoolError, ProcessMode};
 
 /// A test's bound when `--deadline` is not given (test.md, "One process per test": 60 s).
 pub(crate) const DEFAULT_DEADLINE: Nanos = Nanos(60_000_000_000);
@@ -95,7 +95,7 @@ impl<'w> TestTargetFilter<'w> {
 }
 
 /// The words the design takes, for the refusal's text.
-const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --benches, --run-all, --deadline";
+const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --benches, --run-all, --deadline, --fail-fast, --no-fail-fast";
 
 /// `blaze test`'s arguments, parsed. Borrows the words (`'w`); the skip list is in `'a`.
 #[derive(Debug)]
@@ -112,17 +112,27 @@ pub(crate) struct TestArgs<'w, 'a> {
     /// `--nocapture`: one at a time, output straight through.
     pub nocapture: bool,
     pub deadline: Nanos,
+    /// Whether `--deadline` was explicitly given on the command line (overrides `BLAZE_TEST_TIMEOUT`).
+    pub deadline_explicit: bool,
+    /// `--fail-fast` / `--no-fail-fast`: whether a failure stops starting queued tests.
+    pub fail_fast: FailFast,
+    /// Explicitly chosen `--fail-fast` / `--no-fail-fast` after `--`, for cross-checking against
+    /// pre-`--` CLI flags.
+    pub fail_fast_explicit: Option<FailFast>,
+    /// Process isolation mode (default: [`ProcessMode::PerTest`]; `BLAZE_TEST_PROCESSES=one` opts out).
+    pub process_mode: ProcessMode,
     /// Every word, as given: a `harness = false` target's own arguments, in its key.
     pub passed: &'w [&'w str],
 }
 
 impl TestArgs<'_, '_> {
-    /// The width asked for: `--nocapture` asks for one at a time, `--test-threads N` for `N`,
-    /// else nothing (`parse` refuses the two together when they disagree).
+    /// The width asked for: `--nocapture` or `BLAZE_TEST_PROCESSES=one` asks for one at a time,
+    /// `--test-threads N` for `N`, else nothing (`parse` / `apply_env` refuse conflicting settings).
     pub(crate) fn asked_width(&self) -> Option<u32> {
-        match self.nocapture {
-            true => Some(1),
-            false => self.threads,
+        if self.nocapture || self.process_mode == ProcessMode::One {
+            Some(1)
+        } else {
+            self.threads
         }
     }
 
@@ -137,6 +147,7 @@ impl TestArgs<'_, '_> {
             benches: self.benches,
             filter: self.filter,
             skip: self.skip.as_slice(),
+            fail_fast: self.fail_fast,
         })
     }
 }
@@ -150,6 +161,8 @@ pub(crate) enum TestArgsError<'w> {
     MissingValue { flag: &'static str },
     /// A flag's value is not one it takes.
     BadValue { flag: &'static str, value: &'w str, want: &'static str },
+    /// An environment variable's value is not one it takes (rule 3: never silently ignored).
+    BadEnv { var: &'static str, value: &'w str, want: &'static str },
     /// A flag that takes one value was given twice.
     TwoValues { flag: &'static str },
     /// Two filters: the plan takes one (libtest's "any of them" is not taken).
@@ -158,8 +171,12 @@ pub(crate) enum TestArgsError<'w> {
     ExactWithoutFilter,
     /// `--ignored` and `--include-ignored` together: one says only, the other says too.
     IgnoredBoth,
+    /// `--fail-fast` and `--no-fail-fast` together.
+    FailFastBoth,
     /// `--nocapture` runs one at a time, and `--test-threads` asked for more.
     NocaptureThreads { threads: u32 },
+    /// `BLAZE_TEST_PROCESSES=one` caps execution to one process slot, and `--test-threads` asked for more.
+    ProcessesOneThreads { threads: u32 },
 }
 
 impl core::fmt::Display for TestArgsError<'_> {
@@ -168,14 +185,19 @@ impl core::fmt::Display for TestArgsError<'_> {
             TestArgsError::NotTaken { flag } => write!(f, "`blaze test` does not take `{flag}`: it takes {TAKEN} (test.md, \"Filters\"; rule 3: no flag is ignored)"),
             TestArgsError::MissingValue { flag } => write!(f, "`blaze test`'s `{flag}` takes a value, and none follows it"),
             TestArgsError::BadValue { flag, value, want } => write!(f, "`blaze test`'s `{flag}` takes {want}, not `{value}`"),
+            TestArgsError::BadEnv { var, value, want } => write!(f, "`{var}` takes {want}, not `{value}` (rule 3: no setting is ignored)"),
             TestArgsError::TwoValues { flag } => write!(f, "`blaze test`'s `{flag}` is given twice; it takes one value"),
             TestArgsError::TwoFilters { first, second } => {
                 write!(f, "`blaze test` takes one filter, and was given `{first}` and `{second}` (test.md, \"Filters\")")
             }
             TestArgsError::ExactWithoutFilter => f.write_str("`blaze test`'s `--exact` needs a filter to match exactly"),
             TestArgsError::IgnoredBoth => f.write_str("`blaze test` takes `--ignored` (only the ignored tests) or `--include-ignored` (them too), not both"),
+            TestArgsError::FailFastBoth => f.write_str("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"),
             TestArgsError::NocaptureThreads { threads } => {
                 write!(f, "`blaze test`'s `--nocapture` runs one test at a time, and `--test-threads {threads}` asks for more")
+            }
+            TestArgsError::ProcessesOneThreads { threads } => {
+                write!(f, "`BLAZE_TEST_PROCESSES=one` runs one test process at a time, and `--test-threads {threads}` asks for more")
             }
         }
     }
@@ -199,7 +221,7 @@ fn value<'w>(words: &'w [&'w str], at: &mut usize, word: &'w str, flag: &'static
 }
 
 /// `30`, `30s` (seconds) or `500ms`: at least one millisecond.
-fn deadline(text: &str) -> Option<Nanos> {
+pub(crate) fn parse_deadline(text: &str) -> Option<Nanos> {
     let (digits, unit) = match (text.strip_suffix("ms"), text.strip_suffix('s')) {
         (Some(digits), _) => (digits, 1_000_000u64),
         (None, Some(digits)) => (digits, 1_000_000_000),
@@ -231,6 +253,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
     let mut exact = false;
     let mut skip: AVec<'a, &'w str> = Vec::new_in(alloc);
     let (mut only_ignored, mut include_ignored) = (false, false);
+    let (mut fail_fast, mut no_fail_fast) = (false, false);
     let (mut benches, mut run_all, mut list, mut nocapture) = (false, false, false, false);
     let mut format: Option<Format> = None;
     let mut threads: Option<u32> = None;
@@ -242,6 +265,8 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
             "--exact" => exact = true,
             "--ignored" => only_ignored = true,
             "--include-ignored" => include_ignored = true,
+            "--fail-fast" => fail_fast = true,
+            "--no-fail-fast" => no_fail_fast = true,
             "--list" => list = true,
             "--nocapture" | "--no-capture" => nocapture = true,
             "--benches" => benches = true,
@@ -267,7 +292,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
                     };
                     once(&mut threads, n, "--test-threads")?;
                 } else if let Some(text) = value(words, &mut at, word, "--deadline")? {
-                    let Some(nanos) = deadline(text) else {
+                    let Some(nanos) = parse_deadline(text) else {
                         return Err(TestArgsError::BadValue { flag: "--deadline", value: text, want: "a time of at least 1 ms: `30`, `30s` or `500ms`" });
                     };
                     once(&mut bound, nanos, "--deadline")?;
@@ -282,6 +307,12 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         (true, false) => Ignored::Only,
         (false, true) => Ignored::Include,
         (false, false) => Ignored::Skip,
+    };
+    let fail_fast_explicit = match (fail_fast, no_fail_fast) {
+        (true, true) => return Err(TestArgsError::FailFastBoth),
+        (true, false) => Some(FailFast::On),
+        (false, true) => Some(FailFast::Off),
+        (false, false) => None,
     };
     let filter = match (filter, exact) {
         (None, true) => return Err(TestArgsError::ExactWithoutFilter),
@@ -305,17 +336,68 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         threads,
         nocapture,
         deadline: bound.unwrap_or(DEFAULT_DEADLINE),
+        deadline_explicit: bound.is_some(),
+        fail_fast: fail_fast_explicit.unwrap_or(FailFast::Off),
+        fail_fast_explicit,
+        process_mode: ProcessMode::PerTest,
         passed: words,
     })
+}
+
+/// Applies command-edge environment variables (`BLAZE_TEST_PROCESSES`, `BLAZE_TEST_TIMEOUT`) and
+/// pre-`--` CLI `--fail-fast` / `--no-fail-fast` flags to parsed [`TestArgs`] (Rule 75: read once
+/// at the command edge, never ambiently). Refuses invalid env values and conflicting flags by name
+/// (Rule 3).
+pub(crate) fn apply_env<'w>(
+    args: &mut TestArgs<'_, '_>,
+    processes_env: Option<&'w str>,
+    timeout_env: Option<&'w str>,
+    cli_fail_fast: Option<FailFast>,
+) -> Result<ProcessMode, TestArgsError<'w>> {
+    let mode = match processes_env {
+        None => ProcessMode::PerTest,
+        Some(raw) => ProcessMode::parse(raw).ok_or(TestArgsError::BadEnv {
+            var: "BLAZE_TEST_PROCESSES",
+            value: raw,
+            want: "`per-test` or `one`",
+        })?,
+    };
+    if mode == ProcessMode::One {
+        if let Some(n) = args.threads
+            && n > 1
+        {
+            return Err(TestArgsError::ProcessesOneThreads { threads: n });
+        }
+        args.process_mode = ProcessMode::One;
+    }
+    if let Some(raw) = timeout_env
+        && !raw.is_empty()
+    {
+        let nanos = parse_deadline(raw).ok_or(TestArgsError::BadEnv {
+            var: "BLAZE_TEST_TIMEOUT",
+            value: raw,
+            want: "a time of at least 1 ms: `30`, `30s` or `500ms`",
+        })?;
+        if !args.deadline_explicit {
+            args.deadline = nanos;
+        }
+    }
+    match (cli_fail_fast, args.fail_fast_explicit) {
+        (Some(a), Some(b)) if a != b => return Err(TestArgsError::FailFastBoth),
+        (Some(chosen), _) | (None, Some(chosen)) => args.fail_fast = chosen,
+        (None, None) => {}
+    }
+    Ok(mode)
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_run::Nanos;
-    use blaze_run::plan::{Filter, Ignored};
+    use blaze_run::plan::{FailFast, Filter, Ignored};
     use blaze_run::report::Format;
+    use blaze_run::zygote::ProcessMode;
 
-    use super::{DEFAULT_DEADLINE, TestArgsError, parse};
+    use super::{DEFAULT_DEADLINE, TestArgsError, apply_env, parse};
 
     /// What one argument list must give: the settings that matter, or the refusal.
     struct Row {
@@ -335,6 +417,7 @@ mod tests {
         /// The plan's width on an 8-core machine.
         width: u32,
         deadline: Nanos,
+        fail_fast: FailFast,
     }
 
     const PLAIN: Want = Want {
@@ -347,6 +430,7 @@ mod tests {
         format: Format::Text,
         width: 8,
         deadline: DEFAULT_DEADLINE,
+        fail_fast: FailFast::Off,
     };
 
     /// The table: every word the design takes, in each spelling, and a refusal by name for each
@@ -383,6 +467,8 @@ mod tests {
             Row { words: &["--deadline", "5"], want: Ok(Want { deadline: Nanos(5_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline=2s"], want: Ok(Want { deadline: Nanos(2_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline", "250ms"], want: Ok(Want { deadline: Nanos(250_000_000), ..PLAIN }) },
+            Row { words: &["--fail-fast"], want: Ok(Want { fail_fast: FailFast::On, ..PLAIN }) },
+            Row { words: &["--no-fail-fast"], want: Ok(Want { fail_fast: FailFast::Off, ..PLAIN }) },
             // Refused by name, each with its own text.
             Row { words: &["--shuffle"], want: Err(TestArgsError::NotTaken { flag: "--shuffle" }) },
             Row { words: &["--show-output"], want: Err(TestArgsError::NotTaken { flag: "--show-output" }) },
@@ -411,6 +497,7 @@ mod tests {
             Row { words: &["a", "b"], want: Err(TestArgsError::TwoFilters { first: "a", second: "b" }) },
             Row { words: &["--exact"], want: Err(TestArgsError::ExactWithoutFilter) },
             Row { words: &["--ignored", "--include-ignored"], want: Err(TestArgsError::IgnoredBoth) },
+            Row { words: &["--fail-fast", "--no-fail-fast"], want: Err(TestArgsError::FailFastBoth) },
             Row { words: &["--nocapture", "--test-threads", "4"], want: Err(TestArgsError::NocaptureThreads { threads: 4 }) },
         ];
         for row in rows {
@@ -428,6 +515,7 @@ mod tests {
                     format: args.format,
                     width: config.width,
                     deadline: config.deadline,
+                    fail_fast: config.fail_fast,
                 }
                 .with_skip(args.skip.as_slice(), row.words)
             });
@@ -553,5 +641,74 @@ mod tests {
         assert!(TestTargetFilter::ALL.matches_target("lib", ""));
         assert!(TestTargetFilter::ALL.matches_target("test", "anything"));
         assert!(TestTargetFilter::ALL.matches_target("example", "ex"));
+    }
+
+    #[test]
+    fn blaze_test_processes_and_timeout_env_apply_and_refuse_conflicts() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        // Default: process-per-test across all 8 cores, keep-going (FailFast::Off).
+        let mut args = parse(&[], alloc).expect("empty");
+        let mode = apply_env(&mut args, None, None, None).expect("default env");
+        assert_eq!(mode, ProcessMode::PerTest);
+        let cfg = args.config(8).expect("config");
+        assert_eq!(cfg.width, 8);
+        assert_eq!(cfg.fail_fast, FailFast::Off);
+        assert_eq!(cfg.deadline, DEFAULT_DEADLINE);
+
+        // Explicit `BLAZE_TEST_PROCESSES=per-test` keeps full multi-core width.
+        let mut args = parse(&[], alloc).expect("empty");
+        let mode = apply_env(&mut args, Some("per-test"), None, None).expect("per-test");
+        assert_eq!(mode, ProcessMode::PerTest);
+        assert_eq!(args.config(8).expect("config").width, 8);
+
+        // Opt-out `BLAZE_TEST_PROCESSES=one` caps execution to width 1.
+        let mut args = parse(&[], alloc).expect("empty");
+        let mode = apply_env(&mut args, Some("one"), Some("15s"), Some(FailFast::On)).expect("one");
+        assert_eq!(mode, ProcessMode::One);
+        let cfg = args.config(8).expect("config");
+        assert_eq!(cfg.width, 1);
+        assert_eq!(cfg.deadline, Nanos(15_000_000_000));
+        assert_eq!(cfg.fail_fast, FailFast::On);
+
+        // Explicit `--deadline` overrides `BLAZE_TEST_TIMEOUT`, while invalid `BLAZE_TEST_TIMEOUT` is still refused (Rule 3).
+        let mut args = parse(&["--deadline", "500ms"], alloc).expect("deadline");
+        apply_env(&mut args, None, Some("15s"), None).expect("explicit deadline wins");
+        assert_eq!(args.deadline, Nanos(500_000_000));
+        assert_eq!(
+            apply_env(&mut args, None, Some("0ms"), None),
+            Err(TestArgsError::BadEnv {
+                var: "BLAZE_TEST_TIMEOUT",
+                value: "0ms",
+                want: "a time of at least 1 ms: `30`, `30s` or `500ms`",
+            })
+        );
+
+        // `BLAZE_TEST_PROCESSES=one` + `--test-threads 4` is refused by name, never silently ignored.
+        let mut args = parse(&["--test-threads", "4"], alloc).expect("threads 4");
+        assert_eq!(
+            apply_env(&mut args, Some("one"), None, None),
+            Err(TestArgsError::ProcessesOneThreads { threads: 4 })
+        );
+
+        // Unknown `BLAZE_TEST_PROCESSES` value is refused by name.
+        let mut args = parse(&[], alloc).expect("empty");
+        assert_eq!(
+            apply_env(&mut args, Some("threads"), None, None),
+            Err(TestArgsError::BadEnv {
+                var: "BLAZE_TEST_PROCESSES",
+                value: "threads",
+                want: "`per-test` or `one`",
+            })
+        );
+
+        // Conflicting pre-`--` `--fail-fast` and post-`--` `--no-fail-fast` is refused by name.
+        let mut args = parse(&["--no-fail-fast"], alloc).expect("no-fail-fast");
+        assert_eq!(
+            apply_env(&mut args, None, None, Some(FailFast::On)),
+            Err(TestArgsError::FailFastBoth)
+        );
     }
 }

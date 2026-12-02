@@ -586,6 +586,8 @@ pub(crate) struct Flags<'a> {
     pub(crate) test_targets: std::vec::Vec<&'a str>,
     /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
     pub(crate) test_bins: std::vec::Vec<&'a str>,
+    /// `--fail-fast` / `--no-fail-fast`: whether `blaze test` stops starting queued tests after the first failure.
+    pub(crate) test_fail_fast: Option<blaze_run::plan::FailFast>,
     /// `--open`: opt-in to opening the Explore web page in the browser on `blaze run` (default: off).
     open: blaze_run::viewer::OpenExplore,
     /// `-q` / `--quiet`: suppress `blaze run`'s persistent status lines and live TUI on stderr.
@@ -650,6 +652,7 @@ impl<'a> Flags<'a> {
             test_doc: false,
             test_targets: std::vec::Vec::new(),
             test_bins: std::vec::Vec::new(),
+            test_fail_fast: None,
             open: blaze_run::viewer::OpenExplore::No,
             quiet: false,
             output: None,
@@ -677,6 +680,7 @@ impl<'a> Flags<'a> {
             || !self.packages.is_empty()
             || self.select.package.is_some()
             || self.test_lib
+            || self.test_fail_fast.is_some()
             || !self.test_targets.is_empty()
             || !self.test_bins.is_empty()
             || self.select.bin.is_some()
@@ -711,6 +715,11 @@ impl<'a> Flags<'a> {
         }
         if self.test_lib {
             out.push_str(" --lib");
+        }
+        match self.test_fail_fast {
+            Some(blaze_run::plan::FailFast::On) => out.push_str(" --fail-fast"),
+            Some(blaze_run::plan::FailFast::Off) => out.push_str(" --no-fail-fast"),
+            None => {}
         }
         for &target in &self.test_targets {
             out.push_str(" --test");
@@ -894,6 +903,14 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("doc") {
         flags.test_doc = true;
+    }
+    match (parsed.flag("fail-fast"), parsed.flag("no-fail-fast")) {
+        (true, true) => {
+            return Err(CliError::Usage("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"));
+        }
+        (true, false) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::On),
+        (false, true) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::Off),
+        (false, false) => {}
     }
     for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
         flags.test_targets.push(name);

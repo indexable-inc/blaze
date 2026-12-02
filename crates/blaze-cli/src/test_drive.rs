@@ -988,7 +988,7 @@ fn failure_short_label(why: blaze_run::plan::Failure) -> &'static str {
         blaze_run::plan::Failure::Panicked => "panicked",
         blaze_run::plan::Failure::DidNotPanic => "did not panic",
         blaze_run::plan::Failure::PanicTextMissing => "panic text mismatch",
-        blaze_run::plan::Failure::Signal { .. } => "killed by signal",
+        blaze_run::plan::Failure::Signal { number } => blaze_run::result::signal_name(number).unwrap_or("killed by signal"),
         blaze_run::plan::Failure::Refused => "sandbox refused",
         blaze_run::plan::Failure::TimedOut { .. } => "timed out",
         blaze_run::plan::Failure::NoReport { .. } => "exited without report",
@@ -2073,6 +2073,7 @@ mod pool_tests {
                 benches: false,
                 filter: blaze_run::plan::Filter::All,
                 skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
             list: false,
@@ -3758,7 +3759,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         let err = self.err;
         let diagnostic = OneError::Diagnostic;
         let child_error = |error| OneError::Loop(RunLoopError::Child(error));
-        err.line(cx, format_args!("---- {}/{}/{path} signal {number}: stderr ({} bytes) ----", self.package, self.target, stderr.bytes)).map_err(diagnostic)?;
+        match blaze_run::result::signal_name(number) {
+            Some(name) => err.line(cx, format_args!("---- {}/{}/{path} signal {number} ({name}): stderr ({} bytes) ----", self.package, self.target, stderr.bytes)),
+            None => err.line(cx, format_args!("---- {}/{}/{path} signal {number}: stderr ({} bytes) ----", self.package, self.target, stderr.bytes)),
+        }.map_err(diagnostic)?;
         let mut first = [0u8; 4000];
         let cap = u64::try_from(first.len()).unwrap_or(u64::MAX);
         let wanted = usize::try_from(stderr.bytes.min(cap)).unwrap_or(first.len());
@@ -5483,6 +5487,7 @@ mod should_panic_tests {
                 benches: false,
                 filter: blaze_run::plan::Filter::All,
                 skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
             list: false,
@@ -5514,7 +5519,10 @@ mod should_panic_tests {
             tick.set(next);
             Nanos(next)
         };
-        let pool = bstd::test::expect_ok(OneEach::new(&scripted, &signals, clock, g, g));
+        let pool = match OneEach::new(&scripted, &signals, clock, g, g) {
+            Ok(pool) => pool,
+            Err(err) => panic!("OneEach: {err}"),
+        };
         let mut runner = Runner::new(pool, &config.plan, TestHost::Macos, g);
         let mut machine = TestLoop::new(config, g)?;
         let mut out: AVec<'static, Effect<'static>> = Vec::new_in(g);
@@ -5643,14 +5651,20 @@ mod should_panic_tests {
             },
         ];
 
-        let (status, report) = bstd::test::expect_ok(run_cases(&cases));
+        let (status, report) = match run_cases(&cases) {
+            Ok(pair) => pair,
+            Err(err) => panic!("run_cases: {err}"),
+        };
         assert_eq!((status.passed, status.failed), (2, 6), "{report}");
         assert!(!report.contains("FAILED m::should_panic_ok"), "{report}");
         assert!(!report.contains("FAILED m::expected_matches"), "{report}");
         assert!(report.contains("m::should_panic_did_not_panic") && report.contains("did not panic"), "{report}");
         assert!(report.contains("m::expected_wrong_text") && report.contains("without the expected text: actual bar"), "{report}");
         assert!(report.contains("m::expected_did_not_panic") && report.contains("did not panic"), "{report}");
-        assert!(report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6"), "{report}");
+        assert!(
+            report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6 (SIGABRT)"),
+            "{report}"
+        );
         assert!(report.contains("m::exit_101_without_unwind") && report.contains("exited with code 101"), "{report}");
         assert!(report.contains("m::normal_test_panics") && report.contains("panicked: boom in normal test"), "{report}");
     }
@@ -5938,6 +5952,7 @@ mod zero_spawn_tests {
                 benches: false,
                 filter: blaze_run::plan::Filter::All,
                 skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
             list: false,
@@ -6145,6 +6160,7 @@ mod zero_spawn_tests {
                 benches: false,
                 filter: blaze_run::plan::Filter::All,
                 skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
             list: false,
@@ -6351,6 +6367,7 @@ mod zero_spawn_tests {
                 benches: false,
                 filter: blaze_run::plan::Filter::All,
                 skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
             list: false,
@@ -6555,6 +6572,7 @@ mod zero_spawn_tests {
                 benches: false,
                 filter: blaze_run::plan::Filter::All,
                 skip: &[],
+                fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
             list: false,
@@ -6823,5 +6841,519 @@ pub fn add(a: u32, b: u32) -> u32 { a + b }
         assert_eq!(summary_opt_out.total, 0, "doctest = false must skip extraction: {output_opt_out}");
         assert!(summary_opt_out.ok());
         assert!(output_opt_out.is_empty(), "0 doctests must print nothing extra: {output_opt_out}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod process_per_test_tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_run::plan::{Asked, Config, FailFast, Filter, Ignored, ShouldPanic};
+    use blaze_run::zygote::ProcessMode;
+    use blaze_sys::posix::{io as sys_io, proc as sys_proc, signal as sys_sig};
+
+    use super::*;
+
+    /// Pre-warms every JIT slot used on the child side of `fork()`, then forks a real OS child
+    /// process that swaps `counter` to `42`, writes `[prev, after]` to its pipe, and terminates
+    /// cleanly via an already-warm `raise_signal(SIGKILL)` without touching any uncompiled slot.
+    fn probe_static_in_forked_child(counter: &AtomicUsize) -> (u8, u8) {
+        let (rd, wr) = match sys_io::pipe() {
+            Ok(pair) => pair,
+            Err(err) => panic!("pipe failed: {err:?}"),
+        };
+        // Pre-warm every function called in the forked child before `fork()` (lazy slot JIT).
+        let wr_fd = wr.fd();
+        let _ = sys_io::write(wr_fd, &[]);
+        let _ = sys_sig::raise_signal(0);
+        let init = counter.load(Ordering::SeqCst);
+        let _ = counter.swap(init, Ordering::SeqCst);
+
+        #[cfg(target_os = "macos")]
+        let pid = {
+            // SAFETY: child executes only pre-warmed async-signal-safe syscalls and atomics.
+            let pid = unsafe { sys_proc::fork() };
+            assert!(pid >= 0, "fork failed");
+            pid
+        };
+        #[cfg(target_os = "linux")]
+        let pid = {
+            // SAFETY: child executes only pre-warmed async-signal-safe syscalls and atomics.
+            match unsafe { sys_proc::fork() } {
+                Ok(blaze_sys::linux::Cloned::Child) => 0,
+                Ok(blaze_sys::linux::Cloned::Parent(pid)) => pid,
+                Err(err) => panic!("fork failed: {err:?}"),
+            }
+        };
+        if pid == 0 {
+            let prev = counter.swap(42, Ordering::SeqCst);
+            let after = counter.load(Ordering::SeqCst);
+            let tag = [prev as u8, after as u8];
+            let _ = sys_io::write(wr_fd, &tag);
+            let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
+            loop {}
+        }
+        drop(wr);
+        let mut buf = [0u8; 8];
+        let mut got = 0usize;
+        while got < 2 {
+            let Some(dst) = buf.get_mut(got..) else { break };
+            match sys_io::read(rd.fd(), dst) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(err) => panic!("read child pipe failed: {err:?}"),
+            }
+        }
+        drop(rd);
+        let _ = loop {
+            match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
+                Ok(Some((_, status))) => break status,
+                Ok(None) => continue,
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(err) => panic!("wait_pid failed: {err:?}"),
+            }
+        };
+        assert_eq!(got, 2, "forked child must write [prev, after]");
+        (buf[0], buf[1])
+    }
+
+    /// Runs `script` in a real isolated OS child process (`/bin/sh -c`) via `bstd::procs::Spawner`,
+    /// capturing stdout/stderr into `output` and returning the exact `How` (exit 0 or signal).
+    fn run_sh_in_child(script: &str, output: &mut Output<'_>) -> How {
+        let io = match bstd::io::Io::native(bstd::io::NativeWorld {
+            root: std::path::Path::new("/tmp"),
+            threads: 1,
+            env: bstd::env::Vars::given(std::vec::Vec::new()),
+            args: bstd::args::ArgList::given(std::vec::Vec::new()),
+            host_name: std::sync::Arc::from(""),
+            seed: Some(1),
+            above: 0,
+            limits: bstd::io::Limits::USUAL,
+        }) {
+            Ok(io) => io,
+            Err(err) => panic!("Io::native: {err:?}"),
+        };
+        let cx = match io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) {
+            Ok(cx) => cx,
+            Err(err) => panic!("io.cx: {err:?}"),
+        };
+        let host = match io.need_host() {
+            Ok(host) => host,
+            Err(err) => panic!("need_host: {err:?}"),
+        };
+        let spawner = match host.spawner() {
+            Ok(spawner) => spawner,
+            Err(err) => panic!("spawner: {err:?}"),
+        };
+        let spec = RunSpec {
+            program: "/bin/sh",
+            arg0: None,
+            args: &["-c", script],
+            env: &[],
+            dir: "/tmp",
+            streams: Streams::PIPED,
+            own_group: true,
+            parent_death: ParentDeath::STRONGEST,
+        };
+        let Started { child, pipes } = match spawner.start(&cx, &spec) {
+            Ok(started) => started,
+            Err(err) => panic!("spawn /bin/sh: {err:?}"),
+        };
+        let until = Deadline::after(child.now(), Duration::from_secs(5));
+        let mut chunk = [0u8; 4096];
+        for pipe in [pipes.stdout, pipes.stderr].into_iter().flatten() {
+            loop {
+                match pipe.read(&mut chunk, until) {
+                    Ok(Piped::Bytes(n)) => {
+                        if let Some(slice) = chunk.get(..n) {
+                            output.push(slice);
+                        }
+                    }
+                    Ok(Piped::Closed | Piped::Deadline) => break,
+                    Err(err) => panic!("read child pipe: {err:?}"),
+                }
+            }
+        }
+        let waited = match child.wait(until) {
+            Ok(w) => w,
+            Err(err) => panic!("wait /bin/sh: {err:?}"),
+        };
+        match waited {
+            Waited::Ended(exit) => child_outcome(exit),
+            Waited::Running(running) => match running.kill() {
+                Ok(_) => How::TimedOut { after: Nanos(5_000_000_000) },
+                Err(err) => panic!("kill timed-out /bin/sh: {err:?}"),
+            },
+        }
+    }
+
+    fn drive_with_config<'p, R: RunOne>(
+        runs: &R,
+        paths: &[&'p str],
+        plan: Config<'p>,
+    ) -> (Status, AString<'static>, u32) {
+        let heap = blaze_own::testing::heap().alloc();
+        let config = LoopConfig {
+            plan,
+            style: blaze_run::report::Style::text(80, false),
+            list: false,
+            run: blaze_run::CheckoutKey([0x55; 32]),
+            suites: 1,
+        };
+        let mut asked: AVec<'static, Asked<'p>> = Vec::with_capacity_in(paths.len(), heap);
+        let mut owners: AVec<'static, SuiteId> = Vec::with_capacity_in(paths.len(), heap);
+        for (idx, &path) in paths.iter().enumerate() {
+            let mut bytes = [0u8; 32];
+            bytes[0] = 0x66;
+            bytes[1] = u8::try_from(idx).unwrap_or(u8::MAX);
+            asked.push(Asked { test: TestId(bytes), path, ignore: None, should_panic: ShouldPanic::No, bench: false });
+            owners.push(SuiteId(0));
+        }
+        let heads = [Head::EMPTY];
+        let tick = Cell::new(0u64);
+        let clock = || {
+            let next = tick.get().saturating_add(1_000_000);
+            tick.set(next);
+            Nanos(next)
+        };
+        let signals = Signals::default();
+        let pool = match OneEach::new(runs, &signals, clock, heap, heap) {
+            Ok(pool) => pool,
+            Err(err) => panic!("OneEach: {err:?}"),
+        };
+        let mut runner = Runner::new(pool, &config.plan, TestHost::THIS, heap);
+        let mut machine = match TestLoop::new(config, heap) {
+            Ok(m) => m,
+            Err(err) => panic!("TestLoop: {err:?}"),
+        };
+        let mut out: AVec<'static, Effect<'static>> = Vec::new_in(heap);
+        let now = runner.zygotes().now();
+        if let Err(err) = machine.begin_inventory(asked, owners.as_slice(), &heads, Postings::EMPTY, &[], 0, now, &mut out) {
+            panic!("begin_inventory: {err:?}");
+        }
+        if let Err(err) = machine.step(Event::Checked { errors: 0 }, runner.zygotes().now(), &mut out) {
+            panic!("checked: {err:?}");
+        }
+        struct NoRefusal;
+        impl Refuse for NoRefusal {
+            fn refusal(&mut self, _: u32) -> Result<Option<&str>, OneError> {
+                Ok(None)
+            }
+        }
+        let lent = {
+            let name = match blaze_core::FileName::new("store") {
+                Some(name) => name,
+                None => panic!("store filename"),
+            };
+            let cfg = crate::store::plain_place::config(
+                name,
+                &blaze_cas::plain::Settings::default(),
+                crate::store::plain_place::Facts { boot: Some(1), nonce: 1 },
+                heap,
+            );
+            match crate::store::plain_place::open(Sim::new(91, Faults::default()), cfg, heap) {
+                Ok(lent) => lent,
+                Err(err) => panic!("open sim lent: {err:?}"),
+            }
+        };
+        let mut cache = {
+            let cx = crate::store::plain_place::test_cx();
+            let tools: [blaze_drive::Tool; blaze_drive::key::KINDS] =
+                core::array::from_fn(|at| blaze_drive::Tool(ContentId([u8::try_from(at).unwrap_or(u8::MAX); 32])));
+            let asked_ids = crate::run_ids::Asked::default();
+            struct EmptyCrates;
+            impl crate::run_ids::CrateTable<'static> for EmptyCrates {
+                fn len(&self) -> usize { 0 }
+                fn key(&self, _: usize) -> blaze_id::CrateItemKey { blaze_id::CrateItemKey(ContentId([0; 32])) }
+                fn name(&self, _: usize) -> &'static str { "" }
+                fn place(&self, _: usize) -> crate::run_ids::Place { crate::run_ids::Place::Checkout }
+                fn each_dep(&self, _: usize, _: &mut dyn FnMut(usize)) {}
+            }
+            struct EmptyAns;
+            impl crate::run_ids::Today for EmptyAns {
+                fn out(&self, _: blaze_drive::Name) -> Option<ContentId> { None }
+                fn cell(&self, _: blaze_drive::Name, _: blaze_drive::Cell) -> Option<ContentId> { None }
+            }
+            impl crate::run_ids::Answer for EmptyAns {
+                fn open(&mut self, _: &Cx, _: blaze_drive::Name, _: &mut dyn FnMut(crate::run_ids::Seen<'_>) -> Result<(), crate::run_ids::RunIdsError<'static>>) -> Result<bool, crate::run_ids::RunIdsError<'static>> { Ok(false) }
+                fn skipped(&self, _: blaze_drive::Name) -> bool { false }
+                fn body(&mut self, _: &Cx, _: blaze_drive::Name, _: blaze_drive::Tool, _: Option<(ContentId, blaze_drive::Name)>, _: &mut crate::run_ids::BodyScratch<'_>) -> Result<Option<crate::run_ids::BodyFacts>, crate::run_ids::RunIdsError<'static>> { Ok(None) }
+            }
+            struct EmptyProofs;
+            impl crate::run_ids::BodyReads for EmptyProofs {
+                fn proof(&self, check: blaze_drive::Name, _: u32) -> Result<crate::run_ids::Proof, crate::run_ids::Unread> {
+                    Ok(crate::run_ids::ProofFold::new(check).finish())
+                }
+            }
+            let mut ans = EmptyAns;
+            let ids = match RunIds::new(
+                &cx,
+                blaze_toolchain::ToolchainId(blaze_toolchain::PINNED.0),
+                &EmptyCrates,
+                &tools,
+                &[],
+                &[],
+                &mut ans,
+                None,
+                crate::run_ids::Most::USUAL,
+                blaze_own::testing::bump(),
+            ) {
+                Ok(ids) => ids,
+                Err(err) => panic!("RunIds::new: {err:?}"),
+            };
+            let rids = match ids.reading::<crate::run_ids::ByNeed>(crate::run_ids::ReadsFrom::new(
+                &EmptyProofs,
+                &asked_ids,
+                crate::run_ids::Most::USUAL,
+            )) {
+                Ok(rids) => rids,
+                Err(err) => panic!("ids.reading: {err:?}"),
+            };
+            let cert = crate::start_list::Certificate::for_tests([0xbb; 32]);
+            match crate::test_cache::TestCache::open(&lent, &[], &rids, &cert, [0; 32], heap) {
+                Ok((cache, _, _, _)) => cache,
+                Err(err) => panic!("open empty test cache: {err:?}"),
+            }
+        };
+        let entered_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::EnteredFn<'static>)>> = RefCell::new(Vec::new_in(heap));
+        let read_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::RecordedRead<'static>)>> = RefCell::new(Vec::new_in(heap));
+        let mut refuse = NoRefusal;
+        let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
+        let mut printed = String::new_in(heap);
+        let mut print = |bytes: &[u8]| -> Result<(), DriveError> {
+            if let Ok(s) = core::str::from_utf8(bytes) {
+                printed.push_str(s);
+            }
+            Ok(())
+        };
+        let status = match drive_pending(
+            &mut machine,
+            out,
+            10_000,
+            10_000,
+            &mut runner,
+            &mut refuse,
+            &mut cache,
+            &entered_sink,
+            &read_sink,
+            &mut on_run,
+            &mut print,
+            None,
+            heap,
+        ) {
+            Ok(status) => status,
+            Err(err) => panic!("drive_pending failed: {err:?}"),
+        };
+        (status, printed, machine.fail_fast_skipped())
+    }
+
+    /// Issue #1443 proof 1: real process-per-test isolation prevents a test mutating a global
+    /// `static AtomicUsize` and process environment variable from leaking into a sibling test.
+    #[test]
+    fn process_per_test_isolates_static_state_and_env_across_real_child_processes() {
+        static SHARED_STATIC: AtomicUsize = AtomicUsize::new(0);
+
+        struct StaticAndEnvIsolationRuns {
+            seen_before: [Cell<usize>; 2],
+        }
+
+        impl RunOne for StaticAndEnvIsolationRuns {
+            async fn run(&self, row: u32, _budget: Nanos, output: &mut Output<'_>, _signals: &Signals) -> Result<RunOutcome, OneError> {
+                let heap = blaze_own::testing::heap().alloc();
+                // 1. Real forked child mutates `SHARED_STATIC` (0 -> 42) and reports the value
+                //    it observed BEFORE mutating; sibling child must also observe 0!
+                let (prev, after) = probe_static_in_forked_child(&SHARED_STATIC);
+                if let Some(slot) = self.seen_before.get(usize::try_from(row).unwrap_or(usize::MAX)) {
+                    slot.set(usize::from(prev));
+                }
+                assert_eq!(after, 42, "child {row} must see its own static mutation");
+                // 2. Real spawned child process mutates an environment variable and cwd in row 0;
+                //    row 1 verifies that neither mutation leaked across processes.
+                let script = if row == 0 {
+                    "export BLAZE_ISSUE_1443_LEAK=mutated_by_row_0; cd /; test \"$BLAZE_ISSUE_1443_LEAK\" = \"mutated_by_row_0\" && test \"$(pwd)\" = \"/\""
+                } else {
+                    "test -z \"${BLAZE_ISSUE_1443_LEAK:-}\" && test \"$(pwd -P)\" != \"/\""
+                };
+                let sh_how = run_sh_in_child(script, output);
+                let final_how = if prev == 0 && after == 42 && matches!(sh_how, How::Reported(Said::Returned)) {
+                    How::Reported(Said::Returned)
+                } else {
+                    How::NoReport { code: 1, torn: 0 }
+                };
+                next_turn().await;
+                Ok(RunOutcome {
+                    how: final_how,
+                    keep: Err(NotKept::Untraced),
+                    keep_detail: None,
+                    panic_text: String::new_in(heap),
+                    entered: Vec::new_in(heap),
+                    reads: Vec::new_in(heap),
+                })
+            }
+        }
+
+        // Run sequentially (`width = 1`) so row 0 finishes its mutations BEFORE row 1 even starts!
+        let runs = StaticAndEnvIsolationRuns { seen_before: [Cell::new(usize::MAX), Cell::new(usize::MAX)] };
+        let plan = Config {
+            width: 1,
+            deadline: Nanos(10_000_000_000),
+            run_all: false,
+            ignored: Ignored::Skip,
+            benches: false,
+            filter: Filter::All,
+            skip: &[],
+            fail_fast: FailFast::Off,
+        };
+        let (status, report, _) = drive_with_config(&runs, &["m::mutates_static_and_env", "m::sees_clean_static_and_env"], plan);
+        assert!(status.passed(), "both isolated tests must pass: {report}");
+        assert_eq!((status.passed, status.failed), (2, 0), "{report}");
+        assert_eq!(runs.seen_before[0].get(), 0, "row 0 must start with clean static 0");
+        assert_eq!(runs.seen_before[1].get(), 0, "row 1 must NOT observe row 0's static mutation");
+        assert_eq!(SHARED_STATIC.load(Ordering::SeqCst), 0, "parent static must remain untouched");
+    }
+
+    /// Issue #1443 proof 2: a test that aborts with a genuine OS `SIGABRT` fails ONLY that single
+    /// test with its exact signal name (`SIGABRT`) and captured output, while sibling tests still
+    /// run and pass (Rule 20).
+    #[test]
+    fn real_sigabrt_crash_fails_only_crashing_test_with_signal_name_and_siblings_pass() {
+        struct SigabrtAndSiblingsRuns {
+            started: Cell<u32>,
+        }
+
+        impl RunOne for SigabrtAndSiblingsRuns {
+            async fn run(&self, row: u32, _budget: Nanos, output: &mut Output<'_>, _signals: &Signals) -> Result<RunOutcome, OneError> {
+                self.started.set(self.started.get().saturating_add(1));
+                let heap = blaze_own::testing::heap().alloc();
+                let script = if row == 0 {
+                    "printf 'diagnostic before SIGABRT in row 0\\n'; kill -ABRT $$"
+                } else {
+                    "printf 'sibling passed\\n'"
+                };
+                let how = run_sh_in_child(script, output);
+                next_turn().await;
+                Ok(RunOutcome {
+                    how,
+                    keep: Err(NotKept::Untraced),
+                    keep_detail: None,
+                    panic_text: String::new_in(heap),
+                    entered: Vec::new_in(heap),
+                    reads: Vec::new_in(heap),
+                })
+            }
+        }
+
+        let runs = SigabrtAndSiblingsRuns { started: Cell::new(0) };
+        let plan = Config {
+            width: 2,
+            deadline: Nanos(10_000_000_000),
+            run_all: false,
+            ignored: Ignored::Skip,
+            benches: false,
+            filter: Filter::All,
+            skip: &[],
+            fail_fast: FailFast::Off,
+        };
+        let (status, report, skipped) = drive_with_config(
+            &runs,
+            &["m::aborts_with_sigabrt", "m::sibling_one", "m::sibling_two"],
+            plan,
+        );
+        assert_eq!(runs.started.get(), 3, "all 3 tests must run under default keep-going: {report}");
+        assert_eq!((status.passed, status.failed, status.not_run), (2, 1, 0), "{report}");
+        assert_eq!(skipped, 0);
+        assert!(!status.passed());
+        assert!(report.contains("FAILED m::aborts_with_sigabrt after ") && report.contains("ended by signal 6 (SIGABRT)"), "{report}");
+        assert!(report.contains("diagnostic before SIGABRT in row 0"), "captured output missing: {report}");
+        assert!(report.contains("FAILED m::aborts_with_sigabrt: ended by signal 6 (SIGABRT)"), "{report}");
+        assert!(report.contains("1 SIGABRT: m::aborts_with_sigabrt"), "signal cause grouping missing: {report}");
+        assert!(!report.contains("FAILED m::sibling_one") && !report.contains("FAILED m::sibling_two"), "{report}");
+        // Verify live TUI short labels report exact signal names.
+        assert_eq!(failure_short_label(blaze_run::plan::Failure::Signal { number: 6 }), "SIGABRT");
+        assert_eq!(failure_short_label(blaze_run::plan::Failure::Signal { number: 11 }), "SIGSEGV");
+        assert_eq!(failure_short_label(blaze_run::plan::Failure::Signal { number: 9 }), "SIGKILL");
+    }
+
+    /// Issue #1443 proof 3: `BLAZE_TEST_PROCESSES=one` opt-out cleanly serializes execution to one
+    /// process slot (`width = 1`), and `--fail-fast` halts starting remaining queued tests after
+    /// the first real `SIGABRT` failure while `--no-fail-fast` runs all siblings.
+    #[test]
+    fn blaze_test_processes_one_and_fail_fast_work_cleanly_through_one_each() {
+        struct TrackedRuns {
+            fail_row: Option<u32>,
+            started: Cell<u32>,
+            live: Cell<u32>,
+            peak: Cell<u32>,
+        }
+
+        impl RunOne for TrackedRuns {
+            async fn run(&self, row: u32, _budget: Nanos, output: &mut Output<'_>, _signals: &Signals) -> Result<RunOutcome, OneError> {
+                self.started.set(self.started.get().saturating_add(1));
+                let now_live = self.live.get().saturating_add(1);
+                self.live.set(now_live);
+                self.peak.set(self.peak.get().max(now_live));
+                next_turn().await;
+                let heap = blaze_own::testing::heap().alloc();
+                let script = if self.fail_row == Some(row) {
+                    "printf 'aborting under fail-fast\\n'; kill -ABRT $$"
+                } else {
+                    "true"
+                };
+                let how = run_sh_in_child(script, output);
+                self.live.set(self.live.get().saturating_sub(1));
+                Ok(RunOutcome {
+                    how,
+                    keep: Err(NotKept::Untraced),
+                    keep_detail: None,
+                    panic_text: String::new_in(heap),
+                    entered: Vec::new_in(heap),
+                    reads: Vec::new_in(heap),
+                })
+            }
+        }
+
+        let heap = blaze_own::testing::heap().alloc();
+        let names = &["m::t0", "m::t1", "m::t2", "m::t3"];
+
+        // 1. `BLAZE_TEST_PROCESSES=one` opt-out caps concurrency to 1 slot even on an 8-core host.
+        let mut args = crate::test_args::parse(&[], heap).expect("parse empty");
+        let mode = crate::test_args::apply_env(&mut args, Some("one"), None, None).expect("BLAZE_TEST_PROCESSES=one");
+        assert_eq!(mode, ProcessMode::One);
+        let cfg_one = args.config(8).expect("config");
+        assert_eq!(cfg_one.width, 1);
+        let serial_runs = TrackedRuns { fail_row: None, started: Cell::new(0), live: Cell::new(0), peak: Cell::new(0) };
+        let (status, report, skipped) = drive_with_config(&serial_runs, names, cfg_one);
+        assert!(status.passed(), "BLAZE_TEST_PROCESSES=one must pass all tests: {report}");
+        assert_eq!((status.passed, status.failed, skipped), (4, 0, 0));
+        assert_eq!(serial_runs.started.get(), 4);
+        assert_eq!(serial_runs.peak.get(), 1, "BLAZE_TEST_PROCESSES=one must never overlap > 1 process");
+
+        // 2. `--fail-fast` with `BLAZE_TEST_PROCESSES=one` stops after row 0's SIGABRT and never starts rows 1..3.
+        let mut args_ff = crate::test_args::parse(&["--fail-fast"], heap).expect("parse --fail-fast");
+        crate::test_args::apply_env(&mut args_ff, Some("one"), None, None).expect("apply one");
+        let cfg_ff = args_ff.config(8).expect("config ff");
+        let ff_runs = TrackedRuns { fail_row: Some(0), started: Cell::new(0), live: Cell::new(0), peak: Cell::new(0) };
+        let (status_ff, report_ff, skipped_ff) = drive_with_config(&ff_runs, names, cfg_ff);
+        assert!(!status_ff.passed());
+        assert_eq!((status_ff.passed, status_ff.failed), (0, 1), "{report_ff}");
+        assert_eq!(ff_runs.started.get(), 1, "remaining queued tests must not start under --fail-fast: {report_ff}");
+        assert_eq!(skipped_ff, 3, "exact skipped count under --fail-fast");
+        assert!(report_ff.contains("ended by signal 6 (SIGABRT)"), "{report_ff}");
+        assert!(report_ff.contains("note  3 queued tests not started (--fail-fast)"), "{report_ff}");
+
+        // 3. Default (`--no-fail-fast`, ProcessMode::PerTest) runs all 4 tests concurrently across cores.
+        let mut args_par = crate::test_args::parse(&["--no-fail-fast"], heap).expect("parse --no-fail-fast");
+        let mode_par = crate::test_args::apply_env(&mut args_par, None, None, None).expect("default per-test");
+        assert_eq!(mode_par, ProcessMode::PerTest);
+        let cfg_par = args_par.config(4).expect("config par");
+        assert_eq!(cfg_par.width, 4);
+        let par_runs = TrackedRuns { fail_row: Some(0), started: Cell::new(0), live: Cell::new(0), peak: Cell::new(0) };
+        let (status_par, report_par, skipped_par) = drive_with_config(&par_runs, names, cfg_par);
+        assert!(!status_par.passed());
+        assert_eq!((status_par.passed, status_par.failed, skipped_par), (3, 1, 0), "{report_par}");
+        assert_eq!(par_runs.started.get(), 4);
+        assert!(par_runs.peak.get() >= 2, "process-per-test default must schedule concurrently across slots");
     }
 }

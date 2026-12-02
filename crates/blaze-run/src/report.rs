@@ -321,7 +321,10 @@ fn ended_text(out: &mut dyn Write, ended: &Ended<'_>, at: Option<&str>) -> fmt::
             place(out, at)?;
             write!(out, " without the expected text: {message}")
         }
-        Ended::Signal { number } => write!(out, "ended by signal {number}"),
+        Ended::Signal { number } => match crate::result::signal_name(number) {
+            Some(name) => write!(out, "ended by signal {number} ({name})"),
+            None => write!(out, "ended by signal {number}"),
+        },
         Ended::TimedOut { after } => {
             out.write_str("was killed past its deadline, ")?;
             seconds(out, after.0, 1_000_000_000)?;

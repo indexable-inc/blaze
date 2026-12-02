@@ -214,7 +214,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
     let skip: [&str; 0] = [];
     let width = 1 + tape.index(4, "width") as u32;
     let config = LoopConfig {
-        plan: Config { width, deadline: DEADLINE, run_all: false, ignored: Ignored::Skip, benches: false, filter: Filter::All, skip: &skip },
+        plan: Config { width, deadline: DEADLINE, run_all: false, ignored: Ignored::Skip, benches: false, filter: Filter::All, skip: &skip, fail_fast: blaze_run::plan::FailFast::Off },
         style: Style::text(80, false),
         list: false,
         run: CheckoutKey([world.requests; 32]),

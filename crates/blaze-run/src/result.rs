@@ -670,8 +670,46 @@ pub fn flaky(test: TestId, address: Address, pass: &Passed, failure: &Failed<'_>
     }
 }
 
+/// The POSIX signal name for `number`, when known (`SIGABRT`, `SIGSEGV`, `SIGKILL`, ...).
+/// Platform-specific numbers (`SIGBUS`, `SIGSYS`, `SIGUSR1`, `SIGUSR2`) match the host OS.
+pub const fn signal_name(number: i32) -> Option<&'static str> {
+    match number {
+        1 => Some("SIGHUP"),
+        2 => Some("SIGINT"),
+        3 => Some("SIGQUIT"),
+        4 => Some("SIGILL"),
+        5 => Some("SIGTRAP"),
+        6 => Some("SIGABRT"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        14 => Some("SIGALRM"),
+        15 => Some("SIGTERM"),
+        #[cfg(target_os = "macos")]
+        7 => Some("SIGEMT"),
+        #[cfg(target_os = "macos")]
+        10 => Some("SIGBUS"),
+        #[cfg(target_os = "macos")]
+        12 => Some("SIGSYS"),
+        #[cfg(target_os = "macos")]
+        30 => Some("SIGUSR1"),
+        #[cfg(target_os = "macos")]
+        31 => Some("SIGUSR2"),
+        #[cfg(target_os = "linux")]
+        7 => Some("SIGBUS"),
+        #[cfg(target_os = "linux")]
+        10 => Some("SIGUSR1"),
+        #[cfg(target_os = "linux")]
+        12 => Some("SIGUSR2"),
+        #[cfg(target_os = "linux")]
+        31 => Some("SIGSYS"),
+        _ => None,
+    }
+}
+
 /// A failure in words: `panicked`, `did not panic`, `panicked without the expected text`,
-/// `ended by signal 11`, `was refused by the sandbox`, `was killed past its deadline`.
+/// `ended by signal 11 (SIGSEGV)`, `was refused by the sandbox`, `was killed past its deadline`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Why(pub Failure);
 
@@ -681,7 +719,10 @@ impl fmt::Display for Why {
             Failure::Panicked => f.write_str("panicked"),
             Failure::DidNotPanic => f.write_str("did not panic"),
             Failure::PanicTextMissing => f.write_str("panicked without the expected text"),
-            Failure::Signal { number } => write!(f, "ended by signal {number}"),
+            Failure::Signal { number } => match signal_name(number) {
+                Some(name) => write!(f, "ended by signal {number} ({name})"),
+                None => write!(f, "ended by signal {number}"),
+            },
             Failure::Refused => f.write_str("was refused by the sandbox"),
             Failure::TimedOut { .. } => f.write_str("was killed past its deadline"),
             Failure::NoReport { code } => write!(f, "exited with code {code} and no whole report"),

@@ -116,10 +116,23 @@ pub enum Ignored {
     Include,
 }
 
+/// Whether a failing test stops starting remaining queued tests (`--fail-fast` vs
+/// `--no-fail-fast`; Rule 20: keep-going is the default).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FailFast {
+    /// Keep going: run every selected test regardless of failures (default, Rule 20).
+    #[default]
+    Off,
+    /// Fail fast: once any test fails, stop starting new queued tests while letting already
+    /// in-flight tests finish cleanly.
+    On,
+}
+
 /// One request's settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config<'r> {
-    /// How many tests run at once: the machine's performance cores, 1 under `--nocapture`.
+    /// How many tests run at once: the machine's performance cores, 1 under `--nocapture` or
+    /// `BLAZE_TEST_PROCESSES=one`.
     pub width: u32,
     /// Every run's bound, from its start.
     pub deadline: Nanos,
@@ -131,6 +144,8 @@ pub struct Config<'r> {
     pub filter: Filter<'r>,
     /// `--skip`: a path holding any of these is filtered out.
     pub skip: &'r [&'r str],
+    /// `--fail-fast` / `--no-fail-fast`: whether a failure stops starting remaining queued tests.
+    pub fail_fast: FailFast,
 }
 
 /// Why a test ran although kept results were asked for.
@@ -280,6 +295,8 @@ pub(crate) enum Plant {
     KeepFailures,
     /// `tick` never kills a run past its deadline.
     NoDeadline,
+    /// `--fail-fast` fails to stop starting remaining queued tests after a failure.
+    NoFailFast,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -317,6 +334,8 @@ pub struct Plan<'a, 'r> {
     queue: AVec<'a, (u64, usize)>,
     running: u32,
     filtered: u32,
+    fail_fast_triggered: bool,
+    fail_fast_skipped: u32,
     decided: bool,
     alloc: Alloc<'a>,
     pub(crate) plant: Plant,
@@ -334,6 +353,8 @@ impl<'a, 'r> Plan<'a, 'r> {
             queue: Vec::new_in(alloc),
             running: 0,
             filtered: 0,
+            fail_fast_triggered: false,
+            fail_fast_skipped: 0,
             decided: false,
             alloc,
             plant: Plant::None,
@@ -466,8 +487,28 @@ impl<'a, 'r> Plan<'a, 'r> {
         self.queue.insert_shift(slot, entry);
     }
 
+    /// Drops every unstarted queued row when `--fail-fast` triggers after a failure.
+    fn trigger_fail_fast(&mut self) {
+        if self.config.fail_fast != FailFast::On || self.plant == Plant::NoFailFast || self.fail_fast_triggered {
+            return;
+        }
+        self.fail_fast_triggered = true;
+        while let Some((_, rev_at)) = self.queue.pop() {
+            let at = usize::MAX - rev_at;
+            if let Some(row) = self.rows.get_mut(at)
+                && row.state == State::Queued
+            {
+                row.state = State::Done;
+                self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
+            }
+        }
+    }
+
     /// Starts queued runs while fewer than `width` run.
     fn pump(&mut self, now: Nanos, out: &mut AVec<'_, Effect>) {
+        if self.fail_fast_triggered {
+            return;
+        }
         while self.running < self.config.width {
             let Some((_, rev_at)) = self.queue.pop() else { break };
             let at = usize::MAX - rev_at;
@@ -491,6 +532,9 @@ impl<'a, 'r> Plan<'a, 'r> {
         if found {
             self.rows[at].state = State::Done;
             out.push(Effect::Report { test, outcome: Outcome::Cached(Basis::Answers) });
+        } else if self.fail_fast_triggered {
+            self.rows[at].state = State::Done;
+            self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(1);
         } else {
             self.enqueue(at, missed);
             self.pump(now, out);
@@ -518,7 +562,10 @@ impl<'a, 'r> Plan<'a, 'r> {
                 }
                 Outcome::Passed { ran: row.missed, kept: ran.keep }
             }
-            Err(why) => Outcome::Failed { ran: row.missed, why },
+            Err(why) => {
+                self.trigger_fail_fast();
+                Outcome::Failed { ran: row.missed, why }
+            }
         };
         out.push(Effect::Report { test, outcome });
         self.pump(now, out);
@@ -574,6 +621,16 @@ impl<'a, 'r> Plan<'a, 'r> {
     /// How many asked tests the filter, `--skip` or `--ignored` left out (libtest's "filtered out").
     pub const fn filtered_out(&self) -> u32 {
         self.filtered
+    }
+
+    /// Whether `--fail-fast` triggered after a failing test and halted starting remaining queued rows.
+    pub const fn fail_fast_triggered(&self) -> bool {
+        self.fail_fast_triggered
+    }
+
+    /// How many queued tests were not started because `--fail-fast` triggered.
+    pub const fn fail_fast_skipped(&self) -> u32 {
+        self.fail_fast_skipped
     }
 }
 

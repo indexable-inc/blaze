@@ -424,7 +424,7 @@ pub(crate) fn command(
                             if doc_only {
                                 Ok(if standing.errors == 0 { Status::OK } else { Status::FAILED })
                             } else {
-                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose)
+                                run_tests(cx, standing, &pkgs, select.bin, &launch, clock, rng, phases, watch, flags.verbose, flags.test_fail_fast)
                             }
                         }
                         Err(e) => Err(e),
@@ -2274,7 +2274,6 @@ fn save_test_inventory_cache<D: blaze_core::Driver>(
 /// the body ids, then each suite under the lazy parent (test_drive.rs `run_suites`). A test
 /// that calls a body whose check does not run (D151) is NOT RUN naming that body; the others run.
 #[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
-#[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
 pub(crate) fn run_tests(
     cx: &Cx,
     standing: Standing<'_, '_>,
@@ -2286,8 +2285,9 @@ pub(crate) fn run_tests(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
+    cli_fail_fast: Option<blaze_run::plan::FailFast>,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose, cli_fail_fast)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -2305,6 +2305,7 @@ pub(crate) fn run_tests_status(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     verbose: bool,
+    cli_fail_fast: Option<blaze_run::plan::FailFast>,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let erased = blaze_own::Erased::new(frame);
@@ -2356,8 +2357,17 @@ pub(crate) fn run_tests_status(
     } else {
         &[]
     };
-    let args = match crate::test_args::parse(harness_args, alloc) {
+    let mut args = match crate::test_args::parse(harness_args, alloc) {
         Ok(args) => args,
+        Err(error) => {
+            err.line(cx, format_args!("blaze test: {error}")).map_err(CliError::Out)?;
+            return Err(CliError::TestArgs);
+        }
+    };
+    let processes_env = crate::env_var(launch.env, "BLAZE_TEST_PROCESSES")?;
+    let timeout_env = crate::env_var(launch.env, "BLAZE_TEST_TIMEOUT")?;
+    let _process_mode = match crate::test_args::apply_env(&mut args, processes_env, timeout_env, cli_fail_fast) {
+        Ok(mode) => mode,
         Err(error) => {
             err.line(cx, format_args!("blaze test: {error}")).map_err(CliError::Out)?;
             return Err(CliError::TestArgs);
