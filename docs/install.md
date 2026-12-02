@@ -80,6 +80,43 @@ directory open. Undo it with `sudo umount ~/.cache/blaze`. A cache that fills th
 with "No space left on device": grow it with `truncate -s 48G ~/blaze-fs/cache.img`, `sudo losetup
 -c <loop device>` and `sudo xfs_growfs ~/.cache/blaze`.
 
+## Linux x86-64 today
+
+Releases are built for arm64 macOS and arm64 Linux only (#2919), and a blaze built from source
+does not yet make a native image for x86-64, so `blaze build` and `blaze run` stop with "no
+native image is made for the target x86_64-unknown-linux-gnu". What works on an x86-64 box:
+
+1. **A working local build: the canary.** Install it, put `~/.cache/blaze` on a file system with
+   reflinks ([above](#an-xfs-loopback-for-the-cache); ext4 and tmpfs fail), and raise the inotify
+   limit for a large checkout:
+
+   ```sh
+   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.20261105.4
+   sudo sysctl fs.inotify.max_user_watches=1048576
+   ~/.blaze/bin/blaze-0.20261105.4 run                    # in any crate
+   ```
+
+   It needs a lot of memory on a big workspace (about 17 GB for a 100-crate one). It cannot
+   build blaze itself.
+2. **blaze from source, for `check` only.** The pinned nightly builds it, and the toolchain
+   shelf for x86-64 comes from `toolchain_cut`:
+
+   ```sh
+   git clone https://github.com/indexable-inc/blaze ~/blaze && cd ~/blaze
+   export CARGO_BUILD_JOBS=3
+   cargo build --release -p scripts --bin toolchain_cut
+   target/release/toolchain_cut '{"tree":".","targets":["aarch64-apple-darwin",
+     "aarch64-unknown-linux-gnu","wasm64-blaze-wasip1","x86_64-unknown-linux-gnu"],
+     "registry":"'$(echo ~/.cargo/registry/cache/index.crates.io-*)'","sources":"",
+     "shelf":"'$HOME'/.blaze/toolchain","write_pin":true,"check":false,"macro_side":true,"fetch":true}'
+   git diff --stat crates/blaze-toolchain/PINNED           # unchanged if the shelf matches the tree
+   cargo build --release -p blaze-cli                      # PINNED is compiled in
+   target/release/blaze check                              # in any crate: works
+   ```
+
+   Only the binary and the shelf (`~/.blaze/toolchain`, 16 MB) are needed to run it, not the
+   nightly. The cut takes a few minutes and downloads std's dependencies.
+
 ## The installer
 
 The installer downloads the build for your machine from blaze's releases
