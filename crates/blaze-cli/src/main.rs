@@ -33,6 +33,7 @@ mod item_name;
 mod checkout;
 mod clean;
 mod data_include;
+mod deploy;
 mod fetch;
 mod fix;
 mod front_load;
@@ -349,6 +350,8 @@ pub enum CliError {
     RunLine(run_line::RunLineError),
     /// `blaze peer` failed (peer.rs).
     Peer(peer::PeerError),
+    /// `blaze deploy` failed (deploy.rs). Boxed in the process heap (`CliError`'s size cap).
+    Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -466,6 +469,7 @@ impl fmt::Display for CliError {
             CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
+            CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -1471,6 +1475,7 @@ fn command(
         "query" => query_command::command(cx, args, fs, out, heap),
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
         "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
         _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
             name: sub,
@@ -1876,6 +1881,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Draw(_)
         | CliError::Lints(_)
         | CliError::Peer(_)
+        | CliError::Deploy(_)
         | CliError::Inspect(_)
         | CliError::ShellAssets(_)
         | CliError::ClangShelf(_)
