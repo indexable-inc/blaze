@@ -363,4 +363,18 @@ columns into one `blaze_own::Soa` (one allocation, one length proof via `Branded
 append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
 (`narrow-collection-views`).
 
+## refactor-friction-by-construction (rule 96)
+
+After every research pass or code change, pause and ask two questions: (1) What took extra reading
+or cross-file archaeology to understand (oversized god-files, sprawling multi-argument functions,
+duplicated setup, unclear ownership or lifecycle boundaries)? (2) Which invariants were fragile or
+enforced only by convention/call order (a value that looks usable before a setup step ran, a
+snapshot that goes stale across a mutation, a second call that silently overwrites an earlier
+write)? Do not leave a mental note or a doc comment hoping the next reader catches it: fix the
+friction by construction — split oversized files into cohesive phase submodules, collapse repeated
+parameter bags into one context/session struct, and replace implicit call-order invariants with
+proof/typestate types (`type-then-lint-then-rule`, `verify-once`, `rename-surprising-methods`) — so
+every future reader understands the module in a fraction of the time and cannot express the wrong
+order.
+
 <!-- End of the generated rules. Hand-written notes follow. -->
