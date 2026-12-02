@@ -397,3 +397,81 @@ where
     assert_eq!(moved.len(), 1, "recovering unread owner region facts must move its detail-11 clauses_read row: {u11:?} then {r11:?}");
     assert_ne!(unread.digest, readable.digest, "body read digest must move when unread owner clauses become readable");
 }
+
+#[test]
+fn conditional_copy_impl_default_and_adt_outlives_move_read_digests() {
+    let run = |text: String| -> Seen {
+        let heap = blaze_own::testing::heap();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
+        let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
+        let files = [("/copy-reads/src/main.rs".to_string(), text.clone())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
+        let user = UserCrate { name: "copy_reads", dir: "/copy-reads/", root: "/copy-reads/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+        let sources = [SourceFile { path: "src/main.rs", text: text.as_str() }];
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command's frame");
+        let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
+        let bodies = world.bodies(heap.alloc());
+        let target = bodies
+            .iter()
+            .find(|(b, _)| match b {
+                BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name) == Some("target"),
+                BodyRef::Member { name, .. } => *name == "target",
+            })
+            .map(|(b, _)| *b)
+            .expect("`target` listed");
+        let (types, _borrows) = world.check_borrows(target, heap.alloc());
+        seen("target", &types)
+    };
+
+    // 1. Toggling `type` <-> `default type` on an impl inspected by conditional `Copy` must move
+    //    the body's `inst_drop_impl_read` digest (Rule 21).
+    let impl_src = |kw: &str| {
+        format!(
+            "use core::marker::PhantomData;
+fn main() {{}}
+trait Has<'a> {{ type Out; }}
+struct Concrete;
+impl<'a> Has<'a> for Concrete {{ {kw} type Out = u8; }}
+struct Tok<'a, T>(PhantomData<&'a ()>, PhantomData<T>);
+impl<'a, T: Has<'a, Out = u8>> Copy for Tok<'a, T> {{}}
+impl<'a, T: Has<'a, Out = u8>> Clone for Tok<'a, T> {{ fn clone(&self) -> Self {{ *self }} }}
+fn target<'a>(p: Tok<'a, Concrete>) {{ let a = p; let b = p; let _ = (a, b); }}
+"
+        )
+    };
+    let no_default = run(impl_src(""));
+    let comment_default = run(impl_src("/* default */"));
+    let with_default = run(impl_src("default"));
+    assert_eq!(
+        no_default.digest, comment_default.digest,
+        "a `/* default */` comment inside an impl must NOT mark it as a specialization default impl"
+    );
+    assert_ne!(
+        no_default.digest, with_default.digest,
+        "toggling `default` on a conditional-Copy impl must move the body read digest"
+    );
+
+    // 2. Adding/removing `where T: 'a` on an ADT inspected by conditional `Copy` must move
+    //    the body's `inst_drop_adt_read` digest (Rule 21).
+    let adt_src = |bound: &str| {
+        format!(
+            "use core::marker::PhantomData;
+fn main() {{}}
+struct Tok<'a, T{bound}>(PhantomData<&'a ()>, PhantomData<T>);
+impl<'a, T: 'a> Copy for Tok<'a, T> {{}}
+impl<'a, T: 'a> Clone for Tok<'a, T> {{ fn clone(&self) -> Self {{ *self }} }}
+fn target<'a>(p: Tok<'a, &'a u8>) {{ let a = p; let b = p; let _ = (a, b); }}
+"
+        )
+    };
+    let without_bound = run(adt_src(""));
+    let with_bound = run(adt_src(": 'a"));
+    assert_ne!(
+        without_bound.digest, with_bound.digest,
+        "adding `T: 'a` on an ADT used in conditional Copy must move the body read digest"
+    );
+}

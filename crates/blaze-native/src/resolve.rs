@@ -92,6 +92,10 @@ pub enum Resolution {
     /// pulled member defines it and no Rust word is it; the layout gives its address from the
     /// name (layout.rs `Target::Linker`).
     Linker,
+    /// A Linux glibc `libc_nonshared.a` stub synthesized into this image's `.text` so it passes
+    /// this image's own `__dso_handle` and tail-calls its backing symbol (`stub.backing()`,
+    /// resolved through `Plan::names` with normal object -> Rust word -> dynamic import order).
+    Nonshared { stub: crate::synthetic::NonsharedStub },
 }
 
 /// The resolved link: what the layout (W3) and the record's builder (W7) take.
@@ -188,6 +192,7 @@ pub fn plan<'a>(
     let eager = resolver.read_inputs(alloc)?;
     for &root in wanted.roots {
         let state = name_state(&mut resolver.names, root)?;
+        state.root_ref = true;
         if !state.queued {
             state.queued = true;
             resolver.queue.try_push(root).map_err(|_| ResolveError::Alloc)?;
@@ -197,6 +202,7 @@ pub fn plan<'a>(
         resolver.pull(slot)?;
     }
     resolver.drain_queue()?;
+    resolver.pull_nonshared_backings(alloc)?;
     resolver.finish(libraries, alloc)
 }
 
@@ -220,6 +226,8 @@ struct Definition<'a> {
 #[derive(Clone, Copy)]
 struct NameState<'a> {
     def: Option<Definition<'a>>,
+    /// Listed in `Wanted::roots` (an explicit runtime foreign root from the program's crates).
+    root_ref: bool,
     /// A pulled object references it (roots alone do not make an import).
     member_ref: bool,
     /// Some pulled object's reference to it is strong.
@@ -228,7 +236,7 @@ struct NameState<'a> {
     queued: bool,
 }
 
-const UNKNOWN: NameState<'static> = NameState { def: None, member_ref: false, strong_ref: false, queued: false };
+const UNKNOWN: NameState<'static> = NameState { def: None, root_ref: false, member_ref: false, strong_ref: false, queued: false };
 
 /// One readable object: an archive member or a plain object, not yet pulled while `object` is
 /// `Some`.
@@ -437,9 +445,69 @@ impl<'i, 'a> Resolver<'i, 'a> {
         Ok(())
     }
 
+    /// For every Linux glibc `libc_nonshared.a` stub that will be synthesized (strongly
+    /// referenced by a pulled object or requested as a runtime root, and not defined by any
+    /// pulled object or Rust export), records a strong undefined reference to `stub.backing()`
+    /// and drains the archive pull queue so backing symbols resolve through the exact same
+    /// pulled-object -> Rust-export -> dynamic-import precedence as a real archive member.
+    fn pull_nonshared_backings(&mut self, alloc: Alloc<'a>) -> Result<(), ResolveError<'a>> {
+        use crate::synthetic::NonsharedStub;
+
+        if self.platform != Platform::LinuxArm64 {
+            return Ok(());
+        }
+        let mut backings: AVec<'a, &'a [u8]> = AVec::new_in(alloc);
+        loop {
+            backings.clear();
+            for (&name, state) in self.names.iter() {
+                if state.def.is_none()
+                    && !self.rust.contains_key(&name)
+                    && (state.strong_ref || state.root_ref)
+                    && let Some(stub) = NonsharedStub::of(self.platform, name)
+                {
+                    let backing = stub.backing();
+                    let already = self.names.get(&backing).is_some_and(|b| b.member_ref && b.strong_ref);
+                    if !already {
+                        backings.try_push(backing).map_err(|_| ResolveError::Alloc)?;
+                    }
+                }
+            }
+            if backings.is_empty() {
+                return Ok(());
+            }
+            backings.sort_unstable();
+            backings.dedup();
+            for &backing in backings.iter() {
+                let state = name_state(&mut self.names, backing)?;
+                state.member_ref = true;
+                state.strong_ref = true;
+                if !state.queued {
+                    state.queued = true;
+                    self.queue.try_push(backing).map_err(|_| ResolveError::Alloc)?;
+                }
+            }
+            self.drain_queue()?;
+        }
+    }
+
     /// The plan: names sorted, words and imports sorted, each name's index into them assigned by
     /// walking the sorted lists together (both are subsequences of the sorted names).
     fn finish(self, libraries: AVec<'a, Linked<'a>>, alloc: Alloc<'a>) -> Result<Plan<'a>, ResolveError<'a>> {
+        use crate::synthetic::NonsharedStub;
+
+        let mut active_stubs = AVec::new_in(alloc);
+        for (&name, state) in self.names.iter() {
+            if state.def.is_none()
+                && !self.rust.contains_key(&name)
+                && (state.strong_ref || state.root_ref)
+                && let Some(stub) = NonsharedStub::of(self.platform, name)
+            {
+                active_stubs.try_push(stub).map_err(|_| ResolveError::Alloc)?;
+            }
+        }
+        active_stubs.sort_unstable();
+        active_stubs.dedup();
+
         let mut names = AVec::new_in(alloc);
         let mut words = AVec::new_in(alloc);
         let mut imports = AVec::new_in(alloc);
@@ -449,12 +517,27 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     Resolution::Common { object, symbol, size, align_log2 }
                 }
                 Some(Definition { object, symbol, .. }) => Resolution::Defined { object, symbol },
-                // A root nothing defines and no member references: bound through the image handle.
-                None if !state.member_ref => continue,
                 None if self.rust.contains_key(&name) => {
+                    let overridden_alias = NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok());
+                    if !state.member_ref && !overridden_alias {
+                        continue;
+                    }
                     words.try_push(name).map_err(|_| ResolveError::Alloc)?;
                     Resolution::Rust { word: 0 }
                 }
+                // Linux glibc `libc_nonshared.a` stubs behave like static archive members:
+                // synthesize a DSO-bound stub only when strongly referenced by a pulled member
+                // or explicitly requested as a runtime root (preserving weak undefined probes
+                // like `if (pthread_atfork != NULL)` as unresolved weak imports). Once a member
+                // stub is active, every non-overridden alias resolves to it too.
+                None if NonsharedStub::of(self.platform, name).is_some_and(|s| active_stubs.binary_search(&s).is_ok()) => {
+                    let Some(stub) = NonsharedStub::of(self.platform, name) else {
+                        continue;
+                    };
+                    Resolution::Nonshared { stub }
+                }
+                // A root nothing defines and no member references: bound through the image handle.
+                None if !state.member_ref => continue,
                 // No member defines it: the linker does, when it is one of its names (lld adds a
                 // synthetic symbol only where the name is still undefined).
                 None if crate::synthetic::of(self.platform, name).is_some() => Resolution::Linker,
@@ -464,6 +547,22 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 }
             };
             names.try_push((name, resolution)).map_err(|_| ResolveError::Alloc)?;
+        }
+        // Mirror pulling the full `libc_nonshared.a` archive member: record every non-overridden
+        // alias of each active stub (or preserve an unreferenced Rust override so `layout::lay`
+        // does not export the stub under that alias).
+        for &stub in active_stubs.iter() {
+            for &alias in stub.export_names() {
+                if self.names.contains_key(&alias) {
+                    continue;
+                }
+                if self.rust.contains_key(&alias) {
+                    words.try_push(alias).map_err(|_| ResolveError::Alloc)?;
+                    names.try_push((alias, Resolution::Rust { word: 0 })).map_err(|_| ResolveError::Alloc)?;
+                } else {
+                    names.try_push((alias, Resolution::Nonshared { stub })).map_err(|_| ResolveError::Alloc)?;
+                }
+            }
         }
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();
@@ -479,7 +578,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     *index = next_import;
                     next_import += 1;
                 }
-                Resolution::Defined { .. } | Resolution::Common { .. } | Resolution::Linker => {}
+                Resolution::Defined { .. } | Resolution::Common { .. } | Resolution::Linker | Resolution::Nonshared { .. } => {}
             }
         }
         Ok(Plan { objects: self.objects, names, words, imports, dropped: self.dropped, libraries })

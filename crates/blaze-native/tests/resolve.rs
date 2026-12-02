@@ -12,6 +12,9 @@
 //! - <mach-o/nlist.h>: "The N_WEAK_REF bit of the n_desc field indicates to the dynamic linker that
 //!   the undefined symbol is allowed to be missing and is to have the address of zero when missing."
 
+#[allow(dead_code)]
+#[path = "support/obj.rs"]
+mod obj;
 #[path = "support/w2_obj.rs"]
 mod w2_obj;
 
@@ -204,4 +207,218 @@ fn install_names() {
     let refused = plan(LINUX, &[], Wanted { roots: &[], rust: &[], libraries: &libraries }, FixedState, blaze_own::testing::heap().alloc()).err();
     assert_eq!(refused, Some(ResolveError::Library { name: "Foundation", resolved_for: MAC }));
     println!("install names ok");
+}
+
+#[test]
+fn linux_nonshared_stubs_synthesized_only_when_needed_and_overridable() {
+    use blaze_native::image::Region;
+    use blaze_native::layout::{Layout, lay};
+    use blaze_native::synthetic::NonsharedStub;
+    use obj::{ElfSection, ElfSymbol, elf, elf_symtab};
+
+    const LINUX: Platform = Platform::LinuxArm64;
+    let alloc = blaze_own::testing::heap().alloc();
+    let Ok(Source::Linked(libc_so)) = source(LINUX, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+        panic!("c resolves on Linux");
+    };
+    let Ok(Source::Linked(libm_so)) = source(LINUX, Library { kind: LibraryKind::Dylib, name: "m" }) else {
+        panic!("m resolves on Linux");
+    };
+
+    // Helper: minimal ELF64 AArch64 ET_REL defining `entry_fn` and referencing `ref_name` with `bind`.
+    let make_elf_obj = |entry_fn: &[u8], ref_name: &[u8], bind: u8| {
+        let code = [0xc0u8, 0x03, 0x5f, 0xd6]; // ret
+        let (symtab, strtab) = elf_symtab(&[
+            ElfSymbol { name: entry_fn, info: (1 << 4) | 2, other: 0, shndx: 1, value: 0, size: 4 },
+            ElfSymbol { name: ref_name, info: (bind << 4) | 0, other: 0, shndx: 0, value: 0, size: 0 },
+        ]);
+        elf(&[
+            ElfSection { name: b".text", kind: 1, flags: 0x6, align: 4, bytes: &code, link: 0, info: 0, entsize: 0 },
+            ElfSection { name: b".symtab", kind: 2, flags: 0, align: 8, bytes: &symtab, link: 3, info: 1, entsize: 24 },
+            ElfSection { name: b".strtab", kind: 3, flags: 0, align: 1, bytes: &strtab, link: 0, info: 0, entsize: 0 },
+        ])
+    };
+
+    // 1. Pure-Rust image (no objects, only libc.so.6, no nonshared roots) AND native image with
+    //    extra DT_NEEDED (`libm.so.6`) but no nonshared references: neither synthesizes stubs.
+    for libs in [&[libc_so][..], &[libc_so, libm_so][..]] {
+        let p = plan(LINUX, &[], Wanted { roots: &[b"puts"], rust: &[], libraries: libs }, FixedState, alloc)
+            .expect("plan without nonshared refs");
+        assert!(p.names.is_empty());
+        assert!(p.imports.is_empty());
+        let img = lay(&p, &[], Layout::LINUX_ARM64, alloc).expect("lay without nonshared refs");
+        assert_eq!(img.region(Region::Text).expect("Text").len, 0);
+    }
+
+    // 2. Weak undefined reference (STB_WEAK = 2) in a pulled ELF object MUST NOT synthesize a
+    //    stub — it stays a weak Import so optional probes like `if (pthread_atfork != NULL)` stay NULL.
+    let weak_obj = make_elf_obj(b"probe_atfork", b"pthread_atfork", 2);
+    let weak_inputs = [Input { from: origin("probe@1.0.0"), bytes: &weak_obj, kind: InputKind::Object }];
+    let weak_libs = [libc_so];
+    let weak_plan = plan(LINUX, &weak_inputs, Wanted { roots: &[b"probe_atfork"], rust: &[], libraries: &weak_libs }, FixedState, alloc)
+        .expect("weak probe plan");
+    assert!(
+        matches!(resolution_of(&weak_plan, b"pthread_atfork"), Some(Resolution::Import { weak: true, .. })),
+        "weak undefined nonshared reference must stay a weak import, not synthesize a stub: {:?}",
+        resolution_of(&weak_plan, b"pthread_atfork")
+    );
+
+    // 3. Strong undefined reference (STB_GLOBAL = 1) in a pulled ELF object synthesizes the stub.
+    let strong_obj = make_elf_obj(b"call_atfork", b"pthread_atfork", 1);
+    let strong_inputs = [Input { from: origin("caller@1.0.0"), bytes: &strong_obj, kind: InputKind::Object }];
+    let strong_plan = plan(LINUX, &strong_inputs, Wanted { roots: &[b"call_atfork"], rust: &[], libraries: &weak_libs }, FixedState, alloc)
+        .expect("strong caller plan");
+    assert!(
+        matches!(
+            resolution_of(&strong_plan, b"pthread_atfork"),
+            Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork, .. })
+        ),
+        "strong undefined nonshared reference must synthesize PthreadAtfork stub"
+    );
+
+    // 4. Explicit runtime roots (e.g. Rust `extern "C"` declarations) synthesize all requested
+    //    stubs with strong backing imports in `libc.so.6`.
+    let native_libs = [libc_so, libm_so];
+    let all_roots: [&[u8]; 5] = [b"pthread_atfork", b"__pthread_atfork", b"atexit", b"at_quick_exit", b"__stack_chk_fail_local"];
+    let native_plan = plan(LINUX, &[], Wanted { roots: &all_roots, rust: &[], libraries: &native_libs }, FixedState, alloc)
+        .expect("native linux plan");
+    for (name, want) in [
+        (&b"pthread_atfork"[..], NonsharedStub::PthreadAtfork),
+        (&b"__pthread_atfork"[..], NonsharedStub::PthreadAtfork),
+        (&b"atexit"[..], NonsharedStub::Atexit),
+        (&b"at_quick_exit"[..], NonsharedStub::AtQuickExit),
+        (&b"__stack_chk_fail_local"[..], NonsharedStub::StackChkFailLocal),
+    ] {
+        assert!(
+            matches!(resolution_of(&native_plan, name), Some(Resolution::Nonshared { stub, .. }) if stub == want),
+            "expected {want:?} for {:?}",
+            core::str::from_utf8(name)
+        );
+    }
+    let img = lay(&native_plan, &[], Layout::LINUX_ARM64, alloc).expect("native linux lay");
+    assert_eq!(img.region(Region::Text).expect("Text").len, 20 + 24 + 20 + 12);
+    for backing in [b"__register_atfork".as_slice(), b"__cxa_atexit", b"__cxa_at_quick_exit", b"__stack_chk_fail"] {
+        assert!(
+            img.imports.iter().any(|imp| imp.name == backing && !imp.weak),
+            "missing strong backing import {:?}",
+            core::str::from_utf8(backing)
+        );
+    }
+    for name in [
+        b"pthread_atfork".as_slice(),
+        b"__pthread_atfork",
+        b"atexit",
+        b"at_quick_exit",
+        b"__stack_chk_fail_local",
+    ] {
+        assert!(
+            img.exports.iter().any(|&(n, _)| n == name),
+            "missing exported stub {:?}",
+            core::str::from_utf8(name)
+        );
+    }
+    // `pthread_atfork` and `__pthread_atfork` share the exact same stub address.
+    let atfork_at = img.exports.iter().find(|&&(n, _)| n == b"pthread_atfork").expect("pthread_atfork").1;
+    let alias_at = img.exports.iter().find(|&&(n, _)| n == b"__pthread_atfork").expect("__pthread_atfork").1;
+    assert_eq!(atfork_at, alias_at);
+
+    // 5. Interposition: if a Rust export claims `pthread_atfork` and no alias triggers the stub,
+    //    no synthetic stub is emitted; if only one alias (`__pthread_atfork`) is claimed by Rust
+    //    while `pthread_atfork` is requested, the stub is emitted only for `pthread_atfork`.
+    let rust_interpose = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"pthread_atfork", b"atexit"], rust: &[b"pthread_atfork"], libraries: &native_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("interposed plan");
+    assert_eq!(resolution_of(&rust_interpose, b"pthread_atfork"), None);
+    assert_eq!(resolution_of(&rust_interpose, b"__pthread_atfork"), None);
+    assert!(matches!(
+        resolution_of(&rust_interpose, b"atexit"),
+        Some(Resolution::Nonshared { stub: NonsharedStub::Atexit })
+    ));
+
+    let partial_rust_override = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"pthread_atfork"], rust: &[b"__pthread_atfork"], libraries: &native_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("partial rust alias override plan");
+    assert_eq!(resolution_of(&partial_rust_override, b"pthread_atfork"), Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    assert_eq!(resolution_of(&partial_rust_override, b"__pthread_atfork"), Some(Resolution::Rust { word: 0 }));
+    let partial_img = lay(&partial_rust_override, &[], Layout::LINUX_ARM64, alloc).expect("partial alias lay");
+    assert!(partial_img.exports.iter().any(|&(n, _)| n == b"pthread_atfork"));
+    assert!(
+        !partial_img.exports.iter().any(|&(n, _)| n == b"__pthread_atfork"),
+        "Rust-overridden alias `__pthread_atfork` must not be exported as a stub"
+    );
+
+    // 5b. Alias completeness: requesting only `pthread_atfork` exports both `pthread_atfork` and
+    //     `__pthread_atfork` at the same stub address, mirroring `libc_nonshared.a(pthread_atfork.oS)`.
+    let single_alias = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"pthread_atfork"], rust: &[], libraries: &weak_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("single alias plan");
+    assert_eq!(resolution_of(&single_alias, b"pthread_atfork"), Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    assert_eq!(resolution_of(&single_alias, b"__pthread_atfork"), Some(Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+    let single_img = lay(&single_alias, &[], Layout::LINUX_ARM64, alloc).expect("single alias lay");
+    let single_atfork = single_img.exports.iter().find(|&&(n, _)| n == b"pthread_atfork").expect("pthread_atfork").1;
+    let single_dunder = single_img.exports.iter().find(|&&(n, _)| n == b"__pthread_atfork").expect("__pthread_atfork").1;
+    assert_eq!(single_atfork, single_dunder);
+
+    // 6. Backing precedence: if a Rust `#[no_mangle]` export provides `__cxa_atexit`, the
+    //    synthesized `atexit` stub routes through `Plan::words` instead of forcing a dynamic import.
+    let rust_backing = plan(
+        LINUX,
+        &[],
+        Wanted { roots: &[b"atexit"], rust: &[b"__cxa_atexit"], libraries: &weak_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("rust-backed atexit plan");
+    assert_eq!(rust_backing.words.as_slice(), &[b"__cxa_atexit".as_slice()]);
+    assert!(
+        rust_backing.imports.is_empty(),
+        "backing Rust export must not force a dynamic import: {:?}",
+        rust_backing.imports.as_slice()
+    );
+    assert_eq!(resolution_of(&rust_backing, b"__cxa_atexit"), Some(Resolution::Rust { word: 0 }));
+    assert_eq!(resolution_of(&rust_backing, b"atexit"), Some(Resolution::Nonshared { stub: NonsharedStub::Atexit }));
+    let rust_backed_img = lay(&rust_backing, &[], Layout::LINUX_ARM64, alloc).expect("rust-backed atexit lay");
+    assert_eq!(rust_backed_img.words.as_slice(), &[b"__cxa_atexit".as_slice()]);
+    assert!(rust_backed_img.imports.is_empty());
+    assert!(rust_backed_img.exports.iter().any(|&(n, _)| n == b"atexit"));
+
+    // 7. Backing precedence: if a pulled C object defines `__cxa_atexit`, `atexit` routes to
+    //    the C definition with no dynamic import.
+    let c_backing_obj = make_elf_obj(b"__cxa_atexit", b"puts", 1);
+    let ar_bytes = archive(&[("custom_atexit.o", &c_backing_obj)]);
+    let c_backing_inputs = [Input { from: origin("custom@1.0.0"), bytes: &ar_bytes, kind: InputKind::Archive { whole: false } }];
+    let c_backing = plan(
+        LINUX,
+        &c_backing_inputs,
+        Wanted { roots: &[b"atexit"], rust: &[], libraries: &weak_libs },
+        FixedState,
+        alloc,
+    )
+    .expect("c-backed atexit plan");
+    assert!(
+        matches!(resolution_of(&c_backing, b"__cxa_atexit"), Some(Resolution::Defined { .. })),
+        "archive member defining `__cxa_atexit` must be pulled for `atexit` stub: {:?}",
+        resolution_of(&c_backing, b"__cxa_atexit")
+    );
+    assert!(
+        !c_backing.imports.iter().any(|&n| n == b"__cxa_atexit"),
+        "pulled C `__cxa_atexit` must not be imported dynamically"
+    );
+    let c_backed_img = lay(&c_backing, &c_backing_inputs, Layout::LINUX_ARM64, alloc).expect("c-backed atexit lay");
+    assert!(c_backed_img.exports.iter().any(|&(n, _)| n == b"atexit"));
 }

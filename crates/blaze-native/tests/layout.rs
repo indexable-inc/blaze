@@ -207,7 +207,7 @@ fn dso_handle_is_the_header() {
     assert_eq!(page + low, header, "adrp; add make the header's address");
     let pointer = data + 48;
     assert_eq!(dword(&image, pointer), header);
-    assert!(image.fixups.contains(&Fixup { at: pointer, to: FixTo::rebase(header) }));
+    assert!(image.fixups.contains(&Fixup { at: pointer, to: FixTo::DsoHandle }));
     assert_eq!(image.fixups.len(), 1, "the pc-relative pair needs no fixup");
     println!("dso_handle_is_the_header: adrp page {page:#x} add {low:#x}, pointer {:#x} rebased", dword(&image, pointer));
 }
@@ -450,4 +450,61 @@ fn term_functions_refused() {
     };
     assert_eq!(err, LayoutError::TermFunctions { from: ORIGIN });
     println!("term_functions_refused: {err:?}");
+}
+
+/// Synthesizing `NonsharedStub::PthreadAtfork` from a `Plan` that names only `pthread_atfork`
+/// exports every non-overridden alias in `NonsharedStub::export_names()` (`pthread_atfork` and
+/// `__pthread_atfork`) at the same stub address, while respecting an explicit definition of one
+/// alias (no duplicate export, override address kept).
+#[test]
+fn nonshared_atfork_exports_all_non_overridden_aliases() {
+    use blaze_native::synthetic::NonsharedStub;
+
+    // 1. Only `pthread_atfork` is present in `Plan::names` -> both aliases exported at the stub.
+    let only_one = Plan {
+        objects: Vec::new_in(a()),
+        names: {
+            let mut n = Vec::new_in(a());
+            n.push((b"__register_atfork".as_slice(), Resolution::Import { index: 0, weak: false }));
+            n.push((b"pthread_atfork".as_slice(), Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
+            n
+        },
+        words: Vec::new_in(a()),
+        imports: {
+            let mut i = Vec::new_in(a());
+            i.push(b"__register_atfork".as_slice());
+            i
+        },
+        dropped: Vec::new_in(a()),
+        libraries: Vec::new_in(a()),
+    };
+    let img = lay(&only_one, &[], Layout::LINUX_ARM64, a()).expect("lay single-alias plan");
+    let atfork: std::vec::Vec<u64> = img.exports.iter().filter(|&&(n, _)| n == b"pthread_atfork").map(|&(_, at)| at).collect();
+    let dunder: std::vec::Vec<u64> = img.exports.iter().filter(|&&(n, _)| n == b"__pthread_atfork").map(|&(_, at)| at).collect();
+    assert_eq!(atfork.len(), 1, "pthread_atfork must be exported once");
+    assert_eq!(dunder, atfork, "__pthread_atfork must be exported at the same stub address");
+
+    // 2. Explicit C definition overriding `__pthread_atfork` -> `pthread_atfork` gets the stub,
+    //    `__pthread_atfork` keeps its defined address and is not duplicated.
+    let override_plan = plan(
+        object(
+            [section(b"", b".text", SectionKind::Code, 2, le(&[0xd65f_03c0]), 0..0)],
+            [sym(b"__pthread_atfork", Def::In { section: 0, offset: 0 }, Bind::Global)],
+            [],
+        ),
+        [
+            (&b"__pthread_atfork"[..], Resolution::Defined { object: 0, symbol: 0 }),
+            (&b"__register_atfork"[..], Resolution::Import { index: 0, weak: false }),
+            (&b"pthread_atfork"[..], Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }),
+        ],
+        [],
+        [&b"__register_atfork"[..]],
+    );
+    let override_img = lay(&override_plan, &inputs(), Layout::LINUX_ARM64, a()).expect("lay overridden-alias plan");
+    let (text_at, _) = at(&override_img, Region::Text);
+    let ov_atfork: std::vec::Vec<u64> = override_img.exports.iter().filter(|&&(n, _)| n == b"pthread_atfork").map(|&(_, at)| at).collect();
+    let ov_dunder: std::vec::Vec<u64> = override_img.exports.iter().filter(|&&(n, _)| n == b"__pthread_atfork").map(|&(_, at)| at).collect();
+    assert_eq!(ov_dunder, vec![text_at], "explicit C override of __pthread_atfork must keep its own address");
+    assert_eq!(ov_atfork.len(), 1, "pthread_atfork stub must still be exported");
+    assert_ne!(ov_atfork[0], ov_dunder[0], "stub and C override must remain distinct");
 }
