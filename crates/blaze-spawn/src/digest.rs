@@ -35,6 +35,13 @@ pub fn env_digest(value: &[u8]) -> ContentId {
     ContentId::of(ENV_DOMAIN, value)
 }
 
+/// A lent variable's locally keyed digest under a 32-byte per-install secret (BLAKE3 `KEYED_HASH`
+/// mode, issue #1623) so local store digests resist offline rainbow-table guessing of secret
+/// environment variable values.
+pub fn env_digest_keyed(secret: &[u8; 32], value: &[u8]) -> ContentId {
+    ContentId::keyed_of(secret, ENV_DOMAIN, value)
+}
+
 /// Why a tree digest was not made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeError {
@@ -99,5 +106,15 @@ mod tests {
         let mut scratch = AVec::new_in(alloc);
         let files: [(&[u8], &[u8]); 2] = [(b"b", b""), (b"a", b"")];
         assert_eq!(tree_digest(files, &mut scratch), Err(TreeError::Unsorted { at: 1 }));
+    }
+
+    #[test]
+    fn env_digest_keyed_depends_on_install_secret_and_value() {
+        let secret_a = [0x11u8; 32];
+        let secret_b = [0x22u8; 32];
+        assert_eq!(env_digest_keyed(&secret_a, b"tok-123"), env_digest_keyed(&secret_a, b"tok-123"));
+        assert_ne!(env_digest_keyed(&secret_a, b"tok-123"), env_digest_keyed(&secret_b, b"tok-123"));
+        assert_ne!(env_digest_keyed(&secret_a, b"tok-123"), env_digest_keyed(&secret_a, b"tok-456"));
+        assert_ne!(env_digest_keyed(&secret_a, b"tok-123"), env_digest(b"tok-123"));
     }
 }

@@ -658,6 +658,12 @@ pub fn walk_test_receipts_from_state<'l, D: Driver>(
     let Some((head_key, postings_key)) = parse_bzts_v4_header(state_rec.bytes, &expected_suite_cert) else {
         return Err(PublishedError::TestReceipt { what: "BZTS v4 header or suite_cert", key: state_key });
     };
+    if crate::test_cache::state_has_env_var_reads(state_rec.bytes) != Some(false) {
+        return Err(PublishedError::TestReceipt {
+            what: "BZTS contains local secret-keyed EnvVar reads (refused for remote publish)",
+            key: state_key,
+        });
+    }
 
     let Some(head_rec) = lent
         .get(&head_key)

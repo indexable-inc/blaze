@@ -2455,6 +2455,7 @@ pub(crate) fn run_tests_status(
             cx,
             checkout: Some(root),
             env: launch.env,
+            env_secret: &standing.env_secret,
             bins: bin_digests.as_slice(),
             frame,
             alloc,

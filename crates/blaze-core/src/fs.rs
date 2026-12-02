@@ -13,6 +13,7 @@ pub use mapped::{Advice, MapOptions, Mapped, MappedWrite, granularity};
 mod private;
 
 pub(crate) use private::private;
+pub use private::{check_dir_private, check_home_dir_private};
 
 /// macOS's listing of a directory with its stamps, in one call per buffer of entries.
 #[cfg(target_os = "macos")]

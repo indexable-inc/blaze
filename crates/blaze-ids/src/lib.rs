@@ -79,6 +79,15 @@ impl ContentId {
         ContentId(b3::derive_key_with(domain.key(), bytes))
     }
 
+    /// Keyed BLAKE3 digest (`KEYED_HASH` mode) of `bytes` under `secret` and length-prefixed
+    /// `domain`, preventing offline rainbow-table recovery of secret inputs from store digests
+    /// (issue #1623).
+    pub fn keyed_of(secret: &[u8; 32], domain: &'static str, bytes: &[u8]) -> ContentId {
+        let mut h = Hasher::new_keyed(secret, domain);
+        h.part(bytes);
+        h.finish()
+    }
+
     /// `inputs.iter().map(|it| ContentId::of(domain, it))`, many inputs a SIMD lane each.
     ///
     /// An input of at most one BLAKE3 chunk (1 KiB) is hashed as one chunk: its blocks
@@ -243,6 +252,14 @@ impl Hasher {
 
     pub fn of(domain: &Domain) -> Hasher {
         Hasher(b3::Hasher::new_from_context_key(domain.key()))
+    }
+
+    /// A keyed BLAKE3 hasher (`KEYED_HASH` mode) bound to `secret` and domain-separated by
+    /// length-prefixed `domain` (issue #1623).
+    pub fn new_keyed(secret: &[u8; 32], domain: &'static str) -> Hasher {
+        let mut h = Hasher(b3::Hasher::new_keyed(secret));
+        h.part(domain.as_bytes());
+        h
     }
 
     pub fn update(&mut self, bytes: &[u8]) -> &mut Hasher {

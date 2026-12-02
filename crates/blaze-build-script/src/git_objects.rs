@@ -286,51 +286,181 @@ fn digits(out: &mut AString<'_>, value: u64, width: usize) {
     out.push_str(core::str::from_utf8(&buf[at..]).expect("digits"));
 }
 
-/// One `--pretty=format:` placeholder of the commit, appended to `out`, as git 2.51 prints it:
-/// - `%cI`: committer date, strict ISO 8601 (pretty-formats: "committer date, strict ISO 8601
-///   format"): `YYYY-MM-DDTHH:MM:SS` in the commit's own zone, then `Z` when the zone is
-///   `+0000`/`-0000`, else `+HH:MM`/`-HH:MM` (date.c, `DATE_ISO8601_STRICT`);
-/// - `%cs`: committer date, `YYYY-MM-DD` in the commit's zone;
-/// - `%ct`: committer date, seconds since the epoch;
-/// - `%H`: the commit's full id.
-pub(crate) fn placeholder(out: &mut AString<'_>, which: crate::git::Placeholder, commit: &Commit<'_>, oid: &Oid) -> Result<(), Refused> {
-    use crate::git::Placeholder;
-    let zone_minutes = i64::from(commit.zone / 100) * 60 + i64::from(commit.zone % 100);
-    let local = commit.committed + zone_minutes * 60;
-    let (year, month, day) = civil(local.div_euclid(86_400));
-    if !(0..=9999).contains(&year) {
-        return Err(Refused::DateOutOfRange);
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// Decomposed commit timestamp in its own stored timezone offset (deterministic, zero host TZ).
+struct BrokenDate {
+    timestamp: i64,
+    zone: i32,
+    year: u64,
+    month: u32,
+    day: u32,
+    weekday: usize,
+    hour: u64,
+    minute: u64,
+    second: u64,
+}
+
+impl BrokenDate {
+    fn of(timestamp: i64, zone: i32) -> Result<BrokenDate, Refused> {
+        let zone_minutes = i64::from(zone / 100) * 60 + i64::from(zone % 100);
+        let local = timestamp.checked_add(zone_minutes * 60).ok_or(Refused::DateOutOfRange)?;
+        let days = local.div_euclid(86_400);
+        let (year, month, day) = civil(days);
+        if !(0..=9999).contains(&year) {
+            return Err(Refused::DateOutOfRange);
+        }
+        // 1970-01-01 was Thursday (index 4 in Sun=0..Sat=6).
+        let weekday = (days + 4).rem_euclid(7) as usize;
+        let secs = local.rem_euclid(86_400) as u64;
+        Ok(BrokenDate {
+            timestamp,
+            zone,
+            year: year as u64,
+            month,
+            day,
+            weekday,
+            hour: secs / 3600,
+            minute: (secs / 60) % 60,
+            second: secs % 60,
+        })
     }
-    let seconds = local.rem_euclid(86_400) as u64;
-    let date = |out: &mut AString<'_>| {
-        digits(out, year as u64, 4);
+
+    fn write_ymd(&self, out: &mut AString<'_>) {
+        digits(out, self.year, 4);
         out.push('-');
-        digits(out, u64::from(month), 2);
+        digits(out, u64::from(self.month), 2);
         out.push('-');
-        digits(out, u64::from(day), 2);
-    };
-    match which {
-        Placeholder::CommitterIso => {
-            date(out);
-            out.push('T');
-            digits(out, seconds / 3600, 2);
+        digits(out, u64::from(self.day), 2);
+    }
+
+    fn write_hms(&self, out: &mut AString<'_>) {
+        digits(out, self.hour, 2);
+        out.push(':');
+        digits(out, self.minute, 2);
+        out.push(':');
+        digits(out, self.second, 2);
+    }
+
+    fn write_zone(&self, out: &mut AString<'_>, colon: bool) {
+        out.push(if self.zone < 0 { '-' } else { '+' });
+        let zone = self.zone.unsigned_abs();
+        digits(out, u64::from(zone / 100), 2);
+        if colon {
             out.push(':');
-            digits(out, seconds / 60 % 60, 2);
-            out.push(':');
-            digits(out, seconds % 60, 2);
-            if commit.zone == 0 {
-                out.push('Z');
-            } else {
-                out.push(if commit.zone > 0 { '+' } else { '-' });
-                let zone = commit.zone.unsigned_abs();
-                digits(out, u64::from(zone / 100), 2);
-                out.push(':');
-                digits(out, u64::from(zone % 100), 2);
+        }
+        digits(out, u64::from(zone % 100), 2);
+    }
+
+    fn write_iso_strict(&self, out: &mut AString<'_>) {
+        self.write_ymd(out);
+        out.push('T');
+        self.write_hms(out);
+        if self.zone == 0 {
+            out.push('Z');
+        } else {
+            self.write_zone(out, true);
+        }
+    }
+
+    fn write_iso(&self, out: &mut AString<'_>) {
+        self.write_ymd(out);
+        out.push(' ');
+        self.write_hms(out);
+        out.push(' ');
+        self.write_zone(out, false);
+    }
+
+    fn write_default(&self, out: &mut AString<'_>) {
+        out.push_str(WEEKDAYS[self.weekday]);
+        out.push(' ');
+        out.push_str(MONTHS[(self.month - 1) as usize]);
+        out.push(' ');
+        digits(out, u64::from(self.day), 1);
+        out.push(' ');
+        self.write_hms(out);
+        out.push(' ');
+        digits(out, self.year, 4);
+        out.push(' ');
+        self.write_zone(out, false);
+    }
+
+    fn write_date_format(&self, out: &mut AString<'_>, fmt: crate::git::DateFormat) {
+        use crate::git::{DateFormat, StrftimePiece};
+        match fmt {
+            DateFormat::Default => self.write_default(out),
+            DateFormat::Short => self.write_ymd(out),
+            DateFormat::Iso => self.write_iso(out),
+            DateFormat::IsoStrict => self.write_iso_strict(out),
+            DateFormat::Unix => digits(out, self.timestamp as u64, 1),
+            DateFormat::Raw => {
+                digits(out, self.timestamp as u64, 1);
+                out.push(' ');
+                self.write_zone(out, false);
+            }
+            DateFormat::Strftime(strftime) => {
+                for piece in strftime.pieces() {
+                    match *piece {
+                        StrftimePiece::Byte(b) => out.push(b as char),
+                        StrftimePiece::Year => digits(out, self.year, 4),
+                        StrftimePiece::Month => digits(out, u64::from(self.month), 2),
+                        StrftimePiece::Day => digits(out, u64::from(self.day), 2),
+                        StrftimePiece::DaySpace => {
+                            if self.day < 10 {
+                                out.push(' ');
+                                digits(out, u64::from(self.day), 1);
+                            } else {
+                                digits(out, u64::from(self.day), 2);
+                            }
+                        }
+                        StrftimePiece::Hour => digits(out, self.hour, 2),
+                        StrftimePiece::Minute => digits(out, self.minute, 2),
+                        StrftimePiece::Second => digits(out, self.second, 2),
+                        StrftimePiece::Zone => self.write_zone(out, false),
+                        StrftimePiece::ZoneColon => self.write_zone(out, true),
+                        StrftimePiece::IsoDate => self.write_ymd(out),
+                        StrftimePiece::IsoTime => self.write_hms(out),
+                        StrftimePiece::UnixSeconds => digits(out, self.timestamp as u64, 1),
+                        StrftimePiece::WeekdayShort => out.push_str(WEEKDAYS[self.weekday]),
+                        StrftimePiece::MonthShort => out.push_str(MONTHS[(self.month - 1) as usize]),
+                        StrftimePiece::Percent => out.push('%'),
+                    }
+                }
             }
         }
-        Placeholder::CommitterShort => date(out),
-        Placeholder::CommitterSeconds => digits(out, commit.committed as u64, 1),
+    }
+}
+
+/// One `--pretty=format:` / `--format=` placeholder of the commit, appended to `out`, as git 2.51
+/// prints it in the commit's stored author or committer timezone offset (deterministic, rule 25).
+pub(crate) fn placeholder(
+    out: &mut AString<'_>,
+    which: crate::git::Placeholder,
+    date_format: crate::git::DateFormat,
+    commit: &Commit<'_>,
+    oid: &Oid,
+) -> Result<(), Refused> {
+    use crate::git::Placeholder;
+    match which {
+        Placeholder::CommitterIsoStrict => BrokenDate::of(commit.committed, commit.zone)?.write_iso_strict(out),
+        Placeholder::CommitterIso => BrokenDate::of(commit.committed, commit.zone)?.write_iso(out),
+        Placeholder::CommitterShort => BrokenDate::of(commit.committed, commit.zone)?.write_ymd(out),
+        Placeholder::CommitterSeconds => {
+            let _ = BrokenDate::of(commit.committed, commit.zone)?;
+            digits(out, commit.committed as u64, 1);
+        }
+        Placeholder::CommitterDate => BrokenDate::of(commit.committed, commit.zone)?.write_date_format(out, date_format),
+        Placeholder::AuthorIsoStrict => BrokenDate::of(commit.authored, commit.author_zone)?.write_iso_strict(out),
+        Placeholder::AuthorIso => BrokenDate::of(commit.authored, commit.author_zone)?.write_iso(out),
+        Placeholder::AuthorShort => BrokenDate::of(commit.authored, commit.author_zone)?.write_ymd(out),
+        Placeholder::AuthorSeconds => {
+            let _ = BrokenDate::of(commit.authored, commit.author_zone)?;
+            digits(out, commit.authored as u64, 1);
+        }
+        Placeholder::AuthorDate => BrokenDate::of(commit.authored, commit.author_zone)?.write_date_format(out, date_format),
         Placeholder::Hash => out.push_str(core::str::from_utf8(&oid.hex()).expect("hex")),
+        Placeholder::Percent => out.push('%'),
     }
     Ok(())
 }
