@@ -26,7 +26,7 @@ use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind};
 pub(super) const SANS_DOC: &str = r#"
 The sans-IO gate (D170, C7): what keeps each crate from being a sans-IO state machine on bstd
 with nothing ambient, read from the tree's tokens (blaze-lex), comments and strings never
-read. Its list tools/ratchets/sans-io.txt, rows `<crate><TAB>` and eighteen columns, each a count
+read. Its list tools/ratchets/sans-io.txt, rows `<crate><TAB>` and nineteen columns, each a count
 of sites outside test code unless it says tests:
   std                 paths whose first segment is `std`, and `extern crate std`
   alloc               the same for `alloc`
@@ -76,6 +76,11 @@ of sites outside test code unless it says tests:
                       the `}` of its first block unless `else` follows, or the bracket that closes
                       around it (blaze-lint's `lock-without-reason`, kept equal by hand); falls to
                       0, then is held there
+  stored_alloc_adts   Rule 11 / 73: each non-test `struct`/`enum` in sans-IO code that takes
+                      `<... Allocator ...>` (or `where ... Allocator`) or stores `AVec`/`AString`/
+                      `ABox`/`Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<` fields (excluding
+                      allocator/container definition crates `blaze-own`, `blaze-hash`, `blaze-mem`);
+                      only falls, and every clean or new crate is permanently held at 0
 A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `crate_of`).
 
     command   sansio-check   each crate at or under its row; one over is refused, naming the
@@ -117,12 +122,15 @@ const SANS_HEADER: &str = "# What keeps each crate from being a sans-IO state ma
                            # and randomness reads, direct IO, a root that is not `#![no_std]`, a root that says neither\n\
                            # `#![blaze::sans_io]` nor `#![blaze::driver]`, blocking or IO calls inside code marked\n\
                            # sans-IO, a crate the binaries reach that is not `no_std` without `alloc` (D173), the locks\n\
-                           # constructed, and those with no `#[blaze::lock_exception(..)]` (D179). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by\n\
+                           # constructed, those with no `#[blaze::lock_exception(..)]` (D179), and non-test sans-IO\n\
+                           # structs/enums storing allocators (Rule 11/73). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by\n\
                            # scripts/src/bin/ambient.rs (`{\"command\": \"sansio-write\"}`), checked by\n\
                            # `{\"command\": \"sansio-check\"}`; tools/ratchets/sans-io-done.txt holds its crates at 0 (a lock with its reason aside).\n\
-                           # crate\tstd\talloc\tglobal\tglobal_tests\talloc_global\talloc_global_tests\timplicit\tstatics\tclock\tenv\trandom\tio\tno_std\tunmarked\tbreaks\tbare\tlocks_constructed\tlocks_without_reason\n";
+                           # crate\tstd\talloc\tglobal\tglobal_tests\talloc_global\talloc_global_tests\timplicit\tstatics\tclock\tenv\trandom\tio\tno_std\tunmarked\tbreaks\tbare\tlocks_constructed\tlocks_without_reason\tstored_alloc_adts\n";
 
-const WIDTH: usize = 18;
+const WIDTH: usize = 19;
+/// Previous column count before `stored_alloc_adts` was added.
+const PREV_WIDTH: usize = 18;
 
 /// The list's columns, in their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,6 +158,9 @@ pub(super) enum Col {
     Locks,
     /// D179: the same with no `#[blaze::lock_exception(..)]` over it: falls to 0, then held.
     LocksNoReason,
+    /// Rule 11 / 73: non-test `struct`/`enum` in sans-IO code storing an allocator (`<A: Allocator>`,
+    /// `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`, `Alloc<`).
+    StoredAllocAdts,
 }
 
 const COLS: [Col; WIDTH] = [
@@ -171,6 +182,7 @@ const COLS: [Col; WIDTH] = [
     Col::Bare,
     Col::Locks,
     Col::LocksNoReason,
+    Col::StoredAllocAdts,
 ];
 
 /// A crate's counts, by [`Col::at`].
@@ -201,6 +213,7 @@ impl Col {
             Col::Bare => "bare",
             Col::Locks => "locks_constructed",
             Col::LocksNoReason => "locks_without_reason",
+            Col::StoredAllocAdts => "stored_alloc_adts",
         }
     }
 
@@ -224,18 +237,21 @@ impl Col {
             Col::Bare => "crate the binaries reach that is not `#![no_std]` without `alloc` (D173)",
             Col::Locks => "locks constructed outside tests (D179)",
             Col::LocksNoReason => "locks constructed with no `#[blaze::lock_exception(..)]` (D179)",
+            Col::StoredAllocAdts => "sans-IO structs/enums storing allocators (Rule 11/73)",
         }
     }
 
     const fn instead(self) -> &'static str {
         match self {
             Col::Std | Col::Alloc => {
-                "take it from `core` or bstd (blaze-own's collections, blaze-hash's maps, the capabilities in `bstd`)"
+                "take it from `core` or `bstd` (`bstd::arena::Frame*`, `bstd::brand::Unmanaged*`, and the capabilities in `bstd`)"
             }
             Col::Global | Col::GlobalTests | Col::AllocGlobal | Col::AllocGlobalTests => {
-                "take `alloc: Alloc<'_>` from the caller (C1); a test takes `blaze_own::testing` 's heap from its root"
+                "take `&Arena<'a>` (`bstd::arena`) or `&BrandedAlloc<'id, A>` (`bstd::brand`) from the caller (C1); a test takes `blaze_own::testing`'s arena/heap from its root"
             }
-            Col::Implicit => "the `_in` form with the caller's allocator (`Vec::new_in(alloc)`, `format_in!(alloc, ..)`)",
+            Col::Implicit => {
+                "use zero-stored-allocator branded collections (`bstd::arena::{FrameVec, FrameString}` + `&Arena<'a>`, or `bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith`) or `blaze_text::frame_text_in`"
+            }
             Col::Statics => {
                 "keep the state in the machine and pass it in (C3); only the foreign heap, the profile ring and the signal handler are process statics, each a row of crates/blaze-lint/src/allowed.rs"
             }
@@ -253,6 +269,9 @@ impl Col {
             }
             Col::LocksNoReason => {
                 "use one of D179's shapes, or say why none fits: `#[blaze::lock_exception(tried = \"published\"|\"gathered\"|\"claimed\", why = \"..\")]` on the statement, field, `static` or item"
+            }
+            Col::StoredAllocAdts => {
+                "use zero-stored-allocator branded collections (`bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, FrameString, FrameMap}` + `&Arena<'a>` for bump lifetimes; see `crates/blaze-item-merkle`) instead of `<A: Allocator>` / `AVec` / `AString` / `ABox` / `Vec<T, A>` / `String<A>` / `Alloc<` fields"
             }
         }
     }
@@ -281,6 +300,10 @@ pub(super) enum What {
     /// A lock constructed with no `#[blaze::lock_exception(..)]` over it (its [`What::Lock`] is
     /// pushed too).
     LockNoReason,
+    /// A `struct`/`enum` declaration taking `<... Allocator ...>` or storing an allocator-carrying
+    /// field (`AVec`/`AString`/`ABox`/`Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`): counted
+    /// only in non-test sans-IO code outside [`STORED_ALLOC_ADT_EXEMPT`].
+    StoredAllocAdt,
 }
 
 impl What {
@@ -299,7 +322,7 @@ impl What {
             What::Io => Some(Col::Io),
             What::Lock => Some(Col::Locks),
             What::LockNoReason => Some(Col::LocksNoReason),
-            What::Blocking | What::ExternStd => None,
+            What::Blocking | What::ExternStd | What::StoredAllocAdt => None,
         }
     }
 
@@ -896,6 +919,404 @@ fn lock_ctor_at(toks: &[Tok<'_>], at: usize, uses: &[(usize, usize)]) -> bool {
     word_at(toks, ctor).is_some_and(|name| lock_constructs(ty, name))
 }
 
+/// Allocator and container definition crates exempt from `stored_alloc_adts`: these crates
+/// define `Alloc`, `Vec<T, A>`, `String<A>`, `Frame`, and hash tables themselves.
+const STORED_ALLOC_ADT_EXEMPT: [&str; 3] = ["blaze-own", "blaze-hash", "blaze-mem"];
+
+/// Stored-allocator container type aliases (`blaze-own`) forbidden as fields in `#![blaze::sans_io]` ADTs.
+const STORED_ALLOC_ALIASES: [&str; 17] = [
+    "AVec",
+    "AString",
+    "ABox",
+    "ADeque",
+    "ASoa",
+    "ASortedMap",
+    "ASortedSet",
+    "ABTreeMap",
+    "ABTreeSet",
+    "ALists",
+    "ATexts",
+    "APaths",
+    "AArc",
+    "ARc",
+    "BVec",
+    "BString",
+    "BBox",
+];
+
+/// The token that closes the `<` opened at `open`, tracking nested `()`, `[]`, `{}` separately so
+/// `>` inside const-generic `{ ... }` blocks and `->` arrows never close an angle list.
+fn matching_angle(toks: &[Tok<'_>], open: usize) -> Option<usize> {
+    if kind_at(toks, open) != Some(TokenKind::Lt) {
+        return None;
+    }
+    let mut angle: usize = 0;
+    let mut group: usize = 0;
+    // Bounded: one turn per token, to the end at most.
+    for (n, tok) in toks.iter().enumerate().skip(open) {
+        match tok.kind {
+            k if opens(k) => group += 1,
+            k if closes(k) => group = group.checked_sub(1)?,
+            TokenKind::Lt if group == 0 => angle += 1,
+            TokenKind::Gt if group == 0 && !(n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus)) => {
+                angle = angle.checked_sub(1)?;
+                if angle == 0 {
+                    return Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits the tokens inside `< ... >` at top-level commas (outside nested `<>`, `()`, `[]`, `{}`).
+fn split_angle_args<'a, 't>(inner: &'a [Tok<'t>]) -> Vec<&'a [Tok<'t>]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut angle: usize = 0;
+    let mut group: usize = 0;
+    for (i, tok) in inner.iter().enumerate() {
+        match tok.kind {
+            k if opens(k) => group += 1,
+            k if closes(k) => group = group.saturating_sub(1),
+            TokenKind::Lt if group == 0 => angle += 1,
+            TokenKind::Gt if group == 0 && !(i >= 1 && inner[i - 1].kind == TokenKind::Minus) => {
+                angle = angle.saturating_sub(1);
+            }
+            TokenKind::Comma if group == 0 && angle == 0 => {
+                let slice = &inner[start..i];
+                if !slice.is_empty() {
+                    out.push(slice);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = &inner[start..];
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Whether a generic type argument in `Vec<T, Arg>` or `String<Arg>` names an allocator parameter
+/// or allocator handle (rather than a const-generic dimension like `Vec<f32, 3>`).
+fn looks_like_alloc_arg(arg: &[Tok<'_>]) -> bool {
+    arg.iter().any(|tok| {
+        tok.word().is_some_and(|w| {
+            matches!(
+                w,
+                "A" | "Alloc" | "SharedAlloc" | "Global" | "Heap" | "Frame" | "Bump" | "ArenaLocal" | "Inline"
+            ) || w.ends_with("Alloc")
+                || w.ends_with("Allocator")
+        })
+    })
+}
+
+/// Whether the tokens of a single field type store an allocator (`AVec`, `AString`, `ABox`,
+/// `Vec<..., A|Alloc>`, `String<A|Alloc>`, `Alloc<`, `SharedAlloc<`, `BrandedAlloc<`, `BrandedBump<`).
+fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
+    let mut i = 0;
+    // Bounded: every iteration strictly advances `i`.
+    while i < ty.len() {
+        let Some(word) = ty[i].word() else {
+            i += 1;
+            continue;
+        };
+        // Function pointer types (`fn(&Alloc<'a>) -> ...`) do not store an allocator.
+        if word == "fn" && kind_at(ty, i + 1) == Some(TokenKind::OpenParen) {
+            if let Some(close) = matching(ty, i + 1) {
+                i = close + 1;
+                if kind_at(ty, i) == Some(TokenKind::Minus) && kind_at(ty, i + 1) == Some(TokenKind::Gt) {
+                    i += 2;
+                    let mut group: usize = 0;
+                    let mut angle: usize = 0;
+                    while i < ty.len() {
+                        match ty[i].kind {
+                            k if opens(k) => group += 1,
+                            k if closes(k) => {
+                                if group == 0 {
+                                    break;
+                                }
+                                group -= 1;
+                            }
+                            TokenKind::Lt if group == 0 => angle += 1,
+                            TokenKind::Gt if group == 0 && !(i >= 1 && ty[i - 1].kind == TokenKind::Minus) => {
+                                if angle == 0 {
+                                    break;
+                                }
+                                angle -= 1;
+                            }
+                            TokenKind::Comma if group == 0 && angle == 0 => break,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        if STORED_ALLOC_ALIASES.contains(&word) {
+            return true;
+        }
+        if matches!(word, "Alloc" | "SharedAlloc" | "BrandedAlloc" | "BrandedBump")
+            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
+        {
+            return true;
+        }
+        if word == "Vec"
+            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
+            && let Some(close) = matching_angle(ty, i + 1)
+        {
+            let args = split_angle_args(&ty[i + 2..close]);
+            if args.len() == 2 && looks_like_alloc_arg(args[1]) {
+                return true;
+            }
+        }
+        if word == "String"
+            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
+            && let Some(close) = matching_angle(ty, i + 1)
+        {
+            let args = split_angle_args(&ty[i + 2..close]);
+            if args.len() == 1 && looks_like_alloc_arg(args[0]) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks braced struct or struct-variant fields (`{ name: Type, ... }`) for stored allocators.
+fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
+    let mut i = 0;
+    // Bounded: every iteration strictly advances `i`.
+    while i < body.len() {
+        if body[i].kind == TokenKind::Pound
+            && let Some(attr) = attribute(body, i)
+        {
+            i = attr.after;
+            continue;
+        }
+        if opens(body[i].kind) {
+            i = matching(body, i).map_or(body.len(), |close| close + 1);
+            continue;
+        }
+        if body[i].kind == TokenKind::Colon && !sep_at(body, i) && !(i >= 1 && body[i - 1].kind == TokenKind::Colon) {
+            let start = i + 1;
+            let mut end = start;
+            let mut group: usize = 0;
+            let mut angle: usize = 0;
+            while end < body.len() {
+                match body[end].kind {
+                    k if opens(k) => group += 1,
+                    k if closes(k) => group = group.saturating_sub(1),
+                    TokenKind::Lt if group == 0 => angle += 1,
+                    TokenKind::Gt if group == 0 && !(end >= 1 && body[end - 1].kind == TokenKind::Minus) => {
+                        angle = angle.saturating_sub(1);
+                    }
+                    TokenKind::Comma | TokenKind::Eq if group == 0 && angle == 0 => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if type_tokens_store_alloc(&body[start..end]) {
+                return true;
+            }
+            // Skip any `= default_value` expression up to the next top-level comma.
+            i = end;
+            if kind_at(body, i) == Some(TokenKind::Eq) {
+                i += 1;
+                let mut group: usize = 0;
+                while i < body.len() {
+                    match body[i].kind {
+                        k if opens(k) => group += 1,
+                        k if closes(k) => group = group.saturating_sub(1),
+                        TokenKind::Comma if group == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else if kind_at(body, i) == Some(TokenKind::Comma) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks tuple struct or tuple-variant fields (`(pub T1, T2)`) for stored allocators.
+fn tuple_fields_store_alloc(body: &[Tok<'_>]) -> bool {
+    let mut start = 0;
+    let mut group: usize = 0;
+    let mut angle: usize = 0;
+    let check_field = |slice: &[Tok<'_>]| -> bool {
+        let mut i = 0;
+        // Skip outer attributes and visibility (`pub` / `pub(...)`).
+        while i < slice.len() {
+            if slice[i].kind == TokenKind::Pound
+                && let Some(attr) = attribute(slice, i)
+            {
+                i = attr.after;
+                continue;
+            }
+            if slice[i].word() == Some("pub") {
+                i += 1;
+                if kind_at(slice, i) == Some(TokenKind::OpenParen) {
+                    i = matching(slice, i).map_or(slice.len(), |close| close + 1);
+                }
+                continue;
+            }
+            break;
+        }
+        type_tokens_store_alloc(&slice[i..])
+    };
+    for (i, tok) in body.iter().enumerate() {
+        match tok.kind {
+            k if opens(k) => group += 1,
+            k if closes(k) => group = group.saturating_sub(1),
+            TokenKind::Lt if group == 0 => angle += 1,
+            TokenKind::Gt if group == 0 && !(i >= 1 && body[i - 1].kind == TokenKind::Minus) => {
+                angle = angle.saturating_sub(1);
+            }
+            TokenKind::Comma if group == 0 && angle == 0 => {
+                if check_field(&body[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    start < body.len() && check_field(&body[start..])
+}
+
+/// Checks enum variants (`{ Unit, Tuple(T), Struct { a: T } }`) for stored allocators.
+fn enum_body_stores_alloc(body: &[Tok<'_>]) -> bool {
+    let mut i = 0;
+    // Bounded: every iteration strictly advances `i`.
+    while i < body.len() {
+        if body[i].kind == TokenKind::Pound
+            && let Some(attr) = attribute(body, i)
+        {
+            i = attr.after;
+            continue;
+        }
+        if body[i].kind == TokenKind::Eq {
+            // Skip discriminant expression up to the next top-level comma.
+            i += 1;
+            let mut group: usize = 0;
+            while i < body.len() {
+                match body[i].kind {
+                    k if opens(k) => group += 1,
+                    k if closes(k) => group = group.saturating_sub(1),
+                    TokenKind::Comma if group == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if body[i].kind == TokenKind::OpenParen {
+            let Some(close) = matching(body, i) else { return false };
+            if tuple_fields_store_alloc(&body[i + 1..close]) {
+                return true;
+            }
+            i = close + 1;
+            continue;
+        }
+        if body[i].kind == TokenKind::OpenBrace {
+            let Some(close) = matching(body, i) else { return false };
+            if braced_fields_store_alloc(&body[i + 1..close]) {
+                return true;
+            }
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the `struct` or `enum` declaration at `at` takes `<... Allocator ...>` (or
+/// `where ... Allocator`) or stores an allocator-carrying field (`AVec`/`AString`/`ABox`/
+/// `Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`).
+fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
+    if word_at(toks, at + 1).is_none() {
+        return false;
+    }
+    let mut pos = at + 2;
+    if kind_at(toks, pos) == Some(TokenKind::Lt) {
+        let Some(close) = matching_angle(toks, pos) else { return false };
+        if (pos + 1..close).any(|n| word_at(toks, n) == Some("Allocator")) {
+            return true;
+        }
+        pos = close + 1;
+    }
+    // Tuple struct: `struct Foo<...>(...) where ...;`
+    if kind_word == "struct" && kind_at(toks, pos) == Some(TokenKind::OpenParen) {
+        let Some(close) = matching(toks, pos) else { return false };
+        if tuple_fields_store_alloc(&toks[pos + 1..close]) {
+            return true;
+        }
+        pos = close + 1;
+        if word_at(toks, pos) == Some("where") {
+            let mut group: usize = 0;
+            for tok in toks.iter().skip(pos + 1) {
+                match tok.kind {
+                    TokenKind::Semi if group == 0 => break,
+                    k if opens(k) => group += 1,
+                    k if closes(k) => group = group.saturating_sub(1),
+                    _ if tok.word() == Some("Allocator") => return true,
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+    // Optional `where` clause before `{` or `;`.
+    let mut group: usize = 0;
+    let mut open_brace = None;
+    // Bounded: one turn per token, to the end at most.
+    while pos < toks.len() {
+        match toks[pos].kind {
+            TokenKind::OpenBrace if group == 0 => {
+                open_brace = Some(pos);
+                break;
+            }
+            TokenKind::Semi if group == 0 => return false,
+            k if opens(k) => group += 1,
+            k if closes(k) => {
+                let Some(less) = group.checked_sub(1) else { return false };
+                group = less;
+            }
+            _ => {
+                if word_at(toks, pos) == Some("Allocator") {
+                    return true;
+                }
+            }
+        }
+        pos += 1;
+    }
+    let Some(open) = open_brace else { return false };
+    let Some(close) = matching(toks, open) else { return false };
+    if kind_word == "struct" {
+        braced_fields_store_alloc(&toks[open + 1..close])
+    } else {
+        enum_body_stores_alloc(&toks[open + 1..close])
+    }
+}
+
 /// Each site of the marked tokens `toks`, in a crate whose allowed statics are `allowed`.
 fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
     let own = own_heads(toks, &["fs"]);
@@ -911,6 +1332,9 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
             if !locks.reasons.iter().any(|(from, to)| *from <= at && at <= *to) {
                 push(What::LockNoReason);
             }
+        }
+        if tok.kind == TokenKind::Ident && matches!(word, "struct" | "enum") && adt_stores_allocator(toks, at, word) {
+            push(What::StoredAllocAdt);
         }
         let prev_sep = at >= 2 && sep_at(toks, at - 2);
         let prev_word = if prev_sep && at >= 3 { word_at(toks, at - 3) } else { None };
@@ -1236,6 +1660,7 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
     for (path, krate) in crate_of_file {
         let test = skipped.contains(&path);
         let found = scan_tokens_in(&read_lossy(root, &path)?, test, core.contains(&path), allowed.get(&krate).unwrap_or(&none));
+        let exempt_stored_alloc = STORED_ALLOC_ADT_EXEMPT.contains(&krate.as_str());
         let facts = out.entry(krate).or_default();
         for name in found.declared {
             *facts.declared.entry(name).or_default() += 1;
@@ -1251,6 +1676,9 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
             }
             if in_core && !in_test && what.breaks() {
                 facts.sites.push(SansSite { path: path.clone(), line, col: Col::Breaks });
+            }
+            if in_core && !in_test && what == What::StoredAllocAdt && !exempt_stored_alloc {
+                facts.sites.push(SansSite { path: path.clone(), line, col: Col::StoredAllocAdts });
             }
         }
     }
@@ -1478,6 +1906,34 @@ fn parse_sans_rows(text: &str) -> Result<BTreeMap<String, SansRow>, SansError> {
     parse_numbers::<WIDTH>(text, SANS_LIST)
 }
 
+/// Whether `text` is the previous 18-column layout (before `stored_alloc_adts`).
+fn previous_sans_layout(text: &str) -> bool {
+    let first = text.split('\n').find(|line| !line.is_empty() && !line.starts_with('#'));
+    first.is_some_and(|line| line.split('\t').count() == PREV_WIDTH + 1)
+}
+
+/// Upgrades a previous 18-column ratchet file to `WIDTH` columns: existing columns `0..PREV_WIDTH`
+/// keep the lower of old row and `counts` (never rising), while the new `stored_alloc_adts` column
+/// snapshots the current tree baseline so clean and new crates start locked at 0.
+fn upgrade_prev_sans(counts: &SansCounts, old_rows: &BTreeMap<String, [usize; PREV_WIDTH]>) -> BTreeMap<String, SansRow> {
+    let mut out = BTreeMap::new();
+    let crates: BTreeSet<&String> = old_rows.keys().chain(counts.keys()).collect();
+    for krate in crates {
+        let now = counts.get(krate).map_or([0; WIDTH], CrateFacts::row);
+        let mut kept = [0; WIDTH];
+        if let Some(old) = old_rows.get(krate) {
+            for (slot, (&prev, &curr)) in kept.iter_mut().zip(old.iter().zip(now.iter())) {
+                *slot = prev.min(curr);
+            }
+        }
+        kept[Col::StoredAllocAdts.at()] = now[Col::StoredAllocAdts.at()];
+        if kept != [0; WIDTH] {
+            out.insert(krate.clone(), kept);
+        }
+    }
+    out
+}
+
 /// The done list's crates, each with its line (from 1).
 fn parse_done(text: &str) -> Vec<(usize, String)> {
     text.split('\n')
@@ -1678,6 +2134,9 @@ fn base_sans_rows(root: &Path, base: &str) -> Result<Option<BTreeMap<String, San
     }
     let spec = format!("{base}:{SANS_LIST}");
     let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    if previous_sans_layout(&text) {
+        return Ok(None);
+    }
     parse_sans_rows(&text).map(Some).map_err(|error| SansError::AtBase { base: base.to_owned(), error: Box::new(error) })
 }
 
@@ -1789,6 +2248,19 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         return;
     }
     let listed = read_text(&root.join(SANS_LIST));
+    if command == "sansio-write"
+        && let Some(text) = &listed
+        && previous_sans_layout(text)
+    {
+        let old_rows = parse_numbers::<PREV_WIDTH>(text, SANS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        let upgraded = upgrade_prev_sans(&counts, &old_rows);
+        let rendered = render_sans_rows(&upgraded, &super::row_notes(text, SANS_HEADER));
+        if let Err(e) = std::fs::write(root.join(SANS_LIST), rendered) {
+            fail(SCRIPT, &format!("{SANS_LIST} is not written: {e}"));
+        }
+        println!("{SCRIPT}: wrote {SANS_LIST} (upgraded {PREV_WIDTH} -> {WIDTH} columns): {}", summary(&counts));
+        return;
+    }
     let mut rows = match &listed {
         Some(text) => parse_sans_rows(text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
         None if command == "sansio-write" => BTreeMap::new(),
@@ -2258,4 +2730,83 @@ pub(super) fn selftest() {
     );
     expect(package_name("[package]\nname = \"blaze-x\" # it\n[lib]\nname = \"y\"\n").as_deref() == Some("blaze-x"), "a package's name");
     expect(parse_done("# header\n\nblaze-h1\n") == vec![(3, "blaze-h1".to_owned())], "the done list");
+    // Rule 11 / 73 `stored_alloc_adts`: clean branded structs/enums score 0; stored-allocator
+    // ADTs (`<A: Allocator>`, `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`,
+    // `Alloc<`) are caught with an actionable error pointing to `bstd::brand` and `bstd::arena`.
+    let clean_branded = "\
+        #![blaze::sans_io]\n\
+        pub struct Foo<'id> {\n\
+            pub items: UnmanagedVec<'id, u32>,\n\
+            pub name: UnmanagedString<'id>,\n\
+        }\n\
+        pub struct Bar<'a> {\n\
+            pub items: FrameVec<'a, u32>,\n\
+            pub name: FrameString<'a>,\n\
+            pub map: FrameMap<'a, u32, u32>,\n\
+        }\n\
+        pub enum Clean<'id> {\n\
+            String(u32),\n\
+            Vec(UnmanagedVec<'id, u8>),\n\
+            Alloc(usize),\n\
+        }\n\
+        pub struct Math { pub v: Vec<f32, 3>, pub cb: fn(&Alloc<'static>) -> usize }\n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+            struct TestOnly<A: Allocator> { name: String<A> }\n\
+        }\n";
+    let clean_found = scan_tokens(clean_branded, false, false);
+    let clean_adts: Vec<usize> = clean_found
+        .sites
+        .iter()
+        .filter(|it| it.3 && !it.2 && it.1 == What::StoredAllocAdt)
+        .map(|it| it.0)
+        .collect();
+    expect(clean_adts.is_empty(), &format!("clean branded structs/enums must score 0: {clean_adts:?}"));
+
+    let bad_adts_src = "\
+        #![blaze::sans_io]\n\
+        pub struct Bad<A: Allocator> { pub name: String<A> }\n\
+        pub struct BadWhere<A> where A: core::alloc::Allocator { pub items: Vec<u32, A> }\n\
+        pub struct BadAlias<'a> { pub items: AVec<'a, u32>, pub name: AString<'a>, pub b: ABox<'a, u8> }\n\
+        pub struct BadHandle<'a> { pub alloc: Alloc<'a> }\n\
+        pub struct BadVec<'a> { pub v: Vec<u8, Alloc<'a>>, pub s: String<Alloc<'a>> }\n\
+        pub enum BadEnum<'a> { A(AString<'a>), B { v: Vec<u8, Alloc<'a>> } }\n\
+        pub struct BadTuple<'a>(pub AVec<'a, u8>);\n";
+    let bad_found = scan_tokens(bad_adts_src, false, false);
+    let bad_lines: Vec<usize> = bad_found
+        .sites
+        .iter()
+        .filter(|it| it.3 && !it.2 && it.1 == What::StoredAllocAdt)
+        .map(|it| it.0)
+        .collect();
+    expect(
+        bad_lines == vec![2, 3, 4, 5, 6, 7, 8],
+        &format!("every stored-allocator ADT in sans-IO code must be caught once: {bad_lines:?}"),
+    );
+    let bad_crate = CrateFacts {
+        root: Some(("crates/bad/src/lib.rs".to_owned(), bad_found.marks)),
+        package: Some("bad".to_owned()),
+        sites: vec![SansSite { path: "crates/bad/src/lib.rs".to_owned(), line: 2, col: Col::StoredAllocAdts }],
+        declared: BTreeMap::new(),
+        extern_std: Vec::new(),
+        exported: BTreeSet::new(),
+        macro_paths: Vec::new(),
+    };
+    let (over, _) = sans_problems(
+        &BTreeMap::from([("bad".to_owned(), bad_crate)]),
+        &BTreeMap::new(),
+        None,
+        None,
+        &Moves::none(),
+        &[],
+        &BTreeMap::new(),
+    );
+    expect(
+        over.len() == 1
+            && over[0].contains("`stored_alloc_adts`")
+            && over[0].contains("bstd::brand")
+            && over[0].contains("bstd::arena")
+            && over[0].contains("crates/bad/src/lib.rs:2"),
+        &format!("stored_alloc_adts refusal must point to bstd::brand and bstd::arena: {over:?}"),
+    );
 }

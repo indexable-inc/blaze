@@ -5,178 +5,188 @@
 # and randomness reads, direct IO, a root that is not `#![no_std]`, a root that says neither
 # `#![blaze::sans_io]` nor `#![blaze::driver]`, blocking or IO calls inside code marked
 # sans-IO, a crate the binaries reach that is not `no_std` without `alloc` (D173), the locks
-# constructed, and those with no `#[blaze::lock_exception(..)]` (D179). Only falls; a crate with no row is held to 0 in every column. Written by
+# constructed, those with no `#[blaze::lock_exception(..)]` (D179), and non-test sans-IO
+# structs/enums storing allocators (Rule 11/73). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by
 # scripts/src/bin/ambient.rs (`{"command": "sansio-write"}`), checked by
 # `{"command": "sansio-check"}`; tools/ratchets/sans-io-done.txt holds its crates at 0 (a lock with its reason aside).
-# crate	std	alloc	global	global_tests	alloc_global	alloc_global_tests	implicit	statics	clock	env	random	io	no_std	unmarked	breaks	bare	locks_constructed	locks_without_reason
-bgit	54	2	6	0	5	4	741	2	34	24	0	207	1	1	0	0	0	0
-blaze-algebra	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-alloc-count	5	1	0	0	0	0	6	10	0	1	0	1	1	1	0	0	0	0
-blaze-answer	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-arrow-ipc	0	0	0	46	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-ask	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-audit	0	29	182	15	0	0	168	0	0	0	0	0	0	1	0	0	0	0
-blaze-base-tools	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-base64	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-bitflags	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-blake3	23	0	0	0	0	0	16	1	3	0	0	29	0	0	32	0	0	0
-blaze-body	0	0	0	39	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-body-build	0	2	0	0	0	12	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-body-drops	0	0	0	6	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-body-eval	0	7	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-body-flow	0	0	0	16	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-body-lower	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-borrow	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-bstd-convert	6	14	0	0	7	2	789	0	0	1	0	43	0	1	0	0	0	0
-blaze-build	4	0	21	652	0	289	0	0	0	0	0	0	1	1	0	1	0	0
-blaze-build-script	16	0	0	0	0	48	52	0	0	1	0	37	1	1	0	1	0	0
-blaze-bytes	0	3	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-cad	46	0	0	0	0	0	17	0	25	7	0	86	0	0	120	0	0	0
-blaze-cad-cloth	9	0	0	0	0	0	0	0	9	1	0	28	0	0	38	0	0	0
-blaze-cad-field	1	0	0	0	0	0	6	0	3	0	0	4	0	0	7	0	0	0
-blaze-cad-mesh	1	0	0	0	0	0	2	0	2	0	0	3	0	0	5	0	0	0
-blaze-cad-out	1	0	0	0	0	0	1	0	1	0	0	3	0	0	4	0	0	0
-blaze-cad-picture	1	0	0	0	0	0	0	0	1	0	0	4	0	0	5	0	0	0
-blaze-cas	90	4	56	56	0	0	63	0	1	3	0	36	1	1	0	1	5	5
-blaze-cbor	0	1	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-cc	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-cert	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-check	73	0	0	0	0	0	61	12	4	4	0	1	1	1	0	0	6	6
-blaze-cli	760	0	339	74	1	50	281	4	1	15	0	113	1	1	0	1	24	24
-blaze-cli-spec	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-code	0	0	0	0	0	4	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-columns	39	1	0	27	0	0	24	0	9	1	0	20	0	0	30	1	0	0
-blaze-comptime	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-comptime-sys	0	0	0	0	0	0	0	1	0	0	0	0	0	0	0	1	0	0
-blaze-comptime/rungs/derive-hello	0	0	0	0	0	0	3	0	0	0	0	0	1	1	0	0	0	0
-blaze-cond	1	0	0	0	0	0	13	0	9	1	0	12	0	0	22	1	0	0
-blaze-consteval	30	4	0	0	9	2	56	0	4	3	0	18	0	1	0	1	0	0
-blaze-core	920	19	280	83	2	0	803	44	68	37	2	733	1	1	0	1	20	20
-blaze-ctx	6	0	0	0	0	0	40	0	1	2	0	16	0	0	24	0	0	0
-blaze-cunit	0	0	9	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-data	1	1	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-deflate	11	1	0	0	0	0	5	0	1	1	0	11	0	0	13	1	0	0
-blaze-diag-parse	0	0	0	0	0	2	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-drive	0	0	0	5	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-dust	0	0	0	0	0	3	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-ecs	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-ed25519	3	0	0	0	0	0	0	0	2	0	0	4	0	0	6	1	0	0
-blaze-emit	0	22	1	194	1	85	0	0	0	0	0	3	0	1	0	1	0	0
-blaze-engine	0	0	0	0	0	0	3	0	0	0	0	0	0	0	0	1	0	0
-blaze-expand	33	0	0	0	0	0	24	4	6	3	0	43	0	1	0	1	0	0
-blaze-export	14	0	0	31	0	74	1	0	2	2	0	20	0	0	24	1	0	0
-blaze-fetch	57	8	2	10	0	0	49	9	3	7	0	50	0	1	0	1	0	0
-blaze-file-items	64	4	49	0	2	0	36	2	26	9	0	95	0	1	0	1	0	0
-blaze-flow	0	1	0	126	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-flow-lower	0	0	0	3	0	17	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-fmt	230	0	27	0	0	0	784	3	3	7	0	83	1	1	0	0	0	0
-blaze-format	13	0	0	0	0	0	2	0	0	0	0	0	0	0	0	1	0	0
-blaze-format-core	3	14	6	0	0	0	6	0	1	0	0	6	0	1	0	1	0	0
-blaze-fuzz	5	0	0	0	0	0	0	0	0	1	0	2	1	1	0	0	0	0
-blaze-git	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-git-fetch	0	2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-git-meta	0	0	0	0	0	7	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-glob	0	0	0	14	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-graph	204	3	37	61	0	0	219	53	7	5	0	20	1	1	0	0	17	17
-blaze-h1	0	2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-h2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-hash	4	6	11	139	0	0	6	0	3	1	1	11	0	0	16	1	0	0
-blaze-hashcons	4	6	7	9	0	0	5	0	1	0	0	4	0	1	0	1	2	2
-blaze-http	87	7	114	39	0	0	274	0	2	1	0	13	1	1	8	0	2	2
-blaze-id	0	1	0	7	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-ids	22	3	7	9	0	0	12	2	1	1	0	2	1	1	0	1	0	0
-blaze-impls	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-inproc	14	6	0	0	0	0	54	0	0	0	0	0	1	1	0	1	0	0
-blaze-inproc-rt	0	0	0	0	0	0	0	0	0	0	0	0	1	1	0	1	0	0
-blaze-json	0	2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-keyed	0	14	14	10	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-kit	12	13	0	0	0	0	13	0	1	0	0	12	0	1	0	1	0	0
-blaze-ladder	322	2	953	122	15	498	992	6	25	10	0	116	1	1	0	1	4	4
-blaze-launch	0	15	2	0	0	0	23	0	0	0	0	0	0	0	0	1	0	0
-blaze-launch-rt	98	1	1	9	1	35	115	51	8	12	0	430	1	1	0	1	0	0
-blaze-launcher	62	0	0	0	1	1	78	1	3	29	0	50	1	1	0	1	0	0
-blaze-lex	16	0	0	0	0	0	14	0	1	2	0	7	0	0	11	1	0	0
-blaze-lint	17	0	0	0	0	9	18	0	5	5	0	23	0	1	0	1	0	0
-blaze-lint-defs	0	3	0	0	0	0	17	2	0	0	0	0	0	1	0	0	0	0
-blaze-lir	0	34	12	290	0	5	8	0	0	0	0	0	0	0	0	1	0	0
-blaze-lower	17	0	0	0	7	89	8	2	1	2	0	25	0	1	0	1	0	0
-blaze-manifest	160	0	135	11	0	0	464	0	0	4	0	25	1	1	0	1	0	0
-blaze-math	0	0	0	0	0	0	1	0	0	0	0	5	0	0	5	1	0	0
-blaze-mem	47	5	0	4	0	0	24	34	2	4	0	28	1	1	0	1	0	0
-blaze-memchr	2	1	7	0	0	0	2	0	1	0	0	2	0	0	3	1	0	0
-blaze-meter	0	0	0	0	0	0	0	4	0	0	0	0	0	1	0	0	0	0
-blaze-native	0	0	5	13	0	17	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-new	27	0	15	0	0	0	58	0	0	1	0	20	1	1	0	0	0	0
-blaze-own	106	29	73	36	0	4	26	0	42	3	0	47	0	1	0	1	0	0
-blaze-parquet	0	2	0	135	0	0	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-pg	0	7	0	20	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-pins	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-proc-macro	577	0	37	3	23	82	1131	6	14	22	0	369	1	1	0	1	3	3
-blaze-producers	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-protocol	28	1	6	1	0	0	36	3	1	0	0	4	1	1	0	1	0	0
-blaze-queue	0	3	10	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-radix	2	1	5	12	0	0	7	1	0	0	0	0	1	1	0	1	0	0
-blaze-real	120	0	0	0	51	0	544	14	36	15	0	239	0	1	0	0	0	0
-blaze-reclaim	1	0	0	0	0	0	4	2	0	0	0	0	1	1	0	1	0	0
-blaze-record	0	2	0	16	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-remote	84	4	74	16	0	0	333	3	2	3	0	30	1	1	0	1	0	0
-blaze-report	12	0	2	0	0	0	86	1	0	2	0	4	1	1	0	1	0	0
-blaze-resolve	106	0	133	20	0	0	163	1	2	2	0	1	1	1	0	1	0	0
-blaze-rng	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-roots	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-run	2	0	0	0	0	126	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-rung-tiers	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-rungs	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-scope	135	0	0	0	3	98	442	20	12	8	0	196	0	1	0	1	2	2
-blaze-screen	0	11	0	0	0	0	208	0	0	0	0	0	0	0	0	1	0	0
-blaze-script	139	0	7	0	0	0	439	2	13	7	0	99	1	1	0	0	0	0
-blaze-semver	0	4	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-shell-config	0	0	0	0	0	1	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-sim	31	0	48	16	0	1	71	6	0	2	0	6	1	1	0	1	0	0
-blaze-solve	26	0	0	0	0	0	163	0	3	0	0	6	0	1	0	1	0	0
-blaze-sort	5	0	0	0	0	0	1	0	3	1	0	4	0	1	0	1	0	0
-blaze-source	27	0	7	3	0	0	28	5	0	0	0	0	1	1	0	1	0	0
-blaze-spawn	0	0	0	0	0	2	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-spin	2	0	0	0	0	0	0	0	2	0	0	0	1	1	0	1	0	0
-blaze-sql	0	15	2	62	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-sqlite	4	0	19	15	0	0	0	0	0	0	0	0	1	1	0	0	0	0
-blaze-squeeze	21	2	12	5	0	0	72	0	2	2	0	30	0	1	0	0	0	0
-blaze-std	47	152	52	92	60	5	275	10	3	6	0	41	0	1	0	1	21	21
-blaze-store-check	17	1	3	0	0	0	9	1	0	0	0	0	1	1	0	0	0	0
-blaze-surface	2	0	0	14	0	2	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-swiss	2	0	0	0	0	0	0	0	1	0	0	3	0	0	5	1	0	0
-blaze-sys	9	0	0	0	0	0	3	5	6	2	2	10	0	1	0	0	0	0
-blaze-tab	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-tar	0	1	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-term-api	0	0	0	2	0	0	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-text	14	0	0	0	0	0	12	0	1	0	0	5	0	0	6	1	0	0
-blaze-text-size	0	2	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-blaze-tier	0	0	0	2	0	7	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-tiling	0	0	0	0	0	3	0	0	0	0	0	0	0	0	0	0	0	0
-blaze-tokens	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-toml	0	3	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-toolchain	0	2	0	0	0	0	3	0	0	0	0	0	0	1	0	1	0	0
-blaze-trace	2	4	0	0	0	0	2	3	4	0	0	9	0	1	0	1	0	0
-blaze-ty	2	0	0	0	0	0	2	0	9	0	0	9	0	1	0	1	0	0
-blaze-typeck	29	0	0	71	4	128	175	0	4	0	0	6	0	1	0	1	0	0
-blaze-unit-graph	18	0	0	0	0	0	14	0	10	2	0	39	0	1	0	1	0	0
-blaze-units	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-blaze-url	0	3	0	0	0	0	5	0	0	0	0	0	0	0	0	1	0	0
-blaze-v2-proof	12	0	0	0	0	0	27	3	0	1	0	6	1	1	0	0	0	0
-blaze-watch	0	0	0	25	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-world	105	0	3	0	3	0	141	22	12	3	0	116	0	1	0	1	1	1
-blaze-zstd	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-const-ast	0	5	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-edition	0	3	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-gpu	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0
-gpu-macros	0	0	0	0	0	0	60	0	0	0	0	0	1	1	0	0	0	0
-intern	20	3	0	7	0	0	3	3	0	1	3	0	1	1	0	0	1	1
-parser	41	0	0	0	0	0	39	5	0	0	0	3	1	1	0	1	0	0
-paths	2	0	0	0	0	0	3	0	0	0	0	0	1	1	0	0	0	0
-rustc_abi	31	0	0	0	0	0	10	0	0	0	0	0	1	1	0	0	0	0
-rustc_lexer	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0
-stdx	68	0	0	0	0	0	30	12	3	2	0	21	1	1	0	1	1	1
-syntax	911	1	17	0	0	0	328	7	5	1	0	7	1	1	0	0	0	0
-syntax-tree	43	1	2	0	0	0	45	4	0	0	0	2	1	1	0	0	0	0
-target-features	0	1	0	13	0	0	0	0	0	0	0	0	0	0	0	0	0	0
-test-utils	21	0	8	0	0	0	65	2	1	5	0	22	1	1	0	0	1	1
+# crate	std	alloc	global	global_tests	alloc_global	alloc_global_tests	implicit	statics	clock	env	random	io	no_std	unmarked	breaks	bare	locks_constructed	locks_without_reason	stored_alloc_adts
+bgit	54	2	6	0	0	4	741	2	34	24	0	195	1	1	0	0	0	0	0
+blaze-algebra	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	6
+blaze-alloc-count	5	0	0	0	0	0	6	10	0	1	0	1	1	1	0	0	0	0	0
+blaze-answer	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	7
+blaze-api	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	9
+blaze-arrow-ipc	0	0	0	46	0	0	0	0	0	0	0	0	0	0	0	1	0	0	7
+blaze-ask	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-audit	0	29	182	15	0	0	167	0	0	0	0	0	0	1	0	0	0	0	5
+blaze-base-tools	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	5
+blaze-base64	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0
+blaze-bitflags	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-blake3	2	0	0	0	0	0	16	1	3	0	0	29	0	0	32	0	0	0	0
+blaze-body	0	0	0	14	0	0	0	0	0	0	0	0	0	1	0	1	0	0	5
+blaze-body-build	0	2	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-body-drops	0	0	0	6	0	0	0	0	0	0	0	0	0	1	0	0	0	0	1
+blaze-body-eval	0	3	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-body-flow	0	0	0	1	0	0	0	0	0	0	0	0	0	1	0	0	0	0	3
+blaze-body-lower	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-borrow	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	8
+blaze-bstd-convert	6	14	0	0	0	0	789	0	0	1	0	43	0	1	0	0	0	0	0
+blaze-build	1	0	4	637	0	289	0	0	0	0	0	0	1	1	0	1	0	0	1
+blaze-build-script	16	0	0	0	0	46	52	0	0	1	0	37	1	1	0	1	0	0	50
+blaze-bytes	0	3	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-bzip2	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	2
+blaze-c	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	16
+blaze-cad	46	0	0	0	0	0	17	0	25	7	0	86	0	0	120	0	0	0	37
+blaze-cad-cloth	9	0	0	0	0	0	0	0	9	1	0	28	0	0	38	0	0	0	19
+blaze-cad-field	1	0	0	0	0	0	6	0	3	0	0	4	0	0	7	0	0	0	7
+blaze-cad-mesh	1	0	0	0	0	0	2	0	2	0	0	3	0	0	5	0	0	0	36
+blaze-cad-out	1	0	0	0	0	0	1	0	1	0	0	3	0	0	4	0	0	0	17
+blaze-cad-picture	1	0	0	0	0	0	0	0	1	0	0	4	0	0	5	0	0	0	4
+blaze-cas	30	4	44	56	0	0	58	0	1	2	0	23	1	1	0	1	5	5	22
+blaze-causal	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	5
+blaze-cbor	0	1	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	2
+blaze-cc	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	10
+blaze-cert	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-check	42	0	0	0	0	0	61	12	4	3	0	0	1	1	0	0	6	6	0
+blaze-cli	760	0	339	74	1	50	281	4	1	15	0	113	1	1	0	1	24	24	0
+blaze-cli-spec	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	15
+blaze-code	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	5
+blaze-codemod	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	5
+blaze-columns	35	1	0	0	0	0	24	0	9	1	0	20	0	0	30	1	0	0	8
+blaze-comptime	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	8
+blaze-comptime-sys	0	0	0	0	0	0	0	1	0	0	0	0	0	0	0	1	0	0	10
+blaze-comptime/rungs/derive-hello	0	0	0	0	0	0	3	0	0	0	0	0	1	1	0	0	0	0	0
+blaze-cond	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0
+blaze-consteval	0	4	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-core	545	19	271	70	2	0	791	44	68	23	1	331	1	1	0	1	20	20	11
+blaze-ctx	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	28
+blaze-cunit	0	0	9	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0	3
+blaze-data	1	1	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	20
+blaze-deflate	6	1	0	0	0	0	3	0	1	1	0	11	0	0	13	1	0	0	7
+blaze-diag-parse	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1
+blaze-drive	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	16
+blaze-dust	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	2
+blaze-ecs	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	31
+blaze-ed25519	1	0	0	0	0	0	0	0	2	0	0	4	0	0	6	1	0	0	0
+blaze-effects	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	6
+blaze-emit	0	7	1	192	0	84	0	0	0	0	0	3	0	1	0	1	0	0	0
+blaze-engine	0	0	0	0	0	0	3	0	0	0	0	0	0	0	0	1	0	0	23
+blaze-expand	33	0	0	0	0	0	24	4	6	3	0	43	0	1	0	1	0	0	0
+blaze-export	12	0	0	0	0	0	1	0	2	2	0	20	0	0	24	1	0	0	12
+blaze-fetch	55	7	2	10	0	0	36	9	3	7	0	50	0	1	0	1	0	0	20
+blaze-file-items	64	4	49	0	2	0	35	2	26	9	0	95	0	1	0	1	0	0	0
+blaze-flow	0	1	0	1	0	0	0	0	0	0	0	0	0	1	0	1	0	0	24
+blaze-flow-lower	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-fmt	103	0	6	0	0	0	784	3	3	7	0	83	1	1	0	0	0	0	0
+blaze-format	2	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	1
+blaze-format-core	3	9	6	0	0	0	6	0	1	0	0	6	0	1	0	1	0	0	1
+blaze-git	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	81
+blaze-git-fetch	0	2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	5
+blaze-git-meta	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	7
+blaze-glob	0	0	0	14	0	0	0	0	0	0	0	0	0	0	0	1	0	0	4
+blaze-h1	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	1
+blaze-h2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	5
+blaze-hash	4	6	11	139	0	0	6	0	3	1	1	11	0	0	16	1	0	0	0
+blaze-hashcons	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	1
+blaze-html	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	9
+blaze-http	73	4	0	0	0	0	39	0	0	1	0	13	0	1	8	0	2	2	39
+blaze-id	0	1	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-ids	3	2	0	0	0	0	4	0	1	0	0	2	1	1	0	1	0	0	0
+blaze-impls	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-inproc	12	2	0	0	0	0	54	0	0	0	0	0	1	1	0	1	0	0	0
+blaze-inproc-rt	0	0	0	0	0	0	0	0	0	0	0	0	1	1	0	1	0	0	0
+blaze-json	0	2	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	5
+blaze-keyed	0	14	10	10	0	0	0	0	0	0	0	0	0	1	0	1	0	0	22
+blaze-kit	12	3	0	0	0	0	13	0	1	0	0	12	0	1	0	1	0	0	0
+blaze-ladder	299	2	560	109	11	471	963	6	25	10	0	102	1	1	0	1	4	4	5
+blaze-launch	0	8	2	0	0	0	23	0	0	0	0	0	0	0	0	1	0	0	7
+blaze-launch-rt	75	1	0	9	1	34	112	50	8	3	0	34	1	1	0	1	0	0	8
+blaze-launcher	56	0	0	0	1	1	78	1	3	29	0	36	1	1	0	1	0	0	0
+blaze-lex	8	0	0	0	0	0	14	0	1	2	0	7	0	0	11	0	0	0	0
+blaze-lint	0	0	0	0	0	9	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-lint-defs	0	2	0	0	0	0	0	2	0	0	0	0	0	1	0	0	0	0	0
+blaze-lir	0	25	9	5	0	0	8	0	0	0	0	0	0	0	0	1	0	0	158
+blaze-llvm	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	14
+blaze-lower	17	0	0	0	0	0	8	2	1	2	0	25	0	1	0	1	0	0	0
+blaze-macro-run	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	9
+blaze-manifest	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-math	0	0	0	0	0	0	1	0	0	0	0	5	0	0	5	1	0	0	0
+blaze-mcp	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1
+blaze-mem	22	1	0	2	0	0	1	34	2	4	0	4	1	1	0	1	0	0	0
+blaze-memchr	1	0	0	0	0	0	0	0	1	0	0	2	0	0	3	0	0	0	0
+blaze-meter	0	0	0	0	0	0	0	4	0	0	0	0	0	1	0	0	0	0	0
+blaze-native	0	0	5	13	0	17	0	0	0	0	0	0	0	0	0	1	0	0	7
+blaze-new	27	0	15	0	0	0	58	0	0	1	0	20	1	1	0	0	0	0	0
+blaze-own	96	29	67	36	0	4	26	0	42	3	0	47	0	1	0	1	0	0	0
+blaze-parquet	0	2	0	53	0	0	0	0	0	0	0	0	0	0	0	0	0	0	17
+blaze-pbr	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1
+blaze-pg	0	7	0	20	0	0	0	0	0	0	0	0	0	1	0	0	0	0	2
+blaze-pins	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-preview	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	8
+blaze-proc-macro	454	0	35	0	6	4	1131	6	14	17	0	335	1	1	0	1	3	3	0
+blaze-producers	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-queue	0	3	10	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	4
+blaze-radix	1	1	0	12	0	0	7	1	0	0	0	0	1	1	0	1	0	0	0
+blaze-real	94	0	0	0	33	0	448	12	25	8	0	195	0	1	0	0	0	0	0
+blaze-reclaim	1	0	0	0	0	0	4	2	0	0	0	0	1	1	0	1	0	0	0
+blaze-record	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	1
+blaze-remote	48	1	0	0	0	0	0	0	1	1	0	30	0	1	0	1	0	0	45
+blaze-repl	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1
+blaze-report	3	0	0	0	0	0	79	0	0	2	0	2	1	1	0	1	0	0	0
+blaze-rng	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-roots	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	2
+blaze-run	0	0	0	0	0	9	0	0	0	0	0	0	0	0	0	1	0	0	24
+blaze-rung-tiers	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-rungs	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-scope	128	0	0	0	3	98	441	20	12	8	0	196	0	1	0	1	2	2	85
+blaze-screen	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0
+blaze-script	139	0	7	0	0	0	439	2	13	7	0	99	1	1	0	0	0	0	0
+blaze-semver	0	4	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	5
+blaze-sh	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	45
+blaze-shell-config	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	4
+blaze-sim	12	0	0	0	0	0	71	6	0	2	0	6	1	1	0	1	0	0	2
+blaze-site	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	24
+blaze-solve	26	0	0	0	0	0	163	0	3	0	0	6	0	1	0	1	0	0	0
+blaze-sort	2	0	0	0	0	0	0	0	3	1	0	4	0	1	0	1	0	0	0
+blaze-spawn	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-spin	0	0	0	0	0	0	0	0	1	0	0	0	0	1	0	0	0	0	0
+blaze-sql	0	14	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	39
+blaze-sqlite	2	0	19	15	0	0	0	0	0	0	0	0	1	1	0	0	0	0	0
+blaze-ssh	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	12
+blaze-state	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	30
+blaze-std	38	94	48	31	8	0	240	10	3	5	0	33	0	1	0	1	21	21	16
+blaze-store-check	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1
+blaze-surface	2	0	0	14	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-swiss	1	0	0	0	0	0	0	0	1	0	0	3	0	0	5	1	0	0	7
+blaze-sys	9	0	0	0	0	0	3	5	6	2	2	10	0	1	0	0	0	0	0
+blaze-sysmon	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	8
+blaze-tab	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	6
+blaze-tar	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	1
+blaze-term-api	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	7
+blaze-text	1	0	0	0	0	0	2	0	1	0	0	5	0	0	6	1	0	0	1
+blaze-text-size	0	2	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+blaze-tier	0	0	0	2	0	7	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-tiling	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	4
+blaze-tokens	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-toml	0	3	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	11
+blaze-toolchain	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	0
+blaze-trace	2	4	0	0	0	0	2	3	4	0	0	9	0	1	0	1	0	0	3
+blaze-ty	2	0	0	0	0	0	2	0	8	0	0	8	0	1	0	1	0	0	0
+blaze-typeck	29	0	0	0	0	0	175	0	4	0	0	6	0	1	0	1	0	0	11
+blaze-ui	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	18
+blaze-unit-graph	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0	4
+blaze-units	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0
+blaze-url	0	2	0	0	0	0	3	0	0	0	0	0	0	0	0	1	0	0	0
+blaze-vim	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	5
+blaze-vt	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	32
+blaze-world	105	0	3	0	3	0	141	22	12	3	0	116	0	1	0	1	1	1	0
+blaze-ws-query	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	14
+blaze-zstd	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	6
+gpu	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	0	0	0
+gpu-macros	0	0	0	0	0	0	60	0	0	0	0	0	1	1	0	0	0	0	0
+intern	5	3	0	0	0	0	3	3	0	1	3	0	1	1	0	0	1	1	0
+parser	16	0	0	0	0	0	39	5	0	0	0	3	1	1	0	1	0	0	0
+paths	1	0	0	0	0	0	0	0	0	0	0	0	1	1	0	0	0	0	0
+syntax	23	1	0	0	0	0	39	4	4	1	0	7	1	1	0	0	0	0	0
+syntax-tree	9	1	0	0	0	0	45	4	0	0	0	2	1	1	0	0	0	0	0
+target-features	0	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	2
+test-utils	8	0	0	0	0	0	23	2	1	1	0	12	1	1	0	0	1	1	0

@@ -50,16 +50,19 @@ global allocation (`blaze::lock_held_across_slow`); raw `std::sync` and `parking
 banned in `.clippy.toml` outside `crates/blaze-core/src/lock.rs`, and a contended wait records who
 waited behind whom into the profile's `lock_waits` (`blaze debug locks` ranks them and says what to
 use instead: arc-swap or RCU for reads, papaya for a map, an atomic for an integer, a channel for a
-queue, an owner for one holder); a shared map is `papaya::HashMap`; a single-owner map or set is
-`blaze_hash::{HashMap<K, V, A>, HashSet<K, A>}` (foldhash with a fixed seed, its allocator named as
-`bump-allocate` says), with `blaze_hash::KeyHasher` for keys that are already content hashes and
-`blaze_hash::Blake3Hasher` for persisted content IDs; parallel same-length columns
-(struct-of-arrays) are `blaze_own::soa!` (`Soa<C, A>`: one allocation, one `len`, one `capacity`,
-typed column slices), never parallel `Vec`/`AVec`s; results of parallel items come back from
-`blaze_graph::par` in order, never pushed into a `Mutex<Vec>`; a queue is
-`crossbeam::queue::{SegQueue, ArrayQueue}`; a channel is `crossbeam-channel`; a counter or flag is
-an atomic. How a thread or fiber waits is `bounded-progress`. `BTreeMap` only where iteration order
-is part of the output.
+queue, an owner for one holder); a shared map is `papaya::HashMap`; single-owner collections in ADTs
+are **zero-stored-allocator branded collections** — `bstd::arena::{FrameVec, FrameString, FrameMap,
+FrameSet, FrameSortedMap, FrameDeque, FrameBox, FrameTexts, FrameLists}` + `&Arena<'a>` for
+bump/frame lifetimes, and `bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` +
+`DropWith` for heap lifetimes (never introduce new stored-allocator `<A: Allocator>` / `Vec<T, A>` /
+`String<A>` / `AVec` / `AString` ADTs; `blaze_hash::{Map, Set}` with
+`FixedState`/`KeyHasher`/`Blake3Hasher` only at legacy/non-ADT edges until unmanaged hash tables
+land); parallel same-length columns (struct-of-arrays) are `blaze_own::soa!` (`Soa<C, A>`: one
+allocation, one `len`, one `capacity`, typed column slices), never parallel `Vec`/`AVec`s; results
+of parallel items come back from `blaze_graph::par` in order, never pushed into a `Mutex<Vec>`; a
+queue is `crossbeam::queue::{SegQueue, ArrayQueue}`; a channel is `crossbeam-channel`; a counter or
+flag is an atomic. How a thread or fiber waits is `bounded-progress`. `BTreeMap` only where
+iteration order is part of the output.
 
 ## sans-io-cores (rule 14)
 

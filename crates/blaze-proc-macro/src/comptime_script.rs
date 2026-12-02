@@ -12,9 +12,14 @@
 
 use core::fmt;
 use std::{
-    ffi::OsString,
-    os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
-    path::PathBuf,
+    ffi::{CStr, CString, OsString, c_void},
+    fs,
+    os::{
+        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
+        unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+    },
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -29,10 +34,10 @@ use blaze_build_script::{
     probe_ask::{self, Ask, Snippet, Verdict},
 };
 use blaze_comptime::{
-    BuildScriptOpts, CallKey, Crash, Deadline as ComptimeDeadline, Done, Effect, Ended, EnvGrant, EnvValue, Event,
-    FactKind, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, HostState, Nanos, OutputCaps, Spawns,
+    BuildScriptOpts, Call, CallKey, Crash, Deadline as ComptimeDeadline, Done, Effect, Ended, EnvGrant, EnvValue,
+    Event, FactKind, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, HostState, Nanos, OutputCaps, Spawns,
     WireError, WireLimits, Words,
-    wire::split_frame,
+    wire::{split_frame, write_call},
 };
 use blaze_core::{
     linked::run::{ParentDeath, RunLink, Streams, start_run},
@@ -58,6 +63,38 @@ use crate::{
 /// FD number inherited by the `VerifiedSafe` child for `blaze-comptime-sys`'s `Pipe` transport
 /// (`crates/blaze-comptime-sys/src/c_export.rs` `COMPTIME_FD`).
 pub const COMPTIME_FD: u32 = 4;
+
+/// Shared library filename beside `script.bin` when a `VerifiedSafe` build script is built for
+/// direct in-process execution via `InprocTransport` (`dlopen` + `dlsym`, zero `fork`/`exec`).
+pub const INPROC_SCRIPT_LIB_FILE: &str = if cfg!(target_os = "macos") { "script.dylib" } else { "script.so" };
+
+/// C-ABI entry symbol exported by an in-process `VerifiedSafe` build-script shared library.
+pub const INPROC_SCRIPT_ENTRY_SYMBOL: &str = "blaze_script_main";
+
+/// C-ABI installer symbol exported by `blaze-comptime-sys` (`c_export.rs`).
+pub const INPROC_INSTALL_SYMBOL: &str = "__blaze_comptime_install_inproc";
+
+/// C-ABI teardown symbol exported by `blaze-comptime-sys` (`c_export.rs`).
+pub const INPROC_CLEAR_SYMBOL: &str = "__blaze_comptime_clear_inproc";
+
+/// C-ABI frame exchange callback matching `blaze_comptime_sys::c_export::InprocFrameFn`.
+pub type InprocFrameFn = unsafe extern "C" fn(
+    ctx: *mut u8,
+    req_ptr: *const u8,
+    req_len: usize,
+    reply_ptr_out: *mut *const u8,
+    reply_len_out: *mut usize,
+) -> core::ffi::c_int;
+
+/// C-ABI installer matching `blaze_comptime_sys::c_export::__blaze_comptime_install_inproc`.
+pub type InprocInstallFn = unsafe extern "C" fn(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int;
+
+/// C-ABI teardown matching `blaze_comptime_sys::c_export::__blaze_comptime_clear_inproc`.
+pub type InprocClearFn = unsafe extern "C" fn();
+
+/// C-ABI entry point exported by an in-process `VerifiedSafe` build-script shared library
+/// (`blaze_script_main`), returning the process exit code (`0` on normal return).
+pub type InprocScriptMainFn = unsafe extern "C-unwind" fn() -> core::ffi::c_int;
 
 /// `RootId` of the script's main served tree (`/package`, `/repo`, or `/workspace`).
 pub const TREE_ROOT: RootId = RootId(0);
@@ -155,6 +192,7 @@ pub enum ComptimeScriptError {
     OutFile { package: String, name: String, error: FileError },
     OutFileName { package: String, why: String },
     ReadDigest { package: String, subject: String, why: String },
+    Inproc { package: String, why: String },
 }
 
 impl fmt::Display for ComptimeScriptError {
@@ -236,6 +274,10 @@ impl fmt::Display for ComptimeScriptError {
             Self::ReadDigest { package, subject, why } => write!(
                 f,
                 "the traced build script of {package}: computing read digest for `{subject}`: {why}"
+            ),
+            Self::Inproc { package, why } => write!(
+                f,
+                "the in-process traced build script of {package}: {why}"
             ),
         }
     }
@@ -382,13 +424,16 @@ impl<'g, 'a> TracedGrantSlices<'g, 'a> {
 
 /// Sans-IO effect handler for a `blaze_comptime::Host` driving a `VerifiedSafe` build script.
 ///
-/// Used both by [`run_traced`] (over a live Unix `socketpair`) and by the deterministic simulation
+/// Used by [`run_traced`] (over a live Unix `socketpair`), [`run_traced_inproc`] /
+/// [`run_traced_inproc_fn`] (in-process over [`InprocFrameFn`]), and the deterministic simulation
 /// tests in `comptime_script_tests.rs` (directly against `blaze_comptime_sys::Sys`).
 pub struct TracedDriver<'s, P: Planted<ComptimePlant> = NoPlant> {
     pub package: &'s str,
     pub tree: &'s Tree,
     pub root: &'s ScriptRoot,
     pub deps: &'s DepViews,
+    pub env: &'s Env<'s>,
+    pub target: &'s str,
     pub host: &'s str,
     pub c_mode: CMode,
     pub pins: Option<&'s FactPins>,
@@ -405,6 +450,8 @@ impl<'s> TracedDriver<'s, NoPlant> {
             tree: script.tree,
             root: script.root,
             deps: script.deps,
+            env: script.env,
+            target: script.target,
             host: script.host,
             c_mode: script.c_mode,
             pins: script.pins,
@@ -431,18 +478,35 @@ struct SpawnReply {
 }
 
 impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new_planted(
         package: &'s str,
         tree: &'s Tree,
         root: &'s ScriptRoot,
         deps: &'s DepViews,
+        env: &'s Env<'s>,
+        target: &'s str,
         host: &'s str,
         c_mode: CMode,
         pins: Option<&'s FactPins>,
         table: &'s [Row],
         plant: P,
     ) -> Self {
-        Self { package, tree, root, deps, host, c_mode, pins, table, spawn_reads: Vec::new(), spawns: 0, plant }
+        Self {
+            package,
+            tree,
+            root,
+            deps,
+            env,
+            target,
+            host,
+            c_mode,
+            pins,
+            table,
+            spawn_reads: Vec::new(),
+            spawns: 0,
+            plant,
+        }
     }
 
     fn record_spawn_read(&mut self, subject: String, digest: Option<ContentId>) {
@@ -558,7 +622,23 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                     stdout: probe::version(verbose, self.host, alloc).as_bytes().to_vec(),
                     stderr: Vec::new(),
                 }),
-                Ok(Ask::Print { .. }) => Err(refused("rustc --print is not answered for traced build scripts".to_owned())),
+                Ok(Ask::Print { what, target }) => {
+                    let mut env_refs: AVec<'_, (&str, &str)> = OwnVec::with_capacity_in(self.env.vars.len(), alloc);
+                    for (k, v) in self.env.vars.iter() {
+                        env_refs.push((k.as_str(), v.as_str()));
+                    }
+                    match crate::script::answer_rustc_print(
+                        what,
+                        target,
+                        self.host,
+                        self.target,
+                        &env_refs,
+                        &args_refs,
+                    ) {
+                        Ok(text) => Ok(SpawnReply { status: 0, stdout: text.into_bytes(), stderr: Vec::new() }),
+                        Err(why) => Err(refused(format!("rustc --print={what} is not answered for traced build scripts ({why})"))),
+                    }
+                }
                 Ok(Ask::Compile(compile)) => {
                     let bytes: Vec<u8> = match compile.input {
                         Snippet::Stdin => Vec::new(),
@@ -1082,6 +1162,420 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     let stderr_text = String::from_utf8_lossy(&raw_err_tail).into_owned();
     let done = host.finish().map_err(|ended| map_ended(script.package, ended, stderr_text))?;
     driver.finish_done(done, script.key, shown_out, script.limits, alloc)
+}
+
+// ---- in-process `InprocTransport` fast path for `VerifiedSafe` build scripts ---------------
+
+trait InprocFrameHandler {
+    fn on_frame(&mut self, req: &[u8]) -> Result<(*const u8, usize), core::ffi::c_int>;
+}
+
+/// Thin single-lifetime wrapper passed as `ctx: *mut u8` to [`inproc_script_frame_trampoline`].
+struct InprocCtx<'c> {
+    handler: &'c mut dyn InprocFrameHandler,
+}
+
+/// Stack-local host state driven synchronously by [`inproc_script_frame_trampoline`] during one
+/// in-process `VerifiedSafe` build-script invocation.
+struct InprocScriptContext<'h, 'g, 'a, 's, P: Planted<ComptimePlant>> {
+    host: &'h mut Host<'g, 'a>,
+    driver: &'h mut TracedDriver<'s, P>,
+    alloc: Alloc<'a>,
+    started_at: Instant,
+    reply: AVec<'a, u8>,
+    error: Option<ComptimeScriptError>,
+    killed: bool,
+}
+
+impl<P: Planted<ComptimePlant>> InprocFrameHandler for InprocScriptContext<'_, '_, '_, '_, P> {
+    fn on_frame(&mut self, req: &[u8]) -> Result<(*const u8, usize), core::ffi::c_int> {
+        if self.error.is_some() || self.killed || self.host.state().ended() {
+            return Err(-1);
+        }
+        let body = match split_frame(req, WireLimits::SHIPPED) {
+            Ok(Some((body, consumed))) if consumed == req.len() => body,
+            Ok(Some(_)) | Ok(None) => {
+                self.error = Some(ComptimeScriptError::Wire {
+                    package: self.driver.package.to_owned(),
+                    error: WireError::Words,
+                });
+                return Err(-1);
+            }
+            Err(error) => {
+                self.error = Some(ComptimeScriptError::Wire {
+                    package: self.driver.package.to_owned(),
+                    error,
+                });
+                return Err(-1);
+            }
+        };
+        let now_ns = elapsed_nanos(self.started_at);
+        if let Err(error) = self.host.step(now_ns, Event::Frame(body)) {
+            self.error = Some(ComptimeScriptError::HostProtocol {
+                package: self.driver.package.to_owned(),
+                error,
+            });
+            return Err(-1);
+        }
+        self.reply.clear();
+        let reply = &mut self.reply;
+        match self.driver.drain_effects(self.host, now_ns, self.alloc, |frame| {
+            reply.extend_from_slice(frame);
+            Ok(())
+        }) {
+            Ok(true) => {
+                self.killed = true;
+                return Err(-1);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.error = Some(err);
+                return Err(-1);
+            }
+        }
+        if self.reply.is_empty() {
+            Ok((core::ptr::null(), 0))
+        } else {
+            Ok((self.reply.as_ptr(), self.reply.len()))
+        }
+    }
+}
+
+/// [`InprocFrameFn`] trampoline serving `blaze-comptime` wire frames directly in memory through
+/// [`Host`] and [`TracedDriver`] (0 `fork`/`exec`, 0 Seatbelt compile, 0 socketpair syscalls).
+unsafe extern "C" fn inproc_script_frame_trampoline(
+    ctx_ptr: *mut u8,
+    req_ptr: *const u8,
+    req_len: usize,
+    reply_ptr_out: *mut *const u8,
+    reply_len_out: *mut usize,
+) -> core::ffi::c_int {
+    if ctx_ptr.is_null() || reply_ptr_out.is_null() || reply_len_out.is_null() {
+        return -1;
+    }
+    // SAFETY: Checked non-null above; caller passes writable out-pointers for this call.
+    unsafe {
+        *reply_ptr_out = core::ptr::null();
+        *reply_len_out = 0;
+    }
+    if req_len == 0 || req_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: `ctx_ptr` points to the stack-local `InprocCtx` alive for the entire
+    // `run_traced_inproc_fn_planted` invocation; calls are serialized on one thread.
+    let ctx = unsafe { &mut *ctx_ptr.cast::<InprocCtx<'_>>() };
+    // SAFETY: Checked `req_len > 0` and `req_ptr` non-null; guest guarantees `[req_ptr..req_ptr+req_len]`
+    // is readable until this synchronous callback returns.
+    let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
+    match catch_unwind(AssertUnwindSafe(|| ctx.handler.on_frame(req))) {
+        Ok(Ok((ptr, len))) => {
+            // SAFETY: Checked non-null above; `ptr[..len]` points into `InprocScriptContext::reply`,
+            // valid until the next callback invocation.
+            unsafe {
+                *reply_ptr_out = ptr;
+                *reply_len_out = len;
+            }
+            0
+        }
+        Ok(Err(rc)) => rc,
+        Err(_) => -1,
+    }
+}
+
+/// RAII guard clearing the in-process callback hook on return or unwind so no dangling host
+/// context pointer can outlive a single invocation.
+struct InprocClearGuard(Option<InprocClearFn>);
+
+impl Drop for InprocClearGuard {
+    fn drop(&mut self) {
+        if let Some(clear) = self.0 {
+            // SAFETY: Called on the same thread immediately after the invocation finishes or unwinds.
+            unsafe { clear() };
+        }
+    }
+}
+
+/// Owned `dlopen` handle closed on drop when an in-process build-script invocation finishes.
+struct InprocLibGuard {
+    handle: *mut c_void,
+}
+
+impl Drop for InprocLibGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned non-null by `dlopen` in `run_traced_inproc`.
+            unsafe {
+                blaze_sys::posix::thread::dlclose(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const fn inproc_dlopen_flags() -> core::ffi::c_int {
+    use blaze_sys::posix::thread::RtldFlags;
+    RtldFlags::LOCAL.with(RtldFlags::NOW).bits()
+}
+
+#[cfg(target_os = "linux")]
+const fn inproc_dlopen_flags() -> core::ffi::c_int {
+    blaze_sys::posix::thread::RTLD_LOCAL | blaze_sys::posix::thread::RTLD_NOW
+}
+
+fn last_dlerror() -> String {
+    // SAFETY: `dlerror()` returns null or a valid thread-local NUL-terminated string valid until
+    // the next `dl*` call on this thread; we copy it immediately into an owned `String`.
+    let ptr = unsafe { blaze_sys::posix::thread::dlerror() };
+    if ptr.is_null() {
+        return "unknown dynamic loader error".to_owned();
+    }
+    // SAFETY: Checked non-null above; `dlerror` guarantees NUL termination.
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+fn panic_payload_text(payload: &(dyn core::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "in-process build script panicked".to_owned()
+    }
+}
+
+/// Runs a `VerifiedSafe` build script in-process against pre-resolved C-ABI hooks (`install`,
+/// `entry`, optional `clear`) inside `panic::catch_unwind` (Rule 20), serving every
+/// `blaze-comptime` frame synchronously in memory through [`Host`] and [`TracedDriver`].
+///
+/// # Safety
+///
+/// `install`, `entry`, and `clear` must obey the [`InprocInstallFn`], [`InprocScriptMainFn`],
+/// and [`InprocClearFn`] C-ABI contracts and be safe to invoke on the current worker thread.
+pub unsafe fn run_traced_inproc_fn<'a>(
+    script: &TracedScript<'_>,
+    install: InprocInstallFn,
+    entry: InprocScriptMainFn,
+    clear: Option<InprocClearFn>,
+    alloc: Alloc<'a>,
+) -> Result<ScriptRun<'a>, ComptimeScriptError> {
+    // SAFETY: Caller upholds the C-ABI safety contract for `install`, `entry`, and `clear`.
+    unsafe { run_traced_inproc_fn_planted(script, install, entry, clear, NoPlant, alloc) }
+}
+
+/// Planted-bug seam for [`run_traced_inproc_fn`], used by DST parity controls in
+/// `comptime_script_tests.rs` (Rule 43).
+///
+/// # Safety
+///
+/// Same safety contract as [`run_traced_inproc_fn`].
+pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
+    script: &TracedScript<'_>,
+    install: InprocInstallFn,
+    entry: InprocScriptMainFn,
+    clear: Option<InprocClearFn>,
+    plant: P,
+    alloc: Alloc<'a>,
+) -> Result<ScriptRun<'a>, ComptimeScriptError> {
+    let shown_out = script
+        .env
+        .get("OUT_DIR")
+        .ok_or_else(|| ComptimeScriptError::MissingVar { package: script.package.to_owned(), name: "OUT_DIR" })?;
+
+    let backing = TracedGrantBacking::prepare(script.package, script.root, script.env, script.deps, alloc)?;
+    let slices = TracedGrantSlices::new(&backing, alloc)?;
+    let grants = slices.grants(script.package, script.key, script.limits, script.deadline, script.fuel)?;
+    let mut host = Host::new(HostOpts { grants, wire: WireLimits::SHIPPED, alloc });
+    let mut driver = TracedDriver::new_planted(
+        script.package,
+        script.tree,
+        script.root,
+        script.deps,
+        script.env,
+        script.target,
+        script.host,
+        script.c_mode,
+        script.pins,
+        script.table,
+        plant,
+    );
+
+    let started_at = Instant::now();
+    let (call_result, host_error) = {
+        let mut state = InprocScriptContext {
+            host: &mut host,
+            driver: &mut driver,
+            alloc,
+            started_at,
+            reply: OwnVec::new_in(alloc),
+            error: None,
+            killed: false,
+        };
+        let result = {
+            let mut ctx = InprocCtx { handler: &mut state };
+            let ctx_ptr = core::ptr::from_mut(&mut ctx).cast::<u8>();
+            let _clear_guard = InprocClearGuard(clear);
+            catch_unwind(AssertUnwindSafe(|| -> Result<i32, ComptimeScriptError> {
+                // SAFETY: `ctx_ptr` points to `ctx`, alive until after `catch_unwind` exits and
+                // `_clear_guard` drops.
+                let rc = unsafe { install(inproc_script_frame_trampoline, ctx_ptr) };
+                if rc != 0 {
+                    return Err(ComptimeScriptError::Inproc {
+                        package: script.package.to_owned(),
+                        why: format!("{INPROC_INSTALL_SYMBOL} returned {rc}"),
+                    });
+                }
+                // SAFETY: `install` succeeded; `entry` runs serialized on this thread under
+                // `catch_unwind` (Rule 20).
+                let exit_code = unsafe { entry() };
+                Ok(exit_code)
+            }))
+        };
+        (result, state.error.take())
+    };
+
+    if let Some(err) = host_error {
+        return Err(err);
+    }
+
+    let mut panic_stderr = String::new();
+    match call_result {
+        Ok(Ok(exit_code)) => {
+            if !host.state().ended() {
+                let mut exit_frame: AVec<'_, u8> = OwnVec::new_in(alloc);
+                write_call(&Call::Exit { code: exit_code }, &mut exit_frame, WireLimits::SHIPPED).map_err(
+                    |error| ComptimeScriptError::Wire { package: script.package.to_owned(), error },
+                )?;
+                let body = split_frame(&exit_frame, WireLimits::SHIPPED)
+                    .map_err(|error| ComptimeScriptError::Wire { package: script.package.to_owned(), error })?
+                    .map(|(body, _)| body)
+                    .ok_or_else(|| ComptimeScriptError::Wire {
+                        package: script.package.to_owned(),
+                        error: WireError::Words,
+                    })?;
+                let now_ns = elapsed_nanos(started_at);
+                host.step(now_ns, Event::Frame(body)).map_err(|error| ComptimeScriptError::HostProtocol {
+                    package: script.package.to_owned(),
+                    error,
+                })?;
+                let _ = driver.drain_effects(&mut host, now_ns, alloc, |_| Ok(()))?;
+            }
+        }
+        Ok(Err(install_err)) => {
+            if !host.state().ended() {
+                return Err(install_err);
+            }
+        }
+        Err(payload) => {
+            let msg = panic_payload_text(&*payload);
+            if !host.state().ended() {
+                return Err(ComptimeScriptError::Crashed {
+                    package: script.package.to_owned(),
+                    crash: Crash::Gone,
+                    stderr: msg,
+                });
+            }
+            panic_stderr = msg;
+        }
+    }
+
+    let done = host.finish().map_err(|ended| map_ended(script.package, ended, panic_stderr))?;
+    driver.finish_done(done, script.key, shown_out, script.limits, alloc)
+}
+
+/// Runs a compiled `VerifiedSafe` build-script shared library (`script.dylib` / `script.so`)
+/// directly in-process via `dlopen` + `dlsym` + [`run_traced_inproc_fn`] (zero `fork`/`exec`,
+/// zero Seatbelt compile, zero temp dir staging, zero socketpair syscalls).
+///
+/// Verifies parent directory and library permissions (`mode & 0o022 == 0`, matching owner uid,
+/// regular file) before calling `dlopen` (Trust rule).
+pub fn run_traced_inproc<'a>(
+    script: &TracedScript<'_>,
+    dylib_path: &str,
+    alloc: Alloc<'a>,
+) -> Result<ScriptRun<'a>, ComptimeScriptError> {
+    let fail = |why: String| ComptimeScriptError::Inproc { package: script.package.to_owned(), why };
+    let path = Path::new(dylib_path);
+    let parent = path.parent().ok_or_else(|| fail(format!("{dylib_path}: has no parent directory")))?;
+    let dir_meta = fs::metadata(parent).map_err(|e| fail(format!("{}: {e}", parent.display())))?;
+    if dir_meta.mode() & 0o022 != 0 {
+        return Err(fail(format!(
+            "{}: mode {:o} lets group or others write it; refusing in-process dlopen",
+            parent.display(),
+            dir_meta.mode() & 0o7777
+        )));
+    }
+    let meta = fs::metadata(path).map_err(|e| fail(format!("{dylib_path}: {e}")))?;
+    if !meta.is_file() {
+        return Err(fail(format!("{dylib_path}: is not a regular file")));
+    }
+    if meta.mode() & 0o022 != 0 || meta.uid() != dir_meta.uid() {
+        return Err(fail(format!(
+            "{dylib_path}: untrusted permissions (mode {:o}, uid {} != dir uid {})",
+            meta.mode() & 0o7777,
+            meta.uid(),
+            dir_meta.uid()
+        )));
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| fail(format!("{dylib_path}: path contains interior NUL byte")))?;
+    let c_install = CString::new(INPROC_INSTALL_SYMBOL)
+        .map_err(|_| fail("invalid install symbol name".to_owned()))?;
+    let c_entry = CString::new(INPROC_SCRIPT_ENTRY_SYMBOL)
+        .map_err(|_| fail("invalid entry symbol name".to_owned()))?;
+    let c_clear = CString::new(INPROC_CLEAR_SYMBOL)
+        .map_err(|_| fail("invalid clear symbol name".to_owned()))?;
+
+    // SAFETY: Clear stale `dlerror` and open the verified shared library with `RTLD_LOCAL | RTLD_NOW`.
+    let handle = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlopen(c_path.as_ptr(), inproc_dlopen_flags())
+    };
+    if handle.is_null() {
+        return Err(fail(format!("dlopen({dylib_path}) failed: {}", last_dlerror())));
+    }
+    let lib = InprocLibGuard { handle };
+
+    // SAFETY: `lib.handle` is a live `dlopen` handle and `c_install` is NUL-terminated.
+    let install_sym = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlsym(lib.handle, c_install.as_ptr())
+    };
+    if install_sym.is_null() {
+        return Err(fail(format!("dlsym({INPROC_INSTALL_SYMBOL}) in {dylib_path} failed: {}", last_dlerror())));
+    }
+
+    // SAFETY: `lib.handle` is a live `dlopen` handle and `c_entry` is NUL-terminated.
+    let entry_sym = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlsym(lib.handle, c_entry.as_ptr())
+    };
+    if entry_sym.is_null() {
+        return Err(fail(format!("dlsym({INPROC_SCRIPT_ENTRY_SYMBOL}) in {dylib_path} failed: {}", last_dlerror())));
+    }
+
+    // SAFETY: `lib.handle` is a live `dlopen` handle and `c_clear` is NUL-terminated (optional).
+    let clear_sym = unsafe {
+        let _ = blaze_sys::posix::thread::dlerror();
+        blaze_sys::posix::thread::dlsym(lib.handle, c_clear.as_ptr())
+    };
+
+    // SAFETY: `dlsym` returned non-null symbols matching the C-ABI signatures exported by
+    // `blaze-comptime-sys` and the compiled `VerifiedSafe` build-script shared library.
+    let install: InprocInstallFn = unsafe { core::mem::transmute::<*mut c_void, InprocInstallFn>(install_sym) };
+    // SAFETY: As above.
+    let entry: InprocScriptMainFn = unsafe { core::mem::transmute::<*mut c_void, InprocScriptMainFn>(entry_sym) };
+    let clear: Option<InprocClearFn> = if clear_sym.is_null() {
+        None
+    } else {
+        // SAFETY: As above.
+        Some(unsafe { core::mem::transmute::<*mut c_void, InprocClearFn>(clear_sym) })
+    };
+
+    // SAFETY: `lib` remains alive across the entire call and symbols were resolved from it.
+    let result = unsafe { run_traced_inproc_fn(script, install, entry, clear, alloc) };
+    drop(lib);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

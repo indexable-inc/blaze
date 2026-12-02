@@ -301,6 +301,10 @@ impl crate::front_load::OpenByNeed for HeadsScopeRecords<'_, '_, '_, '_> {
     ) -> Option<Result<blaze_scope::items_record::CurrentFile<'s>, blaze_scope::items_record::ItemsRecordError>> {
         self.lazy.pack_file_items_with_cx(cx, world_at, nfiles, file, expected_surface, edition, text, known_digest, verify_digest, bump)
     }
+
+    fn expansion_cache(&self) -> Option<&crate::front_load::SharedExpansionCache> {
+        self.lazy.expansion_cache()
+    }
 }
 
 /// Builds crate `at`'s check scope lazily: opens crate `at` and any workspace member crates in
@@ -736,6 +740,10 @@ pub(crate) struct HeadsStage {
     reader_blooms: blaze_own::Vec<(CellId, Name, blaze_engine::ModBloom), Global>,
     /// Optional incremental delta-rebuild inputs for `ImplBucket` tasks (`ImplTables::delta`).
     prev_impl_deltas: std::vec::Vec<PrevImplDelta, Global>,
+    /// Command/stage-scoped expansion cache wired into `HeadsScopeRecords` -> `StoreLoad` so
+    /// compressed and uncompressed macro expansions decode at most once across `Heads` and
+    /// `Bodies` (zero cross-command state, rule 51).
+    expansion_cache: Option<blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>>,
 }
 
 impl HeadsStage {
@@ -755,7 +763,14 @@ impl HeadsStage {
             task_labels: std::vec::Vec::new_in(Global),
             reader_blooms: blaze_own::Vec::new_in(Global),
             prev_impl_deltas: std::vec::Vec::new_in(Global),
+            expansion_cache: None,
         }
+    }
+
+    /// Attaches a command-scoped [`crate::front_load::SharedExpansionCache`] shared with `Bodies`
+    /// (zero cross-command state, rule 51).
+    pub(crate) fn set_expansion_cache(&mut self, cache: blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>) {
+        self.expansion_cache = Some(cache);
     }
 
     /// Deduplicated, bitwise-OR-unioned `(CellId, reader, ModBloom)` triples collected from
@@ -1114,7 +1129,13 @@ impl HeadsStage {
         for (input, records) in cache.slots().iter().copied().flatten() {
             listings.record_scope_key(records.key, input.at);
         }
-        let lazy = heads_lazy.get_or_insert_with(|| crate::front_load::ScopeRecords::new(lazy_snap.as_ref(), CrateGraph::len(&list), heap));
+        let exp_cache = self.expansion_cache.get_or_insert_with(|| {
+            blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
+        });
+        let lazy = heads_lazy.get_or_insert_with(|| {
+            crate::front_load::ScopeRecords::new(lazy_snap.as_ref(), CrateGraph::len(&list), heap)
+                .with_expansion_cache(blaze_own::Share::share(exp_cache))
+        });
         let lazy_before = lazy.counts();
         let scope_records = HeadsScopeRecords::new(cache, lazy, CrateGraph::len(&list), at_phase);
         let scope_records = &scope_records;
@@ -5012,7 +5033,13 @@ impl HeadsStage {
                 }
             }
         }
-        let lazy = heads_lazy.get_or_insert_with(|| crate::front_load::ScopeRecords::new(lazy_snap, CrateGraph::len(&list), heap));
+        let exp_cache = self.expansion_cache.get_or_insert_with(|| {
+            blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
+        });
+        let lazy = heads_lazy.get_or_insert_with(|| {
+            crate::front_load::ScopeRecords::new(lazy_snap, CrateGraph::len(&list), heap)
+                .with_expansion_cache(blaze_own::Share::share(exp_cache))
+        });
         let lazy_before = lazy.counts();
         let scope_records = HeadsScopeRecords::new(cache, lazy, CrateGraph::len(&list), at_phase);
         let scope_records = &scope_records;

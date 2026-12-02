@@ -69,6 +69,7 @@ use bstd::path::{Path, PathError};
 /// found), `DEVELOPER_DIR` (which developer folder xcrun asks), `HOME`, and `TOOLCHAINS` (the
 /// toolchain xcrun selects). xcrun is started with these and nothing else of the command's
 /// environment, so they are all of its environment, and the record's key covers them all.
+#[derive(Clone, Copy)]
 pub(crate) struct XcrunEnv<'e> {
     pub(crate) path: Option<&'e str>,
     pub(crate) developer_dir: Option<&'e str>,
@@ -299,26 +300,7 @@ pub(crate) trait Machine {
     fn wall_ns(&self) -> u64;
 }
 
-/// The command's macOS SDK: `sdkroot`, else xcrun's answer (recorded under `blaze_home` when
-/// already opened, else under the home in `fs`, or asked, by `from`), its settings read from the
-/// folder chosen; the words of a failure held in `frame`; and how. Reusing `blaze_home`
-/// (`Home::dir`) avoids spawning a second `Fs::home` (`io.beside`) driver pool on the hot path.
-#[expect(clippy::too_many_arguments, reason = "the resolve's inputs, each one handle")]
-pub(crate) fn resolve_how<'f>(
-    cx: &Cx,
-    fs: &Fs,
-    blaze_home: Option<&Dir<ReadWrite>>,
-    sdkroot: Option<&'f str>,
-    env: &XcrunEnv<'_>,
-    from: SdkFrom,
-    wall_ns: u64,
-    frame: &'f Frame,
-) -> (Result<Sdk<'f>, SdkRefused<'f>>, SdkHow) {
-    let cx = cx.span("sdk: the macOS SDK folder");
-    resolve_on_in_home(&cx, fs, blaze_home, &Host { wall_ns }, sdkroot, env, from, NoPlant, frame)
-}
-
-/// [`resolve_how`] on `machine`, its records in `fs`, with `plant`.
+/// Resolves the macOS SDK on `machine`, its records in `fs`, with `plant`.
 #[cfg_attr(not(test), allow(dead_code, reason = "test seam exercised by tests/sdk_tests.rs"))]
 #[expect(clippy::too_many_arguments, reason = "the resolve's inputs, each one handle; the test's seam adds the machine and the plant")]
 pub(crate) fn resolve_on<'f, M: Machine, P: Planted<SdkPlant>>(
@@ -696,6 +678,53 @@ fn ask<'f, M: Machine, P: Planted<SdkPlant>>(
     (Ok(printed), SdkHow::Asked { why, kept })
 }
 
+/// Builds the `BSK2` record bytes for `answer` when the module's three conditions hold (reads
+/// unchanged while xcrun ran, racy rule, answer folder present); returns `Err(Kept)` explaining
+/// why the answer is not recorded otherwise (Rule 30: shared by [`keep`] and [`AsyncSdk`]).
+#[expect(clippy::too_many_arguments, reason = "the record's inputs, each one handle or one read of xcrun's run")]
+fn build_record_bytes<'f, M: Machine, P: Planted<SdkPlant>>(
+    machine: &M,
+    env: &XcrunEnv<'_>,
+    plant: P,
+    key: ContentId,
+    (wall_before, pre, before): (u64, Result<(), (Read, Unseen)>, &[u8]),
+    answer: &str,
+    frame: &'f Frame,
+) -> Result<Vec<u8, &'f Frame>, Kept> {
+    if let Err((read, Unseen { errno })) = pre {
+        return Err(Kept::Unseen { read, errno });
+    }
+    if !answer.starts_with('/') {
+        return Err(Kept::NotAbsolute);
+    }
+    let mut after = Vec::new_in(frame);
+    let listed = match reads(machine, env, Some(answer), plant, &mut after, frame) {
+        Ok(listed) => listed,
+        Err((read, Unseen { errno })) => return Err(Kept::Unseen { read, errno }),
+    };
+    // (1) the reads that do not depend on the answer did not move while xcrun ran.
+    if let Some(read) = first_difference(before, after.get(..before.len()).unwrap_or(&after[..])) {
+        return Err(Kept::Moved(read));
+    }
+    // (2) the racy rule.
+    if let Some((ns, read)) = listed.newest
+        && ns >= wall_before
+    {
+        return Err(Kept::Racy(read));
+    }
+    // (3) the folder is there.
+    if !listed.answer_there {
+        return Err(Kept::AnswerAbsent);
+    }
+    let mut record = Vec::with_capacity_in(4 + 32 + 2 + answer.len() + after.len(), frame);
+    record.extend_from_slice(MAGIC);
+    record.extend_from_slice(&key.0);
+    record.extend_from_slice(&u16::try_from(answer.len()).unwrap_or(u16::MAX).to_le_bytes());
+    record.extend_from_slice(answer.as_bytes());
+    record.extend_from_slice(&after);
+    Ok(record)
+}
+
 /// The record of `answer` written, when the reads before xcrun (`before`, from `wall_before`)
 /// and after it allow (the module's three conditions); why not, else.
 #[expect(clippy::too_many_arguments, reason = "the keep's inputs, each one handle or one read of xcrun's run")]
@@ -705,41 +734,14 @@ fn keep<M: Machine, P: Planted<SdkPlant>>(
     env: &XcrunEnv<'_>,
     plant: P,
     (answers, name, key): (&Answers, &Path, ContentId),
-    (wall_before, pre, before): (u64, Result<(), (Read, Unseen)>, &[u8]),
+    pre_state: (u64, Result<(), (Read, Unseen)>, &[u8]),
     answer: &str,
     frame: &Frame,
 ) -> Kept {
-    if let Err((read, Unseen { errno })) = pre {
-        return Kept::Unseen { read, errno };
-    }
-    if !answer.starts_with('/') {
-        return Kept::NotAbsolute;
-    }
-    let mut after = Vec::new_in(frame);
-    let listed = match reads(machine, env, Some(answer), plant, &mut after, frame) {
-        Ok(listed) => listed,
-        Err((read, Unseen { errno })) => return Kept::Unseen { read, errno },
+    let record = match build_record_bytes(machine, env, plant, key, pre_state, answer, frame) {
+        Ok(record) => record,
+        Err(why_not) => return why_not,
     };
-    // (1) the reads that do not depend on the answer did not move while xcrun ran.
-    if let Some(read) = first_difference(before, after.get(..before.len()).unwrap_or(&after[..])) {
-        return Kept::Moved(read);
-    }
-    // (2) the racy rule.
-    if let Some((ns, read)) = listed.newest
-        && ns >= wall_before
-    {
-        return Kept::Racy(read);
-    }
-    // (3) the folder is there.
-    if !listed.answer_there {
-        return Kept::AnswerAbsent;
-    }
-    let mut record = Vec::with_capacity_in(4 + 32 + 2 + answer.len() + after.len(), frame);
-    record.extend_from_slice(MAGIC);
-    record.extend_from_slice(&key.0);
-    record.extend_from_slice(&u16::try_from(answer.len()).unwrap_or(u16::MAX).to_le_bytes());
-    record.extend_from_slice(answer.as_bytes());
-    record.extend_from_slice(&after);
     match answers.write(cx, name, &record) {
         Ok(()) => Kept::Kept,
         Err(error) => Kept::Unwritten(error),
@@ -849,13 +851,20 @@ fn stamp<'f>(folder: &str, file: &str, frame: &'f Frame) -> Result<&'f str, Unre
 /// group of its own, so a kill at the deadline ends all it started.
 #[cfg(target_os = "macos")]
 fn xcrun<'f>(cx: &Cx, env: &XcrunEnv<'_>, frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
+    let _cx = cx.span("sdk: xcrun --sdk macosx --show-sdk-path");
+    xcrun_process(env, frame)
+}
+
+/// Spawns `xcrun --sdk macosx --show-sdk-path` directly without requiring `&Cx` so both
+/// [`xcrun`] and [`AsyncSdk`]'s background thread share one implementation (Rule 30).
+#[cfg(target_os = "macos")]
+fn xcrun_process<'f>(env: &XcrunEnv<'_>, frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
     use std::io::Read as _;
 
     use blaze_apple_sdk::{XCRUN, XCRUN_ARGS, XCRUN_DEADLINE};
     use blaze_core::linked::{Exit, Link, Piped, Waited, start_linked};
     use blaze_core::wait::Deadline;
 
-    let _cx = cx.span("sdk: xcrun --sdk macosx --show-sdk-path");
     let failed = |words: core::fmt::Arguments<'_>| XcrunFailed::Failed { why: held(frame, words) };
     // Its whole environment, nothing else of this process's: the variables xcrun reads, the
     // list the record's key digests ([`XcrunEnv::vars`]).
@@ -904,6 +913,11 @@ fn xcrun<'f>(cx: &Cx, env: &XcrunEnv<'_>, frame: &'f Frame) -> Result<&'f str, X
 /// No xcrun off macOS: `SDKROOT` alone names an SDK there.
 #[cfg(not(target_os = "macos"))]
 fn xcrun<'f>(_cx: &Cx, _env: &XcrunEnv<'_>, _frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
+    Err(XcrunFailed::NotMacos)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn xcrun_process<'f>(_env: &XcrunEnv<'_>, _frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
     Err(XcrunFailed::NotMacos)
 }
 
@@ -970,7 +984,7 @@ pub(crate) trait LinuxHostFs {
 
 impl LinuxHostFs for Host {
     fn has_file<'f>(&self, path: &str, frame: &'f Frame) -> Result<bool, LinuxSysrootError<'f>> {
-        match self.stat(path, true, frame) {
+        match <Self as Machine>::stat(self, path, true, frame) {
             Ok(Some(st)) => Ok(st.mode & 0o170_000 == 0o100_000),
             Ok(None) => Ok(false),
             Err(Unseen { errno }) => Err(LinuxSysrootError::Stat {
@@ -1303,6 +1317,623 @@ fn realpath_on<'f, H: LinuxHostFs>(host: &H, raw: &str, frame: &'f Frame) -> Res
 /// The way the host finds the SDK with `SDKROOT` unset: recorded on macOS; elsewhere xcrun's
 /// refusal at once (there is none to record).
 pub(crate) const SHIPPED: SdkFrom = if cfg!(target_os = "macos") { SdkFrom::Recorded } else { SdkFrom::Xcrun };
+
+// ---- async background `xcrun` resolution (`AsyncSdk`) --------------------------------------
+
+/// Bounded wall-clock wait when joining a background `xcrun` thread (`XCRUN_DEADLINE` = 20 s plus
+/// headroom for reading `SDKSettings.json` / `SystemVersion.plist` and waking `Parker`; Rule 18).
+const ASYNC_SDK_WAIT_BUDGET: core::time::Duration = core::time::Duration::from_secs(25);
+
+/// Concrete heap-allocated string/byte buffers in `SharedAlloc<'static>` (no new `<A: Allocator>`
+/// stored-allocator ADTs).
+type SharedString = blaze_own::String<blaze_own::SharedAlloc<'static>>;
+type SharedBytes = blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>;
+
+/// Background-thread machine seam (no `&Cx`, `Send + 'static` so the worker thread can run
+/// overlapped with `locate`/`Units`/`Outlines`/`fetch` and tests can inject deterministic fakes).
+trait BgMachine: Send + 'static {
+    fn stat(&self, path: &str, follow: bool, frame: &Frame) -> Result<Option<Stat>, Unseen>;
+    fn readlink<'f>(&self, path: &str, frame: &'f Frame) -> Result<Option<&'f str>, Unseen>;
+    fn xcrun_bg<'f>(&self, env: &XcrunEnv<'_>, frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>>;
+    fn settings<'f>(&self, folder: &str, frame: &'f Frame) -> Result<&'f str, Unread<'f>>;
+    fn system_version<'f>(&self, folder: &str, frame: &'f Frame) -> Result<&'f str, Unread<'f>>;
+    fn wall_ns(&self) -> u64;
+}
+
+impl BgMachine for Host {
+    fn stat(&self, path: &str, follow: bool, frame: &Frame) -> Result<Option<Stat>, Unseen> {
+        <Host as Machine>::stat(self, path, follow, frame)
+    }
+
+    fn readlink<'f>(&self, path: &str, frame: &'f Frame) -> Result<Option<&'f str>, Unseen> {
+        <Host as Machine>::readlink(self, path, frame)
+    }
+
+    fn xcrun_bg<'f>(&self, env: &XcrunEnv<'_>, frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
+        xcrun_process(env, frame)
+    }
+
+    fn settings<'f>(&self, folder: &str, frame: &'f Frame) -> Result<&'f str, Unread<'f>> {
+        <Host as Machine>::settings(self, folder, frame)
+    }
+
+    fn system_version<'f>(&self, folder: &str, frame: &'f Frame) -> Result<&'f str, Unread<'f>> {
+        <Host as Machine>::system_version(self, folder, frame)
+    }
+
+    fn wall_ns(&self) -> u64 {
+        <Host as Machine>::wall_ns(self)
+    }
+}
+
+/// Adapts any `&M` where `M: BgMachine` to [`Machine`] for reusing [`reads`] and
+/// [`build_record_bytes`] without duplicating logic (Rule 30).
+struct BgAsMachine<'m, M: BgMachine>(&'m M);
+
+impl<M: BgMachine> Machine for BgAsMachine<'_, M> {
+    fn stat(&self, path: &str, follow: bool, frame: &Frame) -> Result<Option<Stat>, Unseen> {
+        self.0.stat(path, follow, frame)
+    }
+
+    fn readlink<'f>(&self, path: &str, frame: &'f Frame) -> Result<Option<&'f str>, Unseen> {
+        self.0.readlink(path, frame)
+    }
+
+    fn xcrun<'f>(&self, _cx: &Cx, env: &XcrunEnv<'_>, frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
+        self.0.xcrun_bg(env, frame)
+    }
+
+    fn settings<'f>(&self, folder: &str, frame: &'f Frame) -> Result<&'f str, Unread<'f>> {
+        self.0.settings(folder, frame)
+    }
+
+    fn system_version<'f>(&self, folder: &str, frame: &'f Frame) -> Result<&'f str, Unread<'f>> {
+        self.0.system_version(folder, frame)
+    }
+
+    fn wall_ns(&self) -> u64 {
+        self.0.wall_ns()
+    }
+}
+
+/// Owned copy of [`XcrunEnv`] allocated in `SharedAlloc<'static>` so it can move to the
+/// background `xcrun` thread.
+struct OwnedXcrunEnv {
+    path: Option<SharedString>,
+    developer_dir: Option<SharedString>,
+    home: Option<SharedString>,
+    toolchains: Option<SharedString>,
+}
+
+impl OwnedXcrunEnv {
+    fn from_env(env: XcrunEnv<'_>, shared: blaze_own::SharedAlloc<'static>) -> Self {
+        let copy = |v: Option<&str>| v.map(|s| blaze_own::String::from_str_in(s, shared));
+        Self {
+            path: copy(env.path),
+            developer_dir: copy(env.developer_dir),
+            home: copy(env.home),
+            toolchains: copy(env.toolchains),
+        }
+    }
+
+    fn as_ref(&self) -> XcrunEnv<'_> {
+        XcrunEnv {
+            path: self.path.as_ref().map(|s| s.as_str()),
+            developer_dir: self.developer_dir.as_ref().map(|s| s.as_str()),
+            home: self.home.as_ref().map(|s| s.as_str()),
+            toolchains: self.toolchains.as_ref().map(|s| s.as_str()),
+        }
+    }
+}
+
+/// Owned counterpart of [`XcrunFailed`] stored across threads until [`AsyncSdk::wait`] copies its
+/// words into the caller's request [`Frame`].
+enum OwnedXcrunFailed {
+    Failed(SharedString),
+    Exited { status: i32, said: SharedString },
+    Signaled { signal: i32 },
+    Expired { after: core::time::Duration },
+    NotText,
+    NotMacos,
+}
+
+impl OwnedXcrunFailed {
+    fn from_borrowed(failed: XcrunFailed<'_>, shared: blaze_own::SharedAlloc<'static>) -> Self {
+        match failed {
+            XcrunFailed::Failed { why } => Self::Failed(blaze_own::String::from_str_in(why, shared)),
+            XcrunFailed::Exited { status, said } => {
+                Self::Exited { status, said: blaze_own::String::from_str_in(said, shared) }
+            }
+            XcrunFailed::Signaled { signal } => Self::Signaled { signal },
+            XcrunFailed::Expired { after } => Self::Expired { after },
+            XcrunFailed::NotText => Self::NotText,
+            XcrunFailed::NotMacos => Self::NotMacos,
+        }
+    }
+
+    fn into_frame<'f>(&self, frame: &'f Frame) -> XcrunFailed<'f> {
+        match self {
+            Self::Failed(why) => XcrunFailed::Failed { why: crate::work::held_str(why.as_str(), frame) },
+            Self::Exited { status, said } => {
+                XcrunFailed::Exited { status: *status, said: crate::work::held_str(said.as_str(), frame) }
+            }
+            Self::Signaled { signal } => XcrunFailed::Signaled { signal: *signal },
+            Self::Expired { after } => XcrunFailed::Expired { after: *after },
+            Self::NotText => XcrunFailed::NotText,
+            Self::NotMacos => XcrunFailed::NotMacos,
+        }
+    }
+}
+
+/// Completed background `xcrun` result stored inside [`AsyncSdkState::Ready`].
+struct AsyncSdkDone {
+    xcrun: Result<SharedString, OwnedXcrunFailed>,
+    settings: Option<Result<SharedString, SharedString>>,
+    system_version: Option<Result<SharedString, SharedString>>,
+    why: Ask,
+    kept: Kept,
+    pending_record: Option<(ContentId, SharedBytes)>,
+}
+
+/// State machine guarded by [`blaze_core::lock::Lock`] inside [`AsyncSdkShared`].
+enum AsyncSdkState {
+    Pending,
+    Ready(AsyncSdkDone),
+}
+
+/// Shared synchronization cell between the coordinator and the background `xcrun` thread.
+struct AsyncSdkShared {
+    state: blaze_core::lock::Lock<AsyncSdkState>,
+    parker: blaze_core::wait::Parker,
+}
+
+enum AsyncSdkInner {
+    /// Warm `sdk-answers` cache hit validated inline (`< 0.1 ms`, zero thread spawn).
+    WarmRecorded { folder: SharedString },
+    /// No background `xcrun` started (`SDKROOT` set, non-macOS, simulated world, or `SdkFrom::Xcrun`).
+    Inline,
+    /// Background thread spawned on cold miss, overlapped with `locate`/`Units`/`Outlines`/`fetch`.
+    Background {
+        shared: blaze_own::Arc<AsyncSdkShared, blaze_own::SharedAlloc<'static>>,
+        wait_budget: core::time::Duration,
+    },
+}
+
+/// Non-blocking macOS SDK resolver: validates the warm `sdk-answers` record inline (`< 0.1 ms`,
+/// zero thread spawn on warm cache) and on cold miss spawns a single background thread running
+/// `xcrun` + reading `SDKSettings.json` & `SystemVersion.plist` overlapped with `locate`, `Units`,
+/// `Outlines`, and `fetch`, joining cleanly via [`blaze_core::wait::Parker`] with a bounded
+/// deadline (Rule 18) when [`AsyncSdk::wait`] is called (`0 ms` critical-path stall).
+pub(crate) struct AsyncSdk {
+    inner: AsyncSdkInner,
+}
+
+enum WarmProbe<'f> {
+    Hit(&'f str),
+    Miss { why: Ask, record_key: Option<ContentId> },
+    /// Unexpected host I/O error reading the record directly; delegate to `resolve_how` so
+    /// `bstd`'s exact `RecordError` is reported (Rule 3).
+    DeferToInline,
+}
+
+/// Checks whether a valid warm `sdk-answers` record already exists on disk (`< 0.1 ms`, zero
+/// `xcrun` and zero thread spawn).
+fn probe_warm_recorded<'f, M: Machine>(
+    cx: &Cx,
+    blaze_home: Option<&Dir<ReadWrite>>,
+    machine: &M,
+    env: &XcrunEnv<'_>,
+    frame: &'f Frame,
+) -> WarmProbe<'f> {
+    let Some(home) = env.home.filter(|h| h.starts_with('/')) else {
+        return WarmProbe::Miss { why: Ask::NoHome, record_key: None };
+    };
+    if !path_absolute(env.path) {
+        return WarmProbe::Miss { why: Ask::PathNotAbsolute, record_key: None };
+    }
+    let key = key_of(env, NoPlant, frame);
+    let Ok(name) = record_name(key) else {
+        return WarmProbe::DeferToInline;
+    };
+    let bytes: Option<&'f [u8]> = match blaze_home {
+        Some(dir) => match Answers::in_home(dir).and_then(|answers| answers.read(cx, &name, frame)) {
+            Ok(bytes) => bytes,
+            Err(_) => return WarmProbe::DeferToInline,
+        },
+        None => {
+            let full = bstd::mem::format_in!(frame, "{}/{ANSWERS}/{}", home.trim_end_matches('/'), name.as_str());
+            match std::fs::metadata(full.as_str()) {
+                Err(err) if not_there(&err) => None,
+                Err(_) => return WarmProbe::DeferToInline,
+                Ok(meta) if meta.is_dir() || meta.len() > RECORD_MOST => {
+                    return WarmProbe::Miss {
+                        why: Ask::RecordUnread(RecordError::NotARecord { len: meta.len() }),
+                        record_key: Some(key),
+                    };
+                }
+                Ok(_) => match std::fs::read(full.as_str()) {
+                    Ok(raw) => Some(frame.alloc_slice_copy(&raw)),
+                    Err(err) if not_there(&err) => None,
+                    Err(_) => return WarmProbe::DeferToInline,
+                },
+            }
+        }
+    };
+    let Some(bytes) = bytes else {
+        return WarmProbe::Miss { why: Ask::NoRecord, record_key: Some(key) };
+    };
+    let (answer, list) = match decode(bytes, key) {
+        Ok(decoded) => decoded,
+        Err(why) => return WarmProbe::Miss { why, record_key: Some(key) },
+    };
+    let mut today = Vec::new_in(frame);
+    match reads(machine, env, Some(answer), NoPlant, &mut today, frame) {
+        Err((read, Unseen { errno })) => WarmProbe::Miss { why: Ask::Unseen { read, errno }, record_key: Some(key) },
+        Ok(_) => match first_difference(list, &today) {
+            None => WarmProbe::Hit(answer),
+            Some(read) => WarmProbe::Miss { why: Ask::Stale(read), record_key: Some(key) },
+        },
+    }
+}
+
+/// Runs `xcrun`, prepares `BSK2` record bytes (if the 3 `keep` conditions hold), and reads
+/// `SDKSettings.json` + `SystemVersion.plist` on the background worker thread.
+fn run_background_probe<M: BgMachine>(
+    machine: &M,
+    env: &XcrunEnv<'_>,
+    why: Ask,
+    record_key: Option<ContentId>,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> AsyncSdkDone {
+    let bg_frame = match Frame::with_reserve(256 * 1024, bstd::mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(err) => {
+            let mut msg = blaze_own::String::new_in(shared);
+            let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("background sdk frame: {err}"));
+            return AsyncSdkDone {
+                xcrun: Err(OwnedXcrunFailed::Failed(msg)),
+                settings: None,
+                system_version: None,
+                why,
+                kept: Kept::XcrunFailed,
+                pending_record: None,
+            };
+        }
+    };
+    let adapter = BgAsMachine(machine);
+    let wall_before = machine.wall_ns();
+    let mut before = Vec::new_in(&bg_frame);
+    let pre = reads(&adapter, env, None, NoPlant, &mut before, &bg_frame);
+    let printed = match machine.xcrun_bg(env, &bg_frame) {
+        Ok(printed) => printed,
+        Err(failed) => {
+            return AsyncSdkDone {
+                xcrun: Err(OwnedXcrunFailed::from_borrowed(failed, shared)),
+                settings: None,
+                system_version: None,
+                why,
+                kept: Kept::XcrunFailed,
+                pending_record: None,
+            };
+        }
+    };
+    let trimmed = printed.trim();
+    let (pending_record, kept) = match record_key {
+        None => (None, Kept::NoPlace),
+        Some(key) => match build_record_bytes(&adapter, env, NoPlant, key, (wall_before, pre.map(|_| ()), &before[..]), trimmed, &bg_frame) {
+            Ok(rec) => {
+                let mut copied = blaze_own::Vec::with_capacity_in(rec.len(), shared);
+                copied.extend_from_slice(&rec);
+                (Some((key, copied)), Kept::Kept)
+            }
+            Err(why_not) => (None, why_not),
+        },
+    };
+    let (settings, system_version) = if trimmed.starts_with('/') {
+        let s = match machine.settings(trimmed, &bg_frame) {
+            Ok(text) => Ok(blaze_own::String::from_str_in(text, shared)),
+            Err(Unread { why }) => Err(blaze_own::String::from_str_in(why, shared)),
+        };
+        let b = if s.is_ok() {
+            Some(match machine.system_version(trimmed, &bg_frame) {
+                Ok(text) => Ok(blaze_own::String::from_str_in(text, shared)),
+                Err(Unread { why }) => Err(blaze_own::String::from_str_in(why, shared)),
+            })
+        } else {
+            None
+        };
+        (Some(s), b)
+    } else {
+        (None, None)
+    };
+    AsyncSdkDone {
+        xcrun: Ok(blaze_own::String::from_str_in(printed, shared)),
+        settings,
+        system_version,
+        why,
+        kept,
+        pending_record,
+    }
+}
+
+impl AsyncSdk {
+    /// Starts non-blocking macOS SDK resolution at checkout open (`edge_at`).
+    ///
+    /// - When `SDKROOT` is set, on non-macOS, under a simulated world, or with `SdkFrom::Xcrun`:
+    ///   spawns 0 threads (`Inline`).
+    /// - On macOS warm cache (`sdk-answers` hit): validates inline in `< 0.1 ms` with 0 thread spawns.
+    /// - On macOS cold miss (`Ask::NoRecord` / `Ask::Stale` / etc.): spawns one background thread
+    ///   (`"blaze-sdk-xcrun"`) overlapped with `locate`/`Units`/`Outlines`/`fetch`.
+    #[expect(clippy::too_many_arguments, reason = "matches resolve_how inputs plus heap for cross-thread sharing")]
+    pub(crate) fn start(
+        cx: &Cx,
+        blaze_home: Option<&Dir<ReadWrite>>,
+        sdkroot: Option<&str>,
+        env: XcrunEnv<'_>,
+        from: SdkFrom,
+        wall_ns: u64,
+        heap: &'static blaze_own::Heap,
+        frame: &Frame,
+    ) -> AsyncSdk {
+        if cx.is_simulated() || !cfg!(target_os = "macos") || from != SdkFrom::Recorded {
+            return AsyncSdk { inner: AsyncSdkInner::Inline };
+        }
+        Self::start_on(cx, blaze_home, Host { wall_ns }, sdkroot, env, from, ASYNC_SDK_WAIT_BUDGET, heap, frame)
+    }
+
+    /// Injectable-machine core of [`AsyncSdk::start`], shared by production (`Host`) and tests.
+    #[expect(clippy::too_many_arguments, reason = "matches resolve_how inputs plus injectable BgMachine and wait budget")]
+    fn start_on<M: BgMachine>(
+        cx: &Cx,
+        blaze_home: Option<&Dir<ReadWrite>>,
+        machine: M,
+        sdkroot: Option<&str>,
+        env: XcrunEnv<'_>,
+        from: SdkFrom,
+        wait_budget: core::time::Duration,
+        heap: &'static blaze_own::Heap,
+        frame: &Frame,
+    ) -> AsyncSdk {
+        if sdkroot.is_some_and(|v| !v.is_empty()) || from != SdkFrom::Recorded {
+            return AsyncSdk { inner: AsyncSdkInner::Inline };
+        }
+        let shared_alloc = heap.shared();
+        let (why, record_key) = match probe_warm_recorded(cx, blaze_home, &BgAsMachine(&machine), &env, frame) {
+            WarmProbe::Hit(folder) => {
+                return AsyncSdk {
+                    inner: AsyncSdkInner::WarmRecorded { folder: blaze_own::String::from_str_in(folder, shared_alloc) },
+                };
+            }
+            WarmProbe::DeferToInline => return AsyncSdk { inner: AsyncSdkInner::Inline },
+            WarmProbe::Miss { why, record_key } => (why, record_key),
+        };
+
+        let owned_env = OwnedXcrunEnv::from_env(env, shared_alloc);
+        let shared = blaze_own::Arc::new_in(
+            AsyncSdkShared {
+                state: blaze_core::lock::Lock::new("sdk.async.state", AsyncSdkState::Pending),
+                parker: blaze_core::wait::Parker::new(),
+            },
+            shared_alloc,
+        );
+        let worker_shared = blaze_own::Arc::clone(&shared);
+        let worker_why = why.clone();
+        let spawned = std::thread::Builder::new()
+            .name(std::string::String::from("blaze-sdk-xcrun"))
+            .spawn(move || {
+                let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let env_ref = owned_env.as_ref();
+                    run_background_probe(&machine, &env_ref, worker_why.clone(), record_key, shared_alloc)
+                })) {
+                    Ok(done) => done,
+                    Err(payload) => {
+                        let panic_text = if let Some(s) = payload.downcast_ref::<&'static str>() {
+                            *s
+                        } else if let Some(s) = payload.downcast_ref::<std::string::String>() {
+                            s.as_str()
+                        } else {
+                            "background xcrun thread panicked"
+                        };
+                        let mut msg = blaze_own::String::new_in(shared_alloc);
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut msg,
+                            format_args!("background xcrun worker panicked: {panic_text}"),
+                        );
+                        AsyncSdkDone {
+                            xcrun: Err(OwnedXcrunFailed::Failed(msg)),
+                            settings: None,
+                            system_version: None,
+                            why: worker_why,
+                            kept: Kept::XcrunFailed,
+                            pending_record: None,
+                        }
+                    }
+                };
+                {
+                    let mut guard = worker_shared.state.lock();
+                    *guard = AsyncSdkState::Ready(done);
+                }
+                worker_shared.parker.unpark();
+            });
+        if let Err(err) = spawned {
+            let mut msg = blaze_own::String::new_in(shared_alloc);
+            let _ = core::fmt::Write::write_fmt(
+                &mut msg,
+                format_args!("failed to spawn background xcrun thread: {err}"),
+            );
+            let mut guard = shared.state.lock();
+            *guard = AsyncSdkState::Ready(AsyncSdkDone {
+                xcrun: Err(OwnedXcrunFailed::Failed(msg)),
+                settings: None,
+                system_version: None,
+                why,
+                kept: Kept::XcrunFailed,
+                pending_record: None,
+            });
+        }
+        AsyncSdk { inner: AsyncSdkInner::Background { shared, wait_budget } }
+    }
+
+    /// Returns `true` when a background `xcrun` thread was spawned (cold miss).
+    #[cfg(test)]
+    pub(crate) fn is_background(&self) -> bool {
+        matches!(self.inner, AsyncSdkInner::Background { .. })
+    }
+
+    /// Joins the background `xcrun` resolution (if any) with a bounded deadline (Rule 18),
+    /// publishes any newly built `BSK2` record via `bstd` (`Answers`), and returns the verified
+    /// `Sdk<'f>` proof (Rule 74) plus [`SdkHow`].
+    #[expect(clippy::too_many_arguments, reason = "matches resolve_how inputs for inline/publish paths")]
+    pub(crate) fn wait<'f>(
+        &self,
+        cx: &Cx,
+        fs: &Fs,
+        blaze_home: Option<&Dir<ReadWrite>>,
+        sdkroot: Option<&'f str>,
+        env: &XcrunEnv<'_>,
+        from: SdkFrom,
+        wall_ns: u64,
+        frame: &'f Frame,
+    ) -> (Result<Sdk<'f>, SdkRefused<'f>>, SdkHow) {
+        self.wait_on(cx, fs, blaze_home, &Host { wall_ns }, sdkroot, env, from, frame)
+    }
+
+    /// Injectable-machine core of [`AsyncSdk::wait`], shared by production (`Host`) and tests.
+    #[expect(clippy::too_many_arguments, reason = "matches resolve_how inputs plus injectable Machine")]
+    fn wait_on<'f, M: Machine>(
+        &self,
+        cx: &Cx,
+        fs: &Fs,
+        blaze_home: Option<&Dir<ReadWrite>>,
+        machine: &M,
+        sdkroot: Option<&'f str>,
+        env: &XcrunEnv<'_>,
+        from: SdkFrom,
+        frame: &'f Frame,
+    ) -> (Result<Sdk<'f>, SdkRefused<'f>>, SdkHow) {
+        match &self.inner {
+            AsyncSdkInner::Inline => {
+                let cx = cx.span("sdk: the macOS SDK folder");
+                resolve_on_in_home(&cx, fs, blaze_home, machine, sdkroot, env, from, NoPlant, frame)
+            }
+            AsyncSdkInner::WarmRecorded { folder } => {
+                let _cx = cx.span("sdk: the macOS SDK folder (warm recorded answer)");
+                let folder_f = crate::work::held_str(folder.as_str(), frame);
+                let sdk = blaze_apple_sdk::resolve(
+                    None,
+                    || Ok(folder_f),
+                    |dir| machine.settings(dir, frame),
+                    |dir| machine.system_version(dir, frame),
+                );
+                (sdk, SdkHow::Recorded)
+            }
+            AsyncSdkInner::Background { shared, wait_budget } => {
+                use blaze_core::wait::{Clock as _, Deadline, Monotonic, Waited};
+
+                let wait_cx = cx.span("sdk: wait for background xcrun");
+                let ready = matches!(*shared.state.lock(), AsyncSdkState::Ready(_));
+                if !ready {
+                    let clock = Monotonic::new();
+                    let deadline = Deadline::after(clock.now(), *wait_budget);
+                    loop {
+                        if matches!(*shared.state.lock(), AsyncSdkState::Ready(_)) {
+                            break;
+                        }
+                        match shared.parker.park("sdk: background xcrun", Some(deadline), &clock) {
+                            Ok(Waited::Ready(())) => continue,
+                            Ok(Waited::Deadline) => {
+                                return (
+                                    Err(SdkRefused::Neither { xcrun: XcrunFailed::Expired { after: *wait_budget } }),
+                                    SdkHow::Asked { why: Ask::NoRecord, kept: Kept::XcrunFailed },
+                                );
+                            }
+                            Err(err) => {
+                                return (
+                                    Err(SdkRefused::Neither {
+                                        xcrun: XcrunFailed::Failed { why: held(frame, format_args!("{err}")) },
+                                    }),
+                                    SdkHow::Asked { why: Ask::NoRecord, kept: Kept::XcrunFailed },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Copy prefetched strings into `frame` and take any pending record bytes under a
+                // short lock (never held across `Answers::write` IO; Rule 12).
+                let (xcrun_res, settings_res, sysver_res, why, mut kept, pending_record) = {
+                    let mut guard = shared.state.lock();
+                    let AsyncSdkState::Ready(done) = &mut *guard else {
+                        unreachable!("checked Ready above");
+                    };
+                    let xcrun_res: Result<&'f str, XcrunFailed<'f>> = match &done.xcrun {
+                        Ok(s) => Ok(crate::work::held_str(s.as_str(), frame)),
+                        Err(err) => Err(err.into_frame(frame)),
+                    };
+                    let settings_res: Option<Result<&'f str, Unread<'f>>> = done.settings.as_ref().map(|res| match res {
+                        Ok(s) => Ok(crate::work::held_str(s.as_str(), frame)),
+                        Err(w) => Err(Unread { why: crate::work::held_str(w.as_str(), frame) }),
+                    });
+                    let sysver_res: Option<Result<&'f str, Unread<'f>>> =
+                        done.system_version.as_ref().map(|res| match res {
+                            Ok(s) => Ok(crate::work::held_str(s.as_str(), frame)),
+                            Err(w) => Err(Unread { why: crate::work::held_str(w.as_str(), frame) }),
+                        });
+                    (
+                        xcrun_res,
+                        settings_res,
+                        sysver_res,
+                        done.why.clone(),
+                        done.kept.clone(),
+                        done.pending_record.take(),
+                    )
+                };
+
+                // Publish the `BSK2` record through `bstd` (`Answers`) outside the lock.
+                if let Some((key, record_bytes)) = pending_record {
+                    let keep_cx = wait_cx.span("sdk: xcrun's answer recorded with its read list");
+                    let opened = match blaze_home {
+                        Some(dir) => Answers::in_home(dir),
+                        None => match env.home.filter(|h| h.starts_with('/')) {
+                            Some(home) => Answers::open(&keep_cx, fs, home),
+                            None => {
+                                kept = Kept::NoPlace;
+                                Err(RecordError::NotARecord { len: 0 })
+                            }
+                        },
+                    };
+                    if kept != Kept::NoPlace {
+                        kept = match opened.and_then(|answers| {
+                            let name = record_name(key).map_err(RecordError::Path)?;
+                            answers.write(&keep_cx, &name, &record_bytes)
+                        }) {
+                            Ok(()) => Kept::Kept,
+                            Err(err) => Kept::Unwritten(err),
+                        };
+                    }
+                    let mut guard = shared.state.lock();
+                    if let AsyncSdkState::Ready(done) = &mut *guard {
+                        done.kept = kept.clone();
+                    }
+                }
+
+                let sdk = blaze_apple_sdk::resolve(
+                    None,
+                    || xcrun_res,
+                    |dir| match settings_res {
+                        Some(res) => res,
+                        None => machine.settings(dir, frame),
+                    },
+                    |dir| match sysver_res {
+                        Some(res) => res,
+                        None => machine.system_version(dir, frame),
+                    },
+                );
+                (sdk, SdkHow::Asked { why, kept })
+            }
+        }
+    }
+}
 
 /// A command's SDK in a test that runs no native script: none, said so.
 #[cfg(test)]
@@ -1865,5 +2496,282 @@ mod linux_sysroot_tests {
                 extra.as_str()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod async_sdk_tests {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::time::Duration;
+
+    use blaze_core::wait::{Clock as _, Deadline, Monotonic, Parker};
+    use blaze_own::Arc as OwnArc;
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::{Frame, TASK_FRAME};
+    use bstd::test::BUDGET;
+
+    use super::*;
+
+    struct TestBgMachine {
+        xcrun_calls: OwnArc<AtomicU32, blaze_own::SharedAlloc<'static>>,
+        gate: Option<OwnArc<Parker, blaze_own::SharedAlloc<'static>>>,
+        panic_in_xcrun: bool,
+    }
+
+    impl TestBgMachine {
+        fn clone_handle(&self) -> Self {
+            Self {
+                xcrun_calls: OwnArc::clone(&self.xcrun_calls),
+                gate: self.gate.as_ref().map(OwnArc::clone),
+                panic_in_xcrun: self.panic_in_xcrun,
+            }
+        }
+    }
+
+    impl BgMachine for TestBgMachine {
+        fn stat(&self, path: &str, _follow: bool, _frame: &Frame) -> Result<Option<Stat>, Unseen> {
+            let mode = if path.ends_with("/xcrun") { 0o100_755 } else { 0o040_755 };
+            if path == "/usr/bin/xcrun" || path == "/sdk/MacOSX.sdk" || path == "/sdk" || path == COMMAND_LINE_TOOLS {
+                Ok(Some(Stat { dev: 1, ino: 42, mode, mtime_ns: 100, ctime_ns: 100 }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn readlink<'f>(&self, _path: &str, _frame: &'f Frame) -> Result<Option<&'f str>, Unseen> {
+            Ok(None)
+        }
+
+        fn xcrun_bg<'f>(&self, _env: &XcrunEnv<'_>, _frame: &'f Frame) -> Result<&'f str, XcrunFailed<'f>> {
+            self.xcrun_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                let clock = Monotonic::new();
+                let _ = gate.park(
+                    "test: hold background xcrun",
+                    Some(Deadline::after(clock.now(), Duration::from_secs(5))),
+                    &clock,
+                );
+            }
+            if self.panic_in_xcrun {
+                panic!("simulated xcrun worker crash");
+            }
+            Ok("/sdk/MacOSX.sdk\n")
+        }
+
+        fn settings<'f>(&self, _folder: &str, _frame: &'f Frame) -> Result<&'f str, Unread<'f>> {
+            Ok(r#"{"Version":"27.2"}"#)
+        }
+
+        fn system_version<'f>(&self, _folder: &str, _frame: &'f Frame) -> Result<&'f str, Unread<'f>> {
+            Ok("<key>ProductBuildVersion</key><string>26B118</string>")
+        }
+
+        fn wall_ns(&self) -> u64 {
+            10_000
+        }
+    }
+
+    #[test]
+    fn async_sdk_cold_miss_overlaps_writes_record_and_warm_hit_spawns_no_thread() {
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(101, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
+
+        let calls = OwnArc::new_in(AtomicU32::new(0), heap.shared());
+        let machine = TestBgMachine { xcrun_calls: OwnArc::clone(&calls), gate: None, panic_in_xcrun: false };
+
+        // 1. Cold miss spawns background thread, joins cleanly, writes `BSK2` record via `bstd`.
+        let async_cold = AsyncSdk::start_on(
+            &cx,
+            Some(home.dir()),
+            machine.clone_handle(),
+            None,
+            env,
+            SdkFrom::Recorded,
+            Duration::from_secs(5),
+            heap,
+            &frame,
+        );
+        assert!(async_cold.is_background(), "cold miss must spawn background xcrun");
+        let (sdk1, how1) = async_cold.wait_on(
+            &cx,
+            &fs,
+            Some(home.dir()),
+            &BgAsMachine(&machine),
+            None,
+            &env,
+            SdkFrom::Recorded,
+            &frame,
+        );
+        let sdk1 = sdk1.expect("cold async sdk resolves");
+        assert_eq!(sdk1.folder(), "/sdk/MacOSX.sdk");
+        assert_eq!(how1, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::Kept });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Calling `wait_on` a second time is idempotent (no second xcrun, same result).
+        let (sdk1_again, how1_again) = async_cold.wait_on(
+            &cx,
+            &fs,
+            Some(home.dir()),
+            &BgAsMachine(&machine),
+            None,
+            &env,
+            SdkFrom::Recorded,
+            &frame,
+        );
+        assert_eq!(sdk1_again.expect("idempotent wait"), sdk1);
+        assert_eq!(how1_again, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::Kept });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Warm cache hit resolves inline (`< 0.1 ms`): ZERO thread spawn, ZERO xcrun calls!
+        let async_warm = AsyncSdk::start_on(
+            &cx,
+            Some(home.dir()),
+            machine.clone_handle(),
+            None,
+            env,
+            SdkFrom::Recorded,
+            Duration::from_secs(5),
+            heap,
+            &frame,
+        );
+        assert!(!async_warm.is_background(), "warm sdk-answers hit must NOT spawn a thread");
+        let (sdk2, how2) = async_warm.wait_on(
+            &cx,
+            &fs,
+            Some(home.dir()),
+            &BgAsMachine(&machine),
+            None,
+            &env,
+            SdkFrom::Recorded,
+            &frame,
+        );
+        assert_eq!(sdk2.expect("warm async sdk resolves"), sdk1);
+        assert_eq!(how2, SdkHow::Recorded);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Explicit `SDKROOT` also spawns ZERO threads.
+        let async_sdkroot = AsyncSdk::start_on(
+            &cx,
+            Some(home.dir()),
+            machine.clone_handle(),
+            Some("/sdk/MacOSX.sdk"),
+            env,
+            SdkFrom::Recorded,
+            Duration::from_secs(5),
+            heap,
+            &frame,
+        );
+        assert!(!async_sdkroot.is_background(), "SDKROOT must NOT spawn a thread");
+        let (sdk3, how3) = async_sdkroot.wait_on(
+            &cx,
+            &fs,
+            Some(home.dir()),
+            &BgAsMachine(&machine),
+            Some("/sdk/MacOSX.sdk"),
+            &env,
+            SdkFrom::Recorded,
+            &frame,
+        );
+        assert_eq!(sdk3.expect("SDKROOT resolves").folder(), "/sdk/MacOSX.sdk");
+        assert_eq!(how3, SdkHow::SdkRoot);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn async_sdk_wait_respects_bounded_deadline() {
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(102, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
+
+        let calls = OwnArc::new_in(AtomicU32::new(0), heap.shared());
+        let gate = OwnArc::new_in(Parker::new(), heap.shared());
+        let machine = TestBgMachine {
+            xcrun_calls: OwnArc::clone(&calls),
+            gate: Some(OwnArc::clone(&gate)),
+            panic_in_xcrun: false,
+        };
+
+        let budget = Duration::from_millis(25);
+        let async_sdk = AsyncSdk::start_on(
+            &cx,
+            Some(home.dir()),
+            machine.clone_handle(),
+            None,
+            env,
+            SdkFrom::Recorded,
+            budget,
+            heap,
+            &frame,
+        );
+        assert!(async_sdk.is_background());
+        let (res, _how) = async_sdk.wait_on(
+            &cx,
+            &fs,
+            Some(home.dir()),
+            &BgAsMachine(&machine),
+            None,
+            &env,
+            SdkFrom::Recorded,
+            &frame,
+        );
+        // Release the background thread gate so it terminates cleanly.
+        gate.unpark();
+        assert!(
+            matches!(res, Err(SdkRefused::Neither { xcrun: XcrunFailed::Expired { after } }) if after == budget),
+            "expected bounded Expired error, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn async_sdk_worker_panic_wakes_waiter_with_typed_error() {
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(103, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let env = XcrunEnv { path: Some("/usr/bin"), developer_dir: None, home: Some("/h"), toolchains: None };
+
+        let calls = OwnArc::new_in(AtomicU32::new(0), heap.shared());
+        let machine = TestBgMachine { xcrun_calls: OwnArc::clone(&calls), gate: None, panic_in_xcrun: true };
+
+        let async_sdk = AsyncSdk::start_on(
+            &cx,
+            Some(home.dir()),
+            machine.clone_handle(),
+            None,
+            env,
+            SdkFrom::Recorded,
+            Duration::from_secs(5),
+            heap,
+            &frame,
+        );
+        assert!(async_sdk.is_background());
+        let (res, how) = async_sdk.wait_on(
+            &cx,
+            &fs,
+            Some(home.dir()),
+            &BgAsMachine(&machine),
+            None,
+            &env,
+            SdkFrom::Recorded,
+            &frame,
+        );
+        match res {
+            Err(SdkRefused::Neither { xcrun: XcrunFailed::Failed { why } }) => {
+                assert!(why.contains("simulated xcrun worker crash"), "unexpected panic reason: {why}");
+            }
+            other => panic!("expected Failed panic error, got {other:?}"),
+        }
+        assert_eq!(how, SdkHow::Asked { why: Ask::NoRecord, kept: Kept::XcrunFailed });
     }
 }

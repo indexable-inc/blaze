@@ -22,7 +22,11 @@ Read this before touching Rust, Cargo, or tooling in this repo. Also check [`age
 Blaze's `#![no_std]` sans-IO, explicit-allocator, capability-based standard library replacing `std`, `alloc`, and third-party crates ([`docs/v2/plan/design/std.md`](../../../docs/v2/plan/design/std.md), [`crates/blaze-std/src/lib.rs`](../../../crates/blaze-std/src/lib.rs)):
 
 - **Core primitives**:
-  - Explicit allocators: `bstd::mem::{Alloc, Frame, Heap, String, format_in}` — never implicit `Vec::new()`/`format!()` (rule 11).
+  - **Zero-stored-allocator branded collections (mandatory for all ADTs — rule 11):**
+    - **Bump/frame lifetimes (`bstd::arena`)**: `Arena<'a>`, `FrameVec`, `FrameString`, `FrameMap`, `FrameSet`, `FrameBox`, `FrameDeque`, `FrameSortedMap`, `FrameTexts`, `FrameLists` — pass `&Arena<'a>` to mutating calls (O(1) bulk reclaim, zero stored allocator).
+    - **Heap/linear lifetimes (`bstd::brand`)**: `Brand`, `with_brand`, `BrandedAlloc`, `BrandedBump`, `DropWith`, `LinearGuard`, `replace_linear`, `swap_linear`, `take_option`, `UnmanagedVec` (`Small*`/`Large*`), `UnmanagedString` (`Small*`/`Large*`) — pass `&BrandedAlloc<'id, A>` to mutating/teardown calls (zero stored allocator). **Canonical gold-standard pattern:** [`crates/blaze-item-merkle`](../../../crates/blaze-item-merkle) (`0` `<A: Allocator>` ADTs, `UnmanagedVec` + `BrandedAlloc` + `DropWith`).
+    - **NEVER introduce new stored-allocator `<A: Allocator>` ADTs** (`struct Foo<A: Allocator>`, `String<A>`, `Vec<T, A>`, `AVec`, `AString`, `ABox` fields) — enforced by `stored_alloc_adts` in `scripts/src/bin/ambient/sansio.rs`.
+  - Explicit allocator handles & grants (for function args/entries, never stored in sans-IO ADTs): `bstd::mem::{Alloc, Frame, Heap, format_in}` — never implicit `Vec::new()`/`format!()` (rule 11).
   - Task context: `bstd::cx::Cx` (monotonic deadline, cancellation, span, frame); capabilities narrowed from `bstd::io::Io` (`Fs`/`Dir`, `Net`, `Clock`, `Rng`, `Env`, `Args`, `Out`, ...).
   - Linear handles (`#[blaze::linear]` / `#[blaze::consumes]`: `Scope`, `Task`, `Pending`, writable `File`, `Conn`) and `#[blaze::args]` options structs (`T::new(TOpts { .. })` with `default_field_values`, rule 83).
 - **Re-exported batteries (`bstd::*`)**:

@@ -451,6 +451,13 @@ pub trait FrontEnd {
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         None
     }
+    /// Whether `resolve(item, args)` may safely read/publish `shared_front().resolve_cache`.
+    /// Returns `false` whenever export-override crates are active or when `item` (or `resolved`)
+    /// is a foreign / panic-entry / alloc-shim / export-bound symbol whose binding depends on the
+    /// program's linked crate set (Rule 21).
+    fn can_share_resolve(&self, _item: ItemKey, _resolved: Option<ItemKey>) -> bool {
+        true
+    }
     /// Returns the verified non-local [`SharedKeyOrigin`] of `key` if known to this front end
     /// (allocating any member name in `alloc`). Returns `None` for body-local, synthetic, or
     /// unknown keys.

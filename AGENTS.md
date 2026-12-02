@@ -10,19 +10,21 @@ and execution at the hardware's floor.
   remote/P2P cache (R2/LAN) > memory > cold > non-blocking GC > disk. NEVER cache, allocate, or
   invalidate at crate granularity. Target 128-core servers and Apple Silicon Macs with
   cross-worktree sharing.
-- **LLM-first tooling:** weigh model costs (hidden state, wasted turns), not typing.
-  Schema/SDK-first (typed ADT via `bstd::data::decode_strict`, Rust/TS/Py SDKs,
-  `blaze-tab`/Parquet), NOT CLI-flag-first; use `blaze query`/`inspect`/`codemod`/`prof` first.
+- **LLM-first tooling:** weigh model costs, not typing. Schema-first (strict ADT via
+  `bstd::data::decode_strict`, `blaze repl` + thin `blaze mcp`/`rpc` over `blaze-api`,
+  `blaze-tab`/Parquet; 0 TS/Py SDKs), NOT CLI-flag-first; use `blaze
+  query`/`inspect`/`codemod`/`prof`.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** content-addressed item records
   written once, read in place (page cache only); stateless commands + expiry helper; forward wake
   (no dep graph); **JIT-first (0 stubs):** lazy JIT + `CodeRecord`s + PGO (`BPG1`), `--compile-all`
   (eager parallel, no link), `--aot-experimental` (Mach-O/ELF); opt-in `std`; no migration.
-- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal &
-  unikernels; `check`, `build`, `run`, `test`. End state: EVERY crate `#![no_std]` sans-IO on `bstd`
-  + named `Alloc`. **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy:** On an uncontested objective win (perf, memory, types, dedup, correctness),
-  implement, verify + smoke, and admin-merge PR unprompted. Rank options with `Effort`/`Impact`
-  bars.
+- **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels;
+  `check`/`build`/`run`/`test`. End state: ALL crates `#![no_std]` sans-IO on `bstd` + branded
+  allocs (0 `<A: Allocator>` ADTs). **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
+- **Autonomy (LLM era = infinite time):** NEVER reject the true SOTA end-state (rewriting deps,
+  frontends, or whole layers in `#![no_std]` `bstd` Rust) over effort; graduate proven PoC
+  primitives into `bstd`. Build cleanly, verify with DST/oracles/smoke, and admin-merge uncontested
+  wins immediately. Show `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
@@ -31,12 +33,11 @@ and execution at the hardware's floor.
   in `agents/feature-requests.md`; ask if sandbox-blocked. Docs:
   [contributing](docs/contributing.md), [README](docs/README.md), `.agents/skills/`
   (`authoring-prompts`, `releasing`).
-- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`, fork edits ok) builds/tests
-  core compiler in seconds; `blaze` compiles everything else (never `rustc`/`cargo`). Tier 0:
-  `#[comptime]` reflection. Tier 1: safe `build.rs`/proc macros (0 `unsafe` in closure) run natively
-  (`blaze-lir` → native, zero Wasm) on Blaze's instrumented `std` (`blaze-comptime-sys`) for
-  hermetic sandboxing + exact read-tracing. Tier 2: `unsafe` or C/cmd needs explicit allowlist
-  (refused by default) + OS confinement/micro-VM. 🚀
+- ✨ **Bootstrap & endgame:** pinned nightly `rustc` (`pins/toolchain`) builds/tests core compiler in
+  seconds; `blaze` compiles all else (never `rustc`/`cargo`). Tier 0: `#[comptime]` reflection. Safe
+  Rust (0 `unsafe`) runs natively with compiler `RunCapabilities` (even plain `std` via
+  `blaze-comptime-sys`) + OS confinement (0 Wasm); `unsafe`/C/FFI is refused unless opt-in + kernel
+  sandbox. 🚀
 
 ## Core Rules
 
@@ -46,13 +47,13 @@ versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merg
 the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
-- **11. bump-allocate**: Use `bstd`/`blaze-own`/`blaze-text`; `BrandedAlloc`/`DropWith`; no `std`/`core::fmt`/`.leak()`.
+- **11. bump-allocate**: Use bstd::arena/brand (Frame*/Unmanaged* + BrandedAlloc/DropWith); no <A: Allocator> ADTs/std/leak.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
 
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
 - **4. superset-of-rust**: Programs the pinned nightly accepts build and run correctly; only rustc soundness holes are refused.
-- **55. own-the-language**: Own the stack (language/std/bstd): build primitives to kill boilerplate, zero compat baggage.
+- **55. own-the-language**: Own every layer (lang/std/bstd/LIR/runtime/CLI): build primitives, graduate PoCs to bstd, no hacks.
 - **90. alarm-on-any-compile-failure**: 🚨🚨🚨 If ANY repo fails to compile or leaves items unchecked, plaster 🚨🚨🚨 over your reply.
 
 ### Runtime code (skill `runtime-code`)
@@ -75,7 +76,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
 - **30. one-concept-one-home**: DRY: one canonical name & home per concept/flag/API/path (`tools/homes.txt`); zero aliases.
-- **62. sota-first**: Build the ideal end design in one sweep (never piecemeal, <=10% over floor); stop at a 2nd fix.
+- **62. sota-first**: LLM era = infinite time: build true SOTA end-state in one sweep; never skip for effort; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
 

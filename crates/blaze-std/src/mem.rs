@@ -46,9 +46,11 @@ use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator
 use core::ptr::NonNull;
 
 pub use blaze_own::{
-    Alloc, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FrameDeque,
-    FrameDrain, FrameIntoIter, FrameSink, FrameString, FrameVec, FromIn, FromStrIn, IntoIn,
-    LocalShare, ParseIn, Share, SharedAlloc, ToOwnedIn,
+    Alloc, BBox, BString, BVec, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn,
+    DefaultIn, DropWith, Erased, FrameDeque, FrameDrain, FrameIntoIter, FrameSink, FrameString,
+    FrameVec, FromIn, FromStrIn, IntoIn, LargeUnmanagedString, LargeUnmanagedVec, LinearGuard,
+    LocalShare, ParseIn, Share, SharedAlloc, SmallUnmanagedString, SmallUnmanagedVec, ToOwnedIn,
+    UnmanagedString, UnmanagedVec, replace_linear, swap_linear, take_option, with_brand,
 };
 /// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
 /// named so beside bstd's own [`Arena`] (a named arena with a limit, whose handle it is:

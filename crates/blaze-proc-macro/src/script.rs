@@ -140,6 +140,7 @@ pub struct LoadedScript {
 }
 
 /// What one run gave.
+#[derive(Debug)]
 pub struct ScriptRun<'a> {
     pub outputs: Outputs<'a>,
     /// The run's base key.
@@ -752,6 +753,121 @@ fn pinned_target_list_text(host: &str, target: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Answers a `rustc --print=<what>` request deterministically from blaze's pinned toolchain
+/// facts and the script's `CARGO_CFG_*` environment (Rule 1 + Rule 30: one canonical home
+/// shared by `comptime_script.rs`, `script_sandbox.rs`, and `PINNED_RUSTC_SH_BODY`).
+///
+/// Supported print kinds:
+/// - `cfg`
+/// - `target-list`
+/// - `file-names` (respecting `--crate-name` and `--crate-type` on `args`)
+/// - `sysroot`
+/// - `target-libdir`
+/// - `crate-name`
+///
+/// Returns `Err(what)` for any print request blaze does not answer (Rule 3: never guess).
+pub(crate) fn answer_rustc_print<'e>(
+    what: &str,
+    req_target: Option<&str>,
+    host: &str,
+    default_target: &str,
+    env: &[(&'e str, &'e str)],
+    args: &[&str],
+) -> Result<String, String> {
+    let eff_target = req_target
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| if !default_target.is_empty() { default_target } else { host });
+
+    // Extract `--crate-name` and `--crate-type` flags (matching `PINNED_RUSTC_SH_BODY`).
+    let mut crate_name: Option<&str> = None;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(val);
+        } else if arg == "--crate-name" {
+            if let Some(&val) = args.get(i + 1) {
+                crate_name = Some(val);
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for ct in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(ct);
+            }
+        } else if arg == "--crate-type" {
+            if let Some(&val) = args.get(i + 1) {
+                for ct in val.split(',').filter(|s| !s.is_empty()) {
+                    crate_types.push(ct);
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+
+    match what {
+        "cfg" => {
+            let same_target = req_target.is_none_or(|t| t.is_empty() || t == default_target);
+            if same_target {
+                Ok(pinned_cfg_text(env, eff_target))
+            } else {
+                Ok(pinned_cfg_text(&[], eff_target))
+            }
+        }
+        "target-list" => Ok(pinned_target_list_text(host, eff_target)),
+        "crate-name" => {
+            let cn = crate_name.filter(|s| !s.is_empty()).unwrap_or("rust_out");
+            Ok(format!("{cn}\n"))
+        }
+        "sysroot" => Ok("/blaze-pinned-sysroot\n".to_owned()),
+        "target-libdir" => Ok(format!("/blaze-pinned-sysroot/lib/rustlib/{eff_target}/lib\n")),
+        "file-names" => {
+            let cn = crate_name.filter(|s| !s.is_empty()).unwrap_or("rust_out");
+            let (lib_prefix, dylib_ext, bin_ext) = if eff_target.contains("apple-darwin") || eff_target.contains("apple-ios") {
+                ("lib", "dylib", "")
+            } else if eff_target.contains("windows") {
+                ("", "dll", ".exe")
+            } else {
+                ("lib", "so", "")
+            };
+            if crate_types.is_empty() {
+                crate_types.push("bin");
+            }
+            let mut out = String::new();
+            for ct in crate_types {
+                match ct {
+                    "lib" | "rlib" => {
+                        out.push_str("lib");
+                        out.push_str(cn);
+                        out.push_str(".rlib\n");
+                    }
+                    "staticlib" => {
+                        out.push_str("lib");
+                        out.push_str(cn);
+                        out.push_str(".a\n");
+                    }
+                    "cdylib" | "dylib" | "proc-macro" => {
+                        out.push_str(lib_prefix);
+                        out.push_str(cn);
+                        out.push('.');
+                        out.push_str(dylib_ext);
+                        out.push('\n');
+                    }
+                    "bin" => {
+                        out.push_str(cn);
+                        out.push_str(bin_ext);
+                        out.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(format!("unknown print request: `{what}`")),
+    }
 }
 
 /// Pure-POSIX-builtin body of `pinned-rustc-<sha256>.sh` (spawns zero external utilities).

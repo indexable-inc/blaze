@@ -1,6 +1,6 @@
 ---
 name: memory-and-data
-description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and a named allocator where one is (a task's frame, reset per item in a long task; the `Heap` grant `main` passes down); `Soa` + `BrandedIdx`/bitflags for parallel `Vec` columns; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
+description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and zero-stored-allocator branded collections where one is (`bstd::arena::{Arena, FrameVec, FrameString, FrameMap}` for bump lifetimes; `bstd::brand::{BrandedAlloc, DropWith, UnmanagedVec, UnmanagedString}` for heap lifetimes — never introduce stored-allocator `<A: Allocator>` / `AVec` / `AString` ADTs); `Soa` + `BrandedIdx`/bitflags for parallel `Vec` columns; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
 ---
 
 # Memory and durable data
@@ -10,32 +10,39 @@ description: "How blaze holds memory and keeps what it computes: no allocation w
 ## bump-allocate (rule 11)
 
 EVERY crate in blaze (compiler, runtime, tooling, shell, UI, config, parsers — not only compiler
-internals) MUST be `#![no_std]` on `bstd` and `blaze-own` (`AVec`, `AString`, `blaze_hash::{HashMap,
-HashSet}`, each made with its allocator named as `options-struct` says, passing
-`BrandedAlloc`/`DropWith` and keeping `Alloc` out of `sans_io` structs), with
-`#![deny(blaze::std_use)]`, `#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every
-library core; only the thinnest OS/GPU host driver boundary touches OS APIs, and even there
-collections still prefer `bstd`/`blaze-own`. First, don't allocate where a borrow, a fixed buffer or
-the caller's buffer does: borrow instead of `to_owned`, `clone` or `to_vec`; write text into the
-caller's sink with `blaze-text` (`Show`, `Writes::debug`, `text_in`), never `core::fmt` (`format!`,
-`write!`, `derive(Debug)`; the `fmt` ratchet); use an array for a small `vec![..]`; pass an iterator
-on instead of `collect()`. Where an allocation is needed, allocate by lifetime and name the
-allocator: a collection that lives within one task (a query run, a codegen unit, a maintainer pass)
-uses the frame from `blaze_mem::frame::current`, the request's lifetime uses the request's
-allocator, what outlives the request is a record and not heap (`outputs-are-records`), and no global
-allocator is reachable: the process heap is the `Heap` grant `main` names and passes down (D173).
-Never expose or call general `.leak()`: to freeze bump-allocated storage into an arena-lifetime
-slice or reference, require `BumpAlloc` (`&Frame`, `ArenaLocal`, `&Inline`, `Bump<'a>`) and call
-`.into_bump_slice()`, `.into_bump_str()`, `Box::into_bump_ref()`, or `frame.alloc_str()` /
-`frame.alloc_slice_copy()`. Only intentional process-lifetime `'static` values may use
-`ProgramArena`, `Root::leak`, or `leak_static` (checked by `blaze::heap_leak`). An allocator is
-never implied (`std::vec::Vec::new`, `vec![]`, `collect`, `Box::new`, `String::from`, `format!`,
-`to_string`, `to_owned`, `to_vec`, a `clone` of an owning value), and no comment stands in for one:
-`// alloc: <why>` keeps nothing, and an item that must keep an implied allocator says why with
-`#[expect(blaze::implicit_allocator, reason = "..")]`. `blaze::implicit_allocator` enforces this,
-and `blaze::hot_alloc` for what a call reaches; `scripts/src/bin/allocs.rs` holds each crate's `//
-alloc:` lines left to convert, its `expect`s and its lines naming `Global` to a list that only
-shrinks.
+internals) MUST be `#![no_std]` on `bstd` and `blaze-own` with `#![deny(blaze::std_use)]`,
+`#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every library core; only the
+thinnest OS/GPU host driver boundary touches OS APIs, and even there collections still prefer
+`bstd`/`blaze-own`. **Zero-stored-allocator branded collections are mandatory for all ADTs:** (1)
+for bump/frame lifetimes, use `bstd::arena::{Arena, FrameVec, FrameString, FrameMap, FrameSet,
+FrameBox, FrameDeque, FrameSortedMap, FrameTexts, FrameLists}` and pass `&Arena<'a>` to mutating
+methods (O(1) bulk reclaim, zero stored allocator); (2) for heap/linear lifetimes, use
+`bstd::brand::{Brand, with_brand, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec,
+SmallUnmanagedVec, LargeUnmanagedVec, UnmanagedString, SmallUnmanagedString, LargeUnmanagedString}`
+and pass `&BrandedAlloc<'id, A>` to mutating/teardown methods (`crates/blaze-item-merkle` is the
+canonical gold-standard pattern). **NEVER introduce new stored-allocator `<A: Allocator>` ADTs
+(`struct Foo<A: Allocator>`, `String<A>`, `Vec<T, A>`, `AVec`, `AString`, `ABox`, `Alloc<'a>`
+fields)** — enforced structurally by `stored_alloc_adts` in `scripts/src/bin/ambient/sansio.rs`
+(`tools/ratchets/sans-io.txt`). First, don't allocate where a borrow, a fixed buffer or the caller's
+buffer does: borrow instead of `to_owned`, `clone` or `to_vec`; write text into the caller's sink
+with `blaze-text` (`Show`, `Writes::debug`, `text_in`, `frame_text_in`), never `core::fmt`
+(`format!`, `write!`, `derive(Debug)`; the `fmt` ratchet); use an array for a small `vec![..]`; pass
+an iterator on instead of `collect()`. Where an allocation is needed, allocate by lifetime and name
+the allocator: a collection that lives within one task uses the frame (`cx.frame()` / `Arena<'a>`),
+the request's lifetime uses the request's allocator, what outlives the request is a record and not
+heap (`outputs-are-records`), and no global allocator is reachable: the process heap is the `Heap`
+grant `main` names and passes down (D173). Never expose or call general `.leak()`: to freeze
+bump-allocated storage into an arena-lifetime slice or reference, require `BumpAlloc` (`&Frame`,
+`ArenaLocal`, `&Inline`, `Bump<'a>`) and call `.into_bump_slice()`, `.into_bump_str()`,
+`Box::into_bump_ref()`, or `frame.alloc_str()` / `frame.alloc_slice_copy()`. Only intentional
+process-lifetime `'static` values may use `ProgramArena`, `Root::leak`, or `leak_static` (checked by
+`blaze::heap_leak`). An allocator is never implied (`std::vec::Vec::new`, `vec![]`, `collect`,
+`Box::new`, `String::from`, `format!`, `to_string`, `to_owned`, `to_vec`, a `clone` of an owning
+value), and no comment stands in for one: `// alloc: <why>` keeps nothing, and an item that must
+keep an implied allocator says why with `#[expect(blaze::implicit_allocator, reason = "..")]`.
+`blaze::implicit_allocator` enforces this, and `blaze::hot_alloc` for what a call reaches;
+`scripts/src/bin/allocs.rs` holds each crate's `// alloc:` lines left to convert, its `expect`s and
+its lines naming `Global` to a list that only shrinks.
 
 See [docs/v2/plan/design/memory.md](../../../docs/v2/plan/design/memory.md).
 

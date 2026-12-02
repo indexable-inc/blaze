@@ -3835,6 +3835,14 @@ pub(crate) struct BodiesStage<'f> {
     /// Command-scoped singleflight pack `FileItems` outline cache shared across `Heads` and
     /// `Bodies` within one command (zero cross-command state, rule 51).
     pack_outlines: Option<blaze_own::Arc<crate::front_load::SharedPackOutlines, SharedAlloc<'static>>>,
+    /// Command-scoped expansion cache shared across `Heads` and `Bodies` within one command
+    /// (zero cross-command state, rule 51).
+    expansion_cache: Option<blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>>,
+    /// True while a pipelined `Stage::Bodies` wave runs alongside in-flight `Scripts`/`Names`/
+    /// `Heads` for other crates: `groups` visits only the member units owning `entered` rows and
+    /// defers writing whole-workspace `BLZMEMB` / `ReadGrains` / `uncovered_note` until the final
+    /// post-upstream wave.
+    pipelined_partial: bool,
     /// Policy governing `unsafe` blocks/items and `asm!` in non-blessed crates (Stage 2).
     unsafe_policy: crate::names::UnsafePolicy,
 }
@@ -5348,8 +5356,8 @@ pub(crate) struct Prepared<'s, 'f, 'r> {
     /// The store's committed snapshot, for lazy expansion texts.
     snapshot: crate::store::SharedSnapshot,
     expansion_keys: SharedSet<Key, SharedAlloc<'static>>,
-    /// Stage-wide bounded decompressed-expansion cache shared across stretches (0 B in `BODIES_FRAME`).
-    expansion_cache: crate::front_load::SharedExpansionCache,
+    /// Command/stage-wide bounded expansion cache shared across `Heads` and `Bodies` stretches (0 B in `BODIES_FRAME`).
+    expansion_cache: blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>,
     /// Stage-wide bounded verified fn-text proof set shared across stretches.
     verified_texts: SharedVerifiedTexts,
     /// Stage-wide bounded cross-worker singleflight table for cold dependency head freezes.
@@ -5395,13 +5403,17 @@ impl<'r> LazyScopeRecords<'r> {
         crates: usize,
         names: Option<crate::engine_names::NamesKeys<'r>>,
         pack_outlines: Option<blaze_own::Arc<crate::front_load::SharedPackOutlines, SharedAlloc<'static>>>,
+        expansion_cache: Option<blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>>,
         clock: Option<&'r Clock>,
         heap: &'static blaze_own::Heap,
     ) -> LazyScopeRecords<'r> {
-        let inner = match pack_outlines {
+        let mut inner = match pack_outlines {
             Some(shared) => crate::front_load::ScopeRecords::with_pack_outlines(snapshot, crates, shared, clock, heap),
             None => crate::front_load::ScopeRecords::new(snapshot, crates, heap),
         };
+        if let Some(cache) = expansion_cache {
+            inner = inner.with_expansion_cache(cache);
+        }
         LazyScopeRecords { inner, names, crates, resolved: bstd::sync::PublishOnce::new(), heap }
     }
 
@@ -5475,6 +5487,10 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         bump: blaze_own::Bump<'s>,
     ) -> Option<Result<blaze_scope::items_record::CurrentFile<'s>, blaze_scope::items_record::ItemsRecordError>> {
         self.inner.pack_file_items_with_cx(cx, world_at, nfiles, file, expected_surface, edition, text, known_digest, verify_digest, bump)
+    }
+
+    fn expansion_cache(&self) -> Option<&crate::front_load::SharedExpansionCache> {
+        self.inner.expansion_cache()
     }
 }
 
@@ -5650,7 +5666,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             groups: &found.groups,
             snapshot: self.snapshot.as_ref(),
             expansion_keys: &self.expansion_keys,
-            expansion_cache: &self.expansion_cache,
+            expansion_cache: &*self.expansion_cache,
             verified_texts: &self.verified_texts,
             dep_flights: &self.dep_flights,
             heads: &found.heads,
@@ -5695,6 +5711,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             crates,
             self.names_keys,
             self.pack_outlines.as_ref().map(blaze_own::Share::share),
+            Some(blaze_own::Share::share(&self.expansion_cache)),
             Some(self.clock),
             self.heap,
         )
@@ -5904,6 +5921,8 @@ impl<'f> BodiesStage<'f> {
             standing_views: core::cell::RefCell::new(None),
             members_cached: None,
             pack_outlines: None,
+            expansion_cache: None,
+            pipelined_partial: false,
             unsafe_policy: crate::names::UnsafePolicy::Allow,
         }
     }
@@ -5918,6 +5937,19 @@ impl<'f> BodiesStage<'f> {
     /// CAS cleanly at phase merge (zero cross-command state, rule 51).
     pub(crate) fn set_pack_outlines(&mut self, pack_outlines: blaze_own::Arc<crate::front_load::SharedPackOutlines, SharedAlloc<'static>>) {
         self.pack_outlines = Some(pack_outlines);
+    }
+
+    /// Attaches the command-scoped [`crate::front_load::SharedExpansionCache`] shared with
+    /// `Heads` so compressed and uncompressed macro expansions decode at most once across the
+    /// command (zero cross-command state, rule 51).
+    pub(crate) fn set_expansion_cache(&mut self, cache: blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>) {
+        self.expansion_cache = Some(cache);
+    }
+
+    /// Marks whether the upcoming `Bodies` phase is a pipelined partial wave running alongside
+    /// still-unsettled `Scripts`/`Names`/`Heads` for other crates.
+    pub(crate) fn set_pipelined_partial(&mut self, partial: bool) {
+        self.pipelined_partial = partial;
     }
 
     /// Plants crate `krate`'s record unreadable for a scope made by need, as `read`'s
@@ -6367,7 +6399,9 @@ impl<'f> BodiesStage<'f> {
             Ok(Prepared {
                 snapshot: snapshot_owner,
                 expansion_keys,
-                expansion_cache: crate::front_load::SharedExpansionCache::new(heap),
+                expansion_cache: stage.expansion_cache.as_ref().map(blaze_own::Share::share).unwrap_or_else(|| {
+                    blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
+                }),
                 verified_texts: SharedVerifiedTexts::new(heap),
                 dep_flights: BodyDepFlights::new(None, heap),
                 dep_files: DependencyFiles::with_shared(heap, stage.pack_outlines.as_ref().map(blaze_own::Share::share)),
@@ -6636,7 +6670,9 @@ impl<'f> BodiesStage<'f> {
         Ok(Prepared {
             snapshot: snapshot_owner,
             expansion_keys,
-            expansion_cache: crate::front_load::SharedExpansionCache::new(heap),
+            expansion_cache: self.expansion_cache.as_ref().map(blaze_own::Share::share).unwrap_or_else(|| {
+                blaze_own::Arc::new_in(crate::front_load::SharedExpansionCache::new(heap), heap.shared())
+            }),
             verified_texts: SharedVerifiedTexts::new(heap),
             dep_flights,
             dep_files: DependencyFiles::with_shared(heap, self.pack_outlines.as_ref().map(blaze_own::Share::share)),
@@ -6763,8 +6799,10 @@ impl<'f> BodiesStage<'f> {
             self.ran.sort_unstable_by_key(|one| one.name);
             return Ok(MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) });
         };
-        // The same each phase (found from the same records): kept, not summed.
-        self.uncovered = found.uncovered;
+        // The same each phase (found from the same records): kept, not summed (deferred on partial pipelined waves).
+        if !self.pipelined_partial {
+            self.uncovered = found.uncovered;
+        }
         // Each item's results in the phase's arena: its `Done`s (in `alloc` for engine merge),
         // its bodies' rows and their findings ([`RunOut`]) in `at_phase`, dropped with the phase.
         let mut buffers: SVec<'p, (Buffer<'a>, SVec<'p, Ran<'f>>, RunOut<'p>)> = SVec::with_capacity_in(runs.len(), at_phase);
@@ -7262,8 +7300,10 @@ impl<'f> BodiesStage<'f> {
         let asked_before = read.counts();
         let began = handles.clock.now();
         // Set again when this phase finds the members' records whole (the end of this fn).
-        self.groups_found = false;
-        self.uncovered_note = None;
+        if !self.pipelined_partial {
+            self.groups_found = false;
+            self.uncovered_note = None;
+        }
         // The graph can be read at ABSENT before a task defines it. A graph with no names
         // world holds an empty crate list. Both stops move when a usable graph is published.
         let graph_cell: &'f [CellId] = frame.alloc_slice_copy(&[CellId { of: Name::unit_graph(), cell: WHOLE }]);
@@ -7286,6 +7326,7 @@ impl<'f> BodiesStage<'f> {
             CrateGraph::len(&list),
             Some(names.keys()),
             self.pack_outlines.as_ref().map(blaze_own::Share::share),
+            self.expansion_cache.as_ref().map(blaze_own::Share::share),
             Some(handles.clock),
             heap,
         );
@@ -7321,9 +7362,11 @@ impl<'f> BodiesStage<'f> {
             rebuilt: false,
         };
         let made = ReadGrains::new(list, graph_cell[0], view, from, heap.shared());
-        let grains_key = blaze_drive::key::content_key(&made.record);
-        store.put(cx, grains_key, &made.record)?;
-        self.grains_key = Some(grains_key);
+        if !self.pipelined_partial {
+            let grains_key = blaze_drive::key::content_key(&made.record);
+            store.put(cx, grains_key, &made.record)?;
+            self.grains_key = Some(grains_key);
+        }
         match self.grains_line.as_mut() {
             Some(line) => line.add(made.line),
             None => self.grains_line = Some(made.line),
@@ -7413,7 +7456,27 @@ impl<'f> BodiesStage<'f> {
         // each unit whose row is entered, and by no other. A visit then adds the member's claims
         // alone: its entry, row, head subjects and uncovered bodies are the record's, taken
         // already (`again`: its unit, made at its first turn).
-        let mut first_turn = (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at)));
+        let mut needed_units: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+        if self.pipelined_partial
+            && let Some(reach) = plan_reach
+        {
+            for row in rows.iter() {
+                if let Some(unit) = reach.unit(row.rank) {
+                    needed_units.push(unit.unit);
+                }
+            }
+            needed_units.sort_unstable();
+            needed_units.dedup();
+        }
+        let pipelined_filter = self.pipelined_partial && plan_reach.is_some();
+        let mut first_turn = (0..CrateGraph::len(&list)).filter(|&at| {
+            list.member(at)
+                && handles.scoped.is_none_or(|s| s.allows(at))
+                && (!pipelined_filter
+                    || needed_units
+                        .binary_search(&blaze_drive::key::crate_scope_name(&list.key(at)))
+                        .is_ok())
+        });
         // Pre-group entered rows once (`O(R log R)`) so per-file matching and `own_row_entered`
         // run in `O(log R)` instead of scanning all `rows` for every owed file (`O(F * R)`).
         let rows_index = RowsIndex::build(rows, tasks, plan_reach.is_some(), heap.shared());
@@ -8361,14 +8424,20 @@ impl<'f> BodiesStage<'f> {
         member_cells.sort_unstable();
         member_cells.dedup();
         // This request's members record, under the key of its bytes; the driver names it under
-        // the checkout's members root at the commit (engine_check.rs).
+        // the checkout's members root at the commit (engine_check.rs). Partial pipelined waves
+        // skip publishing a partial `BLZMEMB` / `uncovered_note` so the final post-upstream wave
+        // writes the complete workspace record.
         let mut put_mark = handles.clock.now();
-        let (members_key, _) = members_out.finish_and_put(cx, store)?;
-        self.members_key = Some(members_key);
+        if !self.pipelined_partial {
+            let (members_key, _) = members_out.finish_and_put(cx, store)?;
+            self.members_key = Some(members_key);
+        }
         setup_dep_files.persist(cx, store, &mut self.member_rows, heap)?;
         tally.parts.put_ns = lap(handles.clock, &mut put_mark);
-        self.uncovered_note = (uncovered > 0).then(|| crate::engine_head_notes::leak(g, format_args!("{}", Uncovered { count: uncovered, named: &uncovered_named })));
-        self.groups_found = true;
+        if !self.pipelined_partial {
+            self.uncovered_note = (uncovered > 0).then(|| crate::engine_head_notes::leak(g, format_args!("{}", Uncovered { count: uncovered, named: &uncovered_named })));
+            self.groups_found = true;
+        }
         let counts = read.counts();
         tally.records_opened = counts.records.saturating_sub(asked_before.records);
         tally.record_bytes = counts.bytes.saturating_sub(asked_before.bytes);

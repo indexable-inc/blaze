@@ -2490,7 +2490,7 @@ impl BucketIndex {
                     let read = TableRead::Impls { krate: own_kb, bucket: entry.probe_cell };
                     let placed = keyer.key(tables, read)?;
                     let normalized = normalize_impl_read(read, placed, Some(wl.impl_kind));
-                    recorder.seed_preplaced(&[(normalized, placed)]);
+                    recorder.seed_preplaced_one(normalized, placed);
                     if normalized != read {
                         // Own crate has widened to `WHOLE_BUCKET`; all remaining traits are covered.
                         break;
