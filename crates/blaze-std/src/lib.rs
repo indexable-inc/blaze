@@ -619,6 +619,7 @@ pub mod map {
     /// The arena's hash map: it holds no allocator, so each growing call takes the arena first
     /// (`map.insert(&arena, k, v)`), and it never frees (the arena does, in bulk).
     pub use blaze_hash::FrameMap;
+    pub use blaze_hash::UnmanagedMap;
 }
 
 /// The sets, as [`map`]; a set of dense ids is [`id::TableSet`] or one of [`bits`]. A hash set

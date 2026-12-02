@@ -31,6 +31,7 @@ use blaze_typeck::ItemKey;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
+use bstd::procs::{ChannelError, WakePipe};
 use bstd::sync::chan::{OwnedChan, RecvError, SendError, owned};
 use bstd::task::{Scope, Task, TaskError};
 
@@ -237,6 +238,7 @@ impl BatchWalkDriver {
                     relay_ref,
                     jobs_ref,
                     done_ref,
+                    None,
                     Some(slots_ref),
                     collect_sizes,
                     enrich_refusals,
@@ -472,6 +474,7 @@ impl<'a> TieredJitScheduler<'a> {
 #[derive(Debug)]
 pub(crate) enum TieredJitError {
     NoCompileWorkers { wanted: usize, scope_workers: u32 },
+    WakePipe(ChannelError),
     Procs(ProcsRelayError),
     HandOff { channel: &'static str, worker: usize, why: String<SharedAlloc<'static>> },
 }
@@ -482,6 +485,10 @@ impl fmt::Display for TieredJitError {
             TieredJitError::NoCompileWorkers { wanted, scope_workers } => write!(
                 f,
                 "code_pool tiered JIT pool spawned 0 Tier-0 workers (wanted {wanted}, scope workers {scope_workers})"
+            ),
+            TieredJitError::WakePipe(err) => write!(
+                f,
+                "code_pool tiered JIT pool failed to create wake pipe: {err}"
             ),
             TieredJitError::Procs(err) => fmt::Display::fmt(err, f),
             TieredJitError::HandOff { channel, worker, why } => write!(
@@ -501,6 +508,7 @@ struct TieredJitChannels<'t, G, B> {
         Vec<OwnedChan<TierUpWork<'t, G>, SharedAlloc<'static>>, SharedAlloc<'static>>,
     tier_up_done: OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
     procs_relay: WorkerProcsRelay,
+    wake: Arc<WakePipe, SharedAlloc<'static>>,
 }
 
 impl<G, B> TieredJitChannels<'_, G, B> {
@@ -569,6 +577,13 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     #[inline]
     pub(crate) fn tier_up_workers(&self) -> usize {
         self.tier_up_spawned
+    }
+
+    /// Coalesced wake pipe signaled whenever a Tier-0 compile, Tier-1 SOTA tier-up, or worker
+    /// proc-macro ask becomes ready so `drive_tiered` wakes from `poll()` in ~2 µs.
+    #[inline]
+    pub(crate) fn wake_pipe(&self) -> &WakePipe {
+        &self.channels.wake
     }
 
     /// Non-blockingly answers any pending worker proc-macro runner asks on the coordinator thread.
@@ -738,13 +753,15 @@ impl TieredJitDriver {
         for _ in 0..tier_up_want {
             tier_up_inboxes.push(owned("blaze code_pool: Tier-1 SOTA inbox", inbox_cap, shared));
         }
+        let wake = Arc::new_in(WakePipe::new().map_err(TieredJitError::WakePipe)?, shared);
         let channels = Arc::new_in(
             TieredJitChannels {
                 compile_inboxes,
                 compile_done: owned("blaze code_pool: Tier-0 done", compile_done_cap, shared),
                 tier_up_inboxes,
                 tier_up_done: owned("blaze code_pool: Tier-1 SOTA done", tier_done_cap, shared),
-                procs_relay: WorkerProcsRelay::new(total_slots, shared),
+                procs_relay: WorkerProcsRelay::with_wake(total_slots, Some(Arc::clone(&wake)), shared),
+                wake,
             },
             shared,
         );
@@ -773,6 +790,7 @@ impl TieredJitDriver {
                     &chans.procs_relay,
                     inbox,
                     &chans.compile_done,
+                    Some(&chans.wake),
                     None,
                     collect_sizes,
                     true,
@@ -816,6 +834,7 @@ impl TieredJitDriver {
                         &chans.procs_relay,
                         inbox,
                         &chans.tier_up_done,
+                        Some(&chans.wake),
                         tier_arena,
                         machine,
                         heap,

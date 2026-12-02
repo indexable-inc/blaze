@@ -1290,3 +1290,105 @@ pub extern "C-unwind" fn main() -> u64 {
     verify_aot_run(false, true);  // variant == 1 (EmitMode::Full + LIR capture), SharedLazyFront
     verify_aot_run(true, true);   // variant == 2 (EmitMode::LirOnly), SharedLazyFront + warm/invalidation check
 }
+
+/// Regression test for the `slot 4383` / `Failure::Unresolved` bug:
+/// When Tier-0 `-O0` (`BuildSink::Entry`) canonicalizes `outer<&Foo>` -> `outer<&()>` via
+/// `prepare_poly_instance_reuse` (declaring `inner<&()>` in `Walk`, NOT `inner<&Foo>`), Tier-1
+/// SOTA `LowerAndOptimize` (`Maker::build_lir_with_reach_in` -> `BuildSink::Lir`) MUST apply the
+/// identical canonical `rep_instance` substitution so its emitted `Outside::Func` symbols are a
+/// subset of Tier-0's declared `Walk` symbols (NEVER emitting undeclared `inner<&Foo>`).
+#[test]
+fn build_lir_matches_entry_canonical_callees_preventing_unresolved_sota_slots() {
+    use blaze_ladder::body_ids::{DeclaredList, Grant};
+    use blaze_ladder::front2::program::lazy::SharedLazyFront;
+    use blaze_ladder::run::make_one::BuiltCallee;
+
+    struct LocalGrant;
+    impl Grant for LocalGrant {}
+
+    const SRC: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+struct Foo(u64);
+struct Bar(u64);
+
+#[inline(never)]
+fn inner<T>(p: &T) -> usize {
+    p as *const T as usize
+}
+
+#[inline(never)]
+fn outer<T>(p: &T) -> usize {
+    inner(p)
+}
+
+#[no_mangle]
+pub fn main() -> usize {
+    let f = Foo(1);
+    let b = Bar(2);
+    outer(&f) + outer(&b)
+}
+"#;
+
+    let f = fixture(SRC);
+    let ids = ids_of(&f);
+    let outer_key = fn_named(&f, "outer");
+    let shared_alloc = blaze_own::testing::heap().shared();
+    let sf = std::sync::Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc);
+    let b = builder();
+    let mut store = MemoryStore::new_in(alloc());
+
+    // 1. Tier-0 `-O0` walk with `SharedLazyFront` and `lir_capture: None` (`PolySink::Entry(0)`).
+    let mut maker_t0 = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    maker_t0.share_front(std::sync::Arc::clone(&sf));
+    let (walk, _counts) = walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker_t0, alloc())
+        .expect("Tier-0 walk");
+
+    let mut declared_syms = std::collections::BTreeSet::new();
+    let mut outer_rows = Vec::new();
+    for row in 0..walk.len() {
+        declared_syms.insert(walk.symbol(row).0);
+        if walk.tabled(row) == outer_key {
+            outer_rows.push(row);
+        }
+    }
+    assert!(!outer_rows.is_empty(), "walk must contain outer<T>");
+
+    // 2. Tier-1 `LowerAndOptimize` (`Maker::build_lir_with_reach_in` -> `BuildSink::Lir`):
+    //    every `BuiltCallee::Symbol` emitted in `BuiltLir` MUST exist in Tier-0's declared walk!
+    let mut maker_t1: Maker<'_, LocalGrant, _> = Maker::of_start(
+        reader(&f),
+        Some(ids.entry),
+        blaze_ladder::run::special::MakerStart::ByRule,
+        blaze_ladder::run::make_one::SecondCheck,
+        &b,
+        None,
+        alloc(),
+    );
+    maker_t1.share_front(sf);
+    let mut checked = 0usize;
+    for row in outer_rows {
+        let mut lir_decl = DeclaredList::new_in(alloc());
+        let built = maker_t1
+            .build_lir_with_reach_in(&LocalGrant, outer_key, walk.name(row), Some(&mut lir_decl), shared_alloc)
+            .expect("build_lir_with_reach_in for outer<T>");
+        for callee in built.funcs.iter() {
+            if let BuiltCallee::Symbol(sym) = *callee {
+                assert!(
+                    declared_syms.contains(&sym.0),
+                    "Tier-1 BuildSink::Lir emitted undeclared callee symbol {:02x?} absent from Tier-0 Walk",
+                    &sym.0[..6]
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 1, "outer<T> BuiltLir must call at least one Rust callee symbol");
+}

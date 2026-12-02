@@ -37,6 +37,7 @@
 //! step of the parent's own work keeps its bound (the start, a write of answers, the grace
 //! after a forwarded SIGTERM). The span it runs in says so: [`PROGRAM_SPAN`].
 
+use core::alloc::Allocator;
 use core::cell::RefCell;
 use core::fmt;
 use core::num::NonZeroU32;
@@ -47,7 +48,7 @@ use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_code::record::{CodeView, Symbol as CodeSymbol};
 use blaze_core::Driver;
 use blaze_emit::{Isa, Os};
-use blaze_hash::ByHash;
+use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::body_ids::{BodyIds, Form};
@@ -63,7 +64,9 @@ use blaze_launch::wire::tier_up::{
 };
 use blaze_launch::wire::{LONGEST_FRAME, RecordId, split};
 use blaze_mem::Arena;
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::{
+    AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, SharedAlloc, UnmanagedVec, Vec, with_brand,
+};
 use blaze_run::jit_sched::{
     DemandFailWhy, JitConfig, JitEffect, JitEvent, JitScheduler, JitWorkerId, RunId, TierUpWorkerId, Waiter,
 };
@@ -76,11 +79,12 @@ use bstd::Deadline;
 use bstd::clock::Clock;
 use bstd::env::VarName;
 use bstd::io::Missing;
+use bstd::map::UnmanagedMap;
 use bstd::mem::Frame;
 use bstd::path::Path;
 use bstd::procs::{
     ChannelError, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError,
-    RunFault, RunSpec, Spawner, Started, Streams, Waited,
+    RunFault, RunSpec, Spawner, Started, Streams, WakePipe, Waited,
 };
 
 use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_SOTA, SotaOverride, sota_digest_of};
@@ -95,7 +99,10 @@ use crate::host_grants::{HostGrantError, host_grant};
 use crate::program::Launch;
 use crate::run_bytes::{Chosen, Delivery};
 use crate::run_loop::{self, Bounds, FlushAct, LoopError, OutFlush, Ran};
-use crate::run_parent::{self, Front, Lazy, Needs, ParentError, Publication, RECORDS, RecordsDir, Resolve, WireOut, status_of, wire_out};
+use crate::run_parent::{
+    self, ExecutedSym, Front, Lazy, Needs, ParentError, PgoWeights, Publication, RECORDS,
+    RecordsDir, Resolve, SpeculatedSym, WireOut, status_of, wire_out,
+};
 use crate::start_list;
 use crate::store::plain_place::StoreAlloc;
 
@@ -281,25 +288,30 @@ fn beside(cx: &Cx, fs: &bstd::fs::Fs, launcher: &str, frame: &Frame) -> Beside {
     }
 }
 
-/// Loads persisted cross-run `BPG1` PGO weights and its CAS record key for `pgo_key`:
-/// - `Ok((None, None))` when no key was supplied, no profile is stored yet, or its target expired;
-/// - `Ok((Some(rec_key), map_opt))` when a valid `BPG1` record exists (with `map_opt == None` if
-///   the table contains zero positive-weight bodies);
+/// Loads persisted cross-run `BPG1` PGO weights into `tier_table` and returns the CAS record key
+/// for `pgo_key`:
+/// - `Ok(None)` when no key was supplied, no profile is stored yet, or its target expired;
+/// - `Ok(Some(rec_key))` when a valid `BPG1` record exists;
 /// - `Err(OwnError::Pgo(_))` on any store read error or corrupt `BPG1` record (Rule 3).
-fn load_pgo_weights_with_key_in<'a, D: Driver>(
+fn load_pgo_weights_into_table<'id, 'a, D: Driver, A: Allocator>(
     lent: &Lent<D, StoreAlloc>,
     pgo_key: Option<&CasKey>,
-    alloc: Alloc<'a>,
-) -> Result<(Option<CasKey>, Option<ByHash<[u8; 32], u64, Alloc<'a>>>), OwnError> {
+    tier_table: &mut SymbolTierTable<'id, '_>,
+    brand_alloc: &BrandedAlloc<'id, A>,
+    scratch: Alloc<'a>,
+) -> Result<Option<CasKey>, OwnError> {
     let Some(key) = pgo_key else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let Some((rec_key, bytes)) = crate::pgo_store::load_pgo(lent, key).map_err(OwnError::Pgo)? else {
-        return Ok((None, None));
+        return Ok(None);
     };
-    let map = crate::pgo_store::hot_symbols_in(bytes, alloc)
+    let entries = crate::pgo_store::pgo_body_entries_in(bytes, scratch)
         .map_err(|why| OwnError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)))?;
-    Ok((Some(rec_key), (!map.is_empty()).then_some(map)))
+    for (sym, weight) in entries {
+        tier_table.set_pgo_weight(brand_alloc, sym, weight);
+    }
+    Ok(Some(rec_key))
 }
 
 /// Loads persisted cross-run `BPG1` PGO weights for `pgo_key` (retained for unit tests).
@@ -309,7 +321,15 @@ fn load_pgo_weights_in<'a, D: Driver>(
     pgo_key: Option<&CasKey>,
     alloc: Alloc<'a>,
 ) -> Result<Option<ByHash<[u8; 32], u64, Alloc<'a>>>, OwnError> {
-    load_pgo_weights_with_key_in(lent, pgo_key, alloc).map(|(_, weights)| weights)
+    let Some(key) = pgo_key else {
+        return Ok(None);
+    };
+    let Some((_rec_key, bytes)) = crate::pgo_store::load_pgo(lent, key).map_err(OwnError::Pgo)? else {
+        return Ok(None);
+    };
+    let map = crate::pgo_store::hot_symbols_in(bytes, alloc)
+        .map_err(|why| OwnError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)))?;
+    Ok((!map.is_empty()).then_some(map))
 }
 
 /// The launcher's path: [`LAUNCHER`] in the folder of `exe`, this binary's own path.
@@ -388,138 +408,134 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    let toolchain = builder.toolchain;
-    // Trusted builders compile portable SOTA features so R2-published `Namespace::PUBLIC` code
-    // runs on every machine of the target OS/ISA; developer runs target full host-native features
-    // while still hitting portable R2-fetched SOTA records via `load_sota_cas_for_machine`.
-    let machine = if crate::store::TRUSTED_BUILDER {
-        portable_sota_machine(builder.isa)
-    } else {
-        export_machine(builder.isa)
-    };
-    let producer_id = builder.producer.id().0;
-    let tier_arena = Arena::new(bstd::mem::Tag::Other);
-    let front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
-    let mut codes = HomeCodeStore::new(lent);
-    // THE SEAM LINE: how the records reach the program (run_bytes.rs `Delivery`; `Inline` sends
-    // them over descriptor 3 and files none).
-    let mut lazy = Lazy::new(cx, front, Chosen::of(Delivery::Inline, RecordsDir { cx, dir: &folder }, alloc), &mut codes, builder, alloc);
-    let store = bstd::mem::format_in!(frame, "{}/{RECORDS}", home.trim_end_matches('/'));
-    // 2. The start list held for this (program, request shape), read before the spawn; its
-    // rows placed, and the entry line.
-    let held = start_list::held(lent, &today.name).map_err(OwnError::StartList)?;
-    // What the list was, for the profile's start-list line (an older form is said there too).
-    let mut listed = run_parent::ListHeld::None;
-    let list = match held.map(|bytes| start_list::read(bytes, alloc)) {
-        None => None,
-        Some(Ok(view)) => {
-            // Seed pure `(CodeKey -> RecordId)` hash-skip memo before pre-placement/lazy resolution.
-            for (key, record) in view.content_record_ids() {
-                lazy.seed_key_record(key, record);
+    with_brand(move |brand| {
+        let brand_alloc = BrandedAlloc::new(alloc, brand);
+        let pre_front_t0 = launch.clock.now().since_start();
+        let pre_front_span = cx.span("program_run: pre_front");
+        let toolchain = builder.toolchain;
+        // Trusted builders compile portable SOTA features so R2-published `Namespace::PUBLIC` code
+        // runs on every machine of the target OS/ISA; developer runs target full host-native features
+        // while still hitting portable R2-fetched SOTA records via `load_sota_cas_for_machine`.
+        let machine = if crate::store::TRUSTED_BUILDER {
+            portable_sota_machine(builder.isa)
+        } else {
+            export_machine(builder.isa)
+        };
+        let producer_id = builder.producer.id().0;
+        let tier_arena = Arena::new(bstd::mem::Tag::Other);
+        let front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
+        let mut codes = HomeCodeStore::new(lent);
+        // THE SEAM LINE: how the records reach the program (run_bytes.rs `Delivery`; `Inline` sends
+        // them over descriptor 3 and files none).
+        let mut lazy = Lazy::new(cx, front, Chosen::of(Delivery::Inline, RecordsDir { cx, dir: &folder }, alloc), &mut codes, builder, alloc);
+        let store = bstd::mem::format_in!(frame, "{}/{RECORDS}", home.trim_end_matches('/'));
+        // 2. The start list held for this (program, request shape), read before the spawn; its
+        // rows placed, and the entry line.
+        let held = start_list::held(lent, &today.name).map_err(OwnError::StartList)?;
+        // What the list was, for the profile's start-list line (an older form is said there too).
+        let mut listed = run_parent::ListHeld::None;
+        let list = match held.map(|bytes| start_list::read(bytes, alloc)) {
+            None => None,
+            Some(Ok(view)) => {
+                // Seed pure `(CodeKey -> RecordId)` hash-skip memo before pre-placement/lazy resolution.
+                for (key, record) in view.content_record_ids() {
+                    lazy.seed_key_record(key, record);
+                }
+                Some(view.under(&today.certificate))
             }
-            Some(view.under(&today.certificate))
-        }
-        Some(Err(why)) => {
-            listed = run_parent::ListHeld::Unread(why);
-            run_parent::Resolve::watch(&lazy).see(blaze_screen::Step::Says);
-            err.line(cx, format_args!("blaze run: {why}; the program starts without it, and this run's list replaces it at exit")).map_err(OwnError::Out)?;
-            None
-        }
-    };
-    let mut needs = Needs::new(alloc);
-    let mut ahead = wire_out(alloc);
-    let mut placed = Vec::new_in(alloc);
-    let boot_geom = match crate::boot_image::Geometry::for_host() {
-        Ok(geom) => Some(geom),
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            None
-        }
-    };
-    let mut boot_image_path: Option<bstd::mem::String<&Frame>> = None;
-    let mut boot_image_reused = false;
-    let mut boot_image_keys: Vec<(blaze_ids::ContentId, blaze_cas::Key, blaze_cas::Key), _> = Vec::new_in(alloc);
-    let mut loaded_sota_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-    let mut loaded_no_tierup_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-    let mut pre_sota_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
-    let shared = heap.shared();
-    let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
-    let startup_jit_config =
-        JitConfig::for_cores(startup_avail_cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
-    let spec_limit = startup_jit_config.max_speculative_queued;
-    // Load persisted cross-run `BPG1` PGO hot-set weights (if present); refuse corrupt `BPG1`
-    // records explicitly instead of swallowing them (Rule 3).
-    let (existing_pgo_rec, pgo_weights) = load_pgo_weights_with_key_in(lent, overrides.pgo_key.as_ref(), alloc)?;
-    let mut startup_spec_jobs: AVec<'_, (run_parent::PooledJob, u64)> = Vec::new_in(alloc);
-    let mut startup_ready_cached: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
-    let native_library = native.map(|send| send.library.0);
-    let head = match list {
-        Some(start_list::Held::Today(rows)) => {
-            listed = run_parent::ListHeld::Today;
-            let today_head = rows.head();
-            let mut hit = false;
-            if today_head.line.form != EntryForm::Comptime
-                && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
-            {
-                let img_key = crate::boot_image::ImageKey::full(
-                    &today.certificate,
-                    today_head,
-                    held_bytes,
-                    geom,
-                    builder.isa,
-                    native_library,
-                );
-                let name_buf = img_key.file_name();
-                if let Ok(name) = core::str::from_utf8(&name_buf) {
-                    placed.extend(rows.groups());
-                    // Rule 74 `verify-once`: `find_and_materialize` validates the `BZBI01` slab
-                    // once and returns its proof-carrying `ImageView` for all subsequent checks.
-                    let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, img_key) {
-                        Ok(found) => found,
-                        Err(why) => {
-                            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                            None
-                        }
-                    };
-                    let existing_view = existing.as_ref().and_then(|(_, _, view)| {
-                        (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
-                            .then_some(view)
-                    });
-                    // Fast pre-spawn check: if `existing` already embeds SOTA records, inspect ONLY
-                    // the tiny hot PGO set (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) to see if CAS
-                    // gained a newly promoted SOTA record not yet marked `SLOT_FLAG_SOTA` in `existing`
-                    // (0 CAS lookups on 100%-warm runs!). If `existing` is absent or has 0 SOTA slots,
-                    // scan CAS across `placed` so Run #1/#2 already mmap-boots SOTA code.
-                    let mut should_scan_sota = existing_view.is_none()
-                        || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
-                    if !should_scan_sota
-                        && let (Some(view), Some(weights)) = (existing_view, pgo_weights.as_ref())
-                    {
-                        let mut existing_sota: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-                        let mut existing_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-                        record_loaded_slot_flags(view, &mut existing_sota, &mut existing_no_tierup);
-                        for group in placed.iter() {
-                            let row = group.code();
-                            if weights.get(&row.symbol.0).copied().unwrap_or(0)
-                                >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
-                                && !existing_sota.contains_key(&row.symbol.0)
-                                && !existing_no_tierup.contains_key(&row.symbol.0)
-                                && matches!(
-                                    load_sota_cas_for_machine(
-                                        lent,
-                                        row.symbol.0,
-                                        row.key.0.0,
-                                        builder.isa,
-                                        machine.features,
-                                    ),
-                                    Ok(Some(_))
-                                )
-                            {
-                                should_scan_sota = true;
-                                break;
+            Some(Err(why)) => {
+                listed = run_parent::ListHeld::Unread(why);
+                run_parent::Resolve::watch(&lazy).see(blaze_screen::Step::Says);
+                err.line(cx, format_args!("blaze run: {why}; the program starts without it, and this run's list replaces it at exit")).map_err(OwnError::Out)?;
+                None
+            }
+        };
+        let mut needs = Needs::new(alloc);
+        let mut ahead = wire_out(alloc);
+        let mut placed = Vec::new_in(alloc);
+        let boot_geom = match crate::boot_image::Geometry::for_host() {
+            Ok(geom) => Some(geom),
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+                None
+            }
+        };
+        let mut boot_image_path: Option<bstd::mem::String<&Frame>> = None;
+        let mut boot_image_reused = false;
+        let mut boot_image_keys: Vec<(blaze_ids::ContentId, blaze_cas::Key, blaze_cas::Key), _> = Vec::new_in(alloc);
+        let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+            t.drop_with(&brand_alloc);
+        });
+        let mut pre_sota_cas_keys: Vec<(CasKey, CasKey), _> = Vec::new_in(alloc);
+        let shared = heap.shared();
+        let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
+        let startup_jit_config =
+            JitConfig::for_cores(startup_avail_cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
+        let spec_limit = startup_jit_config.max_speculative_queued;
+        // Load persisted cross-run `BPG1` PGO hot-set weights (if present) directly into
+        // `tier_table`; refuse corrupt `BPG1` records explicitly (Rule 3).
+        let existing_pgo_rec = load_pgo_weights_into_table(
+            lent,
+            overrides.pgo_key.as_ref(),
+            &mut tier_table,
+            &brand_alloc,
+            alloc,
+        )?;
+        let mut startup_spec_jobs: AVec<'_, (run_parent::PooledJob, u64)> = Vec::new_in(alloc);
+        let mut startup_ready_cached: AVec<'_, ([u8; 32], u64)> = Vec::new_in(alloc);
+        let native_library = native.map(|send| send.library.0);
+        let head = match list {
+            Some(start_list::Held::Today(rows)) => {
+                listed = run_parent::ListHeld::Today;
+                let today_head = rows.head();
+                let mut hit = false;
+                if today_head.line.form != EntryForm::Comptime
+                    && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
+                {
+                    let img_key = crate::boot_image::ImageKey::full(
+                        &today.certificate,
+                        today_head,
+                        held_bytes,
+                        geom,
+                        builder.isa,
+                        native_library,
+                    );
+                    let name_buf = img_key.file_name();
+                    if let Ok(name) = core::str::from_utf8(&name_buf) {
+                        placed.extend(rows.groups());
+                        // Rule 74 `verify-once`: `find_and_materialize` validates the `BZBI01` slab
+                        // once and returns its proof-carrying `ImageView` for all subsequent checks.
+                        let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, img_key) {
+                            Ok(found) => found,
+                            Err(why) => {
+                                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+                                None
                             }
+                        };
+                        let existing_view = existing.as_ref().and_then(|(_, _, view)| {
+                            (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
+                                .then_some(view)
+                        });
+                        // Fast pre-spawn check: if `existing` already embeds SOTA records, inspect ONLY
+                        // the tiny hot PGO set (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) to see if CAS
+                        // gained a newly promoted SOTA record not yet marked `SLOT_FLAG_SOTA` in `existing`
+                        // (0 CAS lookups on 100%-warm runs!). If `existing` is absent or has 0 SOTA slots,
+                        // scan CAS across `placed` so Run #1/#2 already mmap-boots SOTA code.
+                        let mut should_scan_sota = existing_view.is_none()
+                            || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
+                        if !should_scan_sota
+                            && let Some(view) = existing_view
+                        {
+                            should_scan_sota = boot_image_needs_sota_rescan(
+                                view,
+                                placed.as_slice(),
+                                &tier_table,
+                                lent,
+                                builder.isa,
+                                machine.features,
+                                alloc,
+                            );
                         }
-                    }
                     if should_scan_sota {
                         let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                         let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
@@ -592,7 +608,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         })();
                                         match saved {
                                             Ok((ptr, rec)) => {
-                                                record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
+                                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                                 needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                                                 lazy.note_boot_image_loaded(placed.as_slice());
                                                 boot_image_keys.push((img_key.root_id(), ptr, rec));
@@ -615,7 +631,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         && view.header.entry_symbol == today_head.line.symbol.0
                         && view.header.geometry == geom
                     {
-                        record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
+                        record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                         needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                         lazy.note_boot_image_loaded(placed.as_slice());
                         boot_image_keys.push((img_key.root_id(), ptr, rec));
@@ -789,7 +805,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         })();
                                         match saved {
                                             Ok((ptr, rec)) => {
-                                                record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
+                                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                                 needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
                                                 placed.extend_from_slice(closed_groups.as_slice());
                                                 lazy.note_boot_image_loaded(placed.as_slice());
@@ -799,7 +815,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 let _ = lazy.prewarm_pgo_frontier(
                                                     Some(symbols),
                                                     placed.as_slice(),
-                                                    pgo_weights.as_ref(),
+                                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                                                     spec_limit,
                                                     shared,
                                                     &mut startup_spec_jobs,
@@ -846,32 +862,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             let mut should_scan_closed = existing_view.is_none()
                                 || existing_view.is_some_and(|v| v.header.sota_slot_count == 0);
                             if !should_scan_closed
-                                && let (Some(view), Some(weights)) = (existing_view, pgo_weights.as_ref())
+                                && let Some(view) = existing_view
                             {
-                                let mut existing_sota: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-                                let mut existing_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-                                record_loaded_slot_flags(view, &mut existing_sota, &mut existing_no_tierup);
-                                for g in closed_groups.iter() {
-                                    let row = g.code();
-                                    if weights.get(&row.symbol.0).copied().unwrap_or(0)
-                                        >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
-                                        && !existing_sota.contains_key(&row.symbol.0)
-                                        && !existing_no_tierup.contains_key(&row.symbol.0)
-                                        && matches!(
-                                            load_sota_cas_for_machine(
-                                                lent,
-                                                row.symbol.0,
-                                                row.key.0.0,
-                                                builder.isa,
-                                                machine.features,
-                                            ),
-                                            Ok(Some(_))
-                                        )
-                                    {
-                                        should_scan_closed = true;
-                                        break;
-                                    }
-                                }
+                                should_scan_closed = boot_image_needs_sota_rescan(
+                                    view,
+                                    closed_groups.as_slice(),
+                                    &tier_table,
+                                    lent,
+                                    builder.isa,
+                                    machine.features,
+                                    alloc,
+                                );
                             }
                             if should_scan_closed {
                                 let mut pre_sota: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
@@ -949,7 +950,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 })();
                                                 match saved {
                                                     Ok((ptr, rec)) => {
-                                                        record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
+                                                        record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                                         needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
                                                         placed.extend_from_slice(closed_groups.as_slice());
                                                         lazy.note_boot_image_loaded(placed.as_slice());
@@ -958,7 +959,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                         let _ = lazy.prewarm_pgo_frontier(
                                                     Some(symbols),
                                                     placed.as_slice(),
-                                                    pgo_weights.as_ref(),
+                                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                                                     spec_limit,
                                                     shared,
                                                     &mut startup_spec_jobs,
@@ -982,7 +983,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 && view.header.entry_symbol == fresh_head.line.symbol.0
                                 && view.header.geometry == geom
                             {
-                                record_loaded_slot_flags(&view, &mut loaded_sota_symbols, &mut loaded_no_tierup_symbols);
+                                record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                 needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
                                 placed.extend_from_slice(closed_groups.as_slice());
                                 lazy.note_boot_image_loaded(placed.as_slice());
@@ -991,7 +992,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 let _ = lazy.prewarm_pgo_frontier(
                                     Some(symbols),
                                     placed.as_slice(),
-                                    pgo_weights.as_ref(),
+                                    tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                                     spec_limit,
                                     shared,
                                     &mut startup_spec_jobs,
@@ -1019,7 +1020,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         let _ = lazy.prewarm_pgo_frontier(
                             Some(symbols),
                             placed.as_slice(),
-                            pgo_weights.as_ref(),
+                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                             spec_limit,
                             shared,
                             &mut startup_spec_jobs,
@@ -1035,12 +1036,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 needs.tell_native(send.library, send.words, &mut ahead).map_err(OwnError::Parent)?;
             }
             let h = run_parent::ahead_of(None, &mut lazy, &mut needs, &mut placed, &mut ahead).map_err(OwnError::Parent)?;
-            if h.line.form != EntryForm::Comptime && pgo_weights.is_some() {
+            if h.line.form != EntryForm::Comptime && tier_table.has_pgo_weights() {
                 lazy.make_by(run_parent::Codes::Pooled);
                 let _ = lazy.prewarm_pgo_frontier(
                     None,
                     placed.as_slice(),
-                    pgo_weights.as_ref(),
+                    Some(&*tier_table as &dyn PgoWeights),
                     spec_limit,
                     shared,
                     &mut startup_spec_jobs,
@@ -1053,7 +1054,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if head.line.form != EntryForm::Comptime {
         for &(sym, _weight) in startup_ready_cached.iter() {
             let _ = needs
-                .publish_unsolicited(WireSymbol(sym), &mut lazy, &mut ahead)
+                .publish_unsolicited(SpeculatedSym(WireSymbol(sym)), &mut lazy, &mut ahead)
                 .map_err(OwnError::Parent)?;
         }
     }
@@ -1147,15 +1148,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // 5. The loop, in the span that names its one exempt wait; today's list placed first.
     // Non-comptime runs opt into background SOTA tier-up (`TierUpDown::Enable` appended after
     // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
-    let mut promoted_sota: ByHash<[u8; 32], SotaPromoted<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-    let mut newly_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-    let mut observed_heat: ByHash<[u8; 32], u32, Alloc<'_>> = ByHash::new_in(alloc);
     let mut sota_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
     let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
     let mut pending_dep_bzir: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
     let mut hit_program_bzir: AVec<'_, CasKey> = Vec::new_in(alloc);
+    drop(pre_front_span);
+    let jit_loop_t0 = launch.clock.now().since_start();
+    let pre_front_ms = u64::try_from(jit_loop_t0.saturating_sub(pre_front_t0).as_millis()).unwrap_or(u64::MAX);
     let ran = {
+        let _jit_span = cx.span("program_run: jit_loop");
         let cx = cx.span(PROGRAM_SPAN);
         if line.form == EntryForm::Comptime {
             if let Err(why) = lazy.withdraw_all_in_flight() {
@@ -1191,13 +1193,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 procs,
                 host.cores().get(),
                 heap,
-                pgo_weights.as_ref(),
                 &mut startup_spec_jobs,
-                &loaded_sota_symbols,
-                &loaded_no_tierup_symbols,
-                &mut promoted_sota,
-                &mut newly_no_tierup,
-                &mut observed_heat,
+                &mut tier_table,
+                &brand_alloc,
                 &mut sota_cas_keys,
                 &mut blzlir_cas_keys,
                 &mut pending_typed_batches,
@@ -1211,13 +1209,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             ran
         }
     };
+    let post_t0 = launch.clock.now().since_start();
+    let jit_loop_ms = u64::try_from(post_t0.saturating_sub(jit_loop_t0).as_millis()).unwrap_or(u64::MAX);
+    let _post_span = cx.span("program_run: post_boot_image");
     let tally = lazy.tally();
     let start_tally = needs.start_tally(lazy.built(), listed);
     let sota_hits = u32::try_from(
-        loaded_sota_symbols.len().saturating_add(lazy.image_sources().0.loaded_sota_count()),
+        tier_table.loaded_sota_len().saturating_add(lazy.image_sources().0.loaded_sota_count()),
     )
     .unwrap_or(u32::MAX);
-    let sota_promoted = u32::try_from(promoted_sota.len()).unwrap_or(u32::MAX);
+    let sota_promoted = u32::try_from(tier_table.promoted_len()).unwrap_or(u32::MAX);
     *counted = Some(run_parent::RunTally {
         codes: tally,
         start: start_tally,
@@ -1227,6 +1228,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         boot_image_hit: boot_image_path.is_some(),
         sota_hits,
         sota_promoted,
+        pre_front_ms,
+        jit_loop_ms,
+        post_boot_image_ms: 0,
     });
     *top_compile = lazy.take_top_compile();
     if let (Some(dir), Some(stem), Some(files)) = (runs_dir.as_ref(), run_stem.as_ref(), files.as_mut()) {
@@ -1332,8 +1336,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && boot_image_path.is_some()
         && listed == run_parent::ListHeld::Today
         && start_tally.resolved == 0
-        && promoted_sota.is_empty()
-        && newly_no_tierup.is_empty();
+        && !tier_table.has_promoted()
+        && !tier_table.has_newly_no_tierup();
     // Encode this run's start list before dropping `lazy` so we can build & persist both the
     // full `Held::Today` and `Closed` prefix `WarmBootImage`s while `lazy.image_sources()` is live.
     let mut bytes = blaze_own::Vec::new_in(alloc);
@@ -1352,7 +1356,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut sota_overrides: ByHash<[u8; 32], SotaOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
         let mut sota_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
-        for (&sym, &prom) in promoted_sota.iter() {
+        tier_table.for_each_promoted(|sym, prom| {
             if let Some(values) =
                 resolve_sota_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
             {
@@ -1362,7 +1366,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     SotaOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values },
                 );
             }
-        }
+        });
         for group in needs.first().groups() {
             let sym = group.code.symbol.0;
             if sota_overrides.contains_key(&sym) {
@@ -1396,13 +1400,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let has_sota = !sota_overrides.is_empty();
         let sota_arg = has_sota.then_some(&sota_overrides);
         let mut all_no_tierup: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-        for &sym in loaded_no_tierup_symbols.keys().chain(newly_no_tierup.keys()) {
+        tier_table.for_each_no_tierup(|sym| {
             if !sota_overrides.contains_key(&sym) {
                 all_no_tierup.insert(sym, ());
             }
-        }
+        });
         let no_tierup_arg = (!all_no_tierup.is_empty()).then_some(&all_no_tierup);
-        let has_new_no_tierup = !newly_no_tierup.is_empty();
+        let has_new_no_tierup = tier_table.has_newly_no_tierup();
         let new_sota_count = u32::try_from(sota_sig_entries.len()).unwrap_or(u32::MAX);
         let new_sota_digest = sota_digest_of(&mut sota_sig_entries);
         // 1. Full `Held::Today` warm-boot image (preferring SOTA records over -O0 when available).
@@ -1620,18 +1624,29 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    // Collect any SOTA and captured BLZLIR02 CAS keys (plus first-need SOTA symbols for weighted PGO)
-    // before dropping `lazy`.
+    // Collect any SOTA and captured BLZLIR02 CAS keys (plus actually-executed SOTA symbols for
+    // weighted PGO — never polluting `BPG1` with unexecuted speculative publishes) before
+    // dropping `lazy`.
     lazy.image_sources().0.collect_loaded_sota_keys(&mut sota_cas_keys);
     lazy.image_sources().0.collect_captured_blzlir_keys(&mut blzlir_cas_keys);
+    let mut first_need_sota: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
+    lazy.image_sources().0.collect_loaded_sota_symbols(&mut first_need_sota);
     let mut hot_sota_symbols: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
-    lazy.image_sources().0.collect_loaded_sota_symbols(&mut hot_sota_symbols);
-    for &sym in loaded_sota_symbols.keys() {
-        hot_sota_symbols.push(sym);
+    for sym in first_need_sota {
+        if needs.is_executed(&sym) {
+            hot_sota_symbols.push(sym);
+        }
     }
-    for &sym in promoted_sota.keys() {
-        hot_sota_symbols.push(sym);
-    }
+    tier_table.for_each_loaded_sota(|sym| {
+        if needs.is_executed(&sym) {
+            hot_sota_symbols.push(sym);
+        }
+    });
+    tier_table.for_each_promoted(|sym, _| {
+        if needs.is_executed(&sym) {
+            hot_sota_symbols.push(sym);
+        }
+    });
     // The walk is over: what the code store served and made is final (the program root's half).
     drop(lazy);
     // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
@@ -1771,11 +1786,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // On a 100% warm hit with an existing `BPG1` record and no newly hot symbols, skip rewriting
     // `BPG1` while keeping both keys rooted under `walked`.
     if let Some(pgo_key) = overrides.pgo_key {
-        let observed_new_hot = observed_heat.iter().any(|(sym, &calls)| {
-            calls >= TIER_UP_CALL_THRESHOLD
-                && pgo_weights.as_ref().and_then(|m| m.get(sym).copied()).unwrap_or(0)
-                    < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
-        });
+        let observed_new_hot =
+            tier_table.any_new_hot(TIER_UP_CALL_THRESHOLD, crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD);
         if warm_boot_unchanged
             && !observed_new_hot
             && let Some(rec_key) = existing_pgo_rec
@@ -1783,12 +1795,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             walked.push(pgo_key);
             walked.push(rec_key);
         } else {
-            let mut call_counts: AVec<'_, ([u8; 32], u32)> = Vec::with_capacity_in(observed_heat.len(), alloc);
-            for (&sym, &calls) in observed_heat.iter() {
-                if calls > 0 {
-                    call_counts.push((sym, calls));
-                }
-            }
+            let mut call_counts: AVec<'_, ([u8; 32], u32)> = Vec::new_in(alloc);
+            tier_table.for_each_heat(|sym, calls| {
+                call_counts.push((sym, calls));
+            });
             match crate::pgo_store::record_jit_pgo_call_counts(
                 lent,
                 &pgo_key,
@@ -1858,7 +1868,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         bstd::error::ignored(why, Ignore::KeptAfterRun);
         told.map_err(OwnError::Out)?;
     }
+    if let Some(tally) = counted.as_mut() {
+        let post_ms = u64::try_from(launch.clock.now().since_start().saturating_sub(post_t0).as_millis())
+            .unwrap_or(u64::MAX);
+        tally.post_boot_image_ms = post_ms;
+    }
     Ok(ran.status)
+    })
 }
 
 /// Whether live telemetry is enabled for this run: disabled by `BLAZE_NO_TELEMETRY` or on a
@@ -1967,8 +1983,9 @@ fn apply_blaze_grants<'e>(
 const SOTA_CODE_KEY_DOMAIN: &str = "blaze-ladder code record key 1";
 /// Documented `caches.md` code-record payload domain (`=blaze-ladder code`), shared from `blaze-ladder`.
 const SOTA_CODE_REC_DOMAIN: &str = blaze_ladder::place::CODE_DOMAIN;
-/// Disambiguating tag inside [`sota_ptr_key`] so SOTA tier-up pointers stay disjoint from `-O0`.
-const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v1";
+/// Disambiguating tag inside [`sota_ptr_key`] so SOTA tier-up pointers stay disjoint from `-O0`
+/// (v2 invalidates pre-fix SOTA records whose `BuildSink::Lir` skipped `PolyReusePlan`).
+const SOTA_CODE_TAG: &[u8] = b"sota-tier-up-v2";
 /// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
 /// persisted `BLZLIR02` record so warm `BZBI01` runs hit `BLZLIR02` in O(1) with zero front-end work.
 const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
@@ -2204,17 +2221,10 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         under: CodeKey,
         builder: &Builder,
     ) {
+        // Cold Tier-0 compiles do NOT eagerly deep-clone/encode/persist `BLZLIR02` into CAS:
+        // Tier-1 SOTA workers lower LIR on demand ONLY for hot functions promoted past
+        // `TIER_UP_CALL_THRESHOLD` (or proactive PGO), persisting `BLZLIR02` once there.
         self.inner.record_made(maker, ids, symbol, tabled, name, entry, under, builder);
-        let captured = self.inner.take_captured_lir(maker);
-        if let Some(body) = ids.body_check(tabled)
-            && !body.reads.is_empty()
-        {
-            let key = built_lir_cache_key(self.producer, self.machine, symbol, under.0.0, body.key.0, body.reads);
-            if let Some(lir_bytes) = captured {
-                self.persist_blzlir_bytes(symbol, under.0.0, key, lir_bytes.as_slice());
-            }
-            self.blzlir_keys.borrow_mut().insert(symbol.0, key);
-        }
     }
 
     fn verified_closed_contents<'v>(&self, alloc: Alloc<'v>) -> crate::test_cache::VerifiedClosedContents<'v> {
@@ -2363,21 +2373,384 @@ fn resolve_sota_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
     }
 }
 
+bstd::packed_flags! {
+    /// Per-symbol tiering and execution flags packed into 1 byte per row of [`SymbolTierTable`].
+    struct SymbolTierFlags: u8 {
+        /// Loaded at SOTA tier from `BZBI01` warm-boot slab.
+        LOADED_SOTA,
+        /// Loaded with `SLOT_FLAG_NO_TIERUP` from `BZBI01` warm-boot slab.
+        LOADED_NO_TIERUP,
+        /// Newly found non-tierable or byte-identical to `-O0` during this run.
+        NEWLY_NO_TIERUP,
+        /// SOTA output verified byte-identical to the currently published `-O0` record.
+        SOTA_VERIFIED_IDENTICAL,
+        /// Has a promoted SOTA payload in `SymbolTierTable::promoted`.
+        HAS_PROMOTED,
+        /// Observed executed by the child (`TierUpUp::Heat` with `calls > 0` or `TierUpUp::Request`).
+        EXECUTED,
+    }
+}
+
+const PROMOTED_NONE: u32 = u32::MAX;
+
+bstd::soa::soa! {
+    unmanaged
+    #[derive(Clone, Copy, Debug)]
+    struct SymbolTierRow, SymbolTierCols, SymbolTierRef {
+        symbol: [u8; 32] => symbols / symbols_mut,
+        flags: SymbolTierFlags => flags / flags_mut,
+        pgo_weight: u64 => pgo_weights / pgo_weights_mut,
+        observed_heat: u32 => observed_heats / observed_heats_mut,
+        promoted_idx: u32 => promoted_indices / promoted_indices_mut,
+    }
+}
+
+/// Zero-stored-allocator SoA table collapsing all 6 parallel `[u8; 32]` per-symbol tiering/PGO
+/// maps (`pgo_weights`, `loaded_sota_symbols`, `loaded_no_tierup_symbols`, `promoted_sota`,
+/// `newly_no_tierup`, `observed_heat`, plus `sota_verified_identical`) into ONE branded SwissTable
+/// index + packed SoA column slab + sparse `SotaPromoted` array (`DropWith`, Rule 11).
+#[blaze::linear]
+struct SymbolTierTable<'id, 't> {
+    index: UnmanagedMap<'id, [u8; 32], u32, BuildKeyHasher>,
+    cols: SymbolTierCols<'id>,
+    promoted: UnmanagedVec<'id, SotaPromoted<'t>>,
+    pgo_count: u32,
+    loaded_sota_count: u32,
+    newly_no_tierup_count: u32,
+}
+
+impl<'id, 't> SymbolTierTable<'id, 't> {
+    const SKIP_TIERUP_MASK: SymbolTierFlags = SymbolTierFlags::from_bits(
+        SymbolTierFlags::LOADED_SOTA.bits()
+            | SymbolTierFlags::LOADED_NO_TIERUP.bits()
+            | SymbolTierFlags::NEWLY_NO_TIERUP.bits()
+            | SymbolTierFlags::SOTA_VERIFIED_IDENTICAL.bits()
+            | SymbolTierFlags::HAS_PROMOTED.bits(),
+    );
+
+    fn new() -> Self {
+        Self {
+            index: UnmanagedMap::with_hasher(BuildKeyHasher::default()),
+            cols: SymbolTierCols::new(),
+            promoted: UnmanagedVec::new(),
+            pgo_count: 0,
+            loaded_sota_count: 0,
+            newly_no_tierup_count: 0,
+        }
+    }
+
+    #[inline]
+    fn row_of(&self, sym: &[u8; 32]) -> Option<usize> {
+        self.index.get(sym).map(|&idx| idx as usize)
+    }
+
+    #[inline]
+    fn ensure_row<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) -> usize {
+        if let Some(&idx) = self.index.get(&sym) {
+            return idx as usize;
+        }
+        let idx = u32::try_from(self.cols.len()).expect("SymbolTierTable row index fits u32");
+        self.cols.push(
+            alloc,
+            SymbolTierRow {
+                symbol: sym,
+                flags: SymbolTierFlags::EMPTY,
+                pgo_weight: 0,
+                observed_heat: 0,
+                promoted_idx: PROMOTED_NONE,
+            },
+        );
+        self.index.insert(alloc, sym, idx);
+        idx as usize
+    }
+
+    fn set_pgo_weight<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        sym: [u8; 32],
+        weight: u64,
+    ) {
+        if weight == 0 {
+            return;
+        }
+        let row = self.ensure_row(alloc, sym);
+        let prev = self.cols.pgo_weights()[row];
+        if prev == 0 {
+            self.pgo_count = self.pgo_count.saturating_add(1);
+        }
+        self.cols.pgo_weights_mut()[row] = weight;
+    }
+
+    #[inline]
+    fn has_pgo_weights(&self) -> bool {
+        self.pgo_count > 0
+    }
+
+    #[inline]
+    fn pgo_weight(&self, sym: &[u8; 32]) -> u64 {
+        self.row_of(sym).map_or(0, |r| self.cols.pgo_weights()[r])
+    }
+
+    fn mark_loaded_sota<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
+        let row = self.ensure_row(alloc, sym);
+        let flags = &mut self.cols.flags_mut()[row];
+        if (*flags & SymbolTierFlags::LOADED_SOTA).is_empty() {
+            *flags |= SymbolTierFlags::LOADED_SOTA;
+            self.loaded_sota_count = self.loaded_sota_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn loaded_sota_len(&self) -> usize {
+        self.loaded_sota_count as usize
+    }
+
+    fn mark_loaded_no_tierup<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
+        let row = self.ensure_row(alloc, sym);
+        self.cols.flags_mut()[row] |= SymbolTierFlags::LOADED_NO_TIERUP;
+    }
+
+    fn mark_newly_no_tierup<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, sym: [u8; 32]) {
+        let row = self.ensure_row(alloc, sym);
+        let flags = &mut self.cols.flags_mut()[row];
+        if (*flags & (SymbolTierFlags::LOADED_NO_TIERUP | SymbolTierFlags::NEWLY_NO_TIERUP)).is_empty() {
+            *flags |= SymbolTierFlags::NEWLY_NO_TIERUP;
+            self.newly_no_tierup_count = self.newly_no_tierup_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn has_newly_no_tierup(&self) -> bool {
+        self.newly_no_tierup_count > 0
+    }
+
+    fn mark_sota_verified_identical<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        sym: [u8; 32],
+    ) {
+        let row = self.ensure_row(alloc, sym);
+        self.cols.flags_mut()[row] |= SymbolTierFlags::SOTA_VERIFIED_IDENTICAL;
+    }
+
+    #[inline]
+    fn should_skip_tier_up(&self, sym: &[u8; 32]) -> bool {
+        self.row_of(sym)
+            .is_some_and(|r| !(self.cols.flags()[r] & Self::SKIP_TIERUP_MASK).is_empty())
+    }
+
+    fn record_promoted<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        sym: [u8; 32],
+        prom: SotaPromoted<'t>,
+    ) {
+        let row = self.ensure_row(alloc, sym);
+        let pidx = self.cols.promoted_indices()[row];
+        if pidx == PROMOTED_NONE {
+            let new_idx = u32::try_from(self.promoted.len()).expect("promoted SOTA index fits u32");
+            self.promoted.push(alloc, prom);
+            self.cols.promoted_indices_mut()[row] = new_idx;
+            self.cols.flags_mut()[row] |= SymbolTierFlags::HAS_PROMOTED;
+        } else {
+            self.promoted.as_mut_slice()[pidx as usize] = prom;
+        }
+    }
+
+    #[inline]
+    fn promoted_of(&self, sym: &[u8; 32]) -> Option<SotaPromoted<'t>> {
+        let row = self.row_of(sym)?;
+        let pidx = self.cols.promoted_indices()[row];
+        (pidx != PROMOTED_NONE).then(|| self.promoted.as_slice()[pidx as usize])
+    }
+
+    #[inline]
+    fn promoted_len(&self) -> usize {
+        self.promoted.len()
+    }
+
+    #[inline]
+    fn has_promoted(&self) -> bool {
+        !self.promoted.is_empty()
+    }
+
+    fn record_heat<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        sym: [u8; 32],
+        calls: u32,
+    ) {
+        if calls == 0 {
+            return;
+        }
+        let row = self.ensure_row(alloc, sym);
+        self.cols.flags_mut()[row] |= SymbolTierFlags::EXECUTED;
+        let slot = &mut self.cols.observed_heats_mut()[row];
+        if calls > *slot {
+            *slot = calls;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn observed_heat(&self, sym: &[u8; 32]) -> u32 {
+        self.row_of(sym).map_or(0, |r| self.cols.observed_heats()[r])
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_newly_no_tierup(&self, sym: &[u8; 32]) -> bool {
+        self.row_of(sym)
+            .is_some_and(|r| !(self.cols.flags()[r] & SymbolTierFlags::NEWLY_NO_TIERUP).is_empty())
+    }
+
+    fn any_new_hot(&self, call_threshold: u32, pgo_threshold: u64) -> bool {
+        let heats = self.cols.observed_heats();
+        let weights = self.cols.pgo_weights();
+        for i in 0..self.cols.len() {
+            if heats[i] >= call_threshold && weights[i] < pgo_threshold {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn for_each_promoted(&self, mut f: impl FnMut([u8; 32], SotaPromoted<'t>)) {
+        let syms = self.cols.symbols();
+        let pidxs = self.cols.promoted_indices();
+        let proms = self.promoted.as_slice();
+        for i in 0..self.cols.len() {
+            let pidx = pidxs[i];
+            if pidx != PROMOTED_NONE {
+                f(syms[i], proms[pidx as usize]);
+            }
+        }
+    }
+
+    fn for_each_no_tierup(&self, mut f: impl FnMut([u8; 32])) {
+        let syms = self.cols.symbols();
+        let flags = self.cols.flags();
+        let mask = SymbolTierFlags::LOADED_NO_TIERUP | SymbolTierFlags::NEWLY_NO_TIERUP;
+        for i in 0..self.cols.len() {
+            if !(flags[i] & mask).is_empty() {
+                f(syms[i]);
+            }
+        }
+    }
+
+    fn for_each_loaded_sota(&self, mut f: impl FnMut([u8; 32])) {
+        let syms = self.cols.symbols();
+        let flags = self.cols.flags();
+        for i in 0..self.cols.len() {
+            if !(flags[i] & SymbolTierFlags::LOADED_SOTA).is_empty() {
+                f(syms[i]);
+            }
+        }
+    }
+
+    fn for_each_heat(&self, mut f: impl FnMut([u8; 32], u32)) {
+        let syms = self.cols.symbols();
+        let heats = self.cols.observed_heats();
+        for i in 0..self.cols.len() {
+            if heats[i] > 0 {
+                f(syms[i], heats[i]);
+            }
+        }
+    }
+
+    #[blaze::consumes]
+    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.index.free(alloc);
+        self.cols.drop_with(alloc);
+        self.promoted.free(alloc);
+    }
+}
+
+impl<'a, 'id, 't, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SymbolTierTable<'id, 't> {
+    #[inline]
+    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
+        self.free(alloc);
+    }
+}
+
+impl PgoWeights for SymbolTierTable<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.pgo_count == 0
+    }
+
+    fn weight(&self, sym: &[u8; 32]) -> u64 {
+        self.pgo_weight(sym)
+    }
+
+    fn for_each(&self, f: &mut dyn FnMut([u8; 32], u64)) {
+        let syms = self.cols.symbols();
+        let weights = self.cols.pgo_weights();
+        for i in 0..self.cols.len() {
+            if weights[i] > 0 {
+                f(syms[i], weights[i]);
+            }
+        }
+    }
+}
+
 /// Records symbols whose `BZBI01` v2 slot carries [`SLOT_FLAG_SOTA`] or [`SLOT_FLAG_NO_TIERUP`]
-/// so redundant tier-up requests and front-end boots are skipped in O(N) without hashing `-O0` records.
-fn record_loaded_slot_flags(
+/// into `tier_table` so redundant tier-up requests and front-end boots are skipped in O(N) without
+/// hashing `-O0` records.
+fn record_loaded_slot_flags<'id, A: Allocator>(
     view: &crate::boot_image::ImageView<'_>,
-    loaded_sota: &mut ByHash<[u8; 32], (), Alloc<'_>>,
-    loaded_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'_>>,
+    tier_table: &mut SymbolTierTable<'id, '_>,
+    brand_alloc: &BrandedAlloc<'id, A>,
 ) {
     for i in 0..view.slot_count() {
         let entry = view.slot(i);
         if (entry.flags & SLOT_FLAG_SOTA) != 0 {
-            loaded_sota.insert(entry.symbol, ());
+            tier_table.mark_loaded_sota(brand_alloc, entry.symbol);
         } else if (entry.flags & SLOT_FLAG_NO_TIERUP) != 0 {
-            loaded_no_tierup.insert(entry.symbol, ());
+            tier_table.mark_loaded_no_tierup(brand_alloc, entry.symbol);
         }
     }
+}
+
+/// Checks whether a `BZBI01` warm-boot slab is missing a newly available CAS SOTA record for any
+/// hot PGO symbol (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`) in `groups`, using a single scan of
+/// `view` without allocating throwaway `[u8; 32]` hash maps.
+fn boot_image_needs_sota_rescan<'id, D: Driver>(
+    view: &crate::boot_image::ImageView<'_>,
+    groups: &[crate::start_list::TodayGroup<'_>],
+    tier_table: &SymbolTierTable<'id, '_>,
+    lent: &Lent<D, StoreAlloc>,
+    isa: Isa,
+    features: u64,
+    alloc: Alloc<'_>,
+) -> bool {
+    if !tier_table.has_pgo_weights() {
+        return false;
+    }
+    let mut covered: blaze_hash::Set<[u8; 32], BuildKeyHasher, Alloc<'_>> =
+        blaze_hash::Set::new(blaze_hash::SetOpts {
+            hasher: BuildKeyHasher::default(),
+            alloc,
+            capacity: Some(view.slot_count()),
+        });
+    for i in 0..view.slot_count() {
+        let entry = view.slot(i);
+        if (entry.flags & (SLOT_FLAG_SOTA | SLOT_FLAG_NO_TIERUP)) != 0 {
+            covered.insert(entry.symbol);
+        }
+    }
+    for group in groups.iter() {
+        let row = group.code();
+        if tier_table.pgo_weight(&row.symbol.0) >= crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
+            && !covered.contains(&row.symbol.0)
+            && matches!(
+                load_sota_cas_for_machine(lent, row.symbol.0, row.key.0.0, isa, features),
+                Ok(Some(_))
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Deterministic, input-complete CAS key for a SOTA-tiered `CodeRecord` (Rule 21),
@@ -2573,6 +2946,11 @@ trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
         lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     ) -> Result<bool, LoopError>;
     fn try_recv_tier_up(&mut self) -> Option<TierUpOutcome<'t>>;
+    /// Optional coalesced wake pipe signaled by worker completions / proc-macro asks so
+    /// `drive_tiered` multiplexes it into `poll()` instead of sleeping `ACTIVE_POLL_TICK`.
+    fn wake_pipe(&self) -> Option<&WakePipe> {
+        None
+    }
 }
 
 /// Backing [`RunCratesSource`] and [`SharedLazyFrontHandle`] kept in a coordinator-scoped
@@ -2588,11 +2966,13 @@ fn build_pool_backing<'h, 'b>(
     pctx: &run_parent::PrefetchContext<'h>,
     builder: &'b Builder,
     dep_bzir_pool: &'b DepBodyIrPool,
-    machine: ExportLtoMachine,
 ) -> PoolBacking<'h, 'b>
 where
     'h: 'b,
 {
+    // Cold Tier-0 workers run with `lto_lir_mode: None` (no eager `EmitMode::Full` `BLZLIR02`
+    // deep-clone on every cold function); Tier-1 SOTA workers lower LIR on demand ONLY for hot
+    // functions promoted past `TIER_UP_CALL_THRESHOLD` or proactive PGO.
     let source = RunCratesSource::new(
         pctx.root,
         pctx.crates,
@@ -2602,7 +2982,7 @@ where
         builder,
         pctx.entry,
         pctx.maker_start,
-        Some((machine, blaze_ladder::run::make_one::EmitMode::Full)),
+        None,
         true,
         true,
         pctx.heap,
@@ -2662,7 +3042,7 @@ where
             return Ok(false);
         };
         let backing = self.backing_slot.get_or_init(|| {
-            build_pool_backing(&pctx, self.builder, self.dep_bzir_pool, self.machine)
+            build_pool_backing(&pctx, self.builder, self.dep_bzir_pool)
         });
         let started = CodePool::start_tiered_jit(
             self.cx,
@@ -2819,6 +3199,10 @@ where
         }
         got
     }
+
+    fn wake_pipe(&self) -> Option<&WakePipe> {
+        self.pool.as_ref().map(TieredJitPool::wake_pipe)
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "TierUpReady wire encoder carrying slot, symbol, record, code, values, and output buffer")]
@@ -2874,7 +3258,7 @@ fn waiter_need(symbol: RunSymbol, waiter: Waiter) -> Needed {
 }
 
 #[expect(clippy::too_many_arguments, reason = "tiered parent loop edge: each argument one handle, store, or output sink")]
-fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
+fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
     clock: &Clock,
     spawner: &Spawner,
@@ -2889,13 +3273,9 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, F: Front<Maker = run_parent::Verif
     procs: crate::job_texts::Procs<'_>,
     host_cores: usize,
     heap: &'static blaze_own::Heap,
-    pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'a>>>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
-    loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
-    loaded_no_tierup_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
-    promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
-    newly_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
-    observed_heat: &mut ByHash<[u8; 32], u32, Alloc<'a>>,
+    tier_table: &mut SymbolTierTable<'id, 't>,
+    brand_alloc: &BrandedAlloc<'id, Alloc<'a>>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
@@ -2974,7 +3354,7 @@ where
             let eager_result = match initial_pctx {
                 Some(ref pctx) => {
                     let backing = backing_slot.get_or_init(|| {
-                        build_pool_backing(pctx, builder, &dep_bzir_pool, machine)
+                        build_pool_backing(pctx, builder, &dep_bzir_pool)
                     });
                     CodePool::start_tiered_jit(
                         cx,
@@ -3052,13 +3432,9 @@ where
                     jit_config,
                     &mut live_pool,
                     shared,
-                    pgo_weights,
                     startup_spec_jobs,
-                    loaded_sota_symbols,
-                    loaded_no_tierup_symbols,
-                    promoted_sota,
-                    newly_no_tierup,
-                    observed_heat,
+                    tier_table,
+                    brand_alloc,
                     sota_cas_keys,
                     blzlir_cas_keys,
                     alloc,
@@ -3088,12 +3464,16 @@ where
                                 Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
                             }
                             if needs.published_record(&done.symbol) != Some(RecordId(record_id)) {
-                                promoted_sota.insert(done.symbol, SotaPromoted { record_id, code_bytes });
-                            } else if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
-                                newly_no_tierup.insert(done.symbol, ());
+                                tier_table.record_promoted(
+                                    brand_alloc,
+                                    done.symbol,
+                                    SotaPromoted { record_id, code_bytes },
+                                );
+                            } else {
+                                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                             }
-                        } else if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
-                            newly_no_tierup.insert(done.symbol, ());
+                        } else {
+                            tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                         }
                     };
                     while let Some(done) = pool.try_recv_tier_up() {
@@ -3211,7 +3591,7 @@ where
 /// hits SOTA CAS immediately when available, otherwise dispatches `RequestTierUp { proactive: true }`
 /// into `sched`. Shared by startup promotion and live `JitEffect::FinishSpeculative` (Rule 30).
 #[expect(clippy::too_many_arguments, reason = "proactive PGO Tier-1 SOTA trigger over CAS, Lazy, JitScheduler, and wire output")]
-fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
+fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Allocator>(
     sym: [u8; 32],
     weight: u64,
     now: Nanos,
@@ -3221,11 +3601,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
     isa: Isa,
     machine: ExportLtoMachine,
     shared: SharedAlloc<'static>,
-    loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
-    loaded_no_tierup_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
-    newly_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
-    sota_verified_identical: &mut ByHash<[u8; 32], (), Alloc<'a>>,
-    promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
+    tier_table: &mut SymbolTierTable<'id, 't>,
+    brand_alloc: &BrandedAlloc<'id, BA>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_tier_up_jobs: &mut ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>>,
@@ -3239,12 +3616,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
     'm: 't,
 {
     if weight < crate::pgo_store::PGO_SOTA_PROMOTE_THRESHOLD
-        || loaded_sota_symbols.contains_key(&sym)
-        || loaded_no_tierup_symbols.contains_key(&sym)
-        || newly_no_tierup.contains_key(&sym)
-        || sota_verified_identical.contains_key(&sym)
+        || tier_table.should_skip_tier_up(&sym)
         || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
-        || promoted_sota.contains_key(&sym)
         || sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym))
     {
         return;
@@ -3266,13 +3639,11 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
         sota_cas_keys.push((p, r));
         let record_id = blaze_blake3::hash(cached_bytes);
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
-            sota_verified_identical.insert(sym, ());
-            if !loaded_no_tierup_symbols.contains_key(&sym) {
-                newly_no_tierup.insert(sym, ());
-            }
+            tier_table.mark_sota_verified_identical(brand_alloc, sym);
+            tier_table.mark_newly_no_tierup(brand_alloc, sym);
             return;
         }
-        promoted_sota.insert(sym, SotaPromoted { record_id, code_bytes: cached_bytes });
+        tier_table.record_promoted(brand_alloc, sym, SotaPromoted { record_id, code_bytes: cached_bytes });
         out_flush.compact(out);
         append_tier_up_ready(
             tier_up_seq,
@@ -3299,13 +3670,13 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, F: Front, StoreD: Driver>(
             },
             out_effects,
         );
-    } else if !loaded_no_tierup_symbols.contains_key(&sym) {
-        newly_no_tierup.insert(sym, ());
+    } else {
+        tier_table.mark_newly_no_tierup(brand_alloc, sym);
     }
 }
 
 #[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, and TieredPool")]
-fn drive_tiered<'r, 'a, 'm, 't, C, S, F, StoreD, P>(
+fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, BA>(
     mut child: C,
     needs: &mut Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
@@ -3320,13 +3691,9 @@ fn drive_tiered<'r, 'a, 'm, 't, C, S, F, StoreD, P>(
     jit_config: JitConfig,
     pool: &mut P,
     shared: SharedAlloc<'static>,
-    pgo_weights: Option<&ByHash<[u8; 32], u64, Alloc<'a>>>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
-    loaded_sota_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
-    loaded_no_tierup_symbols: &ByHash<[u8; 32], (), Alloc<'a>>,
-    promoted_sota: &mut ByHash<[u8; 32], SotaPromoted<'t>, Alloc<'a>>,
-    newly_no_tierup: &mut ByHash<[u8; 32], (), Alloc<'a>>,
-    observed_heat: &mut ByHash<[u8; 32], u32, Alloc<'a>>,
+    tier_table: &mut SymbolTierTable<'id, 't>,
+    brand_alloc: &BrandedAlloc<'id, BA>,
     sota_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     alloc: Alloc<'a>,
@@ -3338,6 +3705,7 @@ where
     F: Front,
     StoreD: Driver,
     P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
+    BA: Allocator,
 {
     let mut sched = JitScheduler::new(jit_config, alloc).map_err(|_| LoopError::Parent(ParentError::NothingAsked))?;
     let mut open = true;
@@ -3349,7 +3717,6 @@ where
 
     let mut pending_compile_jobs: ByHash<[u8; 32], run_parent::PooledJob, Alloc<'a>> = ByHash::new_in(alloc);
     let mut pending_tier_up_jobs: ByHash<[u8; 32], TierUpDispatch<'t>, Alloc<'a>> = ByHash::new_in(alloc);
-    let mut sota_verified_identical: ByHash<[u8; 32], (), Alloc<'a>> = ByHash::new_in(alloc);
     let mut settle_blocked: ByHash<[u8; 32], [u8; 32], Alloc<'a>> = ByHash::new_in(alloc);
     let mut effects: AVec<'a, JitEffect> = Vec::new_in(alloc);
     let mut follow_effects: AVec<'a, JitEffect> = Vec::new_in(alloc);
@@ -3490,7 +3857,7 @@ where
                                         lazy.note_need_rpc();
                                         lazy.note_need_serve_ns(now_ns.0.saturating_sub(waiter.asked_at.0));
                                         lazy.prefetch_last_served(
-                                            pgo_weights,
+                                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                                             jit_config.max_speculative_queued,
                                             shared,
                                             &mut new_spec_jobs,
@@ -3591,12 +3958,13 @@ where
                                 if open {
                                     out_flush.compact(out);
                                     let published = needs
-                                        .publish_unsolicited(WireSymbol(symbol.0), lazy, out)
+                                        .publish_unsolicited(SpeculatedSym(WireSymbol(symbol.0)), lazy, out)
                                         .map_err(LoopError::Parent)?;
                                     if published {
                                         served = served.saturating_add(1);
                                         lazy.watch().see(Step::Answers);
-                                        if let Some(weight) = pgo_weights.and_then(|m| m.get(&symbol.0).copied()) {
+                                        let weight = tier_table.pgo_weight(&symbol.0);
+                                        if weight > 0 {
                                             maybe_proactive_tier_up(
                                                 symbol.0,
                                                 weight,
@@ -3607,11 +3975,8 @@ where
                                                 isa,
                                                 machine,
                                                 shared,
-                                                loaded_sota_symbols,
-                                                loaded_no_tierup_symbols,
-                                                newly_no_tierup,
-                                                &mut sota_verified_identical,
-                                                promoted_sota,
+                                                tier_table,
+                                                brand_alloc,
                                                 sota_cas_keys,
                                                 blzlir_cas_keys,
                                                 &mut pending_tier_up_jobs,
@@ -3719,7 +4084,7 @@ where
                             }
                             JitEffect::EmitTierUpReady { slot, symbol, .. } => {
                                 if open
-                                    && let Some(&prom) = promoted_sota.get(&symbol.0)
+                                    && let Some(prom) = tier_table.promoted_of(&symbol.0)
                                 {
                                     let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                     out_flush.compact(out);
@@ -3800,11 +4165,11 @@ where
     }
 
     // 2. Proactive PGO Tier-1 SOTA promotion for already-placed hot symbols (`weight >= PGO_SOTA_PROMOTE_THRESHOLD`).
-    if let Some(weights) = pgo_weights {
-        let mut raw: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(weights.len(), alloc);
-        for (&sym, &weight) in weights.iter() {
+    if tier_table.has_pgo_weights() {
+        let mut raw: AVec<'a, ([u8; 32], u64)> = Vec::new_in(alloc);
+        tier_table.for_each(&mut |sym, weight| {
             raw.push((sym, weight));
-        }
+        });
         let budget = blaze_run::pgo_warmup::WarmupBudget {
             max_jobs: raw.len().min(run_parent::MAX_WARMUP_FRONTIER_STEPS),
             max_frontier_steps: run_parent::MAX_WARMUP_FRONTIER_STEPS,
@@ -3813,14 +4178,7 @@ where
         };
         let planned = blaze_run::pgo_warmup::plan_pgo_warmup(
             raw.as_slice(),
-            &|sym| {
-                needs.symbol_slot_key(sym).is_none()
-                    || loaded_sota_symbols.contains_key(sym)
-                    || loaded_no_tierup_symbols.contains_key(sym)
-                    || newly_no_tierup.contains_key(sym)
-                    || sota_verified_identical.contains_key(sym)
-                    || promoted_sota.contains_key(sym)
-            },
+            &|sym| needs.symbol_slot_key(sym).is_none() || tier_table.should_skip_tier_up(sym),
             budget,
             alloc,
         );
@@ -3835,11 +4193,8 @@ where
                 isa,
                 machine,
                 shared,
-                loaded_sota_symbols,
-                loaded_no_tierup_symbols,
-                newly_no_tierup,
-                &mut sota_verified_identical,
-                promoted_sota,
+                tier_table,
+                brand_alloc,
                 sota_cas_keys,
                 blzlir_cas_keys,
                 &mut pending_tier_up_jobs,
@@ -3872,7 +4227,7 @@ where
                             done.symbol,
                             made.entry.as_slice(),
                             made.lir.as_deref(),
-                            pgo_weights,
+                            tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                             jit_config.max_speculative_queued,
                             shared,
                             &mut new_spec_jobs,
@@ -3916,19 +4271,19 @@ where
                     Err(why) => bstd::error::ignored(why, Ignore::OptionalSotaCas),
                 }
                 if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
-                    sota_verified_identical.insert(done.symbol, ());
-                    if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
-                        newly_no_tierup.insert(done.symbol, ());
-                    }
+                    tier_table.mark_sota_verified_identical(brand_alloc, done.symbol);
+                    tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                     false
                 } else {
-                    promoted_sota.insert(done.symbol, SotaPromoted { record_id, code_bytes });
+                    tier_table.record_promoted(
+                        brand_alloc,
+                        done.symbol,
+                        SotaPromoted { record_id, code_bytes },
+                    );
                     true
                 }
             } else {
-                if !loaded_no_tierup_symbols.contains_key(&done.symbol) {
-                    newly_no_tierup.insert(done.symbol, ());
-                }
+                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                 false
             };
             let _ = sched.step(
@@ -3972,8 +4327,15 @@ where
             return Err(LoopError::Deadline { at, killed: killed.exit });
         }
 
+        // 7. Zero-missed-wakeup disarm before `poll()`: if any worker signaled the coalesced wake
+        //    pipe since our last drain, clear it and loop back immediately to re-drain channels.
+        if pool.wake_pipe().is_some_and(WakePipe::clear_if_armed) {
+            continue;
+        }
+
         let write_bound = out_flush.write_bound(bounds.write);
-        let poll_tick = if sched.has_inflight() {
+        let has_wake_pipe = pool.wake_pipe().is_some();
+        let poll_tick = if sched.has_inflight() && !has_wake_pipe {
             bounds.tick.min(ACTIVE_POLL_TICK)
         } else {
             bounds.tick
@@ -3991,9 +4353,12 @@ where
         if open {
             let mut try_recv = true;
             let mut recv_deadline = tick;
-            if out_flush.has_pending(out) {
-                let ready = child.wait_ready(true, true, tick).map_err(LoopError::Child)?;
-                if ready.writable && !ready.readable {
+            let wake = pool.wake_pipe();
+            if wake.is_some() || out_flush.has_pending(out) {
+                let (ready, woken) = child
+                    .wait_ready_or_wake(true, out_flush.has_pending(out), wake, tick)
+                    .map_err(LoopError::Child)?;
+                if (woken || ready.writable) && !ready.readable {
                     continue;
                 }
                 try_recv = ready.readable;
@@ -4022,22 +4387,23 @@ where
                                                 continue;
                                             }
                                             if let Some(sym) = needs.slot_symbol(slot) {
-                                                let prev = observed_heat.get(&sym.0).copied().unwrap_or(0);
-                                                if calls > prev {
-                                                    observed_heat.insert(sym.0, calls);
-                                                }
+                                                let _ = needs
+                                                    .mark_executed(ExecutedSym(sym))
+                                                    .map_err(LoopError::Parent)?;
+                                                tier_table.record_heat(brand_alloc, sym.0, calls);
                                             }
                                         }
                                     }
                                     TierUpUp::Request(req) => {
                                         let sym = req.symbol.0;
-                                        let prev_calls = observed_heat.get(&sym).copied().unwrap_or(0);
-                                        if TIER_UP_CALL_THRESHOLD > prev_calls {
-                                            observed_heat.insert(sym, TIER_UP_CALL_THRESHOLD);
-                                        }
-                                        let priority = pgo_weights
-                                            .and_then(|m| m.get(&sym).copied())
-                                            .unwrap_or(u64::from(TIER_UP_CALL_THRESHOLD));
+                                        let _ = needs
+                                            .mark_executed(ExecutedSym(req.symbol))
+                                            .map_err(LoopError::Parent)?;
+                                        tier_table.record_heat(brand_alloc, sym, TIER_UP_CALL_THRESHOLD);
+                                        let priority = {
+                                            let w = tier_table.pgo_weight(&sym);
+                                            if w > 0 { w } else { u64::from(TIER_UP_CALL_THRESHOLD) }
+                                        };
                                         if sched.is_tier_up_known(TIERED_RUN_ID, RunSymbol(sym)) {
                                             let _ = sched.step(
                                                 JitEvent::RequestTierUp {
@@ -4050,7 +4416,7 @@ where
                                                 },
                                                 &mut effects,
                                             );
-                                        } else if let Some(&prom) = promoted_sota.get(&sym) {
+                                        } else if let Some(prom) = tier_table.promoted_of(&sym) {
                                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                             if resolve_sota_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
                                                 append_tier_up_ready(
@@ -4066,10 +4432,7 @@ where
                                             } else {
                                                 append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                             }
-                                        } else if loaded_sota_symbols.contains_key(&sym)
-                                            || loaded_no_tierup_symbols.contains_key(&sym)
-                                            || newly_no_tierup.contains_key(&sym)
-                                            || sota_verified_identical.contains_key(&sym)
+                                        } else if tier_table.should_skip_tier_up(&sym)
                                             || lazy.image_sources().0.is_sota_served_on_first_need(&sym)
                                         {
                                             append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
@@ -4094,13 +4457,12 @@ where
                                                 sota_cas_keys.push((p, r));
                                                 let record_id = blaze_blake3::hash(cached_bytes);
                                                 if needs.published_record(&sym) == Some(RecordId(record_id)) {
-                                                    sota_verified_identical.insert(sym, ());
-                                                    if !loaded_no_tierup_symbols.contains_key(&sym) {
-                                                        newly_no_tierup.insert(sym, ());
-                                                    }
+                                                    tier_table.mark_sota_verified_identical(brand_alloc, sym);
+                                                    tier_table.mark_newly_no_tierup(brand_alloc, sym);
                                                     append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                                 } else {
-                                                    promoted_sota.insert(
+                                                    tier_table.record_promoted(
+                                                        brand_alloc,
                                                         sym,
                                                         SotaPromoted { record_id, code_bytes: cached_bytes },
                                                     );
@@ -4139,9 +4501,7 @@ where
                                                     &mut effects,
                                                 );
                                             } else {
-                                                if !loaded_no_tierup_symbols.contains_key(&sym) {
-                                                    newly_no_tierup.insert(sym, ());
-                                                }
+                                                tier_table.mark_newly_no_tierup(brand_alloc, sym);
                                                 append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                             }
                                         } else {
@@ -4208,7 +4568,7 @@ where
                                                         if answered {
                                                             lazy.note_need_rpc();
                                                             lazy.prefetch_last_served(
-                                                                pgo_weights,
+                                                                tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                                                                 jit_config.max_speculative_queued,
                                                                 shared,
                                                                 &mut new_spec_jobs,
@@ -5327,8 +5687,6 @@ mod tests {
             let mut out = wire_out(alloc);
             let mut signals = Scripted::new(&[]);
             let mut startup_spec = Vec::new_in(alloc);
-            let loaded_sota = ByHash::new_in(alloc);
-            let mut promoted_sota = ByHash::new_in(alloc);
             let mut sota_cas_keys = Vec::new_in(alloc);
             let mut blzlir_cas_keys = Vec::new_in(alloc);
 
@@ -5352,35 +5710,39 @@ mod tests {
                 until: Deadline::at(Duration::from_secs(30)),
                 grace: Duration::from_secs(2),
             };
-            let mut observed_heat = ByHash::new_in(alloc);
             let mut child = SimChild::new(&acts, seed, ProcId(99));
-            let ran = drive_tiered(
-                &mut child,
-                &mut needs,
-                &mut lazy,
-                &[],
-                &bounds,
-                &mut signals,
-                &mut inbox,
-                &mut out,
-                &lent,
-                isa,
-                machine,
-                jit_config,
-                &mut pool,
-                shared,
-                None,
-                &mut startup_spec,
-                &loaded_sota,
-                &ByHash::new_in(alloc),
-                &mut promoted_sota,
-                &mut ByHash::new_in(alloc),
-                &mut observed_heat,
-                &mut sota_cas_keys,
-                &mut blzlir_cas_keys,
-                alloc,
-            )
-            .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+            let (ran, promoted_a, promoted_b) = with_brand(|brand| {
+                let brand_alloc = BrandedAlloc::new(alloc, brand);
+                let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                    t.drop_with(&brand_alloc);
+                });
+                let ran = drive_tiered(
+                    &mut child,
+                    &mut needs,
+                    &mut lazy,
+                    &[],
+                    &bounds,
+                    &mut signals,
+                    &mut inbox,
+                    &mut out,
+                    &lent,
+                    isa,
+                    machine,
+                    jit_config,
+                    &mut pool,
+                    shared,
+                    &mut startup_spec,
+                    &mut tier_table,
+                    &brand_alloc,
+                    &mut sota_cas_keys,
+                    &mut blzlir_cas_keys,
+                    alloc,
+                )
+                .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+                let promoted_a = tier_table.promoted_of(&sym_of(M_A)).is_some();
+                let promoted_b = tier_table.promoted_of(&sym_of(M_B)).is_some();
+                (ran, promoted_a, promoted_b)
+            });
 
             assert_eq!(ran.status, 0, "seed {seed}: clean exit");
             assert_eq!(child.answers(), 8, "seed {seed}: 2 (MAIN) + 4 (A,A,B,S) + 2 (Ready+Skip)");
@@ -5397,8 +5759,8 @@ mod tests {
                 saw_parallel = true;
             }
             // A succeeded Tier-1 SOTA promotion; B failed and emitted Skip cleanly.
-            assert!(promoted_sota.contains_key(&sym_of(M_A)), "seed {seed}: A must be promoted to SOTA");
-            assert!(!promoted_sota.contains_key(&sym_of(M_B)), "seed {seed}: B failed and must not be in promoted_sota");
+            assert!(promoted_a, "seed {seed}: A must be promoted to SOTA");
+            assert!(!promoted_b, "seed {seed}: B failed and must not be in promoted_sota");
             assert_eq!(pool.tier_up_dispatches, 2, "seed {seed}: both A and B dispatched to Tier-1 pool");
         }
         assert!(saw_parallel, "DST must exercise parallel Tier-0 compilation (>= 2 concurrent workers)");
@@ -5459,9 +5821,6 @@ mod tests {
         let lir_key = blaze_blake3::hash(leaf_blzlir);
         lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(a_sym), a_base_key, lir_key, leaf_blzlir);
 
-        let mut pgo_weights: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
-        pgo_weights.insert(a_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-
         let pgo_acts = [
             Act::Await { answers: 1 }, // Proactive TierUpDown::Ready for M_A with ZERO requests!
             Act::Exit { after: ms(1), status: 0 },
@@ -5471,8 +5830,6 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let loaded_sota = ByHash::new_in(alloc);
-        let mut promoted_sota = ByHash::new_in(alloc);
         let mut sota_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut pool = SimPool {
@@ -5494,37 +5851,41 @@ mod tests {
             until: Deadline::at(Duration::from_secs(30)),
             grace: Duration::from_secs(2),
         };
-        let mut observed_heat = ByHash::new_in(alloc);
-        let ran = drive_tiered(
-            &mut pgo_child,
-            &mut needs,
-            &mut lazy,
-            &[],
-            &bounds,
-            &mut signals,
-            &mut inbox,
-            &mut out,
-            &lent,
-            isa,
-            machine,
-            JitConfig::new(2, 2, DEMAND_BOUND),
-            &mut pool,
-            shared,
-            Some(&pgo_weights),
-            &mut startup_spec,
-            &loaded_sota,
-            &ByHash::new_in(alloc),
-            &mut promoted_sota,
-            &mut ByHash::new_in(alloc),
-            &mut observed_heat,
-            &mut sota_cas_keys,
-            &mut blzlir_cas_keys,
-            alloc,
-        )
-        .expect("proactive PGO run");
+        let (ran, promoted_a) = with_brand(|brand| {
+            let brand_alloc = BrandedAlloc::new(alloc, brand);
+            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                t.drop_with(&brand_alloc);
+            });
+            tier_table.set_pgo_weight(&brand_alloc, a_sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+            let ran = drive_tiered(
+                &mut pgo_child,
+                &mut needs,
+                &mut lazy,
+                &[],
+                &bounds,
+                &mut signals,
+                &mut inbox,
+                &mut out,
+                &lent,
+                isa,
+                machine,
+                JitConfig::new(2, 2, DEMAND_BOUND),
+                &mut pool,
+                shared,
+                &mut startup_spec,
+                &mut tier_table,
+                &brand_alloc,
+                &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
+                alloc,
+            )
+            .expect("proactive PGO run");
+            let promoted_a = tier_table.promoted_of(&a_sym).is_some();
+            (ran, promoted_a)
+        });
         assert_eq!(ran.status, 0);
         assert_eq!(pgo_child.answers(), 1, "proactive PGO must deliver TierUpDown::Ready without child request");
-        assert!(promoted_sota.contains_key(&a_sym), "hot PGO symbol must be proactively promoted to SOTA");
+        assert!(promoted_a, "hot PGO symbol must be proactively promoted to SOTA");
         assert_eq!(pool.tier_up_dispatches, 1);
 
         // Phase 3: Failure-injected compile-channel error during `dispatch_compile` must surface
@@ -5550,8 +5911,6 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let loaded_sota = ByHash::new_in(alloc);
-        let mut promoted_sota = ByHash::new_in(alloc);
         let mut sota_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut fail_pool = SimPool {
@@ -5574,35 +5933,36 @@ mod tests {
             Act::Await { answers: 3 },
             Act::Exit { after: ms(1), status: 0 },
         ];
-        let mut observed_heat = ByHash::new_in(alloc);
         let mut fail_child = SimChild::new(&fail_acts, 9, ProcId(101));
-        let err = drive_tiered(
-            &mut fail_child,
-            &mut needs,
-            &mut lazy,
-            &[],
-            &bounds,
-            &mut signals,
-            &mut inbox,
-            &mut out,
-            &lent,
-            isa,
-            machine,
-            JitConfig::new(2, 2, DEMAND_BOUND),
-            &mut fail_pool,
-            shared,
-            None,
-            &mut startup_spec,
-            &loaded_sota,
-            &ByHash::new_in(alloc),
-            &mut promoted_sota,
-            &mut ByHash::new_in(alloc),
-            &mut observed_heat,
-            &mut sota_cas_keys,
-            &mut blzlir_cas_keys,
-            alloc,
-        )
-        .expect_err("channel failure during dispatch_compile must surface immediately");
+        let err = with_brand(|brand| {
+            let brand_alloc = BrandedAlloc::new(alloc, brand);
+            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                t.drop_with(&brand_alloc);
+            });
+            drive_tiered(
+                &mut fail_child,
+                &mut needs,
+                &mut lazy,
+                &[],
+                &bounds,
+                &mut signals,
+                &mut inbox,
+                &mut out,
+                &lent,
+                isa,
+                machine,
+                JitConfig::new(2, 2, DEMAND_BOUND),
+                &mut fail_pool,
+                shared,
+                &mut startup_spec,
+                &mut tier_table,
+                &brand_alloc,
+                &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
+                alloc,
+            )
+            .expect_err("channel failure during dispatch_compile must surface immediately")
+        });
         match err {
             LoopError::Parent(ParentError::CodeRefused { symbol, .. }) => {
                 assert_eq!(symbol, sym_of(M_A), "typed refusal must name the failed symbol");
@@ -6045,18 +6405,11 @@ mod tests {
             let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
             lazy.make_by(run_parent::Codes::Pooled);
 
-            let mut pgo_weights: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
-            pgo_weights.insert(sym_of(M_MAIN), 100);
-            pgo_weights.insert(sym_of(M_HOT), crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-            pgo_weights.insert(sym_of(M_WARM), 100);
-
             let mut needs = Needs::new(alloc);
             let mut inbox = Vec::new_in(alloc);
             let mut out = wire_out(alloc);
             let mut signals = Scripted::new(&[]);
             let mut startup_spec = Vec::new_in(alloc);
-            let loaded_sota = ByHash::new_in(alloc);
-            let mut promoted_sota = ByHash::new_in(alloc);
             let mut sota_cas_keys = Vec::new_in(alloc);
             let mut blzlir_cas_keys = Vec::new_in(alloc);
 
@@ -6077,35 +6430,42 @@ mod tests {
                 until: Deadline::at(Duration::from_secs(30)),
                 grace: Duration::from_secs(2),
             };
-            let mut observed_heat = ByHash::new_in(alloc);
             let mut child = SimChild::new(&acts, seed, ProcId(200));
-            let ran = drive_tiered(
-                &mut child,
-                &mut needs,
-                &mut lazy,
-                &[],
-                &bounds,
-                &mut signals,
-                &mut inbox,
-                &mut out,
-                &lent,
-                isa,
-                machine,
-                jit_config,
-                &mut pool,
-                shared,
-                Some(&pgo_weights),
-                &mut startup_spec,
-                &loaded_sota,
-                &ByHash::new_in(alloc),
-                &mut promoted_sota,
-                &mut ByHash::new_in(alloc),
-                &mut observed_heat,
-                &mut sota_cas_keys,
-                &mut blzlir_cas_keys,
-                alloc,
-            )
-            .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+            let (ran, promoted_hot, promoted_warm) = with_brand(|brand| {
+                let brand_alloc = BrandedAlloc::new(alloc, brand);
+                let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                    t.drop_with(&brand_alloc);
+                });
+                tier_table.set_pgo_weight(&brand_alloc, sym_of(M_MAIN), 100);
+                tier_table.set_pgo_weight(&brand_alloc, sym_of(M_HOT), crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+                tier_table.set_pgo_weight(&brand_alloc, sym_of(M_WARM), 100);
+                let ran = drive_tiered(
+                    &mut child,
+                    &mut needs,
+                    &mut lazy,
+                    &[],
+                    &bounds,
+                    &mut signals,
+                    &mut inbox,
+                    &mut out,
+                    &lent,
+                    isa,
+                    machine,
+                    jit_config,
+                    &mut pool,
+                    shared,
+                    &mut startup_spec,
+                    &mut tier_table,
+                    &brand_alloc,
+                    &mut sota_cas_keys,
+                    &mut blzlir_cas_keys,
+                    alloc,
+                )
+                .unwrap_or_else(|e| panic!("seed {seed} failed: {e:?}"));
+                let promoted_hot = tier_table.promoted_of(&sym_of(M_HOT)).is_some();
+                let promoted_warm = tier_table.promoted_of(&sym_of(M_WARM)).is_some();
+                (ran, promoted_hot, promoted_warm)
+            });
 
             assert_eq!(ran.status, 0, "seed {seed}: clean exit");
             assert_eq!(child.answers(), 5, "seed {seed}: Declare + Publish(MAIN) + 2 unsolicited Publish + proactive TierUpDown::Ready");
@@ -6113,8 +6473,12 @@ mod tests {
                 assert_eq!(pool.compile_counts.get(&sym).copied().unwrap_or(0), 1, "seed {seed}: singleflight compile");
                 assert!(needs.symbol_slot_key(&sym).is_some(), "seed {seed}: slot/key bound for {:02x?}", &sym[..4]);
             }
-            assert!(promoted_sota.contains_key(&sym_of(M_HOT)), "seed {seed}: M_HOT must chain proactive SOTA promotion");
-            assert!(!promoted_sota.contains_key(&sym_of(M_WARM)), "seed {seed}: M_WARM below threshold must stay Tier-0");
+            assert!(needs.is_executed(&sym_of(M_MAIN)), "seed {seed}: demanded M_MAIN must be recorded as executed");
+            assert!(!needs.is_executed(&sym_of(M_HOT)), "seed {seed}: unsolicited M_HOT must NOT pollute executed/start_list");
+            assert!(!needs.is_executed(&sym_of(M_WARM)), "seed {seed}: unsolicited M_WARM must NOT pollute executed/start_list");
+            assert_eq!(needs.first().len(), 1, "seed {seed}: start_list must contain only demanded M_MAIN, not speculative publishes");
+            assert!(promoted_hot, "seed {seed}: M_HOT must chain proactive SOTA promotion");
+            assert!(!promoted_warm, "seed {seed}: M_WARM below threshold must stay Tier-0");
             assert_eq!(pool.tier_up_dispatches, 1, "seed {seed}: exactly M_HOT dispatched to Tier-1");
         }
     }
@@ -6366,10 +6730,6 @@ mod tests {
         let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
         lazy.make_by(run_parent::Codes::Pooled);
 
-        // Mark `sym` hot in PGO (`JIT_HOT_BODY_WEIGHT`) with empty `loaded_sota_symbols`.
-        let mut pgo_weights: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
-        pgo_weights.insert(sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
-
         // Child also sends a runtime `TierUpUp::Request` for `sym` and expects exactly 1 reply
         // (`TierUpDown::Skip`, with ZERO unsolicited proactive `TierUpDown::Ready` frames!).
         let mut tu_req: AVec<'_, u8> = Vec::new_in(alloc);
@@ -6387,8 +6747,6 @@ mod tests {
         let mut out = wire_out(alloc);
         let mut signals = Scripted::new(&[]);
         let mut startup_spec = Vec::new_in(alloc);
-        let loaded_sota = ByHash::new_in(alloc);
-        let mut promoted_sota = ByHash::new_in(alloc);
         let mut sota_cas_keys = Vec::new_in(alloc);
         let mut blzlir_cas_keys = Vec::new_in(alloc);
         let mut pool = NoopPool { tier_up_dispatches: 0 };
@@ -6399,38 +6757,43 @@ mod tests {
             grace: Duration::from_secs(2),
         };
 
-        let mut observed_heat = ByHash::new_in(alloc);
-        let ran = drive_tiered(
-            &mut child,
-            &mut needs,
-            &mut lazy,
-            &[],
-            &bounds,
-            &mut signals,
-            &mut inbox,
-            &mut out,
-            &lent,
-            isa,
-            machine,
-            JitConfig::new(2, 2, DEMAND_BOUND),
-            &mut pool,
-            shared,
-            Some(&pgo_weights),
-            &mut startup_spec,
-            &loaded_sota,
-            &ByHash::new_in(alloc),
-            &mut promoted_sota,
-            &mut ByHash::new_in(alloc),
-            &mut observed_heat,
-            &mut sota_cas_keys,
-            &mut blzlir_cas_keys,
-            alloc,
-        )
-        .expect("drive_tiered byte-identical SOTA run");
+        let (ran, promoted_empty) = with_brand(|brand| {
+            let brand_alloc = BrandedAlloc::new(alloc, brand);
+            let mut tier_table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                t.drop_with(&brand_alloc);
+            });
+            // Mark `sym` hot in PGO (`JIT_HOT_BODY_WEIGHT`) with empty `LOADED_SOTA` flag.
+            tier_table.set_pgo_weight(&brand_alloc, sym, crate::pgo_store::JIT_HOT_BODY_WEIGHT);
+            let ran = drive_tiered(
+                &mut child,
+                &mut needs,
+                &mut lazy,
+                &[],
+                &bounds,
+                &mut signals,
+                &mut inbox,
+                &mut out,
+                &lent,
+                isa,
+                machine,
+                JitConfig::new(2, 2, DEMAND_BOUND),
+                &mut pool,
+                shared,
+                &mut startup_spec,
+                &mut tier_table,
+                &brand_alloc,
+                &mut sota_cas_keys,
+                &mut blzlir_cas_keys,
+                alloc,
+            )
+            .expect("drive_tiered byte-identical SOTA run");
+            let promoted_empty = tier_table.promoted_len() == 0;
+            (ran, promoted_empty)
+        });
 
         assert_eq!(ran.status, 0);
         assert!(
-            promoted_sota.is_empty(),
+            promoted_empty,
             "byte-identical SOTA == -O0 CodeRecord must NOT re-trigger promoted_sota"
         );
         assert_eq!(
@@ -6440,5 +6803,71 @@ mod tests {
         );
         assert_eq!(pool.tier_up_dispatches, 0, "must not recompile byte-identical cached SOTA symbol");
         assert!(!sota_cas_keys.is_empty(), "SOTA CAS record must still be collected for GC rooting");
+    }
+
+    /// Zero-leak proof (`Counting::assert_empty`) for the zero-stored-allocator `SymbolTierTable`
+    /// (`UnmanagedMap` + `UnmanagedSoa` + `UnmanagedVec` + `bstd::packed_flags!`), exercising all
+    /// six collapsed roles (`pgo_weight`, `loaded_sota`, `loaded_no_tierup`, `newly_no_tierup`,
+    /// `sota_verified_identical`, `promoted_sota`, `observed_heat`) across growth/rehash cycles.
+    #[test]
+    fn symbol_tier_table_zero_leak_on_counting() {
+        use crate::run_parent::PgoWeights as _;
+
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let code_a: &[u8] = b"sota-code-a";
+        let code_b: &[u8] = b"sota-code-b";
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let mut table = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| {
+                t.drop_with(&alloc);
+            });
+            assert!(!table.has_pgo_weights());
+            assert_eq!(table.promoted_len(), 0);
+
+            for i in 0..128u32 {
+                let sym = blaze_blake3::hash(&i.to_le_bytes());
+                table.set_pgo_weight(&alloc, sym, u64::from(i) * 10);
+                if i % 3 == 0 {
+                    table.mark_loaded_sota(&alloc, sym);
+                }
+                if i % 5 == 0 {
+                    table.mark_loaded_no_tierup(&alloc, sym);
+                }
+                if i % 7 == 0 {
+                    table.mark_newly_no_tierup(&alloc, sym);
+                }
+                if i % 11 == 0 {
+                    table.mark_sota_verified_identical(&alloc, sym);
+                }
+                if i % 4 == 0 {
+                    table.record_heat(&alloc, sym, i + 1);
+                    table.record_heat(&alloc, sym, i + 3);
+                }
+                if i % 6 == 0 {
+                    table.record_promoted(
+                        &alloc,
+                        sym,
+                        SotaPromoted {
+                            record_id: [i as u8; 32],
+                            code_bytes: if i % 12 == 0 { code_a } else { code_b },
+                        },
+                    );
+                }
+            }
+
+            assert!(table.has_pgo_weights());
+            let sym0 = blaze_blake3::hash(&0u32.to_le_bytes());
+            let sym12 = blaze_blake3::hash(&12u32.to_le_bytes());
+            let sym1 = blaze_blake3::hash(&1u32.to_le_bytes());
+            assert_eq!(table.weight(&sym12), 120);
+            assert!(table.should_skip_tier_up(&sym0));
+            assert!(!table.should_skip_tier_up(&sym1));
+            assert_eq!(table.promoted_of(&sym12).map(|p| p.code_bytes), Some(code_a));
+            assert_eq!(table.observed_heat(&sym12), 15);
+            assert!(table.has_newly_no_tierup());
+            assert!(table.is_newly_no_tierup(&blaze_blake3::hash(&7u32.to_le_bytes())));
+            assert!(table.promoted_len() > 0);
+        });
+        counting.assert_empty();
     }
 }
