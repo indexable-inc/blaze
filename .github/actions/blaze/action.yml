@@ -93,7 +93,10 @@ runs:
         else
           echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
         fi
-        mkdir -p "$blaze_home"
+        mkdir -p "$blaze_home/v2"
+        if [ ! -e "$blaze_home/v2/toolchain" ] && [ -d "$blaze_home/toolchain" ]; then
+          ln -s "$blaze_home/toolchain" "$blaze_home/v2/toolchain"
+        fi
 
     # Pinned clang-23 shelf for Linux ARM64 deferred C tasks and clang probes (pins/clang.json).
     # Cached under $BLAZE_HOME/toolchain/clang/<sha256> across warm ix runner snapshots.
