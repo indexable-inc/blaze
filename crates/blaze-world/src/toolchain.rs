@@ -44,6 +44,8 @@ const STD_SCRIPT_CFG: &[(&str, &[&str])] = &[
     ("aarch64-apple-darwin", &["backtrace_in_libstd"]),
     // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");`
     ("aarch64-unknown-linux-gnu", &["backtrace_in_libstd"]),
+    // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");`
+    ("x86_64-unknown-linux-gnu", &["backtrace_in_libstd"]),
 ];
 
 /// std's build-script cfg for `triple` ([`STD_SCRIPT_CFG`]); a target with no row is refused.

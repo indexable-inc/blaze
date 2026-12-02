@@ -37,6 +37,16 @@ again: it builds only what the edit changed, from the records the last run kept.
   seccomp=unconfined` for a GitHub Actions `container:` job). The error says so when it can
   tell it runs in a container.
 
+- **On Linux, a file system that can share blocks (reflinks) for `~/.cache/blaze`** if your
+  release still places std's outputs with `FICLONE` (the canary v0.20261105.x does): XFS with
+  `reflink=1`, btrfs. ext4 and tmpfs fail with "cannot share blocks ... blaze does not copy
+  instead". If your home is on ext4, an XFS loopback image is an optional fix, see
+  [An XFS loopback for the cache](#an-xfs-loopback-for-the-cache).
+- **On Linux, enough inotify watches for your tree.** blaze watches the checkout; a large one
+  (a workspace with a big vendored tree) can pass the default `fs.inotify.max_user_watches`
+  (65536 on Ubuntu) and fail with "the watch of the checkout ended: No space left on device".
+  Raise it: `sudo sysctl fs.inotify.max_user_watches=1048576` (put it in `/etc/sysctl.d/` to keep it).
+
 You do not need Rust or rustup. blaze is its own Rust toolchain ([toolchain.md](toolchain.md)):
 `blaze-2026-10-27` today, the nightly of that date (`rustc 1.101.0-nightly (16d1ffac1
 2026-10-26)`), moved to a newer one on blaze's schedule. blaze compiles your code and the
@@ -47,6 +57,28 @@ that nightly whatever its `rust-toolchain.toml` says, so a project on a stable r
 older nightly builds as it is, and so does code that uses nightly features
 (`#![feature(...)]`). Code the pinned nightly cannot build, such as a feature it removed, fails
 with blaze's error.
+
+## An XFS loopback for the cache
+
+Only for Linux on a file system without reflinks (ext4 is Ubuntu's and Debian's default; tmpfs
+has none either). It gives `~/.cache/blaze` its own XFS file system, in a sparse file that uses
+disk only as the cache fills:
+
+```sh
+sudo apt-get install -y xfsprogs                      # mkfs.xfs (Fedora: sudo dnf install xfsprogs)
+mkdir -p ~/blaze-fs ~/.cache/blaze
+truncate -s 24G ~/blaze-fs/cache.img
+mkfs.xfs -m reflink=1 ~/blaze-fs/cache.img
+sudo mount -o loop ~/blaze-fs/cache.img ~/.cache/blaze
+sudo chown "$USER": ~/.cache/blaze
+# optional, to mount it at every boot:
+echo "$HOME/blaze-fs/cache.img $HOME/.cache/blaze xfs loop,nofail 0 0" | sudo tee -a /etc/fstab
+```
+
+Stop any running blaze daemon (a `blaze ... serve` process) before mounting: it keeps the old
+directory open. Undo it with `sudo umount ~/.cache/blaze`. A cache that fills the image fails
+with "No space left on device": grow it with `truncate -s 48G ~/blaze-fs/cache.img`, `sudo losetup
+-c <loop device>` and `sudo xfs_growfs ~/.cache/blaze`.
 
 ## The installer
 
