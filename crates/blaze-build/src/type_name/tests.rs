@@ -12,6 +12,10 @@ const MAIN: ItemKey = ItemKey(0x44);
 const UNNAMED: ItemKey = ItemKey(0x55);
 const ITERATOR: ItemKey = ItemKey(0x66);
 const ITEM: Name = Name(0x77);
+const FN: ItemKey = ItemKey(0x88);
+const FN_ONCE: ItemKey = ItemKey(0x99);
+const SYNC: ItemKey = ItemKey(0xaa);
+const OUTPUT: Name = Name(0xbb);
 
 struct Paths;
 
@@ -21,20 +25,25 @@ impl TypeNames for Paths {
             OPTION => "core::option::Option",
             DEBUG => "core::fmt::Debug",
             SEND => "core::marker::Send",
+            SYNC => "core::marker::Sync",
             MAIN => "app::main",
             ITERATOR => "core::iter::traits::iterator::Iterator",
+            FN => "core::ops::function::Fn",
+            FN_ONCE => "core::ops::function::FnOnce",
             _ => return false,
         };
         out(p);
         true
     }
 
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        if name == ITEM {
-            out("Item");
-            return true;
-        }
-        false
+    fn assoc_type_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        let text = match (trait_, name) {
+            (ITERATOR, ITEM) => "Item",
+            (FN_ONCE, OUTPUT) => "Output",
+            _ => return false,
+        };
+        out(text);
+        true
     }
 }
 
@@ -106,4 +115,48 @@ fn type_names_print_full_paths_and_arguments() {
     }
     assert_eq!(type_name_text(view, unnamed, &Paths, alloc).unwrap_err(), TypeNameError::NoPath { item: UNNAMED });
     println!("type names: 13 printed, 1 refused");
+}
+
+#[test]
+fn supertrait_projection_passes_declaring_trait_to_assoc_type_name() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let mut g = PortableTys::new_in(alloc);
+    let u8_ = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let u16_ = g.intern(PNode::Uint(UintTy::U16)).unwrap();
+    let one_u8_l = g.intern_list(&[u8_]).unwrap();
+    let one_u8 = g.intern(PNode::Tuple(one_u8_l)).unwrap();
+    let fn_args = g.intern_list(&[one_u8]).unwrap();
+    let fn_tr = g.intern(PNode::ExTrait(FN, fn_args)).unwrap();
+    let out_proj = g.intern(PNode::ExProj { trait_: FN_ONCE, name: OUTPUT, args: List::EMPTY, term: u16_ }).unwrap();
+    let send = g.intern(PNode::ExAuto(SEND)).unwrap();
+    let sync = g.intern(PNode::ExAuto(SYNC)).unwrap();
+    let dyn_fn = g.dynamic(&[fn_tr, out_proj, send, sync]).unwrap();
+
+    // Missing assoc name on wrong declaring trait (FN instead of FN_ONCE) must refuse naming both.
+    let bad_proj = g.intern(PNode::ExProj { trait_: FN, name: OUTPUT, args: List::EMPTY, term: u16_ }).unwrap();
+    let dyn_bad = g.dynamic(&[fn_tr, bad_proj, send, sync]).unwrap();
+
+    let saw = core::cell::Cell::new(None);
+    struct Recording<'a> {
+        saw: &'a core::cell::Cell<Option<(ItemKey, Name)>>,
+    }
+    impl TypeNames for Recording<'_> {
+        fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+            Paths.item_path(item, out)
+        }
+        fn assoc_type_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+            self.saw.set(Some((trait_, name)));
+            Paths.assoc_type_name(trait_, name, out)
+        }
+    }
+
+    let view = g.view();
+    let got = type_name_text(view, dyn_fn, &Recording { saw: &saw }, alloc).unwrap();
+    assert_eq!(saw.get(), Some((FN_ONCE, OUTPUT)));
+    assert_eq!(got.as_str(), "dyn core::ops::function::Fn<(u8,), Output = u16> + core::marker::Send + core::marker::Sync");
+    assert_eq!(
+        type_name_text(view, dyn_bad, &Paths, alloc).unwrap_err(),
+        TypeNameError::NoName { trait_: FN, name: OUTPUT }
+    );
 }

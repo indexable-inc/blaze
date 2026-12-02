@@ -30,7 +30,7 @@ use super::heads::Store;
 use super::item_shown::write_impl_shown;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::locals::LocalKind;
-use super::source::NamesSource;
+use super::source::{MemberWant, NamesSource};
 
 /// The most work-stack pops one item path may perform (rule 18: bounded, never recursive).
 const MAX_STEPS: usize = 4096;
@@ -522,11 +522,13 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                             }
                             let mut k = a.len();
                             for &q in preds.iter().skip(1) {
-                                if let Some(PNode::ExProj { name, term, .. }) = tys.get(q) {
+                                if let Some(PNode::ExProj { trait_, name, term, .. }) = tys.get(q) {
                                     if k > 0 {
                                         seq.push(Piece::Text(", "));
                                     }
-                                    let assoc = assoc_type_name(names, keys, item, *name).unwrap_or("_");
+                                    let Some(assoc) = assoc_type_name_str(names, keys, *trait_, *name) else {
+                                        return false;
+                                    };
                                     seq.push(Piece::Text(assoc));
                                     seq.push(Piece::Text(" = "));
                                     seq.push(Piece::Ty(*term));
@@ -603,19 +605,41 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
     true
 }
 
-/// Finds the written name of associated type `name` declared by `trait_`.
-fn assoc_type_name<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKey, name: Name) -> Option<&'n str> {
+/// Writes the written name of associated type `name` declared by `trait_` into `out` and
+/// returns `true`; returns `false` without calling `out` when `trait_` has no matching
+/// associated type member.
+pub(crate) fn assoc_type_name<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    trait_: ItemKey,
+    name: Name,
+    out: &mut dyn FnMut(&str),
+) -> bool {
+    let Some(text) = assoc_type_name_str(names, keys, trait_, name) else {
+        return false;
+    };
+    out(text);
+    true
+}
+
+/// Finds the written name of associated type `name` declared by `trait_` without opening any
+/// member text (records `NameCell::Members { owner }` over records).
+fn assoc_type_name_str<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKey, name: Name) -> Option<&'n str> {
     let lib = keys.library_in(names, trait_)?;
     let mut found = None;
-    names.each_member(lib, &mut |m| {
-        if found.is_none()
-            && m.kind == ItemKind::TypeAlias
-            && let Some(n) = m.name
-            && Name::of(n) == name
-        {
-            found = Some(n);
-        }
-    });
+    names.each_member_matching(
+        lib,
+        &mut |kind, m_name| {
+            if found.is_none()
+                && kind == ItemKind::TypeAlias
+                && m_name.is_some_and(|n| Name::of(n) == name)
+            {
+                found = m_name;
+            }
+            MemberWant::Skip
+        },
+        &mut |_| {},
+    );
     found
 }
 

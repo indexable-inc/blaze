@@ -631,3 +631,141 @@ pub extern "C" fn main() -> i32 {
         assert_eq!(status, 0, "real core::any::type_name and type_name_of_val must pass at runtime");
     }
 }
+
+#[test]
+fn dyn_associated_type_names_consteval_and_runtime() {
+    use blaze_ladder::front2::program::Front2Program;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let home = std::env::var("HOME").expect("HOME is set");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
+    let main = r#"
+#![feature(const_type_name)]
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    loop {}
+}
+
+pub trait Super {
+    type SuperAssoc;
+}
+
+pub trait Sub: Super {
+    type OwnAssoc;
+}
+
+impl dyn Sub<SuperAssoc = i32, OwnAssoc = bool> {
+    pub const fn local_in_dyn_impl() -> &'static str {
+        fn _f() {}
+        core::any::type_name_of_val(&_f)
+    }
+}
+
+fn eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub const ITER: &str = core::any::type_name::<dyn core::iter::Iterator<Item = u8> + Send + Sync>();
+pub const FN_TRAIT: &str = core::any::type_name::<dyn core::ops::Fn(u8) -> u16 + Send + Sync>();
+pub const SUB: &str = core::any::type_name::<dyn Sub<SuperAssoc = i32, OwnAssoc = bool> + Send>();
+pub const DYN_IMPL_LOCAL: &str = <dyn Sub<SuperAssoc = i32, OwnAssoc = bool>>::local_in_dyn_impl();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let mut ok = 0u8;
+    let rt_iter = core::any::type_name::<dyn core::iter::Iterator<Item = u8> + Send + Sync>();
+    let rt_fn = core::any::type_name::<dyn core::ops::Fn(u8) -> u16 + Send + Sync>();
+    let rt_sub = core::any::type_name::<dyn Sub<SuperAssoc = i32, OwnAssoc = bool> + Send>();
+    let rt_dyn_impl = <dyn Sub<SuperAssoc = i32, OwnAssoc = bool>>::local_in_dyn_impl();
+    if eq(rt_iter, ITER) { ok += 1; }
+    if eq(rt_fn, FN_TRAIT) { ok += 2; }
+    if eq(rt_sub, SUB) { ok += 4; }
+    if eq(rt_dyn_impl, DYN_IMPL_LOCAL) { ok += 8; }
+    if ok == 15 { 0 } else { ok as i32 }
+}
+"#;
+    let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
+    let files = [("/dyn_assoc_names/src/main.rs".to_string(), main.to_string())];
+    let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+    let user = UserCrate {
+        name: "dyn_assoc_names",
+        dir: "/dyn_assoc_names/",
+        root: "/dyn_assoc_names/src/main.rs",
+        files: &files,
+        edition,
+        panic: blaze_build::Panic::Unwind,
+    };
+    let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+    let sources = [SourceFile { path: "src/main.rs", text: main }];
+
+    // 1. Consteval via `ConstsWorld`.
+    {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
+        let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
+        let mut buckets = None;
+        let prepared = Prepares::new_in(blaze_own::testing::bump());
+        let root = names.root(0);
+        let lib = |name: &'static str| {
+            names::path(&names, root, Namespace::Values, Written { kind: PathKind::Plain, segments: &[name] }, alloc)
+                .ok()
+                .and_then(|f| f.whole(1))
+                .map(|d| d.key)
+                .unwrap_or_else(|| panic!("`{name}` from crate root"))
+        };
+        let cases = [
+            ("ITER", "dyn core::iter::traits::iterator::Iterator<Item = u8> + core::marker::Sync + core::marker::Send"),
+            ("FN_TRAIT", "dyn core::ops::function::Fn<(u8,), Output = u16> + core::marker::Sync + core::marker::Send"),
+            ("SUB", "dyn dyn_assoc_names::Sub<OwnAssoc = bool, SuperAssoc = i32> + core::marker::Send"),
+            ("DYN_IMPL_LOCAL", "<dyn dyn_assoc_names::Sub<OwnAssoc = bool, SuperAssoc = i32>>::local_in_dyn_impl::_f"),
+        ];
+        let mut keys = blaze_own::Vec::new_in(alloc);
+        for (name, _) in cases {
+            keys.push(front.keys.item(lib(name)).unwrap_or_else(|_| panic!("{name}'s key")));
+        }
+        let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
+        for ((name, want), &key) in cases.iter().zip(keys.iter()) {
+            let rec = consts.value(&mut records, prepared, key).unwrap_or_else(|e| panic!("{name}: refused: {e}"));
+            let root = rec.data.allocs.first().map(|a| a.bytes.as_slice()).unwrap_or(&[]);
+            let len = root.get(8..16).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
+            let text = rec
+                .data
+                .allocs
+                .iter()
+                .skip(1)
+                .find_map(|a| std::str::from_utf8(a.bytes.as_slice()).ok().filter(|t| Some(t.len() as u64) == len))
+                .unwrap_or_else(|| panic!("{name}: record is not a &str: {rec:?}"));
+            note(&format!("{name}: {text}"));
+            assert_eq!(text, *want, "{name}");
+        }
+    }
+
+    // 2. Runtime via `Front2Program` + `build_with` + `run_built`.
+    {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut program = Front2Program::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("Front2Program: {e}"));
+        let built = blaze_ladder::run::build_with(&mut program, blaze_build::OverflowChecks::On, alloc)
+            .unwrap_or_else(|e| panic!("build_with failed: {e}"));
+        let status = blaze_ladder::run::run_built(built, None, heap.shared()).unwrap_or_else(|e| panic!("run_built failed: {e}"));
+        assert_eq!(status, 0, "runtime dyn associated type_name checks must match consteval");
+    }
+}
