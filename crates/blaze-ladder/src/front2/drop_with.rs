@@ -1,5 +1,5 @@
 //! Shared sans-IO `DropWith<C>` impl matcher and unique-binding resolution helper
-//! (`docs/v2/plan/design/drop-with.md`, section 1).
+//! (`docs/plan/design/drop-with.md`, section 1).
 //!
 //! One home (Rule 30) shared by:
 //! - the linearity check (`front2/borrow_linear.rs` + `blaze_flow_lower::linear`), and

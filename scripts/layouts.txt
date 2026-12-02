@@ -424,6 +424,7 @@ crates/blaze-launch/src/lib.rs	WARM_BOOT_IMAGE_MAGIC	none
 crates/blaze-lint/src/rules/discarded_error.rs	CONVERSION	not persisted: lint rule table of error conversion methods
 crates/blaze-lint/src/rules/discarded_error.rs	CONVERSIONS	not persisted: lint rule table of error conversion methods
 crates/blaze-lint/src/rules/fmt_idiom.rs	UNIT_FORMAT	not persisted: lint rule pattern constant for unit format strings
+crates/blaze-lint/src/sequences.rs	SAW_FMT_MAGIC	not persisted: in-memory lint DFA token-seen bitmask flag
 crates/blaze-llvm/src/lib.rs	PINNED_LLVM_VERSION	not persisted: pinned LLVM version string
 crates/blaze-llvm/src/wire.rs	MAGIC	not persisted: LLVM helper IPC wire magic
 crates/blaze-llvm/src/wire.rs	VERSION	not persisted: LLVM helper IPC wire version
