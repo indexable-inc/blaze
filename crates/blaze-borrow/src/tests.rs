@@ -3542,14 +3542,18 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
     );
     assert_eq!(res_bad, Ok(()), "expand_generic(helper, x) must lower cleanly: {res_bad:?}");
     assert!(
-        rec_bad.placeholders.iter().any(|&ph| reach(&rec_bad, ph).contains(&1)),
-        "NEGATIVE (#25860): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)): phs={:?}, subsets={:?}",
+        rec_bad.placeholders.iter().any(|&ph| {
+            let r = reach(&rec_bad, ph);
+            r.contains(&1) || r.contains(&STATIC_NODE)
+        }),
+        "NEGATIVE (#25860): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)) or 'static: phs={:?}, subsets={:?}, statics={:?}",
         rec_bad.placeholders,
         rec_bad.subsets,
+        rec_bad.statics,
     );
 
     // 2. NEGATIVE (`FnPtr` indirect): `expand_generic(p, x)` where `p: fn(&'2 &'3 (), &'3 T) -> &'2 T`
-    // (slots `[2, 3, 3, 2]`): `&'2 &'3 ()` implies `'3: '2`, so `'!x -> '3 -> '2 -> '1`!
+    // (slots `[2, 3, 3, 2]`): `&'2 &'3 ()` implies `'3: '2`, so `'!x -> '3 -> '2 -> '1` (or `'!x -> '3 -> 'static`)!
     let fp_origins = [Origin(0), Origin(1), Origin(2), Origin(3), Origin(3), Origin(2)];
     let mut rec_fp = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
     let res_fp = {
@@ -3565,10 +3569,14 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
     };
     assert_eq!(res_fp, Ok(()), "expand_generic(fn_ptr, x) must lower cleanly: {res_fp:?}");
     assert!(
-        rec_fp.placeholders.iter().any(|&ph| reach(&rec_fp, ph).contains(&1)),
-        "NEGATIVE (#25860 FnPtr): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)): phs={:?}, subsets={:?}",
+        rec_fp.placeholders.iter().any(|&ph| {
+            let r = reach(&rec_fp, ph);
+            r.contains(&1) || r.contains(&STATIC_NODE)
+        }),
+        "NEGATIVE (#25860 FnPtr): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)) or 'static: phs={:?}, subsets={:?}, statics={:?}",
         rec_fp.placeholders,
         rec_fp.subsets,
+        rec_fp.statics,
     );
 
     // 3. POSITIVE (`ok_hrtb`): `valid_hrtb<T, F: for<'a, 'b> Fn(&'a &'b (), &'b T) -> &'a T>(f: F, x: &'0 T) -> &'0 T`
@@ -3748,4 +3756,137 @@ fn fn_trait_with_nested_invariant_hrtb_dyn_allows_alpha_renaming() {
         arg(unit, 0, 0),
     );
     assert_eq!(res, Ok(()), "POSITIVE (paths_case): nested invariant HRTB dyn inside FnOnce must alpha-rename cleanly: {res:?}");
+}
+
+/// Regression test for covariant `ADT<'a>` inside `Ref::map`-style `for<'s> FnOnce(&'s T) -> &'s U`:
+/// `FnOnce<Args, Output = Ret>` is a trait bound, so `Args` and `Output` are equated (`Variance::In`)
+/// rather than one-way subtyped (`Variance::Co`). Without invariance on `Args`, a closure or `fn`
+/// pointer taking `&'e Cov<'c>` receives only `'T: 'c` (covariant), leaving its own well-formedness
+/// requirement `'c: '?e` undischarged by the goal's `'T: '!s`, which falsely forces `'a` to outlive
+/// the skolemized `for<'s>` placeholder (as hit on `Recorder::mod_blooms` and `recorded_prefix`).
+#[test]
+fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
+    const T_FN_ONCE: ItemKey = ItemKey(0x9201);
+    const A_COV: ItemKey = ItemKey(0x9202);
+    const F_TAKE: ItemKey = ItemKey(0x9203);
+
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let unit = t.n(PNode::Tuple(List::EMPTY));
+    let p0 = t.param(0); // T
+    let p1 = t.param(1); // U
+    let p2 = t.param(2); // F
+    let r_p0 = t.r(p0);
+    let r_p1 = t.r(p1);
+    let r_u8 = t.r(u8_);
+    let cov = t.adt(A_COV, &[]);
+    let r_cov = t.r(cov);
+
+    let args_ty_l = t.list(&[r_p0]);
+    let args_ty = t.n(PNode::Tuple(args_ty_l));
+    let fn_clause = t.extrait(T_FN_ONCE, &[p2, args_ty]);
+    let proj_clause = t.exproj(T_FN_ONCE, OUTPUT, &[p2, args_ty], r_p1);
+
+    let closure_ty = t.n(PNode::Closure { owner: OWNER, ordinal: 0, args: List::EMPTY });
+    let closure_sig_ty = t.fnptr(&[r_cov, r_u8]);
+
+    let facts = Facts::default()
+        .trait_(T_FN_ONCE, 0)
+        .alias(T_FN_ONCE, OUTPUT, 0)
+        .adt(A_COV, 1, &[Variance::Co]);
+    struct BodyCols<'a> {
+        inner: Columns<'a>,
+        closure_ty: PTy,
+    }
+    impl RegionTypes for BodyCols<'_> {
+        fn count(&self, t: PTy) -> Result<SlotCount, Unknown> {
+            if t == self.closure_ty { Ok(SlotCount::new(1)) } else { self.inner.count(t) }
+        }
+        fn node(&self, t: PTy) -> Result<PNode, Unknown> { self.inner.node(t) }
+        fn own(&self, t: PTy) -> Result<SlotCount, Unknown> {
+            if t == self.closure_ty { Ok(SlotCount::new(1)) } else { self.inner.own(t) }
+        }
+        fn kids(&self, t: PTy) -> Result<Kids<'_>, Unknown> {
+            if t == self.closure_ty { Ok(Kids::None) } else { self.inner.kids(t) }
+        }
+        fn variance(&self, t: PTy, at: Pos) -> Result<Variance, Unknown> {
+            if t == self.closure_ty { Ok(Variance::In) } else { self.inner.variance(t, at) }
+        }
+        fn adt_variances(&self, adt: ItemKey) -> Option<&[Variance]> {
+            self.inner.adt_variances(adt)
+        }
+    }
+    let cols = BodyCols { inner: Columns::new(t.t.view(), &facts, &facts), closure_ty };
+
+    struct FnSel;
+    impl Selected for FnSel {
+        fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
+        fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_ONCE }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, fn_def_sig, rpitit_target);
+    }
+
+    // Closure signature: `for<'e> fn(&'e Cov<'c>) -> &'e u8` where `'c` is closure owner slot 0.
+    const CSIG_COL: &[Region] = &[
+        Region::Late { binder: 0, var: 0 },
+        Region::Param(0),
+        Region::Late { binder: 0, var: 0 },
+    ];
+    struct CloOwn {
+        sig_ty: PTy,
+    }
+    impl Owner for CloOwn {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, _: Region) -> Option<Origin> { None }
+        fn param(&self, _: u32) -> Option<Origin> { None }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { Some(&[]) }
+        fn closure_sig(&self, ordinal: u32) -> Option<crate::ClosureSig<'_>> {
+            (ordinal == 0).then_some(crate::ClosureSig { sig_ty: self.sig_ty, ncap: 0, nsig: 1, col: CSIG_COL })
+        }
+    }
+
+    // `take<T, U, F: for<'s> FnOnce(&'s T) -> &'s U>(x: T, f: F)`
+    let take_params = params(0, &[]);
+    let take_inputs = [ty(p0, NONE), ty(p2, NONE)];
+    const TRAIT_COL: &[Region] = &[Region::Late { binder: 0, var: 0 }];
+    const PROJ_COL: &[Region] = &[Region::Late { binder: 0, var: 0 }, Region::Late { binder: 0, var: 0 }];
+    let clauses = [
+        ClauseIn::TraitOf { trait_ref: ty(fn_clause, TRAIT_COL), binders: 1 },
+        ClauseIn::ProjOf { proj: ty(proj_clause, PROJ_COL), binders: 1 },
+    ];
+    let sig = Sig { item: F_TAKE, params: ParamsView::of(&take_params), inputs: &take_inputs, output: ty(unit, NONE), clauses: &clauses };
+
+    // 1. POSITIVE (Closure): `take(x: Cov<'0>, |c: &Cov<'1>| ...)` with fresh `T = Cov<'2>`.
+    // Origin(0) is caller's `'a`; Origin(1) is closure owner slot `'c`; Origin(2) is call's `T` slot.
+    // `'c: '?e` must be discharged by `'c == 'T -> '!s == '?e`, so Origin(0) must NOT reach any placeholder.
+    let origins = [Origin(0), Origin(1), Origin(2)];
+    let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let own = CloOwn { sig_ty: closure_sig_ty };
+    let res = {
+        let mut cx = Cx { types: &cols, sig_types: &cols, selected: &FnSel, owner: &own, origins: &origins, out: &mut rec };
+        call(
+            &mut cx,
+            Callee::Fn(sig),
+            GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(cov, 2, 1), arg(u8_, 0, 0), arg(closure_ty, 1, 1)] },
+            &[arg(cov, 0, 1), arg(closure_ty, 1, 1)],
+            arg(unit, 0, 0),
+            alloc(),
+        )
+    };
+    assert_eq!(res, Ok(()), "POSITIVE (Closure): Ref::map-style closure over covariant Cov<'a> must lower cleanly: {res:?}");
+    for &ph in rec.placeholders.iter() {
+        assert!(
+            !reach(&rec, 0).contains(&ph),
+            "POSITIVE (Closure): caller 'a (Origin(0)) must NOT be forced to outlive placeholder {ph:?}: subsets={:?}",
+            rec.subsets,
+        );
+    }
+
+    // 2. NEGATIVE (unrelated lifetimes): `take(x: Cov<'0>, |c: &Cov<'1>| ...)` MUST still constrain
+    // Origin(0) ('a) to outlive Origin(1) ('b) — sound rejection when `'a` and `'b` are unrelated.
+    assert!(
+        reach(&rec, 0).contains(&1),
+        "NEGATIVE: passing Cov<'0> with callable expecting Cov<'1> must require '0: '1: subsets={:?}",
+        rec.subsets,
+    );
 }

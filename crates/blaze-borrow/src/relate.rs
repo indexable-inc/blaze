@@ -3656,11 +3656,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         let (fin, fr) = self.kid(sig_side, &skids, fn_rest, k)?;
                         arest = ar;
                         fn_rest = fr;
-                        self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
+                        self.walk_with_binder(arg, fin, Variance::In, BinderCtx::FnPtr(Variance::Contra), 1)?;
                     }
                     let (fn_out, _) = self.kid(sig_side, &skids, fn_rest, n_in)?;
                     if let Some(term) = want_output {
-                        self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+                        self.walk_with_binder(fn_out, term, Variance::In, BinderCtx::FnPtr(Variance::Co), 1)?;
                     }
                     let e_arg = self.outlives_log;
                     let e_arg_len = self.outlives_log_len;
@@ -3800,11 +3800,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let (fin, fr) = self.kid(fn_ptr, &fkids, frest, k)?;
                 arest = ar;
                 frest = fr;
-                self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
+                self.walk_with_binder(arg, fin, Variance::In, BinderCtx::FnPtr(Variance::Contra), 1)?;
             }
             let (fn_out, _) = self.kid(fn_ptr, &fkids, frest, n_in)?;
             if let Some(term) = want_output {
-                self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+                self.walk_with_binder(fn_out, term, Variance::In, BinderCtx::FnPtr(Variance::Co), 1)?;
             }
             let e_arg = self.outlives_log;
             let e_arg_len = self.outlives_log_len;

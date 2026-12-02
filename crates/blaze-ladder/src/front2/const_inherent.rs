@@ -914,6 +914,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
 
 #[cfg(test)]
 mod tests {
+    use super::need_key;
     use crate::front2::heads::{Store, Want};
     use crate::front2::index::Index;
     use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
@@ -922,8 +923,10 @@ mod tests {
     use crate::front2::tables::head::{HeadSource, SeededHeads, SeededHeadsOpts, StoreConsts, file_frozen};
     use crate::front2::tables::head_tests::{a, world_of};
     use blaze_id::ItemKey as LibKey;
+    use blaze_ids::ContentId;
     use blaze_lower::scoped::Prepares;
     use blaze_surface::ItemDetail;
+    use blaze_typeck::ItemKey;
 
     const ROW_APP: &str = "#![no_std]
 pub enum Row {

@@ -631,6 +631,13 @@ enum BindingCache<'a> {
     Shared(&'a SharedBindingKeys),
 }
 
+/// Slice projection helper for `core::cell::Ref::map` with late-bound `'a` so bootstrap builds
+/// with pre-fix `blaze` binaries discharge `'a: 'r` cleanly alongside the `blaze-borrow` fix.
+#[inline]
+fn avec_as_slice<'r, 'a, T>(v: &'r AVec<'a, T>) -> &'r [T] {
+    v.as_slice()
+}
+
 /// One task's reads (module docs).
 ///
 /// A read is kept once, when first offered: the common case is the SAME cell read again and
@@ -764,7 +771,7 @@ impl<'a> Recorder<'a> {
     /// `&[(ItemKey, u128)]` so `Bodies`/`Heads` can feed masks into `Overlay::set_reader_bloom`
     /// with zero allocation.
     pub fn mod_blooms(&self) -> core::cell::Ref<'_, [(ItemKey, u128)]> {
-        core::cell::Ref::map(self.mod_blooms.borrow(), |blooms| &blooms[..])
+        core::cell::Ref::map(self.mod_blooms.borrow(), avec_as_slice)
     }
 
     /// Direct slice view of [`Recorder::mod_blooms`] when `&mut self` is held (zero `RefCell`
@@ -928,7 +935,7 @@ impl<'a> Recorder<'a> {
     /// The distinct keys retained before the recorder is finished, including a prefix that ended
     /// at [`ReadsFull`].
     pub fn recorded_prefix(&self) -> core::cell::Ref<'_, [TableRead]> {
-        core::cell::Ref::map(self.reads.borrow(), |reads| &reads[..])
+        core::cell::Ref::map(self.reads.borrow(), avec_as_slice)
     }
 
     /// A growing evaluator's distinct keys. A cursor into this slice remains valid until the
