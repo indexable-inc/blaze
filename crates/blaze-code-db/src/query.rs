@@ -18,22 +18,23 @@
 
 use core::alloc::Allocator;
 
-use blaze_id::ItemKey;
+use blaze_id::{ContentId, ItemKey};
 use blaze_item_merkle::{
     BodyDigest, EdgeKind, ItemKind, ModuleTreeRecord, NodeDigest, SurfaceDigest,
-    TransitiveInvalidation, TreeEntry, VerifiedItemNode, VerifiedModuleTree, diff_trees,
+    TransitiveInvalidation, TreeDigest, TreeEntry, VerifiedItemNode, VerifiedModuleTree,
+    diff_trees,
 };
 use blaze_own::planted::Planted;
 use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec};
 use bstd::block::BlockIoExt;
 
 use crate::format::{
-    AttestationDigest, CodeDbError, CommandVerdict, RecordKind, SandboxPolicy, SnapshotDigest,
-    VerifiedAttestation, VerifiedSnapshot, alloc_vec,
+    AttestationDigest, CodeDbError, CommandVerdict, ModuleDigest, RecordKind, SandboxPolicy,
+    SnapshotDigest, VerifiedModuleRecord, VerifiedSnapshot, alloc_vec,
 };
 use crate::ingest::{ItemMeta, push_hex32};
 use crate::plant::CodeDbPlant;
-use crate::store::{CodeDb, CodeDbTx};
+use crate::store::{CodeDb, CodeDbTx, read_asset_bytes};
 
 /// One indexed item inside a [`TypedSnapshot`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,21 +57,43 @@ pub struct GraphEdge {
 }
 
 /// Compact summary of one verified `BZAT01` attestation covering nodes in a [`TypedSnapshot`].
+///
+/// Verified ONCE during [`TypedSnapshot::load`] (Rule 74); `cmd_*` and `nodes_*` point directly
+/// into the verified `att_arena` so queries never re-run Ed25519 verification.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AttestationSummary {
     pub attestation_digest: AttestationDigest,
     pub snapshot_digest: SnapshotDigest,
+    pub signer_pubkey: [u8; 32],
     pub verdict: CommandVerdict,
     pub sandbox_policy: SandboxPolicy,
     pub timestamp_ns: u64,
     pub raw_offset: u32,
     pub raw_len: u32,
+    pub cmd_offset: u32,
+    pub cmd_len: u32,
+    pub nodes_offset: u32,
+    pub nodes_count: u32,
+}
+
+/// Compact metadata row inside [`TypedSnapshot`]'s single packed `extra_entries` table
+/// (covers modules `BZMD01`, non-Rust assets `BZBL01`, and `--preserve-untouched` origin blobs
+/// with zero per-entry heap allocations).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SnapshotEntryMeta {
+    pub digest_a: [u8; 32],
+    pub digest_b: [u8; 32],
+    pub path_off: u32,
+    pub path_len: u32,
+    pub data_off: u32,
+    pub data_len: u32,
 }
 
 /// Indexed semantic view over a `BZSN01` snapshot (committed or uncommitted `CodeDbTx` overlay).
 ///
-/// Stores **no allocator** (`176` bytes on 64-bit) and tears down via [`TypedSnapshot::free`] /
-/// [`DropWith`].
+/// Stores **no allocator** and packs modules, non-Rust assets, and `--preserve-untouched` origin
+/// blobs into one contiguous `extra_entries` + `extra_arena` pair (with `[u32; 4]` section
+/// boundaries). Tears down via [`TypedSnapshot::free`] / [`DropWith`].
 #[blaze::linear]
 #[derive(Debug)]
 pub struct TypedSnapshot<'id> {
@@ -84,6 +107,11 @@ pub struct TypedSnapshot<'id> {
     rev_edges: UnmanagedVec<'id, GraphEdge>,
     attestations: UnmanagedVec<'id, AttestationSummary>,
     att_arena: UnmanagedVec<'id, u8>,
+    /// Packed metadata rows: `[0..b1]` modules, `[b1..b2]` assets, `[b2..b3]` origin blobs.
+    extra_entries: UnmanagedVec<'id, SnapshotEntryMeta>,
+    extra_bounds: [u32; 4],
+    /// Single contiguous arena backing `BZMD01` bytes, asset paths/bytes, and origin bytes.
+    extra_arena: UnmanagedVec<'id, u8>,
 }
 
 /// One usage or dependency hit returned by [`TypedSnapshot::usages`] / [`TypedSnapshot::deps`].
@@ -195,19 +223,18 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ContextSlice<
     }
 }
 
-/// Item moved across modules while keeping the same name and content.
+/// Item moved across modules or renamed in place (`64` bytes, zero allocator).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MovedItem {
+pub struct RelocatedItem {
     pub old_key: ItemKey,
     pub new_key: ItemKey,
 }
 
-/// Item renamed in place within the same module.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct RenamedItem {
-    pub old_key: ItemKey,
-    pub new_key: ItemKey,
-}
+/// Alias for a moved item entry inside [`TypedSemanticDiff::moved`].
+pub type MovedItem = RelocatedItem;
+
+/// Alias for a renamed item entry inside [`TypedSemanticDiff::renamed`].
+pub type RenamedItem = RelocatedItem;
 
 /// Change in snapshot-level `BZAT01` attestation between two snapshots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -218,56 +245,101 @@ pub enum AttestationDelta {
     Changed { old: AttestationDigest, new: AttestationDigest },
 }
 
-/// Item-grained semantic diff between two [`TypedSnapshot`]s (reusing `blaze_item_merkle`, zero
-/// stored allocators).
+/// Packed-slice / SoA item-grained semantic diff between two [`TypedSnapshot`]s (reusing
+/// `blaze_item_merkle`, zero stored allocators).
+///
+/// Stores all 5 [`ItemKey`] buckets (`body_only_changed`, `surface_changed`, `added`, `removed`,
+/// `invalidated_dependents`) in **one contiguous `UnmanagedVec<'id, ItemKey>`** indexed by
+/// `[u32; 6]` section boundaries (each accessor is an O(1) zero-copy `&[ItemKey]` slice!), and
+/// packs `moved` + `renamed` into **one side-table** that performs **zero allocations** in the
+/// common case (0 moves/renames).
 #[blaze::linear]
 #[derive(Debug)]
 pub struct TypedSemanticDiff<'id> {
     pub unchanged: usize,
-    pub moved: UnmanagedVec<'id, MovedItem>,
-    pub renamed: UnmanagedVec<'id, RenamedItem>,
-    pub body_only_changed: UnmanagedVec<'id, ItemKey>,
-    pub surface_changed: UnmanagedVec<'id, ItemKey>,
-    pub added: UnmanagedVec<'id, ItemKey>,
-    pub removed: UnmanagedVec<'id, ItemKey>,
-    pub invalidated_dependents: UnmanagedVec<'id, ItemKey>,
+    /// Single contiguous buffer: `[0..b1]` body_only, `[b1..b2]` surface_changed,
+    /// `[b2..b3]` added, `[b3..b4]` removed, `[b4..b5]` invalidated_dependents.
+    keys: UnmanagedVec<'id, ItemKey>,
+    section_bounds: [u32; 6],
+    /// Single contiguous side-table: `[0..moved_end]` moved, `[moved_end..]` renamed.
+    /// Allocates 0 bytes when there are no moves or renames.
+    relocated: UnmanagedVec<'id, RelocatedItem>,
+    moved_end: u32,
     pub attestation_delta: AttestationDelta,
 }
 
 impl<'id> TypedSemanticDiff<'id> {
+    #[inline]
+    fn key_slice(&self, section: usize) -> &[ItemKey] {
+        let start = self.section_bounds[section] as usize;
+        let end = self.section_bounds[section + 1] as usize;
+        self.keys.as_slice().get(start..end).unwrap_or(&[])
+    }
+
+    /// Items whose body changed while their surface digest stayed bit-identical (0 caller invalidation).
+    #[inline]
+    pub fn body_only_changed(&self) -> &[ItemKey] {
+        self.key_slice(0)
+    }
+
+    /// Items whose public/typed surface changed.
+    #[inline]
+    pub fn surface_changed(&self) -> &[ItemKey] {
+        self.key_slice(1)
+    }
+
+    /// Newly added items (excluding moves/renames).
+    #[inline]
+    pub fn added(&self) -> &[ItemKey] {
+        self.key_slice(2)
+    }
+
+    /// Removed items (excluding moves/renames).
+    #[inline]
+    pub fn removed(&self) -> &[ItemKey] {
+        self.key_slice(3)
+    }
+
+    /// Transitive dependents invalidated by `surface_changed` / `removed` items.
+    #[inline]
+    pub fn invalidated_dependents(&self) -> &[ItemKey] {
+        self.key_slice(4)
+    }
+
+    /// Items moved across modules keeping name, kind, and surface digest.
+    #[inline]
+    pub fn moved(&self) -> &[RelocatedItem] {
+        let end = self.moved_end as usize;
+        self.relocated.as_slice().get(..end).unwrap_or(&[])
+    }
+
+    /// Items renamed in place within the same module.
+    #[inline]
+    pub fn renamed(&self) -> &[RelocatedItem] {
+        let start = self.moved_end as usize;
+        self.relocated.as_slice().get(start..).unwrap_or(&[])
+    }
+
     /// Returns `true` when zero items changed, moved, were renamed, added, or removed.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.moved.is_empty()
-            && self.renamed.is_empty()
-            && self.body_only_changed.is_empty()
-            && self.surface_changed.is_empty()
-            && self.added.is_empty()
-            && self.removed.is_empty()
+        self.relocated.is_empty() && self.section_bounds[4] == 0
     }
 
-    /// Frees all owned buffers in `alloc`.
+    /// Frees all owned buffers in `alloc` (at most 2 buffers; 1 when no moves/renames).
     #[inline]
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let TypedSemanticDiff {
             unchanged: _,
-            moved,
-            renamed,
-            body_only_changed,
-            surface_changed,
-            added,
-            removed,
-            invalidated_dependents,
+            keys,
+            section_bounds: _,
+            relocated,
+            moved_end: _,
             attestation_delta: _,
         } = self;
-        let _g1 = LinearGuard::new(invalidated_dependents, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(removed, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(added, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(surface_changed, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(body_only_changed, move |v| v.free(alloc));
-        let _g6 = LinearGuard::new(renamed, move |v| v.free(alloc));
-        moved.free(alloc);
+        let _g = LinearGuard::new(relocated, move |v| v.free(alloc));
+        keys.free(alloc);
     }
 }
 
@@ -311,6 +383,15 @@ impl<'id> TypedSnapshot<'id> {
             UnmanagedVec::new(),
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
+        let mut extra_entries = LinearGuard::new(
+            UnmanagedVec::new(),
+            move |v: UnmanagedVec<'id, SnapshotEntryMeta>| v.free(alloc),
+        );
+        let mut extra_arena = LinearGuard::new(
+            UnmanagedVec::new(),
+            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        );
+        let mut extra_bounds = [0u32; 4];
 
         let mut attestation_digest = None;
 
@@ -322,7 +403,46 @@ impl<'id> TypedSnapshot<'id> {
             let sv = VerifiedSnapshot::open(snap_bytes.as_slice())?;
             attestation_digest = sv.attestation_digest();
 
+            // Section 0 of `extra_entries`: BZMD01 logical modules (with verified record bytes).
             for m in sv.modules() {
+                let mod_bytes = LinearGuard::new(
+                    db.read_record_with_tx(
+                        tx,
+                        RecordKind::Module,
+                        m.module_digest.as_bytes(),
+                        alloc,
+                    )?,
+                    move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                );
+                let _mv = VerifiedModuleRecord::open(mod_bytes.as_slice())?;
+                let path_off = u32::try_from(extra_arena.len())
+                    .map_err(|_| CodeDbError::LengthOverflow)?;
+                let path_len =
+                    u32::try_from(m.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+                extra_arena
+                    .try_extend_from_slice(alloc, m.rel_path.as_bytes())
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+                let data_off = u32::try_from(extra_arena.len())
+                    .map_err(|_| CodeDbError::LengthOverflow)?;
+                let data_len =
+                    u32::try_from(mod_bytes.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+                extra_arena
+                    .try_extend_from_slice(alloc, mod_bytes.as_slice())
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+                extra_entries
+                    .try_push(
+                        alloc,
+                        SnapshotEntryMeta {
+                            digest_a: m.module_digest.0,
+                            digest_b: m.tree_digest.0,
+                            path_off,
+                            path_len,
+                            data_off,
+                            data_len,
+                        },
+                    )
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+
                 let tree_bytes = LinearGuard::new(
                     db.read_record_with_tx(
                         tx,
@@ -368,6 +488,81 @@ impl<'id> TypedSnapshot<'id> {
                     tree_entries.try_push(alloc, entry).map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
+            extra_bounds[1] =
+                u32::try_from(extra_entries.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+
+            // Section 1 of `extra_entries`: non-Rust assets (verbatim decoded BZBL01 payload).
+            for a in sv.assets() {
+                let raw = LinearGuard::new(
+                    read_asset_bytes(db, tx, a.content_id, alloc)?,
+                    move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                );
+                let path_off = u32::try_from(extra_arena.len())
+                    .map_err(|_| CodeDbError::LengthOverflow)?;
+                let path_len =
+                    u32::try_from(a.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+                extra_arena
+                    .try_extend_from_slice(alloc, a.rel_path.as_bytes())
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+                let data_off = u32::try_from(extra_arena.len())
+                    .map_err(|_| CodeDbError::LengthOverflow)?;
+                let data_len =
+                    u32::try_from(raw.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+                extra_arena
+                    .try_extend_from_slice(alloc, raw.as_slice())
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+                extra_entries
+                    .try_push(
+                        alloc,
+                        SnapshotEntryMeta {
+                            digest_a: a.content_id.0,
+                            digest_b: [0u8; 32],
+                            path_off,
+                            path_len,
+                            data_off,
+                            data_len,
+                        },
+                    )
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+            }
+            extra_bounds[2] =
+                u32::try_from(extra_entries.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+
+            // Section 2 of `extra_entries`: `--preserve-untouched` origin blobs (if present).
+            for o in sv.origin_map() {
+                if let Ok(raw) = read_asset_bytes(db, tx, o.original_bytes_id, alloc) {
+                    let raw = LinearGuard::new(raw, move |v: UnmanagedVec<'id, u8>| v.free(alloc));
+                    let path_off = u32::try_from(extra_arena.len())
+                        .map_err(|_| CodeDbError::LengthOverflow)?;
+                    let path_len =
+                        u32::try_from(o.rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+                    extra_arena
+                        .try_extend_from_slice(alloc, o.rel_path.as_bytes())
+                        .map_err(|_| CodeDbError::AllocFailure)?;
+                    let data_off = u32::try_from(extra_arena.len())
+                        .map_err(|_| CodeDbError::LengthOverflow)?;
+                    let data_len =
+                        u32::try_from(raw.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+                    extra_arena
+                        .try_extend_from_slice(alloc, raw.as_slice())
+                        .map_err(|_| CodeDbError::AllocFailure)?;
+                    extra_entries
+                        .try_push(
+                            alloc,
+                            SnapshotEntryMeta {
+                                digest_a: o.original_bytes_id.0,
+                                digest_b: [0u8; 32],
+                                path_off,
+                                path_len,
+                                data_off,
+                                data_len,
+                            },
+                        )
+                        .map_err(|_| CodeDbError::AllocFailure)?;
+                }
+            }
+            extra_bounds[3] =
+                u32::try_from(extra_entries.len()).map_err(|_| CodeDbError::LengthOverflow)?;
 
             // Load all verified BZAT01 attestations targeting this snapshot (or linked from it).
             let att_digests = LinearGuard::new(
@@ -387,6 +582,9 @@ impl<'id> TypedSnapshot<'id> {
                         .map_err(|_| CodeDbError::LengthOverflow)?;
                     let len = u32::try_from(abytes.len())
                         .map_err(|_| CodeDbError::LengthOverflow)?;
+                    let cmd_start = crate::format::ATTESTATION_HEADER_SIZE;
+                    let cmd_len = av.command().len();
+                    let nodes_start = crate::format::align_up_8(cmd_start + cmd_len)?;
                     att_arena
                         .try_extend_from_slice(alloc, abytes.as_slice())
                         .map_err(|_| CodeDbError::AllocFailure)?;
@@ -396,11 +594,16 @@ impl<'id> TypedSnapshot<'id> {
                             AttestationSummary {
                                 attestation_digest: av.attestation_digest(),
                                 snapshot_digest: av.snapshot_digest(),
+                                signer_pubkey: *av.signer_pubkey(),
                                 verdict: av.verdict(),
                                 sandbox_policy: av.sandbox_policy(),
                                 timestamp_ns: av.timestamp_ns(),
                                 raw_offset: off,
                                 raw_len: len,
+                                cmd_offset: off + cmd_start as u32,
+                                cmd_len: cmd_len as u32,
+                                nodes_offset: off + nodes_start as u32,
+                                nodes_count: av.tested_node_count() as u32,
                             },
                         )
                         .map_err(|_| CodeDbError::AllocFailure)?;
@@ -474,6 +677,9 @@ impl<'id> TypedSnapshot<'id> {
             rev_edges: LinearGuard::dismiss(rev_edges),
             attestations: LinearGuard::dismiss(attestations),
             att_arena: LinearGuard::dismiss(att_arena),
+            extra_entries: LinearGuard::dismiss(extra_entries),
+            extra_bounds,
+            extra_arena: LinearGuard::dismiss(extra_arena),
         })
     }
 
@@ -485,6 +691,155 @@ impl<'id> TypedSnapshot<'id> {
     #[inline]
     pub const fn attestation_digest(&self) -> Option<AttestationDigest> {
         self.attestation_digest
+    }
+
+    /// Zero-copy sorted forward edge slice `(from_idx, to_idx, edge_kind)`.
+    #[inline]
+    pub fn fwd_edges(&self) -> &[GraphEdge] {
+        self.fwd_edges.as_slice()
+    }
+
+    /// Zero-copy sorted reverse edge slice `(to_idx, from_idx, edge_kind)`.
+    #[inline]
+    pub fn rev_edges(&self) -> &[GraphEdge] {
+        self.rev_edges.as_slice()
+    }
+
+    /// Packed metadata rows for all Rust modules in this snapshot (sorted by `rel_path`).
+    #[inline]
+    pub fn module_entries(&self) -> &[SnapshotEntryMeta] {
+        let s = self.extra_bounds[0] as usize;
+        let e = self.extra_bounds[1] as usize;
+        self.extra_entries.as_slice().get(s..e).unwrap_or(&[])
+    }
+
+    /// Number of Rust modules in this snapshot.
+    #[inline]
+    pub fn module_count(&self) -> usize {
+        self.module_entries().len()
+    }
+
+    /// Relative path, `(ModuleDigest, TreeDigest)`, and zero-copy `VerifiedModuleRecord` for module `idx`.
+    pub fn verified_module(
+        &self,
+        idx: usize,
+    ) -> Option<(&str, ModuleDigest, TreeDigest, VerifiedModuleRecord<'_>)> {
+        let meta = self.module_entries().get(idx)?;
+        let pstart = meta.path_off as usize;
+        let pend = pstart.checked_add(meta.path_len as usize)?;
+        let path = core::str::from_utf8(self.extra_arena.as_slice().get(pstart..pend)?).ok()?;
+        let dstart = meta.data_off as usize;
+        let dend = dstart.checked_add(meta.data_len as usize)?;
+        let mv = VerifiedModuleRecord::open(self.extra_arena.as_slice().get(dstart..dend)?).ok()?;
+        Some((path, ModuleDigest(meta.digest_a), TreeDigest(meta.digest_b), mv))
+    }
+
+    /// Packed metadata rows for all non-Rust assets in this snapshot (sorted by `rel_path`).
+    #[inline]
+    pub fn asset_entries(&self) -> &[SnapshotEntryMeta] {
+        let s = self.extra_bounds[1] as usize;
+        let e = self.extra_bounds[2] as usize;
+        self.extra_entries.as_slice().get(s..e).unwrap_or(&[])
+    }
+
+    /// Number of non-Rust assets in this snapshot.
+    #[inline]
+    pub fn asset_count(&self) -> usize {
+        self.asset_entries().len()
+    }
+
+    /// Zero-copy `(rel_path, ContentId, raw_bytes)` for non-Rust asset `idx`.
+    pub fn asset_entry(&self, idx: usize) -> Option<(&str, ContentId, &[u8])> {
+        let meta = self.asset_entries().get(idx)?;
+        let pstart = meta.path_off as usize;
+        let pend = pstart.checked_add(meta.path_len as usize)?;
+        let path = core::str::from_utf8(self.extra_arena.as_slice().get(pstart..pend)?).ok()?;
+        let dstart = meta.data_off as usize;
+        let dend = dstart.checked_add(meta.data_len as usize)?;
+        let data = self.extra_arena.as_slice().get(dstart..dend)?;
+        Some((path, ContentId(meta.digest_a), data))
+    }
+
+    /// Packed metadata rows for `--preserve-untouched` origin blobs (sorted by `rel_path`).
+    #[inline]
+    pub fn origin_entries(&self) -> &[SnapshotEntryMeta] {
+        let s = self.extra_bounds[2] as usize;
+        let e = self.extra_bounds[3] as usize;
+        self.extra_entries.as_slice().get(s..e).unwrap_or(&[])
+    }
+
+    /// Looks up the verbatim original bytes for an untouched `rel_path` (O(log N) binary search).
+    pub fn origin_bytes_for(&self, rel_path: &str) -> Option<&[u8]> {
+        let origins = self.origin_entries();
+        let arena = self.extra_arena.as_slice();
+        let idx = origins
+            .binary_search_by(|meta| {
+                let pstart = meta.path_off as usize;
+                let pend = pstart + meta.path_len as usize;
+                let p = arena.get(pstart..pend).and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
+                p.cmp(rel_path)
+            })
+            .ok()?;
+        let meta = origins.get(idx)?;
+        let dstart = meta.data_off as usize;
+        let dend = dstart.checked_add(meta.data_len as usize)?;
+        arena.get(dstart..dend)
+    }
+
+    /// Zero-copy command string for verified attestation `idx` (no re-verification, Rule 74).
+    pub fn attestation_command(&self, idx: usize) -> Option<&str> {
+        let att = self.attestations.as_slice().get(idx)?;
+        let start = att.cmd_offset as usize;
+        let end = start.checked_add(att.cmd_len as usize)?;
+        core::str::from_utf8(self.att_arena.as_slice().get(start..end)?).ok()
+    }
+
+    /// Returns whether verified attestation `idx` covers `node_digest` (zero alloc, O(log K)).
+    pub fn attestation_covers_node(&self, idx: usize, node_digest: NodeDigest) -> bool {
+        let Some(att) = self.attestations.as_slice().get(idx) else {
+            return false;
+        };
+        if att.nodes_count == 0 {
+            return true;
+        }
+        let start = att.nodes_offset as usize;
+        let byte_len = (att.nodes_count as usize).saturating_mul(32);
+        let Some(slice) = self.att_arena.as_slice().get(start..start + byte_len) else {
+            return false;
+        };
+        let mut lo = 0usize;
+        let mut hi = att.nodes_count as usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = mid * 32;
+            let cur = &slice[off..off + 32];
+            match cur.cmp(node_digest.as_bytes()) {
+                core::cmp::Ordering::Equal => return true,
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        false
+    }
+
+    /// Returns the most authoritative `BZAT01` verdict covering `node_digest` (zero alloc).
+    /// Prefers `Fail` if any covering attestation failed, then `Partial`, then `Pass`.
+    pub fn attestation_verdict_for_node(&self, node_digest: NodeDigest) -> Option<CommandVerdict> {
+        let mut best: Option<CommandVerdict> = None;
+        for idx in 0..self.attestations.len() {
+            if !self.attestation_covers_node(idx, node_digest) {
+                continue;
+            }
+            let v = self.attestations[idx].verdict;
+            best = match (best, v) {
+                (_, CommandVerdict::Fail) => Some(CommandVerdict::Fail),
+                (Some(CommandVerdict::Fail), _) => Some(CommandVerdict::Fail),
+                (_, CommandVerdict::Partial) => Some(CommandVerdict::Partial),
+                (Some(CommandVerdict::Partial), _) => Some(CommandVerdict::Partial),
+                _ => Some(CommandVerdict::Pass),
+            };
+        }
+        best
     }
 
     #[inline]
@@ -990,24 +1345,16 @@ impl<'id> TypedSnapshot<'id> {
             }
         }
 
-        // 4. Covering BZAT01 attestations.
+        // 4. Covering BZAT01 attestations (zero re-verification, Rule 74).
         let mut included_attestations = 0u32;
         if !self.attestations.is_empty() && text.len() < max_bytes {
             let header = "\n// === ATTESTATIONS ===\n";
             let mut wrote_header = false;
-            for att in self.attestations.as_slice() {
-                let start = att.raw_offset as usize;
-                let end = start + att.raw_len as usize;
-                let Some(raw) = self.att_arena.as_slice().get(start..end) else {
-                    continue;
-                };
-                // Open with NoPlant (already verified on load).
-                let Ok(av) = VerifiedAttestation::open(raw, alloc) else {
-                    continue;
-                };
-                if av.tested_node_count() > 0 && !av.covers_node(target_it.node_digest) {
+            for (att_idx, att) in self.attestations.as_slice().iter().enumerate() {
+                if !self.attestation_covers_node(att_idx, target_it.node_digest) {
                     continue;
                 }
+                let cmd = self.attestation_command(att_idx).unwrap_or("");
                 let mut line = LinearGuard::new(
                     UnmanagedString::new(),
                     move |s: UnmanagedString<'id>| s.free(alloc),
@@ -1022,7 +1369,7 @@ impl<'id> TypedSnapshot<'id> {
                 };
                 line.try_push_str(alloc, vstr).map_err(|_| CodeDbError::AllocFailure)?;
                 line.try_push_str(alloc, " cmd=").map_err(|_| CodeDbError::AllocFailure)?;
-                line.try_push_str(alloc, av.command()).map_err(|_| CodeDbError::AllocFailure)?;
+                line.try_push_str(alloc, cmd).map_err(|_| CodeDbError::AllocFailure)?;
                 line.try_push(alloc, '\n').map_err(|_| CodeDbError::AllocFailure)?;
 
                 let extra = if wrote_header { 0 } else { header.len() };
@@ -1065,7 +1412,12 @@ impl<'id> TypedSnapshot<'id> {
             rev_edges,
             attestations,
             att_arena,
+            extra_entries,
+            extra_bounds: _,
+            extra_arena,
         } = self;
+        let _g0a = LinearGuard::new(extra_arena, move |v| v.free(alloc));
+        let _g0b = LinearGuard::new(extra_entries, move |v| v.free(alloc));
         let _g1 = LinearGuard::new(att_arena, move |v| v.free(alloc));
         let _g2 = LinearGuard::new(attestations, move |v| v.free(alloc));
         let _g3 = LinearGuard::new(rev_edges, move |v| v.free(alloc));
@@ -1174,14 +1526,10 @@ pub fn semantic_diff<'id, A: Allocator>(
     );
 
     // Pair removed + added items to detect Moves (cross-module same name + surface) and
-    // Renames (same module + kind + body).
-    let mut moved = LinearGuard::new(
+    // Renames (same module + kind + body) into ONE contiguous `relocated` buffer (0 allocs when empty).
+    let mut relocated = LinearGuard::new(
         UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, MovedItem>| v.free(alloc),
-    );
-    let mut renamed = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, RenamedItem>| v.free(alloc),
+        move |v: UnmanagedVec<'id, RelocatedItem>| v.free(alloc),
     );
     let mut matched_removed = LinearGuard::new(
         alloc_vec(alloc, merkle_diff.removed.len())?,
@@ -1217,16 +1565,16 @@ pub fn semantic_diff<'id, A: Allocator>(
             {
                 matched_removed[ri] = true;
                 matched_added[ai] = true;
-                moved
-                    .try_push(alloc, MovedItem { old_key, new_key })
+                relocated
+                    .try_push(alloc, RelocatedItem { old_key, new_key })
                     .map_err(|_| CodeDbError::AllocFailure)?;
                 break;
             }
         }
     }
+    let moved_end = u32::try_from(relocated.len()).map_err(|_| CodeDbError::LengthOverflow)?;
 
-    // Pass 2: Detect Renamed items (same module & kind, different name, identical non-empty body
-    // OR matching kind in same module when sole pair).
+    // Pass 2: Detect Renamed items (same module & kind, different name, identical non-empty body).
     for (ri, &old_key) in merkle_diff.removed.as_slice().iter().enumerate() {
         if matched_removed[ri] {
             continue;
@@ -1241,7 +1589,8 @@ pub fn semantic_diff<'id, A: Allocator>(
             let Some(nidx) = new.index_of_key(new_key) else { continue };
             let nit = new.items[nidx];
             let Some(nmeta) = new.item_meta(nidx) else { continue };
-            let body_matches = oit.body_digest != BodyDigest::EMPTY && oit.body_digest == nit.body_digest;
+            let body_matches =
+                oit.body_digest != BodyDigest::EMPTY && oit.body_digest == nit.body_digest;
             if oit.kind == nit.kind
                 && ometa.module_path == nmeta.module_path
                 && ometa.item_name != nmeta.item_name
@@ -1249,57 +1598,54 @@ pub fn semantic_diff<'id, A: Allocator>(
             {
                 matched_removed[ri] = true;
                 matched_added[ai] = true;
-                renamed
-                    .try_push(alloc, RenamedItem { old_key, new_key })
+                relocated
+                    .try_push(alloc, RelocatedItem { old_key, new_key })
                     .map_err(|_| CodeDbError::AllocFailure)?;
                 break;
             }
         }
     }
 
-    let mut remaining_added = LinearGuard::new(
-        UnmanagedVec::new(),
+    // Pack all 5 `ItemKey` buckets into ONE single contiguous allocation!
+    let rem_added_count = matched_added.as_slice().iter().filter(|&&m| !m).count();
+    let rem_removed_count = matched_removed.as_slice().iter().filter(|&&m| !m).count();
+    let total_keys = merkle_diff.body_only_changed.len()
+        + true_surface_changed.len()
+        + rem_added_count
+        + rem_removed_count
+        + inv.invalidated_dependents.len();
+
+    let mut keys = LinearGuard::new(
+        if total_keys == 0 { UnmanagedVec::new() } else { alloc_vec(alloc, total_keys)? },
         move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
     );
+    let mut section_bounds = [0u32; 6];
+
+    keys.try_extend_from_slice(alloc, merkle_diff.body_only_changed.as_slice())
+        .map_err(|_| CodeDbError::AllocFailure)?;
+    section_bounds[1] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+
+    keys.try_extend_from_slice(alloc, true_surface_changed.as_slice())
+        .map_err(|_| CodeDbError::AllocFailure)?;
+    section_bounds[2] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+
     for (ai, &k) in merkle_diff.added.as_slice().iter().enumerate() {
         if !matched_added[ai] {
-            remaining_added.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
+            keys.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
+    section_bounds[3] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
 
-    let mut remaining_removed = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
-    );
     for (ri, &k) in merkle_diff.removed.as_slice().iter().enumerate() {
         if !matched_removed[ri] {
-            remaining_removed.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
+            keys.try_push(alloc, k).map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
+    section_bounds[4] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
 
-    let mut body_only_changed = LinearGuard::new(
-        alloc_vec(alloc, merkle_diff.body_only_changed.len())?,
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
-    );
-    body_only_changed
-        .try_extend_from_slice(alloc, merkle_diff.body_only_changed.as_slice())
+    keys.try_extend_from_slice(alloc, inv.invalidated_dependents.as_slice())
         .map_err(|_| CodeDbError::AllocFailure)?;
-
-    let mut surface_changed = LinearGuard::new(
-        alloc_vec(alloc, true_surface_changed.len())?,
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
-    );
-    surface_changed
-        .try_extend_from_slice(alloc, true_surface_changed.as_slice())
-        .map_err(|_| CodeDbError::AllocFailure)?;
-
-    let mut invalidated_dependents = LinearGuard::new(
-        alloc_vec(alloc, inv.invalidated_dependents.len())?,
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
-    );
-    invalidated_dependents
-        .try_extend_from_slice(alloc, inv.invalidated_dependents.as_slice())
-        .map_err(|_| CodeDbError::AllocFailure)?;
+    section_bounds[5] = u32::try_from(keys.len()).map_err(|_| CodeDbError::LengthOverflow)?;
 
     let attestation_delta = match (old.attestation_digest(), new.attestation_digest()) {
         (None, None) => AttestationDelta::Unchanged(None),
@@ -1311,13 +1657,10 @@ pub fn semantic_diff<'id, A: Allocator>(
 
     Ok(TypedSemanticDiff {
         unchanged: merkle_diff.unchanged + extra_unchanged,
-        moved: LinearGuard::dismiss(moved),
-        renamed: LinearGuard::dismiss(renamed),
-        body_only_changed: LinearGuard::dismiss(body_only_changed),
-        surface_changed: LinearGuard::dismiss(surface_changed),
-        added: LinearGuard::dismiss(remaining_added),
-        removed: LinearGuard::dismiss(remaining_removed),
-        invalidated_dependents: LinearGuard::dismiss(invalidated_dependents),
+        keys: LinearGuard::dismiss(keys),
+        section_bounds,
+        relocated: LinearGuard::dismiss(relocated),
+        moved_end,
         attestation_delta,
     })
 }

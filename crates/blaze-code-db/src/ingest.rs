@@ -858,7 +858,25 @@ fn topological_encode_order<'id, A: Allocator>(
     emitted.try_resize(alloc, item_count, false).map_err(|_| CodeDbError::AllocFailure)?;
 
     let mut head = 0usize;
-    while head < queue.len() {
+    while order.len() < item_count {
+        if head == queue.len() {
+            // Break one mutual-recursion cycle deterministically (lowest remaining in-degree,
+            // preferring later items so callees are emitted before callers!) and resume Kahn.
+            let mut best: Option<(u32, usize)> = None;
+            for idx in (0..item_count).rev() {
+                if !emitted[idx] {
+                    let deg = in_deg[idx];
+                    if best.is_none_or(|(bdeg, _)| deg < bdeg) {
+                        best = Some((deg, idx));
+                    }
+                }
+            }
+            if let Some((_, pick)) = best {
+                queue.try_push(alloc, pick).map_err(|_| CodeDbError::AllocFailure)?;
+            } else {
+                break;
+            }
+        }
         let u = queue[head];
         head += 1;
         if emitted[u] {
@@ -878,13 +896,6 @@ fn topological_encode_order<'id, A: Allocator>(
                     queue.try_push(alloc, reader).map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
-        }
-    }
-
-    // Any remaining nodes belong to mutual-recursion cycles: emit deterministically by index.
-    for (idx, &done) in emitted.as_slice().iter().enumerate() {
-        if !done {
-            order.try_push(alloc, idx).map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 

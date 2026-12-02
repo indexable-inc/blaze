@@ -1,0 +1,26 @@
+[package]
+name = "blaze-project"
+description = "Pure `#![no_std]`, zero-unsafe, sans-IO language-agnostic `Projection` trait, single-arena `ProjectedTree`, `ProjectedFile`, and bidirectional `SourceMap` (`ItemKey <-> byte span`) over `blaze-code-db` with zero stored allocators."
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-code-db.workspace = true
+blaze-id.workspace = true
+blaze-item-merkle.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

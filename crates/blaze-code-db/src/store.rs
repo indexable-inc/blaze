@@ -1016,7 +1016,20 @@ impl<'id, B: BlockIoExt, P: Planted<CodeDbPlant>> CodeDb<'id, B, P> {
         );
         if let Some(bv) = base_view {
             for o in bv.origin_map() {
-                origin_slices.try_push(alloc, o).map_err(|_| CodeDbError::AllocFailure)?;
+                let touched_mod = tx.staged_items.as_slice().iter().any(|op| match op {
+                    StagedItemOp::Put { module_path, .. }
+                    | StagedItemOp::Remove { module_path, .. } => {
+                        module_path.as_str() == o.rel_path
+                    }
+                });
+                let touched_asset = tx
+                    .staged_assets
+                    .as_slice()
+                    .iter()
+                    .any(|a| a.rel_path.as_str() == o.rel_path);
+                if !touched_mod && !touched_asset {
+                    origin_slices.try_push(alloc, o).map_err(|_| CodeDbError::AllocFailure)?;
+                }
             }
         }
 

@@ -469,6 +469,9 @@ blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
 blaze-producers = { path = "crates/blaze-producers" }
+blaze-project = { path = "crates/blaze-project" }
+blaze-project-ruby = { path = "crates/blaze-project-ruby" }
+blaze-project-rust = { path = "crates/blaze-project-rust" }
 blaze-query = { path = "crates/blaze-query" }
 blaze-queue = { path = "crates/blaze-queue" }
 blaze-radix = { path = "crates/blaze-radix" }
