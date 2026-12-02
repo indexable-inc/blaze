@@ -11,7 +11,10 @@
 #![blaze::sans_io]
 
 use blaze_body as bd;
-use blaze_body_drops::{DropWithCallee, DropWithCtxTy, DropWithPlan};
+use blaze_body_drops::{
+    DropWithCallee, DropWithCtxTy, DropWithPlan, StructuralArm, StructuralDropNode,
+    StructuralDropTree, StructuralField, StructuralProj,
+};
 use blaze_flow as fl;
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
@@ -23,8 +26,14 @@ use blaze_typeck::drop_with::{
 /// Maximum number of generic parameters supported on a `DropWith` impl header.
 pub const MAX_IMPL_PARAMS: usize = 16;
 
+/// Maximum number of `where Inner: DropWith<C>` delegate clauses extracted per impl header.
+pub const MAX_DELEGATES: usize = 8;
+
 /// Maximum recursion depth for composite `DropWith` wrappers (`Option<T>`, `Result<T, E>`, `(T, U)`).
 const MAX_DELEGATE_DEPTH: u32 = 8;
+
+/// Maximum recursion depth for structural composite auto-`DropWith` elaboration.
+const MAX_STRUCTURAL_DEPTH: u32 = 16;
 
 /// Maximum recursion depth for structural `PTy` unification / comparison.
 const MAX_TY_DEPTH: u32 = 64;
@@ -50,16 +59,6 @@ impl NeedKind {
             NeedKind::ByValue => ContextNeed::ByValue(ty),
         }
     }
-
-    /// Converts to `blaze_flow_lower::linear::DropWithNeedKind`.
-    #[inline]
-    pub const fn to_linear_kind(self) -> blaze_flow_lower::linear::DropWithNeedKind {
-        match self {
-            NeedKind::Shared => blaze_flow_lower::linear::DropWithNeedKind::Shared,
-            NeedKind::Exclusive => blaze_flow_lower::linear::DropWithNeedKind::Exclusive,
-            NeedKind::ByValue => blaze_flow_lower::linear::DropWithNeedKind::ByValue,
-        }
-    }
 }
 
 /// One `DropWith<C>` impl header extracted from the head store (all `PTy` handles live in
@@ -72,9 +71,9 @@ pub struct ImplPattern {
     /// The impl's `C` argument in `DropWith<C>`, in `store_tys`.
     pub ctx_ty: tc::PTy,
     /// When `ctx_ty` is a bare `PNode::Param(c)` (e.g. `impl<T: DropWith<C>, C> DropWith<C> for
-    /// Option<T>`), up to two inner delegated types (`T`, `U`) from `where Inner: DropWith<C>`
-    /// clauses, in `store_tys`.
-    pub delegates: [Option<tc::PTy>; 2],
+    /// Option<T>`), up to [`MAX_DELEGATES`] inner delegated types (`T`, `U`, ...) from
+    /// `where Inner: DropWith<C>` clauses, in `store_tys`.
+    pub delegates: [Option<tc::PTy>; MAX_DELEGATES],
 }
 
 /// A matched `DropWith<C>` requirement for a concrete or generic body type `self_ty`.
@@ -88,6 +87,74 @@ pub struct MatchedNeed {
     pub subst: [Option<tc::PTy>; MAX_IMPL_PARAMS],
 }
 
+/// One live lexical candidate binding visible at a `DropWith<C>` drop point.
+#[derive(Clone, Copy, Debug)]
+pub struct CandidateBinding {
+    pub local: u32,
+    /// Peeled base type (`X` for `X`, `&X`, `&mut X`) in the caller's `body_tys` table.
+    pub base_ty: tc::PTy,
+    pub form: BindingForm,
+    pub initialized: bool,
+    pub borrow: BorrowState,
+}
+
+/// Result of resolving a type's candidate `DropWith<C>` impls against live lexical bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiResolveOutcome {
+    /// Exactly one `(impl, binding)` pair matched cleanly.
+    Resolved { need_idx: usize, local: u32 },
+    /// No live initialized binding matched any `DropWith<C>` impl.
+    Missing,
+    /// Two or more live bindings (or distinct impls) matched without disambiguation.
+    Ambiguous { first: u32, second: u32 },
+    /// A matching binding is currently blocked by an active conflicting borrow.
+    BlockedByBorrow { local: u32 },
+    /// A matching binding is uninitialized or moved out at the drop point.
+    Uninitialized { local: u32 },
+}
+
+/// Per-statement `DropWith<C>` elaboration plans plus the flat structural teardown arena
+/// (for compiler-synthesized composite struct/enum/tuple/array teardown).
+pub struct BodyDropWithPlans<'a> {
+    pub plans: AVec<'a, (bd::Stmt, DropWithPlan)>,
+    pub nodes: AVec<'a, StructuralDropNode>,
+    pub fields: AVec<'a, StructuralField>,
+    pub arms: AVec<'a, StructuralArm>,
+    pub tys: tc::PortableTys<'a>,
+}
+
+impl<'a> BodyDropWithPlans<'a> {
+    pub fn empty_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            plans: AVec::new_in(alloc),
+            nodes: AVec::new_in(alloc),
+            fields: AVec::new_in(alloc),
+            arms: AVec::new_in(alloc),
+            tys: tc::PortableTys::new_in(alloc),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plans.is_empty()
+    }
+
+    pub fn plan_for(&self, stmt: bd::Stmt) -> DropWithPlan {
+        match self.plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0) {
+            Ok(idx) => self.plans[idx].1,
+            Err(_) => DropWithPlan::Normal,
+        }
+    }
+
+    pub fn tree(&self) -> StructuralDropTree<'_> {
+        StructuralDropTree {
+            nodes: self.nodes.as_slice(),
+            fields: self.fields.as_slice(),
+            arms: self.arms.as_slice(),
+            types: if self.nodes.is_empty() { None } else { Some(self.tys.view()) },
+        }
+    }
+}
+
 /// Extracts an [`ImplPattern`] from an impl's header and where-clauses.
 pub fn extract_pattern(
     drop_with_tr: tc::ItemKey,
@@ -99,7 +166,7 @@ pub fn extract_pattern(
 ) -> Option<ImplPattern> {
     let args = store_tys.list(trait_args.list()).ok()?;
     let &ctx_ty = args.first()?;
-    let mut delegates = [None; 2];
+    let mut delegates = [None; MAX_DELEGATES];
     if let Ok(tc::PNode::Param(c_idx)) = store_tys.node(ctx_ty) {
         let mut count = 0usize;
         for clause in clauses {
@@ -331,46 +398,67 @@ pub fn unify_pattern(
     }
 }
 
-/// Resolves the [`MatchedNeed`] for `self_ty` (in `body_tys`) using `lookup_impls(shape)` which
-/// yields all `DropWith` [`ImplPattern`]s for `shape` (all pattern `PTy` handles in `store_tys`).
-pub fn resolve_need<'p, F>(
+/// Collects ALL matching [`MatchedNeed`]s for `self_ty` (in `body_tys`) across all `DropWith<C>`
+/// impls returned by `lookup_impls(shape)` (pattern `PTy` handles in `store_tys`).
+///
+/// Unlike single-match lookup, this tests every impl header whose `Self` pattern unifies with
+/// `self_ty`, enabling a type like `Vec<T>` to implement both `DropWith<&BumpArena>` and
+/// `DropWith<Alloc<'_>>` and disambiguate against the live context or pinned region.
+pub fn resolve_all_needs<'a, 'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
     body_tys: tc::PTys<'_>,
     self_ty: tc::PTy,
-) -> Option<MatchedNeed>
-where
+    out: &mut AVec<'a, MatchedNeed>,
+    alloc: Alloc<'a>,
+) where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
-    resolve_need_depth(lookup_impls, store_tys, body_tys, self_ty, 0)
+    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, out, alloc, 0);
 }
 
-fn resolve_need_depth<'p, F>(
+fn push_unique_need(out: &mut AVec<'_, MatchedNeed>, store_tys: tc::PTys<'_>, need: MatchedNeed) {
+    let dup = out.iter().any(|prev| {
+        prev.kind == need.kind
+            && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
+            && prev.subst == need.subst
+    });
+    if !dup {
+        out.push(need);
+    }
+}
+
+fn resolve_all_needs_depth<'a, 'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
     body_tys: tc::PTys<'_>,
     self_ty: tc::PTy,
+    out: &mut AVec<'a, MatchedNeed>,
+    alloc: Alloc<'a>,
     depth: u32,
-) -> Option<MatchedNeed>
-where
+) where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
     if depth > MAX_DELEGATE_DEPTH {
-        return None;
+        return;
     }
-    let shape = shape_of(body_tys, self_ty)?;
+    let Some(shape) = shape_of(body_tys, self_ty) else {
+        return;
+    };
     for pat in lookup_impls(shape) {
         let mut subst = [None; MAX_IMPL_PARAMS];
         if !unify_pattern(store_tys, pat.self_ty, body_tys, self_ty, &mut subst, 0) {
             continue;
         }
         // If `ctx_ty` is a bare `Param(c)` delegated via `where Inner: DropWith<C>` (e.g.
-        // `Option<T>`, `Result<T, E>`, `(T, U)`), resolve through the delegated inner type(s).
+        // `Option<T>`, `Result<T, E>`, `(T, U)`), resolve through all delegated inner types and
+        // intersect their candidate needs.
         if matches!(store_tys.node(pat.ctx_ty), Ok(tc::PNode::Param(_))) {
-            let mut delegated: Option<MatchedNeed> = None;
+            let mut acc: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+            let mut first = true;
             let mut ok = false;
             for del_pat in pat.delegates.into_iter().flatten() {
-                let tc::PNode::Param(p_idx) = store_tys.node(del_pat).ok()? else {
+                let Ok(tc::PNode::Param(p_idx)) = store_tys.node(del_pat) else {
                     ok = false;
                     break;
                 };
@@ -378,35 +466,134 @@ where
                     ok = false;
                     break;
                 };
-                let Some(inner_need) =
-                    resolve_need_depth(lookup_impls, store_tys, body_tys, inner_ty, depth + 1)
-                else {
+                let mut inner_needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+                resolve_all_needs_depth(
+                    lookup_impls,
+                    store_tys,
+                    body_tys,
+                    inner_ty,
+                    &mut inner_needs,
+                    alloc,
+                    depth + 1,
+                );
+                if inner_needs.is_empty() {
                     ok = false;
                     break;
-                };
-                if let Some(prev) = delegated {
-                    if prev.kind != inner_need.kind {
+                }
+                if first {
+                    acc = inner_needs;
+                    first = false;
+                    ok = true;
+                } else {
+                    let mut kept: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+                    for a in acc.iter().copied() {
+                        if inner_needs.iter().any(|b| {
+                            a.kind == b.kind
+                                && ptys_equal(store_tys, a.base_pat, store_tys, b.base_pat, 0)
+                        }) {
+                            kept.push(a);
+                        }
+                    }
+                    acc = kept;
+                    if acc.is_empty() {
                         ok = false;
                         break;
                     }
-                } else {
-                    delegated = Some(inner_need);
-                    ok = true;
                 }
             }
             if ok {
-                return delegated;
+                for n in acc.iter().copied() {
+                    push_unique_need(out, store_tys, n);
+                }
             }
             continue;
         }
-        let (kind, base_pat) = match store_tys.node(pat.ctx_ty).ok()? {
+        let Ok(ctx_node) = store_tys.node(pat.ctx_ty) else {
+            continue;
+        };
+        let (kind, base_pat) = match ctx_node {
             tc::PNode::Ref(tc::Mutbl::Not, inner) => (NeedKind::Shared, inner),
             tc::PNode::Ref(tc::Mutbl::Mut, inner) => (NeedKind::Exclusive, inner),
             _ => (NeedKind::ByValue, pat.ctx_ty),
         };
-        return Some(MatchedNeed { kind, base_pat, subst });
+        push_unique_need(out, store_tys, MatchedNeed { kind, base_pat, subst });
     }
-    None
+}
+
+/// Selects the unique `(need_idx, local)` pair across all `needs` matching `self_ty` against live
+/// lexical `candidates` in scope (shared by both linearity checking and drop elaboration).
+pub fn select_need_for_candidates(
+    needs: &[MatchedNeed],
+    candidates: &[CandidateBinding],
+    store_tys: tc::PTys<'_>,
+    body_tys: tc::PTys<'_>,
+    scratch_bindings: &mut AVec<'_, ScopeBinding>,
+) -> MultiResolveOutcome {
+    const MATCH_TY: TyId = TyId(1);
+    const OTHER_TY: TyId = TyId(0);
+
+    let mut ok_match: Option<(usize, u32)> = None;
+    let mut ambig: Option<(u32, u32)> = None;
+    let mut blocked: Option<u32> = None;
+    let mut uninit: Option<u32> = None;
+
+    for (idx, need) in needs.iter().enumerate() {
+        scratch_bindings.clear();
+        for c in candidates {
+            let matches_ty = binding_matches(need, store_tys, body_tys, c.base_ty);
+            scratch_bindings.push(ScopeBinding {
+                local: c.local,
+                ty: if matches_ty { MATCH_TY } else { OTHER_TY },
+                form: c.form,
+                initialized: c.initialized,
+                borrow: c.borrow,
+                depth: 0,
+            });
+        }
+        match resolve_drop_with_context(scratch_bindings.as_slice(), need.kind.to_context_need(MATCH_TY)) {
+            Ok(res) => {
+                if let Some((_, prev_local)) = ok_match {
+                    return MultiResolveOutcome::Ambiguous { first: prev_local, second: res.local };
+                }
+                ok_match = Some((idx, res.local));
+            }
+            Err(DropWithResolveError::Ambiguous { first, second, .. }) => {
+                if ambig.is_none() {
+                    ambig = Some((first, second));
+                }
+            }
+            Err(DropWithResolveError::BlockedByBorrow { local, .. }) => {
+                if blocked.is_none() {
+                    blocked = Some(local);
+                }
+            }
+            Err(DropWithResolveError::Uninitialized { local, .. }) => {
+                if uninit.is_none() {
+                    uninit = Some(local);
+                }
+            }
+            Err(DropWithResolveError::Missing { .. }) => {}
+        }
+    }
+
+    if let Some((first, second)) = ambig {
+        return MultiResolveOutcome::Ambiguous { first, second };
+    }
+    if let Some((need_idx, local)) = ok_match {
+        if let Some(b_loc) = blocked
+            && b_loc != local
+        {
+            return MultiResolveOutcome::Ambiguous { first: local, second: b_loc };
+        }
+        return MultiResolveOutcome::Resolved { need_idx, local };
+    }
+    if let Some(local) = blocked {
+        return MultiResolveOutcome::BlockedByBorrow { local };
+    }
+    if let Some(local) = uninit {
+        return MultiResolveOutcome::Uninitialized { local };
+    }
+    MultiResolveOutcome::Missing
 }
 
 /// Returns `true` iff a lexical binding whose peeled base type is `binding_base_ty` (in `body_tys`)
@@ -421,8 +608,90 @@ pub fn binding_matches(
     unify_pattern(store_tys, need.base_pat, body_tys, binding_base_ty, &mut subst, 0)
 }
 
+/// Whether ADT `adt` is `#[blaze::linear]` itself or holds a `#[blaze::linear]` ADT inside any
+/// owned field (transitively through structs, enums, tuples, arrays, and records).
+pub fn adt_holds_linear<P: crate::seam::FrontEnd>(
+    program: &P,
+    adt: tc::ItemKey,
+    depth: u32,
+) -> bool {
+    if depth > MAX_STRUCTURAL_DEPTH {
+        return false;
+    }
+    if program.adt_is_linear(adt) {
+        return true;
+    }
+    if program.lang_item(tc::LangItem::ManuallyDrop).ok().flatten() == Some(adt)
+        || program.lang_item(tc::LangItem::PhantomData).ok().flatten() == Some(adt)
+    {
+        return false;
+    }
+    let Some(info) = program.adt(adt) else {
+        return false;
+    };
+    if matches!(info.kind, tc::AdtKind::Union) {
+        return false;
+    }
+    for f in info.fields {
+        if ptys_holds_linear(program, info.types, f.ty, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `ty` in a plain `PTys` table is or transitively contains a `#[blaze::linear]` ADT in an
+/// owned position.
+pub fn ptys_holds_linear<P: crate::seam::FrontEnd>(
+    program: &P,
+    tys: tc::PTys<'_>,
+    ty: tc::PTy,
+    depth: u32,
+) -> bool {
+    if depth > MAX_STRUCTURAL_DEPTH {
+        return false;
+    }
+    let Ok(node) = tys.node(ty) else {
+        return false;
+    };
+    match node {
+        tc::PNode::Adt(k, args) => {
+            if program.adt_is_linear(k) {
+                return true;
+            }
+            if program.lang_item(tc::LangItem::ManuallyDrop).ok().flatten() == Some(k)
+                || program.lang_item(tc::LangItem::PhantomData).ok().flatten() == Some(k)
+            {
+                return false;
+            }
+            if let Ok(list) = tys.list(args) {
+                for &a in list {
+                    if ptys_holds_linear(program, tys, a, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            adt_holds_linear(program, k, depth + 1)
+        }
+        tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
+            if let Ok(list) = tys.list(l) {
+                for &a in list {
+                    if ptys_holds_linear(program, tys, a, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _) => {
+            ptys_holds_linear(program, tys, e, depth + 1)
+        }
+        _ => false,
+    }
+}
+
 /// O(N_types) fast check: `true` iff `program` declares `#[blaze::drop_with]` and `done.types`
-/// mentions at least one `#[blaze::linear]` ADT.
+/// mentions at least one `#[blaze::linear]` ADT (directly or inside a composite struct/enum).
 pub fn body_may_use_drop_with<P: crate::seam::FrontEnd>(
     program: &P,
     done: &tc::Checked<'_>,
@@ -433,7 +702,7 @@ pub fn body_may_use_drop_with<P: crate::seam::FrontEnd>(
     let tys = done.types.view();
     for node in tys.nodes() {
         if let tc::PNode::Adt(k, _) = *node
-            && program.adt_is_linear(k)
+            && adt_holds_linear(program, k, 0)
         {
             return true;
         }
@@ -441,7 +710,8 @@ pub fn body_may_use_drop_with<P: crate::seam::FrontEnd>(
     false
 }
 
-/// Whether `ty` (in `body` / `tys`) is or contains a `#[blaze::linear]` ADT.
+/// Whether `ty` (in `body` / `tys`) is or transitively contains a `#[blaze::linear]` ADT (through
+/// type arguments OR owned ADT fields).
 fn ty_mentions_linear<P: crate::seam::FrontEnd>(
     program: &P,
     body: bd::Verified<'_>,
@@ -449,7 +719,7 @@ fn ty_mentions_linear<P: crate::seam::FrontEnd>(
     ty: tc::PTy,
     depth: u32,
 ) -> bool {
-    if depth > 16 {
+    if depth > MAX_STRUCTURAL_DEPTH {
         return false;
     }
     let Ok(node) = body.body().ty(&tys, ty) else {
@@ -460,6 +730,11 @@ fn ty_mentions_linear<P: crate::seam::FrontEnd>(
             if program.adt_is_linear(k) {
                 return true;
             }
+            if program.lang_item(tc::LangItem::ManuallyDrop).ok().flatten() == Some(k)
+                || program.lang_item(tc::LangItem::PhantomData).ok().flatten() == Some(k)
+            {
+                return false;
+            }
             if let Ok(list) = body.body().ty_list(&tys, args) {
                 for a in list.iter() {
                     if ty_mentions_linear(program, body, tys, a, depth + 1) {
@@ -467,7 +742,7 @@ fn ty_mentions_linear<P: crate::seam::FrontEnd>(
                     }
                 }
             }
-            false
+            adt_holds_linear(program, k, depth + 1)
         }
         tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
             if let Ok(list) = body.body().ty_list(&tys, l) {
@@ -483,6 +758,332 @@ fn ty_mentions_linear<P: crate::seam::FrontEnd>(
             ty_mentions_linear(program, body, tys, e, depth + 1)
         }
         _ => false,
+    }
+}
+
+/// Copies a `PTy` from `(src_body, src_tys)` (or plain `src_tys` when `src_body` is `None`) into
+/// `dst`, substituting `PNode::Param(i)` / `PNode::ConstParam(i)` from `subst_args` (whose handles
+/// already live in `dst`).
+pub(crate) fn copy_ty_into_portable<'a>(
+    src_body: Option<bd::Verified<'_>>,
+    src_tys: tc::PTys<'_>,
+    ty: tc::PTy,
+    subst_args: &[tc::PTy],
+    dst: &mut tc::PortableTys<'a>,
+    alloc: Alloc<'a>,
+    depth: u32,
+) -> Option<tc::PTy> {
+    if depth > MAX_TY_DEPTH {
+        return None;
+    }
+    let node = match src_body {
+        Some(b) => b.body().ty(&src_tys, ty).ok()?,
+        None => src_tys.node(ty).ok()?,
+    };
+    let copy_list = |list: tc::List, dst: &mut tc::PortableTys<'a>| -> Option<tc::List> {
+        let mut items: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+        match src_body {
+            Some(b) => {
+                let it = b.body().ty_list(&src_tys, list).ok()?;
+                for t in it.iter() {
+                    items.push(copy_ty_into_portable(src_body, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                }
+            }
+            None => {
+                let sl = src_tys.list(list).ok()?;
+                for &t in sl {
+                    items.push(copy_ty_into_portable(None, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                }
+            }
+        }
+        dst.intern_list(items.as_slice()).ok()
+    };
+    let mapped = match node {
+        tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
+            if let Some(&rep) = subst_args.get(i as usize) {
+                return Some(rep);
+            }
+            node
+        }
+        tc::PNode::Bool
+        | tc::PNode::Char
+        | tc::PNode::Int(_)
+        | tc::PNode::Uint(_)
+        | tc::PNode::Float(_)
+        | tc::PNode::Str
+        | tc::PNode::Never
+        | tc::PNode::Infer
+        | tc::PNode::Error
+        | tc::PNode::ExAuto(_)
+        | tc::PNode::Foreign(_) => node,
+        tc::PNode::Ref(m, inner) => {
+            tc::PNode::Ref(m, copy_ty_into_portable(src_body, src_tys, inner, subst_args, dst, alloc, depth + 1)?)
+        }
+        tc::PNode::OutRef(inner) => {
+            tc::PNode::OutRef(copy_ty_into_portable(src_body, src_tys, inner, subst_args, dst, alloc, depth + 1)?)
+        }
+        tc::PNode::Ptr(m, inner) => {
+            tc::PNode::Ptr(m, copy_ty_into_portable(src_body, src_tys, inner, subst_args, dst, alloc, depth + 1)?)
+        }
+        tc::PNode::Slice(inner) => {
+            tc::PNode::Slice(copy_ty_into_portable(src_body, src_tys, inner, subst_args, dst, alloc, depth + 1)?)
+        }
+        tc::PNode::Array(elem, len) => {
+            let elem = copy_ty_into_portable(src_body, src_tys, elem, subst_args, dst, alloc, depth + 1)?;
+            let len = copy_ty_into_portable(src_body, src_tys, len, subst_args, dst, alloc, depth + 1)?;
+            tc::PNode::Array(elem, len)
+        }
+        tc::PNode::ConstValue { ty: ct, bits } => {
+            let ct = copy_ty_into_portable(src_body, src_tys, ct, subst_args, dst, alloc, depth + 1)?;
+            tc::PNode::ConstValue { ty: ct, bits }
+        }
+        tc::PNode::Future(e, a, b) => {
+            let a = copy_ty_into_portable(src_body, src_tys, a, subst_args, dst, alloc, depth + 1)?;
+            let b = copy_ty_into_portable(src_body, src_tys, b, subst_args, dst, alloc, depth + 1)?;
+            tc::PNode::Future(e, a, b)
+        }
+        tc::PNode::Pat(base, list) => {
+            let base = copy_ty_into_portable(src_body, src_tys, base, subst_args, dst, alloc, depth + 1)?;
+            let list = copy_list(list, dst)?;
+            tc::PNode::Pat(base, list)
+        }
+        tc::PNode::Tuple(list) => tc::PNode::Tuple(copy_list(list, dst)?),
+        tc::PNode::Record(s, list) => tc::PNode::Record(s, copy_list(list, dst)?),
+        tc::PNode::Union(list) => tc::PNode::Union(copy_list(list, dst)?),
+        tc::PNode::Adt(k, list) => tc::PNode::Adt(k, copy_list(list, dst)?),
+        tc::PNode::FnDef(k, list) => tc::PNode::FnDef(k, copy_list(list, dst)?),
+        tc::PNode::FnPtr(list, hdr) => tc::PNode::FnPtr(copy_list(list, dst)?, hdr),
+        tc::PNode::Closure { owner, ordinal, args } => tc::PNode::Closure {
+            owner,
+            ordinal,
+            args: copy_list(args, dst)?,
+        },
+        tc::PNode::Coroutine { owner, ordinal, args } => tc::PNode::Coroutine {
+            owner,
+            ordinal,
+            args: copy_list(args, dst)?,
+        },
+        tc::PNode::Alias { trait_, name, args } => tc::PNode::Alias {
+            trait_,
+            name,
+            args: copy_list(args, dst)?,
+        },
+        tc::PNode::Opaque(k, list) => tc::PNode::Opaque(k, copy_list(list, dst)?),
+        tc::PNode::Dynamic(list) => tc::PNode::Dynamic(copy_list(list, dst)?),
+        tc::PNode::ExTrait(k, list) => tc::PNode::ExTrait(k, copy_list(list, dst)?),
+        tc::PNode::ExProj { trait_, name, args, term } => {
+            let args = copy_list(args, dst)?;
+            let term = copy_ty_into_portable(src_body, src_tys, term, subst_args, dst, alloc, depth + 1)?;
+            tc::PNode::ExProj { trait_, name, args, term }
+        }
+    };
+    dst.intern(mapped).ok()
+}
+
+/// Checks whether a `DropWith`-droppable type `ty` (in `tys`) has any element/payload that needs
+/// drop (`Drop` impl, `OwnedBox`, or nested linear payload) — used by the 0-instruction
+/// `#[blaze::bump_alloc]` elision fast path.
+///
+/// - For `Vec<u32>` (`fields: ptr: *mut u32, len: usize`, arg `u32`): returns `NeedsDrop::No`
+///   -> safe to elide `DropWith` on a `#[blaze::bump_alloc]` region!
+/// - For `Vec<HasDrop>` (arg `HasDrop: Drop`): returns `NeedsDrop::Yes` -> MUST run `DropWith`!
+/// - For `Vec<T>` (generic param `T`): returns `NeedsDrop::Generic` -> MUST NOT elide!
+fn payload_needs_drop<P: crate::seam::FrontEnd>(
+    program: &P,
+    fn_index: usize,
+    tys: tc::PTys<'_>,
+    ty: tc::PTy,
+    alloc: Alloc<'_>,
+    depth: u32,
+) -> blaze_body_drops::NeedsDrop {
+    use blaze_body_drops::NeedsDrop;
+    if depth > 32 {
+        return NeedsDrop::Yes;
+    }
+    let Ok(node) = tys.node(ty) else {
+        return NeedsDrop::Yes;
+    };
+    match node {
+        tc::PNode::Bool
+        | tc::PNode::Char
+        | tc::PNode::Int(_)
+        | tc::PNode::Uint(_)
+        | tc::PNode::Float(_)
+        | tc::PNode::Never
+        | tc::PNode::Ref(..)
+        | tc::PNode::Ptr(..)
+        | tc::PNode::FnDef(..)
+        | tc::PNode::FnPtr(..)
+        | tc::PNode::Str
+        | tc::PNode::ConstValue { .. } => NeedsDrop::No,
+        tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::ConstParam(_) => {
+            NeedsDrop::Generic
+        }
+        tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
+            let Ok(entries) = tys.list(l) else {
+                return NeedsDrop::Yes;
+            };
+            let mut generic = false;
+            for &sub in entries {
+                match payload_needs_drop(program, fn_index, tys, sub, alloc, depth + 1) {
+                    NeedsDrop::Yes => return NeedsDrop::Yes,
+                    NeedsDrop::Generic => generic = true,
+                    NeedsDrop::No => {}
+                }
+            }
+            if generic { NeedsDrop::Generic } else { NeedsDrop::No }
+        }
+        tc::PNode::Array(elem, _) | tc::PNode::Slice(elem) | tc::PNode::Pat(elem, _) => {
+            payload_needs_drop(program, fn_index, tys, elem, alloc, depth + 1)
+        }
+        tc::PNode::Adt(k, args) => {
+            if program.lang_item(tc::LangItem::ManuallyDrop).ok().flatten() == Some(k)
+                || program.lang_item(tc::LangItem::PhantomData).ok().flatten() == Some(k)
+            {
+                return NeedsDrop::No;
+            }
+            if program.lang_item(tc::LangItem::OwnedBox).ok().flatten() == Some(k) {
+                return NeedsDrop::Yes;
+            }
+            // A nested linear type inside a container's element/field conservatively needs drop
+            // unless it is the top-level `DropWith` container (`depth == 0`) itself.
+            if depth > 0 && program.adt_is_linear(k) {
+                return NeedsDrop::Yes;
+            }
+            if let Some((drop_trait, _)) = program.drop_trait()
+                && program.adt_drop_impl(fn_index, drop_trait, k, alloc).ok().flatten().is_some()
+            {
+                return NeedsDrop::Yes;
+            }
+            let Some(info) = program.adt(k) else {
+                return NeedsDrop::Yes;
+            };
+            if matches!(info.kind, tc::AdtKind::Union) {
+                return NeedsDrop::No;
+            }
+            let mut generic = false;
+            let arg_slice = tys.list(args).unwrap_or(&[]);
+            for &a in arg_slice {
+                if matches!(tys.node(a), Ok(tc::PNode::ConstValue { .. } | tc::PNode::ConstParam(_))) {
+                    continue;
+                }
+                match payload_needs_drop(program, fn_index, tys, a, alloc, depth + 1) {
+                    NeedsDrop::Yes => return NeedsDrop::Yes,
+                    NeedsDrop::Generic => generic = true,
+                    NeedsDrop::No => {}
+                }
+            }
+            for f in info.fields {
+                if let Ok(tc::PNode::Param(_)) = info.types.node(f.ty) {
+                    // Already checked via `arg_slice` above.
+                    continue;
+                }
+                match payload_needs_drop(program, fn_index, info.types, f.ty, alloc, depth + 1) {
+                    NeedsDrop::Yes => return NeedsDrop::Yes,
+                    NeedsDrop::Generic => generic = true,
+                    NeedsDrop::No => {}
+                }
+            }
+            if generic { NeedsDrop::Generic } else { NeedsDrop::No }
+        }
+        _ => NeedsDrop::Yes,
+    }
+}
+
+/// Checks whether a plain `PTys` type `ty` needs standard `Drop` (for non-linear sibling fields
+/// inside a structurally elaborated composite).
+fn classify_needs_drop_portable<P: crate::seam::FrontEnd>(
+    program: &P,
+    fn_index: usize,
+    tys: tc::PTys<'_>,
+    ty: tc::PTy,
+    alloc: Alloc<'_>,
+    depth: u32,
+) -> blaze_body_drops::NeedsDrop {
+    use blaze_body_drops::NeedsDrop;
+    if depth > 32 {
+        return NeedsDrop::Yes;
+    }
+    let Ok(node) = tys.node(ty) else {
+        return NeedsDrop::Yes;
+    };
+    match node {
+        tc::PNode::Bool
+        | tc::PNode::Char
+        | tc::PNode::Int(_)
+        | tc::PNode::Uint(_)
+        | tc::PNode::Float(_)
+        | tc::PNode::Never
+        | tc::PNode::Ref(..)
+        | tc::PNode::Ptr(..)
+        | tc::PNode::FnDef(..)
+        | tc::PNode::FnPtr(..)
+        | tc::PNode::Str => NeedsDrop::No,
+        tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::ConstParam(_) => {
+            NeedsDrop::Generic
+        }
+        tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
+            let Ok(entries) = tys.list(l) else {
+                return NeedsDrop::Yes;
+            };
+            let mut generic = false;
+            for &sub in entries {
+                match classify_needs_drop_portable(program, fn_index, tys, sub, alloc, depth + 1) {
+                    NeedsDrop::Yes => return NeedsDrop::Yes,
+                    NeedsDrop::Generic => generic = true,
+                    NeedsDrop::No => {}
+                }
+            }
+            if generic { NeedsDrop::Generic } else { NeedsDrop::No }
+        }
+        tc::PNode::Array(elem, _) | tc::PNode::Slice(elem) | tc::PNode::Pat(elem, _) => {
+            classify_needs_drop_portable(program, fn_index, tys, elem, alloc, depth + 1)
+        }
+        tc::PNode::Adt(k, args) => {
+            if program.lang_item(tc::LangItem::ManuallyDrop).ok().flatten() == Some(k)
+                || program.lang_item(tc::LangItem::PhantomData).ok().flatten() == Some(k)
+            {
+                return NeedsDrop::No;
+            }
+            if program.lang_item(tc::LangItem::OwnedBox).ok().flatten() == Some(k) {
+                return NeedsDrop::Yes;
+            }
+            if let Some((drop_trait, _)) = program.drop_trait()
+                && program.adt_drop_impl(fn_index, drop_trait, k, alloc).ok().flatten().is_some()
+            {
+                return NeedsDrop::Yes;
+            }
+            let Some(info) = program.adt(k) else {
+                return NeedsDrop::Yes;
+            };
+            if matches!(info.kind, tc::AdtKind::Union) {
+                return NeedsDrop::No;
+            }
+            let mut generic = false;
+            let arg_slice = tys.list(args).unwrap_or(&[]);
+            for &a in arg_slice {
+                if matches!(tys.node(a), Ok(tc::PNode::ConstValue { .. } | tc::PNode::ConstParam(_))) {
+                    continue;
+                }
+                match classify_needs_drop_portable(program, fn_index, tys, a, alloc, depth + 1) {
+                    NeedsDrop::Yes => return NeedsDrop::Yes,
+                    NeedsDrop::Generic => generic = true,
+                    NeedsDrop::No => {}
+                }
+            }
+            for f in info.fields {
+                if let Ok(tc::PNode::Param(_)) = info.types.node(f.ty) {
+                    continue;
+                }
+                match classify_needs_drop_portable(program, fn_index, info.types, f.ty, alloc, depth + 1) {
+                    NeedsDrop::Yes => return NeedsDrop::Yes,
+                    NeedsDrop::Generic => generic = true,
+                    NeedsDrop::No => {}
+                }
+            }
+            if generic { NeedsDrop::Generic } else { NeedsDrop::No }
+        }
+        _ => NeedsDrop::Yes,
     }
 }
 
@@ -563,9 +1164,15 @@ fn brand_compatible_in_flow<A: core::alloc::Allocator + Copy>(
     dp.iter().any(|o| cp.contains(o))
 }
 
-/// Computes per-`StmtKind::Drop` [`DropWithPlan`]s for a verified `blaze-body` body (including
-/// normal exits, `?`, early returns, overwrites, and panic `BlockKind::Cleanup` blocks) using
-/// [`resolve_drop_with_context`].
+/// Computes per-`StmtKind::Drop` [`DropWithPlan`]s and the flat structural teardown arena for a
+/// verified `blaze-body` body (including normal exits, `?`, early returns, overwrites, and panic
+/// `BlockKind::Cleanup` blocks) using [`resolve_drop_with_context`].
+///
+/// Supports:
+/// - G3: Multi-impl `DropWith<C>` disambiguation across all matching impl headers + 0-instruction
+///   elision for `!needs_drop` payloads on `#[blaze::bump_alloc]` / `BumpAlloc` regions.
+/// - G4: Compiler-synthesized structural field-by-field teardown in reverse declaration order for
+///   arbitrary structs, enums, tuples, and fixed-size arrays (nested arbitrarily deep).
 ///
 /// Returns `Ok(plans)` sorted by `Stmt` (empty when the body has no `DropWith` drops), or
 /// `Err(ResolveError::Missing(q))` when a `DropWith` impl bucket has not yet been loaded (so
@@ -580,8 +1187,8 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     body_params: &[tc::PatId],
     local_region_owners: &[(tc::PatId, tc::PatId)],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, (bd::Stmt, DropWithPlan)>, tc::ResolveError> {
-    let mut out: AVec<'a, (bd::Stmt, DropWithPlan)> = AVec::new_in(alloc);
+) -> Result<BodyDropWithPlans<'a>, tc::ResolveError> {
+    let mut out = BodyDropWithPlans::empty_in(alloc);
     let Some((dw_tr, Some(dw_fn))) = program.drop_with_trait() else {
         return Ok(out);
     };
@@ -845,7 +1452,6 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                 bd::StmtKind::Drop { place, target, unwind } => {
                     if let bd::Unwind::Cleanup(cb) = unwind {
                         let dropped_l = body.place(place).local.index();
-                        // After `place` finishes (or unwinds), `place` itself is no longer live/init in `cb`.
                         let prev_live = cur_live[dropped_l / 64];
                         cur_live[dropped_l / 64] &= !(1u64 << (dropped_l % 64));
                         propagate_live(cb.index(), &cur_live, &mut reached, &mut live_in, &mut work);
@@ -918,35 +1524,78 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     let mut cached_shapes: AVec<'a, (tc::Shape, u32, u32)> = AVec::new_in(alloc);
     let mut cached_pats: AVec<'a, ImplPattern> = AVec::new_in(alloc);
 
-    // Pre-fetch shapes reachable from dropped linear places (and any delegated inner types).
+    // Pre-fetch shapes reachable from dropped linear places — walking BOTH generic type arguments
+    // AND owned ADT fields (so composite structs/enums load their field ADTs' `DropWith` impls).
     let mut shapes_to_load: AVec<'a, tc::Shape> = AVec::new_in(alloc);
+    let mut seen_adts: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
     let mut ty_queue: AVec<'a, tc::PTy> = AVec::new_in(alloc);
     for s_idx in 0..body.stmts() {
         if let bd::StmtKind::Drop { place, .. } = body.stmt(bd::Stmt(s_idx)).kind
             && let Some(pty) = owned_place_ty(body, place)
             && ty_mentions_linear(program, body, tys, pty, 0)
+            && let Some(copied) = copy_ty_into_portable(Some(body), tys, pty, &[], &mut out.tys, alloc, 0)
         {
-            ty_queue.push(pty);
+            ty_queue.push(copied);
         }
     }
     let mut qi = 0usize;
-    while qi < ty_queue.len() && qi < 256 {
+    while qi < ty_queue.len() && qi < 512 {
         let cur_ty = ty_queue[qi];
         qi += 1;
-        if let Some(sh) = shape_of(tys, cur_ty)
+        let tv = out.tys.view();
+        if let Some(sh) = shape_of(tv, cur_ty)
             && !shapes_to_load.contains(&sh)
         {
             shapes_to_load.push(sh);
         }
-        if let Ok(node) = body.body().ty(&tys, cur_ty) {
+        if let Ok(node) = tv.node(cur_ty) {
             match node {
-                tc::PNode::Adt(_, args) | tc::PNode::Tuple(args) => {
-                    if let Ok(list) = body.body().ty_list(&tys, args) {
-                        for a in list.iter() {
-                            if ty_mentions_linear(program, body, tys, a, 0) {
-                                ty_queue.push(a);
+                tc::PNode::Adt(adt_k, args) => {
+                    let mut arg_vec: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+                    if let Ok(list) = tv.list(args) {
+                        arg_vec.extend_from_slice(list);
+                    }
+                    for &a in arg_vec.iter() {
+                        if ptys_holds_linear(program, out.tys.view(), a, 0) {
+                            ty_queue.push(a);
+                        }
+                    }
+                    if !seen_adts.contains(&adt_k) {
+                        seen_adts.push(adt_k);
+                        if let Some(info) = program.adt(adt_k)
+                            && !matches!(info.kind, tc::AdtKind::Union)
+                        {
+                            for f in info.fields {
+                                if let Some(fty) = copy_ty_into_portable(
+                                    None,
+                                    info.types,
+                                    f.ty,
+                                    arg_vec.as_slice(),
+                                    &mut out.tys,
+                                    alloc,
+                                    0,
+                                ) && ptys_holds_linear(program, out.tys.view(), fty, 0)
+                                {
+                                    ty_queue.push(fty);
+                                }
                             }
                         }
+                    }
+                }
+                tc::PNode::Tuple(args) | tc::PNode::Record(_, args) => {
+                    let mut arg_vec: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+                    if let Ok(list) = tv.list(args) {
+                        arg_vec.extend_from_slice(list);
+                    }
+                    for &a in arg_vec.iter() {
+                        if ptys_holds_linear(program, out.tys.view(), a, 0) {
+                            ty_queue.push(a);
+                        }
+                    }
+                }
+                tc::PNode::Array(elem, _) | tc::PNode::Slice(elem) | tc::PNode::Pat(elem, _) => {
+                    if ptys_holds_linear(program, out.tys.view(), elem, 0) {
+                        ty_queue.push(elem);
                     }
                 }
                 _ => {}
@@ -971,6 +1620,22 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
             Err(_) => &[],
         }
     };
+
+    // Copy every local's type & peeled base type into `out.tys` once so all pattern matching,
+    // substitution, and structural teardown nodes live in one consistent `PTys` table.
+    let mut local_tree_ty: AVec<'a, Option<(tc::PTy, tc::PTy, BindingForm)>> =
+        AVec::with_capacity_in(n_locals, alloc);
+    local_tree_ty.resize(n_locals, None);
+    for l_idx in 1..n_locals {
+        let l = bd::Local(l_idx as u32);
+        if matches!(body.local(l).kind, bd::LocalKind::Arg(_) | bd::LocalKind::Binding(_)) {
+            let l_ty = body.local(l).ty;
+            if let Some(t_ty) = copy_ty_into_portable(Some(body), tys, l_ty, &[], &mut out.tys, alloc, 0) {
+                let (base_ty, form) = peel_binding_ty(out.tys.view(), t_ty);
+                local_tree_ty[l_idx] = Some((t_ty, base_ty, form));
+            }
+        }
+    }
 
     // Map every local (bindings, params, and temporaries moved directly into them) to its
     // explicit region owner `PatId` from `Checked::local_region_owners` so `DropWith<C>`
@@ -1017,7 +1682,10 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
     }
 
     // Resolve each `StmtKind::Drop` statement across all blocks (normal + cleanup).
-    let mut bindings: AVec<'a, ScopeBinding> = AVec::new_in(alloc);
+    let mut candidates: AVec<'a, CandidateBinding> = AVec::new_in(alloc);
+    let mut scratch_bindings: AVec<'a, ScopeBinding> = AVec::new_in(alloc);
+    let mut needs_buf: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+
     for b in 0..nb {
         if !reached[b] {
             continue;
@@ -1047,14 +1715,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     if !ty_mentions_linear(program, body, tys, pty, 0) {
                         continue;
                     }
-                    let Some(matched) = resolve_need(&lookup, store_tys, tys, pty) else {
-                        continue;
-                    };
                     let dropped_local = body.place(place).local;
-                    // On a cleanup block, if `dropped_local` is definitely uninitialized across
-                    // every reaching unwind edge (e.g. `self` already destructured inside
-                    // `DropWith::drop_with` or a `#[blaze::consumes]` fn before a later call),
-                    // skip emitting a `DropWithPlan` so the dead cleanup drop is cleanly removed.
                     if is_cleanup && cleanup_init_reached[b] {
                         let dl = dropped_local.index();
                         if dl < n_locals && (cleanup_maybe_init_in[b][dl / 64] & (1u64 << (dl % 64))) == 0 {
@@ -1063,24 +1724,22 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     }
                     let fl_stmt_opt = proj.flow_stmt(stmt);
                     let fl_blk_opt = fl_stmt_opt.and_then(|fs| proj.flow.stmt_block.get(fs.index()).copied());
-                    // Similarly on normal blocks: if `dropped_local` is definitely uninitialized
-                    // (e.g. already moved/consumed), skip emitting a `DropWithPlan`.
-                    if !is_cleanup
-                        && let (Some(fl_s), Some(fl_b)) = (fl_stmt_opt, fl_blk_opt)
-                    {
+                    let fl_place_opt = proj.flow_place(place).or_else(|| {
                         let fl_l = proj.flow_local(dropped_local);
-                        if fl_l.0 < proj.flow.locals {
-                            let fl_p = proj.flow.local_place(fl_l);
-                            let (init, _) = loan_facts.init.place_state_at(&proj.flow, fl_b, fl_s, fl_p);
-                            if !init {
-                                continue;
-                            }
-                        }
+                        (fl_l.0 < proj.flow.locals).then(|| proj.flow.local_place(fl_l))
+                    });
+                    // On normal blocks: if the place (and all its subfields) is definitely uninit,
+                    // skip emitting a `DropWithPlan` so the dead drop is removed cleanly.
+                    if !is_cleanup
+                        && let (Some(fl_s), Some(fl_p)) = (fl_stmt_opt, fl_place_opt)
+                        && fl::moves::drop_kind(&proj.flow, &loan_facts.init, fl_s, fl_p) == fl::DropKind::Nothing
+                    {
+                        continue;
                     }
 
-                    const MATCH_TY: TyId = TyId(1);
-                    const OTHER_TY: TyId = TyId(0);
-                    let need = matched.kind.to_context_need(MATCH_TY);
+                    let Some(pty_tree) = copy_ty_into_portable(Some(body), tys, pty, &[], &mut out.tys, alloc, 0) else {
+                        continue;
+                    };
 
                     let local_pat = |loc: bd::Local| -> Option<tc::PatId> {
                         match body.local(loc).kind {
@@ -1091,7 +1750,7 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                     };
                     let pinned_region_pat = local_owner.get(dropped_local.index()).copied().flatten();
 
-                    bindings.clear();
+                    candidates.clear();
                     for l_idx in 1..n_locals {
                         let l = bd::Local(l_idx as u32);
                         if l == dropped_local {
@@ -1115,15 +1774,17 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         {
                             continue;
                         }
-                        let l_ty = body.local(l).ty;
-                        let (base_ty, form) = peel_binding_ty(tys, l_ty);
-                        let matches_ty = binding_matches(&matched, store_tys, tys, base_ty)
-                            && brand_compatible_in_flow(
-                                &proj.flow,
-                                proj.flow_local(dropped_local),
-                                proj.flow_local(l),
-                                alloc,
-                            );
+                        let Some((_, base_ty, form)) = local_tree_ty[l_idx] else {
+                            continue;
+                        };
+                        if !brand_compatible_in_flow(
+                            &proj.flow,
+                            proj.flow_local(dropped_local),
+                            proj.flow_local(l),
+                            alloc,
+                        ) {
+                            continue;
+                        }
                         let initialized = if !is_cleanup
                             && let (Some(fl_s), Some(fl_b)) = (fl_stmt_opt, fl_blk_opt)
                         {
@@ -1138,8 +1799,6 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         } else if is_cleanup && cleanup_init_reached[b] {
                             cleanup_init_in[b][l_idx / 64] & (1u64 << (l_idx % 64)) != 0
                         } else {
-                            // Unreached cleanup fallback: if live in scope, conservatively treat as initialized
-                            // only for `Arg` locals (parameters are always initialized on entry unless moved).
                             matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                         };
                         let borrow = if !is_cleanup
@@ -1158,59 +1817,571 @@ pub fn compute_body_drop_with_plans<'a, P: crate::seam::FrontEnd, A: core::alloc
                         } else {
                             BorrowState::Unborrowed
                         };
-                        bindings.push(ScopeBinding {
+                        candidates.push(CandidateBinding {
                             local: l.0,
-                            ty: if matches_ty { MATCH_TY } else { OTHER_TY },
+                            base_ty,
                             form,
                             initialized,
                             borrow,
-                            depth: 0,
                         });
                     }
 
-                    let plan = match resolve_drop_with_context(&bindings, need) {
-                        Ok(resolved) => {
-                            let ctx_local = bd::Local(resolved.local);
-                            let ctx_l_ty = body.local(ctx_local).ty;
-                            let (base_ty, form) = peel_binding_ty(tys, ctx_l_ty);
-                            let ctx_ty = match (matched.kind, form) {
-                                (NeedKind::Shared, BindingForm::SharedRef) => DropWithCtxTy::Direct(ctx_l_ty),
-                                (NeedKind::Shared, _) => DropWithCtxTy::SharedRef(base_ty),
-                                (NeedKind::Exclusive, BindingForm::MutRef) => DropWithCtxTy::Direct(ctx_l_ty),
-                                (NeedKind::Exclusive, _) => DropWithCtxTy::MutRef(base_ty),
-                                (NeedKind::ByValue, _) => DropWithCtxTy::Direct(base_ty),
-                            };
-                            let Some(pass) = context_pass_for(form, matched.kind, None) else {
-                                out.push((stmt, DropWithPlan::MissingContext { required_ty: pty }));
-                                continue;
-                            };
-                            DropWithPlan::Elaborate {
-                                callee: DropWithCallee::Method { key: dw_fn, self_ty: pty, ctx_ty },
-                                context_local: ctx_local,
-                                pass,
-                                unit_ty: None,
+                    // 1. Check direct `DropWith<C>` impls (G3: test ALL matching impls!).
+                    needs_buf.clear();
+                    resolve_all_needs(&lookup, store_tys, out.tys.view(), pty_tree, &mut needs_buf, alloc);
+                    if !needs_buf.is_empty() {
+                        let plan = match select_need_for_candidates(
+                            needs_buf.as_slice(),
+                            candidates.as_slice(),
+                            store_tys,
+                            out.tys.view(),
+                            &mut scratch_bindings,
+                        ) {
+                            MultiResolveOutcome::Resolved { need_idx, local } => {
+                                let matched = needs_buf[need_idx];
+                                let ctx_local = bd::Local(local);
+                                let ctx_l_ty = body.local(ctx_local).ty;
+                                let (base_ty, form) = peel_binding_ty(tys, ctx_l_ty);
+                                let ctx_base_tree = local_tree_ty[local as usize].map(|(_, bt, _)| bt);
+                                let is_bump = if let Some(bt) = ctx_base_tree
+                                    && let Ok(tc::PNode::Adt(ctx_adt, _)) = out.tys.view().node(bt)
+                                {
+                                    program.adt_is_bump_alloc(fn_index, ctx_adt, alloc)?
+                                } else {
+                                    false
+                                };
+                                if is_bump
+                                    && payload_needs_drop(program, fn_index, out.tys.view(), pty_tree, alloc, 0)
+                                        == blaze_body_drops::NeedsDrop::No
+                                {
+                                    DropWithPlan::Elide
+                                } else {
+                                    let ctx_ty = match (matched.kind, form) {
+                                        (NeedKind::Shared, BindingForm::SharedRef) => DropWithCtxTy::Direct(ctx_l_ty),
+                                        (NeedKind::Shared, _) => DropWithCtxTy::SharedRef(base_ty),
+                                        (NeedKind::Exclusive, BindingForm::MutRef) => DropWithCtxTy::Direct(ctx_l_ty),
+                                        (NeedKind::Exclusive, _) => DropWithCtxTy::MutRef(base_ty),
+                                        (NeedKind::ByValue, _) => DropWithCtxTy::Direct(base_ty),
+                                    };
+                                    match context_pass_for(form, matched.kind, None) {
+                                        Some(pass) => DropWithPlan::Elaborate {
+                                            callee: DropWithCallee::Method { key: dw_fn, self_ty: pty, ctx_ty },
+                                            context_local: ctx_local,
+                                            pass,
+                                            unit_ty: None,
+                                        },
+                                        None => DropWithPlan::MissingContext { required_ty: pty },
+                                    }
+                                }
                             }
-                        }
-                        Err(DropWithResolveError::Ambiguous { first, second, .. }) => {
-                            DropWithPlan::AmbiguousContext {
-                                first: bd::Local(first),
-                                second: bd::Local(second),
+                            MultiResolveOutcome::Ambiguous { first, second } => {
+                                DropWithPlan::AmbiguousContext {
+                                    first: bd::Local(first),
+                                    second: bd::Local(second),
+                                }
                             }
-                        }
-                        Err(
-                            DropWithResolveError::Missing { .. }
-                            | DropWithResolveError::BlockedByBorrow { .. }
-                            | DropWithResolveError::Uninitialized { .. },
-                        ) => DropWithPlan::MissingContext { required_ty: pty },
+                            MultiResolveOutcome::Missing
+                            | MultiResolveOutcome::BlockedByBorrow { .. }
+                            | MultiResolveOutcome::Uninitialized { .. } => {
+                                DropWithPlan::MissingContext { required_ty: pty }
+                            }
+                        };
+                        out.plans.push((stmt, plan));
+                        continue;
+                    }
+
+                    // 2. G4: Structural composite auto-`DropWith<C>` for structs, enums, tuples, arrays.
+                    let top_flow_info = if !is_cleanup {
+                        fl_stmt_opt.zip(fl_place_opt)
+                    } else {
+                        None
                     };
-                    out.push((stmt, plan));
+                    match build_structural_plan_node(
+                        program,
+                        fn_index,
+                        dw_fn,
+                        &lookup,
+                        store_tys,
+                        pty_tree,
+                        candidates.as_slice(),
+                        local_tree_ty.as_slice(),
+                        &mut scratch_bindings,
+                        top_flow_info.map(|(fs, fp)| (&proj.flow, &loan_facts.init, fs, fp)),
+                        &mut out,
+                        alloc,
+                        0,
+                    )? {
+                        StructuralBuild::NotDropWith => {}
+                        StructuralBuild::Elide => {
+                            out.plans.push((stmt, DropWithPlan::Elide));
+                        }
+                        StructuralBuild::Node(root) => {
+                            out.plans.push((stmt, DropWithPlan::Structural { root }));
+                        }
+                        StructuralBuild::Ambiguous { first, second } => {
+                            out.plans.push((
+                                stmt,
+                                DropWithPlan::AmbiguousContext {
+                                    first: bd::Local(first),
+                                    second: bd::Local(second),
+                                },
+                            ));
+                        }
+                        StructuralBuild::Missing => {
+                            out.plans.push((stmt, DropWithPlan::MissingContext { required_ty: pty }));
+                        }
+                    }
                 }
                 _ => {}
             }
         }
     }
-    out.sort_unstable_by_key(|&(s, _)| s.0);
+    out.plans.sort_unstable_by_key(|&(s, _)| s.0);
     Ok(out)
+}
+
+enum StructuralBuild {
+    NotDropWith,
+    Elide,
+    Node(u32),
+    Missing,
+    Ambiguous { first: u32, second: u32 },
+}
+
+fn child_flow_place<A: core::alloc::Allocator>(
+    flow: &fl::Flow<A>,
+    parent: fl::Place,
+    want: fl::Proj,
+) -> Option<fl::Place> {
+    for idx in 0..flow.places.len() {
+        let qp = fl::Place(idx as u32);
+        let row = flow.place(qp);
+        if row.parent == Some(parent) && row.proj == Some(want) {
+            return Some(qp);
+        }
+    }
+    None
+}
+
+#[expect(clippy::too_many_arguments, reason = "recursive structural composite auto-DropWith planner")]
+fn build_structural_plan_node<'a, 'p, P, F, A>(
+    program: &P,
+    fn_index: usize,
+    dw_fn: tc::ItemKey,
+    lookup: &F,
+    store_tys: tc::PTys<'_>,
+    ty: tc::PTy,
+    candidates: &[CandidateBinding],
+    local_tree_ty: &[Option<(tc::PTy, tc::PTy, BindingForm)>],
+    scratch_bindings: &mut AVec<'a, ScopeBinding>,
+    flow_ctx: Option<(&fl::Flow<A>, &fl::moves::Inits<A>, fl::Stmt, fl::Place)>,
+    out: &mut BodyDropWithPlans<'a>,
+    alloc: Alloc<'a>,
+    depth: u32,
+) -> Result<StructuralBuild, tc::ResolveError>
+where
+    P: crate::seam::FrontEnd,
+    F: Fn(tc::Shape) -> &'p [ImplPattern],
+    A: core::alloc::Allocator + Copy,
+{
+    if depth > MAX_STRUCTURAL_DEPTH {
+        return Ok(StructuralBuild::NotDropWith);
+    }
+
+    // 1. Direct `DropWith<C>` impl on `ty` (handles leaves and explicit composite impls).
+    let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+    resolve_all_needs(lookup, store_tys, out.tys.view(), ty, &mut needs, alloc);
+    if !needs.is_empty() {
+        return match select_need_for_candidates(
+            needs.as_slice(),
+            candidates,
+            store_tys,
+            out.tys.view(),
+            scratch_bindings,
+        ) {
+            MultiResolveOutcome::Resolved { need_idx, local } => {
+                let matched = needs[need_idx];
+                let Some((ctx_l_ty, ctx_base_ty, form)) = local_tree_ty.get(local as usize).copied().flatten() else {
+                    return Ok(StructuralBuild::Missing);
+                };
+                let is_bump = if let Ok(tc::PNode::Adt(ctx_adt, _)) = out.tys.view().node(ctx_base_ty) {
+                    program.adt_is_bump_alloc(fn_index, ctx_adt, alloc)?
+                } else {
+                    false
+                };
+                if is_bump
+                    && payload_needs_drop(program, fn_index, out.tys.view(), ty, alloc, 0)
+                        == blaze_body_drops::NeedsDrop::No
+                {
+                    return Ok(StructuralBuild::Elide);
+                }
+                let ctx_ty = match (matched.kind, form) {
+                    (NeedKind::Shared, BindingForm::SharedRef) => DropWithCtxTy::Direct(ctx_l_ty),
+                    (NeedKind::Shared, _) => DropWithCtxTy::SharedRef(ctx_base_ty),
+                    (NeedKind::Exclusive, BindingForm::MutRef) => DropWithCtxTy::Direct(ctx_l_ty),
+                    (NeedKind::Exclusive, _) => DropWithCtxTy::MutRef(ctx_base_ty),
+                    (NeedKind::ByValue, _) => DropWithCtxTy::Direct(ctx_base_ty),
+                };
+                let Some(pass) = context_pass_for(form, matched.kind, None) else {
+                    return Ok(StructuralBuild::Missing);
+                };
+                let node_id = out.nodes.len() as u32;
+                out.nodes.push(StructuralDropNode::DropWith {
+                    callee: DropWithCallee::Method { key: dw_fn, self_ty: ty, ctx_ty },
+                    context_local: bd::Local(local),
+                    pass,
+                    unit_ty: None,
+                });
+                Ok(StructuralBuild::Node(node_id))
+            }
+            MultiResolveOutcome::Ambiguous { first, second } => Ok(StructuralBuild::Ambiguous { first, second }),
+            MultiResolveOutcome::Missing
+            | MultiResolveOutcome::BlockedByBorrow { .. }
+            | MultiResolveOutcome::Uninitialized { .. } => Ok(StructuralBuild::Missing),
+        };
+    }
+
+    // 2. Non-linear sub-field inside a composite: trivial (`Elide`) or standard `Drop` (`NormalDrop`).
+    if !ptys_holds_linear(program, out.tys.view(), ty, 0) {
+        return match classify_needs_drop_portable(program, fn_index, out.tys.view(), ty, alloc, 0) {
+            blaze_body_drops::NeedsDrop::No => Ok(StructuralBuild::Elide),
+            blaze_body_drops::NeedsDrop::Yes | blaze_body_drops::NeedsDrop::Generic => {
+                let node_id = out.nodes.len() as u32;
+                out.nodes.push(StructuralDropNode::NormalDrop);
+                Ok(StructuralBuild::Node(node_id))
+            }
+        };
+    }
+
+    // 3. Structural composite holding linear fields: decompose in REVERSE declaration order!
+    let Ok(node) = out.tys.view().node(ty) else {
+        return Ok(StructuralBuild::NotDropWith);
+    };
+    match node {
+        tc::PNode::Tuple(list) | tc::PNode::Record(_, list) => {
+            let mut elem_tys: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            if let Ok(sl) = out.tys.view().list(list) {
+                elem_tys.extend_from_slice(sl);
+            }
+            let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+            for (fi, &fty) in elem_tys.iter().enumerate().rev() {
+                let fidx = fi as u32;
+                let (skip, maybe_flag, child_flow) = match flow_ctx {
+                    Some((flow, inits, fs, fp)) => {
+                        if let Some(cfp) = child_flow_place(flow, fp, fl::Proj::Field(fidx)) {
+                            match fl::moves::drop_kind(flow, inits, fs, cfp) {
+                                fl::DropKind::Nothing => (true, false, None),
+                                fl::DropKind::Static => (false, false, None),
+                                fl::DropKind::Flag => (false, true, None),
+                                fl::DropKind::Open => (false, false, Some((flow, inits, fs, cfp))),
+                            }
+                        } else {
+                            (false, false, None)
+                        }
+                    }
+                    None => (false, false, None),
+                };
+                if skip {
+                    continue;
+                }
+                match build_structural_plan_node(
+                    program,
+                    fn_index,
+                    dw_fn,
+                    lookup,
+                    store_tys,
+                    fty,
+                    candidates,
+                    local_tree_ty,
+                    scratch_bindings,
+                    child_flow,
+                    out,
+                    alloc,
+                    depth + 1,
+                )? {
+                    StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
+                    StructuralBuild::Missing => return Ok(StructuralBuild::Missing),
+                    StructuralBuild::Ambiguous { first, second } => {
+                        return Ok(StructuralBuild::Ambiguous { first, second });
+                    }
+                    StructuralBuild::Elide => {}
+                    StructuralBuild::Node(child_id) => {
+                        field_entries.push(StructuralField {
+                            proj: StructuralProj::Field { index: fidx, ty: fty },
+                            node: child_id,
+                            maybe_flag,
+                        });
+                    }
+                }
+            }
+            if field_entries.is_empty() {
+                return Ok(StructuralBuild::Elide);
+            }
+            let start = out.fields.len() as u32;
+            out.fields.extend_from_slice(field_entries.as_slice());
+            let end = out.fields.len() as u32;
+            let node_id = out.nodes.len() as u32;
+            out.nodes.push(StructuralDropNode::Fields { start, end });
+            Ok(StructuralBuild::Node(node_id))
+        }
+        tc::PNode::Array(elem_ty, len_ty) => {
+            let Ok(tc::PNode::ConstValue { bits, .. }) = out.tys.view().node(len_ty) else {
+                return Ok(StructuralBuild::NotDropWith);
+            };
+            let Ok(len) = u32::try_from(bits) else {
+                return Ok(StructuralBuild::NotDropWith);
+            };
+            if len > 256 {
+                return Ok(StructuralBuild::NotDropWith);
+            }
+            if len == 0 {
+                return Ok(StructuralBuild::Elide);
+            }
+            let child_id = match build_structural_plan_node::<P, F, A>(
+                program,
+                fn_index,
+                dw_fn,
+                lookup,
+                store_tys,
+                elem_ty,
+                candidates,
+                local_tree_ty,
+                scratch_bindings,
+                None,
+                out,
+                alloc,
+                depth + 1,
+            )? {
+                StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
+                StructuralBuild::Missing => return Ok(StructuralBuild::Missing),
+                StructuralBuild::Ambiguous { first, second } => {
+                    return Ok(StructuralBuild::Ambiguous { first, second });
+                }
+                StructuralBuild::Elide => return Ok(StructuralBuild::Elide),
+                StructuralBuild::Node(id) => id,
+            };
+            let start = out.fields.len() as u32;
+            for offset in (0..len).rev() {
+                out.fields.push(StructuralField {
+                    proj: StructuralProj::ConstIndex { offset, min_length: len },
+                    node: child_id,
+                    maybe_flag: false,
+                });
+            }
+            let end = out.fields.len() as u32;
+            let node_id = out.nodes.len() as u32;
+            out.nodes.push(StructuralDropNode::Fields { start, end });
+            Ok(StructuralBuild::Node(node_id))
+        }
+        tc::PNode::Adt(adt_k, adt_args) => {
+            // A directly `#[blaze::linear]` ADT with no `DropWith<C>` impl is genuinely linear
+            // and MUST NOT be auto-decomposed.
+            if program.adt_is_linear(adt_k) {
+                return Ok(StructuralBuild::NotDropWith);
+            }
+            let Some(info) = program.adt(adt_k) else {
+                return Ok(StructuralBuild::NotDropWith);
+            };
+            if matches!(info.kind, tc::AdtKind::Union) {
+                return Ok(StructuralBuild::NotDropWith);
+            }
+            let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            if let Ok(sl) = out.tys.view().list(adt_args) {
+                subst_args.extend_from_slice(sl);
+            }
+            if matches!(info.kind, tc::AdtKind::Struct) || info.variants.len() <= 1 {
+                let Some(variant) = info.variants.first() else {
+                    return Ok(StructuralBuild::Elide);
+                };
+                let f_start = variant.fields.start as usize;
+                let f_len = variant.fields.len as usize;
+                let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                for (fi, f) in fields.iter().enumerate().rev() {
+                    let fidx = fi as u32;
+                    let (skip, maybe_flag, child_flow) = match flow_ctx {
+                        Some((flow, inits, fs, fp)) => {
+                            if let Some(cfp) = child_flow_place(flow, fp, fl::Proj::Field(fidx)) {
+                                match fl::moves::drop_kind(flow, inits, fs, cfp) {
+                                    fl::DropKind::Nothing => (true, false, None),
+                                    fl::DropKind::Static => (false, false, None),
+                                    fl::DropKind::Flag => (false, true, None),
+                                    fl::DropKind::Open => (false, false, Some((flow, inits, fs, cfp))),
+                                }
+                            } else {
+                                (false, false, None)
+                            }
+                        }
+                        None => (false, false, None),
+                    };
+                    if skip {
+                        continue;
+                    }
+                    let Some(fty) = copy_ty_into_portable(
+                        None,
+                        info.types,
+                        f.ty,
+                        subst_args.as_slice(),
+                        &mut out.tys,
+                        alloc,
+                        0,
+                    ) else {
+                        return Ok(StructuralBuild::NotDropWith);
+                    };
+                    match build_structural_plan_node(
+                        program,
+                        fn_index,
+                        dw_fn,
+                        lookup,
+                        store_tys,
+                        fty,
+                        candidates,
+                        local_tree_ty,
+                        scratch_bindings,
+                        child_flow,
+                        out,
+                        alloc,
+                        depth + 1,
+                    )? {
+                        StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
+                        StructuralBuild::Missing => return Ok(StructuralBuild::Missing),
+                        StructuralBuild::Ambiguous { first, second } => {
+                            return Ok(StructuralBuild::Ambiguous { first, second });
+                        }
+                        StructuralBuild::Elide => {}
+                        StructuralBuild::Node(child_id) => {
+                            field_entries.push(StructuralField {
+                                proj: StructuralProj::Field { index: fidx, ty: fty },
+                                node: child_id,
+                                maybe_flag,
+                            });
+                        }
+                    }
+                }
+                if field_entries.is_empty() {
+                    return Ok(StructuralBuild::Elide);
+                }
+                let start = out.fields.len() as u32;
+                out.fields.extend_from_slice(field_entries.as_slice());
+                let end = out.fields.len() as u32;
+                let node_id = out.nodes.len() as u32;
+                out.nodes.push(StructuralDropNode::Fields { start, end });
+                Ok(StructuralBuild::Node(node_id))
+            } else {
+                // Multi-variant enum: switch on `Value::Discriminant(place)` and drop each
+                // variant's fields in reverse declaration order!
+                let Ok(repr) = program.repr(adt_k) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                let (discr_node, width): (tc::PNode, u32) = match repr.int {
+                    Some(blaze_build::layout::IntRepr::Signed(it)) => {
+                        let w = match it {
+                            tc::IntTy::I8 => 8,
+                            tc::IntTy::I16 => 16,
+                            tc::IntTy::I32 => 32,
+                            tc::IntTy::I64 | tc::IntTy::Isize => 64,
+                            tc::IntTy::I128 => 128,
+                        };
+                        (tc::PNode::Int(it), w)
+                    }
+                    Some(blaze_build::layout::IntRepr::Unsigned(ut)) => {
+                        let w = match ut {
+                            tc::UintTy::U8 => 8,
+                            tc::UintTy::U16 => 16,
+                            tc::UintTy::U32 => 32,
+                            tc::UintTy::U64 | tc::UintTy::Usize => 64,
+                            tc::UintTy::U128 => 128,
+                        };
+                        (tc::PNode::Uint(ut), w)
+                    }
+                    None => (tc::PNode::Int(tc::IntTy::Isize), 64),
+                };
+                let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+                let Ok(discr_ty) = out.tys.intern(discr_node) else {
+                    return Ok(StructuralBuild::NotDropWith);
+                };
+                let mut arm_entries: AVec<'a, StructuralArm> = AVec::new_in(alloc);
+                for (vi, variant) in info.variants.iter().enumerate() {
+                    let v_idx = vi as u32;
+                    let raw_d = program
+                        .discriminant(adt_k, v_idx)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| i128::from(v_idx));
+                    let discr = raw_d.cast_unsigned() & mask;
+                    let f_start = variant.fields.start as usize;
+                    let f_len = variant.fields.len as usize;
+                    let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
+                        return Ok(StructuralBuild::NotDropWith);
+                    };
+                    let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                    for (fi, f) in fields.iter().enumerate().rev() {
+                        let fidx = fi as u32;
+                        let Some(fty) = copy_ty_into_portable(
+                            None,
+                            info.types,
+                            f.ty,
+                            subst_args.as_slice(),
+                            &mut out.tys,
+                            alloc,
+                            0,
+                        ) else {
+                            return Ok(StructuralBuild::NotDropWith);
+                        };
+                        match build_structural_plan_node::<P, F, A>(
+                            program,
+                            fn_index,
+                            dw_fn,
+                            lookup,
+                            store_tys,
+                            fty,
+                            candidates,
+                            local_tree_ty,
+                            scratch_bindings,
+                            None,
+                            out,
+                            alloc,
+                            depth + 1,
+                        )? {
+                            StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
+                            StructuralBuild::Missing => return Ok(StructuralBuild::Missing),
+                            StructuralBuild::Ambiguous { first, second } => {
+                                return Ok(StructuralBuild::Ambiguous { first, second });
+                            }
+                            StructuralBuild::Elide => {}
+                            StructuralBuild::Node(child_id) => {
+                                field_entries.push(StructuralField {
+                                    proj: StructuralProj::Field { index: fidx, ty: fty },
+                                    node: child_id,
+                                    maybe_flag: false,
+                                });
+                            }
+                        }
+                    }
+                    if !field_entries.is_empty() {
+                        let start = out.fields.len() as u32;
+                        out.fields.extend_from_slice(field_entries.as_slice());
+                        let end = out.fields.len() as u32;
+                        let v_node_id = out.nodes.len() as u32;
+                        out.nodes.push(StructuralDropNode::Fields { start, end });
+                        arm_entries.push(StructuralArm { variant: v_idx, discr, node: v_node_id });
+                    }
+                }
+                if arm_entries.is_empty() {
+                    return Ok(StructuralBuild::Elide);
+                }
+                let start = out.arms.len() as u32;
+                out.arms.extend_from_slice(arm_entries.as_slice());
+                let end = out.arms.len() as u32;
+                let node_id = out.nodes.len() as u32;
+                out.nodes.push(StructuralDropNode::Enum { discr_ty, start, end });
+                Ok(StructuralBuild::Node(node_id))
+            }
+        }
+        _ => Ok(StructuralBuild::NotDropWith),
+    }
 }
 
 fn find_bool_ty(body: bd::Verified<'_>, tys: tc::PTys<'_>) -> tc::PTy {
@@ -1492,12 +2663,8 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
         tys,
         |ty| classify_needs_drop_simple(program, fn_index, verified, tys, ty, scratch, 0),
         |ty, proj_step| project_body_ty(verified, tys, ty, proj_step),
-        |stmt| {
-            match dw_plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0) {
-                Ok(idx) => dw_plans[idx].1,
-                Err(_) => DropWithPlan::Normal,
-            }
-        },
+        |stmt| dw_plans.plan_for(stmt),
+        dw_plans.tree(),
         scratch,
     )
     .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-drops elaborate refused DropWith body" })?;
@@ -1510,4 +2677,113 @@ pub fn build_drop_with_body_if_needed<'a, P: crate::seam::FrontEnd, A: core::all
     }
     .map_err(|e| map_body_build_error(owner, e))?;
     Ok(Some(built))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g3_multi_impl_resolve_all_needs_and_select_for_candidates() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        let mut store = tc::PortableTys::new_in(alloc);
+        let dual_buf = store.intern(tc::PNode::Adt(tc::ItemKey(0xD001), tc::List::EMPTY)).unwrap();
+        let heap_a = store.intern(tc::PNode::Adt(tc::ItemKey(0xA001), tc::List::EMPTY)).unwrap();
+        let heap_b = store.intern(tc::PNode::Adt(tc::ItemKey(0xB001), tc::List::EMPTY)).unwrap();
+        let ref_a = store.intern(tc::PNode::Ref(tc::Mutbl::Not, heap_a)).unwrap();
+        let ref_b = store.intern(tc::PNode::Ref(tc::Mutbl::Not, heap_b)).unwrap();
+
+        let pats = [
+            ImplPattern {
+                generics: 0,
+                self_ty: dual_buf,
+                ctx_ty: ref_a,
+                delegates: [None; MAX_DELEGATES],
+            },
+            ImplPattern {
+                generics: 0,
+                self_ty: dual_buf,
+                ctx_ty: ref_b,
+                delegates: [None; MAX_DELEGATES],
+            },
+        ];
+        let lookup = |shape: tc::Shape| -> &[ImplPattern] {
+            if shape == tc::Shape::Adt(tc::ItemKey(0xD001)) {
+                &pats
+            } else {
+                &[]
+            }
+        };
+
+        let mut needs = AVec::new_in(alloc);
+        resolve_all_needs(&lookup, store.view(), store.view(), dual_buf, &mut needs, alloc);
+        assert_eq!(needs.len(), 2, "must collect ALL matching DropWith<C> impls, not stop at first");
+
+        let cand_a = CandidateBinding {
+            local: 1,
+            base_ty: heap_a,
+            form: BindingForm::SharedRef,
+            initialized: true,
+            borrow: BorrowState::Unborrowed,
+        };
+        let cand_b = CandidateBinding {
+            local: 2,
+            base_ty: heap_b,
+            form: BindingForm::SharedRef,
+            initialized: true,
+            borrow: BorrowState::Unborrowed,
+        };
+        let mut scratch = AVec::new_in(alloc);
+
+        assert_eq!(
+            select_need_for_candidates(&needs, &[cand_a], store.view(), store.view(), &mut scratch),
+            MultiResolveOutcome::Resolved { need_idx: 0, local: 1 }
+        );
+        assert_eq!(
+            select_need_for_candidates(&needs, &[cand_b], store.view(), store.view(), &mut scratch),
+            MultiResolveOutcome::Resolved { need_idx: 1, local: 2 }
+        );
+        assert_eq!(
+            select_need_for_candidates(&needs, &[cand_a, cand_b], store.view(), store.view(), &mut scratch),
+            MultiResolveOutcome::Ambiguous { first: 1, second: 2 }
+        );
+        assert_eq!(
+            select_need_for_candidates(&needs, &[], store.view(), store.view(), &mut scratch),
+            MultiResolveOutcome::Missing
+        );
+    }
+
+    #[test]
+    fn g4_extract_pattern_supports_four_delegates() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+
+        let dw_tr = tc::ItemKey(0xD777);
+        let mut store = tc::PortableTys::new_in(alloc);
+        let p0 = store.intern(tc::PNode::Param(0)).unwrap();
+        let p1 = store.intern(tc::PNode::Param(1)).unwrap();
+        let p2 = store.intern(tc::PNode::Param(2)).unwrap();
+        let p3 = store.intern(tc::PNode::Param(3)).unwrap();
+        let pc = store.intern(tc::PNode::Param(4)).unwrap();
+        let tup_list = store.intern_list(&[p0, p1, p2, p3]).unwrap();
+        let self_ty = store.intern(tc::PNode::Tuple(tup_list)).unwrap();
+        let with_self = store.intern_list(&[self_ty, pc]).unwrap();
+        let trait_args = tc::ArgsAfterSelf::split(store.view(), with_self, self_ty).unwrap();
+        let clauses = [
+            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p0, pc]).unwrap() },
+            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p1, pc]).unwrap() },
+            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p2, pc]).unwrap() },
+            tc::PClause::Trait { trait_: dw_tr, args: store.intern_list(&[p3, pc]).unwrap() },
+        ];
+        let pat = extract_pattern(dw_tr, store.view(), 5, self_ty, trait_args, &clauses)
+            .expect("extract_pattern succeeds");
+        let extracted: usize = pat.delegates.iter().flatten().count();
+        assert_eq!(extracted, 4, "must extract all 4 delegate clauses");
+        assert_eq!(pat.delegates[0], Some(p0));
+        assert_eq!(pat.delegates[1], Some(p1));
+        assert_eq!(pat.delegates[2], Some(p2));
+        assert_eq!(pat.delegates[3], Some(p3));
+    }
 }

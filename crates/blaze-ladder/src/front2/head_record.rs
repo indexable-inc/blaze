@@ -226,7 +226,9 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 52: `TraitFlags::DROP_WITH` (bit 8) records `#[blaze::drop_with]` on trait heads.
 /// 53: `FnHead` carries `using_params`, `explicit_empty_using`, `return_region`, and `param_regions`.
 /// 54: `FnHead` carries `param_views` (`Vec<(u16, FieldView)>`) and `MissOf::ViewField`.
-pub const VERSION: u32 = 54;
+/// 55: `FnHead` carries `return_regions` (`Vec<Name>`) and multi-region `param_regions`; `LinearMarks`
+/// bit 3 carries `#[blaze::bump_alloc]`.
+pub const VERSION: u32 = 55;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1379,10 +1381,10 @@ fn encode_into_scratch<'b>(
                 o.u32(up.param_index);
             }
             o.flag(head.explicit_empty_using);
-            o.opt(head.return_region, |o, r| {
-                o.name(r);
-                Ok(())
-            })?;
+            o.count(head.return_regions.len(), "a fn's return region annotations")?;
+            for &reg in &head.return_regions {
+                o.name(reg);
+            }
             o.count(head.param_regions.len(), "a fn's parameter region annotations")?;
             for &(idx, reg) in &head.param_regions {
                 o.u32(idx);
@@ -3663,7 +3665,7 @@ impl<'r> In<'r, '_, '_, '_> {
             Ok(tc::UsingParam { name, mutbl, param_index })
         })?;
         let explicit_empty_using = self.flag("a fn's explicit empty `using {}` flag")?;
-        let return_region = self.opt("a fn's return region annotation", |r| r.name("a return region name"))?;
+        let return_regions = self.own("a fn's return region annotations", |r| r.name("a return region name"))?;
         let param_regions = self.own("a fn's parameter region annotations", |r| {
             let idx = r.u32("a parameter region's index")?;
             let reg = r.name("a parameter region's name")?;
@@ -3698,7 +3700,7 @@ impl<'r> In<'r, '_, '_, '_> {
                 output,
                 using_params,
                 explicit_empty_using,
-                return_region,
+                return_regions,
                 param_regions,
                 has_body,
                 module,
@@ -4177,7 +4179,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
             need!(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters");
             need!(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag");
-            need!(h1.return_region == h2.return_region, "a fn's return region annotation");
+            need!(h1.return_regions[..] == h2.return_regions[..], "a fn's return region annotations");
             need!(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
@@ -6463,7 +6465,7 @@ mod region_tests {
             output: t.s,
             using_params: Vec::new_in(a()),
             explicit_empty_using: false,
-            return_region: None,
+            return_regions: Vec::new_in(a()),
             param_regions: Vec::new_in(a()),
             has_body: true,
             module: lib_key,
@@ -6601,5 +6603,75 @@ mod region_tests {
             let decoded = decode(&payload[start..], None, &tys_empty(), a()).unwrap_or_else(|e| panic!("decode: {e}"));
             assert_eq!(same(hr, decoded.as_ref(), t.tys.view()), None, "round-trip trait head must match");
         }
+    }
+
+    /// G6 + G3: `FnHead` persists multiple `return_regions` and multiple `param_regions` per
+    /// parameter through `BZHD` v55, and `LinearMarks::bump_alloc()` round-trips cleanly.
+    #[test]
+    fn fn_head_multi_region_return_and_param_round_trip() {
+        let t = tys();
+        let text = "fn pair(p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
+        let fn_key = ItemKey(0x6606_6606);
+        let lib_key = LibKey(ContentId([0x66; 32]));
+        let r1 = Name(0x1111);
+        let r2 = Name(0x2222);
+        let mut return_regions = Vec::new_in(a());
+        return_regions.push(r1);
+        return_regions.push(r2);
+        let mut param_regions = Vec::new_in(a());
+        param_regions.push((0u32, r1));
+        param_regions.push((0u32, r2));
+        let head = FnHead {
+            lib: lib_key,
+            text,
+            text_prefix: None,
+            text_inline: true,
+            container: None,
+            parent: 0,
+            own: 0,
+            declared: 0,
+            self_param: false,
+            header: RUST,
+            c_variadic: false,
+            qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
+            cost: tc::CostContract::NONE,
+            effects: blaze_effects::ItemRow::Unmarked,
+            linear_type_params: 0,
+            consumes_params: 0,
+            param_views: Vec::new_in(a()),
+            effect_type_params: Vec::new_in(a()),
+            legacy_const_generics: Vec::new_in(a()),
+            inputs: Vec::new_in(a()),
+            output: t.s,
+            using_params: Vec::new_in(a()),
+            explicit_empty_using: false,
+            return_regions,
+            param_regions,
+            has_body: true,
+            module: lib_key,
+            params: Vec::new_in(a()),
+            consts: Vec::new_in(a()),
+            bounds: Vec::new_in(a()),
+            self_: SelfTy::None,
+            self_assoc: Vec::new_in(a()),
+        };
+        let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
+        let bytes = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode multi-region fn head: {e}"));
+        let decoded = decode(&bytes, Some(text), &t.tys, a()).unwrap_or_else(|e| panic!("decode multi-region fn head: {e}"));
+        assert_eq!(same(href, decoded.as_ref(), t.tys.view()), None);
+        let Head::Fn { head: back, .. } = &decoded else {
+            panic!("expected Head::Fn");
+        };
+        assert_eq!(back.return_regions.as_slice(), &[r1, r2]);
+        assert_eq!(back.param_regions.as_slice(), &[(0, r1), (0, r2)]);
+
+        // Also verify `LinearMarks` bit 3 (`#[blaze::bump_alloc]`) survives byte encoding.
+        let mut lm = super::super::heads::LinearMarks::default();
+        assert!(!lm.bump_alloc());
+        let bumped = super::super::heads::LinearMarks::from_byte(1 << 3).expect("bump_alloc bit valid");
+        assert!(bumped.bump_alloc());
+        assert!(!bumped.linear());
+        lm = bumped;
+        assert_eq!(super::super::heads::LinearMarks::from_byte(lm.byte()), Some(bumped));
     }
 }

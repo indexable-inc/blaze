@@ -567,3 +567,40 @@ pub extern "C" fn main() -> i32 {
     );
     assert!(esc_call.is_err(), "expected RegionEscape on caller-region value escaping local region, got: {esc_call:?}");
 }
+
+#[test]
+fn multi_region_return_and_param_sig_runs_cleanly() {
+    let got = run_main(
+        r#"
+fn make_pair(a: u32, b: u32) -> (ArenaNode in r1, ArenaNode in r2) using r1: &HeapCtx, r2: &HeapCtx {
+    let x: ArenaNode in r1 = ArenaNode { val: a + r1.tag };
+    let y: ArenaNode in r2 = ArenaNode { val: b + r2.tag };
+    (x, y)
+}
+
+fn make_buf_pair(a: u32, b: u32) -> (Buf in r1, Buf in r2) using r1: &HeapCtx, r2: &HeapCtx {
+    let x: Buf in r1 = Buf { id: a + r1.tag };
+    let y: Buf in r2 = Buf { id: b + r2.tag };
+    (x, y)
+}
+
+fn sum_pair(p: (ArenaNode in r1, ArenaNode in r2)) -> u32 using r1: &HeapCtx, r2: &HeapCtx {
+    p.0.val + p.1.val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let h1 = HeapCtx::new(10);
+    let h2 = HeapCtx::new(20);
+    with r1 = &h1, r2 = &h2 {
+        let pair = make_pair(5, 7);
+        let (b1, b2) = make_buf_pair(1, 2);
+        let s = sum_pair(pair) + consume_buf(b1) + consume_buf(b2);
+        // 42 + 11 + 22 = 75
+        s as i32
+    }
+}
+"#,
+    );
+    assert_eq!(got, Ok(75), "expected multi-region return & param sig `(Buf in r1, Buf in r2)` => 75: {got:?}");
+}

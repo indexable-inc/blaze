@@ -74,10 +74,7 @@
 
 use blaze_flow::{Block, Flow, Local, LocalBorrowState, Operand, Place, Proj, Stmt, StmtKind, Value};
 use blaze_own::Vec;
-use blaze_typeck::drop_with::{
-    BindingForm, BorrowState, ContextNeed, DropWithResolveError, ScopeBinding, TyId,
-    resolve_drop_with_context,
-};
+use blaze_typeck::drop_with::{BindingForm, BorrowState};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, Pat, PatId};
 use core::alloc::Allocator;
 use core::fmt::Write as _;
@@ -168,15 +165,15 @@ pub enum Callee {
     Discriminates { on_true: u32, on_false: u32 },
 }
 
-/// Context passing shape demanded by a `#[blaze::linear]` type's `DropWith<C>` impl.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DropWithNeedKind {
-    /// `C = &X` (satisfied by owned `X`, `&X`, or `&mut X`).
-    Shared,
-    /// `C = &mut X` / `&uniq X` (satisfied by owned `X` or `&mut X`).
-    Exclusive,
-    /// `C = X` (satisfied by owned `Copy` `X`).
-    ByValue,
+/// One live lexical candidate binding visible at a `DropWith<C>` drop point.
+#[derive(Clone, Copy, Debug)]
+pub struct DropWithCandidate {
+    pub local: u32,
+    /// Peeled base type (`X` for `X`, `&X`, `&mut X`) in the body's `PTys` table.
+    pub base_ty: PTy,
+    pub form: BindingForm,
+    pub initialized: bool,
+    pub borrow: BorrowState,
 }
 
 /// The check's questions (front2 borrow_linear.rs answers them from the head records). `None`:
@@ -198,15 +195,25 @@ pub trait LinearFacts {
     fn owner_consumes_params(&self) -> u64 {
         0
     }
-    /// If `self_ty` (in `tys`) implements `DropWith<C>`, returns the context passing shape `C`
-    /// demands (`Shared`, `Exclusive`, or `ByValue`); `None` if `self_ty` has no `DropWith` impl.
-    fn drop_with_context_kind(&self, _tys: PTys<'_>, _self_ty: PTy) -> Option<DropWithNeedKind> {
-        None
-    }
-    /// Returns `true` iff a live lexical binding whose peeled base type is `binding_base_ty` (in
-    /// `tys`) matches the context type `X` required by `self_ty: DropWith<C>`.
-    fn drop_with_binding_matches(&self, _tys: PTys<'_>, _self_ty: PTy, _binding_base_ty: PTy) -> bool {
+    /// Fast check: `true` if `self_ty` (in `tys`) may be dropped via `DropWith<C>` (directly or
+    /// as a structural composite struct/enum/tuple/array containing `DropWith` fields).
+    fn may_have_drop_with(&self, _tys: PTys<'_>, _self_ty: PTy) -> bool {
         false
+    }
+    /// Resolves `DropWith<C>` for `self_ty` (in `tys`) across ALL matching impls and structural
+    /// composite fields against the live lexical `candidates` in scope.
+    ///
+    /// - `None`: `self_ty` is not `DropWith`-droppable (caller emits `Dropped`/`Overwritten`).
+    /// - `Some(Ok(()))`: every required `DropWith<C>` context resolved uniquely.
+    /// - `Some(Err(kind))`: `DropWith<C>` applies, but resolution failed (`DropWithMissing`,
+    ///   `DropWithAmbiguous`, `DropWithBlockedByBorrow`, or `DropWithUninitialized`).
+    fn resolve_drop_with(
+        &self,
+        _tys: PTys<'_>,
+        _self_ty: PTy,
+        _candidates: &[DropWithCandidate],
+    ) -> Option<Result<(), LinearKind>> {
+        None
     }
 }
 
@@ -2193,7 +2200,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     ///   `BlockedByBorrow`, or `Uninitialized`).
     fn try_resolve_drop_with(&mut self, p: Place, s: Stmt) -> Option<Result<(), LinearKind>> {
         let p_ty = self.ty.get(p.index()).copied().flatten()?;
-        let need_kind = self.types.lin.drop_with_context_kind(self.types.tys, p_ty)?;
+        if !self.types.lin.may_have_drop_with(self.types.tys, p_ty) {
+            return None;
+        }
         let dropped_local = self.flow.places[p.index()].local;
         let is_return = matches!(self.flow.stmt(s).kind, StmtKind::Return);
         let is_arg_local = |loc: Local| {
@@ -2212,14 +2221,6 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         let mut live_bits: Vec<u64, A> = Vec::new_in(self.alloc);
         env.live_at(self.flow, s, &mut live_bits);
 
-        const MATCH_TY: TyId = TyId(1);
-        const OTHER_TY: TyId = TyId(0);
-        let need = match need_kind {
-            DropWithNeedKind::Shared => ContextNeed::Shared(MATCH_TY),
-            DropWithNeedKind::Exclusive => ContextNeed::Exclusive(MATCH_TY),
-            DropWithNeedKind::ByValue => ContextNeed::ByValue(MATCH_TY),
-        };
-
         let local_pat = |loc: Local| -> Option<PatId> {
             match self.lower.identity.get(loc.index()).copied() {
                 Some(Identity::Binding(pat)) => Some(pat),
@@ -2233,7 +2234,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             .and_then(|pat| self.lower.ck.local_region_owner_of(pat));
 
         let blk = *self.flow.stmt_block.get(s.index())?;
-        let mut bindings: Vec<ScopeBinding, A> = Vec::new_in(self.alloc);
+        let mut candidates: Vec<DropWithCandidate, A> = Vec::new_in(self.alloc);
         for l_idx in 1..self.flow.locals {
             let l = Local(l_idx);
             if l == dropped_local {
@@ -2267,13 +2268,14 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let Some(l_ty) = self.ty.get(lp.index()).copied().flatten() else {
                 continue;
             };
+            if !self.brand_compatible(dropped_local, l) {
+                continue;
+            }
             let (base_ty, form) = match self.types.tys.node(l_ty) {
                 Ok(PNode::Ref(Mutbl::Not, inner)) => (inner, BindingForm::SharedRef),
                 Ok(PNode::Ref(Mutbl::Mut, inner)) => (inner, BindingForm::MutRef),
                 _ => (l_ty, BindingForm::Owned),
             };
-            let matches = self.types.lin.drop_with_binding_matches(self.types.tys, p_ty, base_ty)
-                && self.brand_compatible(dropped_local, l);
             let (init, uninit) = env.loan_facts.init.place_state_at(self.flow, blk, s, lp);
             let initialized = init && !uninit;
             let borrow = match blaze_flow::local_borrow_state(self.flow, &env.loan_facts, s, l, self.alloc) {
@@ -2281,23 +2283,16 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 LocalBorrowState::SharedBorrowed => BorrowState::SharedBorrowed,
                 LocalBorrowState::MutablyBorrowed => BorrowState::MutablyBorrowed,
             };
-            bindings.push(ScopeBinding {
+            candidates.push(DropWithCandidate {
                 local: l.0,
-                ty: if matches { MATCH_TY } else { OTHER_TY },
+                base_ty,
                 form,
                 initialized,
                 borrow,
-                depth: 0,
             });
         }
 
-        match resolve_drop_with_context(&bindings, need) {
-            Ok(_) => Some(Ok(())),
-            Err(DropWithResolveError::Missing { .. }) => Some(Err(LinearKind::DropWithMissing)),
-            Err(DropWithResolveError::Ambiguous { .. }) => Some(Err(LinearKind::DropWithAmbiguous)),
-            Err(DropWithResolveError::BlockedByBorrow { .. }) => Some(Err(LinearKind::DropWithBlockedByBorrow)),
-            Err(DropWithResolveError::Uninitialized { .. }) => Some(Err(LinearKind::DropWithUninitialized)),
-        }
+        self.types.lin.resolve_drop_with(self.types.tys, p_ty, &candidates)
     }
 
     /// A drop point: what `p` still holds is reported (when `out` is given) and cleared.

@@ -1452,6 +1452,7 @@ fn drop_with_method_callee_interns_overlay_types_and_deduplicates() {
         |_| NeedsDrop::No,
         |_, _| None,
         |s| if s == d1 || s == d2 { plan } else { DropWithPlan::Normal },
+        crate::StructuralDropTree::default(),
         a,
     )
     .expect("elaborate_with_inits_drop_with succeeds");
@@ -1542,6 +1543,7 @@ fn drop_with_copy_local_and_reborrow_pass_modes() {
             |_| NeedsDrop::No,
             |_, _| None,
             |s| if s == drop_s { plan } else { DropWithPlan::Normal },
+            crate::StructuralDropTree::default(),
             a,
         )
         .expect("CopyLocal elaboration succeeds");
@@ -1600,6 +1602,7 @@ fn drop_with_copy_local_and_reborrow_pass_modes() {
             |_| NeedsDrop::No,
             |_, _| None,
             |s| if s == drop_s { plan } else { DropWithPlan::Normal },
+            crate::StructuralDropTree::default(),
             a,
         )
         .expect("Reborrow elaboration succeeds");
@@ -1824,4 +1827,173 @@ fn out_ref_drop_elaboration_callee_and_caller() {
         }
         assert!(sets_true, "normal return trampoline of `init(&out x)` must set `x`'s drop flag to `true`");
     }
+}
+
+#[test]
+fn drop_with_elide_emits_zero_calls_and_goto() {
+    use blaze_body::body::{PNode, PTys};
+    use crate::{MoveInitState, StructuralDropTree, elaborate_with_inits_drop_with};
+
+    let a = Global;
+    let nodes = [
+        PNode::Tuple(List::EMPTY),
+        PNode::Bool,
+        PNode::Adt(ItemKey(0xb0), List::EMPTY),
+    ];
+    let ptys = PTys::flat(&nodes, &[]);
+    let unit_ty = PTy(0);
+    let bool_ty = PTy(1);
+    let lin_ty = PTy(2);
+
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let lin = b.new_local(LocalDecl { ty: lin_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let lin_p = b.local_place(lin);
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x1), args: List::EMPTY });
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(lin), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(lin_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+    b.start(bb1);
+    let drop_s = b.terminate(StmtKind::Drop { place: lin_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+    b.start(bb2);
+    b.push(StmtKind::StorageDead(lin), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build body");
+    let v = verify(&input).expect("verify");
+    let out = elaborate_with_inits_drop_with(
+        v,
+        &[(drop_s, MoveInitState::Init)],
+        bool_ty,
+        ptys,
+        |_| NeedsDrop::Yes,
+        |_, _| None,
+        |s| if s == drop_s { DropWithPlan::Elide } else { DropWithPlan::Normal },
+        StructuralDropTree::default(),
+        a,
+    )
+    .expect("Elide elaboration succeeds");
+    let ov = verify(&out).expect("Elide body verifies");
+    assert!(matches!(ov.stmt(ov.terminator(bb1)).kind, StmtKind::Goto(t) if t == bb2));
+    for s in 0..ov.stmts() {
+        assert!(!matches!(ov.stmt(Stmt(s)).kind, StmtKind::Drop { .. }), "no Drop rows should remain");
+    }
+}
+
+#[test]
+fn drop_with_structural_3_field_struct_reverse_order_with_unwind_ladder() {
+    use blaze_body::body::{PNode, PTys};
+    use crate::{
+        DropWithCtxTy, MoveInitState, StructuralDropNode, StructuralDropTree, StructuralField,
+        StructuralProj, elaborate_with_inits_drop_with,
+    };
+
+    let a = Global;
+    let nodes = [
+        PNode::Tuple(List::EMPTY),
+        PNode::Bool,
+        PNode::Adt(ItemKey(0xc1), List::EMPTY), // Ctx
+        PNode::Ref(Mutbl::Not, PTy(2)),         // &Ctx
+        PNode::Adt(ItemKey(0xb1), List::EMPTY), // Buf
+        PNode::Adt(ItemKey(0xa1), List::EMPTY), // Ast { a: Buf, b: Buf, c: Buf }
+    ];
+    let ptys = PTys::flat(&nodes, &[]);
+    let unit_ty = PTy(0);
+    let bool_ty = PTy(1);
+    let ctx_ref_ty = PTy(3);
+    let buf_ty = PTy(4);
+    let ast_ty = PTy(5);
+
+    let mut b = BodyBuilder::new_in(a);
+    let _ret = b.new_local(LocalDecl { ty: unit_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctx = b.new_local(LocalDecl { ty: ctx_ref_ty, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+    let ast = b.new_local(LocalDecl { ty: ast_ty, kind: LocalKind::Binding(PatId(0)), mutbl: Mutbl::Mut });
+    let ast_p = b.local_place(ast);
+    let f_make = b.callee(Callee::FnItem { key: ItemKey(0x2), args: List::EMPTY });
+    let bb0 = b.new_block(BlockKind::Normal);
+    let bb1 = b.new_block(BlockKind::Normal);
+    let bb2 = b.new_block(BlockKind::Normal);
+    b.start(bb0);
+    b.push(StmtKind::StorageLive(ast), Span::default());
+    let no_args = b.operands(&[]);
+    b.terminate(
+        StmtKind::Call { callee: f_make, args: no_args, dest: Some(ast_p), target: Some(bb1), unwind: Unwind::Continue },
+        Span::default(),
+    );
+    b.start(bb1);
+    let drop_s = b.terminate(StmtKind::Drop { place: ast_p, target: bb2, unwind: Unwind::Continue }, Span::default());
+    b.start(bb2);
+    b.push(StmtKind::StorageDead(ast), Span::default());
+    b.terminate(StmtKind::Return, Span::default());
+
+    let input = b.finish().expect("build body");
+    let v = verify(&input).expect("verify");
+    let dw_key = ItemKey(0xd009);
+    let leaf = StructuralDropNode::DropWith {
+        callee: DropWithCallee::Method {
+            key: dw_key,
+            self_ty: buf_ty,
+            ctx_ty: DropWithCtxTy::Direct(ctx_ref_ty),
+        },
+        context_local: ctx,
+        pass: DropWithContextPass::CopyLocal,
+        unit_ty: Some(unit_ty),
+    };
+    let s_nodes = [
+        leaf,
+        StructuralDropNode::Fields { start: 0, end: 3 },
+    ];
+    let s_fields = [
+        StructuralField { proj: StructuralProj::Field { index: 2, ty: buf_ty }, node: 0, maybe_flag: false },
+        StructuralField { proj: StructuralProj::Field { index: 1, ty: buf_ty }, node: 0, maybe_flag: false },
+        StructuralField { proj: StructuralProj::Field { index: 0, ty: buf_ty }, node: 0, maybe_flag: false },
+    ];
+    let tree = StructuralDropTree {
+        nodes: &s_nodes,
+        fields: &s_fields,
+        arms: &[],
+        types: Some(ptys),
+    };
+
+    let out = elaborate_with_inits_drop_with(
+        v,
+        &[(drop_s, MoveInitState::Init)],
+        bool_ty,
+        ptys,
+        |_| NeedsDrop::No,
+        |_, _| None,
+        |s| if s == drop_s { DropWithPlan::Structural { root: 1 } } else { DropWithPlan::Normal },
+        tree,
+        a,
+    )
+    .expect("Structural elaboration succeeds");
+    let ov = verify(&out).expect("Structural body verifies");
+
+    // Walk normal-path drops from bb1 and verify exact reverse field order: .2, .1, .0!
+    let mut dropped_fields = Vec::new();
+    let mut cur = bb1;
+    for _ in 0..16 {
+        match ov.stmt(ov.terminator(cur)).kind {
+            StmtKind::Goto(next) => cur = next,
+            StmtKind::Call { callee, args, target: Some(next), .. }
+                if matches!(ov.callee(callee), Callee::Method { key, .. } if key == dw_key) =>
+            {
+                let ops: Vec<Operand> = ov.ops(args).collect();
+                let Operand::Move(p) = ops[0] else { panic!("expected Move(field)") };
+                let Some(Proj::Field { index, .. }) = ov.place(p).proj else { panic!("expected Field proj") };
+                dropped_fields.push(index);
+                cur = next;
+            }
+            StmtKind::Return => break,
+            other => panic!("unexpected terminator on normal path: {other:?}"),
+        }
+    }
+    assert_eq!(dropped_fields, vec![2, 1, 0], "expected reverse field drop order [2, 1, 0]");
 }

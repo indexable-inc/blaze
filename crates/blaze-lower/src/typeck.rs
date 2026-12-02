@@ -2143,7 +2143,7 @@ pub fn collect_type_regions(v: &View<'_>, root: TypeId, out: &mut [Name]) -> Res
                 }
             }
             TypeRef::Tuple(l) | TypeRef::Union(l) => {
-                for &id in v.ids(l)? {
+                for &id in v.ids(l)?.iter().rev() {
                     if sp < stack.len() {
                         stack[sp] = TypeId(id);
                         sp += 1;
@@ -2152,9 +2152,9 @@ pub fn collect_type_regions(v: &View<'_>, root: TypeId, out: &mut [Name]) -> Res
             }
             TypeRef::Path(p) => {
                 let path = v.path(p)?;
-                for &row in v.rows(path.segments)? {
+                for &row in v.rows(path.segments)?.iter().rev() {
                     let seg = Segment::decode(row)?;
-                    for &arg_row in v.rows(seg.args)? {
+                    for &arg_row in v.rows(seg.args)?.iter().rev() {
                         if let GenericArg::Type(t) = GenericArg::decode(arg_row)? {
                             if sp < stack.len() {
                                 stack[sp] = t;

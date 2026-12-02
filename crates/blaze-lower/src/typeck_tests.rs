@@ -2274,3 +2274,26 @@ fn cfg_version_starlark_map_simd_converts_to_typeck() {
             .unwrap_or_else(|e| panic!("nightly={nightly}: to_typeck refused: {e:?}"));
     }
 }
+
+#[test]
+fn g6_collect_type_regions_preserves_left_to_right_multi_region_order() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let src = "fn pair(p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
+    let body = crate::lower_signature(src, Edition::E2024, &mut NoCfg, alloc)
+        .expect("lower multi-region fn");
+    let view = body.view();
+    assert!(view.diags.is_empty(), "unexpected diags: {:?}", view.diags);
+    let ret_ty = view.head_opt(crate::columns::head::TY).map(TypeId).expect("return type present");
+    let mut ret_regs = [blaze_typeck::Name(0); 8];
+    let rn = crate::typeck::collect_type_regions(&view, ret_ty, &mut ret_regs).expect("collect ret regions");
+    assert_eq!(rn, 2, "must collect both r1 and r2 from return tuple");
+    let params = view.list(crate::columns::head::PARAMS);
+    let prm = crate::form::Param::decode(view.rows(params).expect("params")[0]).expect("param 0");
+    let mut prm_regs = [blaze_typeck::Name(0); 8];
+    let pn = crate::typeck::collect_type_regions(&view, prm.ty.expect("param ty"), &mut prm_regs)
+        .expect("collect param regions");
+    assert_eq!(pn, 2, "must collect both r1 and r2 from param tuple");
+    assert_eq!(ret_regs[..rn], prm_regs[..pn], "param and return regions match in order");
+    assert_ne!(ret_regs[0], ret_regs[1], "distinct regions r1 and r2");
+}

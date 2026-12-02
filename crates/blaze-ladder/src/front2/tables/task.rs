@@ -3756,7 +3756,7 @@ mod kept_body_tests {
         body: blaze_body::Verified<'a>,
         tys: blaze_typeck::PTys<'a>,
         plans: AVec<'a, (blaze_body::Stmt, PreDrop<'a>)>,
-        drop_with_plans: AVec<'a, (blaze_body::Stmt, blaze_body_drops::DropWithPlan)>,
+        drop_with_plans: crate::front2::drop_with::BodyDropWithPlans<'a>,
         bool_ty: blaze_typeck::PTy,
         alloc: Alloc<'a>,
     }
@@ -3784,7 +3784,7 @@ mod kept_body_tests {
                 local_region_owners,
                 alloc,
             )
-            .unwrap_or_else(|_| AVec::new_in(alloc));
+            .unwrap_or_else(|_| crate::front2::drop_with::BodyDropWithPlans::empty_in(alloc));
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
                 for (idx, n) in tys.nodes().enumerate() {
                     if *n == want {
@@ -3933,7 +3933,7 @@ mod kept_body_tests {
                 let stmt = blaze_body::Stmt(s);
                 let blaze_body::StmtKind::Drop { place, .. } = body.stmt(stmt).kind else { continue };
                 let (Some(fs), Some(fp)) = (proj.flow_stmt(stmt), proj.flow_place(place)) else {
-                    let is_dw = drop_with_plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0).is_ok();
+                    let is_dw = drop_with_plans.plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0).is_ok();
                     plans.push((stmt, if is_dw { PreDrop::Maybe } else { PreDrop::Init }));
                     continue;
                 };
@@ -4168,10 +4168,11 @@ mod kept_body_tests {
         }
 
         fn drop_with(&self, drop: blaze_body::Stmt) -> blaze_body_drops::DropWithPlan {
-            match self.drop_with_plans.binary_search_by_key(&drop.0, |&(s, _)| s.0) {
-                Ok(idx) => self.drop_with_plans[idx].1,
-                Err(_) => blaze_body_drops::DropWithPlan::Normal,
-            }
+            self.drop_with_plans.plan_for(drop)
+        }
+
+        fn structural_drops(&self) -> blaze_body_drops::StructuralDropTree<'_> {
+            self.drop_with_plans.tree()
         }
     }
 

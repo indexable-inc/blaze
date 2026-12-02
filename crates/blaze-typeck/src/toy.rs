@@ -164,6 +164,7 @@ impl World for ToyWorld {
             using_params: &[],
             explicit_empty_using: false,
             return_region: None,
+            return_regions: &[],
             param_regions: &[],
             param_views: &[],
             inputs: &self.sig_inputs,

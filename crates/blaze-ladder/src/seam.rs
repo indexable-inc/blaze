@@ -237,6 +237,17 @@ pub trait FrontEnd {
     fn adt_is_linear(&self, _adt: ItemKey) -> bool {
         false
     }
+    /// Whether ADT `adt` is a bulk-reclaimed bump allocator (`#[blaze::bump_alloc]` on the ADT,
+    /// or implements `#[lang = "blaze_bump_alloc"]` `BumpAlloc`), allowing 0-instruction elision
+    /// of `DropWith` calls on `!needs_drop` payloads.
+    fn adt_is_bump_alloc(
+        &self,
+        _i: usize,
+        _adt: ItemKey,
+        _alloc: Alloc<'_>,
+    ) -> Result<bool, ResolveError> {
+        Ok(false)
+    }
     /// The type table holding [`Self::drop_with_impls`] pattern `PTy`s (may be live `store.tys`
     /// after `make_asked` fills impl headers on demand).
     fn drop_with_types(&self) -> PTys<'_> {
