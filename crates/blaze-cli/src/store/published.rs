@@ -80,9 +80,8 @@ pub const TEST_RECEIPT_SET_DOMAIN: &str = "blaze-cli test receipt set 1";
 #[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote SuiteReceipt target wired in Phase 3"))]
 pub const TEST_RECEIPT_TARGET: &str = "ws-tests";
 
-const BZTS_MAGIC: [u8; 4] = *b"BZTS";
-const BZTS_VERSION: u32 = 4;
-const BZTS_HEADER_LEN: usize = 4 + 4 + 32 * 5 + 4 * 7;
+use crate::test_cache::{STATE_MAGIC as SUITE_STATE_MAGIC, STATE_VERSION as SUITE_STATE_VERSION};
+const SUITE_STATE_HEADER_LEN: usize = 4 + 4 + 32 * 5 + 4 * 7;
 
 /// Stack-allocated 64-byte lowercase hexadecimal spelling of a [`ContentId`] (zero heap alloc).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -593,14 +592,14 @@ pub struct TestReceiptWalk {
     pub skipped_non_pass: u32,
 }
 
-/// Validates a `BZTS` v4 header, checks `expected_suite_cert`, and extracts `(head_key, postings_key)`.
+/// Validates a `BZSR` v4 `SuiteReceipt` header, checks `expected_suite_cert`, and extracts `(head_key, postings_key)`.
 pub(crate) fn parse_bzts_v4_header(bytes: &[u8], expected_suite_cert: &[u8; 32]) -> Option<(CasKey, CasKey)> {
-    if bytes.len() < BZTS_HEADER_LEN || bytes.get(0..4) != Some(&BZTS_MAGIC) {
+    if bytes.len() < SUITE_STATE_HEADER_LEN || bytes.get(0..4) != Some(&SUITE_STATE_MAGIC) {
         return None;
     }
     let mut ver_arr = [0u8; 4];
     ver_arr.copy_from_slice(bytes.get(4..8)?);
-    if u32::from_le_bytes(ver_arr) != BZTS_VERSION {
+    if u32::from_le_bytes(ver_arr) != SUITE_STATE_VERSION {
         return None;
     }
     if bytes.get(40..72) != Some(&expected_suite_cert[..]) {
@@ -797,10 +796,12 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
         return ToolchainRecordKind::Expansion;
     }
     if ReservedTag::Code.is(tag) {
-        if bytes.starts_with(b"BLZLIR02") {
+        if bytes.starts_with(blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC) {
             return ToolchainRecordKind::Lir;
         }
-        if bytes.starts_with(&blaze_ladder::code_records::ENTRY_MAGIC) || bytes.starts_with(b"BLZOLT01") {
+        if bytes.starts_with(&blaze_ladder::code_records::ENTRY_MAGIC)
+            || bytes.starts_with(blaze_ladder::run::make_one::export_lto::LTO_SCC_CACHE_MAGIC)
+        {
             return ToolchainRecordKind::CodeEntry;
         }
         if blaze_code::record::CodeView::read(bytes).is_ok() {
@@ -1196,9 +1197,9 @@ mod tests {
         postings_key: CasKey,
         alloc: blaze_own::Alloc<'_>,
     ) -> AVec<'_, u8> {
-        let mut out = OwnVec::with_capacity_in(super::BZTS_HEADER_LEN, alloc);
-        out.extend_from_slice(&super::BZTS_MAGIC);
-        out.extend_from_slice(&super::BZTS_VERSION.to_le_bytes());
+        let mut out = OwnVec::with_capacity_in(super::SUITE_STATE_HEADER_LEN, alloc);
+        out.extend_from_slice(&super::SUITE_STATE_MAGIC);
+        out.extend_from_slice(&super::SUITE_STATE_VERSION.to_le_bytes());
         out.extend_from_slice(&[0x11; 32]); // cert
         out.extend_from_slice(&suite_cert);
         out.extend_from_slice(&[0x22; 32]); // tools_digest

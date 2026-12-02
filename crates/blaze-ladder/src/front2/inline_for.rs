@@ -415,10 +415,12 @@ enum AggShape {
     Struct(ItemKey),
 }
 
-/// One enum variant's declaration name, constructor shape, and field names (empty for unit,
-/// `"0"`, `"1"`, ... for tuple, declared identifier names for braced).
+/// One enum variant's declaration name, optional `#[blaze::tag("...")]` wire string, constructor
+/// shape, and field names (empty for unit, `"0"`, `"1"`, ... for tuple, declared identifier names
+/// for braced).
 struct EnumVariantSpec<'a> {
     name: AString<'a>,
+    tag: Option<AString<'a>>,
     ctor: tc::CtorKind,
     fields: AVec<'a, AString<'a>>,
 }
@@ -545,11 +547,16 @@ fn write_ascii_lower(out: &mut AString<'_>, s: &str) {
     }
 }
 
-/// Writes `s` converted from PascalCase / camelCase / acronym identifiers into `snake_case`
-/// (UTF-8 safe: preserves non-ASCII characters verbatim).
-/// Examples: `"Inspector"` -> `"inspector"`, `"OnDeleteCascade"` -> `"on_delete_cascade"`,
-/// `"HTTPServer"` -> `"http_server"`, `"F32"` -> `"f32"`.
-fn write_snake_case(out: &mut AString<'_>, s: &str) {
+/// Writes `s` converted from PascalCase / camelCase / acronym identifiers into separated words
+/// using separator `sep` (`'_'` or `'-'`) and ASCII case controlled by `upper` (`false` for
+/// `snake_case` / `kebab-case`, `true` for `SCREAMING_SNAKE_CASE`). Preserves non-ASCII
+/// characters verbatim.
+///
+/// Examples:
+/// - `snake`: `"OnDeleteCascade"` -> `"on_delete_cascade"`, `"HTTPServer"` -> `"http_server"`
+/// - `kebab`: `"OnDeleteCascade"` -> `"on-delete-cascade"`, `"HTTPServer"` -> `"http-server"`
+/// - `screaming`: `"OnDeleteCascade"` -> `"ON_DELETE_CASCADE"`, `"HTTPServer"` -> `"HTTP_SERVER"`
+fn write_separated_case(out: &mut AString<'_>, s: &str, sep: char, upper: bool) {
     let mut iter = s.chars().peekable();
     let mut prev: Option<char> = None;
     while let Some(ch) = iter.next() {
@@ -557,20 +564,104 @@ fn write_snake_case(out: &mut AString<'_>, s: &str) {
             if let Some(p) = prev {
                 let next = iter.peek().copied();
                 let boundary = p != '_'
+                    && p != '-'
                     && (p.is_ascii_lowercase()
                         || p.is_ascii_digit()
                         || !p.is_ascii()
                         || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase())));
                 if boundary {
-                    out.push('_');
+                    out.push(sep);
                 }
             }
-            out.push(ch.to_ascii_lowercase());
+            out.push(if upper { ch } else { ch.to_ascii_lowercase() });
+        } else if ch == '_' {
+            out.push(sep);
+        } else if upper && ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
         } else {
             out.push(ch);
         }
         prev = Some(ch);
     }
+}
+
+/// Writes `s` converted into `snake_case` via [`write_separated_case`].
+fn write_snake_case(out: &mut AString<'_>, s: &str) {
+    write_separated_case(out, s, '_', false);
+}
+
+/// Writes `s` converted into `kebab-case` via [`write_separated_case`].
+fn write_kebab_case(out: &mut AString<'_>, s: &str) {
+    write_separated_case(out, s, '-', false);
+}
+
+/// Writes `s` converted into `SCREAMING_SNAKE_CASE` via [`write_separated_case`].
+fn write_screaming_case(out: &mut AString<'_>, s: &str) {
+    write_separated_case(out, s, '_', true);
+}
+
+/// Writes `s` escaped for inside a Rust double-quoted string literal (`"..."`).
+fn write_rust_str_escaped(out: &mut AString<'_>, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Extracts the string literal argument of `#[blaze::tag("...")]` or `#[blaze::tag = "..."]`.
+fn parse_tag_attr_str<'a>(args: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+    let mut inner = args.trim();
+    if let Some(stripped) = inner.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        inner = stripped.trim();
+    } else if let Some(stripped) = inner.strip_prefix('=') {
+        inner = stripped.trim();
+    }
+    if let Some(body) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = OwnString::with_capacity_in(body.len(), alloc);
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if let Some(rest) = inner.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = rest.get(hashes..)?;
+        let body_and_end = after_hashes.strip_prefix('"')?;
+        let end_len = 1 + hashes;
+        if body_and_end.len() < end_len {
+            return None;
+        }
+        let split = body_and_end.len() - end_len;
+        let tail = body_and_end.get(split..)?;
+        if !tail.starts_with('"') || !tail.as_bytes()[1..].iter().all(|&b| b == b'#') {
+            return None;
+        }
+        let body = body_and_end.get(..split)?;
+        let mut out = OwnString::with_capacity_in(body.len(), alloc);
+        out.push_str(body);
+        return Some(out);
+    }
+    None
 }
 
 /// Typed failure while extracting or rendering an enum `inline for` / `variants::<E>()` site.
@@ -622,10 +713,10 @@ impl EnumRenderError {
             EnumRenderError::ReadRecordBindRange => "could not read enum inline for record pattern binding range",
             EnumRenderError::SliceRecordBind => "could not slice enum inline for record pattern binding",
             EnumRenderError::BadEnumRecordField => {
-                "enum inline for record pattern fields must be drawn from: name, lower, snake, index, payload"
+                "enum inline for record pattern fields must be drawn from: name, lower, snake, kebab, screaming, tag, index, payload"
             }
             EnumRenderError::BadVariantsRecordField => {
-                "variants::<E>() record pattern fields must be drawn from: name, lower, snake, index, value"
+                "variants::<E>() record pattern fields must be drawn from: name, lower, snake, kebab, screaming, tag, index, value"
             }
             EnumRenderError::ReadEnumPat => "could not read enum inline for pattern",
             EnumRenderError::ReadTupleElems => "could not read enum tuple pattern elements",
@@ -676,14 +767,31 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
     let Ok(head_spell) = Spelling::of(&head_view) else {
         return Err(EnumRenderError::SpellVariantNames);
     };
+    let head_variants = head_view.rows(head_view.list(blaze_lower::head::FIELDS)).unwrap_or(&[]);
     let mut variants: AVec<'a, EnumVariantSpec<'a>> =
         OwnVec::with_capacity_in(adt.variants.len(), alloc);
-    for v in adt.variants.iter() {
+    for (vi, v) in adt.variants.iter().enumerate() {
         let Ok(v_text) = head_spell.get(v.name) else {
             return Err(EnumRenderError::UnspelledVariantName);
         };
         let mut name = OwnString::with_capacity_in(v_text.len(), alloc);
         name.push_str(v_text);
+        let mut tag: Option<AString<'a>> = None;
+        if let Some(&v_node) = head_variants.get(vi)
+            && let Ok(lv) = blaze_lower::Variant::decode(v_node)
+            && let Ok(attr_rows) = head_view.rows(lv.attrs)
+        {
+            for &attr_node in attr_rows {
+                if let Ok(attr) = head_view.attr(attr_node)
+                    && let Ok(path) = head_view.text_at(attr.path)
+                    && matches!(path.trim(), "blaze::tag" | "::blaze::tag")
+                    && let Ok(args) = head_view.text_at(attr.args)
+                    && let Some(parsed) = parse_tag_attr_str(args, alloc)
+                {
+                    tag = Some(parsed);
+                }
+            }
+        }
         let Some(adt_fields) = adt.fields.get(v.fields.range()) else {
             return Err(EnumRenderError::FieldRangeOutOfBounds);
         };
@@ -708,7 +816,7 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
                 }
             }
         }
-        variants.push(EnumVariantSpec { name, ctor: v.ctor, fields });
+        variants.push(EnumVariantSpec { name, tag, ctor: v.ctor, fields });
     }
     Ok(variants)
 }
@@ -1212,6 +1320,9 @@ enum EnumFieldKind {
     Name,
     Lower,
     Snake,
+    Kebab,
+    Screaming,
+    Tag,
     Index,
     Payload,
     Value,
@@ -1295,6 +1406,9 @@ fn parse_enum_record_pat<'v, 'a>(
             "name" => EnumFieldKind::Name,
             "lower" => EnumFieldKind::Lower,
             "snake" => EnumFieldKind::Snake,
+            "kebab" => EnumFieldKind::Kebab,
+            "screaming" => EnumFieldKind::Screaming,
+            "tag" => EnumFieldKind::Tag,
             "index" => EnumFieldKind::Index,
             "payload" if allow_payload => EnumFieldKind::Payload,
             "value" if !allow_payload => EnumFieldKind::Value,
@@ -1409,12 +1523,14 @@ fn parse_variants_pat<'v, 'a>(
     }
 }
 
-/// Emits one metadata binding (`name` / `lower` / `snake` / `index`) for `variant` at `idx`.
+/// Emits one metadata binding (`name` / `lower` / `snake` / `kebab` / `screaming` / `tag` /
+/// `index`) for `variant` at `idx`.
 fn write_enum_meta_binding(
     out: &mut AString<'_>,
     kind: EnumFieldKind,
     pat_src: &str,
     raw_variant_name: &str,
+    tag: Option<&str>,
     idx: usize,
 ) {
     let disp = display_variant_name(raw_variant_name);
@@ -1432,6 +1548,21 @@ fn write_enum_meta_binding(
             write_snake_case(out, disp);
             out.push_str("\"; ");
         }
+        EnumFieldKind::Kebab => {
+            let _ = write!(out, "let {pat_src}: &'static str = \"");
+            write_kebab_case(out, disp);
+            out.push_str("\"; ");
+        }
+        EnumFieldKind::Screaming => {
+            let _ = write!(out, "let {pat_src}: &'static str = \"");
+            write_screaming_case(out, disp);
+            out.push_str("\"; ");
+        }
+        EnumFieldKind::Tag => {
+            let _ = write!(out, "let {pat_src}: &'static str = \"");
+            write_rust_str_escaped(out, tag.unwrap_or(disp));
+            out.push_str("\"; ");
+        }
         EnumFieldKind::Index => {
             let _ = write!(out, "let {pat_src}: usize = {idx}usize; ");
         }
@@ -1439,14 +1570,25 @@ fn write_enum_meta_binding(
     }
 }
 
-/// Emits the metadata fields `name: "...", lower: "...", snake: "...", index: {idx}usize`
+/// Emits the metadata fields `name`, `lower`, `snake`, `kebab`, `screaming`, `tag`, and `index`
 /// inside a typed variant descriptor record literal.
-fn write_descriptor_meta_fields(out: &mut AString<'_>, raw_variant_name: &str, idx: usize) {
+fn write_descriptor_meta_fields(
+    out: &mut AString<'_>,
+    raw_variant_name: &str,
+    tag: Option<&str>,
+    idx: usize,
+) {
     let disp = display_variant_name(raw_variant_name);
     let _ = write!(out, "name: \"{disp}\", lower: \"");
     write_ascii_lower(out, disp);
     out.push_str("\", snake: \"");
     write_snake_case(out, disp);
+    out.push_str("\", kebab: \"");
+    write_kebab_case(out, disp);
+    out.push_str("\", screaming: \"");
+    write_screaming_case(out, disp);
+    out.push_str("\", tag: \"");
+    write_rust_str_escaped(out, tag.unwrap_or(disp));
     let _ = write!(out, "\", index: {idx}usize");
 }
 
@@ -1563,7 +1705,7 @@ fn render_enum_unrolled<'a>(
             EnumValuePat::Wild => {}
             EnumValuePat::Descriptor(pat_src) => {
                 let _ = write!(out, "let {pat_src} = {{ ");
-                write_descriptor_meta_fields(&mut out, variant.name.as_str(), v_idx);
+                write_descriptor_meta_fields(&mut out, variant.name.as_str(), variant.tag.as_deref(), v_idx);
                 if needs_payload {
                     out.push_str(", payload: ");
                     write_enum_payload_expr(&mut out, variant, round, site_idx);
@@ -1577,7 +1719,14 @@ fn render_enum_unrolled<'a>(
                         write_enum_payload_expr(&mut out, variant, round, site_idx);
                         out.push_str("; ");
                     } else {
-                        write_enum_meta_binding(&mut out, b.kind, b.pat_src, variant.name.as_str(), v_idx);
+                        write_enum_meta_binding(
+                            &mut out,
+                            b.kind,
+                            b.pat_src,
+                            variant.name.as_str(),
+                            variant.tag.as_deref(),
+                            v_idx,
+                        );
                     }
                 }
             }
@@ -1628,7 +1777,7 @@ fn render_variants_unrolled<'a>(
             VariantsPat::Wild => {}
             VariantsPat::Descriptor(pat_src) => {
                 let _ = write!(out, "let {pat_src} = {{ ");
-                write_descriptor_meta_fields(&mut out, variant.name.as_str(), v_idx);
+                write_descriptor_meta_fields(&mut out, variant.name.as_str(), variant.tag.as_deref(), v_idx);
                 if is_unit {
                     let _ = write!(out, ", value: <{ty_src}>::");
                     write_rust_ident(&mut out, variant.name.as_str());
@@ -1642,7 +1791,14 @@ fn render_variants_unrolled<'a>(
                         write_rust_ident(&mut out, variant.name.as_str());
                         out.push_str("; ");
                     } else {
-                        write_enum_meta_binding(&mut out, b.kind, b.pat_src, variant.name.as_str(), v_idx);
+                        write_enum_meta_binding(
+                            &mut out,
+                            b.kind,
+                            b.pat_src,
+                            variant.name.as_str(),
+                            variant.tag.as_deref(),
+                            v_idx,
+                        );
                     }
                 }
             }
@@ -2827,10 +2983,8 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
                 match &pat {
                     VariantsPat::Wild => {}
                     VariantsPat::Descriptor(pat_src) => {
-                        let _ = write!(
-                            out,
-                            "let {pat_src} = {{ name: \"\", lower: \"\", snake: \"\", index: 0usize"
-                        );
+                        let _ = write!(out, "let {pat_src} = {{ ");
+                        write_descriptor_meta_fields(&mut out, "", None, 0);
                         if bound == EnumBound::UnitEnum {
                             let _ = write!(out, ", value: {{ let __blaze_v: {ty_src} = loop {{}}; __blaze_v }}");
                         }
@@ -2841,7 +2995,7 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
                             if matches!(b.kind, EnumFieldKind::Value) {
                                 let _ = write!(out, "let {}: {ty_src} = loop {{}}; ", b.pat_src);
                             } else {
-                                write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", 0);
+                                write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", None, 0);
                             }
                         }
                     }
@@ -2887,14 +3041,13 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
                 match &pat {
                     EnumValuePat::Wild => {}
                     EnumValuePat::Descriptor(pat_src) => {
-                        let _ = write!(
-                            out,
-                            "let {pat_src} = {{ name: \"\", lower: \"\", snake: \"\", index: 0usize }}; "
-                        );
+                        let _ = write!(out, "let {pat_src} = {{ ");
+                        write_descriptor_meta_fields(&mut out, "", None, 0);
+                        out.push_str(" }; ");
                     }
                     EnumValuePat::Fields(binds) => {
                         for b in binds.iter() {
-                            write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", 0);
+                            write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", None, 0);
                         }
                     }
                 }
@@ -3911,7 +4064,7 @@ pub extern \"C\" fn main() -> i32 {
     }
 
     #[test]
-    fn enum_case_helpers_format_lower_and_snake() {
+    fn enum_case_helpers_format_lower_snake_kebab_and_screaming() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let lower_of = |s: &str| {
@@ -3924,6 +4077,16 @@ pub extern \"C\" fn main() -> i32 {
             write_snake_case(&mut out, s);
             out
         };
+        let kebab_of = |s: &str| {
+            let mut out = OwnString::new_in(alloc);
+            write_kebab_case(&mut out, s);
+            out
+        };
+        let screaming_of = |s: &str| {
+            let mut out = OwnString::new_in(alloc);
+            write_screaming_case(&mut out, s);
+            out
+        };
         assert_eq!(lower_of("Inspector").as_str(), "inspector");
         assert_eq!(lower_of("OnDeleteCascade").as_str(), "ondeletecascade");
         assert_eq!(snake_of("Inspector").as_str(), "inspector");
@@ -3932,6 +4095,106 @@ pub extern \"C\" fn main() -> i32 {
         assert_eq!(snake_of("HTTPServer").as_str(), "http_server");
         assert_eq!(snake_of("F32").as_str(), "f32");
         assert_eq!(snake_of("Vec2D").as_str(), "vec2_d");
+        assert_eq!(kebab_of("Inspector").as_str(), "inspector");
+        assert_eq!(kebab_of("ViewKind").as_str(), "view-kind");
+        assert_eq!(kebab_of("OnDeleteCascade").as_str(), "on-delete-cascade");
+        assert_eq!(kebab_of("HTTPServer").as_str(), "http-server");
+        assert_eq!(kebab_of("A_B").as_str(), "a-b");
+        assert_eq!(screaming_of("Inspector").as_str(), "INSPECTOR");
+        assert_eq!(screaming_of("ViewKind").as_str(), "VIEW_KIND");
+        assert_eq!(screaming_of("OnDeleteCascade").as_str(), "ON_DELETE_CASCADE");
+        assert_eq!(screaming_of("HTTPServer").as_str(), "HTTP_SERVER");
+        assert_eq!(screaming_of("F32").as_str(), "F32");
+        assert_eq!(
+            parse_tag_attr_str("(\"--emit-mir\")", alloc).as_deref(),
+            Some("--emit-mir")
+        );
+        assert_eq!(
+            parse_tag_attr_str("= \"aarch64-apple-darwin\"", alloc).as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(
+            parse_tag_attr_str("(r#\"BLAZE_HOME\"#)", alloc).as_deref(),
+            Some("BLAZE_HOME")
+        );
+    }
+
+    #[test]
+    fn enum_reflection_kebab_screaming_and_blaze_tag_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_eq(a: &'static str, b: &'static str) -> bool {
+    let pa = unsafe { StrWide { s: a }.parts };
+    let pb = unsafe { StrWide { s: b }.parts };
+    if pa.len != pb.len { return false; }
+    let mut i: usize = 0;
+    while i < pa.len {
+        let ba = unsafe { *((pa.ptr as usize + i) as *const u8) };
+        let bb = unsafe { *((pb.ptr as usize + i) as *const u8) };
+        if ba != bb { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+enum MyOpt<T> { None, Some(T) }
+
+enum WireVocab {
+    #[blaze::tag(\"--emit-mir\")]
+    EmitMir,
+    #[blaze::tag(\"aarch64-apple-darwin\")]
+    MacArm64,
+    #[blaze::tag(\"BLAZE_HOME\")]
+    BlazeHome,
+    PlainItem,
+}
+impl Copy for WireVocab {}
+
+fn as_kebab<E>(v: E) -> &'static str {
+    inline for arm in v { arm.kebab }
+}
+
+fn as_screaming<E>(v: E) -> &'static str {
+    inline for arm in v { arm.screaming }
+}
+
+fn as_tag<E>(v: E) -> &'static str {
+    inline for arm in v { arm.tag }
+}
+
+fn from_tag<E>(s: &'static str) -> MyOpt<E> {
+    inline for { tag, value } in variants::<E>() {
+        if str_eq(s, tag) {
+            return MyOpt::Some(value);
+        }
+    }
+    MyOpt::None
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+    if str_eq(as_kebab(WireVocab::EmitMir), \"emit-mir\") { score = score + 1; }
+    if str_eq(as_screaming(WireVocab::BlazeHome), \"BLAZE_HOME\") { score = score + 2; }
+    if str_eq(as_tag(WireVocab::EmitMir), \"--emit-mir\") { score = score + 4; }
+    if str_eq(as_tag(WireVocab::MacArm64), \"aarch64-apple-darwin\") { score = score + 8; }
+    if str_eq(as_tag(WireVocab::PlainItem), \"PlainItem\") { score = score + 16; }
+    if let MyOpt::Some(WireVocab::MacArm64) = from_tag::<WireVocab>(\"aarch64-apple-darwin\") {
+        score = score + 32;
+    }
+    if let MyOpt::None = from_tag::<WireVocab>(\"unknown\") {
+        score = score + 64;
+    }
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(127)), "unexpected result: {got:?}");
     }
 
     #[test]

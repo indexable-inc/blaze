@@ -1395,8 +1395,8 @@ pub(crate) fn try_lower_unified_built_lir<'m>(
     })
 }
 
-/// `BLZLIR02` cached pre-LTO LIR magic (matches `blaze_ladder::run::make_one::export_lto`).
-const BLZLIR02_MAGIC: &[u8; 8] = b"BLZLIR02";
+/// `BLZLIR02` cached pre-LTO LIR magic (imported from `blaze_ladder::run::make_one::export_lto`).
+use blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC as BLZLIR02_MAGIC;
 
 fn trap_kind_to_byte(kind: blaze_code::record::TrapKind) -> u8 {
     use blaze_code::record::TrapKind;

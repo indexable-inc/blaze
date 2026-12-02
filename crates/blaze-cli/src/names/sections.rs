@@ -43,8 +43,8 @@
 
 use super::Global;
 
-/// The payload's first bytes.
-pub(crate) const MAGIC: [u8; 4] = *b"BZCS";
+/// The payload's first bytes (imported from `blaze_scope::scope_record::MAGIC`).
+pub(crate) const MAGIC: [u8; 4] = blaze_scope::scope_record::MAGIC;
 /// This form's number. Bump it, and names.rs's domains, at any change of the layout.
 /// 7: 32-byte `cells` rows (16-byte key + 16-byte digest prefix) and columnar `ItemsRecord` v14.
 pub(crate) const FORM: u32 = 7;

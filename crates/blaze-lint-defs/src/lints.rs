@@ -625,4 +625,8 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::raw_key_bytes", Warn, "detects a key digest fed by hand in a function that names a digest type: `.update(..)`/`.part(..)` of `to_le_bytes`, `to_ne_bytes` or `as_bytes`, or a `u32::MAX`/`u64::MAX`/`usize::MAX` sentinel, where `blaze_ids::key::KeyWriter` writes typed, tagged parts")
         .externally_loaded(),
+    l("blaze::fmt_idiom", Warn, "detects hand-rolled hex lookup tables, JSON control-character escapes, and byte-size/duration unit formatters outside `blaze-text`/`blaze-hex`, where `blaze_hex` and `blaze_text` provide canonical zero-alloc helpers")
+        .externally_loaded(),
+    l("blaze::string_dispatch", Warn, "detects a `match` with 5 or more string-literal arms outside parser functions and `#![blaze::spelling_table]` files, where an enum using `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs")
+        .externally_loaded(),
 ];

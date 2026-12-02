@@ -4108,7 +4108,7 @@ fn empty_obs_writes<'a>(alloc: Alloc<'a>) -> std::vec::Vec<ObserveWrite, Alloc<'
 mod boot_image_rt {
     use super::*;
 
-    const MAGIC: [u8; 8] = *b"BZBI01\0\0";
+    const MAGIC: [u8; 8] = blaze_launch::WARM_BOOT_IMAGE_MAGIC;
     const VERSION: u32 = 2;
     const HEADER_LEN: usize = 224;
     const NONE_U32: u32 = u32::MAX;

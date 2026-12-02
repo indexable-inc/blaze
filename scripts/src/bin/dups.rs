@@ -42,6 +42,8 @@ const DOC: &str = r#"dups: multi-tier Rust duplication & hill-climbing engine wi
                      prune      remove stale dismissals that no longer match in the current tree
                      write      write the per-crate ratchet list tools/ratchets/dups.txt
                      check      hold each crate's unreviewed duplicate count to tools/ratchets/dups.txt
+                     vocab-write write the cross-crate closed-vocabulary ratchet tools/ratchets/vocab.txt
+                     vocab-check hold cross-crate env/triple/--flag duplicates to tools/ratchets/vocab.txt
                      findings   print every unreviewed duplicate as a `blaze-findings/1` document
     root             checkout root (".")
     base             commit to compare ratchet rows against in `check`, or null
@@ -146,6 +148,13 @@ use blaze_sha256::Sha256;
 
 const SCRIPT: &str = "dups";
 const RATCHET_LIST: &str = "tools/ratchets/dups.txt";
+const VOCAB_RATCHET_LIST: &str = "tools/ratchets/vocab.txt";
+const VOCAB_RATCHET_HEADER: &str = "# Cross-crate repeated closed-vocabulary literals (`BLAZE_*`/`CARGO_*` env vars,\n\
+                                    # target triples, and `--flag-name` flags) outside test code, by crate\n\
+                                    # (AGENTS.md one-concept-one-home, rule 30).\n\
+                                    # Written by scripts/src/bin/dups.rs (`{\"command\": \"vocab-write\"}`).\n\
+                                    # crate\tvocab_dups\n";
+const VOCAB_INSTEAD_MSG: &str = "define each env var, target triple, or CLI flag once in a `bstd::vocab!` enum or shared `pub const` and import it everywhere else";
 const DEFAULT_DISMISSALS: &str = "tools/ratchets/dups-not.json";
 const DISMISSALS_SCHEMA: &str = "blaze-dups-not/1";
 const REPORT_SCHEMA: &str = "blaze-dups/1";
@@ -384,6 +393,8 @@ impl Input for Args {
                     "prune",
                     "write",
                     "check",
+                    "vocab-write",
+                    "vocab-check",
                     "findings",
                 ],
                 Some("scan"),
@@ -5624,9 +5635,160 @@ fn write_stdout_line(s: &str) {
     }
 }
 
+/// Classifies a non-test string literal into a closed-vocabulary category tracked by `vocab-check`:
+/// `BLAZE_*`/`CARGO_*` env vars, Rust target triples, and `--flag-name` CLI flags.
+fn classify_vocab_literal(s: &str) -> Option<&'static str> {
+    if (s.starts_with("BLAZE_") || s.starts_with("CARGO_"))
+        && s.len() > 6
+        && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Some("env");
+    }
+    if let Some(rest) = s.strip_prefix("--")
+        && rest.len() >= 2
+        && rest.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && !rest.ends_with('-')
+        && !rest.contains("--")
+        && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Some("flag");
+    }
+    if is_target_triple_literal(s) {
+        return Some("triple");
+    }
+    None
+}
+
+fn is_target_triple_literal(s: &str) -> bool {
+    const ARCHS: [&str; 17] = [
+        "aarch64", "x86_64", "arm64", "armv7", "i686", "i586", "riscv32", "riscv64", "wasm32",
+        "wasm64", "powerpc64", "powerpc64le", "s390x", "loongarch64", "mips64", "sparc64",
+        "nvptx64",
+    ];
+    const VENDORS_OR_OS: [&str; 14] = [
+        "apple", "unknown", "pc", "linux", "darwin", "windows", "freebsd", "none", "wasi",
+        "emscripten", "redox", "fuchsia", "ios", "macos",
+    ];
+    let mut parts = s.split('-');
+    let Some(arch) = parts.next() else { return false };
+    if !ARCHS.contains(&arch) {
+        return false;
+    }
+    let Some(second) = parts.next() else { return false };
+    let Some(third) = parts.next() else { return false };
+    let fourth = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if !valid_part(second) || !valid_part(third) || fourth.is_some_and(|f| !valid_part(f)) {
+        return false;
+    }
+    VENDORS_OR_OS.contains(&second) || VENDORS_OR_OS.contains(&third)
+}
+
+/// Scans all non-test `.rs` files in `args.dirs` and returns per-crate hits for closed-vocabulary
+/// literals (`BLAZE_*`/`CARGO_*`, target triples, `--flag-name`) repeated across `>= 2` crates.
+fn vocab_per_crate_hits(args: &Args, root: &Path) -> (usize, BTreeMap<String, Vec<ratchet::Hit<String>>>) {
+    let tests = Tests::new(SCRIPT);
+    let skip: HashSet<String> = args.skip.iter().cloned().collect();
+    let files = collect_sources(root, &args.dirs, &skip, args.include_examples, args.skip_generated, false, &tests);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
+    let empty_kinds: HashSet<ItemKind> = HashSet::new();
+    let mut raw_strings = Vec::new();
+    fan_out(
+        jobs,
+        &files,
+        |(sf, tlines)| {
+            extract_file(
+                sf,
+                tlines,
+                &empty_kinds,
+                args.min_lines,
+                args.min_tokens,
+                false,
+                false,
+                args.type_min_fields,
+                true,
+                false,
+            )
+        },
+        |mut chunk| {
+            raw_strings.append(&mut chunk.strings);
+        },
+    );
+    raw_strings.sort_by(|a, b| (&a.path, a.line, a.col).cmp(&(&b.path, b.line, b.col)));
+
+    // Group vocabulary literals by (category, text) -> per-crate first occurrence.
+    let mut by_vocab: BTreeMap<(&'static str, String), BTreeMap<String, (String, usize)>> = BTreeMap::new();
+    for occ in &raw_strings {
+        if let Some(cat) = classify_vocab_literal(&occ.text) {
+            by_vocab
+                .entry((cat, occ.text.clone()))
+                .or_default()
+                .entry(occ.krate.clone())
+                .or_insert_with(|| (occ.path.clone(), occ.line));
+        }
+    }
+
+    let mut groups = 0usize;
+    let mut out: BTreeMap<String, Vec<ratchet::Hit<String>>> = BTreeMap::new();
+    for ((cat, lit), crates) in by_vocab {
+        if crates.len() < 2 {
+            continue;
+        }
+        groups += 1;
+        for (krate, (path, line)) in crates {
+            out.entry(krate).or_default().push(ratchet::Hit {
+                path,
+                line,
+                what: format!("[vocab:{cat}] {lit:?}"),
+            });
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| (&a.path, a.line, &a.what).cmp(&(&b.path, b.line, &b.what)));
+    }
+    (groups, out)
+}
+
 fn cmd_main(args: Args) {
     let root = PathBuf::from(&args.root);
     let dismiss_path = root.join(&args.dismissals);
+
+    if args.command == "vocab-write" || args.command == "vocab-check" {
+        let (groups, hits) = vocab_per_crate_hits(&args, &root);
+        let total_hits: usize = hits.values().map(Vec::len).sum();
+        let summary = format!(
+            "{total_hits} cross-crate vocab duplicate entries across {} crates ({groups} distinct literals)",
+            hits.len()
+        );
+        let policy = Policy {
+            list: VOCAB_RATCHET_LIST,
+            noun: "cross-crate vocab duplicates",
+            instead: VOCAB_INSTEAD_MSG,
+            rule: RULE_MSG,
+            at_zero: &[],
+        };
+        let run = ratchet::Run {
+            script: SCRIPT,
+            policy: &policy,
+            header: VOCAB_RATCHET_HEADER,
+            root: &root,
+            write: args.command == "vocab-write",
+            base: args.base.as_deref(),
+            summary: &summary,
+        };
+        ratchet::write_or_check(
+            &run,
+            &hits,
+            |h| format!("{}:{} ({})", h.path, h.line, h.what),
+            |at| vocab_per_crate_hits(&args, at).1,
+        );
+        return;
+    }
 
     if args.command == "undismiss" {
         let mut target_ids = args.ids.clone();
@@ -6491,7 +6653,11 @@ pub fn profile_path(v: u32) -> (&'static str, String) {
     assert!(blaze_root.is_some(), "missed maximal shared structural substring `.acme/v2/`: got {shared_subs:?}");
     assert_eq!(blaze_root.unwrap().distinct_literals, 4, "expected 4 distinct literals under `.acme/v2/`");
     assert!(
-        !shared_subs.iter().any(|info| info.text == "acme/v2/" || info.text == ".acme/v2/s" || info.text.contains("cme/v2")),
+        !shared_subs.iter().any(|info| {
+            info.text == "acme/v2/"
+                || info.text == ".acme/v2/s"
+                || (info.text != ".acme/v2/" && info.text.contains("cme/v2"))
+        }),
         "noisy jagged or subsumed fragment emitted: {shared_subs:?}"
     );
 
@@ -6634,6 +6800,28 @@ pub fn profile_path(v: u32) -> (&'static str, String) {
         .expect("tier shorthand should parse");
     assert_eq!(parsed_tier.command, "summary");
     assert_eq!(parsed_tier.kinds, vec!["string".to_owned()]);
+
+    // 9. Verify `vocab-write` / `vocab-check` tracks cross-crate env vars, target triples, and `--flag-name`.
+    assert_eq!(classify_vocab_literal("BLAZE_HOME"), Some("env"));
+    assert_eq!(classify_vocab_literal("CARGO_MANIFEST_DIR"), Some("env"));
+    assert_eq!(classify_vocab_literal("aarch64-apple-darwin"), Some("triple"));
+    assert_eq!(classify_vocab_literal("x86_64-unknown-linux-gnu"), Some("triple"));
+    assert_eq!(classify_vocab_literal("--emit-mir"), Some("flag"));
+    assert_eq!(classify_vocab_literal("--"), None);
+    assert_eq!(classify_vocab_literal("plain-kebab"), None);
+
+    cmd_main(make_args("vocab-write"));
+    cmd_main(make_args("vocab-check"));
+    let (groups0, hits0) = vocab_per_crate_hits(&make_args("vocab-check"), root);
+    let mut a2 = fs::read_to_string(root.join("crates/alpha/src/lib.rs")).unwrap();
+    a2.push_str("\npub fn vocab_a() -> (&'static str, &'static str, &'static str) { (\"BLAZE_DEMO_VAR\", \"aarch64-apple-darwin\", \"--demo-flag\") }\n");
+    fs::write(root.join("crates/alpha/src/lib.rs"), a2).unwrap();
+    let mut b2 = fs::read_to_string(root.join("crates/beta/src/lib.rs")).unwrap();
+    b2.push_str("\npub fn vocab_b() -> (&'static str, &'static str, &'static str) { (\"BLAZE_DEMO_VAR\", \"aarch64-apple-darwin\", \"--demo-flag\") }\n");
+    fs::write(root.join("crates/beta/src/lib.rs"), b2).unwrap();
+    let (groups1, hits1) = vocab_per_crate_hits(&make_args("vocab-check"), root);
+    assert_eq!(groups1, groups0 + 3, "expected 3 new cross-crate vocab duplicate groups");
+    assert!(hits1.get("alpha").map_or(0, Vec::len) > hits0.get("alpha").map_or(0, Vec::len));
 }
 
 fn main() {

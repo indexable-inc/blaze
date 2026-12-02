@@ -36,7 +36,7 @@
 
 use blaze_drive::{Kind, Locate, Name, Part, Why};
 use blaze_ids::{ContentId, Hasher};
-use blaze_lint::{Findings, Geometry, Level, OwnHeads, OwnUnit, RootMarks, Rule, RuleSet, Scope, Span, Step, TestBits, UnitPlan, Units, Variants, VariantsView, statics_of_path};
+use blaze_lint::{Findings, Geometry, Level, OwnHeads, OwnUnit, RootMarks, Rule, RuleSet, Scope, Span, Step, TestBits, UnitPlan, Units, Variants, VariantsView, is_fmt_impl_path, statics_of_path};
 use blaze_own::{AVec, Alloc, Vec};
 use std::alloc::Global;
 
@@ -281,7 +281,8 @@ pub(crate) fn file_scope(path: &str) -> Scope {
         (_, Some(dir)) => bin_dir(dir),
         _ => false,
     };
-    Scope::file(if test { TestBits::CFG } else { TestBits::NONE }, bin_root, build_script)
+    let scope = Scope::file(if test { TestBits::CFG } else { TestBits::NONE }, bin_root, build_script);
+    if is_fmt_impl_path(path) { scope.in_fmt_impl() } else { scope }
 }
 
 /// Unit `at`'s name: its file's subject (signature.rs `file_subject`, of its real path) and,

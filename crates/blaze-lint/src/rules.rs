@@ -32,11 +32,13 @@ use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 pub(crate) mod capability_shadowed;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
+pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
 pub(crate) mod path_by_spelling;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
+pub(crate) mod string_dispatch;
 pub(crate) mod thread_bound_cache;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
@@ -54,6 +56,8 @@ pub(crate) const MODULES: &[&Module] = &[
     &thread_bound_cache::RULE,
     &freestanding_bound::RULE,
     &raw_key_bytes::RULE,
+    &fmt_idiom::RULE,
+    &string_dispatch::RULE,
 ];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call

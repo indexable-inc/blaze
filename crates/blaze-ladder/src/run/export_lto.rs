@@ -346,7 +346,8 @@ pub trait ExportLtoCache {
 /// Magic + format version for cached pre-LTO [`BuiltLir`] payloads (v2 persists `declared`
 /// instance `(ItemKey, name_bytes)` rows so cache hits never drop walk declarations across
 /// binaries or incremental rebuilds).
-const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR02";
+pub const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR02";
+pub use all_crates::LTO_SCC_CACHE_MAGIC;
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21).
 const EXPORT_LTO_BUILT_LIR_KEY_DOMAIN: &str = "blaze v2 export lto built lir 1";
 
