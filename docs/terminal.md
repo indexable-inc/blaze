@@ -1,6 +1,6 @@
 ---
 status: current
-summary: What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
+summary: "What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built)."
 ---
 # What a build shows
 

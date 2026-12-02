@@ -1,6 +1,6 @@
 ---
 status: current
-summary: blaze's model checker for lock-free code (crates/blaze-check): std-shaped shims for atomics, locks, threads and cells, model threads as coroutines on one OS thread, loom's bounded DPOR over interleavings, every value a load may read under C11, a byte-exact race and use-after-free check for raw buffers, and happens-before linearizability against a sequential model.
+summary: "blaze's model checker for lock-free code (crates/blaze-check): std-shaped shims for atomics, locks, threads and cells, model threads as coroutines on one OS thread, loom's bounded DPOR over interleavings, every value a load may read under C11, a byte-exact race and use-after-free check for raw buffers, and happens-before linearizability against a sequential model."
 ---
 # Model checking lock-free code
 

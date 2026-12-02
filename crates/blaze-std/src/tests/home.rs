@@ -70,3 +70,65 @@ fn a_simulated_home_is_a_folder_beneath_the_root() {
     let refused = fs.home(&cx, "/home/other", &path(blaze_paths::ROOT)).expect_err("a file is not a folder");
     assert!(matches!(refused.why, HomeWhy::Fs(ref error) if error.kind == FsKind::NotADirectory), "{refused}");
 }
+
+/// Issue #1617: on macOS, `Fs::home` accepts a clean `0700` `BLAZE_HOME` directory and refuses one
+/// carrying an extended ACL (`ACL_TYPE_EXTENDED`) with an actionable `chmod -N` fix hint.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_native_home_with_macos_extended_acl_is_refused_with_hint() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = std::env::temp_dir().join(std::format!("bstd-home-acl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (start, home) = (base.join("proj"), base.join("home"));
+    let blaze_dir = home.join(blaze_paths::ROOT);
+    std::fs::create_dir_all(&start).expect("start");
+    std::fs::create_dir_all(&blaze_dir).expect("blaze dir");
+    std::fs::set_permissions(&blaze_dir, std::fs::Permissions::from_mode(0o700)).expect("0700");
+
+    let io = Io::native(NativeWorld {
+        root: &start,
+        threads: 1,
+        env: crate::env::Vars::given(Vec::new()),
+        args: crate::args::ArgList::given(Vec::new()),
+        host_name: Arc::from(""),
+        seed: Some(9),
+        above: 0,
+        limits: Limits::USUAL,
+    })
+    .expect("native world");
+    let cx = root(&io);
+    let fs = io.need_fs().expect("fs");
+    let home_text = home.to_str().expect("utf8");
+
+    // Clean 0700 dir passes.
+    let dir = fs.private_home(&cx, home_text, &path(blaze_paths::ROOT)).expect("clean 0700 BLAZE_HOME passes");
+    drop(dir);
+
+    // Add a macOS extended ACL entry: must be refused with actionable `chmod -N` hint.
+    let added = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow list"])
+        .arg(&blaze_dir)
+        .status()
+        .expect("run /bin/chmod +a");
+    assert!(added.success(), "/bin/chmod +a failed: {added}");
+
+    let refused = fs.private_home(&cx, home_text, &path(blaze_paths::ROOT)).expect_err("extended ACL must be refused");
+    assert!(
+        matches!(refused.why, HomeWhy::NotPrivate { access: blaze_core::Access::ExtendedAcl, .. }),
+        "expected NotPrivate(ExtendedAcl), got: {refused:?}"
+    );
+    let msg = std::format!("{refused}");
+    assert!(msg.contains("chmod -N"), "expected actionable chmod -N hint in: {msg}");
+
+    // Clearing the ACL makes `Fs::home` succeed again.
+    let cleared = std::process::Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(&blaze_dir)
+        .status()
+        .expect("run /bin/chmod -N");
+    assert!(cleared.success(), "/bin/chmod -N failed: {cleared}");
+    fs.home(&cx, home_text, &path(blaze_paths::ROOT)).expect("BLAZE_HOME passes after chmod -N");
+
+    std::fs::remove_dir_all(&base).expect("cleanup");
+}

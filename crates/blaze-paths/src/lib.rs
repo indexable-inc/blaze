@@ -256,6 +256,7 @@ pub mod home {
         pub const BUILD_SCRIPT_MODULES: &str = "modules";
         pub const C_CACHE: &str = "c-cache";
         pub const COMPLETIONS: &str = "completions";
+        pub const ENV_SECRET: &str = "env-secret";
         pub const JOURNAL: &str = "journal";
         pub const NATIVE_SYSROOT: &str = "native-sysroot-v1";
         pub const NATIVE_WORK: &str = "native-work";
@@ -296,6 +297,7 @@ pub mod home {
         pub const RUN_RECORDS: &ConstPath = &RUN.join(names::RUN_RECORDS);
         pub const C_CACHE: &ConstPath = &ROOT.join(names::C_CACHE);
         pub const COMPLETIONS: &ConstPath = &ROOT.join(names::COMPLETIONS);
+        pub const ENV_SECRET: &ConstPath = &ROOT.join(names::ENV_SECRET);
     }
 
     pub const ROOT: &str = paths::ROOT.as_str();
@@ -319,6 +321,7 @@ pub mod home {
     pub const RUN_RECORDS: &str = paths::RUN_RECORDS.as_str();
     pub const C_CACHE: &str = paths::C_CACHE.as_str();
     pub const COMPLETIONS: &str = paths::COMPLETIONS.as_str();
+    pub const ENV_SECRET: &str = paths::ENV_SECRET.as_str();
 }
 
 /// Environment variable names owned by Blaze (one home, never hand-typed across crates).

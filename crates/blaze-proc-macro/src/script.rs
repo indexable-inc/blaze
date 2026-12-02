@@ -81,7 +81,7 @@ impl core::fmt::Display for ScriptError {
         let package = &self.package;
         match &self.why {
             ScriptWhy::Limit(limit, why) => write!(f, "the build script of {package} ran past its {limit:?} limit: {why}"),
-            ScriptWhy::Refused(refusal) => write!(f, "the build script of {package} was stopped: {refusal:?}"),
+            ScriptWhy::Refused(refusal) => write!(f, "the build script of {package} was stopped: {refusal}"),
             ScriptWhy::Exit { code, stderr } => write!(f, "the build script of {package} exited with code {code}; its standard error ends:\n{stderr}"),
             ScriptWhy::Trapped { why, stderr } => write!(f, "the build script of {package} failed: {why}; its standard error ends:\n{stderr}"),
             ScriptWhy::NeedsDeferred { request, failure, stderr } => write!(
@@ -155,8 +155,8 @@ pub struct ScriptRun<'a> {
 /// Default wall-clock deadline for one direct `ScriptRuntime::run` invocation (Rule 18).
 const DIRECT_RUN_DEADLINE: Duration = Duration::from_secs(300);
 
-/// Verifies that `dir` is not writable by group or others (`mode & 0o022 == 0`), returning its
-/// owner uid, or a typed `ScriptWhy::OpenStore` refusal (Rule 9 / Trust).
+/// Verifies that `dir` is not writable by group or others (`mode & 0o022 == 0`) and on macOS has
+/// no extended ACL (`ACL_TYPE_EXTENDED`, issue #1617), returning its owner uid or a typed refusal.
 fn private_dir(package: &str, dir: &Path) -> Result<u32, ScriptError> {
     let meta = fs::metadata(dir).map_err(|error| ScriptError {
         package: package.to_owned(),
@@ -167,6 +167,36 @@ fn private_dir(package: &str, dir: &Path) -> Result<u32, ScriptError> {
             package: package.to_owned(),
             why: ScriptWhy::OpenStore { dir: dir.to_owned(), mode: meta.mode() & 0o7777 },
         });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cpath = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| ScriptError {
+            package: package.to_owned(),
+            why: ScriptWhy::Load(format!("{}: path contains NUL", dir.display())),
+        })?;
+        match blaze_sys::macos::has_extended_acl(&cpath) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(ScriptError {
+                    package: package.to_owned(),
+                    why: ScriptWhy::Load(format!(
+                        "{}: has a macOS extended ACL that may grant access beyond 0700 (remove it with `chmod -N {}`)",
+                        dir.display(),
+                        dir.display()
+                    )),
+                });
+            }
+            Err(errno) => {
+                return Err(ScriptError {
+                    package: package.to_owned(),
+                    why: ScriptWhy::Load(format!(
+                        "{}: checking macOS extended ACL failed: {}",
+                        dir.display(),
+                        std::io::Error::from_raw_os_error(i32::from(errno.raw()))
+                    )),
+                });
+            }
+        }
     }
     Ok(meta.uid())
 }

@@ -78,11 +78,8 @@ pub enum Path {
 /// The symbols a placed program may name that the launcher itself defines, since no library
 /// does (or since the launcher must stand between the program and the library's).
 pub fn own(name: &str, path: Path) -> Option<u64> {
-    /// What `__cxa_thread_atexit_impl` takes as the object a destructor belongs to: a linked
-    /// image's is a symbol its linker makes. The program is one "image" here, never unloaded.
-    static DSO_HANDLE: u8 = 0;
     match name {
-        "__dso_handle" => Some(&raw const DSO_HANDLE as u64),
+        "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
         // The program's threads are started through the launcher, which tells the core of
         // each before it runs (`threads`). In process nothing listens, so libc's is bound.
         "pthread_create" => match path {

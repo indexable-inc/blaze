@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: blaze manages memory like a game engine: allocators by lifetime (frame, request, view's revision, kept blocks, the program's root), virtual-memory-reserved arenas with stable addresses, pools, generational handles, and zero allocations from a general-purpose heap in the warm loop. Built in crates/blaze-mem; the warm-loop proof is not.
+summary: "blaze manages memory like a game engine: allocators by lifetime (frame, request, view's revision, kept blocks, the program's root), virtual-memory-reserved arenas with stable addresses, pools, generational handles, and zero allocations from a general-purpose heap in the warm loop. Built in crates/blaze-mem; the warm-loop proof is not."
 date: 2026-10-29
 ---
 # Memory, the way a game engine does it

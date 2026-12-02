@@ -17,6 +17,7 @@ blaze-hash	0	1	0
 blaze-http	3	1	56
 blaze-ladder	0	0	69
 blaze-launcher	0	0	69
+blaze-lint	0	0	69
 blaze-llvm	0	0	69
 blaze-proc-macro	0	0	69
 blaze-project	0	0	69

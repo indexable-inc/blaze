@@ -37,7 +37,7 @@ env:
 jobs:
   prepare:
     name: prepare release
-    runs-on: [ix, arm64, ix-cpu-64, blaze]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
@@ -128,8 +128,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: [macos-15] }
-          - { target: aarch64-unknown-linux-gnu, os: [ix, arm64, ix-cpu-64, blaze] }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
     env:
       NAME: blaze-v${{ needs.prepare.outputs.version }}-${{ matrix.target }}
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}

@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: `#[blaze::bits]`: Zig-style bit-packed structs with ordinary field syntax. Layout is the backing integer's; a field's width comes from its type; field places stay places through the borrow check and are lowered to integer ops by one body-to-body pass before evaluation and code building, so neither the evaluator nor the code builder sees a new projection. On the new layer only the attribute's name and the derives' packed handling are built.
+summary: "`#[blaze::bits]`: Zig-style bit-packed structs with ordinary field syntax. Layout is the backing integer's; a field's width comes from its type; field places stay places through the borrow check and are lowered to integer ops by one body-to-body pass before evaluation and code building, so neither the evaluator nor the code builder sees a new projection. On the new layer only the attribute's name and the derives' packed handling are built."
 date: 2026-11-02
 ---
 # Bit-packed structs (`#[blaze::bits]`)

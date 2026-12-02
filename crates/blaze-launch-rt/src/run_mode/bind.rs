@@ -87,15 +87,20 @@ pub trait Bind {
 pub struct Dlsym;
 
 impl Bind for Dlsym {
-    fn address(&mut self, _: &str, cname: &CStr) -> Result<u64, BindError> {
+    fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
+        // On pure-JIT Linux GNU runs (no guest native `.so`), bind glibc `libc_nonshared.a`
+        // wrappers against `GUEST_DSO_HANDLE` BEFORE `dlsym(RTLD_DEFAULT, ...)` so an exported
+        // symbol in an unrelated image or `LD_PRELOAD` cannot bind a foreign `__dso_handle`.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(jit) = crate::native_lib::jit_glibc_nonshared(name) {
+            return Ok(jit);
+        }
+        let _ = name;
         // SAFETY: `RTLD_DEFAULT` searches all loaded images and `cname` is NUL-terminated.
         let address = unsafe {
             blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr())
         };
-        match address.is_null() {
-            true => Err(BindError::NotFound),
-            false => Ok(address as u64),
-        }
+        crate::native_lib::dlsym_addr(address).ok_or(BindError::NotFound)
     }
 }
 
@@ -144,9 +149,8 @@ impl<B> LauncherOwn<B> {
 
 impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
-        static DSO_HANDLE: u8 = 0;
         if let Some(addr) = match name {
-            "__dso_handle" => Some(&raw const DSO_HANDLE as u64),
+            "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
             "pthread_create" => Some(crate::threads::create as *const () as u64),
             #[cfg(target_arch = "aarch64")]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),

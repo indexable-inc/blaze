@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: The bottom of bstd. One crate, blaze-sys, is the only home of system calls (Linux by raw call with no libc, macOS through libSystem, Windows through ntdll and kernel32; all three modules exist, Windows's keeping the seam's place while Windows is out of scope); the runtime pieces Rust's std provided each get an owner in `bstd::rt` (not built: bstd's rt.rs still takes them from std); blaze-core moves onto blaze-sys call by call behind a ban list, harness/nostd.json, that is the progress meter; wave 4 puts the users' std on blaze-sys.
+summary: "The bottom of bstd. One crate, blaze-sys, is the only home of system calls (Linux by raw call with no libc, macOS through libSystem, Windows through ntdll and kernel32; all three modules exist, Windows's keeping the seam's place while Windows is out of scope); the runtime pieces Rust's std provided each get an owner in `bstd::rt` (not built: bstd's rt.rs still takes them from std); blaze-core moves onto blaze-sys call by call behind a ban list, harness/nostd.json, that is the progress meter; wave 4 puts the users' std on blaze-sys."
 date: 2026-11-10
 ---
 # blaze-sys and the runtime under bstd

@@ -296,6 +296,8 @@ struct Seg {
 pub(crate) struct Target36(u64);
 
 impl Target36 {
+    pub(crate) const ZERO: Target36 = Target36(0);
+
     /// `offset`, or `None` when its 36-bit field cannot hold it.
     pub(crate) const fn new(offset: u64) -> Option<Target36> {
         if offset >> 36 == 0 { Some(Target36(offset)) } else { None }

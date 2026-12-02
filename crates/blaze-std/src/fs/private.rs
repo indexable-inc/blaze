@@ -29,6 +29,12 @@ impl fmt::Display for PrivateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PrivateError::Fs(error) => write!(f, "{error}"),
+            PrivateError::NotAlone { at, access: Access::ExtendedAcl } => write!(
+                f,
+                "bstd::fs make_private: {at} {access}, so the folder is not the user's alone; nothing was changed \
+                 (remove the extended ACL with `chmod -N {at}` and run again)",
+                access = Access::ExtendedAcl,
+            ),
             PrivateError::NotAlone { at, access } => write!(
                 f,
                 "bstd::fs make_private: {at} {access}, so the folder is not the user's alone; nothing was changed \

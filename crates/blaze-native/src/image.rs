@@ -44,13 +44,15 @@ pub struct Placed { pub region: Region, pub at: u64, pub len: u64, pub align_log
 
 /// What a 64-bit pointer at a fixup's address becomes at load: `Rebase` the image's base plus
 /// `address`, with `high8` in its top byte (a tag the program keeps in the pointer, 0 for nearly
-/// every one; dyld's `dyld_chained_ptr_64_rebase.high8`); `Import` the address of import `index`
+/// every one; dyld's `dyld_chained_ptr_64_rebase.high8`); `DsoHandle` the enclosing image's
+/// header at vaddr 0 (unlike `Rebase { address: 0, high8: 0 }`, it stays at vaddr 0 instead of
+/// moving by `shift` when merged into an executable); `Import` the address of import `index`
 /// (an index of [`Image::imports`]) plus `addend`; `Word` the function of word `index`. A `Word`
 /// cell is the launcher's to write (the descriptor's pointer rows list it): a dylib writer emits
 /// no dynamic fixup for it; an executable writer (W9) makes it a direct reference to the Rust
 /// function.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FixTo { Rebase { address: Addr56, high8: u8 }, Import { index: u32, addend: i64 }, Word { index: u32 } }
+pub enum FixTo { Rebase { address: Addr56, high8: u8 }, DsoHandle, Import { index: u32, addend: i64 }, Word { index: u32 } }
 
 /// An image address a rebase names: below 2^56 by construction, so the pointer's top byte is
 /// never part of it ([`Addr56::new`] refuses where the value is made; [`FixTo::rebase`] splits a

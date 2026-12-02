@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: C in blaze without a build script. One pinned C toolchain shipped as records and run natively as blaze's own hermetic tool; a header is imported by a built-in macro whose expansion is a record of Rust declarations keyed by the headers it read; C sources are units compiled per file, lazily, to code records; existing crates' `cc` and `bindgen` calls are answered by the same machinery. Built, not wired: the declaration model and seam (crates/blaze-c) and the clang helper and its driver (crates/blaze-cc); the macro in expansion, C units and the existing-crate answers are not built.
+summary: "C in blaze without a build script. One pinned C toolchain shipped as records and run natively as blaze's own hermetic tool; a header is imported by a built-in macro whose expansion is a record of Rust declarations keyed by the headers it read; C sources are units compiled per file, lazily, to code records; existing crates' `cc` and `bindgen` calls are answered by the same machinery. Built, not wired: the declaration model and seam (crates/blaze-c) and the clang helper and its driver (crates/blaze-cc); the macro in expansion, C units and the existing-crate answers are not built."
 date: 2026-11-20
 ---
 # C in blaze

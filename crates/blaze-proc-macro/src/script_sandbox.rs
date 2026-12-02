@@ -668,6 +668,18 @@ pub enum Refusal {
     Wait,
 }
 
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Refusal::Path(why) => f.write_str(why),
+            Refusal::OutDir(why) => f.write_str(why),
+            Refusal::Output(why) => f.write_str(why),
+            Refusal::Spawn(why) => write!(f, "{why}"),
+            Refusal::Wait => f.write_str("waited (`poll_oneoff`), which a build script may not"),
+        }
+    }
+}
+
 /// A spawn the sandbox does not answer.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SpawnRefusal {

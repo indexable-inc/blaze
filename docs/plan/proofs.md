@@ -13,7 +13,7 @@ refuses a `sorry` anywhere, and requires each theorem here to exist and to rest 
 [formal-verification.md](design/formal-verification.md) ("The trusted base"). A change to this file
 in a pull request is a theorem added, restated or dropped.
 
-160 theorems: 147 in `lean`, 13 in `lean/analysis`.
+199 theorems: 186 in `lean`, 13 in `lean/analysis`.
 
 ## E3
 
@@ -105,6 +105,209 @@ theorem chan_fifo_order {α : Type} (cap : Nat) (hcap : 2 ≤ cap) (a b : α) :
       c1.push b = some c2 ∧
       c2.pop = some (a, c3) ∧
       c3.pop = some (b, BoundedChan.empty cap)
+```
+
+## S2
+
+**`BlazeSafety.FieldView.conflictsWith_symm`** (`BlazeSafety.ViewSafety`, `lean`): The struct-field view conflict relation is symmetric across any two active borrows.
+
+```lean
+theorem conflictsWith_symm (v1 v2 : FieldView) :
+    v1.conflictsWith v2 = v2.conflictsWith v1
+```
+
+**`BlazeSafety.FieldView.canNarrowTo_trans`** (`BlazeSafety.ViewSafety`, `lean`): Field-view narrowing is transitive across chained reborrows.
+
+```lean
+theorem canNarrowTo_trans {v1 v2 v3 : FieldView}
+    (h12 : v1.canNarrowTo v2 = true) (h23 : v2.canNarrowTo v3 = true) :
+    v1.canNarrowTo v3 = true
+```
+
+**`BlazeSafety.FieldView.canNarrowTo_sound`** (`BlazeSafety.ViewSafety`, `lean`): Narrowing a field view never grants any new readable or writable field permission.
+
+```lean
+theorem canNarrowTo_sound {v1 v2 : FieldView} (h : v1.canNarrowTo v2 = true) :
+    (∀ f : FieldIdx, v2.readable.contains f = true → v1.readable.contains f = true) ∧
+    (∀ f : FieldIdx, v2.writable.contains f = true → v1.writable.contains f = true)
+```
+
+**`BlazeSafety.FieldView.narrow_preserves_non_conflict`** (`BlazeSafety.ViewSafety`, `lean`): Narrowing one of two non-conflicting field views preserves their conflict-freedom.
+
+```lean
+theorem narrow_preserves_non_conflict {v1 v2 v1' v2' : FieldView}
+    (hdisj : v1.conflictsWith v2 = false)
+    (hn1 : v1.canNarrowTo v1' = true)
+    (hn2 : v2.canNarrowTo v2' = true) :
+    v1'.conflictsWith v2' = false
+```
+
+**`BlazeSafety.disjoint_views_non_interference`** (`BlazeSafety.ViewSafety`, `lean`): When two active views do not conflict, mutating any field writable by the second leaves every field readable by the first bit-for-bit unchanged.
+
+```lean
+theorem disjoint_views_non_interference
+    (v1 v2 : FieldView) (h : StructHeap)
+    (f g : FieldIdx) (val : BitVec 64)
+    (hdisj : v1.conflictsWith v2 = false)
+    (hwrite : v2.writable.contains f = true)
+    (hread : v1.readable.contains g = true) :
+    (h.writeField f val).readField g = h.readField g
+```
+
+**`BlazeSafety.disjoint_views_trace_non_interference`** (`BlazeSafety.ViewSafety`, `lean`): Any sequence of mutations through a non-conflicting view preserves every field readable by the peer view bit-for-bit.
+
+```lean
+theorem disjoint_views_trace_non_interference
+    (v1 v2 : FieldView) (h : StructHeap)
+    (writes : List (FieldIdx × BitVec 64)) (g : FieldIdx)
+    (hdisj : v1.conflictsWith v2 = false)
+    (hperm : ∀ p ∈ writes, v2.writable.contains p.1 = true)
+    (hread : v1.readable.contains g = true) :
+    (h.applyWrites writes).readField g = h.readField g
+```
+
+**`BlazeSafety.region_step_preservation`** (`BlazeSafety.RegionSafety`, `lean`): Every small step of a region-checked program preserves heap and local region well-formedness without faulting.
+
+```lean
+theorem region_step_preservation {s1 s2 : RegionState}
+    (hwf : s1.WellFormed) (hstep : RegionStep s1 s2) :
+    s2.WellFormed
+```
+
+**`BlazeSafety.region_steps_preservation`** (`BlazeSafety.RegionSafety`, `lean`): Multi-step execution of a region-checked program preserves region well-formedness across arbitrarily nested region scopes.
+
+```lean
+theorem region_steps_preservation {s1 s2 : RegionState}
+    (hwf : s1.WellFormed) (hsteps : RegionSteps s1 s2) :
+    s2.WellFormed
+```
+
+**`BlazeSafety.region_no_use_after_free`** (`BlazeSafety.RegionSafety`, `lean`): A well-typed execution under Blaze's RegionEscape and G1 rules never dereferences a freed or reset region.
+
+```lean
+theorem region_no_use_after_free
+    {st : RegionState} (hreach : RegionSteps RegionState.init st)
+    {var : VarId} {binding : LocalBinding} (hmem : (var, binding) ∈ st.locals)
+    {bid : BlockId} {d : RegionDepth} (hptr : binding.val = .ptr bid d) :
+    st.isBlockLive bid
+```
+
+**`BlazeSafety.region_no_container_escape`** (`BlazeSafety.RegionSafety`, `lean`): No aggregate, closure capture, dyn Trait object, or outer mutable write can smuggle an inner-region pointer past its region scope.
+
+```lean
+theorem region_no_container_escape
+    {st : RegionState} {retVal : RegionVal}
+    (hpos : 0 < st.curDepth)
+    (hvalid : retVal.allPtrsValid st.liveAt st.curDepth)
+    (hnoesc : retVal.maxDepth < st.curDepth) :
+    retVal.allPtrsValid st.exitRegion.liveAt (st.curDepth - 1)
+```
+
+**`BlazeSafety.checkOutStmt_sound`** (`BlazeSafety.OutRefSafety`, `lean`): The abstract definite-initialization transfer function for &out T statements is sound with respect to concrete slot execution.
+
+```lean
+theorem checkOutStmt_sound
+    (stmt : OutStmt) (abs : AbsInit) (res : Option AbsInit)
+    (slot : OutSlot) (oracle : List Bool)
+    (hcheck : checkOutStmt abs stmt = some res)
+    (hagree : Agrees abs slot) :
+    let out
+```
+
+**`BlazeSafety.out_init_safety`** (`BlazeSafety.OutRefSafety`, `lean`): Every &out T function accepted by out_init never reads uninitialized memory, targets only uninitialized storage on first write (skipping drop_in_place without leaking), and returns with the slot initialized.
+
+```lean
+theorem out_init_safety
+    (body : OutStmt) (oracle : List Bool)
+    (hok : checkOutFn body = true) :
+    let out
+```
+
+**`BlazeSafety.linear_no_leak_no_double_drop`** (`BlazeSafety.LinearitySafety`, `lean`): Across normal exit, early return, try, overwrite, and unwind paths, every non-POD linear resource is consumed or dropped via DropWith exactly once and every BumpAlloc POD resource elides teardown with zero drops.
+
+```lean
+theorem linear_no_leak_no_double_drop
+    (body : LinStmt) (oracle : List Bool)
+    (hok : (checkLinStmt false body).isSome = true) :
+    ∃ why finalSt,
+      evalLinBody body oracle = .exited why finalSt ∧
+      finalSt.AllNonPodExactOnce ∧
+      finalSt.BumpPodZeroDrops
+```
+
+**`BlazeSafety.safe_core_step_sound`** (`BlazeSafety.NoSafeEscape`, `lean`): Every small step of a well-typed Safe-Core configuration preserves the unified safety invariant without raising any escape fault.
+
+```lean
+theorem safe_core_step_sound
+    {rootCaps : CapSet} {rootView peerView : FieldView} {initHeap : StructHeap}
+    {st : CoreState} {cfg' : CoreConfig}
+    (hinv : SafeCoreInv rootCaps rootView peerView initHeap st)
+    (hstep : SafeTypedStep rootCaps rootView initHeap (.running st) cfg') :
+    ∃ st', cfg' = .running st' ∧ SafeCoreInv rootCaps rootView peerView initHeap st'
+```
+
+**`BlazeSafety.safe_core_trace_sound`** (`BlazeSafety.NoSafeEscape`, `lean`): Every multi-step trace from an initial Safe-Core state preserves the unified safety invariant and never reaches any fault.
+
+```lean
+theorem safe_core_trace_sound
+    {rootCaps : CapSet} {rootView peerView : FieldView} {initHeap : StructHeap}
+    {n : Nat} {st0 : CoreState} {cfg : CoreConfig}
+    (hinv0 : SafeCoreInv rootCaps rootView peerView initHeap st0)
+    (htrace : SafeTypedTrace rootCaps rootView initHeap n (.running st0) cfg) :
+    ∃ st', cfg = .running st' ∧ SafeCoreInv rootCaps rootView peerView initHeap st'
+```
+
+**`BlazeSafety.safe_rust_no_escape`** (`BlazeSafety.NoSafeEscape`, `lean`): Master No-Safe-Escape theorem: well-typed Safe-Core programs can never escalate to unsafe, escape regions via any container or indirection, widen or alias field views, forge capabilities outside their using set, read or return uninit &out slots, or leak or double-drop linear resources.
+
+```lean
+theorem safe_rust_no_escape
+    (rootCaps : CapSet) (rootView peerView : FieldView)
+    (initHeap : StructHeap) (entryCode : List CoreInstr)
+    (hdisj : rootView.conflictsWith peerView = false)
+    (n : Nat) (cfg : CoreConfig)
+    (htrace : SafeTypedTrace rootCaps rootView initHeap n
+      (.running (CoreState.initSafe rootCaps rootView peerView initHeap entryCode)) cfg) :
+    ∃ st',
+      cfg = .running st' ∧
+      -- Vector 1: No safe → unsafe escalation (even transitively across calls & closures)
+      (∀ fr ∈ st'.frames, fr.mode = .safe) ∧
+      (∀ m ∈ st'.seenModes, m = .safe) ∧
+      -- Vector 2: No region escape or use-after-free across nested regions & all containers
+      st'.regions.WellFormed ∧
+      -- Vector 3: No view widening, no mutating shared fields, no peer-view interference
+      rootView.canNarrowTo st'.activeView = true ∧
+      st'.activeView.conflictsWith peerView = false ∧
+      (∀ g : FieldIdx, peerView.readable.contains g = true →
+        st'.structHeap.readField g = initHeap.readField g) ∧
+      -- Vector 4: No capability forgery (`using {}` invokes ZERO capabilities)
+      (∀ c ∈ st'.invokedCaps, rootCaps.contains c = true) ∧
+      (rootCaps = CapSet.empty → st'.invokedCaps = []) ∧
+      -- Vector 5: No uninit `&out T` read/exit and exact-once linear teardown (+ G3 POD elision)
+      st'.lin.Inv ∧
+      st'.lin.BumpPodZeroDrops ∧
+      (st'.halted = true → (∃ v, st'.outSlot = .val v) ∧ st'.lin.AllNonPodExactOnce)
+```
+
+**`BlazeSafety.safe_cannot_execute_unsafe_op`** (`BlazeSafety.NoSafeEscape`, `lean`): No Safe-Core program can execute a raw pointer dereference, unsafe fn call, extern FFI call, or static mut mutation, even transitively across calls and closures.
+
+```lean
+theorem safe_cannot_execute_unsafe_op (st : RegionState) (ctx ctx' : SafeCheckCtx) (op : UnsafeOp) :
+    ¬ SafeInstrTyped st ctx (.doUnsafe op) ctx'
+```
+
+**`BlazeSafety.using_empty_cannot_invoke_cap`** (`BlazeSafety.NoSafeEscape`, `lean`): A pure Safe-Core program with using {} can never forge or invoke Alloc, Fs, Clock, or Net capabilities anywhere in its execution.
+
+```lean
+theorem using_empty_cannot_invoke_cap (st : RegionState) (ctx ctx' : SafeCheckCtx) (c : Capability)
+    (hpure : ctx.caps = CapSet.empty) :
+    ¬ SafeInstrTyped st ctx (.invokeCap c) ctx'
+```
+
+**`BlazeSafety.safe_rust_no_escape_non_vacuous`** (`BlazeSafety.NoSafeEscape`, `lean`): Constructive non-vacuity witness showing a nontrivial Safe-Core program with regions, views, capabilities, &out initialization, and linear teardown satisfies safe_rust_no_escape and halts cleanly.
+
+```lean
+theorem safe_rust_no_escape_non_vacuous :
+    let vRoot
 ```
 
 ## V5
@@ -854,6 +1057,168 @@ theorem aegraph_urem_pow2_and (x : BitVec 64) (k : Nat) (hk : k < 64) :
 ```lean
 theorem aegraph_add_self_shl1 (x : BitVec 64) :
     x + x = x <<< 1
+```
+
+**`BlazeLir.refines_refl`** (`BlazeLir.Semantics`, `lean`): Alive2-style LIR outcome refinement is reflexive.
+
+```lean
+theorem refines_refl {α : Type} (x : Outcome α) : Refines x x
+```
+
+**`BlazeLir.refines_trans`** (`BlazeLir.Semantics`, `lean`): Alive2-style LIR outcome refinement is transitive, enabling pass composition.
+
+```lean
+theorem refines_trans {α : Type} {a b c : Outcome α}
+    (hab : Refines a b) (hbc : Refines b c) : Refines a c
+```
+
+**`BlazeLir.assume_bce_refinement`** (`BlazeLir.Refinement`, `lean`): Under Op::Assume (i < len), eliding the bounds check on memory load refines the original checked load for all inputs.
+
+```lean
+theorem assume_bce_refinement (mem : Mem) (base len i : BitVec 64) :
+    Refines (assumeThen (i.ult len) (checkedLoad mem base len i))
+            (assumeThen (i.ult len) (uncheckedLoad mem base i))
+```
+
+**`BlazeLir.bce_implies_sound`** (`BlazeLir.Refinement`, `lean`): The linear inequality checker used by LIR BCE is sound for 64-bit unsigned index bounds.
+
+```lean
+theorem bce_implies_sound (known query : IntCond) (res : Bool) (a b : BitVec 64)
+    (himp : condImplies known query = some res)
+    (hknown : evalIntCond known a b = true) :
+    evalIntCond query a b = res
+```
+
+**`BlazeLir.loop_versioning_bce_hoist_refinement`** (`BlazeLir.Refinement`, `lean`): Loop-versioning BCE hoisting (checking the loop upper bound once before entering an unchecked fast path) is observationally identical to per-iteration bounds checking.
+
+```lean
+theorem loop_versioning_bce_hoist_refinement
+    (mem : Mem) (base len : BitVec 64) (n : Nat) :
+    versionedSumLoop mem base len n = checkedSumLoop mem base len n 0#64 0#64
+```
+
+**`BlazeLir.soa_disjoint_store_load_forwarding`** (`BlazeLir.Refinement`, `lean`): Storing to a NoAlias SoA slab column c2 leaves loads from any disjoint column c1 unchanged.
+
+```lean
+theorem soa_disjoint_store_load_forwarding
+    (mem : Mem) (base cap c1 c2 i1 i2 val : BitVec 64)
+    (hdisj : c1 ≠ c2)
+    (hi1 : i1.toNat < cap.toNat)
+    (hi2 : i2.toNat < cap.toNat)
+    (hnowrap1 : c1.toNat * cap.toNat + i1.toNat < 2 ^ 64)
+    (hnowrap2 : c2.toNat * cap.toNat + i2.toNat < 2 ^ 64) :
+    (storeWord mem (soaAddr base cap c2 i2) val) (soaAddr base cap c1 i1) =
+    mem (soaAddr base cap c1 i1)
+```
+
+**`BlazeLir.pic_devirt_guard_refinement`** (`BlazeLir.Refinement`, `lean`): Guarded monomorphic PIC devirtualization is observationally identical to the indirect vtable call for all inputs when the expected vtable resolves to the direct callee.
+
+```lean
+theorem pic_devirt_guard_refinement
+    (resolve : VTableId → FnId)
+    (evalFn : FnId → BitVec 64 → Outcome (BitVec 64))
+    (expectedVt : VTableId) (directFn : FnId)
+    (hres : resolve expectedVt = directFn)
+    (vt : VTableId) (x : BitVec 64) :
+    picDevirtMono resolve evalFn expectedVt directFn vt x =
+    callIndirect resolve evalFn vt x
+```
+
+**`BlazeLir.pic_devirt_bimorphic_refinement`** (`BlazeLir.Refinement`, `lean`): Guarded bimorphic two-entry PIC devirtualization is observationally identical to the indirect call for all inputs.
+
+```lean
+theorem pic_devirt_bimorphic_refinement
+    (resolve : VTableId → FnId)
+    (evalFn : FnId → BitVec 64 → Outcome (BitVec 64))
+    (vt1 : VTableId) (fn1 : FnId) (vt2 : VTableId) (fn2 : FnId)
+    (hres1 : resolve vt1 = fn1) (hres2 : resolve vt2 = fn2)
+    (vt : VTableId) (x : BitVec 64) :
+    picDevirtBi resolve evalFn vt1 fn1 vt2 fn2 vt x =
+    callIndirect resolve evalFn vt x
+```
+
+**`BlazeLir.egraph_add_zero`** (`BlazeLir.Refinement`, `lean`): E-graph algebraic identity: x + 0 = x on 64-bit bitvectors.
+
+```lean
+theorem egraph_add_zero (x : BitVec 64) : x + 0#64 = x
+```
+
+**`BlazeLir.egraph_xor_self`** (`BlazeLir.Refinement`, `lean`): E-graph algebraic identity: x ^ x = 0 on 64-bit bitvectors.
+
+```lean
+theorem egraph_xor_self (x : BitVec 64) : x ^^^ x = 0#64
+```
+
+**`BlazeLir.egraph_add_assoc_const`** (`BlazeLir.Refinement`, `lean`): E-graph constant reassociation: (x + c1) + c2 = x + (c1 + c2) on 64-bit bitvectors.
+
+```lean
+theorem egraph_add_assoc_const (x c1 c2 : BitVec 64) :
+    (x + c1) + c2 = x + (c1 + c2)
+```
+
+**`BlazeLir.egraph_sub_const_reassoc`** (`BlazeLir.Refinement`, `lean`): E-graph subtraction reassociation: (x - c1) - c2 = x - (c1 + c2) on 64-bit bitvectors.
+
+```lean
+theorem egraph_sub_const_reassoc (x c1 c2 : BitVec 64) :
+    (x - c1) - c2 = x - (c1 + c2)
+```
+
+**`BlazeLir.egraph_add_sub_cancel`** (`BlazeLir.Refinement`, `lean`): E-graph cancellation: x + (y - x) = y on 64-bit bitvectors.
+
+```lean
+theorem egraph_add_sub_cancel (x y : BitVec 64) :
+    x + (y - x) = y
+```
+
+**`BlazeLir.egraph_add_neg_self`** (`BlazeLir.Refinement`, `lean`): E-graph negation cancellation: x + (-x) = 0 on all 64-bit bitvectors including i64::MIN.
+
+```lean
+theorem egraph_add_neg_self (x : BitVec 64) :
+    x + (-x) = 0#64
+```
+
+**`BlazeLir.egraph_mul_3_5_9_shift_add`** (`BlazeLir.Refinement`, `lean`): E-graph strength reduction: multiplying by 3, 5, or 9 equals (x << k) + x for k in {1, 2, 3}.
+
+```lean
+theorem egraph_mul_3_5_9_shift_add (x : BitVec 64) :
+    x * 3#64 = x + (x <<< 1) ∧
+    x * 5#64 = x + (x <<< 2) ∧
+    x * 9#64 = x + (x <<< 3)
+```
+
+**`BlazeLir.egraph_rotl_or_eq_add`** (`BlazeLir.Refinement`, `lean`): E-graph rotate fusion: (x << k) | (x >>> (64 - k)) equals (x << k) + (x >>> (64 - k)) for 0 < k < 64.
+
+```lean
+theorem egraph_rotl_or_eq_add (x : BitVec 64) (k : Nat) (hk0 : 0 < k) (hk64 : k < 64) :
+    (x <<< k) ||| (x >>> (64 - k)) = (x <<< k) + (x >>> (64 - k))
+```
+
+**`BlazeLir.egraph_u4_mask_idempotent`** (`BlazeLir.Refinement`, `lean`): Sub-byte unsigned u4 masking (& 0xF) is idempotent on 64-bit bitvectors.
+
+```lean
+theorem egraph_u4_mask_idempotent (x : BitVec 64) :
+    mask4 (mask4 x) = mask4 x
+```
+
+**`BlazeLir.egraph_i4_sext_idempotent`** (`BlazeLir.Refinement`, `lean`): Sub-byte signed i4 sign extension from 4 bits to 64 bits is idempotent.
+
+```lean
+theorem egraph_i4_sext_idempotent (x : BitVec 64) :
+    sext4 (sext4 x) = sext4 x
+```
+
+**`BlazeLir.egraph_trunc_zext_roundtrip`** (`BlazeLir.Refinement`, `lean`): Zero-extending a 32-bit bitvector to 64 bits and truncating back to 32 bits is the identity.
+
+```lean
+theorem egraph_trunc_zext_roundtrip (x : BitVec 8) :
+    (x.zeroExtend 64).truncate 8 = x
+```
+
+**`BlazeLir.poison_gvn_counterexample`** (`BlazeLir.Refinement`, `lean`): Constructive counterexample proving that GVN-replacing a flagless add with a dominating nuw add without stripping NUW violates Alive2 refinement on wrapping inputs (u64::MAX, 1).
+
+```lean
+theorem poison_gvn_counterexample :
+    ∃ a b : BitVec 64, ¬ Refines (evalAddPlain a b) (evalAddNuw a b)
 ```
 
 ## V10

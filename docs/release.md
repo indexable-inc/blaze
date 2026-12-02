@@ -1,6 +1,6 @@
 ---
 status: current
-summary: Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel.
+summary: "Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel."
 ---
 # Releases
 

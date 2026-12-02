@@ -2,7 +2,7 @@
 # written against, the checked-in models the golden tests hold to the translator's output, and
 # the proofs that live beside each crate's `src/`. No dependency: core Lean only.
 name = "blaze"
-defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd"]
+defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir"]
 
 # The library (`Blaze.Result`, `Blaze.Scalar`, `Blaze.Slice`, `Blaze.Std`), the semantics of MIR
 # (`Blaze.Mir.*`: syntax, values, `step`, `run`, the proved passes) and their tests.
@@ -47,6 +47,18 @@ globs = ["BlazeCore.+"]
 name = "BlazeStd"
 srcDir = "../crates/blaze-std/lean"
 globs = ["BlazeStd.+"]
+
+# Machine-checked Safe-Rust core extension proofs (partial-borrow views, lexical regions,
+# `&out T` definite-init, `#[blaze::linear]` + `DropWith<C>`, and unified `safe_rust_no_escape`).
+[[lean_lib]]
+name = "BlazeSafety"
+globs = ["BlazeSafety.+"]
+
+# Machine-checked `blaze-lir` optimization refinement proofs (Alive2-in-Lean: BCE, loop versioning,
+# disjoint `Soa` slabs, guarded PIC devirt, and 64-bit bitvector `egraph` identities).
+[[lean_lib]]
+name = "BlazeLir"
+globs = ["BlazeLir.+"]
 
 # The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/lean_differential.py.
 [[lean_exe]]

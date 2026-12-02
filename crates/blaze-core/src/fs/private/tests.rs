@@ -100,4 +100,50 @@ mod unix {
         let file = FileName::new("store/value").unwrap();
         assert_eq!(private(&dir, &name).unwrap(), Some((file, Access::OthersWrite)));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macos_extended_acl_on_dir_or_child_is_refused() {
+        use super::super::check_dir_private;
+
+        let (_root, dir, name) = store("macos-acl");
+        std::fs::create_dir(&dir).unwrap();
+        chmod(&dir, 0o700);
+        assert_eq!(check_dir_private(&dir).unwrap(), Access::Alone);
+        assert_eq!(private(&dir, &name).unwrap(), None);
+
+        // Attach an extended ACL to the directory itself: POSIX 0700 alone would miss it.
+        let added = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list"])
+            .arg(&dir)
+            .status()
+            .expect("run /bin/chmod +a");
+        assert!(added.success(), "/bin/chmod +a failed: {added}");
+
+        assert_eq!(check_dir_private(&dir).unwrap(), Access::ExtendedAcl);
+        assert_eq!(private(&dir, &name).unwrap(), Some((name.clone(), Access::ExtendedAcl)));
+
+        // Stripping the ACL with `chmod -N` makes it pass again.
+        let cleared = std::process::Command::new("/bin/chmod")
+            .arg("-N")
+            .arg(&dir)
+            .status()
+            .expect("run /bin/chmod -N");
+        assert!(cleared.success(), "/bin/chmod -N failed: {cleared}");
+        assert_eq!(check_dir_private(&dir).unwrap(), Access::Alone);
+        assert_eq!(private(&dir, &name).unwrap(), None);
+
+        // An extended ACL on a child file under the private dir is also caught.
+        let child = dir.join("secret");
+        std::fs::write(&child, b"s").unwrap();
+        chmod(&child, 0o600);
+        let child_acl = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&child)
+            .status()
+            .expect("run /bin/chmod +a on child");
+        assert!(child_acl.success(), "/bin/chmod +a on child failed: {child_acl}");
+        let file = FileName::new("store/secret").unwrap();
+        assert_eq!(private(&dir, &name).unwrap(), Some((file, Access::ExtendedAcl)));
+    }
 }

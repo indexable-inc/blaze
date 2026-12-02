@@ -403,7 +403,90 @@ fn committer_dates_in_every_zone() {
     let mut mem = Mem::default();
     mem.put(&loose_path(&id), &loose("commit", &body));
     mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
-    assert!(matches!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]), Err(Refused::Commit { .. })));
+    assert!(matches!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]).unwrap_err(), Refused::Commit { .. }));
+}
+
+/// Issue #2908: author and committer date placeholders (`%ad`, `%cd`, `%aI`, `%cI`, `%ai`, `%ci`,
+/// `%as`, `%cs`, `%at`, `%ct`) and `--date=...` (`default`, `short`, `iso`, `iso-strict`, `unix`,
+/// `raw`, `format:<strftime>`) formatted deterministically from the commit's stored timestamps
+/// and timezone offsets.
+#[test]
+fn author_and_committer_dates_and_date_flag_formats() {
+    // Distinct author and committer timestamps + zones so mixing them up is immediately caught.
+    let body = format!(
+        "tree {}\nauthor Alice <a@b> 1796241471 -0800\ncommitter Bob <b@c> 1700000000 +0530\n\nmsg\n",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    )
+    .into_bytes();
+    let id = Oid::of(Kind::Commit, &body);
+    let mut mem = Mem::default();
+    mem.put(&loose_path(&id), &loose("commit", &body));
+    mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
+
+    // Exact issue #2908 reproducer: `git show --no-patch --format=%ad --date=format:%Y%m%d`
+    assert_eq!(
+        ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Y%m%d"]).unwrap(),
+        "20261202\n"
+    );
+    // Reverse flag order and `HEAD` argument, plus `--date <val>` two-arg form.
+    assert_eq!(
+        ask(&mut mem, "", &["show", "--date=short", "--no-patch", "--format=%ad", "HEAD"]).unwrap(),
+        "2026-12-02\n"
+    );
+    assert_eq!(
+        ask(&mut mem, "", &["show", "-s", "--date", "short", "--format=%cd"]).unwrap(),
+        "2023-11-15\n"
+    );
+
+    // Every standalone placeholder for both author and committer.
+    assert_eq!(
+        ask(&mut mem, "", &["log", "-1", "--pretty=format:%aI|%ai|%as|%at|%cI|%ci|%cs|%ct|%%"]).unwrap(),
+        "2026-12-02T11:57:51-08:00|2026-12-02 11:57:51 -0800|2026-12-02|1796241471|2023-11-15T03:43:20+05:30|2023-11-15 03:43:20 +0530|2023-11-15|1700000000|%"
+    );
+
+    // Every `--date=` mode applied to both `%ad` and `%cd`.
+    let cases = [
+        ("default", "Wed Dec 2 11:57:51 2026 -0800 | Wed Nov 15 03:43:20 2023 +0530"),
+        ("short", "2026-12-02 | 2023-11-15"),
+        ("iso", "2026-12-02 11:57:51 -0800 | 2023-11-15 03:43:20 +0530"),
+        ("iso8601", "2026-12-02 11:57:51 -0800 | 2023-11-15 03:43:20 +0530"),
+        ("iso-strict", "2026-12-02T11:57:51-08:00 | 2023-11-15T03:43:20+05:30"),
+        ("iso8601-strict", "2026-12-02T11:57:51-08:00 | 2023-11-15T03:43:20+05:30"),
+        ("unix", "1796241471 | 1700000000"),
+        ("raw", "1796241471 -0800 | 1700000000 +0530"),
+        ("format:%Y-%m-%d %H:%M:%S %z", "2026-12-02 11:57:51 -0800 | 2023-11-15 03:43:20 +0530"),
+        ("format:%F %T %:z (%a %b %e) %s", "2026-12-02 11:57:51 -08:00 (Wed Dec  2) 1796241471 | 2023-11-15 03:43:20 +05:30 (Wed Nov 15) 1700000000"),
+    ];
+    for (mode, want) in cases {
+        let flag = format!("--date={mode}");
+        assert_eq!(
+            ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad | %cd", &flag]).unwrap(),
+            want,
+            "mode={mode}"
+        );
+    }
+
+    // Omitted `--date=` defaults to `DateFormat::Default`.
+    assert_eq!(
+        ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad"]).unwrap(),
+        "Wed Dec 2 11:57:51 2026 -0800"
+    );
+
+    // Unsupported `--date=` mode is refused with `Refused::DateMode`, not bare `CannotAnswerYet`.
+    let err = ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=relative"]).unwrap_err();
+    assert_eq!(err, Refused::DateMode);
+    assert!(err.to_string().contains("--date="), "{err}");
+
+    // Unsupported strftime specifier in `--date=format:` is refused naming it.
+    let err = ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Q"]).unwrap_err();
+    assert_eq!(err, Refused::DateFormat([b'Q', 0]));
+    assert!(err.to_string().contains("%Q"), "{err}");
+
+    // Unknown log placeholder formats cleanly via Display (no raw byte array or NUL byte).
+    let err = ask(&mut mem, "", &["log", "-1", "--pretty=format:%an"]).unwrap_err();
+    assert_eq!(err, Refused::Placeholder(*b"an"));
+    let msg = err.to_string();
+    assert!(msg.contains("%an") && msg.contains("%ad"), "{msg}");
 }
 
 // ---- (b) hostile objects ----

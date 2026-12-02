@@ -128,10 +128,16 @@ impl Loaded {
             return *known;
         }
         let found = own(name).or_else(|| {
-            let name = CString::new(name).ok()?;
-            // SAFETY: `RTLD_DEFAULT` searches the loaded images in load order and `name` is a live C string.
-            let at = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, name.as_ptr()) };
-            (!at.is_null()).then_some(at as u64)
+            let cname = CString::new(name).ok()?;
+            // On pure-JIT Linux GNU runs (no guest native `.so`), bind glibc `libc_nonshared.a`
+            // wrappers against `GUEST_DSO_HANDLE` BEFORE `dlsym(RTLD_DEFAULT, ...)`.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if let Some(jit) = crate::native_lib::jit_glibc_nonshared(name) {
+                return Some(jit);
+            }
+            // SAFETY: `RTLD_DEFAULT` searches the loaded images in load order and `cname` is a live C string.
+            let at = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr()) };
+            crate::native_lib::dlsym_addr(at)
         });
         externs.insert(name.into(), found);
         found
@@ -524,5 +530,31 @@ impl Records for Loaded {
             // in it (`Launch::collect`), or when no word ever named it (an aborted edit).
             unsafe { unwind::deregister(entry, fde) };
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_outside_resolves_glibc_nonshared_symbols() {
+        unsafe extern "C" {
+            fn pthread_atfork(
+                prepare: Option<unsafe extern "C" fn()>,
+                parent: Option<unsafe extern "C" fn()>,
+                child: Option<unsafe extern "C" fn()>,
+            ) -> core::ffi::c_int;
+            fn atexit(func: unsafe extern "C" fn()) -> core::ffi::c_int;
+        }
+        let mut externs = BTreeMap::new();
+        let atfork = Loaded::outside(&mut externs, "pthread_atfork").expect("pthread_atfork");
+        assert_ne!(atfork, pthread_atfork as *const () as usize as u64);
+        assert_eq!(Loaded::outside(&mut externs, "__pthread_atfork"), Some(atfork));
+        let atexit_addr = Loaded::outside(&mut externs, "atexit").expect("atexit");
+        assert_ne!(atexit_addr, atexit as *const () as usize as u64);
+        assert!(Loaded::outside(&mut externs, "at_quick_exit").is_some());
+        assert!(Loaded::outside(&mut externs, "__stack_chk_fail_local").is_some());
+        assert_eq!(Loaded::outside(&mut externs, "blaze_no_such_nonshared_symbol"), None);
     }
 }

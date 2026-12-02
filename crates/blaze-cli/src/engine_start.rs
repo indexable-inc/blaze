@@ -2451,10 +2451,12 @@ pub(crate) fn run_tests_status(
         let lent = standing.lent;
         let checkout_id = standing.place.served.root_text().unwrap_or(standing.place.checkout);
         let checkout_hash = crate::test_cache::CheckoutHash::of_path(checkout_id);
+        let env_secret = standing.env_secret;
         let read_source = crate::test_cache::FsEnvReadSource {
             cx,
             checkout: Some(root),
             env: launch.env,
+            env_secret: &env_secret,
             bins: bin_digests.as_slice(),
             frame,
             alloc,
