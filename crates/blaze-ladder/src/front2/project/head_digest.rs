@@ -205,6 +205,50 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         self.store.type_misses.get(&key).map_or(&[], |m| m.as_slice())
     }
 
+    /// Why a type-alias head (`Want::Head`) was filed as refused (`Store::step`, `Maps::alias_gaps`),
+    /// if it was: `None` for any other want or an alias whose head succeeded.
+    pub fn want_alias_gap(&self, want: Want) -> Option<&crate::front2::types::AliasGap> {
+        let Want::Head(lib) = want else { return None };
+        self.store.maps.alias_gaps.get(&lib)
+    }
+
+    /// The first member-head refusal filed in `Store::fn_gaps` for `want` (a fn, an impl's
+    /// member fn or associated constant, or a trait's method or associated constant), if any.
+    pub fn want_fn_gap(&self, want: Want) -> Option<&crate::front2::types::Why> {
+        match want {
+            Want::Fn(lib) => self.store.fn_gaps.get(&checker_of(lib)),
+            Want::MemberFn(_, f) => self.store.fn_gaps.get(&f),
+            Want::Members(lib) => {
+                if let Some(head) = self.store.maps.traits.get(&lib) {
+                    for &(_, k) in head.fns.iter() {
+                        if let Some(why) = self.store.fn_gaps.get(&k) {
+                            return Some(why);
+                        }
+                    }
+                }
+                if let Some(extra) = self.store.trait_defs.get(&checker_of(lib)) {
+                    for &(_, k) in extra.consts.iter() {
+                        if let Some(why) = self.store.fn_gaps.get(&k) {
+                            return Some(why);
+                        }
+                    }
+                }
+                None
+            }
+            Want::Impl(lib) => {
+                if let Some(head) = self.store.impls.get(&checker_of(lib)) {
+                    for &(_, k) in head.consts.iter() {
+                        if let Some(why) = self.store.fn_gaps.get(&k) {
+                            return Some(why);
+                        }
+                    }
+                }
+                None
+            }
+            Want::Head(_) | Want::Adt(_) => None,
+        }
+    }
+
     /// The digest of every head `want` makes (see the module docs), made first when the store
     /// has not made it. `alloc` holds one head record's bytes at a time.
     pub fn want_digest(&mut self, want: Want, alloc: Alloc<'_>) -> Result<ContentId, HeadDigestError> {

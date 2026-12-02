@@ -270,6 +270,8 @@ pub(crate) struct Shared<'f> {
     /// Hermetic pinned `clang-23` probe runner and CAS store, or retained refusal when the host
     /// has no clang pin or unpacked shelf (fails only scripts that actually ask a C probe).
     c_probes: blaze_proc_macro::probe_clang::CProbeSetting,
+    /// Blaze front-end `rustc` probe checker + CAS `<store>/probes/` record store (Issue #2909).
+    probes: Option<blaze_proc_macro::script_probes::ScriptProbes>,
     /// The native setting, or why the command has none (its words, naming the path).
     native: Result<NativeSetting<'f>, &'f str>,
     /// The command resolved no macOS SDK (sdk.rs). A native run's key then holds "no SDK"
@@ -660,7 +662,11 @@ impl<'f> Scripts<'f> {
             Ok(None) => return Err(SetupError::NoHome),
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
         };
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, native, no_sdk, graph_record }, frame));
+        let rustc_probes = match probes.rustc_probes(cx, None) {
+            Ok(p) => p,
+            Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
+        };
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, native, no_sdk, graph_record }, frame));
         Ok(shared)
     }
 
@@ -692,6 +698,7 @@ pub(crate) enum ProbeErrorKind {
     RootUnitMissing = 5,
     FrameReserve = 6,
     PlannedDrift = 7,
+    RustcProbesOpen = 8,
 }
 
 impl ProbeErrorKind {
@@ -703,6 +710,7 @@ impl ProbeErrorKind {
             ProbeErrorKind::RootUnitMissing => 5,
             ProbeErrorKind::FrameReserve => 6,
             ProbeErrorKind::PlannedDrift => 7,
+            ProbeErrorKind::RustcProbesOpen => 8,
         }
     }
 }
@@ -900,6 +908,7 @@ impl CheckedHexSlot {
 /// - `fact_pins::command_spawn_setting` errors are preserved and propagated verbatim (Rule 3).
 pub(crate) struct SharedCommandProbes {
     c_probes: bstd::sync::Once<Option<blaze_proc_macro::probe_clang::CProbeSetting>>,
+    rustc_probes: bstd::sync::Once<Result<Option<blaze_proc_macro::script_probes::ScriptProbes>, ProbeSetupError>>,
     spawn_setting: bstd::sync::Once<Result<SpawnSetting, ProbeSetupError>>,
     /// Dependency-probe identity published by the completed `check` (or pinned certificate),
     /// reused by start-time proc-macro runners (`RunProcs` via `Standing`) so `run`/`test`/`export`
@@ -915,6 +924,7 @@ impl SharedCommandProbes {
     pub(crate) fn new() -> Self {
         Self {
             c_probes: bstd::sync::Once::new("command.c_probes"),
+            rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
             checked_dep_probe_hex: CheckedHexSlot::new(),
             #[cfg(test)]
@@ -926,6 +936,7 @@ impl SharedCommandProbes {
     pub(crate) fn new_with_plant(plant: ProbeOncePlant) -> Self {
         Self {
             c_probes: bstd::sync::Once::new("command.c_probes"),
+            rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
             checked_dep_probe_hex: CheckedHexSlot::new(),
             plant,
@@ -1029,6 +1040,56 @@ impl<'a> CommandProbes<'a> {
                 ProbeSetupError::new(ProbeErrorKind::CProbesOpen, msg)
             })?;
         Ok(slot.as_ref().map(blaze_own::Share::share))
+    }
+
+    /// Lazily opens and shares the command's Blaze front-end `rustc` probe checker + CAS
+    /// `<store>/probes/` record store (`Ok(None)` when `HOME` is unset, Issue #2909).
+    pub(crate) fn rustc_probes(
+        &self,
+        cx: &Cx,
+        producers: Option<&blaze_ids::producer::Producers>,
+    ) -> Result<Option<blaze_proc_macro::script_probes::ScriptProbes>, ProbeSetupError> {
+        let shared = self.env.heap.shared();
+        let slot = self
+            .inner
+            .rustc_probes
+            .get_or_make(cx, |cx| {
+                let Some(home) = self.env.home else {
+                    return Ok::<_, core::convert::Infallible>(Ok(None));
+                };
+                let default_producers;
+                let prod = match producers {
+                    Some(p) => p,
+                    None => {
+                        default_producers = crate::producers::table(&crate::producers::SCRIPTS_SOURCE);
+                        &default_producers
+                    }
+                };
+                match crate::probe_checker::open_command_rustc_probes(
+                    cx,
+                    &self.env.fs,
+                    &self.env.clock,
+                    home,
+                    self.env.toolchain,
+                    prod,
+                    self.env.heap,
+                ) {
+                    Ok(opened) => Ok(Ok(Some(opened))),
+                    Err(why) => {
+                        let msg = blaze_own::String::from_str_in(&why, shared);
+                        Ok(Err(ProbeSetupError::new(ProbeErrorKind::RustcProbesOpen, msg)))
+                    }
+                }
+            })
+            .map_err(|error| {
+                let mut msg = blaze_own::String::new_in(shared);
+                let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("opening command rustc probes: {error}"));
+                ProbeSetupError::new(ProbeErrorKind::RustcProbesOpen, msg)
+            })?;
+        match slot {
+            Ok(opt) => Ok(opt.as_ref().map(blaze_own::Share::share)),
+            Err(err) => Err(err.duplicate()),
+        }
     }
 
     /// Lazily computes the command's derived-fact `SpawnSetting` (`command_spawn_setting`),
@@ -1784,10 +1845,10 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         target: crate::graph::TRIPLE,
         host: crate::graph::TRIPLE,
         table: Arc::clone(&shared.table),
-        // The probe checker (blaze-proc-macro script_probes.rs) is off: the pinned table
-        // answers until the engine's checker has answered the real probes' ladder
-        // (handoff p1-probe-checker.txt).
-        probes: None,
+        // Blaze's own front-end probe checker + CAS `<store>/probes/` record store (Issue #2909):
+        // fast pinned table answers first, any other `autocfg` / `build.rs` probe is checked by
+        // Blaze's front end (ZERO `rustc`).
+        probes: shared.probes.as_ref().map(blaze_own::Share::share),
         c_probes: Some(shared.c_probes.with_cx(cx)),
         c_mode: C_MODE,
         mode: MODE,
