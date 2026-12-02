@@ -17,8 +17,6 @@
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, zero stored-allocator ADTs, bounded
 //! iterative walks (Rule 18), deterministic (Rule 25).
 
-use core::alloc::Allocator;
-
 use super::{
     bce_hoist::{AssumeRel, assumes_prove_ule},
     dce::NONE,
@@ -735,11 +733,11 @@ fn assumes_prove_ule_direct(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rh
 
 /// Returns a provable unsigned upper bound `hi` (`val <=u hi`) from constants, `Zext` of a
 /// narrow integer, dominating `Op::Assume`s, or [`ValueInfo`] ranges.
-fn proven_u64_upper_bound<A: Allocator>(
+fn proven_u64_upper_bound(
     view: &View<'_>,
     val: u32,
     assumes: &[AssumeRel],
-    value_info: Option<&ValueInfo<A>>,
+    value_info: Option<&ValueInfo<'_>>,
     block: Block,
 ) -> Option<u64> {
     if val == NONE {
@@ -822,13 +820,13 @@ fn proven_u64_upper_bound<A: Allocator>(
 /// 3. Same-root `Soa` single-slab symbolic columns (`base + k1 * cap` vs `base + k2 * cap` with
 ///    `k1 + elem_1 <= k2`, `const_1 <= const_2`, `bound <=u cap` proven by equality or dominating
 ///    `Op::Assume`, and wrap-freedom proven by `cap` upper bound or `INBOUNDS`+`NUW` flags).
-pub fn provably_noalias_loop_accesses<A: Allocator>(
+pub fn provably_noalias_loop_accesses(
     view: &View<'_>,
     a: LoopMemAccess,
     b: LoopMemAccess,
     extent: LoopExtent,
     assumes: &[AssumeRel],
-    value_info: Option<&ValueInfo<A>>,
+    value_info: Option<&ValueInfo<'_>>,
     block: Block,
 ) -> bool {
     provably_noalias_loop_accesses_with_escape(
@@ -845,13 +843,13 @@ pub fn provably_noalias_loop_accesses<A: Allocator>(
 
 /// Like [`provably_noalias_loop_accesses`], plus uses `is_slot_non_escaping(slot_id)` for
 /// non-escaping local stack slots against unknown pointer roots.
-pub fn provably_noalias_loop_accesses_with_escape<A: Allocator>(
+pub fn provably_noalias_loop_accesses_with_escape(
     view: &View<'_>,
     a: LoopMemAccess,
     b: LoopMemAccess,
     extent: LoopExtent,
     assumes: &[AssumeRel],
-    value_info: Option<&ValueInfo<A>>,
+    value_info: Option<&ValueInfo<'_>>,
     block: Block,
     is_slot_non_escaping: impl Fn(u32) -> bool,
 ) -> bool {
@@ -1427,7 +1425,7 @@ mod tests {
         let cfg = CfgAnalysis::build(&sv, TestHeap);
         let assumes = collect_dominating_assumes(&sv, &cfg, 0, TestHeap);
         assert!(
-            !provably_noalias_loop_accesses::<TestHeap>(
+            !provably_noalias_loop_accesses(
                 &sv,
                 LoopMemAccess {
                     base: base.0,

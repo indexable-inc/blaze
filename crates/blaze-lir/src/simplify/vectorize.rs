@@ -3608,16 +3608,16 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             stats: VectorizeStats::default(),
         });
     }
-    let (vec_plan, scan_plan) = with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
-        let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
-            LinearGuard::new(None, |v| v.drop_with(&balloc));
+    with_brand(|brand| {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
+        LinearGuard::new(None, |v| v.drop_with(&balloc));
+    let (vec_plan, scan_plan) =
         if let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &mut *vi, &balloc) {
             (Some(plan), None)
         } else {
             (None, find_prefix_scan_loop(&view, &mut *vi, &balloc))
-        }
-    });
+        };
     let Some(plan) = vec_plan else {
         if let Some(scan_plan) = scan_plan {
             return emit_prefix_scan_loop(&view, scan_plan, alloc);
@@ -4034,7 +4034,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         mem_to_access(b),
                         loop_extent,
                         assumes.as_slice(),
-                        vi.as_ref(),
+                        (*vi).as_ref(),
                         pre_blk,
                     )
                 };
@@ -5076,6 +5076,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
     Ok(VectorizeOutput {
         func,
         stats: VectorizeStats { loops_vectorized: 1 },
+    })
     })
 }
 
