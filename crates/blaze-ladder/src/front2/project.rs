@@ -1681,7 +1681,7 @@ fn unseen_no_body_summary<'a>(alloc: Alloc<'a>) -> blaze_effects::Summary<'a, su
         cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
     };
     blaze_effects::Summary {
-        row: blaze_effects::EffectSet::ALL,
+        row: blaze_effects::EffectSet::HOST_ALL,
         witness: [Some(wit); blaze_effects::EFFECT_BITS],
         via: blaze_own::Vec::new_in(alloc),
         hops: blaze_own::Vec::new_in(alloc),
@@ -2504,7 +2504,7 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
         .any(|k| r.store.fns.get(k).is_some_and(|f| !f.effect_type_params.is_empty()));
     let all_trusted = matches!(
         declared,
-        blaze_effects::ItemRow::Trusted { bound, trusted } if bound.union(trusted) == blaze_effects::EffectSet::ALL
+        blaze_effects::ItemRow::Trusted { bound, trusted } if bound.union(trusted).contains(blaze_effects::EffectSet::HOST_ALL)
     );
     if (declared == blaze_effects::ItemRow::Unmarked || all_trusted) && !has_owner_param_bounds && !has_any_bounded_callee {
         return;

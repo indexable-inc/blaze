@@ -1381,7 +1381,7 @@ where
 
     let all_trusted = matches!(
         owner_summary.declared,
-        ItemRow::Trusted { bound, trusted } if bound.union(trusted) == EffectSet::ALL
+        ItemRow::Trusted { bound, trusted } if bound.union(trusted).contains(EffectSet::HOST_ALL)
     );
 
     // Zero-cost fast path for unmarked or fully-trusted code that calls no effect-bounded generic
@@ -1417,7 +1417,7 @@ where
                 }
             }
         }
-        ItemRow::Trusted { bound, trusted } if bound.union(trusted) != EffectSet::ALL => {
+        ItemRow::Trusted { bound, trusted } if !bound.union(trusted).contains(EffectSet::HOST_ALL) => {
             let declared = Declared::Bound(bound);
             match solver.solve(root, &mut src) {
                 Ok(Answer::Have(())) => {}
@@ -1781,7 +1781,7 @@ mod tests {
     const K_RUST_ALLOC: ItemKey = ItemKey(0x50);
 
     const PURE_ROW: ItemRow = ItemRow::Declared(Declared::Bound(EffectSet::PURE_BOUND));
-    const NOALLOC_ROW: ItemRow = ItemRow::Declared(Declared::Bound(EffectSet::ALL.difference(EffectSet::ALLOC)));
+    const NOALLOC_ROW: ItemRow = ItemRow::Declared(Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC)));
 
     /// `fn bump_mut(x: &mut u32) { *x = 1 }` — mutating through `&mut` is pure.
     const BUMP_MUT_BODY: &str = "\

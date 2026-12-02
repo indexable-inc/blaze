@@ -35,6 +35,7 @@
 //! the conformance suite (`block/tests.rs`), with blaze-core's own plant of a tear below the
 //! atomic unit.
 
+pub mod device_io;
 #[cfg(target_os = "linux")]
 pub mod direct_io;
 pub mod io;
@@ -63,9 +64,10 @@ use blaze_mem::Frame;
 use crate::{Stopped, cx::Cx, fs::FsError};
 
 pub use crate::fs::Durable;
+pub use self::device_io::DeviceBlockIo;
 #[cfg(target_os = "linux")]
 pub use self::direct_io::DirectIo;
-pub use self::io::{BlockIo, BlockIoExt, DeviceBlockIo, PAGE_BYTES, PageBuf, StoragePlant};
+pub use self::io::{BlockIo, BlockIoExt, PAGE_BYTES, PageBuf, StoragePlant};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use self::mapped_file::MappedFileIo;
 pub use self::over_sim::SimBlockIo;
@@ -587,24 +589,24 @@ pub trait Device {
     /// Its name, for errors.
     fn name(&self) -> &FileName;
     /// `into` filled from `at`.
-    fn read(&mut self, cx: &Cx, at: Lba, into: &mut [u8]) -> Result<(), BlockKind>;
+    fn read(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, into: &mut [u8]) -> Result<(), BlockKind>;
     /// `bytes` written at `at` as durably as `durable` says; `atomic`: the caller asked that a
     /// crash not tear it (checked against the facts by [`Block`]).
-    fn write(&mut self, cx: &Cx, at: Lba, bytes: &[u8], durable: Durable, atomic: bool) -> Result<(), BlockKind>;
+    fn write(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, bytes: &[u8], durable: Durable, atomic: bool) -> Result<(), BlockKind>;
     /// Every write that completed before this durable once it returns.
-    fn flush(&mut self, cx: &Cx) -> Result<(), BlockKind>;
+    fn flush(#[blaze::consumes] &mut self, cx: &Cx) -> Result<(), BlockKind>;
     /// `len` blocks at `at` given back to the device.
-    fn discard(&mut self, cx: &Cx, at: Lba, len: Blocks) -> Result<(), BlockKind>;
+    fn discard(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, len: Blocks) -> Result<(), BlockKind>;
 }
 
 /// The block grant: a device, its facts, and the plant seam.
-pub struct Block<D: Device, P: Planted<BlockPlant>> {
+pub struct Block<#[blaze::linear] D: Device, P: Planted<BlockPlant>> {
     device: D,
     facts: DeviceFacts,
     plant: P,
 }
 
-impl<D: Device, P: Planted<BlockPlant>> Block<D, P> {
+impl<#[blaze::linear] D: Device, P: Planted<BlockPlant>> Block<D, P> {
     /// The grant over `device`.
     pub fn new(device: D, plant: P) -> Block<D, P> {
         let facts = device.facts();
@@ -617,6 +619,7 @@ impl<D: Device, P: Planted<BlockPlant>> Block<D, P> {
     }
 
     /// The device itself, given back.
+    #[blaze::consumes]
     pub fn into_device(self) -> D {
         self.device
     }

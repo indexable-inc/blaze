@@ -573,6 +573,49 @@ fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
     assert_eq!(v_bound.word, EffectSet::ALLOC);
 }
 
+#[test]
+fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
+    // Host bound marks (`noalloc`, `nopanic`, `nonblocking`) start from `HOST_ALL`, never `DEVICE`.
+    let noalloc_nopanic = Declared::from_marks(false, true, true, false).expect("bound");
+    assert_eq!(
+        noalloc_nopanic,
+        Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC))
+    );
+    let Declared::Bound(b) = noalloc_nopanic else { unreachable!() };
+    assert!(!b.contains(EffectSet::DEVICE));
+    assert!(!b.contains(EffectSet::CONVERGENT));
+
+    // A body calling an unseen foreign function acquires `HOST_ALL` (NOT `DEVICE`), so a host
+    // function declaring `nonblocking` fails ONLY on `block`, never on spurious `device_violations`.
+    const CALL_UNSEEN: &str = "\
+local _0: t0 return
+bb0:
+  call fn k99<0,0>() -> _0 then bb1 unwind continue @0..8
+bb1:
+  return
+";
+    let w = World { bodies: &[(0x70, CALL_UNSEEN)], pending: &[] };
+    let mut solver = Solver::new(alloc());
+    assert!(matches!(solver.solve(0x70, &mut Src { world: &w }), Ok(Answer::Have(()))));
+    let j = judge(solver.summary(0x70).expect("settled"));
+    assert_eq!(j.row, EffectSet::HOST_ALL);
+    assert!(!j.row.contains(EffectSet::DEVICE));
+
+    // Host `nonblocking` bound: only `block` is missing (NOT `alloc`/`suspend`).
+    let nonblocking = Declared::from_marks(false, false, false, true).expect("nonblocking");
+    let v_host = check_declared(&j, nonblocking).unwrap_err();
+    assert_eq!(v_host.error, EffectError::UndeclaredEffects { missing: EffectSet::BLOCK });
+
+    // Calling a trusted `noalloc`+`nopanic` host function (`bound = HOST_ALL - {ALLOC, PANIC}`)
+    // from another `noalloc`+`nopanic` host function passes cleanly.
+    let trusted_host: Judged<u128> = Judged { row: b, witness: [None; crate::EFFECT_BITS] };
+    assert_eq!(check_declared(&trusted_host, noalloc_nopanic), Ok(()));
+
+    // Device code calling an unseen host function is STILL refused by `device_violations`.
+    let v_dev = check_declared(&j, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
+    assert_eq!(v_dev.error, EffectError::UndeclaredEffects { missing: EffectSet::DEVICE_FORBIDDEN });
+}
+
 /// The bound arguments of `inst`'s scan.
 fn scan_of(inst: u128) -> std::vec::Vec<crate::scan::BoundArg<u128>> {
     let mut src = Src { world: &WORLD };
