@@ -30,6 +30,7 @@
 //! Test code is not read (a test compares names to what it expects).
 
 use crate::rules::{Kind, Module, SPELLING_TABLE, Sink, View};
+use crate::sequences::{W_CONST, W_MATCH, W_MATCHES, W_STATIC, WC_MOD_SPELLING_METHOD};
 use crate::{Rule, Span, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -75,6 +76,24 @@ const KEYWORDS: [&str; 58] = [
     "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen", "union", "raw",
     "safe", "macro_rules", "uniq",
 ];
+
+/// Fused single-pass entry point for `==` / `!=` comparisons.
+#[inline]
+pub(crate) fn check_eq(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+    comparison(view, sink, i);
+}
+
+/// Fused single-pass entry point for spelling keywords and string-test methods.
+#[inline]
+pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u8, class: u32) {
+    match word_id {
+        W_MATCHES if view.punct(i + 1, b'!') && view.punct(i + 2, b'(') => matches_call(view, sink, i + 2),
+        W_MATCH => match_arms(view, sink, i),
+        W_CONST | W_STATIC => table(view, sink, i),
+        _ if (class & WC_MOD_SPELLING_METHOD) != 0 && view.punct(i.wrapping_sub(1), b'.') => method(view, sink, i),
+        _ => {}
+    }
+}
 
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     if view.marked(SPELLING_TABLE) {

@@ -349,15 +349,32 @@ impl Sink<'_, '_> {
     }
 }
 
-/// Runs every module rule of `rules` over one unit's tokens, counting one site for each.
-pub(crate) fn run(rules: &crate::RuleSet, view: &View<'_>, cands: &mut blaze_own::AVec<'_, Cand>, cost: &mut crate::Cost) {
+/// Runs only the rare residual module rules not fused into `Pass::walk` (`query-option` when
+/// `scope.query`, `raw-key-bytes` when `SAW_DIGEST`, `freestanding-bound` waits when
+/// `SAW_DURATION`) and records one cost entry per enabled module rule.
+pub(crate) fn run_residual(
+    rules: &crate::RuleSet,
+    saw: u32,
+    view: &View<'_>,
+    cands: &mut blaze_own::AVec<'_, Cand>,
+    cost: &mut crate::Cost,
+) {
     for module in MODULES {
-        if !rules.runs(module.rule) {
-            continue;
+        if rules.runs(module.rule) {
+            cost.add(module.rule);
         }
-        cost.add(module.rule);
-        let mut sink = Sink { cands, template: module.template };
-        (module.check)(view, &mut sink);
+    }
+    if view.scope.query && rules.runs(Rule::QueryOption) {
+        let mut sink = Sink { cands, template: Template::QueryOption };
+        query_option::check_scoped_fn(view, &mut sink);
+    }
+    if (saw & crate::sequences::SAW_DIGEST) != 0 && rules.runs(Rule::RawKeyBytes) {
+        let mut sink = Sink { cands, template: Template::RawKeyBytes };
+        raw_key_bytes::check(view, &mut sink);
+    }
+    if (saw & crate::sequences::SAW_DURATION) != 0 && rules.runs(Rule::FreestandingBound) {
+        let mut sink = Sink { cands, template: Template::FreestandingBound };
+        freestanding_bound::check_waits(view, &mut sink);
     }
 }
 

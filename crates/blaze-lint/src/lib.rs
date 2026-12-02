@@ -61,7 +61,6 @@ mod engine;
 mod fix;
 mod linear_in_loop;
 mod marks;
-mod matcher;
 mod message;
 pub mod pgo;
 mod rules;

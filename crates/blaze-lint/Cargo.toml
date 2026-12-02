@@ -31,6 +31,8 @@ blaze-surface.workspace = true
 # `name_phf_table!`: the rules' words as a perfect hash fixed at compile time, one probe per
 # identifier.
 blaze-phf.workspace = true
+# `bstd::automaton`: L1-resident equivalence-class + comb-compressed `const fn` DFA (`TokenDfa`).
+blaze-std.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
@@ -38,9 +40,6 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # `outline`: a file's items, whose own bytes the tests and the examples lint one by one.
 blaze-file-items.workspace = true
-# The examples are bstd programs: output, clock, arguments, folder and heap are grants; `run`
-# times its files on the pool with `par::reduce`.
-blaze-std.workspace = true
 
 [lints]
 workspace = true

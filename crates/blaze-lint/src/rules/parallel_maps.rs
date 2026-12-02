@@ -79,6 +79,38 @@ const TRANSPARENT_WRAPPERS: &[&str] = &[
     "CachePadded",
 ];
 
+/// Fused single-pass entry point called on `struct` when `SAW_MAP_SET` is set.
+#[inline]
+pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    let (span, open, close, braced) = scan_struct_header(view, i)?;
+    let mut collector = TypeGroupCollector::new();
+    for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
+        if let Some(key) = extract_container_first_type_arg(view, ty_from, ty_to, MAP_SET_TYPES) {
+            collector.push(view, key.0, key.1);
+        }
+    });
+    if collector.has_parallel_group(view, MIN_PARALLEL) {
+        sink.report(span, STRUCT_FIELDS);
+    }
+    Some(close + 1)
+}
+
+/// Fused single-pass entry point called on `fn` when `SAW_MAP_SET` is set.
+#[inline]
+pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    let (span, open, close) = scan_fn_params_header(view, i)?;
+    let mut collector = TypeGroupCollector::new();
+    for_each_fn_param_type(view, open, close, |ty_from, ty_to| {
+        if let Some(key) = extract_container_first_type_arg(view, ty_from, ty_to, MAP_SET_TYPES) {
+            collector.push(view, key.0, key.1);
+        }
+    });
+    if collector.has_parallel_group(view, MIN_PARALLEL) {
+        sink.report(span, FN_PARAMS);
+    }
+    Some(close + 1)
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let n = view.len();
     let mut i = 0;

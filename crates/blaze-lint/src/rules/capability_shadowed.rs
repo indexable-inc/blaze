@@ -78,6 +78,18 @@ impl<'u> Names<'u> {
     }
 }
 
+/// Fused single-pass entry point called from `Pass::on_word` on `fn`.
+/// Returns `Some(body_close + 1)` to skip nested functions inside the checked body.
+#[inline]
+pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    if view.ident(i + 1).is_some()
+        && let Some(end) = function(view, sink, i + 1)
+    {
+        return Some(end + 1);
+    }
+    None
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let n = view.len();
     let mut i = 0;

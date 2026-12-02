@@ -42,6 +42,47 @@ const HEX_LUT: u8 = 0;
 const JSON_ESCAPE: u8 = 1;
 const UNIT_FORMAT: u8 = 2;
 
+/// Fast lexer pre-filter: returns `true` if a `K::Int` / `K::Float` literal matches any of
+/// `fmt_idiom`'s numeric triggers (`0x20`, `1024`, `1_000_000_000`, `1e9`), allowing
+/// `check_fn_at` to skip 99%+ of functions in O(1).
+#[inline]
+pub(crate) fn is_magic_number_token(k: K, raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 || (bytes[0] != b'0' && bytes[0] != b'1') {
+        return false;
+    }
+    match k {
+        K::Int => is_hex_0x20(raw) || is_number_value(raw, 1024) || is_number_value(raw, 1_000_000_000),
+        K::Float => is_float_value(raw, "1024") || is_float_value(raw, "1000000000") || is_scientific_1e9(raw),
+        _ => false,
+    }
+}
+
+/// Fused single-pass entry point called on `K::Lit` tokens when `!view.scope.in_fmt_impl`.
+#[inline]
+pub(crate) fn check_hex_lit(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) {
+    if let Some(tok) = view.tok(i)
+        && tok.end.saturating_sub(tok.start) >= 18
+        && let Some(content) = string_or_bytes_content(view.str_at(i))
+        && content.eq_ignore_ascii_case("0123456789abcdef")
+    {
+        sink.report(view.span(i, i), HEX_LUT);
+    }
+}
+
+/// Fused single-pass entry point called on `fn` when `!in_fmt_impl && SAW_LIT`.
+/// Returns `Some(close + 1)` to skip nested functions inside the checked body.
+#[inline]
+pub(crate) fn check_fn_at(view: &View<'_>, sink: &mut Sink<'_, '_>, j: usize) -> Option<usize> {
+    if let Some(open) = find_fn_body_open(view, j + 1)
+        && let Some(close) = view.closing(open)
+    {
+        check_fn_body(view, sink, open + 1, close);
+        return Some(close + 1);
+    }
+    None
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     if view.scope.in_fmt_impl {
         return;

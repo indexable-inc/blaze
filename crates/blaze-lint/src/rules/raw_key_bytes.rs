@@ -65,7 +65,7 @@ struct Call {
     raw: bool,
 }
 
-fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
+pub(crate) fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
     let mut frames = [Frame { depth: 0, digest: false }; FRAMES];
     let mut frames_len = 0usize;
     let mut depth = 0u32;

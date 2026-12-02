@@ -46,6 +46,10 @@
 
 use super::{Kind, Module, Sink, View};
 use crate::engine::K;
+use crate::sequences::{
+    W_ERR, W_FROM_STR_RADIX, W_FROM_UTF8, W_IF, W_IS_ERR, W_IS_OK, W_LET, W_MAP_OR_ELSE, W_OK, W_OR_ELSE, W_PARSE,
+    W_TRY_FROM, W_TRY_INTO, W_UNDERSCORE, W_UNWRAP_OR_ELSE,
+};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -128,23 +132,32 @@ const STOPS: [&str; 4] = ["panic", "unreachable", "todo", "unimplemented"];
 /// How far back a `match`'s scrutinee is looked for from its `{` (rule 18).
 const MOST_SCRUTINEE: usize = 64;
 
+/// Fused single-pass entry point called from `Pass::on_word` for words with `WC_MOD_DISCARDED`.
+#[inline]
+pub(crate) fn check_word(v: &View<'_>, i: usize, word_id: u8, sink: &mut Sink<'_, '_>) {
+    match word_id {
+        W_OK => ok(v, i, sink),
+        W_LET => let_underscore(v, i, sink),
+        W_UNDERSCORE => bare_underscore(v, i, sink),
+        W_ERR => err_wildcard(v, i, sink),
+        W_IF => if_let_ok(v, i, sink),
+        W_IS_OK | W_IS_ERR => is_ok_statement(v, i, sink),
+        W_UNWRAP_OR_ELSE | W_MAP_OR_ELSE | W_OR_ELSE => closure_wildcard(v, i, sink),
+        W_TRY_FROM | W_TRY_INTO | W_PARSE | W_FROM_STR_RADIX | W_FROM_UTF8 => conversion(v, i, sink),
+        _ => {}
+    }
+}
+
 fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
     let n = v.len();
     let mut i = 0;
     // Bounded: one turn per token.
     while i < n {
-        if let Some(word) = v.ident(i) {
-            match word {
-                "ok" => ok(v, i, sink),
-                "let" => let_underscore(v, i, sink),
-                "_" => bare_underscore(v, i, sink),
-                "Err" => err_wildcard(v, i, sink),
-                "if" => if_let_ok(v, i, sink),
-                "is_ok" | "is_err" => is_ok_statement(v, i, sink),
-                w if CLOSURE_TAKERS.contains(&w) => closure_wildcard(v, i, sink),
-                w if CONVERSIONS.contains(&w) => conversion(v, i, sink),
-                _ => {}
-            }
+        if let Some(tok) = v.tok(i)
+            && tok.k == K::Ident
+            && tok.word != crate::sequences::NO_WORD
+        {
+            check_word(v, i, tok.word, sink);
         }
         i += 1;
     }
