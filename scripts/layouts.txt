@@ -410,6 +410,7 @@ crates/blaze-cli/src/launcher_stub.rs	GEOM_MAGIC	not persisted: in-binary patche
 crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_MAGIC	not persisted: in-process native proc-macro harness wire magic
 crates/blaze-cli/src/native_pm_harness.rs	NATIVE_PM_PROTO_VERSION	not persisted: in-process native proc-macro harness wire version
 crates/blaze-cli/src/native_sysroot.rs	EXPANSIONS_V2_MAGIC	none
+crates/blaze-cli/src/native_sysroot.rs	STAGE_NAMES_EXP_MAGIC	none
 crates/blaze-cli/src/native_sysroot.rs	SYSROOT_META_MAGIC	none
 crates/blaze-cli/src/run_ids.rs	SHARD_MAGIC	none
 crates/blaze-cli/src/run_ids.rs	SHARD_VERSION	none
