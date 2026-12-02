@@ -28,9 +28,7 @@ env:
 jobs:
   build:
     name: ${{ matrix.target }}
-    # Hosted runners, Linux too, for the glibc a release asks for: the oldest hosted Ubuntu, not ix's
-    # 24.04 (docs/harness.md "ix runners"). TODO(sysroot): ix once blaze links against an older
-    # glibc sysroot (docs/plan/design/c.md, D174); it has no --sysroot today.
+    # GitHub-hosted runners using the oldest hosted Ubuntu for the glibc floor releases require.
     runs-on: ${{ matrix.os }}
     timeout-minutes: 340
     strategy:
@@ -68,7 +66,7 @@ jobs:
   publish:
     name: publish
     needs: build
-    runs-on: [ix, arm64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read

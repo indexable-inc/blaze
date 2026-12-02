@@ -1,11 +1,3 @@
-# actionlint's configuration (blaze.yaml's `workflows` job runs it). Each ignore says why.
-# ix's runner labels (docs/harness.md "ix runners"): `ix`, a size `ix-cpu-N`, and a label of the
-# job's own (`blaze-<job>`) that gives it a snapshot lineage of its own, and `ix-mode-cold` for
-# a runner booted from the base image and never snapshotted.
-self-hosted-runner:
-  labels:
-    - ix
-    - ix-mode-cold
-    - ix-cpu-*
-    - blaze
-    - blaze-*
+# actionlint's configuration (blaze.yaml's `workflows` job runs it).
+# All CI jobs run on standard GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`,
+# `ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-15`, `windows-latest`, `windows-2025`).

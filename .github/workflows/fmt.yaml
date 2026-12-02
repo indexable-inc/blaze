@@ -35,16 +35,25 @@ env:
 jobs:
   fmt:
     name: blaze fmt
-    runs-on: [ix, arm64, ix-mode-cold]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           token: ${{ secrets.BLAZE_BOT_TOKEN || github.token }}
+      - uses: actions/cache@v6
+        id: blaze-bin-cache
+        with:
+          path: ~/.blaze/bin
+          key: blaze-fmt-bin-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/blaze-version') }}
       # The release .github/blaze-version names, as .github/actions/blaze installs it, but with no
       # toolchain and no store: blaze fmt compiles nothing.
       - name: blaze (the release .github/blaze-version names)
-        run: sh site/install.sh --version "$(cat .github/blaze-version)" --no-toolchain --verbose
+        run: |
+          if [ ! -x "$HOME/.blaze/bin/blaze" ]; then
+            sh site/install.sh --version "$(cat .github/blaze-version)" --no-toolchain --verbose
+          fi
+          echo "$HOME/.blaze/bin" >> "$GITHUB_PATH"
       - name: blaze fmt --all
         id: fmt
         continue-on-error: true

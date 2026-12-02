@@ -31,6 +31,9 @@ runs:
         if [ "$(git config --bool core.sparseCheckout || echo false)" = true ]; then git sparse-checkout disable; fi
     - if: steps.restore.outputs.cache-hit != 'true'
       uses: ./.github/actions/blaze
+      with:
+        need-clang: ${{ inputs.job != 'lean' && 'true' || 'false' }}
+        save-store: "false"
     - if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'

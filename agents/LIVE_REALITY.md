@@ -4,9 +4,9 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (256):** W1 `Cargo.toml` (Stage-0 compiler) 169 · W2 `apps/Cargo.toml` 87
-- **Roles:** `crates/*` 205 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 4 · `scripts` 1
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 151 · `std-allow-rust` 104 · `std-vendored-upstream` 1
+- **Members (257):** W1 `Cargo.toml` (Stage-0 compiler) 169 · W2 `apps/Cargo.toml` 88
+- **Roles:** `crates/*` 205 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 5 · `scripts` 1
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 152 · `std-allow-rust` 104 · `std-vendored-upstream` 1
 - **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 27 active switches · `tools/ratchets/orphans.txt` 29 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
@@ -19,10 +19,10 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
 - **Subcommands:** 21 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `query`, `codemod`, `rpc`, `version`) · 5 hidden internal
-- **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--manifest-path`, `-p/--package`, `--allow-unsafe-script`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
-- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--target`, `-o/--output`, `--workers`, `--status-every`
-- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--open`, `--stats`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
-- **`test`:** `--lib`, `--allow-unsafe`, `--stats`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
+- **`check`:** `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--allow-unsafe-script`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`
+- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--target`, `-o/--output`, `--workers`, `--status-every`
+- **`run`:** `-q/--quiet`, `--allow-unsafe`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
+- **`test`:** `--lib`, `--doc`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--allow-unsafe-script`, `--workers`
 
 ## Active Pins (`blaze_pins` & `pins/*.json`)
 - **Core (`blaze_pins`, LIVE):** Rust `nightly-2026-10-27` (`1.101.0-nightly`) · LLVM `23.1.4` (`e152d9fa2bc2`) · Clang `23.1.4`
@@ -36,4 +36,4 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 - **Unwired tiers:** 2/4 (`Fast`, `Optimized`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 27
-- **Docs front matter (`docs/`):** `current` 33 · `plan` 112 (6 with `unbuilt:`) · `record` 10 · `superseded` 0
+- **Docs front matter (`docs/`):** `current` 33 · `plan` 113 (6 with `unbuilt:`) · `record` 10 · `superseded` 0
