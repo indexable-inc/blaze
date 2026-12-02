@@ -96,6 +96,7 @@ mod run_fault;
 mod run_ids;
 // `blaze run`'s live status line on stderr: blaze-screen's `RunStatus` driven by the run's events.
 mod run_line;
+mod split_pane_driver;
 mod run_names;
 // `blaze run`'s program: `-p`, `--bin` and the workspace's defaults.
 mod run_package;

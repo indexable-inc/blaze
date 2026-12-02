@@ -72,7 +72,7 @@ use blaze_run::jit_sched::{
 };
 use blaze_run::first_call::Symbol as RunSymbol;
 use blaze_run::{Nanos, SlotId, ThreadId};
-use blaze_screen::{Step, Watch};
+use blaze_screen::{JitTier, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
 use bstd::Deadline;
@@ -103,6 +103,7 @@ use crate::run_parent::{
     self, ExecutedSym, Front, Lazy, Needs, ParentError, PgoWeights, Publication, RECORDS,
     RecordsDir, Resolve, SpeculatedSym, WireOut, status_of, wire_out,
 };
+use crate::split_pane_driver::{JitDock, SplitPaneDriver};
 use crate::start_list;
 use crate::store::plain_place::StoreAlloc;
 
@@ -1199,6 +1200,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
             let ran = run_program_tiered(
                 &cx,
+                env,
+                launch.out,
+                launch.err,
                 launch.clock,
                 &spawner,
                 &started,
@@ -3541,9 +3545,70 @@ fn waiter_need(symbol: RunSymbol, waiter: Waiter) -> Needed {
     }
 }
 
+/// Bounded stack buffer formatting a symbol label for the bottom JIT dock without heap allocation.
+struct DockLabelBuf {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl DockLabelBuf {
+    const fn new() -> Self {
+        Self { buf: [0u8; 256], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for DockLabelBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = self.buf.len().saturating_sub(self.len);
+        if room == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(room);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+fn format_dock_symbol<'r, 'a, F: Front, R: run_parent::Folder>(
+    lazy: &mut Lazy<'r, 'a, F, R>,
+    symbol: [u8; 32],
+    out: &mut DockLabelBuf,
+) {
+    use core::fmt::Write as _;
+    match lazy.name_of(symbol) {
+        crate::run_fault::Named::Shown { item, .. } => {
+            let _ = write!(out, "{item}");
+        }
+        crate::run_fault::Named::Path(path) => {
+            let _ = out.write_str(&path);
+        }
+        crate::run_fault::Named::Item(key) => {
+            let _ = write!(out, "item:{:012x}", key.0 & 0xffff_ffff_ffff);
+        }
+        crate::run_fault::Named::NoRow => {
+            let _ = write!(
+                out,
+                "sym:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                symbol[0], symbol[1], symbol[2], symbol[3], symbol[4], symbol[5]
+            );
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "tiered parent loop edge: each argument one handle, store, or output sink")]
 fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::VerifiedRunMaker<'h>>>(
     cx: &Cx,
+    env: &bstd::env::Env,
+    out_stream: &bstd::out::Out,
+    err_stream: &bstd::out::Out,
     clock: &Clock,
     spawner: &Spawner,
     launch: &run_loop::Launch<'_>,
@@ -3571,18 +3636,30 @@ where
     'm: 't,
     'h: 'b,
 {
+    let (mut split_driver, pty_slave) =
+        SplitPaneDriver::prepare(env, out_stream, err_stream).map_err(LoopError::SplitPane)?;
+    #[cfg(unix)]
+    let streams = match &pty_slave {
+        Some(slave) => Streams::pty_outputs(slave.fd()),
+        None => Streams::INHERIT,
+    };
+    #[cfg(not(unix))]
+    let streams = Streams::INHERIT;
     let spec = RunSpec {
         program: launch.launcher,
         arg0: Some(launch.arg0),
         args: launch.args,
         env: launch.env,
         dir: launch.dir,
-        streams: Streams::INHERIT,
+        streams,
         own_group: false,
         parent_death: ParentDeath::STRONGEST,
     };
     lazy.watch().see(Step::Started);
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
+    // Close parent's copy of the PTY slave immediately after spawn so child exit triggers EOF/EIO
+    // on the PTY master without hanging.
+    drop(pty_slave);
     let mut held = Held::hold().map_err(LoopError::Signals)?;
 
     let shared = heap.shared();
@@ -3718,6 +3795,7 @@ where
                     machine,
                     jit_config,
                     &mut live_pool,
+                    &mut split_driver,
                     shared,
                     startup_spec_jobs,
                     tier_table,
@@ -3726,6 +3804,7 @@ where
                     blzlir_cas_keys,
                     alloc,
                 );
+                split_driver.finish();
 
                 // Persist any SOTA / BLZLIR02 / worker typed-batch records finished while the child
                 // was exiting before shutting down the pool so `BZBI01` and post-run roots keep them.
@@ -4043,8 +4122,8 @@ fn maybe_proactive_tier_up<'r, 'a, 'm, 't, 'id, F: Front, StoreD: Driver, BA: Al
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, and TieredPool")]
-fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, BA>(
+#[expect(clippy::too_many_arguments, reason = "tiered loop driver over sans-IO JitScheduler, shared OutFlush, TieredPool, and JitDock")]
+fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, D, BA>(
     mut child: C,
     needs: &mut Needs<'a>,
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
@@ -4058,6 +4137,7 @@ fn drive_tiered<'r, 'a, 'm, 't, 'id, C, S, F, StoreD, P, BA>(
     machine: ExportLtoMachine,
     jit_config: JitConfig,
     pool: &mut P,
+    dock: &mut D,
     shared: SharedAlloc<'static>,
     startup_spec_jobs: &mut AVec<'a, (run_parent::PooledJob, u64)>,
     tier_table: &mut SymbolTierTable<'id, 't>,
@@ -4073,9 +4153,15 @@ where
     F: Front,
     StoreD: Driver,
     P: TieredPool<'r, 'a, 'm, 't, F, StoreD>,
+    D: JitDock,
     BA: Allocator,
 {
     let mut sched = JitScheduler::new(jit_config, alloc).map_err(|_| LoopError::Parent(ParentError::NothingAsked))?;
+    let run_start = child.now();
+    let elapsed_ms_of = |at: Duration| u64::try_from(at.saturating_sub(run_start).as_millis()).unwrap_or(u64::MAX);
+    let total_workers = u16::try_from(jit_config.compile_workers.saturating_add(jit_config.tier_up_workers))
+        .unwrap_or(u16::MAX);
+    dock.set_total_workers(total_workers);
     let mut open = true;
     let mut served = 0u64;
     let mut torn = None;
@@ -4105,6 +4191,14 @@ where
                             JitEffect::DispatchCompile { worker, symbol, .. } => {
                                 if let Some(job) = pending_compile_jobs.remove(&symbol.0) {
                                     pool.dispatch_compile(worker, job, lazy)?;
+                                    let at_ms = elapsed_ms_of(child.now());
+                                    if dock.wants_labels() {
+                                        let mut lbl = DockLabelBuf::new();
+                                        format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
+                                    } else {
+                                        dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
+                                    }
                                 } else {
                                     // Never silently drop a dispatched compile (rule 3/18): if a
                                     // resumed/re-blocked demand reached `DispatchCompile` without a
@@ -4129,6 +4223,14 @@ where
                                     match probe {
                                         run_parent::PooledLookup::Begun(job) if job.symbol == symbol.0 => {
                                             pool.dispatch_compile(worker, job, lazy)?;
+                                            let at_ms = elapsed_ms_of(child.now());
+                                            if dock.wants_labels() {
+                                                let mut lbl = DockLabelBuf::new();
+                                                format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, lbl.as_str(), at_ms);
+                                            } else {
+                                                dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Jit, "", at_ms);
+                                            }
                                         }
                                         run_parent::PooledLookup::Begun(dep_job) => {
                                             let dep = dep_job.symbol;
@@ -4231,7 +4333,10 @@ where
                                             &mut new_spec_jobs,
                                         );
                                         served = served.saturating_add(1);
-                                        lazy.watch().see(Step::Answers);
+                                        dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                        if !dock.handles_jit_ui() {
+                                            lazy.watch().see(Step::Answers);
+                                        }
                                     } else {
                                         // Never silently drop a waiter if `needs.answer` returned
                                         // `Ok(false)` (`Resolved::Waiting`, Rule 3/18): re-probe
@@ -4330,7 +4435,10 @@ where
                                         .map_err(LoopError::Parent)?;
                                     if published {
                                         served = served.saturating_add(1);
-                                        lazy.watch().see(Step::Answers);
+                                        dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                        if !dock.handles_jit_ui() {
+                                            lazy.watch().see(Step::Answers);
+                                        }
                                         let weight = tier_table.pgo_weight(&symbol.0);
                                         if weight > 0 {
                                             maybe_proactive_tier_up(
@@ -4437,6 +4545,15 @@ where
                                             },
                                             &mut follow_effects,
                                         );
+                                    } else {
+                                        let at_ms = elapsed_ms_of(child.now());
+                                        if dock.wants_labels() {
+                                            let mut lbl = DockLabelBuf::new();
+                                            format_dock_symbol(lazy, symbol.0, &mut lbl);
+                                            dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, lbl.as_str(), at_ms);
+                                        } else {
+                                            dock.begin_worker(u16::try_from(worker.0).unwrap_or(0), JitTier::Sota, "", at_ms);
+                                        }
                                     }
                                 } else {
                                     let _ = sched.step(
@@ -4613,6 +4730,7 @@ where
                     false
                 }
             };
+            dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Jit, ok, elapsed_ms_of(now));
             let _ = sched.step(
                 JitEvent::CompileFinished {
                     worker: done.worker,
@@ -4668,6 +4786,7 @@ where
                 tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                 false
             };
+            dock.end_worker(u16::try_from(done.worker.0).unwrap_or(0), JitTier::Sota, ok, elapsed_ms_of(now));
             let _ = sched.step(
                 JitEvent::TierUpFinished {
                     worker: done.worker,
@@ -4685,10 +4804,12 @@ where
         let _ = sched.step(JitEvent::Tick { now: now_ns }, &mut effects);
         drain_effects!(now_ns);
 
-        // 5. Run deadline & signal relay checks.
+        // 5. Run deadline, signal relay, and live split-pane PTY/SIGWINCH/dock pump.
         let now = child.now();
+        dock.pump(elapsed_ms_of(now), signals.take_winch());
         if bounds.until.passed(now) {
             let killed = child.kill().map_err(LoopError::Child)?;
+            dock.finish();
             return Err(LoopError::Deadline { at: now, killed: killed.exit });
         }
         let terminate = signals.take_terminate(now);
@@ -4697,6 +4818,7 @@ where
             RelayAct::Kill => {
                 let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
                 let killed = child.kill().map_err(LoopError::Child)?;
+                dock.finish();
                 return Ok(Ran { status: status_of(killed.exit), served, torn, terminated: true });
             }
             RelayAct::Forward => child.terminate().map_err(LoopError::Child)?,
@@ -4706,6 +4828,7 @@ where
         // 6. Flush pending wire bytes through shared `run_loop::OutFlush` (Rule 30).
         if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, true)? {
             let killed = child.kill().map_err(LoopError::Child)?;
+            dock.finish();
             return Err(LoopError::Deadline { at, killed: killed.exit });
         }
 
@@ -4726,24 +4849,30 @@ where
             let cur_ns = nanos_of(now);
             Deadline::after(now, Duration::from_nanos(dl.0.saturating_sub(cur_ns.0)))
         });
+        let dock_dl = dock.next_deadline(run_start);
         let tick = Deadline::after(now, poll_tick)
             .min(bounds.until)
             .min(grace_end)
             .min(write_bound)
-            .min(demand_dl);
+            .min(demand_dl)
+            .min(dock_dl);
 
         if open {
             let mut try_recv = true;
             let mut recv_deadline = tick;
             let wake = pool.wake_pipe();
-            if wake.is_some() || out_flush.has_pending(out) {
-                let (ready, woken) = child
-                    .wait_ready_or_wake(true, out_flush.has_pending(out), wake, tick)
+            let pty_fd = dock.pty_master_fd();
+            if wake.is_some() || pty_fd.is_some() || out_flush.has_pending(out) {
+                let polled = child
+                    .wait_ready_or_wake_fd(true, out_flush.has_pending(out), wake, pty_fd, tick)
                     .map_err(LoopError::Child)?;
-                if (woken || ready.writable) && !ready.readable {
+                if polled.extra_readable {
+                    dock.pump(elapsed_ms_of(child.now()), signals.take_winch());
+                }
+                if (polled.woken || polled.extra_readable || polled.channel.writable) && !polled.channel.readable {
                     continue;
                 }
-                try_recv = ready.readable;
+                try_recv = polled.channel.readable;
                 recv_deadline = Deadline::PASSED;
             }
             if try_recv {
@@ -4906,12 +5035,17 @@ where
                                         needs.record_fault(fault);
                                     }
                                     Up::Need { need, thread } => {
-                                        lazy.watch().see(Step::Waits);
+                                        if !dock.handles_jit_ui() {
+                                            lazy.watch().see(Step::Waits);
+                                        }
                                         let sym = needs.decode_symbol(need).map_err(LoopError::Parent)?;
                                         if needs.try_answer_settled(need, out).map_err(LoopError::Parent)? {
                                             lazy.note_need_rpc();
                                             served = served.saturating_add(1);
-                                            lazy.watch().see(Step::Answers);
+                                            dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                            if !dock.handles_jit_ui() {
+                                                lazy.watch().see(Step::Answers);
+                                            }
                                         } else {
                                             let slot = match need {
                                                 Needed::Slot(s) => Some(SlotId(s.0)),
@@ -4962,7 +5096,10 @@ where
                                                                 &mut new_spec_jobs,
                                                             );
                                                             served = served.saturating_add(1);
-                                                            lazy.watch().see(Step::Answers);
+                                                            dock.record_symbol(JitTier::Jit, elapsed_ms_of(child.now()));
+                                                            if !dock.handles_jit_ui() {
+                                                                lazy.watch().see(Step::Answers);
+                                                            }
                                                         } else {
                                                             return Err(LoopError::Parent(ParentError::NotReady {
                                                                 symbol: sym.0,
@@ -5041,6 +5178,7 @@ where
                         }
                         if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, false)? {
                             let killed = child.kill().map_err(LoopError::Child)?;
+                            dock.finish();
                             return Err(LoopError::Deadline { at, killed: killed.exit });
                         }
                         continue;
@@ -5061,11 +5199,22 @@ where
         }
         let look = match open {
             true => Deadline::PASSED,
-            false => Deadline::after(child.now(), bounds.tick).min(bounds.until).min(grace_end),
+            false => {
+                let wait_step = if dock.pty_master_fd().is_some() {
+                    bounds.tick.min(Duration::from_millis(10))
+                } else {
+                    bounds.tick
+                };
+                Deadline::after(child.now(), wait_step)
+                    .min(bounds.until)
+                    .min(grace_end)
+                    .min(dock.next_deadline(run_start))
+            }
         };
         child = match child.wait(look).map_err(LoopError::Child)? {
             Waited::Ended(ended) => {
                 let _ = sched.step(JitEvent::RunEnded { run: TIERED_RUN_ID }, &mut effects);
+                dock.finish();
                 return Ok(Ran { status: status_of(ended.exit), served, torn, terminated: relay.forwarded() });
             }
             Waited::Running(running) => running,
@@ -6139,6 +6288,7 @@ mod tests {
                     machine,
                     jit_config,
                     &mut pool,
+                    &mut crate::split_pane_driver::NoopJitDock,
                     shared,
                     &mut startup_spec,
                     &mut tier_table,
@@ -6283,6 +6433,7 @@ mod tests {
                 machine,
                 JitConfig::new(2, 2, DEMAND_BOUND),
                 &mut pool,
+                &mut crate::split_pane_driver::NoopJitDock,
                 shared,
                 &mut startup_spec,
                 &mut tier_table,
@@ -6368,6 +6519,7 @@ mod tests {
                 machine,
                 JitConfig::new(2, 2, DEMAND_BOUND),
                 &mut fail_pool,
+                &mut crate::split_pane_driver::NoopJitDock,
                 shared,
                 &mut startup_spec,
                 &mut tier_table,
@@ -6883,6 +7035,7 @@ mod tests {
                     machine,
                     jit_config,
                     &mut pool,
+                    &mut crate::split_pane_driver::NoopJitDock,
                     shared,
                     &mut startup_spec,
                     &mut tier_table,
@@ -7211,6 +7364,7 @@ mod tests {
                 machine,
                 JitConfig::new(2, 2, DEMAND_BOUND),
                 &mut pool,
+                &mut crate::split_pane_driver::NoopJitDock,
                 shared,
                 &mut startup_spec,
                 &mut tier_table,

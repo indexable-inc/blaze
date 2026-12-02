@@ -329,6 +329,15 @@ impl DeadlineFd {
     }
 }
 
+/// Readiness outcome of [`Channel::wait_ready_or_wake_fd`] across the channel, an optional
+/// [`WakePipe`], and an optional extra readable descriptor (e.g. a child PTY master fd).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct PollReady {
+    pub channel: ChannelReady,
+    pub woken: bool,
+    pub extra_readable: bool,
+}
+
 impl Channel {
     /// Wraps an already-prepared non-blocking descriptor as a [`Channel`].
     pub fn from_end(end: DeadlineFd) -> Channel {
@@ -456,6 +465,22 @@ impl Channel {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<(ChannelReady, bool), ChannelError> {
+        let res = self.wait_ready_or_wake_fd(want_read, want_write, wake, None, deadline, clock)?;
+        Ok((res.channel, res.woken))
+    }
+
+    /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
+    /// `want_write`), an optional [`WakePipe`], and an optional extra readable descriptor (such as
+    /// a child PTY master fd for zero-latency split-pane output streaming).
+    pub fn wait_ready_or_wake_fd(
+        &self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        extra_read: Option<Fd>,
+        deadline: Deadline,
+        clock: &impl Clock,
+    ) -> Result<PollReady, ChannelError> {
         let mut events = PollEvents::NONE;
         if want_read {
             events = events | PollEvents::IN;
@@ -463,26 +488,63 @@ impl Channel {
         if want_write {
             events = events | PollEvents::OUT;
         }
-        if (events == PollEvents::NONE && wake.is_none()) || deadline.passed(clock.now()) {
-            return Ok((ChannelReady::default(), false));
+        if (events == PollEvents::NONE && wake.is_none() && extra_read.is_none()) || deadline.passed(clock.now()) {
+            return Ok(PollReady::default());
         }
-        let ch_fd = PollFd::new(Fd::new(self.end.fd.as_raw_fd()), events);
-        let wake_raw = wake.map_or(-1, |w| w.read.as_raw_fd());
-        let mut poll = [ch_fd, PollFd::new(Fd::new(wake_raw), PollEvents::IN)];
-        let count = if wake.is_some() { 2 } else { 1 };
-        // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, or `deadline`.
+        let mut poll = [
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+        ];
+        let mut count = 0usize;
+        let ch_idx = if events != PollEvents::NONE {
+            poll[count] = PollFd::new(Fd::new(self.end.fd.as_raw_fd()), events);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let wake_idx = if let Some(w) = wake {
+            poll[count] = PollFd::new(Fd::new(w.read.as_raw_fd()), PollEvents::IN);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let extra_idx = if let Some(fd) = extra_read {
+            poll[count] = PollFd::new(fd, PollEvents::IN);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, `extra_read`
+        // receives child PTY output, or `deadline` passes.
         match crate::wait::readable(self.end.what, &mut poll[..count], deadline.finite(), clock) {
             Ok(Waited::Ready(_)) => {
-                let rev = poll[0].found();
-                let hup = rev.bits() & (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits() != 0;
-                let ready = ChannelReady {
-                    readable: want_read && (rev.contains(PollEvents::IN) || hup),
-                    writable: want_write && (rev.contains(PollEvents::OUT) || hup),
+                let hup_mask = (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits();
+                let channel = match ch_idx {
+                    Some(i) => {
+                        let rev = poll[i].found();
+                        let hup = rev.bits() & hup_mask != 0;
+                        ChannelReady {
+                            readable: want_read && (rev.contains(PollEvents::IN) || hup),
+                            writable: want_write && (rev.contains(PollEvents::OUT) || hup),
+                        }
+                    }
+                    None => ChannelReady::default(),
                 };
-                let woken = wake.is_some() && poll[1].found().contains(PollEvents::IN);
-                Ok((ready, woken))
+                let woken = wake_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
+                let extra_readable = extra_idx.is_some_and(|i| {
+                    let rev = poll[i].found();
+                    rev.contains(PollEvents::IN) || (rev.bits() & hup_mask != 0)
+                });
+                Ok(PollReady { channel, woken, extra_readable })
             }
-            Ok(Waited::Deadline) => Ok((ChannelReady::default(), false)),
+            Ok(Waited::Deadline) => Ok(PollReady::default()),
             Err(error) => Err(ChannelError::Os {
                 op: ChannelOp::Wait,
                 os: error.io_error().and_then(io::Error::raw_os_error).unwrap_or(0),

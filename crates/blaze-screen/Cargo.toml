@@ -18,5 +18,8 @@ doctest = false
 blaze-report.workspace = true
 blaze-unicode.workspace = true
 
+[dev-dependencies]
+blaze-sim.workspace = true
+
 [lints]
 workspace = true

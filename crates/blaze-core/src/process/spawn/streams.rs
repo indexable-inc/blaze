@@ -53,6 +53,7 @@ pub(in crate::process) fn spawn_streams(program: &Program<'_>, start: &Start<'_>
     let stdin_child = match start.streams.stdin {
         Input::Null => open(c"/dev/null", blaze_sys::posix::io::OpenFlags::READ)?,
         Input::Inherit => inherited(0)?,
+        Input::Fd(fd) => inherited(fd.raw())?,
     };
     let (stdout, stdout_child) = output(start.streams.stdout, 1)?;
     let (stderr, stderr_child) = output(start.streams.stderr, 2)?;
@@ -93,6 +94,7 @@ fn output(chosen: Output, own: RawFd) -> io::Result<(Option<OwnedFd>, OwnedFd)> 
         }
         Output::Null => Ok((None, open(c"/dev/null", blaze_sys::posix::io::OpenFlags::WRITE)?)),
         Output::Inherit => Ok((None, inherited(own)?)),
+        Output::Fd(fd) => Ok((None, inherited(fd.raw())?)),
     }
 }
 

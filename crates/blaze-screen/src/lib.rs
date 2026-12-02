@@ -20,6 +20,7 @@ mod command;
 mod dashboard;
 mod encode;
 mod run_line;
+pub mod split_pane;
 
 #[cfg(test)]
 mod dashboard_tests;
@@ -39,4 +40,10 @@ pub use run_line::{
     RunStatusOpts, STATUS_VERB_WIDTH, Stage, StatusBlock, StatusFrame, StatusGroup, StatusItem, StatusLine,
     StatusVerb, Step, TARGET_BYTES, Unwatched, WORK_KINDS, Watch, WorkKind, write_command_line,
     write_elapsed_secs, write_status_line,
+};
+pub use split_pane::{
+    ActiveWorkerSlots, DEFAULT_DOCK_ROWS, JitTier, LEAVE_SPLIT_EMERGENCY, MAX_DOCK_ROWS, MAX_DOCK_WORKERS,
+    MIN_DOCK_ROWS, MIN_SPLIT_COLS, MIN_SPLIT_ROWS, MIN_TOP_ROWS, OUTPUT_RING_CAP, OutputRing, PaneSize,
+    SPLIT_GRACE_MS, SplitGeometry, SplitMode, SplitPane, SplitPaneOpts, SplitSink, SplitStep, WORKER_SYM_BYTES,
+    WorkerSlot, split_pane_allowed,
 };

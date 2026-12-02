@@ -95,6 +95,7 @@ mod errno;
 mod flags;
 pub mod cpu;
 pub mod effects;
+pub mod tty;
 mod types;
 
 pub use cpu::{CpuError, CpuFeatures};
