@@ -1926,6 +1926,10 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
 
     pub(crate) fn is_empty(&self) -> bool { self.order.is_empty() }
 
+    pub(crate) fn running_len(&self) -> usize { self.running.len() }
+
+    pub(crate) fn queued_len(&self) -> usize { self.order.len().max(self.waiting.len()) }
+
     pub(crate) fn has_completion(&self) -> bool {
         self.running.values().any(|r| r.done.is_set())
     }

@@ -181,6 +181,9 @@ pub enum EngineCheckError {
     Unoutlined(crate::engine_body_plan::Unoutlined),
     /// Writing or reading `.blaze/causal.parquet` failed (`blaze-causal`).
     Causal(blaze_causal::CausalParquetError),
+    /// A stage stopped making forward progress with zero workers running while tasks remain queued
+    /// (rule 18 bounded-progress watchdog, engine_scripts.rs `Pipeline::collect`).
+    Stalled { stage: Stage, done: u64, known: u64, why: &'static str },
 }
 
 /// The request's tables a stage looks an entry up in, each named where it lives
@@ -361,6 +364,9 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::Lines(why) => write!(f, "{why} (engine_check.rs `lines_of`, `ready_setup`)"),
             EngineCheckError::Unoutlined(why) => write!(f, "{why}"),
             EngineCheckError::Causal(why) => write!(f, "causal provenance ({CAUSAL}): {why}"),
+            EngineCheckError::Stalled { stage, done, known, why } => {
+                write!(f, "stage {stage:?} stalled at {done}/{known} tasks: {why}")
+            }
         }
     }
 }
@@ -8567,6 +8573,100 @@ struct Served<'r> {
 /// plain values (rule 54's guard; a by-value table added here is refused at compile time).
 const _: () = assert!(core::mem::size_of::<Drive<'static, 'static, 'static, 'static, 'static>>() <= 640);
 
+/// Single `O(V + E + S)` precomputed readiness snapshot for one `Stage::Heads` admission pass.
+/// All slices live in a short-lived scratch `Frame` (zero stored-allocator ADTs).
+struct HeadsReadiness<'f> {
+    allow_checkout: bool,
+    /// Indexed by crate `c in 0..crate_count`: true iff crate `c`'s transitive `Names` closure settled.
+    crate_names_settled: &'f [bool],
+    /// Indexed by file `fi in 0..file_members_index.len()`: true iff `Signature` tasks in file `fi`
+    /// are held and their coupled member-crate component has completely settled `Names`.
+    file_sig_ready: &'f [bool],
+    /// Monotonic scan cursors for `O(1)` lookup when `Engine::select` iterates `BTreeSet<Name>`.
+    impl_cursor: usize,
+    sig_cursor: usize,
+}
+
+/// Single `O(V + E + S)` precomputed readiness snapshot for one `Stage::Bodies` admission pass.
+/// All slices live in a short-lived scratch `Frame` (zero stored-allocator ADTs).
+struct BodiesReadiness<'f> {
+    /// Indexed by file `fi in 0..file_members_index.len()`: true iff `BodyCheck` tasks in file `fi`
+    /// may enter this wave (all checkout `Names` settled, file held, all reaching members' transitive
+    /// `Names` + `ImplBucket` + held `Signature` heads settled).
+    file_body_ready: &'f [bool],
+    /// Monotonic scan cursor for `O(1)` lookup when `Engine::select` iterates `BTreeSet<Name>`.
+    body_cursor: usize,
+}
+
+/// Looks up `name` in a sorted `(Name, u32)` table using a monotonic scan cursor.
+/// `Engine::select` iterates pending tasks from a `BTreeSet<Name>` in strictly ascending `Name`
+/// order, so the fast path hits in `O(1)` with sequential cache locality, while out-of-order
+/// callers fall back to binary search cleanly.
+#[inline]
+fn lookup_sorted_cursor(table: &[(Name, u32)], cursor: &mut usize, name: Name) -> Option<u32> {
+    let len = table.len();
+    if len == 0 {
+        return None;
+    }
+    let mut cur = *cursor;
+    if cur < len {
+        match table[cur].0.cmp(&name) {
+            core::cmp::Ordering::Equal => {
+                *cursor = cur + 1;
+                return Some(table[cur].1);
+            }
+            core::cmp::Ordering::Less => {
+                let probe_end = (cur + 8).min(len);
+                cur += 1;
+                while cur < probe_end {
+                    match table[cur].0.cmp(&name) {
+                        core::cmp::Ordering::Equal => {
+                            *cursor = cur + 1;
+                            return Some(table[cur].1);
+                        }
+                        core::cmp::Ordering::Greater => {
+                            *cursor = cur;
+                            return None;
+                        }
+                        core::cmp::Ordering::Less => cur += 1,
+                    }
+                }
+                if cur < len {
+                    match table[cur..].binary_search_by_key(&name, |&(n, _)| n) {
+                        Ok(rel) => {
+                            let at = cur + rel;
+                            *cursor = at + 1;
+                            return Some(table[at].1);
+                        }
+                        Err(rel) => {
+                            *cursor = cur + rel;
+                            return None;
+                        }
+                    }
+                }
+                *cursor = len;
+                return None;
+            }
+            core::cmp::Ordering::Greater => {
+                return match table[..cur].binary_search_by_key(&name, |&(n, _)| n) {
+                    Ok(at) => {
+                        *cursor = at + 1;
+                        Some(table[at].1)
+                    }
+                    Err(_) => None,
+                };
+            }
+        }
+    }
+    match table.binary_search_by_key(&name, |&(n, _)| n) {
+        Ok(at) => {
+            *cursor = at + 1;
+            Some(table[at].1)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Incremental per-crate DAG readiness tracker for overlapping `Stage::Heads` (`ImplBucket` +
 /// `Signature`) and `Stage::Bodies` (`BodyCheck`) with in-flight `Stage::Scripts`/`Stage::Names`
 /// on the shared worker pool while preserving D161 (`serve_found` / `FoundTwoRoots` /
@@ -8583,12 +8683,14 @@ struct PipelinedDag {
     closure_off: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
     closure_crates: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
     closure_has_member: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
-    sig_to_file: blaze_own::Vec<(Name, Name), blaze_own::Alloc<'static>>,
-    body_to_file: blaze_own::Vec<(Name, Name), blaze_own::Alloc<'static>>,
+    /// Sorted by `Signature` `Name`; second element is the resolved index into `file_members_index`
+    /// (or `u32::MAX` if no scoped member reaches the signature's file).
+    sig_to_file: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
+    /// Sorted by `BodyCheck` `Name`; second element is the resolved index into `file_members_index`
+    /// (or `u32::MAX` if no scoped member reaches the body's file).
+    body_to_file: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
     file_members_index: blaze_own::Vec<(Name, u32, u32), blaze_own::Alloc<'static>>,
     file_members_flat: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
-    member_sigs_off: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
-    member_sigs_flat: blaze_own::Vec<(Name, Name), blaze_own::Alloc<'static>>,
     member_held_scanned: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
     held_files: blaze_hash::HashSet<Name, blaze_own::Alloc<'static>>,
     names_gen: u64,
@@ -8669,19 +8771,19 @@ impl PipelinedDag {
         scope_by_name.sort_unstable_by_key(|&(n, _)| n);
         impl_by_name.sort_unstable_by_key(|&(n, _)| n);
 
-        let mut sig_to_file = blaze_own::Vec::new_in(alloc);
-        let mut body_to_file = blaze_own::Vec::new_in(alloc);
+        let mut sig_to_file_raw: blaze_own::Vec<(Name, Name), &Frame> = blaze_own::Vec::new_in(frame);
+        let mut body_to_file_raw: blaze_own::Vec<(Name, Name), &Frame> = blaze_own::Vec::new_in(frame);
         for one in planned.iter() {
             match one.name.kind {
-                Kind::Signature => sig_to_file.push((one.name, one.file)),
-                Kind::BodyCheck => body_to_file.push((one.name, one.file)),
+                Kind::Signature => sig_to_file_raw.push((one.name, one.file)),
+                Kind::BodyCheck => body_to_file_raw.push((one.name, one.file)),
                 _ => {}
             }
         }
-        sig_to_file.sort_unstable_by_key(|&(n, _)| n);
-        sig_to_file.dedup_by_key(|(n, _)| *n);
-        body_to_file.sort_unstable_by_key(|&(n, _)| n);
-        body_to_file.dedup_by_key(|(n, _)| *n);
+        sig_to_file_raw.sort_unstable_by_key(|&(n, _)| n);
+        sig_to_file_raw.dedup_by_key(|(n, _)| *n);
+        body_to_file_raw.sort_unstable_by_key(|&(n, _)| n);
+        body_to_file_raw.dedup_by_key(|(n, _)| *n);
 
         // Map each physical checkout path to every non-data outline slot sharing that path
         // (matching `engine_heads.rs::OutlinedByPath::for_each_sibling`).
@@ -8747,32 +8849,27 @@ impl PipelinedDag {
             file_members_index.push((file, start, len));
         }
 
-        // Index planned `Kind::Signature` tasks per reaching scoped member crate for O(sigs)
-        // `crate_heads_settled` checks during `Stage::Bodies` admission.
-        let mut member_sig_pairs: blaze_own::Vec<(u32, Name, Name), &Frame> = blaze_own::Vec::new_in(frame);
-        for &(sig_name, sig_file) in sig_to_file.iter() {
-            if let Ok(at) = file_members_index.binary_search_by_key(&sig_file, |&(f, _, _)| f) {
-                let (_, off, len) = file_members_index[at];
-                let from = off as usize;
-                let to = from.saturating_add(len as usize);
-                for &m in file_members_flat[from..to].iter() {
-                    member_sig_pairs.push((m, sig_name, sig_file));
-                }
-            }
+        // Resolve each planned `Signature` and `BodyCheck` directly to its `file_members_index`
+        // slot once so per-pass readiness precomputation and per-task lookups need zero file
+        // binary searches.
+        let mut sig_to_file = blaze_own::Vec::with_capacity_in(sig_to_file_raw.len(), alloc);
+        for &(sig_name, sig_file) in sig_to_file_raw.iter() {
+            let file_idx = file_members_index
+                .binary_search_by_key(&sig_file, |&(f, _, _)| f)
+                .ok()
+                .and_then(|at| u32::try_from(at).ok())
+                .unwrap_or(u32::MAX);
+            sig_to_file.push((sig_name, file_idx));
         }
-        member_sig_pairs.sort_unstable_by_key(|&(m, sig, _)| (m, sig));
-        member_sig_pairs.dedup_by_key(|(m, sig, _)| (*m, *sig));
-        let mut member_sigs_off = blaze_own::Vec::with_capacity_in(crate_count + 1, alloc);
-        let mut member_sigs_flat = blaze_own::Vec::with_capacity_in(member_sig_pairs.len(), alloc);
-        let mut cursor = 0usize;
-        for m in 0..crate_count {
-            member_sigs_off.push(u32::try_from(member_sigs_flat.len()).unwrap_or(u32::MAX));
-            while cursor < member_sig_pairs.len() && member_sig_pairs[cursor].0 as usize == m {
-                member_sigs_flat.push((member_sig_pairs[cursor].1, member_sig_pairs[cursor].2));
-                cursor += 1;
-            }
+        let mut body_to_file = blaze_own::Vec::with_capacity_in(body_to_file_raw.len(), alloc);
+        for &(body_name, body_file) in body_to_file_raw.iter() {
+            let file_idx = file_members_index
+                .binary_search_by_key(&body_file, |&(f, _, _)| f)
+                .ok()
+                .and_then(|at| u32::try_from(at).ok())
+                .unwrap_or(u32::MAX);
+            body_to_file.push((body_name, file_idx));
         }
-        member_sigs_off.push(u32::try_from(member_sigs_flat.len()).unwrap_or(u32::MAX));
 
         Self {
             scope_names,
@@ -8790,8 +8887,6 @@ impl PipelinedDag {
             body_to_file,
             file_members_index,
             file_members_flat,
-            member_sigs_off,
-            member_sigs_flat,
             member_held_scanned,
             held_files: blaze_hash::HashSet::new_in(alloc),
             names_gen: 1,
@@ -8814,27 +8909,18 @@ impl PipelinedDag {
         self.closure_crates.get(from..to).unwrap_or(&[])
     }
 
-    fn reaching_members(&self, file: Name) -> &[u32] {
-        let Ok(at) = self.file_members_index.binary_search_by_key(&file, |&(f, _, _)| f) else {
+    fn file_members_at(&self, fi: usize) -> &[u32] {
+        let Some(&(_, off, len)) = self.file_members_index.get(fi) else {
             return &[];
         };
-        let (_, off, len) = self.file_members_index[at];
         let from = off as usize;
         let to = from.saturating_add(len as usize);
         self.file_members_flat.get(from..to).unwrap_or(&[])
     }
 
-    fn member_sigs_slice(&self, m: usize) -> &[(Name, Name)] {
-        let from = self.member_sigs_off.get(m).copied().unwrap_or(0) as usize;
-        let to = self.member_sigs_off.get(m + 1).copied().unwrap_or(0) as usize;
-        self.member_sigs_flat.get(from..to).unwrap_or(&[])
-    }
-
-    fn should_try_heads(&self, slow_tail: bool) -> bool {
-        if self.names_gen <= self.last_heads_gen {
-            return false;
-        }
-        slow_tail || self.member_names_since_heads >= 1 || self.names_since_heads >= 4
+    fn should_try_heads(&self) -> bool {
+        self.names_gen > self.last_heads_gen
+            && (self.member_names_since_heads >= 1 || self.names_since_heads >= 4)
     }
 
     fn should_try_bodies(&self, slow_tail: bool) -> bool {
@@ -8890,15 +8976,6 @@ impl PipelinedDag {
         }
     }
 
-    fn crate_names_settled(&self, c: usize, unsettled: &dyn Fn(Name) -> bool) -> bool {
-        if !self.closure_valid.get(c).copied().unwrap_or(false) {
-            return false;
-        }
-        self.closure_slice(c)
-            .iter()
-            .all(|&u| self.scope_names.get(u as usize).is_some_and(|&n| !unsettled(n)))
-    }
-
     fn ensure_member_held(
         &mut self,
         m: usize,
@@ -8945,185 +9022,338 @@ impl PipelinedDag {
         }
     }
 
-    fn head_ready_core(&self, name: Name, unsettled: &dyn Fn(Name) -> bool, allow_checkout: bool) -> bool {
-        match name.kind {
-            Kind::ImplBucket => {
-                let Ok(at) = self.impl_by_name.binary_search_by_key(&name, |&(n, _)| n) else {
-                    return false;
-                };
-                let c = self.impl_by_name[at].1 as usize;
-                if self.closure_has_member.get(c).copied().unwrap_or(true) && !allow_checkout {
-                    return false;
-                }
-                self.crate_names_settled(c, unsettled)
-            }
-            Kind::Signature => {
-                if !allow_checkout {
-                    return false;
-                }
-                let Ok(at) = self.sig_to_file.binary_search_by_key(&name, |&(n, _)| n) else {
-                    return false;
-                };
-                let file = self.sig_to_file[at].1;
-                if !self.held_files.contains(&file) {
-                    return false;
-                }
-                let reaching = self.reaching_members(file);
-                if reaching.is_empty() {
-                    return false;
-                }
-                // Closure-complete `Signature` wave invariant (`engine_heads.rs` missing-producer
-                // check): every unsettled `Signature` in the same member crate or any transitive
-                // member dependency MUST enter THIS SAME wave alongside `name`, never deferred to
-                // a later wave because one of its other reaching members (e.g. a sibling test/bench
-                // target) has not settled `Names` yet. BFS over the coupled member-crate component
-                // so any unsettled transitive dependency holds the whole component back together.
-                let scratch = *self.scope_names.allocator();
-                let mut stack = blaze_own::Vec::new_in(scratch);
-                let mut seen = blaze_own::Vec::new_in(scratch);
-                for &m in reaching {
-                    if !seen.contains(&m) {
-                        seen.push(m);
-                        stack.push(m);
-                    }
-                }
-                while let Some(m) = stack.pop() {
-                    let m_idx = m as usize;
-                    if !self.crate_names_settled(m_idx, unsettled) {
-                        return false;
-                    }
-                    for &u in self.closure_slice(m_idx).iter() {
-                        let u_idx = u as usize;
-                        if !self.is_member.get(u_idx).copied().unwrap_or(false) {
-                            continue;
-                        }
-                        if !self.crate_names_settled(u_idx, unsettled) {
-                            return false;
-                        }
-                        for &(other_sig, other_file) in self.member_sigs_slice(u_idx).iter() {
-                            if !unsettled(other_sig) || !self.held_files.contains(&other_file) {
-                                continue;
-                            }
-                            for &m2 in self.reaching_members(other_file).iter() {
-                                if !seen.contains(&m2) {
-                                    seen.push(m2);
-                                    stack.push(m2);
-                                }
-                            }
-                        }
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn scan_settled_members(
+    /// Scans newly settled scoped members ONCE using the precomputed `scope_unsettled` snapshot.
+    fn scan_settled_members_from(
         &mut self,
-        unsettled: &dyn Fn(Name) -> bool,
+        scope_unsettled: &[bool],
         stage: &NamesStage<'_>,
         snap_cache: &mut Option<crate::store::SharedSnapshot>,
         store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
     ) {
         for m in 0..self.scope_names.len() {
-            if self.is_scoped_member[m] && !self.member_held_scanned[m] && !unsettled(self.scope_names[m]) {
+            if self.is_scoped_member[m] && !self.member_held_scanned[m] && !scope_unsettled[m] {
                 self.ensure_member_held(m, stage, snap_cache, store);
             }
         }
     }
 
-    fn head_ready(
-        &mut self,
-        name: Name,
+    /// Single `O(V + E + S)` precomputation for one `Stage::Heads` admission pass.
+    ///
+    /// Computes `crate_names_settled` for every crate and `file_sig_ready` for every file via one
+    /// reverse taint propagation over coupled member components (preserving the closure-complete
+    /// `Signature` wave invariant without per-task BFS or repeated `Engine::unsettled` scans).
+    fn prepare_heads_from_scopes<'f>(
+        &self,
+        scope_unsettled: &[bool],
         unsettled: &dyn Fn(Name) -> bool,
         allow_checkout: bool,
-        stage: &NamesStage<'_>,
-        snap_cache: &mut Option<crate::store::SharedSnapshot>,
-        store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
-    ) -> bool {
-        if name.kind == Kind::Signature && allow_checkout {
-            self.scan_settled_members(unsettled, stage, snap_cache, store);
+        frame: &'f Frame,
+    ) -> HeadsReadiness<'f> {
+        let crate_count = self.scope_names.len();
+        let crate_names_settled = frame.alloc_slice_fill_with(crate_count, |c| {
+            self.closure_valid.get(c).copied().unwrap_or(false)
+                && self
+                    .closure_slice(c)
+                    .iter()
+                    .all(|&u| scope_unsettled.get(u as usize).is_some_and(|&u_unsettled| !u_unsettled))
+        });
+        if !allow_checkout {
+            return HeadsReadiness {
+                allow_checkout: false,
+                crate_names_settled,
+                file_sig_ready: &[],
+                impl_cursor: 0,
+                sig_cursor: 0,
+            };
         }
-        self.head_ready_core(name, unsettled, allow_checkout)
-    }
-
-    fn crate_heads_settled(&self, c: usize, unsettled: &dyn Fn(Name) -> bool) -> bool {
-        if !self.crate_names_settled(c, unsettled) {
-            return false;
-        }
-        for &u in self.closure_slice(c).iter() {
-            let u = u as usize;
-            if self.impl_names.get(u).is_none_or(|&n| unsettled(n)) {
-                return false;
+        let file_count = self.file_members_index.len();
+        let file_held = frame.alloc_slice_fill_with(file_count, |fi| {
+            self.held_files.contains(&self.file_members_index[fi].0)
+        });
+        // Mark files that hold at least one unsettled `Signature` (short-circuiting per file so
+        // `unsettled` is queried at most once per active file rather than per signature).
+        let file_has_active_sig = frame.alloc_slice_fill_with(file_count, |_| false);
+        for &(sig_name, file_idx) in self.sig_to_file.iter() {
+            let fi = file_idx as usize;
+            if fi < file_count && file_held[fi] && !file_has_active_sig[fi] && unsettled(sig_name) {
+                file_has_active_sig[fi] = true;
             }
-            if self.is_member.get(u).copied().unwrap_or(false) {
-                for &(sig_name, sig_file) in self.member_sigs_slice(u).iter() {
-                    if self.held_files.contains(&sig_file) && unsettled(sig_name) {
-                        return false;
+        }
+
+        // Build reverse member-closure adjacency (`u -> m` where `u in closure(m)` and `is_member[u]`).
+        let rev_counts = frame.alloc_slice_fill_with(crate_count, |_| 0u32);
+        let mut total_rev = 0usize;
+        for m in 0..crate_count {
+            for &u in self.closure_slice(m).iter() {
+                let u_idx = u as usize;
+                if u_idx < crate_count && self.is_member[u_idx] {
+                    rev_counts[u_idx] = rev_counts[u_idx].saturating_add(1);
+                    total_rev += 1;
+                }
+            }
+        }
+        let rev_dep_off = frame.alloc_slice_fill_with(crate_count + 1, |_| 0u32);
+        let mut rev_acc = 0u32;
+        for u in 0..crate_count {
+            rev_dep_off[u] = rev_acc;
+            rev_acc = rev_acc.saturating_add(rev_counts[u]);
+        }
+        rev_dep_off[crate_count] = rev_acc;
+        let rev_dep_cur = frame.alloc_slice_copy(&rev_dep_off[..crate_count]);
+        let rev_dep_flat = frame.alloc_slice_fill_with(total_rev, |_| 0u32);
+        for m in 0..crate_count {
+            let m_u32 = u32::try_from(m).unwrap_or(u32::MAX);
+            for &u in self.closure_slice(m).iter() {
+                let u_idx = u as usize;
+                if u_idx < crate_count && self.is_member[u_idx] {
+                    let pos = rev_dep_cur[u_idx] as usize;
+                    if pos < total_rev {
+                        rev_dep_flat[pos] = m_u32;
+                        rev_dep_cur[u_idx] = rev_dep_cur[u_idx].saturating_add(1);
                     }
                 }
             }
         }
-        true
-    }
 
-    fn body_ready_core(&self, name: Name, unsettled: &dyn Fn(Name) -> bool, allow_checkout: bool) -> bool {
-        // Never advance `engine.passed` to `Stage::Bodies` while any checkout crate could still
-        // discover a D161 macro-found Rust file (whose `Kind::Signature` in `serve_found` must
-        // plan at `Stage::Heads > engine.passed`). Once every checkout crate's `Names` has
-        // settled with no found files, `serve_found` is guaranteed to be a no-op, so `Bodies`
-        // can safely overlap with remaining non-checkout `Scripts`/`Names` and `Heads`.
-        if !allow_checkout || name.kind != Kind::BodyCheck || !self.all_checkout_names_settled(unsettled) {
-            return false;
-        }
-        let Ok(at) = self.body_to_file.binary_search_by_key(&name, |&(n, _)| n) else {
-            return false;
-        };
-        let file = self.body_to_file[at].1;
-        if !self.held_files.contains(&file) {
-            return false;
-        }
-        let reaching = self.reaching_members(file);
-        !reaching.is_empty() && reaching.iter().all(|&m| self.crate_heads_settled(m as usize, unsettled))
-    }
-
-    fn body_ready(
-        &mut self,
-        name: Name,
-        unsettled: &dyn Fn(Name) -> bool,
-        allow_checkout: bool,
-        stage: &NamesStage<'_>,
-        snap_cache: &mut Option<crate::store::SharedSnapshot>,
-        store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
-    ) -> bool {
-        if !allow_checkout || name.kind != Kind::BodyCheck || !self.all_checkout_names_settled(unsettled) {
-            return false;
-        }
-        if let Ok(at) = self.body_to_file.binary_search_by_key(&name, |&(n, _)| n) {
-            let file = self.body_to_file[at].1;
-            let (off, len) = match self.file_members_index.binary_search_by_key(&file, |&(f, _, _)| f) {
-                Ok(idx) => (self.file_members_index[idx].1 as usize, self.file_members_index[idx].2 as usize),
-                Err(_) => (0, 0),
-            };
-            for k in 0..len {
-                let m = self.file_members_flat[off + k] as usize;
-                if !self.member_held_scanned[m] && !unsettled(self.scope_names[m]) {
-                    self.ensure_member_held(m, stage, snap_cache, store);
+        // Build crate -> active-files adjacency for shared unsettled held files.
+        let af_counts = frame.alloc_slice_fill_with(crate_count, |_| 0u32);
+        let mut total_af = 0usize;
+        for fi in 0..file_count {
+            if !file_has_active_sig[fi] {
+                continue;
+            }
+            for &m in self.file_members_at(fi).iter() {
+                let m_idx = m as usize;
+                if m_idx < crate_count {
+                    af_counts[m_idx] = af_counts[m_idx].saturating_add(1);
+                    total_af += 1;
                 }
-                if self.crate_names_settled(m, unsettled) {
-                    let c_from = self.closure_off[m] as usize;
-                    let c_to = self.closure_off[m + 1] as usize;
-                    for ci in c_from..c_to {
-                        let dep = self.closure_crates[ci] as usize;
-                        if self.is_scoped_member[dep] && !self.member_held_scanned[dep] && !unsettled(self.scope_names[dep]) {
-                            self.ensure_member_held(dep, stage, snap_cache, store);
+            }
+        }
+        let af_off = frame.alloc_slice_fill_with(crate_count + 1, |_| 0u32);
+        let mut af_acc = 0u32;
+        for c in 0..crate_count {
+            af_off[c] = af_acc;
+            af_acc = af_acc.saturating_add(af_counts[c]);
+        }
+        af_off[crate_count] = af_acc;
+        let af_cur = frame.alloc_slice_copy(&af_off[..crate_count]);
+        let af_flat = frame.alloc_slice_fill_with(total_af, |_| 0u32);
+        for fi in 0..file_count {
+            if !file_has_active_sig[fi] {
+                continue;
+            }
+            let fi_u32 = u32::try_from(fi).unwrap_or(u32::MAX);
+            for &m in self.file_members_at(fi).iter() {
+                let m_idx = m as usize;
+                if m_idx < crate_count {
+                    let pos = af_cur[m_idx] as usize;
+                    if pos < total_af {
+                        af_flat[pos] = fi_u32;
+                        af_cur[m_idx] = af_cur[m_idx].saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // Single bounded reverse taint BFS (`wl_len <= crate_count`): any crate whose transitive
+        // closure or coupled shared active-file component reaches an unsettled crate is blocked.
+        let blocked = frame.alloc_slice_fill_with(crate_count, |c| !crate_names_settled[c]);
+        let file_tainted = frame.alloc_slice_fill_with(file_count, |_| false);
+        let worklist = frame.alloc_slice_fill_with(crate_count, |_| 0u32);
+        let mut wl_len = 0usize;
+        for c in 0..crate_count {
+            if blocked[c] {
+                worklist[wl_len] = u32::try_from(c).unwrap_or(u32::MAX);
+                wl_len += 1;
+            }
+        }
+        let mut wl_head = 0usize;
+        while wl_head < wl_len {
+            let x = worklist[wl_head] as usize;
+            wl_head += 1;
+            let r_from = rev_dep_off[x] as usize;
+            let r_to = rev_dep_off[x + 1] as usize;
+            for &m in rev_dep_flat[r_from..r_to].iter() {
+                let m_idx = m as usize;
+                if m_idx < crate_count && !blocked[m_idx] {
+                    blocked[m_idx] = true;
+                    worklist[wl_len] = m;
+                    wl_len += 1;
+                }
+            }
+            let a_from = af_off[x] as usize;
+            let a_to = af_off[x + 1] as usize;
+            for &fi in af_flat[a_from..a_to].iter() {
+                let fi_idx = fi as usize;
+                if fi_idx < file_count && !file_tainted[fi_idx] {
+                    file_tainted[fi_idx] = true;
+                    for &u in self.file_members_at(fi_idx).iter() {
+                        let u_idx = u as usize;
+                        if u_idx < crate_count && self.is_member[u_idx] && !blocked[u_idx] {
+                            blocked[u_idx] = true;
+                            worklist[wl_len] = u;
+                            wl_len += 1;
                         }
                     }
                 }
             }
         }
-        self.body_ready_core(name, unsettled, allow_checkout)
+
+        let file_sig_ready = frame.alloc_slice_fill_with(file_count, |fi| {
+            if !file_held[fi] {
+                return false;
+            }
+            let reaching = self.file_members_at(fi);
+            !reaching.is_empty() && reaching.iter().all(|&m| blocked.get(m as usize).is_some_and(|&b| !b))
+        });
+        HeadsReadiness { allow_checkout: true, crate_names_settled, file_sig_ready, impl_cursor: 0, sig_cursor: 0 }
+    }
+
+    #[cfg(test)]
+    fn prepare_heads_core<'f>(
+        &self,
+        unsettled: &dyn Fn(Name) -> bool,
+        allow_checkout: bool,
+        frame: &'f Frame,
+    ) -> HeadsReadiness<'f> {
+        let scope_unsettled = frame.alloc_slice_fill_with(self.scope_names.len(), |c| unsettled(self.scope_names[c]));
+        self.prepare_heads_from_scopes(scope_unsettled, unsettled, allow_checkout, frame)
+    }
+
+    fn prepare_heads<'f>(
+        &mut self,
+        unsettled: &dyn Fn(Name) -> bool,
+        allow_checkout: bool,
+        stage: &NamesStage<'_>,
+        snap_cache: &mut Option<crate::store::SharedSnapshot>,
+        store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
+        frame: &'f Frame,
+    ) -> HeadsReadiness<'f> {
+        let scope_unsettled = frame.alloc_slice_fill_with(self.scope_names.len(), |c| unsettled(self.scope_names[c]));
+        if allow_checkout {
+            self.scan_settled_members_from(scope_unsettled, stage, snap_cache, store);
+        }
+        self.prepare_heads_from_scopes(scope_unsettled, unsettled, allow_checkout, frame)
+    }
+
+    fn head_ready_from(&self, name: Name, snap: &mut HeadsReadiness<'_>) -> bool {
+        match name.kind {
+            Kind::ImplBucket => {
+                let Some(c_u32) = lookup_sorted_cursor(&self.impl_by_name, &mut snap.impl_cursor, name) else {
+                    return false;
+                };
+                let c = c_u32 as usize;
+                if self.closure_has_member.get(c).copied().unwrap_or(true) && !snap.allow_checkout {
+                    return false;
+                }
+                snap.crate_names_settled.get(c).copied().unwrap_or(false)
+            }
+            Kind::Signature => {
+                if !snap.allow_checkout {
+                    return false;
+                }
+                let Some(fi_u32) = lookup_sorted_cursor(&self.sig_to_file, &mut snap.sig_cursor, name) else {
+                    return false;
+                };
+                snap.file_sig_ready.get(fi_u32 as usize).copied().unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    /// Single `O(V + E + S)` precomputation for one `Stage::Bodies` admission pass.
+    fn prepare_bodies_from_scopes<'f>(
+        &self,
+        scope_unsettled: &[bool],
+        unsettled: &dyn Fn(Name) -> bool,
+        frame: &'f Frame,
+    ) -> BodiesReadiness<'f> {
+        let crate_count = self.scope_names.len();
+        let crate_self_heads_settled = frame.alloc_slice_fill_with(crate_count, |c| {
+            !scope_unsettled[c] && !unsettled(self.impl_names[c])
+        });
+        let file_count = self.file_members_index.len();
+        let file_held = frame.alloc_slice_fill_with(file_count, |fi| {
+            self.held_files.contains(&self.file_members_index[fi].0)
+        });
+        let file_has_active_sig = frame.alloc_slice_fill_with(file_count, |_| false);
+        for &(sig_name, file_idx) in self.sig_to_file.iter() {
+            let fi = file_idx as usize;
+            if fi < file_count && file_held[fi] && !file_has_active_sig[fi] && unsettled(sig_name) {
+                file_has_active_sig[fi] = true;
+            }
+        }
+        for fi in 0..file_count {
+            if !file_has_active_sig[fi] {
+                continue;
+            }
+            for &m in self.file_members_at(fi).iter() {
+                let m_idx = m as usize;
+                if m_idx < crate_count && self.is_member[m_idx] {
+                    crate_self_heads_settled[m_idx] = false;
+                }
+            }
+        }
+        let crate_heads_settled = frame.alloc_slice_fill_with(crate_count, |c| {
+            self.closure_valid.get(c).copied().unwrap_or(false)
+                && self
+                    .closure_slice(c)
+                    .iter()
+                    .all(|&u| crate_self_heads_settled.get(u as usize).copied().unwrap_or(false))
+        });
+        let file_body_ready = frame.alloc_slice_fill_with(file_count, |fi| {
+            if !file_held[fi] {
+                return false;
+            }
+            let reaching = self.file_members_at(fi);
+            !reaching.is_empty() && reaching.iter().all(|&m| crate_heads_settled.get(m as usize).copied().unwrap_or(false))
+        });
+        BodiesReadiness { file_body_ready, body_cursor: 0 }
+    }
+
+    #[cfg(test)]
+    fn prepare_bodies_core<'f>(
+        &self,
+        unsettled: &dyn Fn(Name) -> bool,
+        allow_checkout: bool,
+        frame: &'f Frame,
+    ) -> BodiesReadiness<'f> {
+        // Never advance `engine.passed` to `Stage::Bodies` while any checkout crate could still
+        // discover a D161 macro-found Rust file (whose `Kind::Signature` in `serve_found` must
+        // plan at `Stage::Heads > engine.passed`).
+        if !allow_checkout || !self.all_checkout_names_settled(unsettled) {
+            return BodiesReadiness { file_body_ready: &[], body_cursor: 0 };
+        }
+        let scope_unsettled = frame.alloc_slice_fill_with(self.scope_names.len(), |c| unsettled(self.scope_names[c]));
+        self.prepare_bodies_from_scopes(scope_unsettled, unsettled, frame)
+    }
+
+    fn prepare_bodies<'f>(
+        &mut self,
+        unsettled: &dyn Fn(Name) -> bool,
+        allow_checkout: bool,
+        stage: &NamesStage<'_>,
+        snap_cache: &mut Option<crate::store::SharedSnapshot>,
+        store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
+        frame: &'f Frame,
+    ) -> BodiesReadiness<'f> {
+        if !allow_checkout || !self.all_checkout_names_settled(unsettled) {
+            return BodiesReadiness { file_body_ready: &[], body_cursor: 0 };
+        }
+        let scope_unsettled = frame.alloc_slice_fill_with(self.scope_names.len(), |c| unsettled(self.scope_names[c]));
+        self.scan_settled_members_from(scope_unsettled, stage, snap_cache, store);
+        self.prepare_bodies_from_scopes(scope_unsettled, unsettled, frame)
+    }
+
+    fn body_ready_from(&self, name: Name, snap: &mut BodiesReadiness<'_>) -> bool {
+        if snap.file_body_ready.is_empty() || name.kind != Kind::BodyCheck {
+            return false;
+        }
+        let Some(fi_u32) = lookup_sorted_cursor(&self.body_to_file, &mut snap.body_cursor, name) else {
+            return false;
+        };
+        snap.file_body_ready.get(fi_u32 as usize).copied().unwrap_or(false)
     }
 
     #[cfg(test)]
@@ -9174,13 +9404,6 @@ impl PipelinedDag {
         scope_by_name.sort_unstable_by_key(|&(n, _)| n);
         impl_by_name.sort_unstable_by_key(|&(n, _)| n);
 
-        let mut sig_to_file = blaze_own::Vec::new_in(alloc);
-        sig_to_file.extend_from_slice(sigs);
-        sig_to_file.sort_unstable_by_key(|&(n, _)| n);
-        let mut body_to_file = blaze_own::Vec::new_in(alloc);
-        body_to_file.extend_from_slice(bodies);
-        body_to_file.sort_unstable_by_key(|&(n, _)| n);
-
         let mut fm_sorted = blaze_own::Vec::new_in(alloc);
         fm_sorted.extend_from_slice(file_members);
         fm_sorted.sort_unstable_by_key(|&(f, _)| f);
@@ -9192,27 +9415,28 @@ impl PipelinedDag {
             file_members_index.push((file, start, u32::try_from(members.len()).unwrap_or(u32::MAX)));
         }
 
-        let mut member_sig_pairs = blaze_own::Vec::new_in(alloc);
-        for &(sig, file) in sig_to_file.iter() {
-            if let Ok(at) = file_members_index.binary_search_by_key(&file, |&(f, _, _)| f) {
-                let (_, off, len) = file_members_index[at];
-                for &m in &file_members_flat[off as usize..(off + len) as usize] {
-                    member_sig_pairs.push((m, sig, file));
-                }
-            }
+        let mut sig_to_file = blaze_own::Vec::with_capacity_in(sigs.len(), alloc);
+        for &(sig_name, sig_file) in sigs.iter() {
+            let file_idx = file_members_index
+                .binary_search_by_key(&sig_file, |&(f, _, _)| f)
+                .ok()
+                .and_then(|at| u32::try_from(at).ok())
+                .unwrap_or(u32::MAX);
+            sig_to_file.push((sig_name, file_idx));
         }
-        member_sig_pairs.sort_unstable_by_key(|&(m, sig, _)| (m, sig));
-        let mut member_sigs_off = blaze_own::Vec::with_capacity_in(crate_count + 1, alloc);
-        let mut member_sigs_flat = blaze_own::Vec::with_capacity_in(member_sig_pairs.len(), alloc);
-        let mut cursor = 0usize;
-        for m in 0..crate_count {
-            member_sigs_off.push(u32::try_from(member_sigs_flat.len()).unwrap_or(u32::MAX));
-            while cursor < member_sig_pairs.len() && member_sig_pairs[cursor].0 as usize == m {
-                member_sigs_flat.push((member_sig_pairs[cursor].1, member_sig_pairs[cursor].2));
-                cursor += 1;
-            }
+        sig_to_file.sort_unstable_by_key(|&(n, _)| n);
+        sig_to_file.dedup_by_key(|(n, _)| *n);
+        let mut body_to_file = blaze_own::Vec::with_capacity_in(bodies.len(), alloc);
+        for &(body_name, body_file) in bodies.iter() {
+            let file_idx = file_members_index
+                .binary_search_by_key(&body_file, |&(f, _, _)| f)
+                .ok()
+                .and_then(|at| u32::try_from(at).ok())
+                .unwrap_or(u32::MAX);
+            body_to_file.push((body_name, file_idx));
         }
-        member_sigs_off.push(u32::try_from(member_sigs_flat.len()).unwrap_or(u32::MAX));
+        body_to_file.sort_unstable_by_key(|&(n, _)| n);
+        body_to_file.dedup_by_key(|(n, _)| *n);
 
         Self {
             scope_names,
@@ -9230,8 +9454,6 @@ impl PipelinedDag {
             body_to_file,
             file_members_index,
             file_members_flat,
-            member_sigs_off,
-            member_sigs_flat,
             member_held_scanned,
             held_files: blaze_hash::HashSet::new_in(alloc),
             names_gen: 1,
@@ -9426,10 +9648,16 @@ where
         let allow_checkout = stage.found().iter().all(|one| one.outlined.is_empty());
         let slow_tail = first_mixed.planned.phase.stage == Stage::Scripts || !stage.feeds_names(first_mixed.planned.name);
         let mut snap_cache: Option<crate::store::SharedSnapshot> = None;
-        if engine.has_pending_stage(Stage::Heads) && dag.should_try_heads(slow_tail) {
+        if engine.has_pending_stage(Stage::Heads) && dag.should_try_heads() {
             dag.mark_heads_tried();
+            let scratch = Frame::new(bstd::mem::Tag::Query)
+                .map_err(|_| CliError::Text { what: "the pipelined Heads readiness frame could not be reserved (engine_check.rs)" })?;
+            let mut heads_ready: Option<HeadsReadiness<'_>> = None;
             if let Some(heads_phase) = engine.next_phase_in(Stage::Heads, &mut |name, unsettled| {
-                dag.head_ready(name, unsettled, allow_checkout, stage, &mut snap_cache, store)
+                let snap = heads_ready.get_or_insert_with(|| {
+                    dag.prepare_heads(unsettled, allow_checkout, stage, &mut snap_cache, store, &scratch)
+                });
+                dag.head_ready_from(name, snap)
             })? {
                 prior = Some(heads_phase);
                 mixed = None;
@@ -9441,8 +9669,14 @@ where
             && dag.should_try_bodies(slow_tail)
         {
             dag.mark_bodies_tried();
+            let scratch = Frame::new(bstd::mem::Tag::Query)
+                .map_err(|_| CliError::Text { what: "the pipelined Bodies readiness frame could not be reserved (engine_check.rs)" })?;
+            let mut bodies_ready: Option<BodiesReadiness<'_>> = None;
             if let Some(bodies_phase) = engine.next_phase_in(Stage::Bodies, &mut |name, unsettled| {
-                dag.body_ready(name, unsettled, allow_checkout, stage, &mut snap_cache, store)
+                let snap = bodies_ready.get_or_insert_with(|| {
+                    dag.prepare_bodies(unsettled, allow_checkout, stage, &mut snap_cache, store, &scratch)
+                });
+                dag.body_ready_from(name, snap)
             })? {
                 prior = Some(bodies_phase);
                 mixed = None;
@@ -16040,10 +16274,18 @@ mod pipelined_dag_tests {
     use blaze_engine::{Phase, Planned, Stage, Task};
     use blaze_ids::ContentId;
 
+    use bstd::mem::Frame;
     use super::PipelinedDag;
 
     fn test_name(kind: Kind, id: u8) -> Name {
         Name::new(kind, ContentId([id; 32]))
+    }
+
+    fn test_name_u32(kind: Kind, id: u32) -> Name {
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&id.to_le_bytes());
+        bytes[31] = 1;
+        Name::new(kind, ContentId(bytes))
     }
 
     fn test_task(name: Name, file: Name, stage: Stage) -> Task {
@@ -16111,35 +16353,46 @@ mod pipelined_dag_tests {
         ] {
             unsettled.insert(n);
         }
+        let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Query).expect("test frame");
 
         // 1. Before `core` settles, nothing in Heads or Bodies is ready.
-        assert!(!dag.head_ready_core(i_core, &|n| unsettled.contains(&n), true));
-        assert!(!dag.head_ready_core(i_dep_fast, &|n| unsettled.contains(&n), true));
-        assert!(!dag.body_ready_core(body_fast_lib, &|n| unsettled.contains(&n), true));
+        let mut h1 = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
+        let mut b1 = dag.prepare_bodies_core(&|n| unsettled.contains(&n), true, &frame);
+        assert!(!dag.head_ready_from(i_core, &mut h1));
+        assert!(!dag.head_ready_from(i_dep_fast, &mut h1));
+        assert!(!dag.body_ready_from(body_fast_lib, &mut b1));
 
         // 2. `core` and `dep_fast` settle Names while `mem_fast`, `dep_slow`, `mem_slow` are still in Names.
         unsettled.remove(&s_core);
         unsettled.remove(&s_dep_fast);
-        assert!(dag.head_ready_core(i_core, &|n| unsettled.contains(&n), true));
-        assert!(dag.head_ready_core(i_dep_fast, &|n| unsettled.contains(&n), true));
+        // Non-member leaf completions (< 4) must NOT trigger `should_try_heads` (no per-leaf spin).
+        dag.note_stage_finished(Stage::Names, &[test_task(s_core, s_core, Stage::Names)]);
+        dag.note_stage_finished(Stage::Names, &[test_task(s_dep_fast, s_dep_fast, Stage::Names)]);
+        assert!(!dag.should_try_heads(), "fewer than 4 non-member Names must not trigger Heads scan");
+        let mut h2 = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
+        let mut h2_no_co = dag.prepare_heads_core(&|n| unsettled.contains(&n), false, &frame);
+        assert!(dag.head_ready_from(i_core, &mut h2));
+        assert!(dag.head_ready_from(i_dep_fast, &mut h2));
         // Closed non-member ImplBuckets remain ready even when `allow_checkout == false` (D161 found files).
-        assert!(dag.head_ready_core(i_dep_fast, &|n| unsettled.contains(&n), false));
-        assert!(!dag.head_ready_core(i_mem_fast, &|n| unsettled.contains(&n), true));
-        assert!(!dag.head_ready_core(i_dep_slow, &|n| unsettled.contains(&n), true));
+        assert!(dag.head_ready_from(i_dep_fast, &mut h2_no_co));
+        assert!(!dag.head_ready_from(i_mem_fast, &mut h2));
+        assert!(!dag.head_ready_from(i_dep_slow, &mut h2));
 
         // 3. `mem_fast` settles Names (only `fast_lib` is held; `fast_win` is cfg-disabled).
         unsettled.remove(&s_mem_fast);
         dag.mark_held_for_test(f_fast_lib);
         dag.note_stage_finished(Stage::Names, &[test_task(s_mem_fast, s_mem_fast, Stage::Names)]);
-        assert!(dag.should_try_heads(false), "settling a member Names task must trigger Heads admission immediately");
-        assert!(dag.head_ready_core(i_mem_fast, &|n| unsettled.contains(&n), true));
-        assert!(dag.head_ready_core(sig_fast_lib, &|n| unsettled.contains(&n), true));
+        assert!(dag.should_try_heads(), "settling a member Names task must trigger Heads admission immediately");
+        let mut h3 = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
+        let mut h3_no_co = dag.prepare_heads_core(&|n| unsettled.contains(&n), false, &frame);
+        assert!(dag.head_ready_from(i_mem_fast, &mut h3));
+        assert!(dag.head_ready_from(sig_fast_lib, &mut h3));
         // D161 gate: when `allow_checkout == false`, member ImplBucket and Signature stay blocked.
-        assert!(!dag.head_ready_core(i_mem_fast, &|n| unsettled.contains(&n), false));
-        assert!(!dag.head_ready_core(sig_fast_lib, &|n| unsettled.contains(&n), false));
+        assert!(!dag.head_ready_from(i_mem_fast, &mut h3_no_co));
+        assert!(!dag.head_ready_from(sig_fast_lib, &mut h3_no_co));
         // Unheld cfg-off file must NOT be admitted during pipelined Heads.
-        assert!(!dag.head_ready_core(sig_fast_win, &|n| unsettled.contains(&n), true));
-        assert!(!dag.head_ready_core(sig_slow_lib, &|n| unsettled.contains(&n), true));
+        assert!(!dag.head_ready_from(sig_fast_win, &mut h3));
+        assert!(!dag.head_ready_from(sig_slow_lib, &mut h3));
 
         // 4. `mem_fast`'s Heads settle (`i_core`, `i_dep_fast`, `i_mem_fast`, `sig_fast_lib`), while
         //    `sig_fast_win` (cfg-off) and checkout crate `mem_slow` remain unsettled.
@@ -16151,22 +16404,25 @@ mod pipelined_dag_tests {
         assert!(dag.should_try_bodies(false), "settling a member Head must trigger Bodies admission check");
         // Checkout crate `mem_slow` is still in Names, so `BodyCheck` stays gated to preserve
         // D161 `serve_found` (`Engine::plan_file` invariant 14).
-        assert!(!dag.body_ready_core(body_fast_lib, &|n| unsettled.contains(&n), true));
+        let mut b4 = dag.prepare_bodies_core(&|n| unsettled.contains(&n), true, &frame);
+        assert!(!dag.body_ready_from(body_fast_lib, &mut b4));
 
         // 5. Once all checkout crates (`mem_slow`) settle Names — even while non-checkout `dep_slow`
         //    is STILL in Names, `sig_fast_win` is still unsettled, and `mem_slow`'s Heads are still
         //    unsettled — `body_fast_lib` becomes ready immediately!
         unsettled.remove(&s_mem_slow);
-        assert!(dag.body_ready_core(body_fast_lib, &|n| unsettled.contains(&n), true));
+        let mut b5 = dag.prepare_bodies_core(&|n| unsettled.contains(&n), true, &frame);
+        let mut b5_no_co = dag.prepare_bodies_core(&|n| unsettled.contains(&n), false, &frame);
+        assert!(dag.body_ready_from(body_fast_lib, &mut b5));
         // Unheld cfg-off body and `mem_slow` (whose Heads haven't settled) stay blocked.
-        assert!(!dag.body_ready_core(body_fast_win, &|n| unsettled.contains(&n), true));
-        assert!(!dag.body_ready_core(body_slow_lib, &|n| unsettled.contains(&n), true));
+        assert!(!dag.body_ready_from(body_fast_win, &mut b5));
+        assert!(!dag.body_ready_from(body_slow_lib, &mut b5));
         // D161 gate: if a found file appeared (`allow_checkout == false`), Bodies stay blocked until `serve_found`.
-        assert!(!dag.body_ready_core(body_fast_lib, &|n| unsettled.contains(&n), false));
+        assert!(!dag.body_ready_from(body_fast_lib, &mut b5_no_co));
 
         dag.mark_heads_tried();
         dag.mark_bodies_tried();
-        assert!(!dag.should_try_heads(true));
+        assert!(!dag.should_try_heads());
         assert!(!dag.should_try_bodies(true));
     }
 
@@ -16207,17 +16463,189 @@ mod pipelined_dag_tests {
         for n in [s_test, i_lib, i_bench, i_test, sig_lib, sig_bench] {
             unsettled.insert(n);
         }
+        let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Query).expect("test frame");
 
         // While `s_test` is unsettled, BOTH `sig_lib` AND `sig_bench` must stay held back!
-        assert!(!dag.head_ready_core(sig_lib, &|n| unsettled.contains(&n), true));
+        let mut h_blocked = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
+        assert!(!dag.head_ready_from(sig_lib, &mut h_blocked));
         assert!(
-            !dag.head_ready_core(sig_bench, &|n| unsettled.contains(&n), true),
+            !dag.head_ready_from(sig_bench, &mut h_blocked),
             "sig_bench depends on unsettled sig_lib (shared with unsettled lib_test) and must wait"
         );
 
         // Once `s_test` settles, BOTH enter the exact same Heads wave together.
         unsettled.remove(&s_test);
-        assert!(dag.head_ready_core(sig_lib, &|n| unsettled.contains(&n), true));
-        assert!(dag.head_ready_core(sig_bench, &|n| unsettled.contains(&n), true));
+        let mut h_ready = dag.prepare_heads_core(&|n| unsettled.contains(&n), true, &frame);
+        assert!(dag.head_ready_from(sig_lib, &mut h_ready));
+        assert!(dag.head_ready_from(sig_bench, &mut h_ready));
+    }
+
+    #[test]
+    fn pipelined_dag_300_crates_6000_sigs_completes_under_20ms() {
+        const CRATES: usize = 300;
+        const DEPS: usize = 100;
+        const MEMBERS: usize = CRATES - DEPS; // 200 member crates
+        const SIGS_PER_MEMBER: usize = 30; // 200 * 30 = 6,000 signatures & 6,000 bodies
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut closures: std::vec::Vec<std::vec::Vec<u32>> = std::vec::Vec::with_capacity(CRATES);
+        let mut scope_names = std::vec::Vec::with_capacity(CRATES);
+        let mut impl_names = std::vec::Vec::with_capacity(CRATES);
+        for c in 0..CRATES {
+            scope_names.push(test_name_u32(Kind::CrateScope, c as u32 + 1));
+            impl_names.push(test_name_u32(Kind::ImplBucket, c as u32 + 1));
+            let mut cl = std::vec::Vec::new();
+            // Realistic transitive closures: every crate depends on up to 32 earlier crates.
+            if c < DEPS {
+                let start = c.saturating_sub(24);
+                for d in start..=c {
+                    cl.push(d as u32);
+                }
+            } else {
+                // Non-member deps 0..24 + a chain of earlier member crates (leaving the last pair coupled).
+                for d in 0..24 {
+                    cl.push(d as u32);
+                }
+                let m = c - DEPS;
+                let m_start = m.saturating_sub(16);
+                for dm in m_start..=m {
+                    cl.push((DEPS + dm) as u32);
+                }
+            }
+            closures.push(cl);
+        }
+
+        let crate_defs: std::vec::Vec<(Name, Name, bool, bool, &[u32])> = (0..CRATES)
+            .map(|c| {
+                let is_mem = c >= DEPS;
+                (scope_names[c], impl_names[c], is_mem, is_mem, closures[c].as_slice())
+            })
+            .collect();
+
+        // 3 files per member crate (600 files total), 10 signatures + 10 bodies per file = 6,000 each.
+        // Share the last member's lib files with sibling test target `CRATES - 1` so coupled taint runs.
+        let mut file_member_vecs: std::vec::Vec<std::vec::Vec<u32>> = std::vec::Vec::new();
+        let mut file_names: std::vec::Vec<Name> = std::vec::Vec::new();
+        let mut sigs: std::vec::Vec<(Name, Name)> = std::vec::Vec::with_capacity(MEMBERS * SIGS_PER_MEMBER);
+        let mut bodies: std::vec::Vec<(Name, Name)> = std::vec::Vec::with_capacity(MEMBERS * SIGS_PER_MEMBER);
+        let mut next_sig_id = 1u32;
+        let mut next_file_id = 1u32;
+        for m in 0..MEMBERS {
+            let c = (DEPS + m) as u32;
+            for _ in 0..3usize {
+                let file = test_name_u32(Kind::FileItems, next_file_id);
+                next_file_id += 1;
+                let mut reach = std::vec![c];
+                // Pair even/odd sibling targets at the top of the DAG (`298` and `299`) on shared files.
+                if m == MEMBERS - 2 {
+                    reach.push((CRATES - 1) as u32);
+                }
+                file_names.push(file);
+                file_member_vecs.push(reach);
+                for _ in 0..(SIGS_PER_MEMBER / 3) {
+                    sigs.push((test_name_u32(Kind::Signature, next_sig_id), file));
+                    bodies.push((test_name_u32(Kind::BodyCheck, next_sig_id), file));
+                    next_sig_id += 1;
+                }
+            }
+        }
+        assert_eq!(sigs.len(), 6_000);
+        assert_eq!(bodies.len(), 6_000);
+
+        let file_members: std::vec::Vec<(Name, &[u32])> = file_names
+            .iter()
+            .zip(file_member_vecs.iter())
+            .map(|(&f, ms)| (f, ms.as_slice()))
+            .collect();
+
+        let mut dag = PipelinedDag::for_test(&crate_defs, &sigs, &bodies, &file_members, alloc);
+        for &f in file_names.iter() {
+            dag.mark_held_for_test(f);
+        }
+
+        let mut frame = Frame::with_reserve(8 << 20, bstd::mem::Tag::Query).expect("scale test frame");
+
+        // Build sorted `BTreeSet<Name>` waves matching `Engine::select` iteration order.
+        let mut heads_wave = blaze_own::BTreeSet::new_in(alloc);
+        let mut heads_unsettled = blaze_own::BTreeSet::new_in(alloc);
+        heads_unsettled.insert(scope_names[CRATES - 1]);
+        for &i in impl_names.iter() {
+            heads_wave.insert(i);
+            heads_unsettled.insert(i);
+        }
+        for &(s, _) in sigs.iter() {
+            heads_wave.insert(s);
+            heads_unsettled.insert(s);
+        }
+        let mut bodies_wave = blaze_own::BTreeSet::new_in(alloc);
+        let mut bodies_unsettled = blaze_own::BTreeSet::new_in(alloc);
+        for &(b, _) in bodies.iter() {
+            heads_unsettled.insert(b);
+            bodies_wave.insert(b);
+            bodies_unsettled.insert(b);
+        }
+        // Warm up JIT-on-first-call slots (including `BTreeSet::iter`, `lookup_sorted_cursor`,
+        // `prepare_heads_core`, and `prepare_bodies_core`) before timing so the assertion measures
+        // algorithmic `O(V + E + S)` runtime rather than one-time baseline JIT compilation.
+        {
+            let mut h_warm = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), true, &frame);
+            for &task_name in heads_wave.iter().take(4) {
+                let _ = dag.head_ready_from(task_name, &mut h_warm);
+            }
+            let _ = dag.head_ready_from(sigs[0].0, &mut h_warm);
+            let mut b_warm = dag.prepare_bodies_core(&|n| bodies_unsettled.contains(&n), true, &frame);
+            for &body in bodies_wave.iter().take(4) {
+                let _ = dag.body_ready_from(body, &mut b_warm);
+            }
+        }
+        frame.reset();
+
+        // Timed full `Heads` pass (300 ImplBuckets + 6,000 Signatures) + `Bodies` pass (6,000 BodyChecks).
+        let began_heads = std::time::Instant::now();
+        let mut heads_snap = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), true, &frame);
+        let mut ready_impls = 0usize;
+        let mut ready_sigs = 0usize;
+        for &task_name in heads_wave.iter() {
+            if dag.head_ready_from(task_name, &mut heads_snap) {
+                match task_name.kind {
+                    Kind::ImplBucket => ready_impls += 1,
+                    Kind::Signature => ready_sigs += 1,
+                    _ => {}
+                }
+            }
+        }
+        let heads_elapsed = began_heads.elapsed();
+
+        let began_bodies = std::time::Instant::now();
+        let mut bodies_snap = dag.prepare_bodies_core(&|n| bodies_unsettled.contains(&n), true, &frame);
+        let mut ready_bodies = 0usize;
+        for &body in bodies_wave.iter() {
+            if dag.body_ready_from(body, &mut bodies_snap) {
+                ready_bodies += 1;
+            }
+        }
+        let bodies_elapsed = began_bodies.elapsed();
+        let elapsed = heads_elapsed + bodies_elapsed;
+
+        assert_eq!(ready_impls, CRATES - 1, "all 299 settled crates' ImplBuckets must be ready");
+        assert_eq!(
+            ready_sigs,
+            6_000 - 2 * SIGS_PER_MEMBER,
+            "coupled crates 298 and 299 must be held back together while all other 5,940 sigs are ready"
+        );
+        assert_eq!(ready_bodies, 6_000, "all 6,000 BodyChecks must be ready once Names and Heads settle");
+        assert!(
+            elapsed.as_millis() < 20,
+            "300-crate / 6,000-sig PipelinedDag full Heads+Bodies pass took {:?} (heads={:?}, bodies={:?}), expected < 20 ms (O(V+E+S) regression)",
+            elapsed,
+            heads_elapsed,
+            bodies_elapsed
+        );
+        std::println!(
+            "pipelined_dag 300-crate / 6,000-sig Heads+Bodies pass: {:?} (heads={:?}, bodies={:?})",
+            elapsed,
+            heads_elapsed,
+            bodies_elapsed
+        );
     }
 }

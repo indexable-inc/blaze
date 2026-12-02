@@ -264,6 +264,13 @@ struct StageStats {
     phase_mem: [crate::engine_phase_mem::StageMem; STAGES],
 }
 
+/// Snapshot of a stage's `done` and `known` task counts on [`Board`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageProgress {
+    pub(crate) done: u64,
+    pub(crate) known: u64,
+}
+
 /// What the workers and the driver say as they go (the module's doc). Times are ns since the
 /// command's start, as [`Board::now`] reads them.
 pub(crate) struct Board<'r> {
@@ -485,6 +492,15 @@ impl<'r> Board<'r> {
     /// The stage whose phase began last.
     pub(crate) fn stage(&self) -> Option<Stage> {
         Stage::ALL.get(usize::from(self.stage.load(Ordering::Acquire)).checked_sub(1)?).copied()
+    }
+
+    /// Snapshot of `done` and `known` task counts for `stage` (rule 18 watchdog reporting).
+    pub(crate) fn stage_progress(&self, stage: Stage) -> StageProgress {
+        self.counts.get(stage.index()).map_or(StageProgress { done: 0, known: 0 }, |c| {
+            let done = c.done.load(Ordering::Acquire);
+            let known = c.known.load(Ordering::Acquire).max(done);
+            StageProgress { done, known }
+        })
     }
 
     /// `who` writes the stopped status, unless the other claimed it first.
