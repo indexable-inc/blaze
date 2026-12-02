@@ -1,0 +1,28 @@
+//! Typed planted-bug controls for `blaze-code-db` deterministic simulation tests (Rule 43).
+//!
+//! Each non-`None` variant disables exactly one safety invariant so the `blaze-sim` DST suite
+//! proves its oracle catches every safeguard's removal.
+
+#![blaze::sans_io]
+
+use blaze_own::planted::Plants;
+
+/// Planted fault controls for `blaze-code-db` DST negative controls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodeDbPlant {
+    /// Production behavior: every invariant enforced.
+    None,
+    /// Omit flushing the slab tail page before flipping the alternating superblock:
+    /// a power cut after commit can leave newly referenced records missing or torn on disk.
+    SkipPreFlipFlush,
+    /// Skip Ed25519 signature verification when opening a `BZAT01` attestation record:
+    /// a tampered attestation passes verification instead of failing loudly.
+    SkipAttestationVerify,
+    /// Skip replaying committed WAL records on reopen: durable WAL-only entries vanish after crash.
+    SkipWalReplay,
+    /// Commit a `DbRefactor` transaction even when `UnresolvedHole`s remain: breaks the atomic
+    /// two-phase `CommitIfClean` invariant.
+    SkipRefactorHoleCheck,
+}
+
+impl Plants for CodeDbPlant {}

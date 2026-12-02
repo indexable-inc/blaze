@@ -521,6 +521,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-code-db"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-codemod",
+ "blaze-file-items",
+ "blaze-git",
+ "blaze-git-fetch",
+ "blaze-id",
+ "blaze-item-merkle",
+ "blaze-lex",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-std",
+ "blaze-surface",
+ "blaze-world",
+]
+
+[[package]]
 name = "blaze-codemod"
 version = "0.0.0"
 dependencies = [
