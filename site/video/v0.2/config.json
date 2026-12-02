@@ -1,0 +1,104 @@
+{
+  "_comment": "Single source of truth for the Blaze v0.2 programmatic launch video. Edit any metric, set placeholder=false once final benchmarks are locked, and run ./render.sh.",
+  "version": "v0.2",
+  "fps": 60,
+  "durationSeconds": 48.0,
+  "placeholder": true,
+  "placeholderFootnote": "*placeholder targets — final v0.2 benchmarks at release",
+  "sotaFootnote": "*experimental placeholder targets — final v0.2 Sota vs LLVM benchmarks at release",
+  "hero": {
+    "title": "Blaze",
+    "badge": "v0.2",
+    "eyebrow": "ARM64 · PURE RUST · NO LLVM REQUIRED",
+    "subtitle": "Categorically faster. A new systems language for Rust.",
+    "subBadge": "TigerStyle discipline — enforced by the compiler"
+  },
+  "benchmarks": {
+    "eyebrow": "PERFORMANCE",
+    "title": "Categorically faster.",
+    "cards": [
+      {
+        "id": "cold",
+        "label": "Cold Compile",
+        "headline": "2.4×",
+        "unit": "faster cold",
+        "detail": "Parallel MIR/LIR pipeline · zero rustc",
+        "blazeLabel": "Blaze v0.2",
+        "blazeValue": "4.2 s",
+        "blazeRatio": 0.42,
+        "baseLabel": "rustc + cargo",
+        "baseValue": "10.1 s",
+        "baseRatio": 1.0,
+        "accent": "ember"
+      },
+      {
+        "id": "incremental",
+        "label": "Incremental Edit Loop",
+        "headline": "15 ms",
+        "unit": "no-op · <80 ms edit",
+        "detail": "Item-grained content-addressed records",
+        "blazeLabel": "Blaze v0.2",
+        "blazeValue": "72 ms",
+        "blazeRatio": 0.14,
+        "baseLabel": "rustc + cargo",
+        "baseValue": "540 ms",
+        "baseRatio": 1.0,
+        "accent": "emerald"
+      },
+      {
+        "id": "memory",
+        "label": "Peak Memory",
+        "headline": "3.2×",
+        "unit": "less RAM",
+        "detail": "Flat SoA tables + task bump frames",
+        "blazeLabel": "Blaze v0.2",
+        "blazeValue": "310 MB",
+        "blazeRatio": 0.31,
+        "baseLabel": "rustc + cargo",
+        "baseValue": "990 MB",
+        "baseRatio": 1.0,
+        "accent": "sky"
+      },
+      {
+        "id": "disk",
+        "label": "Build Footprint",
+        "headline": "4.5×",
+        "unit": "less disk",
+        "detail": "Written once · page-cache native store",
+        "blazeLabel": "Blaze v0.2",
+        "blazeValue": "180 MB",
+        "blazeRatio": 0.22,
+        "baseLabel": "target/ artifacts",
+        "baseValue": "810 MB",
+        "baseRatio": 1.0,
+        "accent": "amber"
+      }
+    ]
+  },
+  "sota": {
+    "eyebrow": "EXPERIMENTAL NON-LLVM BACKEND",
+    "title": "Meet Sota.",
+    "subtitle": "Pure-SSA optimizer + ARM64 NEON + PGO — zero LLVM IR, zero LLVM link tax.",
+    "badges": [
+      "0 LLVM IR",
+      "0 LLVM link tax",
+      "Pure-SSA + ARM64 NEON",
+      "Persisted PGO"
+    ],
+    "compileSpeedup": "3.1× faster codegen",
+    "compileBlazeRatio": 0.32,
+    "compileBlazeText": "Sota · 0.64 s",
+    "compileLlvmText": "LLVM -O3 · 1.98 s",
+    "runtimeCompare": "1.08× throughput",
+    "runtimeBlazeRatio": 1.0,
+    "runtimeLlvmRatio": 0.92,
+    "runtimeBlazeText": "Sota + PGO + NEON · 108%",
+    "runtimeLlvmText": "LLVM -O3 · 100%"
+  },
+  "outro": {
+    "installCmd": "curl -fsSL https://ix.dev/blaze | sh",
+    "github": "github.com/indexable-inc/blaze",
+    "discord": "discord.gg/KWnzdyJpZ3",
+    "handle": "@andrewgazelka"
+  }
+}

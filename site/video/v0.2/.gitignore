@@ -1,0 +1,9 @@
+out/
+.tmp/
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.m4a
+*.aac
+preview_scene_*.png
