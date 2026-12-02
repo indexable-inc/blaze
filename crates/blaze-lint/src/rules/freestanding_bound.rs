@@ -28,6 +28,7 @@
 
 use crate::engine::K;
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::{W_CONST, W_FRAME, W_ROOT, W_SHARED_BUMP};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -59,6 +60,28 @@ const WAITS: [&str; 6] = ["sleep", "wait", "wait_timeout", "timeout", "recv_time
 
 /// `Duration`'s constructors from a count.
 const DURATIONS: [&str; 4] = ["from_secs", "from_millis", "from_micros", "from_nanos"];
+
+/// Fused single-pass entry point for `Frame`/`SharedBump`/`Root` constructors and `const` bounds.
+#[inline]
+pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u8, root_allowed: bool) {
+    match word_id {
+        W_FRAME => constructor(view, sink, i, "Frame", root_allowed),
+        W_SHARED_BUMP => constructor(view, sink, i, "SharedBump", root_allowed),
+        W_ROOT => constructor(view, sink, i, "Root", root_allowed),
+        W_CONST => bound_const(view, sink, i),
+        _ => {}
+    }
+}
+
+/// Rare pass run ONLY when `SAW_DURATION` was observed in the unit: checks literal `Duration` waits.
+pub(crate) fn check_waits(view: &View<'_>, sink: &mut Sink<'_, '_>) {
+    for i in 0..view.len() {
+        let Some(word) = view.ident(i) else { continue };
+        if WAITS.contains(&word) {
+            wait(view, sink, i);
+        }
+    }
+}
 
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let root_allowed = view.scope.bin_root || view.marked(crate::rules::BOUND_ROOT);

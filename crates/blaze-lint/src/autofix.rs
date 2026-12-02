@@ -970,80 +970,128 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    /// Rule [`Rule::UnusedMut`]: flags `let mut x = ...;` and `fn f(mut x: T)` bindings that
-    /// are never mutated, emitting a mechanical fix removing `mut `.
-    pub(crate) fn unused_mut_pass(&mut self) {
+    /// Fused single-pass check for [`Rule::UnusedMut`] Case 1 (`let mut <ident> ...;`) at `i`,
+    /// called directly from `Pass::on_word` when `!self.frames.is_empty()`.
+    pub(crate) fn check_unused_mut_let_at(&mut self, i: usize) {
         let len = self.toks.len();
-        let mut i = 0usize;
-        let mut brace_depth = 0u32;
-        // Bounded: `i` increases by at least 1 each iteration.
-        while i < len {
-            let Some(tok) = self.toks.get(i).copied() else { break };
-            if is_punct(tok, b'{') {
-                brace_depth = brace_depth.saturating_add(1);
-                i += 1;
-                continue;
-            }
-            if is_punct(tok, b'}') {
-                brace_depth = brace_depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-
-            // Case 1: `let mut <ident> [: Ty] = <expr>;` inside a block.
-            if brace_depth > 0 && tok.word == crate::sequences::W_LET {
-                if let (Some(mut_tok), Some(var_tok), Some(after_var)) =
-                    (self.toks.get(i + 1).copied(), self.toks.get(i + 2).copied(), self.toks.get(i + 3).copied())
+        if let (Some(mut_tok), Some(var_tok), Some(after_var)) =
+            (self.toks.get(i + 1).copied(), self.toks.get(i + 2).copied(), self.toks.get(i + 3).copied())
+        {
+            if mut_tok.word == crate::sequences::W_MUT
+                && var_tok.k == K::Ident
+                && (is_punct(after_var, b'=') || is_punct(after_var, b':'))
+            {
+                let var_name = tok_str(self.text, var_tok);
+                if !var_name.starts_with('_')
+                    && var_name != "ref"
+                    && !has_leading_attr(self.text, self.toks, i, &["allow", "expect", "cfg"])
                 {
-                    if mut_tok.word == crate::sequences::W_MUT
-                        && var_tok.k == K::Ident
-                        && (is_punct(after_var, b'=') || is_punct(after_var, b':'))
-                    {
-                        let var_name = tok_str(self.text, var_tok);
-                        if !var_name.starts_with('_')
-                            && var_name != "ref"
-                            && !has_leading_attr(self.text, self.toks, i, &["allow", "expect", "cfg"])
-                        {
-                            // Find the `;` ending this `let` statement (and confirm it has `=`).
-                            let mut k = i + 3;
-                            let mut d_b = 0u32;
-                            let mut d_p = 0u32;
-                            let mut d_k = 0u32;
-                            let mut saw_eq = false;
-                            let mut semi_idx = None;
-                            while k < len {
-                                let Some(tk) = self.toks.get(k) else { break };
-                                match tk.k {
-                                    K::P(b'{') => d_b = d_b.saturating_add(1),
-                                    K::P(b'}') => {
-                                        if d_b == 0 {
-                                            break;
-                                        }
-                                        d_b = d_b.saturating_sub(1);
-                                    }
-                                    K::P(b'(') => d_p = d_p.saturating_add(1),
-                                    K::P(b')') => d_p = d_p.saturating_sub(1),
-                                    K::P(b'[') => d_k = d_k.saturating_add(1),
-                                    K::P(b']') => d_k = d_k.saturating_sub(1),
-                                    K::P(b'=') if d_b == 0 && d_p == 0 && d_k == 0 => saw_eq = true,
-                                    K::P(b';') if d_b == 0 && d_p == 0 && d_k == 0 => {
-                                        semi_idx = Some(k);
-                                        break;
-                                    }
-                                    _ => {}
+                    let mut k = i + 3;
+                    let mut d_b = 0u32;
+                    let mut d_p = 0u32;
+                    let mut d_k = 0u32;
+                    let mut saw_eq = false;
+                    let mut semi_idx = None;
+                    while k < len {
+                        let Some(tk) = self.toks.get(k) else { break };
+                        match tk.k {
+                            K::P(b'{') => d_b = d_b.saturating_add(1),
+                            K::P(b'}') => {
+                                if d_b == 0 {
+                                    break;
                                 }
-                                k += 1;
+                                d_b = d_b.saturating_sub(1);
                             }
-                            if saw_eq && let Some(semi) = semi_idx {
-                                if let Some((_, scope_end)) = enclosing_brace_scope(self.toks, i) {
+                            K::P(b'(') => d_p = d_p.saturating_add(1),
+                            K::P(b')') => d_p = d_p.saturating_sub(1),
+                            K::P(b'[') => d_k = d_k.saturating_add(1),
+                            K::P(b']') => d_k = d_k.saturating_sub(1),
+                            K::P(b'=') if d_b == 0 && d_p == 0 && d_k == 0 => saw_eq = true,
+                            K::P(b';') if d_b == 0 && d_p == 0 && d_k == 0 => {
+                                semi_idx = Some(k);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if saw_eq && let Some(semi) = semi_idx {
+                        if let Some((_, scope_end)) = enclosing_brace_scope(self.toks, i) {
+                            self.cost.add(Rule::UnusedMut);
+                            if !var_may_be_mutated(self.text, self.toks, semi + 1, scope_end, var_name) {
+                                self.cands.push(Cand {
+                                    template: Template::UnusedMut,
+                                    range: Span::new(mut_tok.start, mut_tok.end),
+                                    arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
+                                    plan: Plan::ReplaceBuf {
+                                        range: Span::new(mut_tok.start, var_tok.start),
+                                        text: Run::default(),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fused single-pass check for [`Rule::UnusedMut`] Case 2 (`fn f(mut x: T) { ... }`) at `i`,
+    /// called directly from `Pass::on_word` on `W_FN` when `SAW_MUT` is set.
+    pub(crate) fn check_unused_mut_fn_at(&mut self, i: usize) {
+        let len = self.toks.len();
+        if has_leading_attr(self.text, self.toks, i, &["allow", "expect"]) {
+            return;
+        }
+        let mut p = i + 1;
+        while p < len {
+            let Some(tk) = self.toks.get(p) else { break };
+            if is_punct(*tk, b'(') || is_punct(*tk, b';') || is_punct(*tk, b'{') {
+                break;
+            }
+            p += 1;
+        }
+        if self.toks.get(p).is_some_and(|t| is_punct(*t, b'('))
+            && let Some(rparen) = matching_close(self.toks, p, b'(', b')')
+        {
+            let mut b = rparen + 1;
+            let mut body_open = None;
+            while b < len {
+                let Some(tk) = self.toks.get(b) else { break };
+                if is_punct(*tk, b';') {
+                    break;
+                }
+                if is_punct(*tk, b'{') {
+                    body_open = Some(b);
+                    break;
+                }
+                b += 1;
+            }
+            if let Some(open_b) = body_open
+                && let Some(close_b) = matching_close(self.toks, open_b, b'{', b'}')
+            {
+                let mut q = p + 1;
+                let mut pd = 0u32;
+                let mut bd = 0u32;
+                let mut ad = 0u32;
+                let mut at_param_start = true;
+                while q < rparen {
+                    let Some(tk) = self.toks.get(q).copied() else { break };
+                    if pd == 0 && bd == 0 && ad == 0 && at_param_start && tk.word == crate::sequences::W_MUT {
+                        if let (Some(var_tok), Some(colon)) =
+                            (self.toks.get(q + 1).copied(), self.toks.get(q + 2).copied())
+                        {
+                            if var_tok.k == K::Ident && is_punct(colon, b':') && !is_double_colon(self.toks, q + 2) {
+                                let var_name = tok_str(self.text, var_tok);
+                                if !var_name.starts_with('_') && var_name != "self" {
                                     self.cost.add(Rule::UnusedMut);
-                                    if !var_may_be_mutated(self.text, self.toks, semi + 1, scope_end, var_name) {
+                                    if !var_may_be_mutated(self.text, self.toks, open_b + 1, close_b, var_name) {
                                         self.cands.push(Cand {
                                             template: Template::UnusedMut,
-                                            range: Span::new(mut_tok.start, mut_tok.end),
+                                            range: Span::new(tk.start, tk.end),
                                             arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
                                             plan: Plan::ReplaceBuf {
-                                                range: Span::new(mut_tok.start, var_tok.start),
+                                                range: Span::new(tk.start, var_tok.start),
                                                 text: Run::default(),
                                             },
                                         });
@@ -1051,129 +1099,50 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 }
                             }
                         }
+                        at_param_start = false;
+                    } else {
+                        match tk.k {
+                            K::P(b'(') => pd = pd.saturating_add(1),
+                            K::P(b')') => pd = pd.saturating_sub(1),
+                            K::P(b'[') => bd = bd.saturating_add(1),
+                            K::P(b']') => bd = bd.saturating_sub(1),
+                            K::P(b'<') => ad = ad.saturating_add(1),
+                            K::P(b'>') => ad = ad.saturating_sub(1),
+                            K::P(b',') if pd == 0 && bd == 0 && ad == 0 => at_param_start = true,
+                            _ => at_param_start = false,
+                        }
                     }
+                    q += 1;
                 }
             }
-
-            // Case 2: `fn name(... mut param: Ty ...) { ... }` (functions with bodies).
-            if tok.word == crate::sequences::W_FN && !has_leading_attr(self.text, self.toks, i, &["allow", "expect"]) {
-                // Find the parameter list `(...)` and the body `{...}` (skipping `fn` signatures ending in `;`).
-                let mut p = i + 1;
-                // Skip fn name and optional generic `<...>`.
-                while p < len {
-                    let Some(tk) = self.toks.get(p) else { break };
-                    if is_punct(*tk, b'(') || is_punct(*tk, b';') || is_punct(*tk, b'{') {
-                        break;
-                    }
-                    p += 1;
-                }
-                if self.toks.get(p).is_some_and(|t| is_punct(*t, b'('))
-                    && let Some(rparen) = matching_close(self.toks, p, b'(', b')')
-                {
-                    // Find body `{` before any `;`.
-                    let mut b = rparen + 1;
-                    let mut body_open = None;
-                    while b < len {
-                        let Some(tk) = self.toks.get(b) else { break };
-                        if is_punct(*tk, b';') {
-                            break;
-                        }
-                        if is_punct(*tk, b'{') {
-                            body_open = Some(b);
-                            break;
-                        }
-                        b += 1;
-                    }
-                    if let Some(open_b) = body_open && let Some(close_b) = matching_close(self.toks, open_b, b'{', b'}') {
-                        // Scan top-level parameters inside `(p+1 .. rparen)` for `mut <ident> :`.
-                        let mut q = p + 1;
-                        let mut pd = 0u32;
-                        let mut bd = 0u32;
-                        let mut ad = 0u32;
-                        let mut at_param_start = true;
-                        while q < rparen {
-                            let Some(tk) = self.toks.get(q).copied() else { break };
-                            if pd == 0 && bd == 0 && ad == 0 && at_param_start && tk.word == crate::sequences::W_MUT {
-                                if let (Some(var_tok), Some(colon)) =
-                                    (self.toks.get(q + 1).copied(), self.toks.get(q + 2).copied())
-                                {
-                                    if var_tok.k == K::Ident && is_punct(colon, b':') && !is_double_colon(self.toks, q + 2) {
-                                        let var_name = tok_str(self.text, var_tok);
-                                        if !var_name.starts_with('_') && var_name != "self" {
-                                            self.cost.add(Rule::UnusedMut);
-                                            if !var_may_be_mutated(self.text, self.toks, open_b + 1, close_b, var_name) {
-                                                self.cands.push(Cand {
-                                                    template: Template::UnusedMut,
-                                                    range: Span::new(tk.start, tk.end),
-                                                    arg: Some(Arg::Span(Span::new(var_tok.start, var_tok.end))),
-                                                    plan: Plan::ReplaceBuf {
-                                                        range: Span::new(tk.start, var_tok.start),
-                                                        text: Run::default(),
-                                                    },
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                at_param_start = false;
-                            } else {
-                                match tk.k {
-                                    K::P(b'(') => pd = pd.saturating_add(1),
-                                    K::P(b')') => pd = pd.saturating_sub(1),
-                                    K::P(b'[') => bd = bd.saturating_add(1),
-                                    K::P(b']') => bd = bd.saturating_sub(1),
-                                    K::P(b'<') => ad = ad.saturating_add(1),
-                                    K::P(b'>') => ad = ad.saturating_sub(1),
-                                    K::P(b',') if pd == 0 && bd == 0 && ad == 0 => at_param_start = true,
-                                    _ => at_param_start = false,
-                                }
-                            }
-                            q += 1;
-                        }
-                    }
-                }
-            }
-
-            i += 1;
         }
     }
 
-    /// Rule [`Rule::HeapLeak`]: flags `.leak()` and `Box::leak(` / `Vec::leak(` outside tests
-    /// (allowing `Root::leak(` for process-root initialization).
-    pub(crate) fn heap_leak_pass(&mut self) {
-        let len = self.toks.len();
-        let mut i = 0usize;
-        // Bounded: `i` increases by 1 each iteration.
-        while i < len {
-            let Some(tok) = self.toks.get(i).copied() else { break };
-            if is_ident(self.text, tok, "leak")
-                && self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'('))
-                && i > 0
-            {
-                let hit_start = if self.toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.')) {
-                    self.toks.get(i - 1).map(|p| p.start)
-                } else if i >= 2 && is_double_colon(self.toks, i - 2) {
-                    // Allow `Root::leak(` (intentional process-lifetime root allocator).
-                    let is_root = i >= 3 && self.toks.get(i - 3).is_some_and(|p| is_ident(self.text, *p, "Root"));
-                    if is_root {
-                        None
-                    } else {
-                        self.toks.get(i - 3).map_or(Some(tok.start), |p| Some(p.start))
-                    }
-                } else {
+    /// Fused single-pass check for [`Rule::HeapLeak`] at `i` (called on `W_LEAK` inside `Pass::on_word`).
+    #[inline]
+    pub(crate) fn check_heap_leak_at(&mut self, i: usize, tok: Tok) {
+        if self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'(')) && i > 0 {
+            let hit_start = if self.toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.')) {
+                self.toks.get(i - 1).map(|p| p.start)
+            } else if i >= 2 && is_double_colon(self.toks, i - 2) {
+                let is_root = i >= 3 && self.toks.get(i - 3).is_some_and(|p| p.word == crate::sequences::W_ROOT);
+                if is_root {
                     None
-                };
-                if let Some(start) = hit_start {
-                    self.cost.add(Rule::HeapLeak);
-                    self.cands.push(Cand {
-                        template: Template::HeapLeak,
-                        range: Span::new(start, tok.end),
-                        arg: None,
-                        plan: Plan::None,
-                    });
+                } else {
+                    self.toks.get(i - 3).map_or(Some(tok.start), |p| Some(p.start))
                 }
+            } else {
+                None
+            };
+            if let Some(start) = hit_start {
+                self.cost.add(Rule::HeapLeak);
+                self.cands.push(Cand {
+                    template: Template::HeapLeak,
+                    range: Span::new(start, tok.end),
+                    arg: None,
+                    plan: Plan::None,
+                });
             }
-            i += 1;
         }
     }
 
@@ -1183,8 +1152,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     pub(crate) fn parallel_vecs_pass(&mut self) {
         const MIN_RUN: u32 = 3;
 
-        let is_vec_name = |text: &str, tok: Tok| -> bool {
-            is_ident(text, tok, "Vec") || is_ident(text, tok, "AVec") || is_ident(text, tok, "StdVec")
+        let is_vec_name = |_text: &str, tok: Tok| -> bool {
+            tok.k == K::Ident
+                && matches!(
+                    tok.word,
+                    crate::sequences::W_VEC | crate::sequences::W_AVEC | crate::sequences::W_STD_VEC
+                )
         };
         // Returns `true` if the path starting at `at` (e.g. `AVec`, `blaze_own::Vec`, `std::vec::Vec`)
         // ends in a `Vec`/`AVec`/`StdVec` type identifier.

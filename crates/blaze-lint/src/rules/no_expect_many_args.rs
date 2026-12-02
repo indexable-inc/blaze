@@ -28,6 +28,25 @@ pub(crate) const RULE: Module = Module {
 
 const EXPECT_TOO_MANY_ARGS: u8 = 0;
 
+/// Fused single-pass entry point called on `#` when `SAW_TOO_MANY_ARGS` is set.
+#[inline]
+pub(crate) fn check_attr_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    let (inner, bracket) = if view.punct(i + 1, b'!') && view.punct(i + 2, b'[') {
+        (true, i + 2)
+    } else if view.punct(i + 1, b'[') {
+        (false, i + 1)
+    } else {
+        return None;
+    };
+    let close_bracket = view.closing(bracket)?;
+    if attr_suppresses_too_many_args(view, bracket + 1, close_bracket) {
+        if inner || !followed_by_test_attr(view, close_bracket + 1) {
+            sink.report(view.span(i, close_bracket), EXPECT_TOO_MANY_ARGS);
+        }
+    }
+    Some(close_bracket + 1)
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let n = view.len();
     let mut i = 0;

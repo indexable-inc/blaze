@@ -170,6 +170,9 @@ pub mod args;
 pub mod ansi;
 /// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
 pub mod audio;
+/// Zero-alloc `const fn` multi-pattern automaton compiler (equivalence-class Glushkov `ByteDfa`
+/// and Tarjan-Yao comb-compressed Aho-Corasick `TokenDfa`, L1-resident).
+pub mod automaton;
 /// Driving other applications: `Automation`, narrowed to one.
 pub mod automation;
 /// An object store beneath a directory: `Blobs`, bytes under the BLAKE3 of what they are.

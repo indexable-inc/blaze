@@ -12,6 +12,7 @@
 use crate::engine::K;
 use crate::rules::fmt_idiom::string_or_bytes_content;
 use crate::rules::{Kind, Module, SPELLING_TABLE, Sink, View};
+use crate::sequences::{W_FN, W_IMPL, W_MATCH};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -32,6 +33,36 @@ const STRING_DISPATCH: u8 = 0;
 
 /// Minimum string-literal arms before `match <expr> { ... }` is flagged.
 const MIN_STRING_ARMS: u32 = 5;
+
+/// Fused single-pass entry point called from `Pass::on_word` on `impl` / `fn` / `match` when
+/// `SAW_MATCH && SAW_LIT && !SPELLING_TABLE`. Returns `Some(close + 1)` to skip exempt bodies.
+#[inline]
+pub(crate) fn check_word(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u8) -> Option<usize> {
+    match word_id {
+        W_IMPL => {
+            if let Some((open, exempt)) = scan_impl_header(view, i + 1)
+                && exempt
+                && let Some(close) = view.closing(open)
+            {
+                return Some(close + 1);
+            }
+        }
+        W_FN => {
+            if let Some(fn_name) = view.ident(i + 1)
+                && is_exempt_parser_fn_name(fn_name)
+                && let Some(open) = find_body_open(view, i + 2)
+                && let Some(close) = view.closing(open)
+            {
+                return Some(close + 1);
+            }
+        }
+        W_MATCH => {
+            check_match(view, sink, i);
+        }
+        _ => {}
+    }
+    None
+}
 
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     if view.marked(SPELLING_TABLE) {

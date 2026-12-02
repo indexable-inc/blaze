@@ -75,6 +75,39 @@ const KINDS: [Kind; 4] = [
 /// on its head only.
 const MOST_RETURN: usize = 256;
 
+/// Fused single-pass entry point for a unit whose `scope.query` is true.
+#[inline]
+pub(crate) fn check_scoped_fn(v: &View<'_>, sink: &mut Sink<'_, '_>) {
+    if let Some(f) = first_fn(v, 0, v.len()) {
+        fact(v, f, sink);
+    }
+}
+
+/// Fused single-pass entry point called from `Pass::on_word` on `trait` when `SAW_QUERY` is set.
+/// Returns `Some(next_i)` to advance past the checked trait body.
+#[inline]
+pub(crate) fn check_trait_at(v: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    if !marks_query(v, i) {
+        return None;
+    }
+    let n = v.len();
+    let Some(open) = (i + 1..n).find(|&j| v.punct(j, b'{')) else { return Some(n) };
+    let Some(close) = v.closing(open) else { return Some(n) };
+    let mut j = open + 1;
+    // Bounded: each turn moves `j` past one member.
+    while j < close {
+        match v.kind(j) {
+            Some(K::P(b'{' | b'(' | b'[')) => j = v.closing(j).map_or(close, |c| c + 1),
+            Some(K::Ident) if v.is_ident(j, "fn") => {
+                fact(v, j, sink);
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    Some(close + 1)
+}
+
 fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
     if v.scope.query {
         // The unit is a fn of a marked trait: its own signature, at depth 0.

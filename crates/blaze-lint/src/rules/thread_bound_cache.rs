@@ -46,6 +46,19 @@ const CELL_FIELD: u8 = 0;
 /// The thread-bound cells.
 const CELLS: [&str; 3] = ["RefCell", "Cell", "UnsafeCell"];
 
+/// Fused single-pass entry point called from `Pass::on_word` on `struct` when `SAW_CELL` is set.
+/// Returns `Some(close + 1)` to skip past the checked struct body.
+#[inline]
+pub(crate) fn check_struct_at(view: &View<'_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
+    if let Some((open, braced)) = body_open(view, i + 1)
+        && let Some(close) = view.closing(open)
+    {
+        fields(view, open, close, braced, sink);
+        return Some(close + 1);
+    }
+    None
+}
+
 fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
     let n = view.len();
     let mut i = 0;
