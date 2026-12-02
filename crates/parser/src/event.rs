@@ -172,23 +172,81 @@ pub(crate) fn lend_events(tokens: usize) -> scratch::Lent<Events> {
     events
 }
 
+/// Direct consumer of resolved parser events (`forward_parent` chains unwound, `TOMBSTONE`s
+/// skipped, `FloatSplitHack` paired with its following `Finish`). Both [`Output`] and the direct
+/// trivia-interspersing [`crate::shortcuts::TriviaDrive`] implement this so [`drive_with`] is the
+/// single home of event resolution (zero intermediate `Output` copy on the `FlatTreeSink` path).
+pub(crate) trait EventDrive {
+    fn enter_node(&mut self, kind: SyntaxKind);
+    fn leave_node(&mut self);
+    fn token(&mut self, kind: SyntaxKind, n_raw_tokens: u8);
+    fn float_split_hack(&mut self, ends_in_dot: bool);
+    fn error(&mut self, msg: Message);
+    fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32);
+}
+
+impl EventDrive for Output {
+    #[inline(always)]
+    fn enter_node(&mut self, kind: SyntaxKind) {
+        Output::enter_node(self, kind);
+    }
+
+    #[inline(always)]
+    fn leave_node(&mut self) {
+        Output::leave_node(self);
+    }
+
+    #[inline(always)]
+    fn token(&mut self, kind: SyntaxKind, n_raw_tokens: u8) {
+        Output::token(self, kind, n_raw_tokens);
+    }
+
+    #[inline(always)]
+    fn float_split_hack(&mut self, ends_in_dot: bool) {
+        Output::float_split_hack(self, ends_in_dot);
+    }
+
+    #[inline(always)]
+    fn error(&mut self, msg: Message) {
+        Output::error(self, msg);
+    }
+
+    #[inline(always)]
+    fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32) {
+        Output::lazy(self, kind, n_input_tokens);
+    }
+}
+
 /// Generate the syntax tree with the control of events. `errors` is the
 /// side table of error messages built up alongside the `events` stream.
 pub(super) fn process(mut events: scratch::Lent<Events>, errors: Vec<Message>) -> Output {
-    scratch::with::<ForwardParents, _>(|forward_parents| {
-        process_with(&mut events, errors, forward_parents)
-    })
-}
-
-fn process_with(
-    events: &mut [Event],
-    mut errors: Vec<Message>,
-    forward_parents: &mut Vec<SyntaxKind>,
-) -> Output {
     // Each event becomes roughly one u32 in Output, so preallocate to avoid
     // the amortized grow-one churn we used to see in Output::enter_node.
     let mut res = Output::with_event_capacity(events.len());
+    scratch::with::<ForwardParents, _>(|forward_parents| {
+        drive_with(&mut events, errors, forward_parents, &mut res);
+    });
+    res
+}
 
+/// Resolves `events` and streams them straight into `drive`, skipping the intermediate [`Output`]
+/// `u32` buffer completely.
+pub(super) fn process_into<D: EventDrive>(
+    mut events: scratch::Lent<Events>,
+    errors: Vec<Message>,
+    drive: &mut D,
+) {
+    scratch::with::<ForwardParents, _>(|forward_parents| {
+        drive_with(&mut events, errors, forward_parents, drive);
+    });
+}
+
+fn drive_with<D: EventDrive>(
+    events: &mut [Event],
+    mut errors: Vec<Message>,
+    forward_parents: &mut Vec<SyntaxKind>,
+    res: &mut D,
+) {
     for i in 0..events.len() {
         match events[i] {
             // Most nodes have no forward parent: they enter at once, with no list to reverse.
@@ -244,6 +302,4 @@ fn process_with(
             Event::Lazy { kind, n_input_tokens } => res.lazy(kind, n_input_tokens),
         }
     }
-
-    res
 }

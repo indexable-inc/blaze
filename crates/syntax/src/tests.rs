@@ -561,3 +561,91 @@ fn an_outline_parses_its_lazy_bodies_under_its_extensions() {
     assert_eq!(union_types(&reparsed), 1);
     assert_eq!(reparsed.errors_with_bodies(), Vec::<SyntaxError>::new());
 }
+
+/// Differential parity proof (Rule 4 & Rule 61): the direct `FlatTreeSink` (`parse_into_tree`)
+/// produces 100% bit-identical `FlatTree`s (`PartialEq` compares words, big, kinds, marks, lazy,
+/// source) and identical `SyntaxError`s to the legacy `Output` -> `intersperse_trivia_outline` ->
+/// `SyntaxTreeBuilder` path, across tricky Rust syntax and real `crates/` Rust source files.
+#[test]
+fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
+    use parser::{OutlineStrStep, StrStep};
+    use crate::SyntaxTreeBuilder;
+
+    let reference = |text: &Text, edition: Edition, outline: bool| {
+        let lexed = parser::LexedStr::new(edition, text);
+        let input = lexed.to_input(edition);
+        let output = match outline {
+            true => parser::TopEntryPoint::SourceFile.parse_outline(&input),
+            false => parser::TopEntryPoint::SourceFile.parse(&input),
+        };
+        let range = TextRange::up_to(TextSize::of(&**text));
+        let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), range);
+        lexed.intersperse_trivia_outline(&output, &mut |step| match step {
+            OutlineStrStep::Step(StrStep::Token { kind, text }) => builder.token(kind, text),
+            OutlineStrStep::Step(StrStep::Enter { kind }) => builder.start_node(kind),
+            OutlineStrStep::Step(StrStep::Exit) => builder.finish_node(),
+            OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
+                builder.error(msg.to_owned(), TextSize::try_from(pos).unwrap())
+            }
+            OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text)),
+        });
+        let (tree, mut errors) = builder.finish_raw(edition, parser::Extensions::NONE);
+        errors.extend(crate::parsing::lexer_errors(&lexed, TextSize::new(0)));
+        (tree, errors)
+    };
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "tricky_syntax",
+            r####"
+//! inner doc comment
+/// outer doc comment
+pub union U { x: u64 }
+macro_rules! m { ($x:expr) => { $x }; }
+fn float_splits(t: ((i32, i32), i32)) -> i32 {
+    let a = t.0.1;
+    let b = t. 0. 1;
+    let c = t.1e0;
+    let hex = 0xDEAD_BEEF_0123_4567_89AB_CDEFu128;
+    let raw = r###"embedded "quotes" "## not end"###;
+    let err = fn bad(
+    a + b + c
+}
+default impl T for S {
+    unsafe fn f() {
+        asm!("nop", options(nomem, nostack, preserves_flags, att_syntax));
+    }
+}
+"####,
+        ),
+        ("syntax/src/parsing.rs", include_str!("parsing.rs")),
+        ("syntax/src/parsing/reparsing.rs", include_str!("parsing/reparsing.rs")),
+        ("syntax/src/syntax_node.rs", include_str!("syntax_node.rs")),
+        ("syntax/src/lib.rs", include_str!("lib.rs")),
+        ("syntax/src/view.rs", include_str!("view.rs")),
+        ("syntax/src/validation.rs", include_str!("validation.rs")),
+        ("syntax/src/ast/node_ext.rs", include_str!("ast/node_ext.rs")),
+        ("syntax/src/ast/expr_ext.rs", include_str!("ast/expr_ext.rs")),
+    ];
+
+    for &(name, src) in cases {
+        let text = Text::from(src);
+        for edition in [Edition::Edition2015, Edition::CURRENT] {
+            for outline in [false, true] {
+                let (want_tree, want_errors) = reference(&text, edition, outline);
+                let (got_tree, got_errors) =
+                    crate::parsing::parse_text(&text, edition, parser::Extensions::NONE, outline);
+                assert_eq!(
+                    &**got_tree.flat(),
+                    &want_tree,
+                    "FlatTree mismatch on {name} ({edition:?}, outline={outline})"
+                );
+                assert_eq!(
+                    got_errors,
+                    want_errors,
+                    "SyntaxError mismatch on {name} ({edition:?}, outline={outline})"
+                );
+            }
+        }
+    }
+}

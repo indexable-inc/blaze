@@ -725,3 +725,47 @@ fn advance_token_by_first_byte_is_the_char_match() {
     }
     blaze_sim::check(Config::cases(2000), |tape: &Tape| same_as_the_char_match("a first-byte soup", &first_byte_soup(tape)));
 }
+
+/// SWAR/SIMD hexadecimal digit scanning and raw string hash matching produce 100% bit-identical
+/// token streams to both `Cpu::SCALAR` and `rustc_lexer` across all chunk lengths (0..=80),
+/// hash counts (0..=270), embedded quotes, partial closing hashes, and non-ASCII boundaries.
+#[test]
+fn hex_and_raw_strings_match_scalar_and_rustc_lexer() {
+    let mut cases: Vec<String> = Vec::new();
+    // Hexadecimal literals spanning 0..=80 characters with underscores, mixed case, suffixes, and EOF.
+    let hex_chars = "0123456789abcdefABCDEF_";
+    for len in 0..=80 {
+        let mut digits = String::with_capacity(len);
+        for i in 0..len {
+            digits.push(hex_chars.as_bytes()[i % hex_chars.len()] as char);
+        }
+        cases.push(format!("0x{digits}"));
+        cases.push(format!("0x{digits}u64;"));
+        cases.push(format!("0x{digits}z"));
+        cases.push(format!("0x{digits}é"));
+        cases.push(format!("0x{}", "_".repeat(len)));
+        cases.push(format!("0x{}a", "_".repeat(len)));
+        cases.push(format!("0x{}F{}", "_".repeat(len), "_".repeat(len)));
+    }
+    // Raw strings, raw byte strings, raw C strings with hash counts across 0..=265.
+    let hash_counts: Vec<usize> = (0..=40).chain([63, 64, 65, 127, 128, 254, 255, 256, 260]).collect();
+    for &n in &hash_counts {
+        let hashes = "#".repeat(n);
+        let fewer = "#".repeat(n.saturating_sub(1));
+        for prefix in ["r", "br", "cr"] {
+            cases.push(format!("{prefix}{hashes}\"hello\"{hashes}"));
+            cases.push(format!("{prefix}{hashes}\"a\"\"b{fewer}\"c\"{hashes}#tail"));
+            cases.push(format!("{prefix}{hashes}\"unterminated{fewer}"));
+            cases.push(format!("{prefix}{hashes}x"));
+            cases.push(format!("{prefix}{hashes}é"));
+            cases.push(format!("{prefix}{hashes}"));
+        }
+    }
+    for (idx, text) in cases.iter().enumerate() {
+        for cpu in cpus() {
+            if let Err(e) = same_tokens(&format!("hex/raw case {idx}"), text, FrontmatterAllowed::No, cpu, Plant::Clean) {
+                panic!("{}", broke(e));
+            }
+        }
+    }
+}

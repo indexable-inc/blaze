@@ -536,19 +536,33 @@ pub(crate) fn parse_ra(
     if let Some((i, msg)) = lexed.errors().next() {
         return Err((lexed.text_range(i).start, msg.to_owned())); // alloc: the one error, reported
     }
-    let output = entry.parse(&lexed.to_input(edition));
-    let mut builder = SyntaxTreeBuilder::default();
-    let mut error = None;
-    lexed.intersperse_trivia(&output, &mut |step| match step {
-        parser::StrStep::Token { kind, text } => builder.token(kind, text),
-        parser::StrStep::Enter { kind } => builder.start_node(kind),
-        parser::StrStep::Exit => builder.finish_node(),
-        parser::StrStep::Error { msg, pos } => {
-            error.get_or_insert_with(|| (pos, msg.to_owned())); // alloc: the first error, reported
+    struct FmtSink<'a> {
+        text: &'a str,
+        builder: SyntaxTreeBuilder,
+        error: Option<(usize, String)>,
+    }
+    impl parser::TreeSink for FmtSink<'_> {
+        fn start_node(&mut self, kind: parser::SyntaxKind) {
+            self.builder.start_node(kind);
         }
-    });
-    match error {
+        fn finish_node(&mut self) {
+            self.builder.finish_node();
+        }
+        fn token(&mut self, kind: parser::SyntaxKind, offset: usize, len: usize) {
+            self.builder.token(kind, &self.text[offset..offset + len]);
+        }
+        fn lazy(&mut self, kind: parser::SyntaxKind, _offset: usize, _len: usize) {
+            panic!("a lazy {kind:?} in a full parse")
+        }
+        fn error(&mut self, msg: parser::Message, pos: usize) {
+            self.error.get_or_insert_with(|| (pos, msg.into_owned())); // alloc: the first error, reported
+        }
+    }
+    let input = lexed.to_input(edition);
+    let mut sink = FmtSink { text, builder: SyntaxTreeBuilder::default(), error: None };
+    entry.parse_into_tree(&input, &lexed, false, &mut sink);
+    match sink.error {
         Some(error) => Err(error),
-        None => Ok(builder.finish_view()),
+        None => Ok(sink.builder.finish_view()),
     }
 }

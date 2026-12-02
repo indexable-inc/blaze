@@ -178,6 +178,11 @@ pub(super) fn raw_scalar(bytes: &[u8]) -> Raw {
     out
 }
 
+/// The number of 64-byte input blocks held in the L1-resident streaming ring: 4 × 64 B = 256 B
+/// of source text classified per batch, amortizing SIMD lookup table loads 4× with zero heap
+/// allocation and zero L2/DRAM round-trip.
+pub(super) const RING_BLOCKS: usize = 4;
+
 /// A [`Block`] from a kernel's bitmaps. `carry` is the last byte of the block before in an
 /// identifier run and in a whitespace run, and becomes this block's.
 #[inline(always)]
@@ -187,6 +192,60 @@ fn finish(raw: Raw, carry: &mut (u64, u64)) -> Block {
     let start = runs | !(ident | space);
     *carry = (ident >> 63, space >> 63);
     [start, start & raw[R_SPECIAL], raw[R_NEWLINE], raw[R_QUOTE], raw[R_SLASH_STAR]]
+}
+
+/// The tail block for the remaining `rest.len() < 64` bytes at the end of the text: bits past
+/// the text's end are set in every search word so every scan stops at the end.
+#[inline]
+fn finish_tail(rest: &[u8], carry: &mut (u64, u64)) -> Block {
+    let mut tail = raw_scalar(rest);
+    // `rest` is shorter than 64 bytes, so the shift is in range.
+    let past = !0u64 << rest.len();
+    tail[R_IDENT] &= !past;
+    tail[R_SPACE] &= !past;
+    for class in [R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPECIAL] {
+        tail[class] |= past;
+    }
+    finish(tail, carry)
+}
+
+/// Classifies 4 consecutive full 64-byte blocks (256 B) into `out`, hoisting SIMD table loads
+/// across the whole batch.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING_BLOCKS]) {
+    // SAFETY: the crate is built for NEON, the `cfg` above.
+    unsafe { arm::fill_batch4_neon(batch, carry, out) }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vbmi"))]
+#[inline(always)]
+fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING_BLOCKS]) {
+    // SAFETY: the crate is built for AVX-512BW and VBMI, the `cfg` above.
+    unsafe { x86::fill_batch4_avx512(batch, carry, out) }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))
+))]
+#[inline(always)]
+fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING_BLOCKS]) {
+    // SAFETY: the crate is built for AVX2, the `cfg` above.
+    unsafe { x86::fill_batch4_avx2(batch, carry, out) }
+}
+
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "x86_64", target_feature = "avx512bw", target_feature = "avx512vbmi"),
+)))]
+#[inline(always)]
+fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING_BLOCKS]) {
+    for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+        *slot = finish(raw_block(chunk), carry);
+    }
 }
 
 /// The kernel this build has, by name, for the benchmark's bound.
@@ -265,48 +324,109 @@ pub(super) fn kernels() -> Vec<(&'static str, fn(&[u8; 64]) -> Raw)> {
     out
 }
 
-/// The byte classes of a text, a [`Block`] per 64 bytes and one for the rest (empty when the
-/// length is a multiple of 64). Bits past the text's end are set in every word, so every search
-/// stops at the end and a token never runs past it. 40 bytes per 64 of text, in a buffer the
-/// caller lends (the worker's scratch, so the warm loop allocates nothing for them).
-#[derive(Clone, Copy)]
-pub(super) struct Classes<'b> {
-    pub(super) blocks: &'b [Block],
-    /// Whether the text may hold a CR, asked once per text by the lexer, which sets it
-    /// ([`Classes::bare_cr`]): nearly no file does, and then no string or comment token asks.
+/// Streaming stage-1 byte classifier backed by an L1-resident 4-block ring (4 × 64 B = 256 B of
+/// input text per batch).
+///
+/// Instead of writing a whole-file `Block` array (`40 B / 64 B`) to heap before stage-2 scanning
+/// begins, blocks are classified on demand into a stack-resident `[Block; 4]` ring. Bits past the
+/// text's end are set in every search word of the tail block, so every search stops at the end.
+/// Backward seeks (such as a refused outline body) refill in O(1) from the single carry byte
+/// `bytes[block * 64 - 1]`.
+#[repr(C, align(64))]
+pub(super) struct Classes<'a> {
+    ring: [Block; RING_BLOCKS],
+    bytes: &'a [u8],
+    /// Block index currently stored in `ring[0]`.
+    base: usize,
+    /// Number of valid consecutive blocks in `ring[0..len]` (`0..=RING_BLOCKS`).
+    len: usize,
+    /// Custom kernel override used only by differential tests.
+    #[cfg(test)]
+    kernel: Option<fn(&[u8; 64]) -> Raw>,
+    /// Whether the text may hold a CR, asked once per text by the lexer ([`Classes::bare_cr`]):
+    /// nearly no file does, and then no string or comment token asks.
     pub(super) cr: bool,
 }
 
-impl<'b> Classes<'b> {
-    /// The classes of `bytes`, written over `words` (emptied first).
-    pub(super) fn new(bytes: &[u8], words: &'b mut Vec<u64>) -> Classes<'b> {
-        Classes::with(bytes, raw_block, words)
+impl<'a> Classes<'a> {
+    /// A streaming classifier over `bytes` with zero heap allocation.
+    #[inline]
+    pub(super) fn new(bytes: &'a [u8], cr: bool) -> Classes<'a> {
+        Classes {
+            ring: [[0; 5]; RING_BLOCKS],
+            bytes,
+            base: 0,
+            len: 0,
+            #[cfg(test)]
+            kernel: None,
+            cr,
+        }
     }
 
-    pub(super) fn with(
-        bytes: &[u8],
-        kernel: impl Fn(&[u8; 64]) -> Raw,
-        words: &'b mut Vec<u64>,
-    ) -> Classes<'b> {
-        let (chunks, rest) = bytes.as_chunks::<64>();
-        words.clear();
-        words.reserve(5 * (chunks.len() + 1));
-        let mut carry = (0, 0);
-        for chunk in chunks {
-            words.extend_from_slice(&finish(kernel(chunk), &mut carry));
+    #[cfg(test)]
+    pub(super) fn with(bytes: &'a [u8], kernel: fn(&[u8; 64]) -> Raw, cr: bool) -> Classes<'a> {
+        Classes { ring: [[0; 5]; RING_BLOCKS], bytes, base: 0, len: 0, kernel: Some(kernel), cr }
+    }
+
+    /// Returns the classified [`Block`] for `block`, serving hits directly out of the L1 ring and
+    /// refilling up to 4 consecutive blocks (256 B) on a miss.
+    #[inline(always)]
+    pub(super) fn block(&mut self, block: usize) -> &Block {
+        let idx = block.wrapping_sub(self.base);
+        if idx < self.len {
+            return &self.ring[idx];
         }
-        let mut tail = raw_scalar(rest);
-        // `rest` is shorter than 64 bytes, so the shift is in range.
-        let past = !0u64 << rest.len();
-        tail[R_IDENT] &= !past;
-        tail[R_SPACE] &= !past;
-        for class in [R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPECIAL] {
-            tail[class] |= past;
+        self.refill(block);
+        &self.ring[0]
+    }
+
+    /// Refills the ring starting at `block` with up to [`RING_BLOCKS`] consecutive blocks.
+    #[inline(never)]
+    fn refill(&mut self, block: usize) {
+        let mut carry = if block == 0 {
+            (0u64, 0u64)
+        } else {
+            let prev = CLASS[self.bytes[block * 64 - 1] as usize];
+            ((prev & IDENT_BIT) as u64, ((prev & SPACE_BIT) >> 1) as u64)
+        };
+        let full_chunks = self.bytes.len() / 64;
+        let total_blocks = full_chunks + 1;
+        let count = (total_blocks - block).min(RING_BLOCKS);
+        self.base = block;
+        self.len = count;
+
+        #[cfg(test)]
+        if let Some(kernel) = self.kernel {
+            for i in 0..count {
+                let b = block + i;
+                self.ring[i] = if b < full_chunks {
+                    let chunk: &[u8; 64] =
+                        self.bytes[b * 64..b * 64 + 64].try_into().expect("64-byte chunk");
+                    finish(kernel(chunk), &mut carry)
+                } else {
+                    finish_tail(&self.bytes[full_chunks * 64..], &mut carry)
+                };
+            }
+            return;
         }
-        words.extend_from_slice(&finish(tail, &mut carry));
-        // Every range asked until the lexer, which scanned the text for a CR once, says none is
-        // there (`Converter::cr`): the answer is right either way, only the cost differs.
-        Classes { blocks: words.as_chunks::<5>().0, cr: true }
+
+        if block + RING_BLOCKS <= full_chunks {
+            let batch: &[u8; 256] =
+                self.bytes[block * 64..block * 64 + 256].try_into().expect("256-byte batch");
+            fill_batch4(batch, &mut carry, &mut self.ring);
+            return;
+        }
+
+        for i in 0..count {
+            let b = block + i;
+            self.ring[i] = if b < full_chunks {
+                let chunk: &[u8; 64] =
+                    self.bytes[b * 64..b * 64 + 64].try_into().expect("64-byte chunk");
+                finish(raw_block(chunk), &mut carry)
+            } else {
+                finish_tail(&self.bytes[full_chunks * 64..], &mut carry)
+            };
+        }
     }
 
     /// Whether `bytes[range]` holds a bare CR ([`crate::line_break::has_bare_cr`]): `false` at
@@ -319,15 +439,15 @@ impl<'b> Classes<'b> {
     /// The first offset at or after `at` (at most the text's length) with a bit in `class`;
     /// the text's length at the latest.
     #[inline]
-    pub(super) fn next_bit(&self, class: usize, at: usize) -> usize {
+    pub(super) fn next_bit(&mut self, class: usize, at: usize) -> usize {
         let mut block = at / 64;
-        let found = self.blocks[block][class] >> (at % 64);
+        let found = self.block(block)[class] >> (at % 64);
         if found != 0 {
             return at + found.trailing_zeros() as usize;
         }
         loop {
             block += 1;
-            let found = self.blocks[block][class];
+            let found = self.block(block)[class];
             if found != 0 {
                 return block * 64 + found.trailing_zeros() as usize;
             }
@@ -337,7 +457,7 @@ impl<'b> Classes<'b> {
     /// The first offset after `at` (below the text's length) where a token may start: the end
     /// of the identifier or whitespace run `at` is in, or `at + 1` after any other byte.
     #[inline]
-    pub(super) fn next_start(&self, at: usize) -> usize {
+    pub(super) fn next_start(&mut self, at: usize) -> usize {
         self.next_bit(START, at + 1)
     }
 }
@@ -350,8 +470,8 @@ mod x86 {
     use core::arch::x86_64::*;
 
     use super::{
-        CLASS, NIBBLE_CLASSES, NIBBLES, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE,
-        R_SPECIAL, Raw, SPECIAL_BIT,
+        Block, CLASS, NIBBLE_CLASSES, NIBBLES, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE,
+        R_SPECIAL, RING_BLOCKS, Raw, SPECIAL_BIT, finish,
     };
 
     /// `x <= k` per unsigned byte, as 0xFF or 0.
@@ -486,6 +606,39 @@ mod x86 {
         core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32)
     }
 
+    /// [`raw_avx2`] over 4 consecutive 64-byte blocks (256 B), loading the nibble tables once.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX2 (the crate is built for it).
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn fill_batch4_avx2(
+        batch: &[u8; 256],
+        carry: &mut (u64, u64),
+        out: &mut [Block; RING_BLOCKS],
+    ) {
+        let tables = [
+            table_avx2(&NIBBLES[0]),
+            table_avx2(&NIBBLES[1]),
+            table_avx2(&NIBBLES[2]),
+            table_avx2(&NIBBLES[3]),
+        ];
+        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+            let (halves, _) = chunk.as_chunks::<32>();
+            // SAFETY: `halves[0]` and `halves[1]` are 32 readable bytes each, the load's width,
+            // and `loadu` has no alignment requirement.
+            let (low, high) = unsafe {
+                (
+                    _mm256_loadu_si256(halves[0].as_ptr().cast()),
+                    _mm256_loadu_si256(halves[1].as_ptr().cast()),
+                )
+            };
+            let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
+            let raw = core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32);
+            *slot = finish(raw, carry);
+        }
+    }
+
     /// [`super::raw_scalar`] on AVX-512 VBMI: [`CLASS`]'s first 128 entries are two registers,
     /// and one two-table permute looks up all 64 bytes; a byte of 0x80 or more is
     /// [`SPECIAL_BIT`] alone, as in the table. Each class is then one `vptestmb`.
@@ -523,6 +676,44 @@ mod x86 {
         ]
     }
 
+    /// [`raw_avx512`] over 4 consecutive 64-byte blocks (256 B), loading the class tables once.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has AVX-512BW and VBMI (the crate is built for them).
+    #[target_feature(enable = "avx512bw,avx512vbmi")]
+    pub(super) unsafe fn fill_batch4_avx512(
+        batch: &[u8; 256],
+        carry: &mut (u64, u64),
+        out: &mut [Block; RING_BLOCKS],
+    ) {
+        let (table, _) = CLASS.as_chunks::<64>();
+        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each, the load's width, and
+        // `loadu` has no alignment requirement.
+        let (low, high) = unsafe {
+            (
+                _mm512_loadu_si512(table[0].as_ptr().cast()),
+                _mm512_loadu_si512(table[1].as_ptr().cast()),
+            )
+        };
+        let special = _mm512_set1_epi8(SPECIAL_BIT as i8);
+        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+            // SAFETY: `chunk` is 64 readable bytes, as above.
+            let v = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
+            let class = _mm512_permutex2var_epi8(low, v, high);
+            let class = _mm512_mask_mov_epi8(class, _mm512_movepi8_mask(v), special);
+            let raw = [
+                test_avx512(class, R_IDENT),
+                test_avx512(class, R_SPACE),
+                test_avx512(class, R_NEWLINE),
+                test_avx512(class, R_QUOTE),
+                test_avx512(class, R_SLASH_STAR),
+                test_avx512(class, R_SPECIAL),
+            ];
+            *slot = finish(raw, carry);
+        }
+    }
+
     /// The bytes of `class` with bit `1 << k`.
     #[target_feature(enable = "avx512bw")]
     #[inline]
@@ -536,7 +727,7 @@ mod x86 {
 mod arm {
     use core::arch::aarch64::*;
 
-    use super::{CLASS, Raw, SPECIAL_BIT};
+    use super::{Block, CLASS, RING_BLOCKS, Raw, SPECIAL_BIT, finish};
 
     /// Two classes of 64 bytes, as four 16-byte class vectors: the bytes with `bit_a` and the
     /// bytes with `bit_b`, byte `i` as bit `i`. Each byte keeps its weight `1 << (i % 8)` where
@@ -546,8 +737,8 @@ mod arm {
     #[inline]
     fn movemask_pair(
         class: &[uint8x16_t; 4],
-        bit_a: u8,
-        bit_b: u8,
+        bit_a: uint8x16_t,
+        bit_b: uint8x16_t,
         weights: uint8x16_t,
     ) -> (u64, u64) {
         let a = vpaddq_u8(
@@ -565,16 +756,24 @@ mod arm {
     /// Each byte's weight where it has `bit`, else 0.
     #[target_feature(enable = "neon")]
     #[inline]
-    fn weigh(class: uint8x16_t, bit: u8, weights: uint8x16_t) -> uint8x16_t {
-        vandq_u8(vtstq_u8(class, vdupq_n_u8(bit)), weights)
+    fn weigh(class: uint8x16_t, bit: uint8x16_t, weights: uint8x16_t) -> uint8x16_t {
+        vandq_u8(vtstq_u8(class, bit), weights)
     }
 
     /// The [`CLASS`] bits of 16 bytes, by `tbl` below 64 and `tbx` from 64 to 127.
     #[target_feature(enable = "neon")]
     #[inline]
-    fn quarter_neon(v: uint8x16_t, low: uint8x16x4_t, high: uint8x16x4_t) -> uint8x16_t {
-        let ascii = vqtbx4q_u8(vqtbl4q_u8(low, v), high, vsubq_u8(v, vdupq_n_u8(64)));
-        vorrq_u8(ascii, vandq_u8(vcgeq_u8(v, vdupq_n_u8(0x80)), vdupq_n_u8(SPECIAL_BIT)))
+    fn quarter_neon(
+        v: uint8x16_t,
+        low: uint8x16x4_t,
+        high: uint8x16x4_t,
+        v64: uint8x16_t,
+        v_special: uint8x16_t,
+    ) -> uint8x16_t {
+        let ascii = vqtbx4q_u8(vqtbl4q_u8(low, v), high, vsubq_u8(v, v64));
+        // Signed `< 0` is bit 7 set (`>= 0x80`), avoiding an extra 0x80 vector constant.
+        let non_ascii = vcltzq_s8(vreinterpretq_s8_u8(v));
+        vorrq_u8(ascii, vandq_u8(non_ascii, v_special))
     }
 
     /// [`super::raw_scalar`] on NEON: [`CLASS`]'s first 128 entries are eight registers, `tbl`
@@ -597,16 +796,70 @@ mod arm {
                 vld1q_u8(WEIGHTS.as_ptr()),
             )
         };
+        let v64 = vdupq_n_u8(64);
+        let v_special = vdupq_n_u8(SPECIAL_BIT);
         let mut class = [vdupq_n_u8(0); 4];
         for (c, quarter) in class.iter_mut().zip(chunk.as_chunks::<16>().0) {
             // SAFETY: `quarter` is 16 readable bytes, the load's width, and `vld1q_u8` has no
             // alignment requirement.
-            *c = quarter_neon(unsafe { vld1q_u8(quarter.as_ptr()) }, low, high);
+            *c = quarter_neon(unsafe { vld1q_u8(quarter.as_ptr()) }, low, high, v64, v_special);
         }
-        let (ident, space) = movemask_pair(&class, 1 << 0, 1 << 1, weights);
-        let (newline, quote) = movemask_pair(&class, 1 << 2, 1 << 3, weights);
-        let (slash_star, special) = movemask_pair(&class, 1 << 4, 1 << 5, weights);
+        let (ident, space) = movemask_pair(&class, vdupq_n_u8(1 << 0), vdupq_n_u8(1 << 1), weights);
+        let (newline, quote) =
+            movemask_pair(&class, vdupq_n_u8(1 << 2), vdupq_n_u8(1 << 3), weights);
+        let (slash_star, special) =
+            movemask_pair(&class, vdupq_n_u8(1 << 4), vdupq_n_u8(1 << 5), weights);
         [ident, space, newline, quote, slash_star, special]
+    }
+
+    /// Classifies 4 consecutive 64-byte blocks (256 B) directly into the L1 ring, hoisting all
+    /// 128-entry `tbl`/`tbx` tables and mask constants across the entire 256-byte batch.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has NEON (the crate is built for it).
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn fill_batch4_neon(
+        batch: &[u8; 256],
+        carry: &mut (u64, u64),
+        out: &mut [Block; RING_BLOCKS],
+    ) {
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let (table, _) = CLASS.as_chunks::<64>();
+        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each and `WEIGHTS` 16, the
+        // loads' widths, and the loads have no alignment requirement.
+        let (low, high, weights) = unsafe {
+            (
+                vld1q_u8_x4(table[0].as_ptr()),
+                vld1q_u8_x4(table[1].as_ptr()),
+                vld1q_u8(WEIGHTS.as_ptr()),
+            )
+        };
+        let v64 = vdupq_n_u8(64);
+        let v_special = vdupq_n_u8(SPECIAL_BIT);
+        let b0 = vdupq_n_u8(1 << 0);
+        let b1 = vdupq_n_u8(1 << 1);
+        let b2 = vdupq_n_u8(1 << 2);
+        let b3 = vdupq_n_u8(1 << 3);
+        let b4 = vdupq_n_u8(1 << 4);
+        let b5 = vdupq_n_u8(1 << 5);
+        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+            let (quarters, _) = chunk.as_chunks::<16>();
+            // SAFETY: each quarter is 16 readable bytes, the load's width, and `vld1q_u8` has no
+            // alignment requirement.
+            let class = unsafe {
+                [
+                    quarter_neon(vld1q_u8(quarters[0].as_ptr()), low, high, v64, v_special),
+                    quarter_neon(vld1q_u8(quarters[1].as_ptr()), low, high, v64, v_special),
+                    quarter_neon(vld1q_u8(quarters[2].as_ptr()), low, high, v64, v_special),
+                    quarter_neon(vld1q_u8(quarters[3].as_ptr()), low, high, v64, v_special),
+                ]
+            };
+            let (ident, space) = movemask_pair(&class, b0, b1, weights);
+            let (newline, quote) = movemask_pair(&class, b2, b3, weights);
+            let (slash_star, special) = movemask_pair(&class, b4, b5, weights);
+            *slot = finish([ident, space, newline, quote, slash_star, special], carry);
+        }
     }
 }
 
@@ -673,14 +926,25 @@ mod tests {
         for text in &texts() {
             for skip in [0, 1, 31, 63] {
                 let text = &text[skip.min(text.len())..];
-                let mut words = Vec::new();
-                let scalar = Classes::with(text, |c| raw_scalar(c), &mut words).blocks.to_vec();
+                let total_blocks = text.len() / 64 + 1;
+                let mut scalar_classes = Classes::with(text, |c| raw_scalar(c), true);
+                let scalar: Vec<super::Block> =
+                    (0..total_blocks).map(|b| *scalar_classes.block(b)).collect();
                 for (name, kernel) in kernels() {
-                    let mut words = vec![!0; 9];
-                    let classes = Classes::with(text, kernel, &mut words);
-                    assert_eq!(classes.blocks, scalar, "{name} on {} bytes", text.len());
+                    let mut classes = Classes::with(text, kernel, true);
+                    let got: Vec<super::Block> =
+                        (0..total_blocks).map(|b| *classes.block(b)).collect();
+                    assert_eq!(got, scalar, "{name} on {} bytes", text.len());
                 }
-                let classes = Classes { blocks: &scalar, cr: crate::line_break::has_cr(text) };
+                // Also verify default batch-4 target kernel (forward AND backward random seeks).
+                let mut classes = Classes::new(text, crate::line_break::has_cr(text));
+                let got_default: Vec<super::Block> =
+                    (0..total_blocks).map(|b| *classes.block(b)).collect();
+                assert_eq!(got_default, scalar, "default batch4 on {} bytes", text.len());
+                // Backward walk through ring to exercise O(1) carry-byte refills.
+                for b in (0..total_blocks).rev() {
+                    assert_eq!(*classes.block(b), scalar[b], "backward seek block {b}");
+                }
                 for at in 0..text.len() {
                     let b = text[at];
                     let end = if ident(b) {
@@ -693,7 +957,7 @@ mod tests {
                     assert_eq!(classes.next_start(at), end, "start after {at} of {}", text.len());
                     let first_of_run = at == 0
                         || !(ident(b) && ident(text[at - 1]) || space(b) && space(text[at - 1]));
-                    let bit = |class: usize| classes.blocks[at / 64][class] >> (at % 64) & 1 != 0;
+                    let bit = |class: usize| scalar[at / 64][class] >> (at % 64) & 1 != 0;
                     assert_eq!(bit(START), first_of_run, "a start at {at}");
                     assert_eq!(
                         bit(SPECIAL),

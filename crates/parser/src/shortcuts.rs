@@ -12,9 +12,24 @@
 use core::mem;
 
 use crate::{
-    Edition, LexedStr, OutlineStep, Step,
+    Edition, LexedStr, Message, OutlineStep, Step,
     SyntaxKind::{self, *},
+    event::EventDrive,
 };
+
+/// Direct consumer of resolved CST steps with trivia interspersed, avoiding both an intermediate
+/// [`crate::Output`] `u32` buffer and per-token `&str` slicing/verification when writing a sourced
+/// flat syntax tree (`FlatTreeSink`).
+pub trait TreeSink {
+    fn start_node(&mut self, kind: SyntaxKind);
+    fn finish_node(&mut self);
+    /// A token of `kind` spanning `len` bytes starting at byte `offset` in the lexed text.
+    fn token(&mut self, kind: SyntaxKind, offset: usize, len: usize);
+    /// A lazy unparsed node of `kind` spanning `len` bytes starting at byte `offset`.
+    fn lazy(&mut self, kind: SyntaxKind, offset: usize, len: usize);
+    /// A syntax error at byte `pos` in the lexed text.
+    fn error(&mut self, msg: Message, pos: usize);
+}
 
 #[derive(Debug)]
 pub enum StrStep<'a> {
@@ -173,8 +188,12 @@ impl LexedStr<'_> {
                 // question the grammar asks of the token there is answered as of the `{`.
                 let (kind, contextual) = match kind {
                     SyntaxKind::IDENT => {
-                        let word = &text[start..end];
-                        let contextual = SyntaxKind::from_contextual_keyword(word, edition);
+                        let contextual = SyntaxKind::from_contextual_keyword_in(
+                            text.as_bytes(),
+                            start,
+                            end - start,
+                            edition,
+                        );
                         (kind, contextual.unwrap_or(SyntaxKind::IDENT))
                     }
                     SyntaxKind::LAZY_BODY => (SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY),
@@ -212,47 +231,78 @@ impl LexedStr<'_> {
         output: &crate::Output,
         sink: &mut F,
     ) -> bool {
-        let mut builder =
-            Builder { lexed: self, pos: 0, offset: 0, state: State::PendingEnter, sink };
+        let mut adapter = StrStepAdapter { text: self.as_str(), sink };
+        self.intersperse_output_into(output, &mut adapter)
+    }
 
+    /// Streams `output` with trivia interspersed directly into a [`TreeSink`] without slicing
+    /// `&str` per token.
+    pub fn intersperse_output_into<S: TreeSink>(&self, output: &crate::Output, sink: &mut S) -> bool {
+        let mut drive = TriviaDrive::new(self, sink);
         for event in output.steps() {
             match event {
                 OutlineStep::Step(Step::Token { kind, n_input_tokens: n_raw_tokens }) => {
-                    builder.token(kind, n_raw_tokens)
+                    drive.token(kind, n_raw_tokens)
                 }
                 OutlineStep::Step(Step::FloatSplit { ends_in_dot: has_pseudo_dot }) => {
-                    builder.float_split(has_pseudo_dot)
+                    drive.float_split_hack(has_pseudo_dot)
                 }
-                OutlineStep::Step(Step::Enter { kind }) => builder.enter(kind),
-                OutlineStep::Step(Step::Exit) => builder.exit(),
+                OutlineStep::Step(Step::Enter { kind }) => drive.enter_node(kind),
+                OutlineStep::Step(Step::Exit) => drive.leave_node(),
                 OutlineStep::Step(Step::Error { msg }) => {
-                    let text_pos = builder.offset;
-                    builder.step(StrStep::Error { msg, pos: text_pos });
+                    drive.error_str(msg);
                 }
-                OutlineStep::Lazy { kind, n_input_tokens } => builder.lazy(kind, n_input_tokens),
+                OutlineStep::Lazy { kind, n_input_tokens } => drive.lazy(kind, n_input_tokens),
             }
         }
-
-        match mem::replace(&mut builder.state, State::Normal) {
-            State::PendingExit => {
-                builder.eat_trivias();
-                builder.step(StrStep::Exit);
-            }
-            State::PendingEnter | State::Normal => unreachable!(),
-        }
-
-        // is_eof?
-        builder.pos == builder.lexed.len()
+        drive.finish()
     }
 }
 
-struct Builder<'a, 'b, F: FnMut(OutlineStrStep<'_>) + ?Sized> {
+struct StrStepAdapter<'a, 'b, F: FnMut(OutlineStrStep<'_>) + ?Sized> {
+    text: &'a str,
+    sink: &'b mut F,
+}
+
+impl<F: FnMut(OutlineStrStep<'_>) + ?Sized> TreeSink for StrStepAdapter<'_, '_, F> {
+    #[inline(always)]
+    fn start_node(&mut self, kind: SyntaxKind) {
+        (self.sink)(OutlineStrStep::Step(StrStep::Enter { kind }));
+    }
+
+    #[inline(always)]
+    fn finish_node(&mut self) {
+        (self.sink)(OutlineStrStep::Step(StrStep::Exit));
+    }
+
+    #[inline(always)]
+    fn token(&mut self, kind: SyntaxKind, offset: usize, len: usize) {
+        (self.sink)(OutlineStrStep::Step(StrStep::Token {
+            kind,
+            text: &self.text[offset..offset + len],
+        }));
+    }
+
+    #[inline(always)]
+    fn lazy(&mut self, kind: SyntaxKind, offset: usize, len: usize) {
+        (self.sink)(OutlineStrStep::Lazy { kind, text: &self.text[offset..offset + len] });
+    }
+
+    #[inline(always)]
+    fn error(&mut self, msg: Message, pos: usize) {
+        (self.sink)(OutlineStrStep::Step(StrStep::Error { msg: &msg, pos }));
+    }
+}
+
+/// Fused trivia-interspersing [`EventDrive`]: receives resolved parser events directly from
+/// [`crate::event::process_into`] and drives a [`TreeSink`] with zero intermediate `Output` copy.
+pub(crate) struct TriviaDrive<'a, 'b, S: TreeSink> {
     lexed: &'a LexedStr<'a>,
     pos: usize,
     /// Where token `pos` starts.
     offset: usize,
     state: State,
-    sink: &'b mut F,
+    sink: &'b mut S,
 }
 
 enum State {
@@ -261,46 +311,164 @@ enum State {
     PendingExit,
 }
 
-impl<'a, F: FnMut(OutlineStrStep<'_>) + ?Sized> Builder<'a, '_, F> {
+impl<'a, 'b, S: TreeSink> TriviaDrive<'a, 'b, S> {
     #[inline]
-    fn step(&mut self, step: StrStep<'_>) {
-        (self.sink)(OutlineStrStep::Step(step))
+    pub(crate) fn new(lexed: &'a LexedStr<'a>, sink: &'b mut S) -> Self {
+        Self { lexed, pos: 0, offset: 0, state: State::PendingEnter, sink }
     }
 
+    #[inline]
+    pub(crate) fn finish(mut self) -> bool {
+        match mem::replace(&mut self.state, State::Normal) {
+            State::PendingExit => {
+                self.eat_trivias();
+                self.sink.finish_node();
+            }
+            State::PendingEnter | State::Normal => unreachable!(),
+        }
+        // is_eof?
+        self.pos == self.lexed.len()
+    }
+
+    #[inline]
+    fn error_str(&mut self, msg: &str) {
+        // Only used when reading borrowed `&str` errors out of an existing `Output`.
+        self.sink.error(Message::Owned(msg.to_owned()), self.offset);
+    }
+
+    #[inline]
+    fn eat_trivias(&mut self) {
+        while self.pos < self.lexed.len() {
+            let kind = self.lexed.kind(self.pos);
+            if !kind.is_trivia() {
+                break;
+            }
+            self.do_token(kind, 1);
+        }
+    }
+
+    #[inline]
+    fn eat_n_trivias(&mut self, n: usize) {
+        for _ in 0..n {
+            let kind = self.lexed.kind(self.pos);
+            assert!(kind.is_trivia());
+            self.do_token(kind, 1);
+        }
+    }
+
+    #[inline(always)]
+    fn do_token(&mut self, kind: SyntaxKind, n_tokens: usize) {
+        let lexed = self.lexed;
+        let len = if n_tokens == 1 {
+            lexed.token_len(self.pos)
+        } else {
+            (self.pos..self.pos + n_tokens).map(|it| lexed.token_len(it)).sum::<usize>()
+        };
+        let start = self.offset;
+        self.pos += n_tokens;
+        self.offset += len;
+        self.sink.token(kind, start, len);
+    }
+
+    fn do_float_split(&mut self, has_pseudo_dot: bool) {
+        let lexed = self.lexed;
+        let len = lexed.token_len(self.pos);
+        let start = self.offset;
+        let text = &lexed.as_str()[start..start + len];
+
+        match text.split_once('.') {
+            Some((left, right)) => {
+                assert!(!left.is_empty());
+                self.sink.start_node(SyntaxKind::NAME_REF);
+                self.sink.token(SyntaxKind::INT_NUMBER, start, left.len());
+                self.sink.finish_node();
+
+                // here we move the exit up, the original exit has been deleted in process
+                self.sink.finish_node();
+
+                self.sink.token(SyntaxKind::DOT, start + left.len(), 1);
+
+                if has_pseudo_dot {
+                    assert!(right.is_empty(), "{left}.{right}");
+                    self.state = State::Normal;
+                } else {
+                    assert!(!right.is_empty(), "{left}.{right}");
+                    self.sink.start_node(SyntaxKind::NAME_REF);
+                    self.sink.token(SyntaxKind::INT_NUMBER, start + left.len() + 1, right.len());
+                    self.sink.finish_node();
+
+                    // the parser creates an unbalanced start node, we are required to close it here
+                    self.state = State::PendingExit;
+                }
+            }
+            None => {
+                // illegal float literal which doesn't have dot in form (like 1e0)
+                // we should emit an error node here
+                self.sink.error(Message::Borrowed("illegal float literal"), start);
+                self.sink.start_node(SyntaxKind::ERROR);
+                self.sink.token(SyntaxKind::FLOAT_NUMBER, start, len);
+                self.sink.finish_node();
+
+                // move up
+                self.sink.finish_node();
+
+                self.state = if has_pseudo_dot { State::Normal } else { State::PendingExit };
+            }
+        }
+
+        self.pos += 1;
+        self.offset += len;
+    }
+}
+
+impl<S: TreeSink> EventDrive for TriviaDrive<'_, '_, S> {
+    #[inline]
     fn token(&mut self, kind: SyntaxKind, n_tokens: u8) {
         match mem::replace(&mut self.state, State::Normal) {
             State::PendingEnter => unreachable!(),
-            State::PendingExit => self.step(StrStep::Exit),
+            State::PendingExit => self.sink.finish_node(),
             State::Normal => (),
         }
         self.eat_trivias();
         self.do_token(kind, n_tokens as usize);
     }
 
-    fn float_split(&mut self, has_pseudo_dot: bool) {
+    #[inline]
+    fn float_split_hack(&mut self, has_pseudo_dot: bool) {
         match mem::replace(&mut self.state, State::Normal) {
             State::PendingEnter => unreachable!(),
-            State::PendingExit => self.step(StrStep::Exit),
+            State::PendingExit => self.sink.finish_node(),
             State::Normal => (),
         }
         self.eat_trivias();
         self.do_float_split(has_pseudo_dot);
     }
 
-    fn enter(&mut self, kind: SyntaxKind) {
+    #[inline]
+    fn enter_node(&mut self, kind: SyntaxKind) {
         match mem::replace(&mut self.state, State::Normal) {
             State::PendingEnter => {
-                self.step(StrStep::Enter { kind });
+                self.sink.start_node(kind);
                 // No need to attach trivias to previous node: there is no
                 // previous node.
                 return;
             }
-            State::PendingExit => self.step(StrStep::Exit),
+            State::PendingExit => self.sink.finish_node(),
             State::Normal => (),
+        }
+
+        if !can_attach_trivias(kind) {
+            self.eat_trivias();
+            self.sink.start_node(kind);
+            return;
         }
 
         let n_trivias =
             (self.pos..self.lexed.len()).take_while(|&it| self.lexed.kind(it).is_trivia()).count();
+        if n_trivias == 0 {
+            self.sink.start_node(kind);
+            return;
+        }
         let leading_trivias = self.pos..self.pos + n_trivias;
         let lexed = self.lexed;
         // clone: a range of token indices, no heap.
@@ -315,26 +483,33 @@ impl<'a, F: FnMut(OutlineStrStep<'_>) + ?Sized> Builder<'a, '_, F> {
             }),
         );
         self.eat_n_trivias(n_trivias - n_attached_trivias);
-        self.step(StrStep::Enter { kind });
+        self.sink.start_node(kind);
         self.eat_n_trivias(n_attached_trivias);
     }
 
-    fn exit(&mut self) {
+    #[inline]
+    fn leave_node(&mut self) {
         match mem::replace(&mut self.state, State::PendingExit) {
             State::PendingEnter => unreachable!(),
-            State::PendingExit => self.step(StrStep::Exit),
+            State::PendingExit => self.sink.finish_node(),
             State::Normal => (),
         }
+    }
+
+    #[inline]
+    fn error(&mut self, msg: Message) {
+        self.sink.error(msg, self.offset);
     }
 
     /// A node the parser left unparsed: `n_tokens` tokens that are not trivia and the trivia
     /// between them. Its leading trivia go to the parent first, as an enter of a kind that
     /// attaches none does (a lazy node is a `fn` body, a `BLOCK_EXPR`); its trailing ones go
     /// where the next step puts them, as after any node.
+    #[inline]
     fn lazy(&mut self, kind: SyntaxKind, n_tokens: u32) {
         match mem::replace(&mut self.state, State::Normal) {
             State::PendingEnter => unreachable!("a lazy node is never the root"),
-            State::PendingExit => self.step(StrStep::Exit),
+            State::PendingExit => self.sink.finish_node(),
             State::Normal => (),
         }
         self.eat_trivias();
@@ -347,123 +522,67 @@ impl<'a, F: FnMut(OutlineStrStep<'_>) + ?Sized> Builder<'a, '_, F> {
             self.offset += self.lexed.token_len(self.pos);
             self.pos += 1;
         }
-        let lexed = self.lexed;
-        (self.sink)(OutlineStrStep::Lazy { kind, text: &lexed.as_str()[start..self.offset] });
+        self.sink.lazy(kind, start, self.offset - start);
     }
+}
 
-    fn eat_trivias(&mut self) {
-        while self.pos < self.lexed.len() {
-            let kind = self.lexed.kind(self.pos);
-            if !kind.is_trivia() {
-                break;
-            }
-            self.do_token(kind, 1);
-        }
-    }
-
-    fn eat_n_trivias(&mut self, n: usize) {
-        for _ in 0..n {
-            let kind = self.lexed.kind(self.pos);
-            assert!(kind.is_trivia());
-            self.do_token(kind, 1);
-        }
-    }
-
-    fn do_token(&mut self, kind: SyntaxKind, n_tokens: usize) {
-        let lexed = self.lexed;
-        let len = (self.pos..self.pos + n_tokens).map(|it| lexed.token_len(it)).sum::<usize>();
-        let text = &lexed.as_str()[self.offset..self.offset + len];
-        self.pos += n_tokens;
-        self.offset += len;
-        self.step(StrStep::Token { kind, text });
-    }
-
-    fn do_float_split(&mut self, has_pseudo_dot: bool) {
-        let lexed = self.lexed;
-        let len = lexed.token_len(self.pos);
-        let text = &lexed.as_str()[self.offset..self.offset + len];
-
-        match text.split_once('.') {
-            Some((left, right)) => {
-                assert!(!left.is_empty());
-                self.step(StrStep::Enter { kind: SyntaxKind::NAME_REF });
-                self.step(StrStep::Token { kind: SyntaxKind::INT_NUMBER, text: left });
-                self.step(StrStep::Exit);
-
-                // here we move the exit up, the original exit has been deleted in process
-                self.step(StrStep::Exit);
-
-                self.step(StrStep::Token { kind: SyntaxKind::DOT, text: "." });
-
-                if has_pseudo_dot {
-                    assert!(right.is_empty(), "{left}.{right}");
-                    self.state = State::Normal;
-                } else {
-                    assert!(!right.is_empty(), "{left}.{right}");
-                    self.step(StrStep::Enter { kind: SyntaxKind::NAME_REF });
-                    self.step(StrStep::Token { kind: SyntaxKind::INT_NUMBER, text: right });
-                    self.step(StrStep::Exit);
-
-                    // the parser creates an unbalanced start node, we are required to close it here
-                    self.state = State::PendingExit;
-                }
-            }
-            None => {
-                // illegal float literal which doesn't have dot in form (like 1e0)
-                // we should emit an error node here
-                self.step(StrStep::Error { msg: "illegal float literal", pos: self.offset });
-                self.step(StrStep::Enter { kind: SyntaxKind::ERROR });
-                self.step(StrStep::Token { kind: SyntaxKind::FLOAT_NUMBER, text });
-                self.step(StrStep::Exit);
-
-                // move up
-                self.step(StrStep::Exit);
-
-                self.state = if has_pseudo_dot { State::Normal } else { State::PendingExit };
-            }
-        }
-
-        self.pos += 1;
-        self.offset += len;
-    }
+#[inline(always)]
+fn can_attach_trivias(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        CONST
+            | ENUM
+            | FN
+            | IMPL
+            | MACRO_CALL
+            | MACRO_DEF
+            | MACRO_RULES
+            | MODULE
+            | RECORD_FIELD
+            | STATIC
+            | STRUCT
+            | TRAIT
+            | TUPLE_FIELD
+            | TYPE_ALIAS
+            | UNION
+            | USE
+            | VARIANT
+            | EXTERN_CRATE
+    )
 }
 
 fn n_attached_trivias<'a>(
     kind: SyntaxKind,
     trivias: impl Iterator<Item = (SyntaxKind, &'a str)>,
 ) -> usize {
-    match kind {
-        CONST | ENUM | FN | IMPL | MACRO_CALL | MACRO_DEF | MACRO_RULES | MODULE | RECORD_FIELD
-        | STATIC | STRUCT | TRAIT | TUPLE_FIELD | TYPE_ALIAS | UNION | USE | VARIANT
-        | EXTERN_CRATE => {
-            let mut res = 0;
-            let mut trivias = trivias.enumerate().peekable();
-
-            while let Some((i, (kind, text))) = trivias.next() {
-                match kind {
-                    WHITESPACE if text.contains("\n\n") => {
-                        // we check whether the next token is a doc-comment
-                        // and skip the whitespace in this case
-                        if let Some((COMMENT, peek_text)) = trivias.peek().map(|(_, pair)| pair)
-                            && is_outer(peek_text)
-                        {
-                            continue;
-                        }
-                        break;
-                    }
-                    COMMENT => {
-                        if is_inner(text) {
-                            break;
-                        }
-                        res = i + 1;
-                    }
-                    _ => (),
-                }
-            }
-            res
-        }
-        _ => 0,
+    if !can_attach_trivias(kind) {
+        return 0;
     }
+    let mut res = 0;
+    let mut trivias = trivias.enumerate().peekable();
+
+    while let Some((i, (kind, text))) = trivias.next() {
+        match kind {
+            WHITESPACE if text.contains("\n\n") => {
+                // we check whether the next token is a doc-comment
+                // and skip the whitespace in this case
+                if let Some((COMMENT, peek_text)) = trivias.peek().map(|(_, pair)| pair)
+                    && is_outer(peek_text)
+                {
+                    continue;
+                }
+                break;
+            }
+            COMMENT => {
+                if is_inner(text) {
+                    break;
+                }
+                res = i + 1;
+            }
+            _ => (),
+        }
+    }
+    res
 }
 
 fn is_outer(text: &str) -> bool {

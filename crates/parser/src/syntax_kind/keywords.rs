@@ -1,12 +1,11 @@
 //! Keywords recognized from an identifier's bytes, with no string `match` (a compare chain per
 //! length) and no loop over the bytes.
 //!
-//! The strict keywords, which the lexer looks up for every identifier, are at most 8 bytes: the
-//! identifier is read as one 8-byte [`window`] of four 2-byte loads, and a multiplicative
-//! perfect hash found at compile time ([`STRICT_MULTIPLIER`]) gives the one entry it can be,
-//! which one 8-byte compare, the length and the edition decide. About 20 instructions and no
-//! data-dependent branch; 256 bytes of slots and 16 bytes an entry. The contextual keywords
-//! (up to 15 bytes, looked up only by the parser's callers) use `blaze_phf`.
+//! Both strict keywords (at most 8 bytes, looked up for every identifier by the lexer) and
+//! contextual keywords (at most 15 bytes, looked up when building parser input) use compile-time
+//! multiplicative perfect hashes over fixed little-endian word windows: 1 word (`u64`) for strict
+//! keywords and 2 words (`(u64, u64)`) for contextual keywords. A probe is one table lookup and a
+//! single branchless compare of the window, length, and edition.
 
 use crate::{
     Edition,
@@ -163,23 +162,150 @@ const CONTEXTUAL_NAMES: [&str; CONTEXTUAL.len()] = names(CONTEXTUAL);
 const STRICT_LENGTHS: (usize, usize) = lengths(&STRICT_NAMES);
 const CONTEXTUAL_LENGTHS: (usize, usize) = lengths(&CONTEXTUAL_NAMES);
 
-/// For each first byte, the lengths of the contextual keywords that start with it, bit `len`
-/// for a length: an identifier whose first byte and length are no contextual keyword's (most
-/// identifiers of a source file) is told apart by one load and one test, before any hash of
-/// its bytes. Made from [`CONTEXTUAL_NAMES`], so a keyword added there is here.
-const CONTEXTUAL_SHAPES: [u16; 256] = {
-    assert!(CONTEXTUAL_LENGTHS.1 < 16, "a contextual keyword's length is a bit of a u16");
-    let mut shapes = [0u16; 256];
-    let mut i = 0;
-    while i < CONTEXTUAL_NAMES.len() {
-        let name = CONTEXTUAL_NAMES[i].as_bytes();
-        shapes[name[0] as usize] |= 1 << name.len();
-        i += 1;
+/// Masks for a 2-word (16-byte) little-endian window of `len` bytes (`0..=16`).
+const WINDOW2_MASKS: [(u64, u64); 17] = {
+    let mut masks = [(0u64, 0u64); 17];
+    let mut len = 1usize;
+    while len <= 8 {
+        masks[len] = (u64::MAX >> (64 - 8 * len), 0);
+        len += 1;
     }
-    shapes
+    while len <= 16 {
+        masks[len] = (u64::MAX, u64::MAX >> (128 - 8 * len));
+        len += 1;
+    }
+    masks
 };
 
-blaze_phf::phf_table!(static CONTEXTUAL_TABLE = &CONTEXTUAL_NAMES;);
+/// An identifier of 1 to 8 bytes as one little-endian word, zero above `bytes.len()`.
+#[inline(always)]
+const fn window_1_to_8(bytes: &[u8]) -> u64 {
+    if bytes.len() == 1 { bytes[0] as u64 } else { window(bytes) }
+}
+
+/// An identifier of 2 to 15 bytes as two little-endian words `(lo, hi)`, zero above its length.
+#[inline(always)]
+const fn window2(bytes: &[u8]) -> (u64, u64) {
+    if bytes.len() <= 8 {
+        (window(bytes), 0)
+    } else {
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = window_1_to_8(bytes.split_at(8).1);
+        (lo, hi)
+    }
+}
+
+/// [`window2`] of `text[start..start + len]` (`len` 2 to 15) with one 16-byte load when `text`
+/// has 16 bytes at `start`.
+#[inline(always)]
+fn window2_in(text: &[u8], start: usize, len: usize) -> (u64, u64) {
+    match text.get(start..).and_then(<[u8]>::first_chunk::<16>) {
+        Some(sixteen) => {
+            let raw = u128::from_le_bytes(*sixteen);
+            let (mask_lo, mask_hi) = WINDOW2_MASKS[len];
+            ((raw as u64) & mask_lo, ((raw >> 64) as u64) & mask_hi)
+        }
+        None => window2(&text[start..start + len]),
+    }
+}
+
+#[inline(always)]
+const fn contextual_slot(lo: u64, hi: u64, len: usize, multiplier: u64) -> usize {
+    ((lo ^ hi.rotate_left(17) ^ len as u64).wrapping_mul(multiplier) >> 56) as usize
+}
+
+#[derive(Clone, Copy)]
+struct ContextualEntry {
+    lo: u64,
+    hi: u64,
+    len: u8,
+    kind: SyntaxKind,
+    /// Last edition in which this keyword is contextual (`Edition::LATEST` when never removed).
+    last: Edition,
+}
+
+const fn contextual_last_edition(until: Option<Edition>) -> Edition {
+    match until {
+        None => Edition::LATEST,
+        Some(Edition::Edition2018) => Edition::Edition2015,
+        Some(Edition::Edition2021) => Edition::Edition2018,
+        Some(Edition::Edition2024) => Edition::Edition2021,
+        Some(Edition::Edition2015) => panic!("contextual keyword cannot end before Edition2015"),
+    }
+}
+
+/// The first odd multiplier, in the same fixed LCG sequence as [`STRICT_MULTIPLIER`], that sends
+/// every contextual keyword to a slot of its own among 256.
+#[expect(
+    blaze::retry,
+    reason = "not a retry: `tries` bounds a compile-time search over multipliers, and the bound's assert fails the build"
+)]
+const CONTEXTUAL_MULTIPLIER: u64 = {
+    assert!(
+        CONTEXTUAL_LENGTHS.0 >= 2 && CONTEXTUAL_LENGTHS.1 <= 16,
+        "a 2-word window holds 2 to 16 bytes"
+    );
+    assert!(CONTEXTUAL.len() < 256, "an entry's index, the empty slots' included, is a u8");
+    let mut multiplier: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut tries = 0;
+    loop {
+        assert!(tries < 100_000, "no perfect multiplier for the contextual keywords");
+        let mut taken = [false; 256];
+        let mut i = 0;
+        while i < CONTEXTUAL.len() {
+            let bytes = CONTEXTUAL[i].0.as_bytes();
+            let (lo, hi) = window2(bytes);
+            let slot = contextual_slot(lo, hi, bytes.len(), multiplier);
+            if taken[slot] {
+                break;
+            }
+            taken[slot] = true;
+            i += 1;
+        }
+        if i == CONTEXTUAL.len() {
+            break multiplier;
+        }
+        multiplier = multiplier
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407)
+            | 1;
+        tries += 1;
+    }
+};
+
+/// Each slot's entry in [`CONTEXTUAL_ENTRIES`]; an empty slot names the sentinel entry (`len == 0`).
+static CONTEXTUAL_SLOTS: [u8; 256] = {
+    let mut slots = [CONTEXTUAL.len() as u8; 256];
+    let mut i = 0;
+    while i < CONTEXTUAL.len() {
+        let bytes = CONTEXTUAL[i].0.as_bytes();
+        let (lo, hi) = window2(bytes);
+        slots[contextual_slot(lo, hi, bytes.len(), CONTEXTUAL_MULTIPLIER)] = i as u8;
+        i += 1;
+    }
+    slots
+};
+
+static CONTEXTUAL_ENTRIES: [ContextualEntry; CONTEXTUAL.len() + 1] = {
+    let empty = ContextualEntry { lo: 0, hi: 0, len: 0, kind: EOF, last: Edition::Edition2015 };
+    let mut entries = [empty; CONTEXTUAL.len() + 1];
+    let mut i = 0;
+    while i < CONTEXTUAL.len() {
+        let (name, kind, until) = CONTEXTUAL[i];
+        let (lo, hi) = window2(name.as_bytes());
+        entries[i] = ContextualEntry {
+            lo,
+            hi,
+            len: name.len() as u8,
+            kind,
+            last: contextual_last_edition(until),
+        };
+        i += 1;
+    }
+    entries
+};
 
 /// An identifier of 2 to 8 bytes as one word, its bytes little-endian and zero above them, read
 /// without going past its end: the 2-byte pairs at 0, `min(2, len - 2)`, `len - 4` (or 0) and
@@ -357,19 +483,40 @@ fn strict_window(window: u64, len: usize, edition: Edition) -> Option<SyntaxKind
     found.then_some(entry.kind)
 }
 
+#[inline(always)]
+fn contextual_window(lo: u64, hi: u64, len: usize, edition: Edition) -> Option<SyntaxKind> {
+    let entry = CONTEXTUAL_ENTRIES
+        [CONTEXTUAL_SLOTS[contextual_slot(lo, hi, len, CONTEXTUAL_MULTIPLIER)] as usize];
+    let found = entry.lo == lo && entry.hi == hi && entry.len as usize == len && edition <= entry.last;
+    found.then_some(entry.kind)
+}
+
 /// [`SyntaxKind::from_contextual_keyword`].
 #[inline]
 pub(super) fn contextual(ident: &str, edition: Edition) -> Option<SyntaxKind> {
-    let len = ident.len();
+    let bytes = ident.as_bytes();
+    let len = bytes.len();
     if len < CONTEXTUAL_LENGTHS.0 || len > CONTEXTUAL_LENGTHS.1 {
         return None;
     }
-    // The length is between 2 and 15: the first byte is there and the bit is in the word.
-    if CONTEXTUAL_SHAPES[ident.as_bytes()[0] as usize] & (1 << len) == 0 {
+    let (lo, hi) = window2(bytes);
+    contextual_window(lo, hi, len, edition)
+}
+
+/// [`SyntaxKind::from_contextual_keyword_in`]: branchless 2-word multiplicative hash with a single
+/// 16-byte load when `text` has 16 bytes at `start`.
+#[inline]
+pub(super) fn contextual_in(
+    text: &[u8],
+    start: usize,
+    len: usize,
+    edition: Edition,
+) -> Option<SyntaxKind> {
+    if len < CONTEXTUAL_LENGTHS.0 || len > CONTEXTUAL_LENGTHS.1 {
         return None;
     }
-    let (_, kind, until) = CONTEXTUAL[CONTEXTUAL_TABLE.get(ident)?];
-    until.is_none_or(|until| edition < until).then_some(kind)
+    let (lo, hi) = window2_in(text, start, len);
+    contextual_window(lo, hi, len, edition)
 }
 
 #[cfg(test)]
@@ -534,10 +681,19 @@ mod tests {
                     SyntaxKind::from_keyword(ident, edition),
                     strict_by_match(ident, edition)
                 );
-                for text in [format!(" {ident} = x;\n"), format!(" {ident}")] {
+                for text in [
+                    format!(" {ident} = x; // trailing padding\n"),
+                    format!(" {ident} = x;\n"),
+                    format!(" {ident}"),
+                ] {
                     assert_eq!(
                         strict_in(text.as_bytes(), 1, ident.len(), edition),
                         strict_by_match(ident, edition),
+                        "{text:?} {edition:?}"
+                    );
+                    assert_eq!(
+                        contextual_in(text.as_bytes(), 1, ident.len(), edition),
+                        contextual_by_match(ident, edition),
                         "{text:?} {edition:?}"
                     );
                 }
@@ -573,6 +729,12 @@ mod tests {
                         edition,
                     ));
                     core::hint::black_box(SyntaxKind::from_contextual_keyword(ident, edition));
+                    core::hint::black_box(SyntaxKind::from_contextual_keyword_in(
+                        text.as_bytes(),
+                        start,
+                        len,
+                        edition,
+                    ));
                 }
             }
         });
