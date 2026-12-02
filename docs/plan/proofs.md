@@ -13,7 +13,7 @@ refuses a `sorry` anywhere, and requires each theorem here to exist and to rest 
 [formal-verification.md](design/formal-verification.md) ("The trusted base"). A change to this file
 in a pull request is a theorem added, restated or dropped.
 
-160 theorems: 147 in `lean`, 13 in `lean/analysis`.
+190 theorems: 177 in `lean`, 13 in `lean/analysis`.
 
 ## E3
 
@@ -1430,4 +1430,417 @@ theorem blaze_core.handoff.no_hand_back_is_missed.spec.proof :
 ```lean
 theorem no_hand_back_is_missed (schedule : List Step) (flagged : Bool) :
     (hands .AcqRel schedule flagged).valueWeak = .ok true
+```
+
+## V18
+
+**`BlazeAarch64.decode_encInst`** (`BlazeAarch64.Encode`, `lean`): Every 32-bit AArch64 encoder mirroring crates/blaze-emit/src/enc.rs round-trips losslessly through the Armv8-A binary decoder.
+
+```lean
+theorem decode_encInst (inst : ArmInst) : decode (encInst inst) = some inst
+```
+
+**`BlazeAarch64.subs_sets_nzcv_exact`** (`BlazeAarch64.Encode`, `lean`): 64-bit SUBS computes x - y and sets PSTATE.NZCV according to Armv8-A AddWithCarry(x, ~y, 1).
+
+```lean
+theorem subs_sets_nzcv_exact (x y : BitVec 64) :
+    (addWithCarry x (~~~y) true).1 = x - y ∧
+    (addWithCarry x (~~~y) true).2.n = (x - y).msb ∧
+    ((addWithCarry x (~~~y) true).2.z = true ↔ x = y) ∧
+    ((addWithCarry x (~~~y) true).2.c = true ↔ y.toNat ≤ x.toNat) ∧
+    ((addWithCarry x (~~~y) true).2.v = true ↔ (x - y).toInt ≠ x.toInt - y.toInt)
+```
+
+**`BlazeAarch64.cmp_lt_unsigned_iff_lo`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition LO holds iff x < y unsigned across all 64-bit values.
+
+```lean
+theorem cmp_lt_unsigned_iff_lo (x y : BitVec 64) :
+    Cond.eval .lo (addWithCarry x (~~~y) true).2 = true ↔ x.toNat < y.toNat
+```
+
+**`BlazeAarch64.cmp_ge_unsigned_iff_hs`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition HS holds iff x >= y unsigned across all 64-bit values.
+
+```lean
+theorem cmp_ge_unsigned_iff_hs (x y : BitVec 64) :
+    Cond.eval .hs (addWithCarry x (~~~y) true).2 = true ↔ y.toNat ≤ x.toNat
+```
+
+**`BlazeAarch64.cmp_eq_iff_eq`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition EQ holds iff x = y across all 64-bit values.
+
+```lean
+theorem cmp_eq_iff_eq (x y : BitVec 64) :
+    Cond.eval .eq (addWithCarry x (~~~y) true).2 = true ↔ x = y
+```
+
+**`BlazeAarch64.cmp_lt_signed_iff_lt`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition LT holds iff x < y in 64-bit two's complement, including i64::MIN and i64::MAX boundaries.
+
+```lean
+theorem cmp_lt_signed_iff_lt (x y : BitVec 64) :
+    Cond.eval .lt (addWithCarry x (~~~y) true).2 = true ↔ x.toInt < y.toInt
+```
+
+**`BlazeAarch64.cmp_le_signed_iff_le`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition LE holds iff x <= y in 64-bit two's complement, including i64::MIN and i64::MAX boundaries.
+
+```lean
+theorem cmp_le_signed_iff_le (x y : BitVec 64) :
+    Cond.eval .le (addWithCarry x (~~~y) true).2 = true ↔ x.toInt ≤ y.toInt
+```
+
+**`BlazeAarch64.cmp_gt_signed_iff_gt`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition GT holds iff x > y in 64-bit two's complement.
+
+```lean
+theorem cmp_gt_signed_iff_gt (x y : BitVec 64) :
+    Cond.eval .gt (addWithCarry x (~~~y) true).2 = true ↔ y.toInt < x.toInt
+```
+
+**`BlazeAarch64.cmp_ge_signed_iff_ge`** (`BlazeAarch64.Encode`, `lean`): After CMP x, y, condition GE holds iff x >= y in 64-bit two's complement.
+
+```lean
+theorem cmp_ge_signed_iff_ge (x y : BitVec 64) :
+    Cond.eval .ge (addWithCarry x (~~~y) true).2 = true ↔ y.toInt ≤ x.toInt
+```
+
+**`BlazeAarch64.store64_load64_same`** (`BlazeAarch64.SotaRefinement`, `lean`): Loading 64 little-endian bytes from an address immediately after storing v returns v bit-for-bit.
+
+```lean
+theorem store64_load64_same (m : Mem) (a v : BitVec 64) :
+    load64 (store64 m a v) a = v
+```
+
+**`BlazeAarch64.store64_load64_disjoint`** (`BlazeAarch64.SotaRefinement`, `lean`): Storing 64 bits at an 8-byte range disjoint from a load address leaves the loaded 64-bit value unchanged.
+
+```lean
+theorem store64_load64_disjoint (m : Mem) (a1 a2 v : BitVec 64) (hdisj : Disjoint8 a1 a2) :
+    load64 (store64 m a1 v) a2 = load64 m a2
+```
+
+**`BlazeAarch64.movz_movk_exact_u64`** (`BlazeAarch64.SotaRefinement`, `lean`): Executing raw emitted MOVZ + MOVK x 3 words reconstructs any arbitrary 64-bit constant bit-for-bit.
+
+```lean
+theorem movz_movk_exact_u64 (s : ArmState) (rd : Reg) (imm : BitVec 64)
+    (hrd : rd ≠ XZR)
+    (htrap : s.trapped = none)
+    (hbti : s.btiActive = false)
+    (hcode : CodeMatches s.code s.pc (emitConst64 rd imm)) :
+    stepsArch 4 s = some { writeGpr s rd imm with pc
+```
+
+**`BlazeAarch64.sota_lir_block_refines_aarch64`** (`BlazeAarch64.SotaRefinement`, `lean`): CompCert-style forward simulation: executing the raw 32-bit AArch64 words emitted by Sota LIR lowering produces the exact register and memory state of LIR semantics.
+
+```lean
+theorem sota_lir_block_refines_aarch64 (ra : VReg → Reg) (blk : List LirOp)
+    (ls : LirState) (as : ArmState)
+    (hra : ValidAlloc ra)
+    (hm : StatesMatch ra ls as)
+    (hcode : CodeMatches as.code as.pc (lowerLirBlock ra blk)) :
+    ∃ as',
+      stepsArch (lowerLirBlock ra blk).length as = some as' ∧
+      as'.code = as.code ∧
+      as'.pc = as.pc + BitVec.ofNat 64 (4 * (lowerLirBlock ra blk).length) ∧
+      StatesMatch ra (execLirBlock blk ls) as'
+```
+
+**`BlazeAarch64.regalloc_disjoint_intervals_sound`** (`BlazeAarch64.SotaRefinement`, `lean`): Disjoint live-interval register coloring (mra.rs) writes the defined virtual register while preserving every other live virtual register bit-for-bit.
+
+```lean
+theorem regalloc_disjoint_intervals_sound (iv : VReg → Interval) (ra : VReg → Reg)
+    (pos : Nat) (dst : VReg) (val : BitVec 64) (s : ArmState)
+    (halloc : DisjointIntervalAlloc iv ra)
+    (hdst : LiveAt iv pos dst) :
+    readGpr (writeGpr s (ra dst) val) (ra dst) = val ∧
+    ∀ v, v ≠ dst → LiveAt iv pos v →
+      readGpr (writeGpr s (ra dst) val) (ra v) = readGpr s (ra v)
+```
+
+**`BlazeAarch64.aapcs64_callee_saved_preserved`** (`BlazeAarch64.SotaRefinement`, `lean`): Executing the raw 6-word STP prologue and 6-word LDP epilogue restores SP and all 12 AAPCS64 callee-saved registers (x19..x28, x29, x30) identically.
+
+```lean
+theorem aapcs64_callee_saved_preserved (s0 sBody : ArmState)
+    (htrap0 : s0.trapped = none) (hbti0 : s0.btiActive = false)
+    (hproCode : CodeMatches s0.code s0.pc aapcs64Prologue)
+    (htrapB : sBody.trapped = none) (hbtiB : sBody.btiActive = false)
+    (hepiCode : CodeMatches sBody.code sBody.pc aapcs64Epilogue)
+    (hspB : sBody.sp = s0.sp + (-96#64))
+    (hframe : ∀ (sPro : ArmState), stepsArch 6 s0 = some sPro →
+      ∀ (off : BitVec 64), off.toNat < 96 →
+        sBody.mem (sPro.sp + off) = sPro.mem (sPro.sp + off)) :
+    ∃ sPro sEnd,
+      stepsArch 6 s0 = some sPro ∧
+      stepsArch 6 sBody = some sEnd ∧
+      sEnd.sp = s0.sp ∧
+      (∀ r, IsCalleeSaved r → readGpr sEnd r = readGpr s0 r)
+```
+
+**`BlazeAarch64.aarch64_fuel_terminates`** (`BlazeAarch64.BareMetalSafety`, `lean`): Any bare-metal AArch64 loop instrumented with SUBS x27, x27, #weight and B.LE trap (weight >= 1) exits or traps in at most initial_fuel + 1 iterations.
+
+```lean
+theorem aarch64_fuel_terminates
+    (headerPc : BitVec 64) (weight : BitVec 12) (trapOff : BitVec 19) (trapImm : BitVec 16)
+    (hw : 1 ≤ weight.toNat)
+    (bodyStep : ArmState → LoopBodyResult)
+    (hbody : ∀ sF, sF.pc = headerPc + 8#64 → sF.trapped = none → sF.btiActive = false →
+      0 < (readGpr sF X27).toInt →
+      match bodyStep sF with
+      | .exited _ => True
+      | .backedge sNext =>
+        sNext.pc = headerPc ∧ sNext.trapped = none ∧ sNext.btiActive = false ∧
+        sNext.code = sF.code ∧
+        0 ≤ (readGpr sNext X27).toInt ∧
+        (readGpr sNext X27).toInt ≤ (readGpr sF X27).toInt) :
+    ∀ (bound : Nat) (s0 : ArmState),
+      s0.pc = headerPc →
+      s0.trapped = none →
+      s0.btiActive = false →
+      0 ≤ (readGpr s0 X27).toInt →
+      (readGpr s0 X27).toInt.toNat ≤ bound →
+      CodeMatches s0.code headerPc (emitFuelCheck weight trapOff) →
+      s0.code (headerPc + 4#64 + branchOff19 trapOff) = some (encBrk trapImm) →
+      ∃ (iters : Nat) (sEnd : ArmState),
+        iters ≤ bound + 1 ∧
+        (sEnd.trapped = some trapImm ∨
+         ∃ sF, bodyStep sF = .exited sEnd)
+```
+
+**`BlazeAarch64.aarch64_slh_speculative_slice_isolation`** (`BlazeAarch64.BareMetalSafety`, `lean`): The raw 5-word SLH sequence [CMP; B.HS; CSEL LO; CSDB; LDR] keeps every issued load address strictly inside [base, base + len) both architecturally and under adversarial Spectre v1 branch misprediction.
+
+```lean
+theorem aarch64_slh_speculative_slice_isolation
+    (st0 : SpecState) (dst base idx len : Reg) (trapOff : BitVec 19) (mispredict : Bool)
+    (hidx : idx ≠ XZR) (hbase : base ≠ XZR) (hidx_base : idx ≠ base)
+    (htrap : st0.arch.trapped = none)
+    (hbti : st0.arch.btiActive = false)
+    (htrace0 : st0.trace = [])
+    (hlen_pos : 0 < (readGpr st0.arch len).toNat)
+    (hno_wrap : (readGpr st0.arch base).toNat + (readGpr st0.arch len).toNat < 2 ^ 64)
+    (hcode : CodeMatches st0.arch.code st0.arch.pc (emitSlhLoad64 dst base idx len trapOff)) :
+    if !mispredict && decide ((readGpr st0.arch len).toNat ≤ (readGpr st0.arch idx).toNat) then
+      ∃ stT, stepsSpec [false, false] st0 = some stT ∧
+        stT.arch.pc = st0.arch.pc + 4#64 + branchOff19 trapOff ∧
+        stT.trace = []
+    else
+      ∃ stEnd, stepsSpec [false, mispredict, false, false, false] st0 = some stEnd ∧
+        stEnd.csdbSynced = true ∧
+        ∀ addr, addr ∈ stEnd.trace →
+          (readGpr st0.arch base).toNat ≤ addr.toNat ∧
+          addr.toNat < (readGpr st0.arch base).toNat + (readGpr st0.arch len).toNat
+```
+
+**`BlazeAarch64.aarch64_slice_mask_containment`** (`BlazeAarch64.BareMetalSafety`, `lean`): Executing raw [AND; ADD] power-of-two bitmasking base + (off & (2^k - 1)) produces an effective address strictly inside [base, base + 2^k) for every 64-bit untrusted offset.
+
+```lean
+theorem aarch64_slice_mask_containment
+    (s : ArmState) (addrReg maskedReg baseReg offReg maskReg : Reg) (k : Nat)
+    (hk : k < 64)
+    (haddr : addrReg ≠ XZR) (hmasked : maskedReg ≠ XZR) (hbase_ne : baseReg ≠ maskedReg)
+    (htrap : s.trapped = none) (hbti : s.btiActive = false)
+    (hmask : readGpr s maskReg = ((1#64 : BitVec 64) <<< k) - 1#64)
+    (halign : (readGpr s baseReg).toNat % 2 ^ k = 0)
+    (hbound : (readGpr s baseReg).toNat + 2 ^ k ≤ 2 ^ 64)
+    (hcode : CodeMatches s.code s.pc (emitSliceMaskAddr addrReg maskedReg baseReg offReg maskReg)) :
+    ((readGpr s baseReg).toNat ≤ (readGpr s baseReg + (readGpr s offReg &&& (((1#64 : BitVec 64) <<< k) - 1#64))).toNat ∧
+     (readGpr s baseReg + (readGpr s offReg &&& (((1#64 : BitVec 64) <<< k) - 1#64))).toNat < (readGpr s baseReg).toNat + 2 ^ k) ∧
+    ∃ s', stepsArch 2 s = some s' ∧
+      readGpr s' addrReg = readGpr s baseReg + (readGpr s offReg &&& (((1#64 : BitVec 64) <<< k) - 1#64)) ∧
+      (readGpr s baseReg).toNat ≤ (readGpr s' addrReg).toNat ∧
+      (readGpr s' addrReg).toNat < (readGpr s baseReg).toNat + 2 ^ k
+```
+
+**`BlazeAarch64.aarch64_end_to_end_witness`** (`BlazeAarch64.BareMetalSafety`, `lean`): Non-vacuity witness stepping raw emitted 32-bit words through BTI c, MSR SSBS #0, fuel check, SLH bounds check, CSDB, LDR, and RET to LR.
+
+```lean
+theorem aarch64_end_to_end_witness :
+    ∃ sRet,
+      stepsArch 10 (tenantWitnessInit 10#64 8#64) = some sRet ∧
+      sRet.pc = 0x20000#64 ∧
+      readGpr sRet 0#5 = 0xDEADBEEFCAFEBABE#64 ∧
+      readGpr sRet X27 = 9#64 ∧
+      sRet.btiActive = false ∧
+      sRet.ssbs = false ∧
+      sRet.trapped = none
+```
+
+**`BlazeAarch64.aarch64_fuel_trap_witness`** (`BlazeAarch64.BareMetalSafety`, `lean`): Non-vacuity trap witness showing exhausted fuel on the same raw 32-bit snippet deterministically halts in BRK #0x0BAD.
+
+```lean
+theorem aarch64_fuel_trap_witness :
+    ∃ sTrapped,
+      stepsArch 5 (tenantWitnessInit 1#64 8#64) = some sTrapped ∧
+      sTrapped.trapped = some 0x0BAD#16 ∧
+      readGpr sTrapped X27 = 0#64 ∧
+      sTrapped.ssbs = false
+```
+
+**`BlazeAarch64.verifyAarch64Blob_rejects_svc`** (`BlazeAarch64.BinaryVerifier`, `lean`): The zero-TCB binary verifier rejects any raw AArch64 blob containing an SVC #imm16 supervisor syscall word.
+
+```lean
+theorem verifyAarch64Blob_rejects_svc (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (i : Nat) (hi : i < words.length) (hsvc : isSvcWord words[i] = true) :
+    verifyAarch64Blob words policy = false
+```
+
+**`BlazeAarch64.verifyAarch64Blob_rejects_mrs`** (`BlazeAarch64.BinaryVerifier`, `lean`): The zero-TCB binary verifier rejects any raw AArch64 blob containing an MRS system-register/timer read (including CNTVCT_EL0).
+
+```lean
+theorem verifyAarch64Blob_rejects_mrs (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (i : Nat) (hi : i < words.length) (hmrs : isMrsWord words[i] = true) :
+    verifyAarch64Blob words policy = false
+```
+
+**`BlazeAarch64.verifyAarch64Blob_rejects_unguarded_indirect`** (`BlazeAarch64.BinaryVerifier`, `lean`): The zero-TCB binary verifier rejects any raw AArch64 blob containing unguarded BR, BLR, BL, or non-LR RET indirect transfers.
+
+```lean
+theorem verifyAarch64Blob_rejects_unguarded_indirect (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (i : Nat) (hi : i < words.length) (inst : ArmInst)
+    (hdec : decode words[i] = some inst) (hforb : isForbiddenInst inst = true) :
+    verifyAarch64Blob words policy = false
+```
+
+**`BlazeAarch64.verifyAarch64Blob_entry_hardening`** (`BlazeAarch64.BinaryVerifier`, `lean`): Any blob accepted under Slh starts with BTI c (0xD503_245F), and under Strict starts with BTI c followed by MSR SSBS, #0 (0xD503_403F).
+
+```lean
+theorem verifyAarch64Blob_entry_hardening (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (hv : verifyAarch64Blob words policy = true) :
+    (policy = .slh → ∃ w0, words[0]? = some w0 ∧ decode w0 = some .btiC) ∧
+    (policy = .strict → ∃ w0 w1, words[0]? = some w0 ∧ words[1]? = some w1 ∧
+      decode w0 = some .btiC ∧ decode w1 = some (.msrSsbs false))
+```
+
+**`BlazeAarch64.verifyAarch64Blob_speculative_slice_isolation`** (`BlazeAarch64.BinaryVerifier`, `lean`): Zero-TCB isolation: any raw AArch64 blob accepted by verifyAarch64Blob executes zero forbidden instructions and confines every architectural and Spectre v1 speculative tenant load/store strictly to [x26, x26 + 2^k).
+
+```lean
+theorem verifyAarch64Blob_speculative_slice_isolation
+    (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (hk : k < 64)
+    (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
+    (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
+    (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
+    (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hv : verifyAarch64Blob words policy = true)
+    (st0 : VeriSpecState)
+    (hcode0 : st0.arch.code = loadCode basePc words)
+    (hpc0 : st0.arch.pc = basePc)
+    (hbase0 : readGpr st0.arch SLICE_BASE_REG = base)
+    (hmask0 : readGpr st0.arch SLICE_MASK_REG = mask)
+    (hlen0 : readGpr st0.arch SLICE_LEN_REG = len)
+    (hlr0 : readGpr st0.arch LR_REG = hostRetPc)
+    (htrace0 : st0.memTrace = [])
+    (hexec0 : st0.execWords = [])
+    (mispredicts : List Bool) (stEnd : VeriSpecState)
+    (hrun : stepsVeriSpec mispredicts st0 = some stEnd) :
+    (∀ w, w ∈ stEnd.execWords →
+      isSvcWord w = false ∧ isMrsWord w = false ∧
+      ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+    (∀ addr, addr ∈ stEnd.memTrace →
+      base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+    readGpr stEnd.arch SLICE_BASE_REG = base ∧
+    readGpr stEnd.arch SLICE_MASK_REG = mask ∧
+    readGpr stEnd.arch SLICE_LEN_REG = len ∧
+    readGpr stEnd.arch LR_REG = hostRetPc
+```
+
+**`BlazeAarch64.verifyAarch64Blob_terminates`** (`BlazeAarch64.BinaryVerifier`, `lean`): Zero-TCB termination: any raw AArch64 blob accepted by verifyAarch64Blob halts in at most F0 * (words.length + 2) + words.length + 2 steps with zero infinite loops.
+
+```lean
+theorem verifyAarch64Blob_terminates
+    (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (basePc hostRetPc : BitVec 64)
+    (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hv : verifyAarch64Blob words policy = true)
+    (s0 : ArmState)
+    (hcode0 : s0.code = loadCode basePc words)
+    (hpc0 : s0.pc = basePc)
+    (hlr0 : readGpr s0 LR_REG = hostRetPc)
+    (hfuel0 : 0 ≤ (readGpr s0 FUEL_REG).toInt) :
+    ∃ steps sEnd,
+      steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
+      stepsArch steps s0 = some sEnd ∧
+      stepArch sEnd = none
+```
+
+**`BlazeAarch64.verifyAarch64Blob_sound`** (`BlazeAarch64.BinaryVerifier`, `lean`): Master zero-TCB soundness theorem: any raw 32-bit AArch64 blob accepted by verifyAarch64Blob guarantees policy entry hardening, zero forbidden instructions, architectural and speculative [x26, x26 + 2^k) memory isolation, and bounded termination regardless of how the binary was produced.
+
+```lean
+theorem verifyAarch64Blob_sound
+    (words : List (BitVec 32)) (policy : VerifyPolicy)
+    (basePc hostRetPc base mask len : BitVec 64) (k : Nat)
+    (hk : k < 64)
+    (hmask : mask = ((1#64 : BitVec 64) <<< k) - 1#64)
+    (hbound : base.toNat + 2 ^ k ≤ 2 ^ 64)
+    (hlen_pos : 0 < len.toNat) (hlen_le : len.toNat ≤ 2 ^ k)
+    (hretOut : ∀ j, j < words.length → hostRetPc ≠ basePc + BitVec.ofNat 64 (4 * j))
+    (hv : verifyAarch64Blob words policy = true)
+    (s0 : ArmState)
+    (hcode0 : s0.code = loadCode basePc words)
+    (hpc0 : s0.pc = basePc)
+    (hbase0 : readGpr s0 SLICE_BASE_REG = base)
+    (hmask0 : readGpr s0 SLICE_MASK_REG = mask)
+    (hlen0 : readGpr s0 SLICE_LEN_REG = len)
+    (hlr0 : readGpr s0 LR_REG = hostRetPc)
+    (hfuel0 : 0 ≤ (readGpr s0 FUEL_REG).toInt) :
+    -- (a) Entry hardening per policy
+    ((policy = .slh → ∃ w0, words[0]? = some w0 ∧ decode w0 = some .btiC) ∧
+     (policy = .strict → ∃ w0 w1, words[0]? = some w0 ∧ words[1]? = some w1 ∧
+       decode w0 = some .btiC ∧ decode w1 = some (.msrSsbs false))) ∧
+    -- (b) Architectural & speculative slice isolation + zero forbidden instructions
+    (∀ (mispredicts : List Bool) (stEnd : VeriSpecState),
+      stepsVeriSpec mispredicts ⟨s0, false, false, [], []⟩ = some stEnd →
+        (∀ w, w ∈ stEnd.execWords →
+          isSvcWord w = false ∧ isMrsWord w = false ∧
+          ∃ inst, decode w = some inst ∧ isForbiddenInst inst = false) ∧
+        (∀ addr, addr ∈ stEnd.memTrace →
+          base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
+        readGpr stEnd.arch SLICE_BASE_REG = base ∧
+        readGpr stEnd.arch SLICE_MASK_REG = mask ∧
+        readGpr stEnd.arch SLICE_LEN_REG = len ∧
+        readGpr stEnd.arch LR_REG = hostRetPc) ∧
+    -- (c) Guaranteed termination in bounded steps (zero infinite loops)
+    (∃ steps sEnd,
+      steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
+      stepsArch steps s0 = some sEnd ∧
+      stepArch sEnd = none)
+```
+
+**`BlazeAarch64.verifyAarch64Blob_witness_accepts`** (`BlazeAarch64.BinaryVerifier`, `lean`): Positive non-vacuity witness: a complete 14-word strict-hardened loop with BTI c, MSR SSBS #0, SLH load, power-of-two masked store, fuel-metered backedge, RET, and BRK passes verifyAarch64Blob under Strict.
+
+```lean
+theorem verifyAarch64Blob_witness_accepts :
+    verifyAarch64Blob tenantVerifiedLoop .strict = true
+```
+
+**`BlazeAarch64.verifyAarch64Blob_witness_rejects_planted_bugs`** (`BlazeAarch64.BinaryVerifier`, `lean`): Planted-bug negative controls: verifyAarch64Blob rejects SVC #0, MRS CNTVCT_EL0, raw BR, unguarded tenant LDR, and unmetered infinite loop B .
+
+```lean
+theorem verifyAarch64Blob_witness_rejects_planted_bugs :
+    verifyAarch64Blob [0xD4000001#32] .basic = false ∧
+    verifyAarch64Blob [0xD53BE040#32] .basic = false ∧
+    verifyAarch64Blob [encBr 0#5] .basic = false ∧
+    verifyAarch64Blob [encLdrReg64 0#5 SLICE_BASE_REG 1#5] .basic = false ∧
+    verifyAarch64Blob [encB 0#26] .basic = false
+```
+
+**`BlazeAarch64.export_constants_match_verified_isa`** (`BlazeAarch64.ExportConstants`, `lean`): Single-source consistency: every exported Rust 32-bit security word, pinned ABI register index, and verifier opcode mask matches the verified Armv8-A encoder and decoder universally.
+
+```lean
+theorem export_constants_match_verified_isa :
+    -- Exact 32-bit security & control words
+    (encNop           = 0xD503201F#32 ∧ decode encNop           = some .nop) ∧
+    (encCsdb          = 0xD503229F#32 ∧ decode encCsdb          = some .csdb) ∧
+    (encBtiC          = 0xD503245F#32 ∧ decode encBtiC          = some .btiC) ∧
+    (encSb            = 0xD50330FF#32 ∧ decode encSb            = some .sb) ∧
+    (encMsrSsbs false = 0xD503403F#32 ∧ decode (encMsrSsbs false) = some (.msrSsbs false)) ∧
+    (encMsrSsbs true  = 0xD503413F#32 ∧ decode (encMsrSsbs true)  = some (.msrSsbs true)) ∧
+    (encRet           = 0xD65F03C0#32 ∧ decode encRet           = some (.ret LR_REG)) ∧
+    -- Pinned serverless ABI register indices
+    (FUEL_REG.toNat = 27 ∧ SLICE_BASE_REG.toNat = 26 ∧
+     SLICE_MASK_REG.toNat = 25 ∧ SLICE_LEN_REG.toNat = 24 ∧
+     FP_REG.toNat = 29 ∧ LR_REG.toNat = 30 ∧ SP_REG.toNat = 31 ∧ XZR.toNat = 31) ∧
+    -- Universal mask consistency for every verifier-checked instruction family
+    (∀ imm16, (encBrk imm16 &&& BRK_MASK) = BRK_BITS) ∧
+    (∀ cond imm19, (encBCond cond imm19 &&& BCOND_MASK) = BCOND_BITS) ∧
+    (∀ rd rn rm c, (encCsel rd rn rm c &&& CSEL_MASK) = CSEL_BITS) ∧
+    (∀ rd rn imm12, (encSubsImm rd rn imm12 false &&& SUBS_IMM_MASK) = SUBS_IMM_BITS) ∧
+    (∀ rd rn rm, (encAndReg rd rn rm &&& AND_REG_MASK) = AND_REG_BITS) ∧
+    (∀ rt rn rm, (encLdrReg64 rt rn rm &&& LDR_REG64_MASK) = LDR_REG64_BITS) ∧
+    (∀ rt rn rm, (encStrReg64 rt rn rm &&& STR_REG64_MASK) = STR_REG64_BITS)
 ```
