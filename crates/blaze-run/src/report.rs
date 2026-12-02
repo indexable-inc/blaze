@@ -102,6 +102,9 @@ pub struct Entry<'r> {
     /// As printed: `module::name`.
     pub path: &'r str,
     pub outcome: Outcome,
+    /// Optional finer detail when `outcome` is `Outcome::Passed { kept: Err(_), .. }` (e.g. the
+    /// exact offending foreign C symbol name like `"pcre2_compile_8"`). `None` when none was recorded.
+    pub not_kept_detail: Option<&'r str>,
 }
 
 /// One failure, as it ends.
@@ -557,7 +560,10 @@ fn summary_text(
                 paint(out, style, RED, "FAILED")?;
                 writeln!(out, " {}: {}", entry.path, Why(why))?;
             }
-            Outcome::Passed { kept: Err(why), .. } => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
+            Outcome::Passed { kept: Err(why), .. } => match entry.not_kept_detail {
+                Some(detail) if !detail.is_empty() => writeln!(out, "not kept {}: {}: {detail}", entry.path, NotKeptWords(why))?,
+                _ => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
+            },
             Outcome::Cached(_) | Outcome::Passed { kept: Ok(()), .. } | Outcome::Ignored | Outcome::Bench => {}
         }
     }
