@@ -4602,8 +4602,14 @@ impl HeadsStage {
         let mut unread_count = 0u32;
         // Deduplicate cfg-blind module tree walks by crate root (lib + test share one root) and
         // fan them out across workers on large multi-member workspaces (rule 25 deterministic order).
+        // Out-of-scope members are also indexed (without opening their check scopes) so any
+        // `Signature` task frozen under a strict scoped subset records a read on reaching
+        // out-of-scope member `CrateScope` cells (Rule 21): widening `OwnScoped -> Whole` then
+        // wakes every `Signature` task whose file gained a new member unit (such as a `--test`
+        // twin) while keeping unchanged in-scope `BodyCheck` cells standing.
         let mut scoped_members: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
-        let mut unique_roots: Vec<Name, &Frame> = Vec::new_in(frame);
+        let mut unscoped_members: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
+        let mut unique_roots: Vec<(Name, bool), &Frame> = Vec::new_in(frame);
         let mut reached_root_index: blaze_hash::Map<Name, usize, blaze_hash::FixedState, &Frame> =
             blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: frame, capacity: None });
         for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
@@ -4613,12 +4619,31 @@ impl HeadsStage {
                 Some(idx) => idx,
                 None => {
                     let idx = unique_roots.len();
-                    unique_roots.push(root_name);
+                    unique_roots.push((root_name, true));
                     reached_root_index.insert(root_name, idx);
                     idx
                 }
             };
             scoped_members.push((member, reach_idx));
+        }
+        if let Some(scoped) = handles.scoped {
+            for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && !scoped.allows(*at)) {
+                let root = list.root(member);
+                let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
+                let reach_idx = match reached_root_index.get(&root_name).copied() {
+                    Some(idx) => idx,
+                    None => {
+                        if handles.outlined.binary_search_by(|o| o.name.cmp(&root_name)).is_err() {
+                            continue;
+                        }
+                        let idx = unique_roots.len();
+                        unique_roots.push((root_name, false));
+                        reached_root_index.insert(root_name, idx);
+                        idx
+                    }
+                };
+                unscoped_members.push((member, reach_idx));
+            }
         }
         let mut reached_roots: SVec<'p, (SVec<'p, Name>, bool)> = SVec::with_capacity_in(unique_roots.len(), at_phase);
         let task_files_slice = task_files.as_slice();
@@ -4635,7 +4660,7 @@ impl HeadsStage {
                 running.push(scope.may_overlap("engine heads: reached roots", bstd::mem::TASK_FRAME, move |_cx: &Cx| {
                     let local_g = heap.alloc();
                     let mut out: SVec<'p, Result<(SVec<'p, Name>, bool), crate::engine_body_plan::Unoutlined>> = SVec::with_capacity_in(chunk.len(), at_phase);
-                    for &root_name in chunk.iter() {
+                    for &(root_name, required) in chunk.iter() {
                         match crate::engine_body_plan::reached(outlined_ref, root_name, local_g) {
                             Ok(reach) => {
                                 let reaches_any = if task_files_slice.len() <= reach.len() {
@@ -4650,6 +4675,7 @@ impl HeadsStage {
                                 }
                                 out.push(Ok((kept_reach, reaches_any)));
                             }
+                            Err(_) if !required => out.push(Ok((SVec::new_in(at_phase), false))),
                             Err(err) => out.push(Err(err)),
                         }
                     }
@@ -4683,8 +4709,15 @@ impl HeadsStage {
                 return Err(EngineCheckError::Unoutlined(err).into());
             }
         } else {
-            for &root_name in unique_roots.iter() {
-                let reach = crate::engine_body_plan::reached(outlined_ref, root_name, g).map_err(EngineCheckError::Unoutlined)?;
+            for &(root_name, required) in unique_roots.iter() {
+                let reach = match crate::engine_body_plan::reached(outlined_ref, root_name, g) {
+                    Ok(reach) => reach,
+                    Err(_) if !required => {
+                        reached_roots.push((SVec::new_in(at_phase), false));
+                        continue;
+                    }
+                    Err(err) => return Err(EngineCheckError::Unoutlined(err).into()),
+                };
                 let reaches_any = if task_files_slice.len() <= reach.len() {
                     task_files_slice.iter().any(|file| reach.binary_search(file).is_ok())
                 } else {
@@ -4753,6 +4786,28 @@ impl HeadsStage {
             }
             loaded_subjects.push(prefix);
             jobs.push(make_job(prefix, scope, whole, cut_words, cells));
+        }
+        // Out-of-scope member units whose cfg-blind walk reaches any task file (never opened here)
+        // are added to `walks` so `unheld_reaching` records their `CrateScope` cells as reads on
+        // the `Signature` rows they reach (Rule 21: widening `OwnScoped -> Whole` then wakes those
+        // `Signature` tasks to freeze the newly-added units). Also index out-of-scope members by
+        // crate root so macro-expanded `mod` files held by an in-scope sibling are covered too.
+        let mut unscoped_by_root: Vec<(usize, Name, [u8; 8]), &Frame> = Vec::new_in(frame);
+        let mut scoped_root_by_prefix: Vec<([u8; 8], usize), &Frame> = Vec::new_in(frame);
+        if !unscoped_members.is_empty() {
+            for &(member, reach_idx) in unscoped_members.iter() {
+                let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
+                let prefix = list.key(member).prefix();
+                if reached_roots.get(reach_idx).is_some_and(|(_, any)| *any) {
+                    walks.push((scope_name, prefix, reach_idx));
+                }
+                unscoped_by_root.push((reach_idx, scope_name, prefix));
+            }
+            unscoped_by_root.sort_unstable();
+            for &(member, reach_idx) in scoped_members.iter() {
+                scoped_root_by_prefix.push((list.key(member).prefix(), reach_idx));
+            }
+            scoped_root_by_prefix.sort_unstable();
         }
         // Fallback: if any entered task's file was not held by any reaching member (e.g. a file
         // loaded via macro-expanded `mod`, or a file cut by `#[cfg]` where we must verify all
@@ -4903,7 +4958,7 @@ impl HeadsStage {
                     let no_member = no_member_cells.get_or_insert_with(|| {
                         let mut cells = Vec::new_in(frame);
                         cells.push(graph_cell);
-                        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
+                        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at)) {
                             let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
                             let prefix = list.key(member).prefix();
                             cells.push(crate::engine_body_plan::file_not_held_cell(view, scope_name, prefix));
@@ -4921,7 +4976,7 @@ impl HeadsStage {
                     let no_member = no_member_cells.get_or_insert_with(|| {
                         let mut cells = Vec::new_in(frame);
                         cells.push(graph_cell);
-                        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
+                        for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at)) {
                             let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
                             let prefix = list.key(member).prefix();
                             cells.push(crate::engine_body_plan::file_not_held_cell(view, scope_name, prefix));
@@ -4959,6 +5014,17 @@ impl HeadsStage {
                             match job.whole {
                                 true => job.tasks.push(*task),
                                 false => made.reads.extend(job.cells.iter().copied()),
+                            }
+                            if !unscoped_by_root.is_empty()
+                                && let Ok(idx) = scoped_root_by_prefix.binary_search_by_key(&job.prefix, |(p, _)| *p)
+                                && let Some(&(_, reach_idx)) = scoped_root_by_prefix.get(idx)
+                            {
+                                let from = unscoped_by_root.partition_point(|(r, _, _)| *r < reach_idx);
+                                if let Some(rest) = unscoped_by_root.get(from..) {
+                                    for &(_, unit, prefix) in rest.iter().take_while(|(r, _, _)| *r == reach_idx) {
+                                        made.reads.push(crate::engine_body_plan::file_not_held_cell(view, unit, prefix));
+                                    }
+                                }
                             }
                         }
                     }

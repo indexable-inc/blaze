@@ -31,8 +31,93 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 /// BLAKE3 domain tag for [`ScriptSafety::VerifiedSafe`]'s `closure_proof` (Rule 21).
 pub const CLOSURE_PROOF_DOMAIN: &str = "blaze v2 build-script safety proof 1";
 
-/// Maximum number of offending sites retained in one [`SafetyRefusal`] (Rule 18).
-pub const MAX_REPORTED_SITES: usize = 32;
+/// Maximum number of representative offending sites retained in one [`SafetyRefusal`] (Rule 18).
+pub const MAX_REPORTED_SITES: usize = 5;
+
+/// Maximum UTF-8 byte length of one self-contained inline source snippet (Rule 18).
+pub const MAX_SNIPPET_BYTES: usize = 256;
+
+/// Magic header for deterministic binary encoding of [`SafetyRefusal`].
+const REFUSAL_MAGIC: &[u8; 4] = b"BSR1";
+
+/// Maximum crate rollup entries accepted when decoding a [`SafetyRefusal`] (Rule 18).
+const MAX_DECODED_CRATES: usize = 1024;
+
+/// Maximum sites accepted when decoding a [`SafetyRefusal`] (Rule 18).
+const MAX_DECODED_SITES: usize = 32;
+
+/// Maximum single string length accepted when decoding a [`SafetyRefusal`] (Rule 18).
+const MAX_DECODED_STR_BYTES: usize = 1024;
+
+/// What kind of host-executed Rust module is being audited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TargetKind {
+    BuildScript = 0,
+    ProcMacro = 1,
+}
+
+impl TargetKind {
+    /// Stable single-byte discriminant tag.
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a [`TargetKind`] from its single-byte tag.
+    #[inline]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::BuildScript),
+            1 => Some(Self::ProcMacro),
+            _ => None,
+        }
+    }
+
+    /// Human-readable target label for diagnostics.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BuildScript => "build script",
+            Self::ProcMacro => "proc-macro",
+        }
+    }
+}
+
+impl fmt::Display for TargetKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Coarse risk classification across all uncovered forbidden constructs in a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum UnsafeClass {
+    /// Only memory-level `unsafe` (`unsafe {}`, `unsafe fn`, `unsafe impl`, `unsafe trait`,
+    /// `static mut`, `#[unsafe(..)]`), with zero FFI/linker/asm constructs.
+    MemUnsafeOnly = 0,
+    /// At least one foreign FFI, linker/export attribute, or inline/global assembly construct.
+    NativeFfi = 1,
+}
+
+impl UnsafeClass {
+    /// Stable single-byte discriminant tag.
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes an [`UnsafeClass`] from its single-byte tag.
+    #[inline]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::MemUnsafeOnly),
+            1 => Some(Self::NativeFfi),
+            _ => None,
+        }
+    }
+}
 
 /// One of the 13 Rust constructs forbidden in un-allowlisted build-script closures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,6 +175,43 @@ impl UnsafeConstruct {
         self as u8
     }
 
+    /// Decodes an [`UnsafeConstruct`] from its single-byte tag.
+    #[inline]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(UnsafeConstruct::UnsafeBlock),
+            1 => Some(UnsafeConstruct::UnsafeFn),
+            2 => Some(UnsafeConstruct::UnsafeImpl),
+            3 => Some(UnsafeConstruct::UnsafeTrait),
+            4 => Some(UnsafeConstruct::ExternBlock),
+            5 => Some(UnsafeConstruct::ExternFn),
+            6 => Some(UnsafeConstruct::LinkAttr),
+            7 => Some(UnsafeConstruct::ExportAttr),
+            8 => Some(UnsafeConstruct::LinkSection),
+            9 => Some(UnsafeConstruct::InlineAsm),
+            10 => Some(UnsafeConstruct::GlobalAsm),
+            11 => Some(UnsafeConstruct::StaticMut),
+            12 => Some(UnsafeConstruct::UnsafeAttr),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this construct crosses into native FFI, linker/symbol export, or
+    /// inline/global assembly (as opposed to pure memory-level `unsafe`).
+    #[inline]
+    pub const fn is_native_ffi(self) -> bool {
+        matches!(
+            self,
+            UnsafeConstruct::ExternBlock
+                | UnsafeConstruct::ExternFn
+                | UnsafeConstruct::LinkAttr
+                | UnsafeConstruct::ExportAttr
+                | UnsafeConstruct::LinkSection
+                | UnsafeConstruct::InlineAsm
+                | UnsafeConstruct::GlobalAsm
+        )
+    }
+
     /// Human-readable construct label for diagnostics.
     #[inline]
     pub const fn label(self) -> &'static str {
@@ -117,12 +239,26 @@ impl fmt::Display for UnsafeConstruct {
     }
 }
 
-/// One finding within a single scanned source file, with 1-based `(line, col)` coordinates.
+/// One finding within a single scanned source file, with 1-based `(line, col)` coordinates
+/// and byte offsets `(byte_start, byte_end)` covering the offending token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SourceFinding {
     pub line: u32,
     pub col: u32,
+    pub byte_start: u32,
+    pub byte_end: u32,
     pub kind: UnsafeConstruct,
+}
+
+/// Per-crate tally of uncovered forbidden constructs across an audited closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateUnsafeCount<'a> {
+    pub package: AString<'a>,
+    pub version: AString<'a>,
+    pub crate_name: AString<'a>,
+    pub total: usize,
+    pub mem_unsafe: usize,
+    pub native_ffi: usize,
 }
 
 /// One concrete occurrence of a forbidden [`UnsafeConstruct`] in an untrusted closure crate.
@@ -135,6 +271,12 @@ pub struct UnsafeSite<'a> {
     pub line: u32,
     pub col: u32,
     pub kind: UnsafeConstruct,
+    /// Self-contained 1–3 line source excerpt (capped to [`MAX_SNIPPET_BYTES`], zero host paths).
+    pub snippet: AString<'a>,
+    /// 0-based line number of the first line of `snippet` within `file`.
+    pub snippet_first_line: u32,
+    /// Byte span `(start, end)` of the offending construct within `snippet`.
+    pub span: (u32, u32),
 }
 
 impl fmt::Display for UnsafeSite<'_> {
@@ -229,9 +371,11 @@ pub struct ClosureCrate<'a> {
 /// Inputs to [`verify_closure_safety`].
 #[derive(Clone, Copy, Debug)]
 pub struct ClosureSafetyInput<'a> {
-    /// Package owning the build script.
+    /// Whether this closure is a build script or a proc-macro crate.
+    pub target_kind: TargetKind,
+    /// Package owning the build script or proc-macro.
     pub script_package: &'a str,
-    /// Version of the package owning the build script.
+    /// Version of the package owning the build script or proc-macro.
     pub script_version: &'a str,
     /// Crates in the compilation closure. Indices `0..untrusted_count` are non-blessed crates
     /// verified for zero `unsafe`; indices `untrusted_count..` are trusted platform crates
@@ -329,23 +473,286 @@ impl<'a> ScriptSafety<'a> {
 /// forbidden constructs without a matching allowlist grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyRefusal<'a> {
+    pub target_kind: TargetKind,
     pub script_package: AString<'a>,
     pub script_version: AString<'a>,
-    /// Uncovered offending sites in deterministic scan order, bounded by [`MAX_REPORTED_SITES`].
+    /// Representative uncovered offending sites (prioritizing `NativeFfi`, then diverse
+    /// highest-count crates), bounded by [`MAX_REPORTED_SITES`].
     pub sites: AVec<'a, UnsafeSite<'a>>,
+    /// Per-crate tally of all uncovered sites, sorted descending by `total`.
+    pub crate_counts: AVec<'a, CrateUnsafeCount<'a>>,
     /// Total number of uncovered offending sites across the untrusted closure.
     pub total_sites: usize,
+    /// Total number of uncovered native FFI / linker / asm sites.
+    pub ffi_sites: usize,
+    /// Coarse risk classification across all uncovered sites.
+    pub class: UnsafeClass,
+}
+
+/// Typed failure when decoding a serialized [`SafetyRefusal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusalDecodeError {
+    pub at: usize,
+    pub what: &'static str,
+}
+
+impl fmt::Display for RefusalDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "blaze_build_script::safety: refusal decode error at byte {}: {}", self.at, self.what)
+    }
+}
+
+impl core::error::Error for RefusalDecodeError {}
+
+impl<'a> SafetyRefusal<'a> {
+    /// Appends a deterministic binary representation (`BSR1`) of this refusal to `out`.
+    pub fn encode(&self, out: &mut AVec<'_, u8>) {
+        out.extend_from_slice(REFUSAL_MAGIC);
+        out.push(self.target_kind.tag());
+        out.push(self.class.tag());
+        put_str(out, self.script_package.as_str());
+        put_str(out, self.script_version.as_str());
+        put_u32(out, u32::try_from(self.total_sites).unwrap_or(u32::MAX));
+        put_u32(out, u32::try_from(self.ffi_sites).unwrap_or(u32::MAX));
+        put_u32(out, u32::try_from(self.crate_counts.len()).unwrap_or(u32::MAX));
+        for c in self.crate_counts.iter() {
+            put_str(out, c.package.as_str());
+            put_str(out, c.version.as_str());
+            put_str(out, c.crate_name.as_str());
+            put_u32(out, u32::try_from(c.total).unwrap_or(u32::MAX));
+            put_u32(out, u32::try_from(c.mem_unsafe).unwrap_or(u32::MAX));
+            put_u32(out, u32::try_from(c.native_ffi).unwrap_or(u32::MAX));
+        }
+        put_u32(out, u32::try_from(self.sites.len()).unwrap_or(u32::MAX));
+        for s in self.sites.iter() {
+            put_str(out, s.package.as_str());
+            put_str(out, s.version.as_str());
+            put_str(out, s.crate_name.as_str());
+            put_str(out, s.file.as_str());
+            put_u32(out, s.line);
+            put_u32(out, s.col);
+            out.push(s.kind.tag());
+            put_str(out, s.snippet.as_str());
+            put_u32(out, s.snippet_first_line);
+            put_u32(out, s.span.0);
+            put_u32(out, s.span.1);
+        }
+    }
+
+    /// Decodes a [`SafetyRefusal`] from its deterministic binary representation (`BSR1`).
+    pub fn decode(bytes: &[u8], alloc: Alloc<'a>) -> Result<SafetyRefusal<'a>, RefusalDecodeError> {
+        let mut r = BinReader { bytes, at: 0 };
+        let magic = r.take(4, "magic header")?;
+        if magic != REFUSAL_MAGIC {
+            return Err(RefusalDecodeError { at: 0, what: "expected BSR1 refusal header" });
+        }
+        let target_at = r.at;
+        let target_kind = TargetKind::from_tag(r.u8("target kind")?)
+            .ok_or(RefusalDecodeError { at: target_at, what: "unknown target kind tag" })?;
+        let class_at = r.at;
+        let class = UnsafeClass::from_tag(r.u8("unsafe class")?)
+            .ok_or(RefusalDecodeError { at: class_at, what: "unknown unsafe class tag" })?;
+        let script_package = String::from_str_in(r.str("script_package")?, alloc);
+        let script_version = String::from_str_in(r.str("script_version")?, alloc);
+        let total_sites = r.u32("total_sites")? as usize;
+        let ffi_sites = r.u32("ffi_sites")? as usize;
+
+        let crate_count_at = r.at;
+        let crate_len = r.u32("crate_counts length")? as usize;
+        if crate_len > MAX_DECODED_CRATES {
+            return Err(RefusalDecodeError { at: crate_count_at, what: "crate_counts exceeds cap" });
+        }
+        let mut crate_counts: AVec<'a, CrateUnsafeCount<'a>> = Vec::with_capacity_in(crate_len, alloc);
+        for _ in 0..crate_len {
+            let package = String::from_str_in(r.str("crate package")?, alloc);
+            let version = String::from_str_in(r.str("crate version")?, alloc);
+            let crate_name = String::from_str_in(r.str("crate_name")?, alloc);
+            let total = r.u32("crate total")? as usize;
+            let mem_unsafe = r.u32("crate mem_unsafe")? as usize;
+            let native_ffi = r.u32("crate native_ffi")? as usize;
+            crate_counts.push(CrateUnsafeCount {
+                package,
+                version,
+                crate_name,
+                total,
+                mem_unsafe,
+                native_ffi,
+            });
+        }
+
+        let site_count_at = r.at;
+        let site_len = r.u32("sites length")? as usize;
+        if site_len > MAX_DECODED_SITES {
+            return Err(RefusalDecodeError { at: site_count_at, what: "sites exceeds cap" });
+        }
+        let mut sites: AVec<'a, UnsafeSite<'a>> = Vec::with_capacity_in(site_len, alloc);
+        for _ in 0..site_len {
+            let package = String::from_str_in(r.str("site package")?, alloc);
+            let version = String::from_str_in(r.str("site version")?, alloc);
+            let crate_name = String::from_str_in(r.str("site crate_name")?, alloc);
+            let file = String::from_str_in(r.str("site file")?, alloc);
+            let line = r.u32("site line")?;
+            let col = r.u32("site col")?;
+            let kind_at = r.at;
+            let kind = UnsafeConstruct::from_tag(r.u8("site kind")?)
+                .ok_or(RefusalDecodeError { at: kind_at, what: "unknown unsafe construct tag" })?;
+            let snippet = String::from_str_in(r.str("site snippet")?, alloc);
+            let snippet_first_line = r.u32("site snippet_first_line")?;
+            let span_at = r.at;
+            let span_start = r.u32("site span start")?;
+            let span_end = r.u32("site span end")?;
+            if span_start > span_end || span_end as usize > snippet.len() {
+                return Err(RefusalDecodeError { at: span_at, what: "site span out of snippet bounds" });
+            }
+            sites.push(UnsafeSite {
+                package,
+                version,
+                crate_name,
+                file,
+                line,
+                col,
+                kind,
+                snippet,
+                snippet_first_line,
+                span: (span_start, span_end),
+            });
+        }
+
+        if r.at != bytes.len() {
+            return Err(RefusalDecodeError { at: r.at, what: "trailing bytes after refusal record" });
+        }
+        Ok(SafetyRefusal {
+            target_kind,
+            script_package,
+            script_version,
+            sites,
+            crate_counts,
+            total_sites,
+            ffi_sites,
+            class,
+        })
+    }
+
+    /// Encodes this refusal as a lowercase hexadecimal UTF-8 string wrapping [`Self::encode`].
+    ///
+    /// Suitable for passing through UTF-8 note/failure channels (such as `Did::FailedSaying` and
+    /// `engine_lines::Entry::Note`) with zero loss of structure.
+    pub fn encode_hex<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
+        let mut raw: AVec<'b, u8> = Vec::new_in(alloc);
+        self.encode(&mut raw);
+        let mut hex = String::with_capacity_in(raw.len() * 2, alloc);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in raw.iter() {
+            hex.push(char::from(HEX[(b >> 4) as usize]));
+            hex.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+        hex
+    }
+
+    /// Decodes a [`SafetyRefusal`] previously encoded with [`Self::encode_hex`].
+    pub fn decode_hex(hex: &str, alloc: Alloc<'a>) -> Result<SafetyRefusal<'a>, RefusalDecodeError> {
+        let b = hex.as_bytes();
+        if !b.len().is_multiple_of(2) {
+            return Err(RefusalDecodeError { at: b.len(), what: "odd hex length" });
+        }
+        let mut raw: AVec<'a, u8> = Vec::with_capacity_in(b.len() / 2, alloc);
+        for (idx, pair) in b.chunks_exact(2).enumerate() {
+            let hi = decode_nibble(pair[0])
+                .ok_or(RefusalDecodeError { at: idx * 2, what: "invalid hex digit" })?;
+            let lo = decode_nibble(pair[1])
+                .ok_or(RefusalDecodeError { at: idx * 2 + 1, what: "invalid hex digit" })?;
+            raw.push((hi << 4) | lo);
+        }
+        Self::decode(raw.as_slice(), alloc)
+    }
+}
+
+#[inline]
+fn decode_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn put_u32(out: &mut AVec<'_, u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn put_str(out: &mut AVec<'_, u8>, s: &str) {
+    put_u32(out, u32::try_from(s.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(s.as_bytes());
+}
+
+struct BinReader<'b> {
+    bytes: &'b [u8],
+    at: usize,
+}
+
+impl<'b> BinReader<'b> {
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'b [u8], RefusalDecodeError> {
+        let end = self.at.checked_add(n).ok_or(RefusalDecodeError { at: self.at, what })?;
+        let slice = self.bytes.get(self.at..end).ok_or(RefusalDecodeError { at: self.at, what })?;
+        self.at = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self, what: &'static str) -> Result<u8, RefusalDecodeError> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn u32(&mut self, what: &'static str) -> Result<u32, RefusalDecodeError> {
+        let b = self.take(4, what)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn str(&mut self, what: &'static str) -> Result<&'b str, RefusalDecodeError> {
+        let len_at = self.at;
+        let len = self.u32(what)? as usize;
+        if len > MAX_DECODED_STR_BYTES {
+            return Err(RefusalDecodeError { at: len_at, what: "string exceeds cap" });
+        }
+        let s_at = self.at;
+        let slice = self.take(len, what)?;
+        core::str::from_utf8(slice).map_err(|_| RefusalDecodeError { at: s_at, what: "invalid UTF-8 string" })
+    }
 }
 
 impl fmt::Display for SafetyRefusal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "refused build script for `{}` v{}: found {} forbidden unsafe construct(s) in untrusted closure:",
-            self.script_package.as_str(),
-            self.script_version.as_str(),
-            self.total_sites
-        )?;
+        let kind_label = self.target_kind.label();
+        let sites_word = if self.total_sites == 1 { "site" } else { "sites" };
+        match self.class {
+            UnsafeClass::MemUnsafeOnly => writeln!(
+                f,
+                "refused {kind_label} for `{}` v{}: found {} forbidden unsafe {sites_word} (memory unsafe only, 0 FFI/syscalls):",
+                self.script_package.as_str(),
+                self.script_version.as_str(),
+                self.total_sites
+            )?,
+            UnsafeClass::NativeFfi => writeln!(
+                f,
+                "refused {kind_label} for `{}` v{}: found {} forbidden unsafe {sites_word} (native FFI/asm: {}):",
+                self.script_package.as_str(),
+                self.script_version.as_str(),
+                self.total_sites,
+                self.ffi_sites
+            )?,
+        }
+        if !self.crate_counts.is_empty() {
+            write!(f, "  crates: ")?;
+            for (i, c) in self.crate_counts.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{} ({})", c.package.as_str(), c.total)?;
+            }
+            writeln!(f)?;
+        }
         for site in self.sites.iter() {
             writeln!(f, "  - {site}")?;
         }
@@ -358,7 +765,7 @@ impl fmt::Display for SafetyRefusal<'_> {
         {
             write!(
                 f,
-                "to allow this build script explicitly, add `{pkg}` (or `{}`) under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml, or pass `--allow-unsafe-script={pkg}` (or `--allow-unsafe-script={}@{}`)",
+                "to allow this {kind_label} explicitly, add `{pkg}` (or `{}`) under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml, or pass `--allow-unsafe-script={pkg}` (or `--allow-unsafe-script={}@{}`)",
                 first.package.as_str(),
                 first.package.as_str(),
                 first.version.as_str(),
@@ -366,21 +773,21 @@ impl fmt::Display for SafetyRefusal<'_> {
         } else {
             write!(
                 f,
-                "to allow this build script explicitly, add `{pkg}` under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml, or pass `--allow-unsafe-script={pkg}`"
+                "to allow this {kind_label} explicitly, add `{pkg}` under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml, or pass `--allow-unsafe-script={pkg}`"
             )
         }
     }
 }
 
 /// Verifies every non-blessed crate (`krate_idx < input.untrusted_count`) in a build-script
-/// closure and mints the sealed [`ScriptSafety`] proof or returns [`SafetyRefusal`].
+/// or proc-macro closure and mints the sealed [`ScriptSafety`] proof or returns [`SafetyRefusal`].
 ///
 /// - Returns `Ok(ScriptSafety::VerifiedSafe { closure_proof, .. })` **only** when zero
 ///   forbidden constructs exist across every untrusted crate in `0..input.untrusted_count`.
 /// - Returns `Ok(ScriptSafety::AllowlistedUnsafe { .. })` when findings exist and every
-///   offending crate (or the build script itself) is authorized by `input.allowlist`.
-/// - Returns `Err(SafetyRefusal)` naming every uncovered crate/file:line:col and the exact
-///   allowlist remedies otherwise.
+///   offending crate (or the owning package itself) is authorized by `input.allowlist`.
+/// - Returns `Err(SafetyRefusal)` with per-crate rollups, FFI classification, representative
+///   inline source snippets, and actionable allowlist guidance otherwise.
 pub fn verify_closure_safety<'a>(
     input: &ClosureSafetyInput<'_>,
     alloc: Alloc<'a>,
@@ -393,8 +800,16 @@ pub fn verify_closure_safety<'a>(
         .update(&u64::try_from(untrusted_len).unwrap_or(u64::MAX).to_le_bytes());
 
     let mut first_covered: Option<(AllowlistSource, Option<&str>, UnsafeSite<'a>)> = None;
-    let mut uncovered_sites: AVec<'a, UnsafeSite<'a>> = Vec::new_in(alloc);
     let mut uncovered_total: usize = 0;
+    let mut uncovered_ffi: usize = 0;
+
+    // Per-crate accumulator: (tally, up to 2 NativeFfi candidates, up to 2 MemUnsafe candidates).
+    struct CrateBucket<'a> {
+        count: CrateUnsafeCount<'a>,
+        ffi_sites: AVec<'a, UnsafeSite<'a>>,
+        mem_sites: AVec<'a, UnsafeSite<'a>>,
+    }
+    let mut buckets: AVec<'a, CrateBucket<'a>> = Vec::new_in(alloc);
 
     for (krate_idx, krate) in input.crates.iter().enumerate() {
         if krate_idx >= input.untrusted_count {
@@ -414,6 +829,8 @@ pub fn verify_closure_safety<'a>(
             krate.version,
         );
 
+        let mut bucket_idx: Option<usize> = None;
+
         for file in krate.files {
             hasher.part(file.path.as_bytes()).part(file.source.as_bytes());
 
@@ -424,14 +841,60 @@ pub fn verify_closure_safety<'a>(
                             first_covered = Some((
                                 grant.source,
                                 grant.reason,
-                                make_site(krate, file.path, hit, alloc),
+                                make_site(krate, file.path, file.source, hit, alloc),
                             ));
                         }
                     }
                     None => {
                         uncovered_total += 1;
-                        if uncovered_sites.len() < MAX_REPORTED_SITES {
-                            uncovered_sites.push(make_site(krate, file.path, hit, alloc));
+                        let is_ffi = hit.kind.is_native_ffi();
+                        if is_ffi {
+                            uncovered_ffi += 1;
+                        }
+                        let idx = match bucket_idx {
+                            Some(i) => i,
+                            None => {
+                                // Merge if the same (package, version, crate_name) appears across units.
+                                let existing = buckets.iter().position(|b| {
+                                    b.count.package.as_str() == krate.package
+                                        && b.count.version.as_str() == krate.version
+                                        && b.count.crate_name.as_str() == krate.crate_name
+                                });
+                                let i = match existing {
+                                    Some(i) => i,
+                                    None => {
+                                        let i = buckets.len();
+                                        buckets.push(CrateBucket {
+                                            count: CrateUnsafeCount {
+                                                package: String::from_str_in(krate.package, alloc),
+                                                version: String::from_str_in(krate.version, alloc),
+                                                crate_name: String::from_str_in(krate.crate_name, alloc),
+                                                total: 0,
+                                                mem_unsafe: 0,
+                                                native_ffi: 0,
+                                            },
+                                            ffi_sites: Vec::new_in(alloc),
+                                            mem_sites: Vec::new_in(alloc),
+                                        });
+                                        i
+                                    }
+                                };
+                                bucket_idx = Some(i);
+                                i
+                            }
+                        };
+                        let b = &mut buckets[idx];
+                        b.count.total += 1;
+                        if is_ffi {
+                            b.count.native_ffi += 1;
+                            if b.ffi_sites.len() < 2 {
+                                b.ffi_sites.push(make_site(krate, file.path, file.source, hit, alloc));
+                            }
+                        } else {
+                            b.count.mem_unsafe += 1;
+                            if b.mem_sites.len() < 2 {
+                                b.mem_sites.push(make_site(krate, file.path, file.source, hit, alloc));
+                            }
                         }
                     }
                 }
@@ -440,11 +903,86 @@ pub fn verify_closure_safety<'a>(
     }
 
     if uncovered_total > 0 {
+        // Sort crates descending by total sites, then native_ffi, then ascending by identity (Rule 25).
+        buckets.sort_unstable_by(|a, b| {
+            b.count
+                .total
+                .cmp(&a.count.total)
+                .then_with(|| b.count.native_ffi.cmp(&a.count.native_ffi))
+                .then_with(|| a.count.package.as_str().cmp(b.count.package.as_str()))
+                .then_with(|| a.count.version.as_str().cmp(b.count.version.as_str()))
+                .then_with(|| a.count.crate_name.as_str().cmp(b.count.crate_name.as_str()))
+        });
+
+        // Select up to `MAX_REPORTED_SITES` representative sites:
+        // 1. First NativeFfi site from each crate (diverse FFI crates first)
+        // 2. Remaining NativeFfi sites
+        // 3. First MemUnsafe site from each crate not yet represented
+        // 4. Remaining MemUnsafe sites
+        let mut selected: AVec<'a, UnsafeSite<'a>> = Vec::with_capacity_in(MAX_REPORTED_SITES, alloc);
+        let mut crate_has_site: AVec<'a, bool> = Vec::with_capacity_in(buckets.len(), alloc);
+        crate_has_site.resize(buckets.len(), false);
+        let mut ffi_cursor: AVec<'a, usize> = Vec::with_capacity_in(buckets.len(), alloc);
+        ffi_cursor.resize(buckets.len(), 0);
+        let mut mem_cursor: AVec<'a, usize> = Vec::with_capacity_in(buckets.len(), alloc);
+        mem_cursor.resize(buckets.len(), 0);
+
+        for (i, b) in buckets.iter().enumerate() {
+            if selected.len() >= MAX_REPORTED_SITES {
+                break;
+            }
+            if let Some(site) = b.ffi_sites.first() {
+                selected.push(site.clone());
+                crate_has_site[i] = true;
+                ffi_cursor[i] = 1;
+            }
+        }
+        for (i, b) in buckets.iter().enumerate() {
+            while selected.len() < MAX_REPORTED_SITES && ffi_cursor[i] < b.ffi_sites.len() {
+                selected.push(b.ffi_sites[ffi_cursor[i]].clone());
+                crate_has_site[i] = true;
+                ffi_cursor[i] += 1;
+            }
+        }
+        for (i, b) in buckets.iter().enumerate() {
+            if selected.len() >= MAX_REPORTED_SITES {
+                break;
+            }
+            if !crate_has_site[i]
+                && let Some(site) = b.mem_sites.first()
+            {
+                selected.push(site.clone());
+                crate_has_site[i] = true;
+                mem_cursor[i] = 1;
+            }
+        }
+        for (i, b) in buckets.iter().enumerate() {
+            while selected.len() < MAX_REPORTED_SITES && mem_cursor[i] < b.mem_sites.len() {
+                selected.push(b.mem_sites[mem_cursor[i]].clone());
+                mem_cursor[i] += 1;
+            }
+        }
+
+        let mut crate_counts: AVec<'a, CrateUnsafeCount<'a>> = Vec::with_capacity_in(buckets.len(), alloc);
+        for b in buckets.into_iter() {
+            crate_counts.push(b.count);
+        }
+
+        let class = if uncovered_ffi > 0 {
+            UnsafeClass::NativeFfi
+        } else {
+            UnsafeClass::MemUnsafeOnly
+        };
+
         return Err(SafetyRefusal {
+            target_kind: input.target_kind,
             script_package: String::from_str_in(input.script_package, alloc),
             script_version: String::from_str_in(input.script_version, alloc),
-            sites: uncovered_sites,
+            sites: selected,
+            crate_counts,
             total_sites: uncovered_total,
+            ffi_sites: uncovered_ffi,
+            class,
         });
     }
 
@@ -466,9 +1004,11 @@ pub fn verify_closure_safety<'a>(
 fn make_site<'a>(
     krate: &ClosureCrate<'_>,
     file_path: &str,
+    source: &str,
     hit: SourceFinding,
     alloc: Alloc<'a>,
 ) -> UnsafeSite<'a> {
+    let (snippet, snippet_first_line, span) = extract_snippet(source, hit, alloc);
     UnsafeSite {
         package: String::from_str_in(krate.package, alloc),
         version: String::from_str_in(krate.version, alloc),
@@ -477,7 +1017,92 @@ fn make_site<'a>(
         line: hit.line,
         col: hit.col,
         kind: hit.kind,
+        snippet,
+        snippet_first_line,
+        span,
     }
+}
+
+/// Extracts a bounded 1–2 line UTF-8 snippet around `hit` from `source`, returning
+/// `(snippet, snippet_first_line_0based, (span_start, span_end))`.
+fn extract_snippet<'a>(
+    source: &str,
+    hit: SourceFinding,
+    alloc: Alloc<'a>,
+) -> (AString<'a>, u32, (u32, u32)) {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let raw_start = (hit.byte_start as usize).min(len);
+    let raw_end = (hit.byte_end as usize).clamp(raw_start, len);
+    let start = floor_char_boundary(source, raw_start);
+    let end = ceil_char_boundary(source, raw_end).max(start);
+
+    let cur_line_start = bytes[..start].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let mut cur_line_end = bytes[end..].iter().position(|&b| b == b'\n').map_or(len, |i| end + i);
+    if cur_line_end > cur_line_start && bytes[cur_line_end - 1] == b'\r' {
+        cur_line_end -= 1;
+    }
+
+    let hit_line_0 = hit.line.saturating_sub(1);
+
+    // Try including 1 preceding non-blank context line when it fits comfortably within `MAX_SNIPPET_BYTES`.
+    if cur_line_start > 0 && cur_line_end.saturating_sub(cur_line_start) <= MAX_SNIPPET_BYTES {
+        let prev_end_raw = cur_line_start - 1;
+        let prev_line_start = bytes[..prev_end_raw].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let prev_end = if prev_end_raw > prev_line_start && bytes[prev_end_raw - 1] == b'\r' {
+            prev_end_raw - 1
+        } else {
+            prev_end_raw
+        };
+        let prev_non_blank = bytes[prev_line_start..prev_end].iter().any(|&b| !b.is_ascii_whitespace());
+        let combined_len = (prev_end - prev_line_start) + 1 + (cur_line_end - cur_line_start);
+        if prev_non_blank && combined_len <= MAX_SNIPPET_BYTES && hit_line_0 > 0 {
+            let mut out = String::with_capacity_in(combined_len, alloc);
+            out.push_str(&source[prev_line_start..prev_end]);
+            out.push('\n');
+            let prefix_len = out.len();
+            out.push_str(&source[cur_line_start..cur_line_end]);
+            let s0 = u32::try_from(prefix_len + (start - cur_line_start)).unwrap_or(0);
+            let s1 = u32::try_from(prefix_len + (end - cur_line_start).min(cur_line_end - cur_line_start)).unwrap_or(s0);
+            return (out, hit_line_0 - 1, (s0, s1.max(s0)));
+        }
+    }
+
+    // Single line: keep exact line prefix when the span ends within `MAX_SNIPPET_BYTES`,
+    // otherwise window around the offending token on valid UTF-8 boundaries.
+    let (win_start, win_end) = if cur_line_end.saturating_sub(cur_line_start) <= MAX_SNIPPET_BYTES {
+        (cur_line_start, cur_line_end)
+    } else if end.saturating_sub(cur_line_start) <= MAX_SNIPPET_BYTES {
+        (cur_line_start, floor_char_boundary(source, cur_line_start + MAX_SNIPPET_BYTES).min(cur_line_end))
+    } else {
+        let half = MAX_SNIPPET_BYTES / 2;
+        let ws = ceil_char_boundary(source, start.saturating_sub(half).max(cur_line_start));
+        let we = floor_char_boundary(source, (ws + MAX_SNIPPET_BYTES).min(cur_line_end)).max(end.min(cur_line_end));
+        (ws.min(start), we.max(start))
+    };
+
+    let snippet = String::from_str_in(&source[win_start..win_end], alloc);
+    let s0 = u32::try_from(start.saturating_sub(win_start).min(snippet.len())).unwrap_or(0);
+    let s1 = u32::try_from(end.saturating_sub(win_start).min(snippet.len())).unwrap_or(s0);
+    (snippet, hit_line_0, (s0, s1.max(s0)))
+}
+
+#[inline]
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[inline]
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 /// Finds the highest-precedence grant covering `(krate_package, krate_version)` within
@@ -552,6 +1177,45 @@ struct Token<'s> {
     kind: TokenKind<'s>,
     line: u32,
     col: u32,
+    byte_start: u32,
+    byte_end: u32,
+}
+
+impl Token<'_> {
+    #[inline]
+    const fn span(&self) -> Span {
+        Span { line: self.line, col: self.col, start: self.byte_start, end: self.byte_end }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    line: u32,
+    col: u32,
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    #[inline]
+    const fn finding(self, kind: UnsafeConstruct) -> SourceFinding {
+        SourceFinding {
+            line: self.line,
+            col: self.col,
+            byte_start: self.start,
+            byte_end: self.end,
+            kind,
+        }
+    }
+
+    #[inline]
+    const fn extended_to(self, other: Span) -> Span {
+        if other.line == self.line && other.end >= self.end {
+            Span { line: self.line, col: self.col, start: self.start, end: other.end }
+        } else {
+            self
+        }
+    }
 }
 
 struct Lexer<'s> {
@@ -744,6 +1408,7 @@ impl<'s> Lexer<'s> {
         self.skip_trivia();
         let line = self.line;
         let col = self.col;
+        let byte_start = u32::try_from(self.pos).unwrap_or(u32::MAX);
         let b = self.peek_byte()?;
 
         let kind = match b {
@@ -807,7 +1472,8 @@ impl<'s> Lexer<'s> {
             }
         };
 
-        Some(Token { kind, line, col })
+        let byte_end = u32::try_from(self.pos).unwrap_or(u32::MAX);
+        Some(Token { kind, line, col, byte_start, byte_end })
     }
 
     fn lex_quote(&mut self) -> TokenKind<'s> {
@@ -959,21 +1625,21 @@ fn is_ident_continue(ch: char) -> bool {
 enum After {
     Nothing,
     /// Saw `unsafe` outside an attribute.
-    Unsafe { line: u32, col: u32 },
+    Unsafe { span: Span },
     /// Saw `unsafe(` outside an attribute (blaze scoped `unsafe(caps) { ... }`).
-    UnsafeScoped { line: u32, col: u32, depth: u32 },
+    UnsafeScoped { span: Span, depth: u32 },
     /// Saw `extern` (optionally preceded by `unsafe`) and optionally an ABI string.
     Extern {
-        unsafe_at: Option<(u32, u32)>,
-        extern_at: (u32, u32),
+        unsafe_at: Option<Span>,
+        extern_at: Span,
         abi_is_rust: Option<bool>,
     },
     /// Saw `static` outside an attribute: a following `mut` is `StaticMut`.
-    Static { line: u32, col: u32 },
+    Static { span: Span },
     /// Saw `asm`, `naked_asm`, or `global_asm`.
-    AsmName { kind: UnsafeConstruct, line: u32, col: u32 },
+    AsmName { kind: UnsafeConstruct, span: Span },
     /// Saw `asm!`, `naked_asm!`, or `global_asm!`.
-    AsmBang { kind: UnsafeConstruct, line: u32, col: u32 },
+    AsmBang { kind: UnsafeConstruct, span: Span },
     /// Saw `#` or `#!`: a following `[` opens an attribute.
     Pound,
 }
@@ -985,8 +1651,7 @@ enum AttrHead {
     Name {
         construct: Option<UnsafeConstruct>,
         is_cfg_attr: bool,
-        line: u32,
-        col: u32,
+        span: Span,
     },
     Done,
 }
@@ -1005,7 +1670,7 @@ struct InAttr {
 impl InAttr {
     fn feed(&mut self, tok: Token<'_>, on_finding: &mut impl FnMut(SourceFinding)) {
         let mut opens_cfg_attr = false;
-        if let AttrHead::Name { construct, is_cfg_attr, line, col } = self.head {
+        if let AttrHead::Name { construct, is_cfg_attr, span } = self.head {
             self.head = AttrHead::Done;
             match tok.kind {
                 // Path-qualified attribute (`#[clippy::...]`, `#[rustfmt::...]`), not bare built-in.
@@ -1017,7 +1682,7 @@ impl InAttr {
                         let already_reported_unsafe_attr =
                             kind == UnsafeConstruct::UnsafeAttr && self.unsafe_wrapper_depth.is_some();
                         if !already_reported_unsafe_attr {
-                            on_finding(SourceFinding { line, col, kind });
+                            on_finding(span.finding(kind));
                         }
                     }
                 }
@@ -1032,11 +1697,7 @@ impl InAttr {
                         Some(bit) => self.cfg_attr_heads |= bit,
                         None => {
                             // Fail-closed if `cfg_attr` is nested past 63 delimiter levels.
-                            on_finding(SourceFinding {
-                                line: tok.line,
-                                col: tok.col,
-                                kind: UnsafeConstruct::UnsafeAttr,
-                            });
+                            on_finding(tok.span().finding(UnsafeConstruct::UnsafeAttr));
                         }
                     }
                 }
@@ -1060,11 +1721,7 @@ impl InAttr {
                 self.head = AttrHead::Expect;
             }
             TokenKind::Ident("unsafe") if matches!(self.head, AttrHead::Expect) => {
-                on_finding(SourceFinding {
-                    line: tok.line,
-                    col: tok.col,
-                    kind: UnsafeConstruct::UnsafeAttr,
-                });
+                on_finding(tok.span().finding(UnsafeConstruct::UnsafeAttr));
                 self.head = AttrHead::Unsafe;
             }
             TokenKind::Ident(name) | TokenKind::RawIdent(name)
@@ -1073,8 +1730,7 @@ impl InAttr {
                 self.head = AttrHead::Name {
                     construct: classify_attr_name(name),
                     is_cfg_attr: name == "cfg_attr",
-                    line: tok.line,
-                    col: tok.col,
+                    span: tok.span(),
                 };
             }
             _ if matches!(self.head, AttrHead::Expect | AttrHead::Unsafe) => {
@@ -1127,55 +1783,55 @@ impl TokenScan {
 
         let consumed = match (self.after, tok.kind) {
             // `unsafe { ... }`
-            (After::Unsafe { line, col }, TokenKind::LCurly) => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+            (After::Unsafe { span }, TokenKind::LCurly) => {
+                on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                 self.after = After::Nothing;
                 true
             }
             // `unsafe(caps) { ... }` (blaze scoped unsafe block)
-            (After::Unsafe { line, col }, TokenKind::LParen) => {
-                self.after = After::UnsafeScoped { line, col, depth: 1 };
+            (After::Unsafe { span }, TokenKind::LParen) => {
+                self.after = After::UnsafeScoped { span, depth: 1 };
                 true
             }
             // `unsafe fn`
-            (After::Unsafe { line, col }, TokenKind::Ident("fn")) => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeFn });
+            (After::Unsafe { span }, TokenKind::Ident("fn")) => {
+                on_finding(span.finding(UnsafeConstruct::UnsafeFn));
                 self.after = After::Nothing;
                 true
             }
             // `unsafe impl`
-            (After::Unsafe { line, col }, TokenKind::Ident("impl")) => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeImpl });
+            (After::Unsafe { span }, TokenKind::Ident("impl")) => {
+                on_finding(span.finding(UnsafeConstruct::UnsafeImpl));
                 self.after = After::Nothing;
                 true
             }
             // `unsafe trait`
-            (After::Unsafe { line, col }, TokenKind::Ident("trait")) => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeTrait });
+            (After::Unsafe { span }, TokenKind::Ident("trait")) => {
+                on_finding(span.finding(UnsafeConstruct::UnsafeTrait));
                 self.after = After::Nothing;
                 true
             }
             // `unsafe extern ...`
-            (After::Unsafe { line, col }, TokenKind::Ident("extern")) => {
+            (After::Unsafe { span }, TokenKind::Ident("extern")) => {
                 self.after = After::Extern {
-                    unsafe_at: Some((line, col)),
-                    extern_at: (tok.line, tok.col),
+                    unsafe_at: Some(span),
+                    extern_at: tok.span(),
                     abi_is_rust: None,
                 };
                 true
             }
             // Inside `unsafe(...)`: track balanced parens, then emit `UnsafeBlock`.
-            (After::UnsafeScoped { line, col, depth }, TokenKind::LParen) => {
-                self.after = After::UnsafeScoped { line, col, depth: depth.saturating_add(1) };
+            (After::UnsafeScoped { span, depth }, TokenKind::LParen) => {
+                self.after = After::UnsafeScoped { span, depth: depth.saturating_add(1) };
                 true
             }
-            (After::UnsafeScoped { line, col, depth }, TokenKind::RParen) => {
+            (After::UnsafeScoped { span, depth }, TokenKind::RParen) => {
                 let next_depth = depth.saturating_sub(1);
                 if next_depth == 0 {
-                    on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+                    on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                     self.after = After::Nothing;
                 } else {
-                    self.after = After::UnsafeScoped { line, col, depth: next_depth };
+                    self.after = After::UnsafeScoped { span, depth: next_depth };
                 }
                 true
             }
@@ -1187,8 +1843,8 @@ impl TokenScan {
             | (After::UnsafeScoped { .. }, _)
             | (After::Pound, TokenKind::Bang) => true,
             // Any other token after `unsafe`: fail-closed as `UnsafeBlock` and re-process `tok`.
-            (After::Unsafe { line, col }, _) => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+            (After::Unsafe { span }, _) => {
+                on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                 self.after = After::Nothing;
                 false
             }
@@ -1207,67 +1863,62 @@ impl TokenScan {
             }
             // `extern { ... }`, `extern "<abi>" { ... }`, `unsafe extern "<abi>" { ... }`
             (After::Extern { unsafe_at, extern_at, .. }, TokenKind::LCurly) => {
-                let (line, col) = unsafe_at.unwrap_or(extern_at);
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::ExternBlock });
+                let span = match unsafe_at {
+                    Some(u) => u.extended_to(extern_at),
+                    None => extern_at,
+                };
+                on_finding(span.finding(UnsafeConstruct::ExternBlock));
                 self.after = After::Nothing;
                 true
             }
             // `extern fn ...`, `extern "<abi>" fn ...`, `unsafe extern "<abi>" fn ...`
             (After::Extern { unsafe_at, extern_at, abi_is_rust }, TokenKind::Ident("fn")) => {
-                if let Some((line, col)) = unsafe_at {
-                    on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeFn });
+                if let Some(span) = unsafe_at {
+                    on_finding(span.finding(UnsafeConstruct::UnsafeFn));
                 }
                 if abi_is_rust != Some(true) {
-                    on_finding(SourceFinding {
-                        line: extern_at.0,
-                        col: extern_at.1,
-                        kind: UnsafeConstruct::ExternFn,
-                    });
+                    on_finding(extern_at.finding(UnsafeConstruct::ExternFn));
                 }
                 self.after = After::Nothing;
                 true
             }
             // `extern crate foo;` (safe unless preceded by `unsafe`)
             (After::Extern { unsafe_at, abi_is_rust: None, .. }, TokenKind::Ident("crate")) => {
-                if let Some((line, col)) = unsafe_at {
-                    on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+                if let Some(span) = unsafe_at {
+                    on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                 }
                 self.after = After::Nothing;
                 true
             }
             // Any other token after `extern`: flush pending unsafe/non-Rust ABI and re-process `tok`.
             (After::Extern { unsafe_at, extern_at, abi_is_rust }, _) => {
-                if let Some((line, col)) = unsafe_at {
-                    on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+                if let Some(span) = unsafe_at {
+                    on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                 }
                 if abi_is_rust == Some(false) {
-                    on_finding(SourceFinding {
-                        line: extern_at.0,
-                        col: extern_at.1,
-                        kind: UnsafeConstruct::ExternFn,
-                    });
+                    on_finding(extern_at.finding(UnsafeConstruct::ExternFn));
                 }
                 self.after = After::Nothing;
                 false
             }
 
             // `static mut`
-            (After::Static { line, col }, TokenKind::Ident("mut")) => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::StaticMut });
+            (After::Static { span }, TokenKind::Ident("mut")) => {
+                on_finding(span.extended_to(tok.span()).finding(UnsafeConstruct::StaticMut));
                 self.after = After::Nothing;
                 true
             }
 
             // `asm!` / `naked_asm!` / `global_asm!`
-            (After::AsmName { kind, line, col }, TokenKind::Bang) => {
-                self.after = After::AsmBang { kind, line, col };
+            (After::AsmName { kind, span }, TokenKind::Bang) => {
+                self.after = After::AsmBang { kind, span: span.extended_to(tok.span()) };
                 true
             }
             (
-                After::AsmBang { kind, line, col },
+                After::AsmBang { kind, span },
                 TokenKind::LParen | TokenKind::LBrack | TokenKind::LCurly,
             ) => {
-                on_finding(SourceFinding { line, col, kind });
+                on_finding(span.finding(kind));
                 self.after = After::Nothing;
                 true
             }
@@ -1306,20 +1957,20 @@ impl TokenScan {
 
     fn feed_asm_only(&mut self, tok: Token<'_>, on_finding: &mut impl FnMut(SourceFinding)) {
         match (self.after, tok.kind) {
-            (After::AsmName { kind, line, col }, TokenKind::Bang) => {
-                self.after = After::AsmBang { kind, line, col };
+            (After::AsmName { kind, span }, TokenKind::Bang) => {
+                self.after = After::AsmBang { kind, span: span.extended_to(tok.span()) };
             }
             (
-                After::AsmBang { kind, line, col },
+                After::AsmBang { kind, span },
                 TokenKind::LParen | TokenKind::LBrack | TokenKind::LCurly,
             ) => {
-                on_finding(SourceFinding { line, col, kind });
+                on_finding(span.finding(kind));
                 self.after = After::Nothing;
             }
             _ => match tok.kind {
                 TokenKind::Ident(name) | TokenKind::RawIdent(name) => {
                     if let Some(kind) = classify_asm_name(name) {
-                        self.after = After::AsmName { kind, line: tok.line, col: tok.col };
+                        self.after = After::AsmName { kind, span: tok.span() };
                     } else {
                         self.after = After::Nothing;
                     }
@@ -1333,15 +1984,15 @@ impl TokenScan {
 
     fn start_after(&mut self, tok: Token<'_>) {
         self.after = match tok.kind {
-            TokenKind::Ident("unsafe") => After::Unsafe { line: tok.line, col: tok.col },
+            TokenKind::Ident("unsafe") => After::Unsafe { span: tok.span() },
             TokenKind::Ident("extern") => After::Extern {
                 unsafe_at: None,
-                extern_at: (tok.line, tok.col),
+                extern_at: tok.span(),
                 abi_is_rust: None,
             },
-            TokenKind::Ident("static") => After::Static { line: tok.line, col: tok.col },
+            TokenKind::Ident("static") => After::Static { span: tok.span() },
             TokenKind::Ident(name) | TokenKind::RawIdent(name) => match classify_asm_name(name) {
-                Some(kind) => After::AsmName { kind, line: tok.line, col: tok.col },
+                Some(kind) => After::AsmName { kind, span: tok.span() },
                 None => After::Nothing,
             },
             TokenKind::Pound => After::Pound,
@@ -1351,19 +2002,15 @@ impl TokenScan {
 
     fn finish(&mut self, on_finding: &mut impl FnMut(SourceFinding)) {
         match self.after {
-            After::Unsafe { line, col } | After::UnsafeScoped { line, col, .. } => {
-                on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+            After::Unsafe { span } | After::UnsafeScoped { span, .. } => {
+                on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
             }
             After::Extern { unsafe_at, extern_at, abi_is_rust } => {
-                if let Some((line, col)) = unsafe_at {
-                    on_finding(SourceFinding { line, col, kind: UnsafeConstruct::UnsafeBlock });
+                if let Some(span) = unsafe_at {
+                    on_finding(span.finding(UnsafeConstruct::UnsafeBlock));
                 }
                 if abi_is_rust == Some(false) {
-                    on_finding(SourceFinding {
-                        line: extern_at.0,
-                        col: extern_at.1,
-                        kind: UnsafeConstruct::ExternFn,
-                    });
+                    on_finding(extern_at.finding(UnsafeConstruct::ExternFn));
                 }
             }
             After::Nothing
@@ -1383,8 +2030,8 @@ mod tests {
 
     use super::{
         AllowlistGrant, AllowlistSource, ClosureCrate, ClosureFile, ClosureSafetyInput,
-        ScriptSafety, SourceFinding, UnsafeConstruct, scan_source_for_unsafe,
-        verify_closure_safety,
+        MAX_REPORTED_SITES, MAX_SNIPPET_BYTES, SafetyRefusal, ScriptSafety, TargetKind,
+        UnsafeClass, UnsafeConstruct, scan_source_for_unsafe, verify_closure_safety,
     };
 
     #[test]
@@ -1513,11 +2160,22 @@ mod tests {
 
         for &(src, expected) in cases {
             let hits = scan_source_for_unsafe(src, alloc);
-            let mut want = Vec::with_capacity_in(expected.len(), alloc);
-            for &(line, col, kind) in expected {
-                want.push(SourceFinding { line, col, kind });
+            let mut got = Vec::with_capacity_in(hits.len(), alloc);
+            for h in hits.iter() {
+                assert!(
+                    h.byte_start < h.byte_end && (h.byte_end as usize) <= src.len(),
+                    "invalid byte span {:?} for source {src:?}",
+                    h
+                );
+                assert!(
+                    src.is_char_boundary(h.byte_start as usize)
+                        && src.is_char_boundary(h.byte_end as usize),
+                    "non-UTF8 boundary span {:?} for source {src:?}",
+                    h
+                );
+                got.push((h.line, h.col, h.kind));
             }
-            assert_eq!(hits.as_slice(), want.as_slice(), "source: {src:?}");
+            assert_eq!(got.as_slice(), expected, "source: {src:?}");
         }
 
         // Verify our table covered all 13 `UnsafeConstruct` variants.
@@ -1575,18 +2233,18 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         // Trailing escaped backslash closes normal string, so `unsafe {}` after it IS live code.
-        let hits = scan_source_for_unsafe("fn f() { let _ = \"foo\\\\\"; unsafe {} }", alloc);
-        assert_eq!(
-            hits.as_slice(),
-            &[SourceFinding { line: 1, col: 27, kind: UnsafeConstruct::UnsafeBlock }]
-        );
+        let src1 = "fn f() { let _ = \"foo\\\\\"; unsafe {} }";
+        let hits = scan_source_for_unsafe(src1, alloc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].line, hits[0].col, hits[0].kind), (1, 27, UnsafeConstruct::UnsafeBlock));
+        assert_eq!(&src1[hits[0].byte_start as usize..hits[0].byte_end as usize], "unsafe");
 
         // Raw strings have no backslash escapes, so `r"foo\"` closes before `unsafe {}`.
-        let hits = scan_source_for_unsafe("fn f() { let _ = r\"foo\\\"; unsafe {} }", alloc);
-        assert_eq!(
-            hits.as_slice(),
-            &[SourceFinding { line: 1, col: 27, kind: UnsafeConstruct::UnsafeBlock }]
-        );
+        let src2 = "fn f() { let _ = r\"foo\\\"; unsafe {} }";
+        let hits = scan_source_for_unsafe(src2, alloc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].line, hits[0].col, hits[0].kind), (1, 27, UnsafeConstruct::UnsafeBlock));
+        assert_eq!(&src2[hits[0].byte_start as usize..hits[0].byte_end as usize], "unsafe");
     }
 
     #[test]
@@ -1629,6 +2287,7 @@ mod tests {
         ];
 
         let input = ClosureSafetyInput {
+            target_kind: TargetKind::BuildScript,
             script_package: "my-app",
             script_version: "0.1.0",
             crates: &crates,
@@ -1687,6 +2346,7 @@ mod tests {
             },
         ];
         let clean_input = ClosureSafetyInput {
+            target_kind: TargetKind::BuildScript,
             script_package: "clean-pkg",
             script_version: "1.0.0",
             crates: &clean_crates,
@@ -1724,6 +2384,7 @@ mod tests {
         }];
         let err = verify_closure_safety(
             &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
                 script_package: "app",
                 script_version: "0.1.0",
                 crates: &dirty_crates,
@@ -1743,6 +2404,7 @@ mod tests {
         }];
         let allowed = verify_closure_safety(
             &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
                 script_package: "app",
                 script_version: "0.1.0",
                 crates: &dirty_crates,
@@ -1771,6 +2433,7 @@ mod tests {
         }];
         let allowed_cli = verify_closure_safety(
             &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
                 script_package: "app",
                 script_version: "0.1.0",
                 crates: &dirty_crates,
@@ -1791,6 +2454,7 @@ mod tests {
         }];
         let allowed_all = verify_closure_safety(
             &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
                 script_package: "app",
                 script_version: "0.1.0",
                 crates: &dirty_crates,
@@ -1821,6 +2485,7 @@ mod tests {
         }];
         let refusal = verify_closure_safety(
             &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
                 script_package: "my-app",
                 script_version: "0.1.0",
                 crates: &crates,
@@ -1954,6 +2619,7 @@ mod tests {
             let allowlist: &[AllowlistGrant<'_>] = if allow_script { &grant } else { &[] };
 
             let input = ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
                 script_package: "script-root",
                 script_version: "0.1.0",
                 crates: crates.as_slice(),
@@ -1983,5 +2649,139 @@ mod tests {
                 assert!(!refusal.sites.is_empty());
             }
         });
+    }
+
+    #[test]
+    fn refusal_rollup_ffi_priority_snippets_and_codec_roundtrip() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let syn_files = [ClosureFile {
+            path: "src/buffer.rs",
+            source: "pub fn begin(ptr: *const u8) -> u8 {\n    unsafe { *ptr }\n}\npub unsafe fn a() {}\npub unsafe fn b() {}\n",
+        }];
+        let pm2_files = [ClosureFile {
+            path: "src/fallback.rs",
+            source: "struct S;\nunsafe impl Send for S {}\n",
+        }];
+        let ffi_files = [ClosureFile {
+            path: "src/sys.rs",
+            source: "// native binding\nextern \"C\" {\n    fn c_call();\n}\n",
+        }];
+
+        // 1. ProcMacro with only memory-unsafe constructs -> MemUnsafeOnly, sorted by count desc.
+        let mem_crates = [
+            ClosureCrate { package: "proc-macro2", version: "1.0.95", crate_name: "proc_macro2", files: &pm2_files },
+            ClosureCrate { package: "syn", version: "2.0.100", crate_name: "syn", files: &syn_files },
+        ];
+        let mem_refusal = verify_closure_safety(
+            &ClosureSafetyInput {
+                target_kind: TargetKind::ProcMacro,
+                script_package: "serde_derive",
+                script_version: "1.0.229",
+                crates: &mem_crates,
+                untrusted_count: 2,
+                allowlist: &[],
+            },
+            alloc,
+        )
+        .expect_err("mem-unsafe proc-macro must be refused");
+        assert_eq!(mem_refusal.target_kind, TargetKind::ProcMacro);
+        assert_eq!(mem_refusal.class, UnsafeClass::MemUnsafeOnly);
+        assert_eq!(mem_refusal.total_sites, 4);
+        assert_eq!(mem_refusal.ffi_sites, 0);
+        assert_eq!(mem_refusal.crate_counts.len(), 2);
+        assert_eq!(mem_refusal.crate_counts[0].package.as_str(), "syn");
+        assert_eq!(mem_refusal.crate_counts[0].total, 3);
+        assert_eq!(mem_refusal.crate_counts[1].package.as_str(), "proc-macro2");
+        assert_eq!(mem_refusal.crate_counts[1].total, 1);
+        // Diverse crates: first site from syn, second from proc-macro2.
+        assert_eq!(mem_refusal.sites[0].package.as_str(), "syn");
+        assert_eq!(mem_refusal.sites[1].package.as_str(), "proc-macro2");
+        assert!(mem_refusal.sites.len() <= MAX_REPORTED_SITES);
+        // Snippet for syn line 2 includes preceding context line 1 -> snippet_first_line == 0.
+        let s0 = &mem_refusal.sites[0];
+        assert_eq!(s0.line, 2);
+        assert_eq!(s0.snippet_first_line, 0);
+        assert_eq!(&s0.snippet.as_str()[s0.span.0 as usize..s0.span.1 as usize], "unsafe");
+        assert!(s0.snippet.len() <= MAX_SNIPPET_BYTES);
+        // Display names `proc-macro`, never `build script`.
+        let disp = format_in!(alloc, "{mem_refusal}");
+        assert!(disp.as_str().contains("proc-macro `serde_derive`") || disp.as_str().contains("refused proc-macro for `serde_derive`"), "{disp}");
+        assert!(!disp.as_str().contains("build script"), "{disp}");
+
+        // 2. BuildScript with FFI dep -> NativeFfi, and FFI site prioritized first.
+        let ffi_crates = [
+            ClosureCrate { package: "syn", version: "2.0.100", crate_name: "syn", files: &syn_files },
+            ClosureCrate { package: "sys-dep", version: "0.1.0", crate_name: "sys_dep", files: &ffi_files },
+        ];
+        let ffi_refusal = verify_closure_safety(
+            &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
+                script_package: "pcre2-sys",
+                script_version: "0.2.10",
+                crates: &ffi_crates,
+                untrusted_count: 2,
+                allowlist: &[],
+            },
+            alloc,
+        )
+        .expect_err("ffi build script must be refused");
+        assert_eq!(ffi_refusal.target_kind, TargetKind::BuildScript);
+        assert_eq!(ffi_refusal.class, UnsafeClass::NativeFfi);
+        assert_eq!(ffi_refusal.ffi_sites, 1);
+        assert_eq!(ffi_refusal.sites[0].package.as_str(), "sys-dep");
+        assert!(ffi_refusal.sites[0].kind.is_native_ffi());
+        assert_eq!(
+            &ffi_refusal.sites[0].snippet.as_str()[ffi_refusal.sites[0].span.0 as usize..ffi_refusal.sites[0].span.1 as usize],
+            "extern"
+        );
+
+        // 3. Deterministic binary & hex round-trip.
+        let mut raw = Vec::new_in(alloc);
+        ffi_refusal.encode(&mut raw);
+        let decoded = SafetyRefusal::decode(raw.as_slice(), alloc).expect("binary decode");
+        assert_eq!(decoded, ffi_refusal);
+
+        let hex = mem_refusal.encode_hex(alloc);
+        let decoded_hex = SafetyRefusal::decode_hex(hex.as_str(), alloc).expect("hex decode");
+        assert_eq!(decoded_hex, mem_refusal);
+
+        // Malformed inputs fail cleanly with typed error.
+        assert!(SafetyRefusal::decode(b"BAD!", alloc).is_err());
+        assert!(SafetyRefusal::decode_hex("abc", alloc).is_err());
+        assert!(SafetyRefusal::decode_hex("zzzz", alloc).is_err());
+    }
+
+    #[test]
+    fn long_line_snippet_is_bounded_and_span_stays_in_bounds() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut long = String::new_in(alloc);
+        long.push_str("fn f() { let _ = \"");
+        for _ in 0..300 {
+            long.push('a');
+        }
+        long.push_str("\"; unsafe { 1 } }\n");
+        let files = [ClosureFile { path: "src/long.rs", source: long.as_str() }];
+        let crates = [ClosureCrate {
+            package: "minified",
+            version: "0.1.0",
+            crate_name: "minified",
+            files: &files,
+        }];
+        let refusal = verify_closure_safety(
+            &ClosureSafetyInput {
+                target_kind: TargetKind::BuildScript,
+                script_package: "minified",
+                script_version: "0.1.0",
+                crates: &crates,
+                untrusted_count: 1,
+                allowlist: &[],
+            },
+            alloc,
+        )
+        .expect_err("must refuse");
+        let site = &refusal.sites[0];
+        assert!(site.snippet.len() <= MAX_SNIPPET_BYTES + 16, "snippet len {}", site.snippet.len());
+        assert_eq!(&site.snippet.as_str()[site.span.0 as usize..site.span.1 as usize], "unsafe");
     }
 }

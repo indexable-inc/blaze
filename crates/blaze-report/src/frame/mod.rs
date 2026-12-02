@@ -233,12 +233,14 @@ pub fn background(colorfgbg: Option<&str>) -> Background {
 }
 
 /// A file a finding names: how it is shown (from the workspace), its absolute path (for a
-/// link) and its bytes.
+/// link), its bytes, and the 0-based line number of its first line (0 for a whole file, or
+/// the line offset for a self-contained snippet).
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     pub shown: &'a str,
     pub absolute: &'a str,
     pub text: &'a [u8],
+    pub first_line: u32,
 }
 
 /// A range of a file's bytes, `start..end` (file-relative: the printer adds the item's place
@@ -443,6 +445,7 @@ pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
 fn lines_into(out: &mut AString<'_>, input: &Input<'_>, finding: &Finding<'_>) {
     let source = &input.sources[finding.file as usize];
     let (line, col) = line_col(source.text, finding.primary.start);
+    let line = line.saturating_add(source.first_line);
     let mut pen = Pen::new(out, Caps::LINES);
     pen.safe(Style::PLAIN, source.shown);
     pen.out.str(":").int(line).str(":").int(col).str(": ").str(finding.severity.label());
@@ -735,4 +738,444 @@ fn duration(buf: &mut [u8; 24], nanos: u64) -> &str {
 
 pub(crate) fn digits(n: u32) -> u32 {
     n.checked_ilog10().unwrap_or(0) + 1
+}
+
+/// What kind of host-executed module was refused for un-allowlisted `unsafe`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnsafeBlockedTarget {
+    BuildScript,
+    ProcMacro,
+}
+
+impl UnsafeBlockedTarget {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BuildScript => "build script",
+            Self::ProcMacro => "proc-macro",
+        }
+    }
+}
+
+/// One crate's `unsafe` tally inside an `error[unsafe-blocked]` report.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnsafeBlockedCrate<'a> {
+    pub package: &'a str,
+    pub version: &'a str,
+    pub crate_name: &'a str,
+    pub total: u32,
+    pub mem_unsafe: u32,
+    pub native_ffi: u32,
+}
+
+/// One representative inline source snippet inside an `error[unsafe-blocked]` report.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnsafeBlockedSite<'a> {
+    pub package: &'a str,
+    pub version: &'a str,
+    pub file: &'a str,
+    pub line: u32,
+    pub col: u32,
+    pub kind_label: &'a str,
+    pub is_native_ffi: bool,
+    pub snippet: &'a str,
+    pub snippet_first_line: u32,
+    pub span: (u32, u32),
+}
+
+/// Cascaded crates and items folded under an `error[unsafe-blocked]` refusal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct UnsafeBlockedImpact {
+    pub crates: u32,
+    pub items: u32,
+}
+
+/// Borrowed input to [`unsafe_blocked`], [`unsafe_blocked_agent`], and [`unsafe_blocked_json`].
+#[derive(Clone, Copy, Debug)]
+pub struct UnsafeBlocked<'a> {
+    pub target: UnsafeBlockedTarget,
+    pub package: &'a str,
+    pub version: &'a str,
+    pub total_sites: u32,
+    pub ffi_sites: u32,
+    pub crates: &'a [UnsafeBlockedCrate<'a>],
+    pub sites: &'a [UnsafeBlockedSite<'a>],
+    pub impact: Option<UnsafeBlockedImpact>,
+    /// Subcommand shown in the one-off CLI remedy (defaults to `"check"` when empty).
+    pub command: &'a str,
+}
+
+/// Maximum inline source snippet frames drawn per `error[unsafe-blocked]` report.
+const UNSAFE_BLOCKED_SHOWN_SITES: usize = 3;
+
+/// Maximum crates listed in the grouped `crates:` rollup before `(+N more)`.
+const UNSAFE_BLOCKED_SHOWN_CRATES: usize = 8;
+
+/// Draws an `error[unsafe-blocked]` diagnostic in `Form::Frames` (terminal with inline
+/// highlighted Rust snippet frames, grouped crate rollup, 2-line `how to fix:` box, and
+/// optional 1-line `blocked:` impact footer) or `Form::Lines` (plain greppable lines with zero
+/// ANSI escapes).
+pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Caps, alloc: Alloc<'_>) {
+    let cmd = if info.command.is_empty() { "check" } else { info.command };
+    let sites_word = if info.total_sites == 1 { "site" } else { "sites" };
+    let ffi_word = if info.ffi_sites == 1 { "site" } else { "sites" };
+
+    if caps.form == Form::Lines {
+        let mut pen = Pen::new(out, Caps::LINES);
+        pen.out.str("error[unsafe-blocked]: ").str(info.target.label()).str(" `");
+        pen.safe(Style::PLAIN, info.package);
+        pen.out.str("` v");
+        pen.safe(Style::PLAIN, info.version);
+        pen.out.str(" uses `unsafe` (").int(info.total_sites).str(" ").str(sites_word).str(", ");
+        if info.ffi_sites == 0 {
+            pen.out.str("memory unsafe only, 0 FFI/syscalls)");
+        } else {
+            pen.out.str("native FFI/asm (").int(info.ffi_sites).str(" ").str(ffi_word).str("))");
+        }
+        if !info.crates.is_empty() {
+            pen.out.str("; crates: ");
+            write_crate_rollup_plain(&mut pen, info.crates);
+        }
+        pen.end();
+
+        for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
+            pen.out.str("  at ");
+            pen.safe(Style::PLAIN, site.package);
+            pen.out.str(" v");
+            pen.safe(Style::PLAIN, site.version);
+            pen.out.str(" ");
+            pen.safe(Style::PLAIN, site.file);
+            pen.out.str(":").int(site.line).str(":").int(site.col).str(": ");
+            pen.safe(Style::PLAIN, site.kind_label);
+            pen.end();
+        }
+
+        pen.out.str("  fix: blaze ").str(cmd).str(" --allow-unsafe-script=");
+        pen.safe(Style::PLAIN, info.package);
+        pen.out.str("  (or add `");
+        pen.safe(Style::PLAIN, info.package);
+        pen.out.str("` under `[workspace.metadata.blaze.unsafe-scripts]` in Cargo.toml)");
+        pen.end();
+
+        if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
+            write_blocked_footer(&mut pen, impact, false);
+        }
+        return;
+    }
+
+    let dot = if caps.unicode { " · " } else { " - " };
+    let err_bold = Style { bold: true, ..Style { fg: Ink::Error.colour(), ..Style::PLAIN } };
+    let note_bold = Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } };
+
+    // 1. Headline: `error[unsafe-blocked]  proc-macro `serde_derive` v1.0.229 uses `unsafe` (...)`
+    {
+        let mut pen = Pen::new(out, caps);
+        pen.put(err_bold, "error[unsafe-blocked]", 21);
+        pen.spaces(2);
+        pen.put(Style::PLAIN, info.target.label(), info.target.label().len() as u32);
+        pen.spaces(1);
+        pen.put(Style::DIM, "`", 1);
+        pen.safe(Style::BOLD, info.package);
+        pen.put(Style::DIM, "`", 1);
+        pen.put(Style::DIM, " v", 2);
+        pen.safe(Style::DIM, info.version);
+        pen.put(Style::PLAIN, " uses ", 6);
+        pen.put(Style::DIM, "`", 1);
+        pen.put(Style::BOLD, "unsafe", 6);
+        pen.put(Style::DIM, "`", 1);
+        pen.put(Style::DIM, " (", 2);
+        pen.style(Style::PLAIN);
+        pen.out.int(info.total_sites).str(" ").str(sites_word);
+        pen.cols += digits(info.total_sites) + 1 + sites_word.len() as u32;
+        pen.put(Style::DIM, dot, 3);
+        if info.ffi_sites == 0 {
+            pen.put(Style::DIM, "memory unsafe only, 0 FFI/syscalls)", 35);
+        } else {
+            pen.put(err_bold, "native FFI/asm (", 16);
+            pen.style(err_bold);
+            pen.out.int(info.ffi_sites).str(" ").str(ffi_word).str(")");
+            pen.cols += digits(info.ffi_sites) + 2 + ffi_word.len() as u32;
+            pen.put(Style::DIM, ")", 1);
+        }
+        pen.end();
+
+        // 2. Grouped crate rollup: `  crates: syn (49), proc-macro2 (6), unicode-ident (2)`
+        if !info.crates.is_empty() {
+            pen.spaces(2);
+            pen.put(Style::DIM, "crates: ", 8);
+            for (i, krate) in info.crates.iter().take(UNSAFE_BLOCKED_SHOWN_CRATES).enumerate() {
+                if i > 0 {
+                    pen.put(Style::DIM, ", ", 2);
+                }
+                pen.safe(Style::PLAIN, krate.package);
+                pen.put(Style::DIM, " (", 2);
+                pen.style(Style::DIM);
+                pen.out.int(krate.total);
+                pen.cols += digits(krate.total);
+                if krate.native_ffi > 0 {
+                    pen.put(Style::DIM, dot, 3);
+                    pen.style(Style { fg: Ink::Error.colour(), ..Style::PLAIN });
+                    pen.out.int(krate.native_ffi).str(" FFI");
+                    pen.cols += digits(krate.native_ffi) + 4;
+                }
+                pen.put(Style::DIM, ")", 1);
+            }
+            if info.crates.len() > UNSAFE_BLOCKED_SHOWN_CRATES {
+                let extra = (info.crates.len() - UNSAFE_BLOCKED_SHOWN_CRATES) as u32;
+                pen.put(Style::DIM, ", +", 3);
+                pen.style(Style::DIM);
+                pen.out.int(extra).str(" more");
+                pen.cols += digits(extra) + 5;
+            }
+            pen.end();
+        }
+    }
+
+    // 3. Top 3 inline highlighted source snippet frames via `draw::snippet` (Rule 30).
+    for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
+        if site.snippet.is_empty() {
+            continue;
+        }
+        let text = site.snippet.as_bytes();
+        let start = site.span.0.min(text.len() as u32);
+        let end = site.span.1.clamp(start, text.len() as u32);
+        let mut shown_buf = AString::new_in(alloc);
+        shown_buf.push_str(site.package);
+        if !site.version.is_empty() {
+            shown_buf.push_str(" v");
+            shown_buf.push_str(site.version);
+        }
+        shown_buf.push_str(dot);
+        shown_buf.push_str(site.file);
+
+        let source = Source {
+            shown: shown_buf.as_str(),
+            absolute: "",
+            text,
+            first_line: site.snippet_first_line,
+        };
+        let finding = Finding {
+            severity: Severity::Error,
+            rule: "",
+            message: "",
+            file: 0,
+            item: None,
+            primary: Mark { start, end, label: site.kind_label },
+            secondary: &[],
+            fix: &[],
+        };
+        let input = Input {
+            findings: core::slice::from_ref(&finding),
+            sources: core::slice::from_ref(&source),
+            link: LINK_FILE,
+            fixes: Fixes::ByHand,
+            ids: &[],
+        };
+        draw::snippet(out, &input, caps, alloc);
+    }
+
+    // 4. Crisp 2-line `how to fix:` box.
+    {
+        let mut pen = Pen::new(out, caps);
+        pen.spaces(2);
+        pen.put(note_bold, "how to fix:", 11);
+        pen.end();
+
+        pen.spaces(4);
+        pen.put(Style::DIM, "once:      ", 11);
+        pen.put(Style::BOLD, "blaze ", 6);
+        pen.safe(Style::BOLD, cmd);
+        pen.put(Style::BOLD, " --allow-unsafe-script=", 23);
+        pen.safe(Style::BOLD, info.package);
+        pen.end();
+
+        pen.spaces(4);
+        pen.put(Style::DIM, "workspace: ", 11);
+        pen.put(Style::PLAIN, "add ", 4);
+        pen.put(Style::DIM, "`", 1);
+        pen.safe(Style::BOLD, info.package);
+        pen.put(Style::DIM, "`", 1);
+        pen.put(Style::PLAIN, " under ", 7);
+        pen.put(Style::DIM, "`", 1);
+        pen.put(Style::PLAIN, "[workspace.metadata.blaze.unsafe-scripts]", 41);
+        pen.put(Style::DIM, "`", 1);
+        pen.put(Style::PLAIN, " in Cargo.toml", 14);
+        pen.end();
+
+        // 5. Optional 1-line `blocked:` impact footer.
+        if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
+            write_blocked_footer(&mut pen, impact, true);
+        }
+    }
+}
+
+/// Compact, escape-free `View::Agent` representation of [`UnsafeBlocked`].
+pub fn unsafe_blocked_agent(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
+    let cmd = if info.command.is_empty() { "check" } else { info.command };
+    let sites_word = if info.total_sites == 1 { "site" } else { "sites" };
+    let ffi_word = if info.ffi_sites == 1 { "site" } else { "sites" };
+    let mut pen = Pen::new(out, Caps::LINES);
+    pen.out.str("error[unsafe-blocked]  ").str(info.target.label()).str(" `");
+    pen.safe(Style::PLAIN, info.package);
+    pen.out.str("` v");
+    pen.safe(Style::PLAIN, info.version);
+    pen.out.str("  ").int(info.total_sites).str(" ").str(sites_word).str(" (");
+    if info.ffi_sites == 0 {
+        pen.out.str("memory unsafe only, 0 FFI/syscalls)");
+    } else {
+        pen.out.str("native FFI/asm: ").int(info.ffi_sites).str(" ").str(ffi_word).str(")");
+    }
+    if !info.crates.is_empty() {
+        pen.out.str("  crates: ");
+        write_crate_rollup_plain(&mut pen, info.crates);
+    }
+    pen.end();
+
+    for site in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES) {
+        pen.out.str("  at ");
+        pen.safe(Style::PLAIN, site.package);
+        pen.out.str(" v");
+        pen.safe(Style::PLAIN, site.version);
+        pen.out.str(" ");
+        pen.safe(Style::PLAIN, site.file);
+        pen.out.str(":").int(site.line).str(":").int(site.col).str(" (");
+        pen.safe(Style::PLAIN, site.kind_label);
+        pen.out.str(")");
+        if let Some(code_line) = focused_snippet_line(site.snippet, site.span.0) {
+            pen.out.str(": ");
+            pen.safe(Style::PLAIN, code_line.trim());
+        }
+        pen.end();
+    }
+
+    pen.out.str("  fix: blaze ").str(cmd).str(" --allow-unsafe-script=");
+    pen.safe(Style::PLAIN, info.package);
+    pen.out.str("  |  [workspace.metadata.blaze.unsafe-scripts]");
+    pen.end();
+
+    if let Some(impact) = info.impact.filter(|i| i.crates > 0 || i.items > 0) {
+        write_blocked_footer(&mut pen, impact, false);
+    }
+}
+
+/// Structured single-line JSON (`View::Json`) representation of [`UnsafeBlocked`].
+pub fn unsafe_blocked_json(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
+    out.str("{\"severity\":\"error\",\"code\":\"unsafe-blocked\",\"target\":");
+    plain::json_str(out, info.target.label());
+    out.str(",\"package\":");
+    plain::json_str(out, info.package);
+    out.str(",\"version\":");
+    plain::json_str(out, info.version);
+    out.str(",\"total_sites\":").int(info.total_sites);
+    out.str(",\"ffi_sites\":").int(info.ffi_sites);
+    out.str(",\"class\":");
+    plain::json_str(out, if info.ffi_sites == 0 { "mem-unsafe-only" } else { "native-ffi" });
+    out.str(",\"crates\":[");
+    for (i, krate) in info.crates.iter().enumerate() {
+        if i > 0 {
+            out.str(",");
+        }
+        out.str("{\"package\":");
+        plain::json_str(out, krate.package);
+        out.str(",\"version\":");
+        plain::json_str(out, krate.version);
+        out.str(",\"crate_name\":");
+        plain::json_str(out, krate.crate_name);
+        out.str(",\"total\":").int(krate.total);
+        out.str(",\"mem_unsafe\":").int(krate.mem_unsafe);
+        out.str(",\"native_ffi\":").int(krate.native_ffi);
+        out.str("}");
+    }
+    out.str("],\"sites\":[");
+    for (i, site) in info.sites.iter().take(UNSAFE_BLOCKED_SHOWN_SITES).enumerate() {
+        if i > 0 {
+            out.str(",");
+        }
+        out.str("{\"package\":");
+        plain::json_str(out, site.package);
+        out.str(",\"version\":");
+        plain::json_str(out, site.version);
+        out.str(",\"file\":");
+        plain::json_str(out, site.file);
+        out.str(",\"line\":").int(site.line);
+        out.str(",\"col\":").int(site.col);
+        out.str(",\"kind\":");
+        plain::json_str(out, site.kind_label);
+        out.str(",\"native_ffi\":");
+        out.str(if site.is_native_ffi { "true" } else { "false" });
+        out.str(",\"snippet\":");
+        plain::json_str(out, site.snippet);
+        out.str("}");
+    }
+    out.str("],\"blocked\":");
+    match info.impact.filter(|i| i.crates > 0 || i.items > 0) {
+        Some(impact) => {
+            out.str("{\"crates\":").int(impact.crates).str(",\"items\":").int(impact.items).str("}");
+        }
+        None => {
+            out.str("null");
+        }
+    }
+    out.str(",\"fix_flag\":\"--allow-unsafe-script=");
+    // Package names are Cargo identifiers, escape via json_str inner chars cleanly.
+    for c in info.package.chars() {
+        if c == '"' || c == '\\' || c.is_control() {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    out.str("\"}\n");
+}
+
+fn write_crate_rollup_plain(pen: &mut Pen<'_, '_>, crates: &[UnsafeBlockedCrate<'_>]) {
+    for (i, krate) in crates.iter().take(UNSAFE_BLOCKED_SHOWN_CRATES).enumerate() {
+        if i > 0 {
+            pen.out.str(", ");
+        }
+        pen.safe(Style::PLAIN, krate.package);
+        pen.out.str(" (").int(krate.total);
+        if krate.native_ffi > 0 {
+            pen.out.str(", ").int(krate.native_ffi).str(" FFI");
+        }
+        pen.out.str(")");
+    }
+    if crates.len() > UNSAFE_BLOCKED_SHOWN_CRATES {
+        let extra = (crates.len() - UNSAFE_BLOCKED_SHOWN_CRATES) as u32;
+        pen.out.str(", +").int(extra).str(" more");
+    }
+}
+
+fn write_blocked_footer(pen: &mut Pen<'_, '_>, impact: UnsafeBlockedImpact, styled: bool) {
+    let lead_style = if styled { Style::DIM } else { Style::PLAIN };
+    pen.spaces(2);
+    pen.put(lead_style, "blocked: ", 9);
+    pen.style(lead_style);
+    if impact.crates > 0 {
+        let word = if impact.crates == 1 { " crate" } else { " crates" };
+        pen.out.int(impact.crates).str(word);
+        pen.cols += digits(impact.crates) + word.len() as u32;
+        if impact.items > 0 {
+            pen.out.str(", ");
+            pen.cols += 2;
+        }
+    }
+    if impact.items > 0 {
+        let word = if impact.items == 1 { " item" } else { " items" };
+        pen.out.int(impact.items).str(word);
+        pen.cols += digits(impact.items) + word.len() as u32;
+    }
+    pen.put(lead_style, " not checked because of this refusal (--each shows all)", 55);
+    pen.end();
+}
+
+fn focused_snippet_line(snippet: &str, byte_start: u32) -> Option<&str> {
+    if snippet.is_empty() {
+        return None;
+    }
+    let at = (byte_start as usize).min(snippet.len());
+    let bytes = snippet.as_bytes();
+    let line_start = bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let line_end = bytes[at..].iter().position(|&b| b == b'\n').map_or(snippet.len(), |i| at + i);
+    snippet.get(line_start..line_end)
 }

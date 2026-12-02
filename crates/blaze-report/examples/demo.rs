@@ -95,14 +95,14 @@ fn main() {
     long.push_str("    total.finish(rows.len() as u64, \"rows folded into one total, ready for the report\")\n}\n");
 
     let sources = [
-        Source { shown: "src/main.rs", absolute: &main_path, text: main_rs.as_bytes() },
-        Source { shown: "Cargo.toml", absolute: &manifest_path, text: manifest.as_bytes() },
-        Source { shown: "src/ledger.rs", absolute: "/tmp/demo/src/ledger.rs", text: ledger.as_bytes() },
-        Source { shown: "src/run.rs", absolute: "/tmp/demo/src/run.rs", text: run.as_bytes() },
-        Source { shown: "src/fold.rs", absolute: "/tmp/demo/src/fold.rs", text: long.as_bytes() },
-        Source { shown: "src/names.rs", absolute: "/tmp/demo/src/names.rs", text: lint.as_bytes() },
-        Source { shown: "src/last.rs", absolute: "/tmp/demo/src/last.rs", text: borrow.as_bytes() },
-        Source { shown: "src/area.rs", absolute: "/tmp/demo/src/area.rs", text: area.as_bytes() },
+        Source { shown: "src/main.rs", absolute: &main_path, text: main_rs.as_bytes(), first_line: 0 },
+        Source { shown: "Cargo.toml", absolute: &manifest_path, text: manifest.as_bytes(), first_line: 0 },
+        Source { shown: "src/ledger.rs", absolute: "/tmp/demo/src/ledger.rs", text: ledger.as_bytes(), first_line: 0 },
+        Source { shown: "src/run.rs", absolute: "/tmp/demo/src/run.rs", text: run.as_bytes(), first_line: 0 },
+        Source { shown: "src/fold.rs", absolute: "/tmp/demo/src/fold.rs", text: long.as_bytes(), first_line: 0 },
+        Source { shown: "src/names.rs", absolute: "/tmp/demo/src/names.rs", text: lint.as_bytes(), first_line: 0 },
+        Source { shown: "src/last.rs", absolute: "/tmp/demo/src/last.rs", text: borrow.as_bytes(), first_line: 0 },
+        Source { shown: "src/area.rs", absolute: "/tmp/demo/src/area.rs", text: area.as_bytes(), first_line: 0 },
     ];
 
     // The owner's `?`: worded by the table, as the CLI will.

@@ -1006,7 +1006,7 @@ fn drawing<'a>(
         secondary: if secondary.is_some() { &others } else { &[] },
         fix: if fix.is_some() { &edits } else { &[] },
     };
-    let sources = [Source { shown: path, absolute: absolute.as_str(), text }];
+    let sources = [Source { shown: path, absolute: absolute.as_str(), text, first_line: 0 }];
     let ids = [id];
     let input = Input { findings: core::slice::from_ref(&finding), sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &ids };
     let mut drawn = AString::new_in(alloc);
@@ -1021,6 +1021,107 @@ fn drawing<'a>(
         blaze_report::frame::help(&mut drawn, reason.as_str(), text, None, shown.caps).map_err(|_| CliError::Text { what: "a fix's range is outside its file" })?;
     }
     Ok(drawn)
+}
+
+/// One `error[unsafe-blocked]` refusal, drawn natively via `blaze_report::frame::unsafe_blocked`
+/// (with grouped crate rollup, top 3 inline highlighted Rust source frames, 2-line `how to fix:`
+/// box, and optional 1-line `blocked:` impact footer) across `Person`, `Agent`, and `Json` views.
+pub(crate) fn unsafe_blocked(
+    cx: &Cx,
+    refusal: &blaze_build_script::safety::SafetyRefusal<'_>,
+    encoded_key: &str,
+    impact: Option<blaze_report::frame::UnsafeBlockedImpact>,
+    shown: &mut Shown<'_>,
+    frame: &Frame,
+    out: &impl RenderOutput,
+) -> Result<(), CliError> {
+    let lead_gap = frame_gap(shown);
+    shown.counts.failures += 1;
+    if shown.quiet {
+        return Ok(());
+    }
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+    out.block(
+        cx,
+        || {
+            let mut h = blaze_ids::Hasher::new("blaze-cli rendered unsafe-blocked 1");
+            h.part(encoded_key.as_bytes());
+            h.update(&[u8::from(lead_gap)]);
+            match impact {
+                Some(imp) => {
+                    h.update(&[1]);
+                    h.update(&imp.crates.to_le_bytes());
+                    h.update(&imp.items.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+            h.finish()
+        },
+        || {
+            let mut crates: blaze_own::AVec<'_, blaze_report::frame::UnsafeBlockedCrate<'_>> =
+                blaze_own::AVec::with_capacity_in(refusal.crate_counts.len(), alloc);
+            for c in refusal.crate_counts.iter() {
+                crates.push(blaze_report::frame::UnsafeBlockedCrate {
+                    package: c.package.as_str(),
+                    version: c.version.as_str(),
+                    crate_name: c.crate_name.as_str(),
+                    total: u32::try_from(c.total).unwrap_or(u32::MAX),
+                    mem_unsafe: u32::try_from(c.mem_unsafe).unwrap_or(u32::MAX),
+                    native_ffi: u32::try_from(c.native_ffi).unwrap_or(u32::MAX),
+                });
+            }
+            let mut sites: blaze_own::AVec<'_, blaze_report::frame::UnsafeBlockedSite<'_>> =
+                blaze_own::AVec::with_capacity_in(refusal.sites.len(), alloc);
+            for s in refusal.sites.iter() {
+                sites.push(blaze_report::frame::UnsafeBlockedSite {
+                    package: s.package.as_str(),
+                    version: s.version.as_str(),
+                    file: s.file.as_str(),
+                    line: s.line,
+                    col: s.col,
+                    kind_label: s.kind.label(),
+                    is_native_ffi: s.kind.is_native_ffi(),
+                    snippet: s.snippet.as_str(),
+                    snippet_first_line: s.snippet_first_line,
+                    span: s.span,
+                });
+            }
+            let target = match refusal.target_kind {
+                blaze_build_script::safety::TargetKind::BuildScript => {
+                    blaze_report::frame::UnsafeBlockedTarget::BuildScript
+                }
+                blaze_build_script::safety::TargetKind::ProcMacro => {
+                    blaze_report::frame::UnsafeBlockedTarget::ProcMacro
+                }
+            };
+            let info = blaze_report::frame::UnsafeBlocked {
+                target,
+                package: refusal.script_package.as_str(),
+                version: refusal.script_version.as_str(),
+                total_sites: u32::try_from(refusal.total_sites).unwrap_or(u32::MAX),
+                ffi_sites: u32::try_from(refusal.ffi_sites).unwrap_or(u32::MAX),
+                crates: crates.as_slice(),
+                sites: sites.as_slice(),
+                impact,
+                command: "check",
+            };
+            let mut drawn = AString::new_in(alloc);
+            match shown.view {
+                View::Json => blaze_report::frame::unsafe_blocked_json(&mut drawn, &info),
+                View::Agent => blaze_report::frame::unsafe_blocked_agent(&mut drawn, &info),
+                View::Person => {
+                    if lead_gap {
+                        drawn.push_str("\n");
+                    }
+                    blaze_report::frame::unsafe_blocked(&mut drawn, &info, shown.caps, alloc);
+                }
+            }
+            Ok(drawn)
+        },
+    )
 }
 
 /// A note about the command, not about a place in a file: one quiet line after the findings,

@@ -29,7 +29,7 @@
 use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc};
-use blaze_surface::{CrateRootBuilder, DefKind, Namespace, Path, PathKind, Rename, ScopeBuilder, ScopeError, Unresolved, UseForm, UseSite};
+use blaze_surface::{CallRole, CallShape, CrateRootBuilder, DefKind, Namespace, Path, PathKind, Rename, ScopeBuilder, ScopeError, Unresolved, UseForm, UseSite};
 
 use crate::names::{self, PathError, VariantHit, Why, World, Written};
 use crate::resolve::CrateNames;
@@ -59,6 +59,12 @@ pub struct WaitsOn<'c, 'a> {
     whole: HashMap<ItemKey, &'c str, Alloc<'c>>,
     /// One name of a module that waits (a named import of it failed so).
     named: HashMap<(ItemKey, &'a str), &'c str, Alloc<'c>>,
+    /// Macro calls that belong to an item (`decl.item == Some(idx)`): maps `call -> (fragment, shape, role, item)`.
+    call_items: HashMap<ItemKey, (ItemKey, CallShape, CallRole, u32), Alloc<'c>>,
+    /// Items `(fragment, item)` on which a `#[derive(...)]` macro failed on a waited crate:
+    /// single-segment helper / after-derive attributes on those items wait on that crate too
+    /// (since the derive never resolved to register its `attributes(...)` helpers).
+    waited_derive_items: HashMap<(ItemKey, u32), &'c str, Alloc<'c>>,
     alloc: Alloc<'c>,
 }
 
@@ -68,7 +74,15 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
     /// is marked: a mark only ever adds, and of two crates a mark could name the lesser name is
     /// kept, so the marks are the same in any map order (rule 25).
     pub fn of(names: &'c CrateNames<'a>, failed: &'c [FailedDep<'c>], alloc: Alloc<'c>) -> WaitsOn<'c, 'a> {
-        let mut w = WaitsOn { names, failed, whole: HashMap::new_in(alloc), named: HashMap::new_in(alloc), alloc };
+        let mut w = WaitsOn {
+            names,
+            failed,
+            whole: HashMap::new_in(alloc),
+            named: HashMap::new_in(alloc),
+            call_items: HashMap::new_in(alloc),
+            waited_derive_items: HashMap::new_in(alloc),
+            alloc,
+        };
         if failed.is_empty() {
             return w;
         }
@@ -101,6 +115,58 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
                 break;
             }
         }
+        // Index item-attached macro calls (`derive`, `AfterDerive`, `Keep`, and variant/field
+        // helper checks) so an unresolved single-segment helper attribute on an item with a
+        // waited derive is attributed to that failed dependency instead of a fake `not found`.
+        let mut keep_calls: HashMap<(ItemKey, u32), ItemKey, Alloc<'c>> = HashMap::new_in(alloc);
+        for (&module, (_, decls)) in names.decls.iter() {
+            for decl in decls.calls.iter() {
+                if let Some(item) = decl.item {
+                    w.call_items.insert(decl.call, (module, decl.kind, decl.role, item));
+                    if decl.role == CallRole::Keep {
+                        keep_calls.insert((module, item), decl.call);
+                    }
+                }
+            }
+        }
+        for (&exp_call, exp) in names.expansions.iter() {
+            let Some(decls) = exp.decls() else { continue };
+            for decl in decls.calls.iter() {
+                if let Some(item) = decl.item {
+                    w.call_items.insert(decl.call, (exp_call, decl.kind, decl.role, item));
+                    if decl.role == CallRole::Keep {
+                        keep_calls.insert((exp_call, item), decl.call);
+                    }
+                }
+            }
+        }
+        for (&module, r) in names.done.iter() {
+            for error in r.scope.errors.iter() {
+                let ScopeError::Macro { call, path, segment, why } = error else { continue };
+                let Some(&(fragment, CallShape::Derive, _, item)) = w.call_items.get(call) else { continue };
+                let Some(krate) = w.cause(module, path, *segment as usize, *why) else { continue };
+                keep_least(&mut w.waited_derive_items, (fragment, item), krate);
+                // Propagate across multi-stage `Keep` expansions of the same derived item (Rule 18 bound).
+                let mut cur_frag = fragment;
+                let mut cur_item = item;
+                for _ in 0..64 {
+                    let Some(&next_frag) = keep_calls.get(&(cur_frag, cur_item)) else { break };
+                    let Some(decls) = names.expansions.get(&next_frag).and_then(|e| e.decls()) else { break };
+                    let mut next_item = None;
+                    for decl in decls.calls.iter() {
+                        if let Some(it) = decl.item {
+                            keep_least(&mut w.waited_derive_items, (next_frag, it), krate);
+                            if decl.role == CallRole::Keep {
+                                next_item = Some(it);
+                            }
+                        }
+                    }
+                    let Some(it) = next_item else { break };
+                    cur_frag = next_frag;
+                    cur_item = it;
+                }
+            }
+        }
         w
     }
 
@@ -108,7 +174,22 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
     /// as the resolver gave it.
     pub fn waits_on(&self, module: ItemKey, error: &ScopeError<&'a str, Path<'a, &'a str>>) -> Option<&'c str> {
         match error {
-            ScopeError::Import { path, segment, why, .. } | ScopeError::Macro { path, segment, why, .. } => self.cause(module, path, *segment as usize, *why),
+            ScopeError::Import { path, segment, why, .. } => self.cause(module, path, *segment as usize, *why),
+            ScopeError::Macro { call, path, segment, why } => {
+                if let Some(krate) = self.cause(module, path, *segment as usize, *why) {
+                    return Some(krate);
+                }
+                if *why == Unresolved::NotFound
+                    && *segment == 0
+                    && path.kind == PathKind::Plain
+                    && path.segments.len() == 1
+                    && let Some(&(fragment, CallShape::Attr, role, item)) = self.call_items.get(call)
+                    && matches!(role, CallRole::AfterDerive | CallRole::AfterDeriveBeforeDerive | CallRole::Call)
+                {
+                    return self.waited_derive_items.get(&(fragment, item)).copied();
+                }
+                None
+            }
             _ => None,
         }
     }

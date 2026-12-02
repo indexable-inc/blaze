@@ -168,7 +168,7 @@ pub fn agent(out: &mut AString<'_>, plain: &Plain<'_>) -> Result<(), PlainError>
 }
 
 /// `s` as a JSON string.
-fn json_str(out: &mut AString<'_>, s: &str) {
+pub(crate) fn json_str(out: &mut AString<'_>, s: &str) {
     out.push('"');
     for c in s.chars() {
         let escaped = match c {
