@@ -189,6 +189,8 @@ impl Table {
 /// The need key of the associated constant leaf `NAME` of the type `adt` in `module` (with
 /// optional enclosing `impl_trait` for `Self::NAME` in a trait impl): a function of all four
 /// inputs so heads in different modules with different traits in scope never collide (rule 21).
+/// Bytes 0..8 keep `adt`'s crate prefix (as `anon_const_key` does) so `tables/task.rs` and the
+/// names library always resolve its crate in multi-crate workspaces.
 pub fn need_key(adt: ItemKey, module: LibKey, impl_trait: Option<LibKey>, name: &str) -> LibKey {
     let base = anon_const_key(adt, name).0.to_be_bytes();
     let mut buf = [0u8; 16 + 32 + 1 + 32];
@@ -201,7 +203,8 @@ pub fn need_key(adt: ItemKey, module: LibKey, impl_trait: Option<LibKey>, name: 
     let first = ContentId::of("blaze-ladder front2 inherent constant need 2a", &buf);
     let rest = ContentId::of("blaze-ladder front2 inherent constant need 2b", &buf);
     let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(&first.0[..16]);
+    bytes[..8].copy_from_slice(&base[..8]);
+    bytes[8..16].copy_from_slice(&first.0[..8]);
     bytes[16..].copy_from_slice(&rest.0[..16]);
     blaze_id::ItemKey(ContentId(bytes))
 }
@@ -1198,5 +1201,21 @@ pub fn use_bad(b: Bad) -> [u8; 1] { b.0 }
             let v = world2.check(BodyRef::Free(find_fn(names2, name)), a());
             assert!(v.refused.is_some(), "cyclic `{name}` must be refused cleanly, got: {:?}", (&v.refused, &v.gaps, &v.diagnostics));
         }
+    }
+
+    #[test]
+    fn need_key_preserves_adt_crate_prefix_and_distinguishes_scope() {
+        let adt = ItemKey(0x0102_0304_0506_0708_aaaa_bbbb_cccc_dddd);
+        let mod_a = LibKey(ContentId([0x11; 32]));
+        let mod_b = LibKey(ContentId([0x22; 32]));
+        let tr = LibKey(ContentId([0x33; 32]));
+        let k_a = need_key(adt, mod_a, None, "MAX_U64_LEN");
+        let k_b = need_key(adt, mod_b, None, "MAX_U64_LEN");
+        let k_tr = need_key(adt, mod_a, Some(tr), "MAX_U64_LEN");
+        assert_eq!(&k_a.0.0[..8], &adt.0.to_be_bytes()[..8], "need_key must keep adt crate prefix");
+        assert_eq!(&k_b.0.0[..8], &adt.0.to_be_bytes()[..8], "need_key must keep adt crate prefix");
+        assert_eq!(&k_tr.0.0[..8], &adt.0.to_be_bytes()[..8], "need_key must keep adt crate prefix");
+        assert_ne!(k_a, k_b, "different modules must produce distinct need keys");
+        assert_ne!(k_a, k_tr, "enclosing trait impl must produce distinct need key");
     }
 }
