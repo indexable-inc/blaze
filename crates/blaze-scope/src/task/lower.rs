@@ -678,6 +678,10 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // `blaze_drop_with` lang item so every downstream crate resolves it directly.
                     attrs.drop_with |=
                         name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "drop_with");
+                    // `#[blaze::provide]` on `Provide<C>`: registers the trait as the
+                    // `blaze_provide` lang item for implicit `using` capability coercion.
+                    attrs.provide |=
+                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "provide");
                     // An attribute macro: a path no tool owns, or a name neither built in nor
                     // written after a derive (there it is the derive's helper, inert). The
                     // first one, outermost, takes the item (the Reference's order).
@@ -954,6 +958,8 @@ pub struct Attrs<'t, 'a> {
     pub arbitrary_ints: bool,
     /// `#[blaze::drop_with]` (docs/plan/design/drop-with.md).
     pub drop_with: bool,
+    /// `#[blaze::provide]` (`Provide<C>` capability coercion trait).
+    pub provide: bool,
     /// `#![recursion_limit = "N"]`: `Ok(limit)` when valid, `Err(content)` when malformed.
     pub recursion_limit: Option<Result<u32, &'t str>>,
     pub tools: AVec<'a, &'t str>,
@@ -1071,6 +1077,7 @@ impl<'a> Attrs<'_, 'a> {
             no_core: false,
             arbitrary_ints: false,
             drop_with: false,
+            provide: false,
             recursion_limit: None,
             tools: AVec::new_in(alloc),
             features: AVec::new_in(alloc),
@@ -3237,6 +3244,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         } else if attrs.drop_with && matches!(item.detail, ItemDetail::Trait { .. }) {
             let loc = self.loc(at);
             self.out.langs.push(LangSrc { name: "blaze_drop_with", key, loc });
+        } else if attrs.provide && matches!(item.detail, ItemDetail::Trait { .. }) {
+            let loc = self.loc(at);
+            self.out.langs.push(LangSrc { name: "blaze_provide", key, loc });
         }
         let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
         if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), impl_header, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {

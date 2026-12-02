@@ -391,6 +391,7 @@ impl Instances {
         let mut builder: Vec<(&'static str, &'static str), Global> = Vec::new_in(Global);
         builder.push(("drop", "drop"));
         builder.push(("blaze_drop_with", "drop_with"));
+        builder.push(("blaze_provide", "provide"));
         // `a[b]` on a type that is not an array or a slice: the builder calls the selected
         // `Index::index` / `IndexMut::index_mut` impl fn, which no checked body names
         // (back_needs.rs). Asked only once a reached body writes one.

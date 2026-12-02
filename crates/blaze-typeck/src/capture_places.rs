@@ -811,6 +811,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
             Expr::Call { callee, args } => {
+                self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
                     cp.tasks.push(Task::Consume(x));
                 }
@@ -829,6 +830,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 cp.tasks.push(task);
             }
             Expr::MethodCall { receiver, args, .. } => {
+                self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
                     cp.tasks.push(Task::Consume(x));
                 }
@@ -889,6 +891,38 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
             Expr::Closure { .. } | Expr::AsyncBlock { .. } => self.replay_child(cp, e)?,
+        }
+        Ok(())
+    }
+
+    /// Records RFC 2229 capture places for outer `using` capability bindings implicitly threaded
+    /// into call or method-call expression `call`.
+    fn capture_using_args_places(&mut self, cp: &mut CapturePlaces<'a>, call: ExprId) -> Result<(), Halt> {
+        let n = self.call_using_args.len();
+        for i in 0..n {
+            let (c, _, binding, pass, _) = self.call_using_args[i];
+            if c != call {
+                continue;
+            }
+            if cp.bound.get(binding.ix()).copied().unwrap_or(true) {
+                continue;
+            }
+            let base_ty = self.ty.resolve(self.local_ty[binding.ix()])?;
+            let place = PlaceRef { base: binding, base_ty, start: cp.arena.len() as u32, len: 0 };
+            match pass {
+                crate::columns::UsingPassMode::CopyLocal => {
+                    self.consume_or_copy(cp, Some(place), At::Expr(call))?;
+                }
+                crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Mut }
+                | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => {
+                    self.borrow(cp, place, PlaceMode::MutBorrow);
+                }
+                crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Not }
+                | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Not }
+                | crate::columns::UsingPassMode::Convert { .. } => {
+                    self.borrow(cp, place, PlaceMode::ImmBorrow);
+                }
+            }
         }
         Ok(())
     }

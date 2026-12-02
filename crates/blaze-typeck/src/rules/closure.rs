@@ -28,7 +28,7 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{BinOp, Capture, Expr, Pat, Stmt, UnOp};
-use crate::columns::{CaptureKind, SigFrom, SupertraitOrigin};
+use crate::columns::{CaptureKind, SigFrom, SupertraitOrigin, UsingPassMode};
 use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PatId};
@@ -1192,6 +1192,58 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
+    /// Records closure captures for any outer `using` capability bindings implicitly threaded
+    /// into call or method-call expression `call`.
+    fn capture_using_args_at_call(
+        &mut self,
+        closure: ExprId,
+        call: ExprId,
+        bound: &[bool],
+    ) -> Result<(), Stop> {
+        let n = self.call_using_args.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let is_move = self.captures_by_move(closure)?;
+        for i in 0..n {
+            let (c, _, binding, pass, _) = self.call_using_args[i];
+            if c != call {
+                continue;
+            }
+            if bound.get(binding.ix()).copied().unwrap_or(true) {
+                continue;
+            }
+            let (usage, moved) = match pass {
+                UsingPassMode::CopyLocal => {
+                    let is_copy = self.local_may_be_copy(binding)?;
+                    if is_copy { (0u8, false) } else { (USE_MOVE, true) }
+                }
+                UsingPassMode::Borrow { mutbl: Mutbl::Mut }
+                | UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => (1u8, false),
+                UsingPassMode::Borrow { mutbl: Mutbl::Not }
+                | UsingPassMode::Reborrow { mutbl: Mutbl::Not }
+                | UsingPassMode::Convert { .. } => (0u8, false),
+            };
+            let kind = if is_move || moved {
+                CaptureKind::ByValue
+            } else if usage == 1 {
+                CaptureKind::ByMutRef
+            } else {
+                CaptureKind::ByRef
+            };
+            let needs = if moved {
+                crate::ty::ClosureKind::FnOnce
+            } else if usage == 1 {
+                crate::ty::ClosureKind::FnMut
+            } else {
+                crate::ty::ClosureKind::Fn
+            };
+            self.captures.push((closure, binding, kind));
+            self.capture_uses.push((closure, needs));
+        }
+        Ok(())
+    }
+
     /// Whether `closure` captures no variable (the Reference, "Type coercions", "Coercion
     /// types": "Non capturing closures to `fn` pointers"): its body names no local of an
     /// enclosing body. The rows the walk finds are dropped: `analyze_closures` records them.
@@ -1205,7 +1257,40 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let none = self.captures.len() == before;
         self.captures.truncate(before);
         self.capture_uses.truncate(uses_before);
+        // Before `check_using_and_regions` runs, a closure whose body invokes a `using`-requiring
+        // callee without defining local `region`/`with` scopes may capture outer capabilities,
+        // so it must not coerce to a bare `fn` pointer.
+        if none
+            && self.call_using_args.is_empty()
+            && !self.pending_using_calls.is_empty()
+            && self.body.region_stmts.is_empty()
+            && self.body.with_stmts.is_empty()
+            && self.closure_mentions_pending_using(closure)?
+        {
+            return Ok(false);
+        }
         Ok(none)
+    }
+
+    fn closure_mentions_pending_using(&self, closure: ExprId) -> Result<bool, Stop> {
+        let Expr::Closure { body, .. } = self.body.expr(closure)? else { return Ok(false) };
+        let mut stack: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        stack.push(body);
+        let mut steps = 0usize;
+        let bound_steps = self.body.exprs.len() + 1;
+        while let Some(e) = stack.pop() {
+            steps += 1;
+            if steps > bound_steps {
+                return Err(CheckError::Limit(Limit::Steps).into());
+            }
+            if self.pending_using_calls.iter().any(|&(c, _, _)| c == e) {
+                return Ok(true);
+            }
+            pats.clear();
+            self.expr_children(e, &mut stack, &mut pats)?;
+        }
+        Ok(false)
     }
 
     pub(super) fn visit_for_captures(
@@ -1325,12 +1410,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 for &a in el(args)? {
                     exprs.push((a, USE_MOVE));
                 }
+                self.capture_using_args_at_call(closure, x, bound)?;
             }
             Expr::MethodCall { receiver, args, .. } => {
                 exprs.push((receiver, self.receiver_usage(receiver)));
                 for &a in el(args)? {
                     exprs.push((a, USE_MOVE));
                 }
+                self.capture_using_args_at_call(closure, x, bound)?;
             }
             // A field use is a place use of its base. A non-`Copy` field moved out of a base
             // held by value moves out of the base's place (the Reference, "Capture modes": a

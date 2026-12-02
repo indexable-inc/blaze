@@ -182,6 +182,9 @@ pub enum UsingPassMode {
     Borrow { mutbl: Mutbl },
     /// Reborrow a `&mut T` local (`&*local` for `Mutbl::Not`, `&mut *local` for `Mutbl::Mut`).
     Reborrow { mutbl: Mutbl },
+    /// Coerce via `#[blaze::provide]` (`Provide<C>::provide(&local)` when `reborrow == false`,
+    /// or `Provide<C>::provide(&*local)` when `reborrow == true` for a `&T`/`&mut T` binding).
+    Convert { fn_key: ItemKey, reborrow: bool },
 }
 
 /// One resolved implicit `using` capability argument threaded at a call or method call site.

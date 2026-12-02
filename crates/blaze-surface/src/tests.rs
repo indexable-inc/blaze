@@ -68,7 +68,7 @@ mod tool_attrs {
             KNOWN.iter().all(|k| {
                 k.state == State::Unchecked
                     || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))
-                    || (matches!(k.name, "capability" | "coarse_key" | "handle" | "linear" | "consumes" | "holds" | "must_handle")
+                    || (matches!(k.name, "capability" | "coarse_key" | "handle" | "linear" | "consumes" | "holds" | "must_handle" | "provide")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
                     || (k.name == "cost" && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
                     || (matches!(k.name, "item_query" | "max_state_bytes" | "pure" | "syscalls")

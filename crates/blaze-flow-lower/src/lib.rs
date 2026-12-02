@@ -9149,6 +9149,42 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             self.borrow(dp, inner_ty, kind, tmp, e)?;
                             sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
                         }
+                        UsingPassMode::Convert { reborrow, .. } => {
+                            let (provider_place, provider_ty) = if reborrow {
+                                let inner_ty = match self.node(lt.ty, e)? {
+                                    PNode::Ref(_, inner) => TyD::of(inner),
+                                    _ => return self.refuse(Form::Malformed, e),
+                                };
+                                let dp = self.deref(
+                                    Val { at: At::Place(pl), ty: lt },
+                                    inner_ty,
+                                    false,
+                                    None,
+                                    false,
+                                    e,
+                                )?;
+                                (dp, inner_ty)
+                            } else {
+                                (pl, lt)
+                            };
+                            let bt = self.temp(TyD { wrap: Some(Mutbl::Not), ty: provider_ty.ty }, e)?;
+                            self.name_local(bt, Identity::Temp(e, Role::Borrow));
+                            self.borrow(provider_place, provider_ty, BorrowKind::Shared, bt, e)?;
+                            let target_d = TyD::of(arg.target_ty);
+                            let rt = self.temp(target_d, e)?;
+                            self.name_local(rt, Identity::Temp(e, Role::Result));
+                            let (bp, rp) = (self.place_of(bt), self.place_of(rt));
+                            self.b.call(&[Operand::Copy(bp)], rp, self.span(e));
+                            let (bi, ri) = (self.info(bp), self.info(rp));
+                            if bi.len > 0 && ri.len > 0 {
+                                let ob = self.origs[bi.start as usize];
+                                for k in 0..ri.len {
+                                    let or = self.origs[(ri.start + k) as usize];
+                                    self.b.subset(ob, or);
+                                }
+                            }
+                            sc.vs.push(Val { at: At::Place(rp), ty: target_d });
+                        }
                     }
                 }
             }

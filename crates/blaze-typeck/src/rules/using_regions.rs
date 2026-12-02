@@ -16,13 +16,13 @@ use blaze_own::{Alloc, Vec};
 use blaze_ty::region_ty::{LexicalRegionId, RegionScope, RegionTyId};
 
 use crate::body::{Expr, Pat, Stmt, StructBase};
-use crate::columns::UsingPassMode;
+use crate::columns::{AdjustKind, UsingPassMode};
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, ItemKey, Mutbl, Name, PatId, StmtId};
+use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId, StmtId};
 use crate::machine::Machine;
 use crate::rules::region_escape::RegionEnv;
-use crate::ty::{Ty, TyList, TyView, TypeCtx};
+use crate::ty::{Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
 
 /// Maximum iterative work-stack steps in one body pass (Rule 18).
@@ -169,6 +169,40 @@ fn match_capability<C: TypeCtx>(
     }
 }
 
+/// Target receiver provenance for a call or method call, used for:
+/// 1. Receiver-owner disambiguation (`a.push(1)` binds `using alloc` directly from `a`'s owning region).
+/// 2. Shorter-lived region escape rejection on mutating calls (`&mut self` cannot allocate into or
+///    accept a region shorter-lived than the receiver).
+#[derive(Clone, Copy, Debug, Default)]
+struct CallTarget {
+    receiver_owner: Option<PatId>,
+    recv_is_mut: bool,
+    recv_scope_rid: Option<LexicalRegionId>,
+    recv_scope_depth: Option<usize>,
+    recv_is_primitive: bool,
+}
+
+/// Scope depth of a lexical region: `0` for caller/function-root scope (outermost),
+/// `1 + pos` for a local `region` at index `pos` in `local_region_stack`.
+fn region_depth(
+    rid: Option<LexicalRegionId>,
+    local_region_stack: &[LexicalRegionId],
+) -> usize {
+    match rid {
+        None => 0,
+        Some(r) => local_region_stack.iter().position(|&x| x == r).map_or(0, |pos| pos + 1),
+    }
+}
+
+/// Peels one reference layer (`&T` / `&mut T`) for primitive checks on a receiver type.
+fn peel_ref_ty<C: TypeCtx>(cx: &mut C, ty: Ty) -> Ty {
+    let t = cx.shallow_resolve(ty);
+    match cx.view(t) {
+        TyView::Ref(_, inner) => cx.shallow_resolve(inner),
+        _ => t,
+    }
+}
+
 /// Extracts `(name, is_mut)` from a simple binding pattern `Pat::Bind`.
 fn bind_info(body: &crate::body::BodyView<'_>, pat: PatId) -> Option<(Name, bool)> {
     match body.pat(pat).ok()? {
@@ -222,6 +256,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         let mut active_regions: Vec<ActiveRegion, Alloc<'a>> = Vec::new_in(alloc);
         let mut local_region_stack: Vec<LexicalRegionId, Alloc<'a>> = Vec::new_in(alloc);
+        // Base index in `local_region_stack` for the innermost enclosing function/closure body
+        // so `return` inside a closure checks only regions declared inside that closure.
+        let mut return_region_base: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+        return_region_base.push(0);
 
         let n_pats = self.body.pats.len();
         let n_exprs = self.body.exprs.len();
@@ -320,6 +358,38 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 work.push(Action::EnterStmt(s));
                             }
                         }
+                        Expr::Closure { params, body, .. } => {
+                            let ctx_mark = ctx_bindings.len();
+                            ctx_frames.push(ctx_mark);
+                            let reg_mark = active_regions.len();
+                            let local_regions_start = local_region_stack.len();
+                            return_region_base.push(local_regions_start);
+                            let cur_local_reg = local_region_stack.last().copied();
+                            for &p in self.body.pat_list(params)? {
+                                record_pat_decl_region(&self.body, p, cur_local_reg, &mut pat_decl_region);
+                            }
+                            work.push(Action::ExitBlock {
+                                expr: e,
+                                ctx_mark,
+                                reg_mark,
+                                local_regions_start,
+                            });
+                            work.push(Action::EnterExpr(body));
+                        }
+                        Expr::AsyncBlock { body, .. } => {
+                            let ctx_mark = ctx_bindings.len();
+                            ctx_frames.push(ctx_mark);
+                            let reg_mark = active_regions.len();
+                            let local_regions_start = local_region_stack.len();
+                            return_region_base.push(local_regions_start);
+                            work.push(Action::ExitBlock {
+                                expr: e,
+                                ctx_mark,
+                                reg_mark,
+                                local_regions_start,
+                            });
+                            work.push(Action::EnterExpr(body));
+                        }
                         _ => {
                             work.push(Action::ExitExpr(e));
                             self.push_expr_children(e, expr, &mut work)?;
@@ -387,16 +457,46 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 is_mut,
                                 is_with: true,
                             });
-                            // Allow `T in name` to refer to a `with name = expr` capability too!
-                            let rid = LexicalRegionId::new(next_region_id);
-                            next_region_id = next_region_id.saturating_add(1);
-                            let _ = region_env.analysis.push_scope(RegionScope::new(rid, None, None));
-                            active_regions.push(ActiveRegion {
-                                name,
-                                id: rid,
-                                pat,
-                                is_caller: true,
-                            });
+                            // Preserve the underlying local region when `with alloc = &tmp` binds
+                            // a local `region tmp`, so outlives/escape checks see `tmp`'s true
+                            // lifetime depth instead of treating it as a caller-lived region.
+                            let local_backing = init
+                                .and_then(|ini| self.peel_local_expr(ini).ok().flatten())
+                                .and_then(|p| {
+                                    active_regions
+                                        .iter()
+                                        .rev()
+                                        .find(|r| r.pat == p && !r.is_caller)
+                                        .copied()
+                                })
+                                .or_else(|| {
+                                    init_owner.and_then(|p| {
+                                        active_regions
+                                            .iter()
+                                            .rev()
+                                            .find(|r| r.pat == p && !r.is_caller)
+                                            .copied()
+                                    })
+                                });
+                            if let Some(backed) = local_backing {
+                                active_regions.push(ActiveRegion {
+                                    name,
+                                    id: backed.id,
+                                    pat,
+                                    is_caller: false,
+                                });
+                            } else {
+                                // Allow `T in name` to refer to a caller-lived `with name = expr` capability.
+                                let rid = LexicalRegionId::new(next_region_id);
+                                next_region_id = next_region_id.saturating_add(1);
+                                let _ = region_env.analysis.push_scope(RegionScope::new(rid, None, None));
+                                active_regions.push(ActiveRegion {
+                                    name,
+                                    id: rid,
+                                    pat,
+                                    is_caller: true,
+                                });
+                            }
                         }
                     }
 
@@ -436,12 +536,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Action::ExitBlock { expr, ctx_mark, reg_mark, local_regions_start } => {
-                    let (tail_rty, tail_owner, tail_expr) = match self.body.expr(expr)? {
+                    let (tail_rty, tail_owner, tail_expr, is_closure_like) = match self.body.expr(expr)? {
                         Expr::Block { tail: Some(t), .. }
                         | Expr::ConstBlock { tail: Some(t), .. } => {
-                            (expr_region_ty[t.ix()], expr_owner_region[t.ix()], Some(t))
+                            (expr_region_ty[t.ix()], expr_owner_region[t.ix()], Some(t), false)
                         }
-                        _ => (scalar_rty, None, None),
+                        Expr::Closure { body: t, .. } | Expr::AsyncBlock { body: t, .. } => {
+                            (expr_region_ty[t.ix()], expr_owner_region[t.ix()], Some(t), true)
+                        }
+                        _ => (scalar_rty, None, None, false),
                     };
 
                     // Reject returning any value tagged with a local region declared in this block.
@@ -467,9 +570,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     active_regions.truncate(reg_mark);
                     ctx_bindings.truncate(ctx_mark);
                     let _ = ctx_frames.pop();
-
-                    expr_region_ty[expr.ix()] = tail_rty;
-                    expr_owner_region[expr.ix()] = tail_owner;
+                    if is_closure_like {
+                        let _ = return_region_base.pop();
+                        expr_region_ty[expr.ix()] = scalar_rty;
+                        expr_owner_region[expr.ix()] = None;
+                    } else {
+                        expr_region_ty[expr.ix()] = tail_rty;
+                        expr_owner_region[expr.ix()] = tail_owner;
+                    }
                 }
                 Action::ExitExpr(e) => {
                     let expr = self.body.expr(e)?;
@@ -556,12 +664,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             (region_env.analysis.enum_ty(None, kids.as_slice()), first_owner)
                         }
                         Expr::Call { args, .. } => {
+                            let arg_list = self.body.expr_list(args)?;
+                            let target = self.call_target_from_call(
+                                arg_list,
+                                &expr_owner_region,
+                                &pat_decl_region,
+                                &active_regions,
+                                &local_region_stack,
+                            )?;
                             self.resolve_call_capabilities(
                                 e,
+                                target,
                                 &ctx_frames,
                                 &ctx_bindings,
+                                &active_regions,
+                                &local_region_stack,
                                 alloc,
                             )?;
+                            if target.recv_is_mut && arg_list.len() > 1 {
+                                self.check_mut_call_arg_regions(
+                                    &arg_list[1..],
+                                    target,
+                                    &expr_region_ty,
+                                    &active_regions,
+                                    &local_region_stack,
+                                    &region_env,
+                                )?;
+                            }
                             self.propagate_call_return_region(
                                 e,
                                 args,
@@ -570,13 +699,34 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 scalar_rty,
                             )?
                         }
-                        Expr::MethodCall { args, .. } => {
+                        Expr::MethodCall { receiver, args, .. } => {
+                            let target = self.call_target_from_receiver(
+                                receiver,
+                                &expr_owner_region,
+                                &pat_decl_region,
+                                &active_regions,
+                                &local_region_stack,
+                            )?;
                             self.resolve_call_capabilities(
                                 e,
+                                target,
                                 &ctx_frames,
                                 &ctx_bindings,
+                                &active_regions,
+                                &local_region_stack,
                                 alloc,
                             )?;
+                            if target.recv_is_mut {
+                                let arg_list = self.body.expr_list(args)?;
+                                self.check_mut_call_arg_regions(
+                                    arg_list,
+                                    target,
+                                    &expr_region_ty,
+                                    &active_regions,
+                                    &local_region_stack,
+                                    &region_env,
+                                )?;
+                            }
                             self.propagate_call_return_region(
                                 e,
                                 args,
@@ -587,7 +737,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Return { value: Some(val) } | Expr::Break { value: Some(val), .. } => {
                             let val_rty = expr_region_ty[val.ix()];
-                            for &rid in local_region_stack.iter() {
+                            let base = if matches!(expr, Expr::Return { .. }) {
+                                return_region_base.last().copied().unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            for &rid in &local_region_stack[base..] {
                                 if region_env.analysis.escapes_scope(val_rty, rid) == Ok(true) {
                                     self.diag(
                                         DiagCode::RegionEscape,
@@ -764,14 +919,240 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
+    fn receiver_is_mut(&mut self, receiver: ExprId) -> bool {
+        let kinds = self.adjust.column::<1>();
+        if self
+            .adjust
+            .rows_rev(receiver)
+            .any(|i| matches!(kinds[i], AdjustKind::Borrow { mutbl: Mutbl::Mut, .. }))
+        {
+            return true;
+        }
+        let ty = self.ty.shallow_resolve(self.expr_ty[receiver.ix()]);
+        matches!(self.ty.view(ty), TyView::Ref(Mutbl::Mut, _))
+    }
+
+    fn peel_place_base_pat(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
+        for _ in 0..32 {
+            match self.body.expr(e)? {
+                Expr::Local(p) => return Ok(Some(p)),
+                Expr::Paren(inner)
+                | Expr::Ref { operand: inner, .. }
+                | Expr::RawRef { operand: inner, .. }
+                | Expr::Field { base: inner, .. }
+                | Expr::TupleField { base: inner, .. }
+                | Expr::Index { base: inner, .. }
+                | Expr::Unary { op: crate::body::UnOp::Deref, operand: inner } => e = inner,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn build_call_target(
+        &mut self,
+        receiver_owner: Option<PatId>,
+        recv_is_mut: bool,
+        recv_base_pat: Option<PatId>,
+        recv_inner_ty: Ty,
+        pat_decl_region: &[Option<LexicalRegionId>],
+        active_regions: &[ActiveRegion],
+        local_region_stack: &[LexicalRegionId],
+    ) -> CallTarget {
+        let recv_is_primitive = self.is_region_free_primitive(recv_inner_ty);
+        let (recv_scope_rid, recv_scope_depth) = if let Some(owner_pat) = receiver_owner {
+            if let Some(ar) = active_regions.iter().rev().find(|r| r.pat == owner_pat).copied() {
+                if ar.is_caller {
+                    (None, Some(0))
+                } else {
+                    (Some(ar.id), Some(region_depth(Some(ar.id), local_region_stack)))
+                }
+            } else {
+                (None, Some(0))
+            }
+        } else if let Some(base_pat) = recv_base_pat {
+            let decl_rid = pat_decl_region.get(base_pat.ix()).copied().flatten();
+            (decl_rid, Some(region_depth(decl_rid, local_region_stack)))
+        } else {
+            (None, None)
+        };
+        CallTarget {
+            receiver_owner,
+            recv_is_mut,
+            recv_scope_rid,
+            recv_scope_depth,
+            recv_is_primitive,
+        }
+    }
+
+    fn call_target_from_receiver(
+        &mut self,
+        receiver: ExprId,
+        expr_owner_region: &[Option<PatId>],
+        pat_decl_region: &[Option<LexicalRegionId>],
+        active_regions: &[ActiveRegion],
+        local_region_stack: &[LexicalRegionId],
+    ) -> Result<CallTarget, Stop> {
+        let receiver_owner = expr_owner_region[receiver.ix()];
+        let recv_is_mut = self.receiver_is_mut(receiver);
+        let recv_base_pat = self.peel_place_base_pat(receiver)?;
+        let recv_inner_ty = peel_ref_ty(self.ty, self.expr_ty[receiver.ix()]);
+        Ok(self.build_call_target(
+            receiver_owner,
+            recv_is_mut,
+            recv_base_pat,
+            recv_inner_ty,
+            pat_decl_region,
+            active_regions,
+            local_region_stack,
+        ))
+    }
+
+    fn call_target_from_call(
+        &mut self,
+        arg_list: &[ExprId],
+        expr_owner_region: &[Option<PatId>],
+        pat_decl_region: &[Option<LexicalRegionId>],
+        active_regions: &[ActiveRegion],
+        local_region_stack: &[LexicalRegionId],
+    ) -> Result<CallTarget, Stop> {
+        let Some(&first) = arg_list.first() else {
+            return Ok(CallTarget::default());
+        };
+        let first_ty = self.ty.shallow_resolve(self.expr_ty[first.ix()]);
+        let first_is_mut_ref = matches!(self.ty.view(first_ty), TyView::Ref(Mutbl::Mut, _));
+        let receiver_owner = expr_owner_region[first.ix()];
+        if !first_is_mut_ref && receiver_owner.is_none() {
+            return Ok(CallTarget::default());
+        }
+        let recv_base_pat = self.peel_place_base_pat(first)?;
+        let recv_inner_ty = peel_ref_ty(self.ty, first_ty);
+        Ok(self.build_call_target(
+            receiver_owner,
+            first_is_mut_ref,
+            recv_base_pat,
+            recv_inner_ty,
+            pat_decl_region,
+            active_regions,
+            local_region_stack,
+        ))
+    }
+
+    /// Checks whether active capability binding `cap` can satisfy `req_ty` either directly
+    /// (exact match, borrow, reborrow) or via `#[blaze::provide]` (`Provide<C>::provide(&self)`).
+    fn match_capability_for_call(
+        &mut self,
+        cap: ActiveCap,
+        req_ty: Ty,
+    ) -> Result<Option<(UsingPassMode, Option<(ItemKey, TyList)>)>, Stop> {
+        if let Some(pass) = match_capability(self.ty, cap, req_ty) {
+            return Ok(Some((pass, None)));
+        }
+        let Some(provide_trait) = self.lang(LangItem::Provide)? else {
+            return Ok(None);
+        };
+        let Some(provide_assoc) = self.reads.assoc_item(provide_trait, Name::of("provide"))? else {
+            return Ok(None);
+        };
+        let fn_key = provide_assoc.item;
+        let req_ty = self.ty.shallow_resolve(req_ty);
+        let cap_ty = self.ty.shallow_resolve(cap.ty);
+
+        // 1. If `cap` is `&T` or `&mut T` (e.g. `using a: &Arena` or `with a = &arena`),
+        //    check `T: Provide<req_ty>` and pass `&*cap` as `&self`.
+        if let TyView::Ref(_, inner_cap) = self.ty.view(cap_ty) {
+            let inner_cap = self.ty.shallow_resolve(inner_cap);
+            let args = self.mk_list(&[inner_cap, req_ty])?;
+            if self.goal_holds_certain(Goal::Trait { trait_: provide_trait, args })? {
+                return Ok(Some((
+                    UsingPassMode::Convert { fn_key, reborrow: true },
+                    Some((provide_trait, args)),
+                )));
+            }
+        }
+
+        // 2. Owned `T` (e.g. `region tmp = Arena::new();` or `region h = Heap::new();`), or a
+        //    direct `impl Provide<C> for &T`: check `cap_ty: Provide<req_ty>` and pass `&cap`.
+        let args = self.mk_list(&[cap_ty, req_ty])?;
+        if self.goal_holds_certain(Goal::Trait { trait_: provide_trait, args })? {
+            return Ok(Some((
+                UsingPassMode::Convert { fn_key, reborrow: false },
+                Some((provide_trait, args)),
+            )));
+        }
+
+        Ok(None)
+    }
+
+    /// Rejects passing an explicit shorter-lived local region (e.g. `a.grow_in(&tmp)`) or a
+    /// value owned by a shorter-lived local region (e.g. `a.push(node_in_tmp)`) to a mutating
+    /// call on a longer-lived non-primitive receiver.
+    fn check_mut_call_arg_regions(
+        &mut self,
+        args: &[ExprId],
+        target: CallTarget,
+        expr_region_ty: &[RegionTyId],
+        active_regions: &[ActiveRegion],
+        local_region_stack: &[LexicalRegionId],
+        region_env: &RegionEnv<'a>,
+    ) -> Result<(), Stop> {
+        let Some(recv_depth) = target.recv_scope_depth else {
+            return Ok(());
+        };
+        if target.recv_is_primitive {
+            return Ok(());
+        }
+        for &arg_e in args {
+            // 1. Explicit local region binding passed directly (`&tmp`, `&mut tmp`, `tmp`).
+            if let Some(arg_pat) = self.peel_local_expr(arg_e)?
+                && let Some(ar) = active_regions
+                    .iter()
+                    .rev()
+                    .find(|r| r.pat == arg_pat && !r.is_caller)
+                    .copied()
+                && region_depth(Some(ar.id), local_region_stack) > recv_depth
+            {
+                self.diag(
+                    DiagCode::RegionEscape,
+                    At::Expr(arg_e),
+                    About::found(self.expr_ty[arg_e.ix()]),
+                );
+                continue;
+            }
+            // 2. Non-primitive value carrying a region strictly shorter-lived than the receiver.
+            if self.is_region_free_primitive(self.expr_ty[arg_e.ix()]) {
+                continue;
+            }
+            let arg_rty = expr_region_ty[arg_e.ix()];
+            for &rid in local_region_stack {
+                if region_depth(Some(rid), local_region_stack) > recv_depth
+                    && region_env.analysis.escapes_to_target(arg_rty, rid, target.recv_scope_rid)
+                        == Ok(true)
+                {
+                    self.diag(
+                        DiagCode::RegionEscape,
+                        At::Expr(arg_e),
+                        About::found(self.expr_ty[arg_e.ix()]),
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve_call_capabilities(
         &mut self,
         call: ExprId,
+        target: CallTarget,
         ctx_frames: &[usize],
         ctx_bindings: &[ActiveCap],
+        active_regions: &[ActiveRegion],
+        local_region_stack: &[LexicalRegionId],
         alloc: Alloc<'a>,
     ) -> Result<(), Stop> {
-        let Some(&( _, callee, using_tys )) =
+        let Some(&(_, callee, using_tys)) =
             self.pending_using_calls.iter().find(|&&(c, _, _)| c == call)
         else {
             return Ok(());
@@ -794,44 +1175,91 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let req_ty = self.ty.shallow_resolve(self.ty.list_get(using_tys, ord_u32));
             let req_is_mut = matches!(self.ty.view(req_ty), TyView::Ref(Mutbl::Mut, _));
 
-            // Search lexical frames from innermost outward.
-            let mut chosen: Option<(ActiveCap, UsingPassMode)> = None;
+            let mut chosen: Option<(ActiveCap, UsingPassMode, Option<(ItemKey, TyList)>)> = None;
             let mut ambiguous = false;
 
-            let mut fi = ctx_frames.len();
-            while fi > 0 {
-                fi -= 1;
-                let start = ctx_frames[fi];
-                let end = ctx_frames.get(fi + 1).copied().unwrap_or(ctx_bindings.len());
-                let frame = &ctx_bindings[start..end];
+            // G1: When the call's receiver is region-tagged (`a: T in r_owner`), bind any
+            // compatible `using` capability directly from `r_owner`. This both disambiguates
+            // coexisting regions (`r1`, `r2`) and prevents an inner shorter-lived `region tmp`
+            // from hijacking mutations on an outer receiver (`a.push(...)` UAF).
+            if let Some(owner_pat) = target.receiver_owner {
+                let owner_cap = ctx_bindings
+                    .iter()
+                    .rev()
+                    .find(|c| c.pat == owner_pat)
+                    .copied()
+                    .or_else(|| {
+                        active_regions
+                            .iter()
+                            .rev()
+                            .find(|r| r.pat == owner_pat)
+                            .map(|r| ActiveCap {
+                                pat: owner_pat,
+                                name: r.name,
+                                ty: self.ty.shallow_resolve(self.local_ty[owner_pat.ix()]),
+                                is_mut: bind_info(&self.body, owner_pat).is_some_and(|(_, m)| m),
+                                is_with: false,
+                            })
+                    });
+                if let Some(cap) = owner_cap
+                    && let Some((pass, provide_sel)) = self.match_capability_for_call(cap, req_ty)?
+                {
+                    chosen = Some((cap, pass, provide_sel));
+                }
+            }
 
-                let mut matched: Option<(ActiveCap, UsingPassMode)> = None;
-                let mut match_count = 0usize;
-                let mut name_matched: Option<(ActiveCap, UsingPassMode)> = None;
-                let mut name_match_count = 0usize;
+            // Otherwise search lexical frames from innermost outward.
+            if chosen.is_none() {
+                let mut fi = ctx_frames.len();
+                while fi > 0 {
+                    fi -= 1;
+                    let start = ctx_frames[fi];
+                    let end = ctx_frames.get(fi + 1).copied().unwrap_or(ctx_bindings.len());
+                    let frame = &ctx_bindings[start..end];
 
-                for &cap in frame {
-                    if let Some(pass) = match_capability(self.ty, cap, req_ty) {
-                        matched = Some((cap, pass));
-                        match_count += 1;
-                        if cap.name == u.name {
-                            name_matched = Some((cap, pass));
-                            name_match_count += 1;
+                    let mut matched: Option<(ActiveCap, UsingPassMode, Option<(ItemKey, TyList)>)> =
+                        None;
+                    let mut match_count = 0usize;
+                    let mut direct_matched: Option<(ActiveCap, UsingPassMode)> = None;
+                    let mut direct_count = 0usize;
+                    let mut name_matched: Option<(
+                        ActiveCap,
+                        UsingPassMode,
+                        Option<(ItemKey, TyList)>,
+                    )> = None;
+                    let mut name_match_count = 0usize;
+
+                    for &cap in frame {
+                        if let Some((pass, provide_sel)) =
+                            self.match_capability_for_call(cap, req_ty)?
+                        {
+                            matched = Some((cap, pass, provide_sel));
+                            match_count += 1;
+                            if provide_sel.is_none() {
+                                direct_matched = Some((cap, pass));
+                                direct_count += 1;
+                            }
+                            if cap.name == u.name {
+                                name_matched = Some((cap, pass, provide_sel));
+                                name_match_count += 1;
+                            }
                         }
                     }
-                }
 
-                if match_count == 0 {
-                    continue;
+                    if match_count == 0 {
+                        continue;
+                    }
+                    if match_count == 1 {
+                        chosen = matched;
+                    } else if direct_count == 1 {
+                        chosen = direct_matched.map(|(c, p)| (c, p, None));
+                    } else if name_match_count == 1 {
+                        chosen = name_matched;
+                    } else {
+                        ambiguous = true;
+                    }
+                    break;
                 }
-                if match_count == 1 {
-                    chosen = matched;
-                } else if name_match_count == 1 {
-                    chosen = name_matched;
-                } else {
-                    ambiguous = true;
-                }
-                break;
             }
 
             if ambiguous {
@@ -843,7 +1271,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
 
-            let Some((cap, pass)) = chosen else {
+            let Some((cap, pass, provide_sel)) = chosen else {
                 self.diag(
                     DiagCode::MissingCapability,
                     At::Expr(call),
@@ -851,6 +1279,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 );
                 continue;
             };
+
+            // G1 outlives check: on a mutating call to a longer-lived non-primitive receiver,
+            // reject implicitly binding a local region that dies before the receiver.
+            if target.recv_is_mut
+                && !target.recv_is_primitive
+                && let Some(recv_depth) = target.recv_scope_depth
+                && let Some(ar) = active_regions
+                    .iter()
+                    .rev()
+                    .find(|r| r.pat == cap.pat && !r.is_caller)
+                    .copied()
+                && region_depth(Some(ar.id), local_region_stack) > recv_depth
+            {
+                self.diag(
+                    DiagCode::RegionEscape,
+                    At::Expr(call),
+                    About::found(cap.ty),
+                );
+                continue;
+            }
 
             // Reject simultaneous overlapping `&mut` borrows of the same lexical binding.
             if resolved_here
@@ -865,6 +1313,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             resolved_here.push((cap.pat, req_is_mut));
+            if let Some((provide_trait, provide_args)) = provide_sel {
+                self.projected.push((call, provide_trait, None, provide_args));
+            }
             self.call_using_args.push((call, ord_u32, cap.pat, pass, req_ty));
         }
         Ok(())

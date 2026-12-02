@@ -1266,6 +1266,40 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                         Mutbl::Mut => Operand::Move(t),
                     });
                 }
+                UsingPassMode::Convert { fn_key, reborrow } => {
+                    let (provider_place, provider_ty) = if reborrow {
+                        let inner_ty = match self.node(binding_ty, at)? {
+                            PNode::Ref(_, inner) => inner,
+                            _ => return self.refuse(Construct::Malformed, e),
+                        };
+                        (self.deref(place, binding_ty, at)?, inner_ty)
+                    } else {
+                        (place, binding_ty)
+                    };
+                    let ref_ty = self.find_ty(PNode::Ref(Mutbl::Not, provider_ty), at)?;
+                    let ref_t = self.temp(e, ref_ty, Role::Borrow)?;
+                    let o = self.b.origin(false);
+                    self.b.borrow(ref_t, BorrowKind::Shared, provider_place, o, span);
+                    let Ok(args_list) = self.b.intern_list(&[provider_ty, arg.target_ty]) else {
+                        return self.refuse(Construct::Malformed, e);
+                    };
+                    let out_t = self.temp(e, arg.target_ty, Role::Value)?;
+                    let act = self.activate.len();
+                    self.emit_call_ty(
+                        Callee::Method { key: fn_key, args: args_list },
+                        &[Operand::Copy(ref_t)],
+                        out_t,
+                        arg.target_ty,
+                        e,
+                        act,
+                    )?;
+                    let op = if self.is_copy(arg.target_ty, at)? {
+                        Operand::Copy(out_t)
+                    } else {
+                        Operand::Move(out_t)
+                    };
+                    ops.push(op);
+                }
             }
         }
         Ok(())
