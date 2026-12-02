@@ -414,6 +414,10 @@ impl<'s> ScriptQueue<'s> {
         self.order.is_empty()
     }
 
+    pub(crate) fn queued_len(&self) -> usize {
+        self.order.len().max(self.waiting.len())
+    }
+
     fn next_dispatchable(&self, max_native_roots: usize) -> Option<(ScriptLane, bool, Name)> {
         next_dispatchable_from(&self.waiting, self.native_running, max_native_roots)
     }
@@ -2658,6 +2662,14 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
         self.names.dispatch();
         while self.first_ready(names).is_none() {
+            check_pipeline_stall(
+                false,
+                self.scripts.running.len(),
+                self.names.running_len(),
+                self.scripts.queued_len(),
+                self.names.queued_len(),
+                handles.board,
+            )?;
             let observed_name = || self.names.has_completion();
             #[cfg(test)]
             let virtual_order = match (self.names.next_tick(), self.scripts.next_tick()) {
@@ -2748,6 +2760,48 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         // ranked them); the later ones ignored by name, never dropped unread.
         crate::engine_names::first_stop4(names_joined, scripts_joined, names_waited, scripts_waited)
     }
+}
+
+/// Rule-18 bounded-progress watchdog for `Pipeline::collect`: if no task is ready to file and
+/// zero workers are running across `Scripts` and `Names` while tasks remain queued, blocking in
+/// `wait_finished` can never wake up. Return a typed `EngineCheckError::Stalled` immediately.
+fn check_pipeline_stall(
+    has_ready: bool,
+    scripts_running: usize,
+    names_running: usize,
+    scripts_queued: usize,
+    names_queued: usize,
+    board: &crate::engine_status::Board,
+) -> Result<(), crate::engine_check::EngineCheckError> {
+    if has_ready || scripts_running > 0 || names_running > 0 {
+        return Ok(());
+    }
+    let (stage, why) = if scripts_queued > 0 && names_queued > 0 {
+        (
+            Stage::Scripts,
+            "Scripts and Names tasks remain queued with zero workers running and no ready completion (engine_scripts.rs `Pipeline::collect`)",
+        )
+    } else if scripts_queued > 0 {
+        (
+            Stage::Scripts,
+            "Scripts tasks remain queued with zero workers running and no ready completion (engine_scripts.rs `Pipeline::collect`)",
+        )
+    } else if names_queued > 0 {
+        (
+            Stage::Names,
+            "Names tasks remain queued with zero workers running and no ready completion (engine_scripts.rs `Pipeline::collect`)",
+        )
+    } else {
+        (
+            Stage::Names,
+            "Pipeline::collect waited with zero running workers, zero queued tasks, and no ready completion (engine_scripts.rs `Pipeline::collect`)",
+        )
+    };
+    let progress = board.stage_progress(stage);
+    let done = progress.done;
+    let queued_total = u64::try_from(scripts_queued.saturating_add(names_queued)).unwrap_or(u64::MAX);
+    let known = progress.known.max(done.saturating_add(queued_total));
+    Err(crate::engine_check::EngineCheckError::Stalled { stage, done, known, why })
 }
 
 fn next_dispatchable_from(
@@ -2975,5 +3029,53 @@ mod readiness_tests {
         r.note_crate_finished(3);
         r.pre_cascade(&dag);
         assert!(r.is_ready(4));
+    }
+
+    #[test]
+    fn pipeline_stall_watchdog_fires_when_zero_running_and_tasks_queued() {
+        let board = crate::engine_status::Board::new(&crate::engine_status::Asking::NONE, core::time::Duration::ZERO);
+        let _mark = board.phase_began(Stage::Names, 12, 0);
+        let _script_mark = board.phase_began(Stage::Scripts, 3, 0);
+
+        // Ready task available or any worker still running: NOT stalled.
+        assert!(check_pipeline_stall(true, 0, 0, 0, 5, &board).is_ok());
+        assert!(check_pipeline_stall(false, 1, 0, 2, 0, &board).is_ok());
+        assert!(check_pipeline_stall(false, 0, 1, 0, 4, &board).is_ok());
+
+        // Zero workers running while `Names` tasks remain queued: immediate `EngineCheckError::Stalled`.
+        let err = check_pipeline_stall(false, 0, 0, 0, 7, &board)
+            .expect_err("running == 0 with queued Names tasks must fire EngineCheckError::Stalled");
+        match &err {
+            crate::engine_check::EngineCheckError::Stalled { stage, done, known, why } => {
+                assert_eq!(*stage, Stage::Names);
+                assert_eq!(*done, 0);
+                assert_eq!(*known, 12);
+                assert!(why.contains("Names"), "unexpected why: {why}");
+                let rendered = std::format!("{err}");
+                assert!(rendered.contains("stalled") && rendered.contains("Names"), "unexpected Display: {rendered}");
+            }
+            other => panic!("expected EngineCheckError::Stalled, got {other:?}"),
+        }
+
+        // Zero workers running while `Scripts` tasks remain queued: immediate `EngineCheckError::Stalled`.
+        let err = check_pipeline_stall(false, 0, 0, 4, 0, &board)
+            .expect_err("running == 0 with queued Scripts tasks must fire EngineCheckError::Stalled");
+        match err {
+            crate::engine_check::EngineCheckError::Stalled { stage, done, known, why } => {
+                assert_eq!(stage, Stage::Scripts);
+                assert_eq!(done, 0);
+                assert_eq!(known, 4);
+                assert!(why.contains("Scripts"), "unexpected why: {why}");
+            }
+            other => panic!("expected EngineCheckError::Stalled, got {other:?}"),
+        }
+
+        // Both `Scripts` and `Names` queued with zero workers running: fires `Stalled` on `Stage::Scripts`.
+        let err = check_pipeline_stall(false, 0, 0, 2, 5, &board)
+            .expect_err("running == 0 with queued Scripts+Names tasks must fire EngineCheckError::Stalled");
+        assert!(matches!(
+            err,
+            crate::engine_check::EngineCheckError::Stalled { stage: Stage::Scripts, done: 0, known: 7, .. }
+        ));
     }
 }
