@@ -26,10 +26,12 @@ use crate::store::plain_place::StoreAlloc;
 const PGO_PTR_DOMAIN: &str = "blaze-cli pgo profile ptr 1";
 const PGO_REC_DOMAIN: &str = "blaze-cli pgo profile rec 1";
 
-/// Weight awarded to each function observed executing during one JIT run (strictly above
+/// Weight awarded to each function observed executing during one JIT run: strictly above
 /// `export_lto::STATIC_STRAIGHT_LINE_WEIGHT` = 10 so executed functions rank above unexecuted
-/// cold code while preserving loop-nest dominance).
-const JIT_EXECUTED_BODY_WEIGHT: u64 = 100;
+/// cold code, while its `7/8` exponential-decay fixed point (`25 / (1/8) = 200`, integer floor
+/// `193`) stays strictly below `PGO_SOTA_PROMOTE_THRESHOLD = 400` so cold functions never creep
+/// into proactive SOTA promotion across repeated runs.
+const JIT_EXECUTED_BODY_WEIGHT: u64 = 25;
 
 /// Weight awarded to each function promoted to SOTA (or observed hot) during one JIT run so
 /// cross-run PGO prioritizes hot functions for speculative compile and proactive SOTA promotion.
@@ -236,7 +238,7 @@ mod tests {
         assert_eq!(t1.body_weight(BodyId(sym_a)), JIT_EXECUTED_BODY_WEIGHT);
         assert_eq!(t1.body_weight(BodyId(sym_b)), 0);
 
-        // Second run executes sym_a and sym_b: sym_a decays (100 * 7 / 8 = 87) + 100 = 187, sym_b = 100.
+        // Second run executes sym_a and sym_b: sym_a decays (25 * 7 / 8 = 21) + 25 = 46, sym_b = 25.
         let (_, r2) = record_jit_pgo(&lent, &ptr, &[sym_a, sym_b], alloc).expect("write 2").expect("some");
         assert_ne!(r2, r1);
         let (_, bytes2) = load_pgo(&lent, &ptr).expect("load 2").expect("present");
@@ -275,7 +277,7 @@ mod tests {
         let cold_sym = [0x11; 32];
         let hot_sym = [0x22; 32];
 
-        // Record cold_sym executed (100) and hot_sym promoted (1000, deduplicated even when in both).
+        // Record cold_sym executed (25) and hot_sym promoted (1000, deduplicated even when in both).
         let (_, rec1) = record_jit_pgo_weighted(&lent, &ptr, &[cold_sym, hot_sym], &[hot_sym], alloc)
             .expect("write weighted")
             .expect("some");
@@ -288,15 +290,48 @@ mod tests {
         assert!(weights.get(&hot_sym).copied().unwrap_or(0) >= PGO_SOTA_PROMOTE_THRESHOLD);
         assert!(weights.get(&cold_sym).copied().unwrap_or(0) < PGO_SOTA_PROMOTE_THRESHOLD);
 
-        // Second run executes only cold_sym: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400).
+        // Second run executes only cold_sym: hot_sym decays 1000 * 7 / 8 = 875 (still >= 400),
+        // cold_sym decays 25 * 7 / 8 + 25 = 46.
         let _ = record_jit_pgo_weighted(&lent, &ptr, &[cold_sym], &[], alloc).expect("write 2");
         let (_, bytes2) = load_pgo(&lent, &ptr).expect("load 2").expect("present");
         let weights2 = hot_symbols_in(bytes2, alloc).expect("hot_symbols_in 2");
         assert_eq!(weights2.get(&hot_sym).copied(), Some(875));
-        assert_eq!(weights2.get(&cold_sym).copied(), Some(187));
+        assert_eq!(weights2.get(&cold_sym).copied(), Some(46));
 
         // Corrupt bytes refused by `hot_symbols_in`.
         assert!(hot_symbols_in(&bytes2[..bytes2.len() - 1], alloc).is_err());
+    }
+
+    #[test]
+    fn cold_executed_weight_never_reaches_sota_promote_threshold_after_50_runs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cold_sym = [0x33; 32];
+        let hot_sym = [0x44; 32];
+
+        // Run 1: both execute; only `hot_sym` is hot (`JIT_HOT_BODY_WEIGHT`).
+        let mut bpg1 = merge_jit_weighted(None, &[cold_sym, hot_sym], &[hot_sym], alloc).expect("run 1");
+
+        // Runs 2..=50: both execute cold only (`hot_sym` decays without re-promoting).
+        for run in 2..=50usize {
+            bpg1 = merge_jit_weighted(Some(bpg1.as_slice()), &[cold_sym], &[], alloc).expect("merge");
+            let weights = hot_symbols_in(bpg1.as_slice(), alloc).expect("decode");
+            let cold_w = weights.get(&cold_sym).copied().unwrap_or(0);
+            let hot_w = weights.get(&hot_sym).copied().unwrap_or(0);
+            assert!(
+                cold_w < PGO_SOTA_PROMOTE_THRESHOLD,
+                "run {run}: cold executed weight {cold_w} must stay strictly below PGO_SOTA_PROMOTE_THRESHOLD ({PGO_SOTA_PROMOTE_THRESHOLD})"
+            );
+            assert!(
+                cold_w <= 200,
+                "run {run}: cold executed weight {cold_w} must stay bounded by steady-state ceiling 200"
+            );
+            if run <= 7 {
+                assert!(
+                    hot_w >= PGO_SOTA_PROMOTE_THRESHOLD,
+                    "run {run}: hot weight {hot_w} must stay >= PGO_SOTA_PROMOTE_THRESHOLD across 7 runs"
+                );
+            }
+        }
     }
 
     #[test]
