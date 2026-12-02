@@ -1,0 +1,28 @@
+[package]
+name = "blaze-repl"
+description = "Sans-IO PL-first persistent Rust JIT REPL core: cross-turn live state table with layout-hash eviction, Borrow/BorrowMut/Move inference, transactional stage/commit/rollback, and incremental cell rendering"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-own.workspace = true
+blaze-data.workspace = true
+blaze-json.workspace = true
+blaze-api.workspace = true
+blaze-blake3.workspace = true
+blaze-hex.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
