@@ -891,8 +891,68 @@ pub struct UnsafeBlocked<'a> {
     pub crates: &'a [UnsafeBlockedCrate<'a>],
     pub sites: &'a [UnsafeBlockedSite<'a>],
     pub impact: Option<UnsafeBlockedImpact>,
-    /// Subcommand shown in the one-off CLI remedy (defaults to `"check"` when empty).
+    /// Subcommand (and optional pre-`--` flags / `-- <args>`) shown in the one-off CLI remedy
+    /// (defaults to `"check"` when empty).
     pub command: &'a str,
+}
+
+/// Splits `cmd` (without leading `"blaze "`) into `(head, Some(tail))` at the first unquoted
+/// `" -- "` separator so `--allow-unsafe-script=<pkg>` is always inserted before passthrough
+/// program/test arguments (for example `run -- seize` -> `blaze run --allow-unsafe-script=pkg -- seize`).
+fn split_passthrough(cmd: &str) -> (&str, Option<&str>) {
+    let bytes = cmd.as_bytes();
+    let mut in_single_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                in_single_quote = !in_single_quote;
+                i += 1;
+            }
+            b' ' if !in_single_quote && bytes[i..].starts_with(b" -- ") => {
+                return (&cmd[..i], Some(&cmd[i + 4..]));
+            }
+            _ => i += 1,
+        }
+    }
+    (cmd, None)
+}
+
+/// Formats the one-off `Run once` command line for [`unsafe_blocked`], preserving the invoked
+/// subcommand, pre-passthrough flags, and any `-- <args>` suffix after `--allow-unsafe-script=<pkg>`.
+fn write_unsafe_blocked_run_once(out: &mut AString<'_>, command: &str, package: &str) {
+    let trimmed = command.trim();
+    let cmd = if trimmed.is_empty() { "check" } else { trimmed };
+    let (head, tail) = split_passthrough(cmd);
+    let head = if head.trim().is_empty() { "check" } else { head.trim() };
+    out.push_str("blaze ");
+    out.push_str(head);
+    out.push_str(" --allow-unsafe-script=");
+    out.push_str(package);
+    if let Some(tail) = tail
+        && !tail.is_empty()
+    {
+        out.push_str(" -- ");
+        out.push_str(tail);
+    }
+}
+
+/// Escaped plain-text variant of [`write_unsafe_blocked_run_once`] for [`unsafe_blocked_agent`].
+fn write_unsafe_blocked_run_once_pen(pen: &mut Pen<'_, '_>, command: &str, package: &str) {
+    let trimmed = command.trim();
+    let cmd = if trimmed.is_empty() { "check" } else { trimmed };
+    let (head, tail) = split_passthrough(cmd);
+    let head = if head.trim().is_empty() { "check" } else { head.trim() };
+    pen.out.str("blaze ");
+    pen.safe(Style::PLAIN, head);
+    pen.out.str(" --allow-unsafe-script=");
+    pen.safe(Style::PLAIN, package);
+    if let Some(tail) = tail
+        && !tail.is_empty()
+    {
+        pen.out.str(" -- ");
+        pen.safe(Style::PLAIN, tail);
+    }
 }
 
 /// Maximum inline source snippet frames drawn per `error[unsafe-blocked]` report.
@@ -906,14 +966,10 @@ const UNSAFE_BLOCKED_SHOWN_CRATES: usize = 8;
 /// prominent `fix` callout box, and optional subtle `blocked` impact footer) or `Form::Lines`
 /// (plain greppable lines with zero ANSI escapes or box-drawing noise).
 pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Caps, alloc: Alloc<'_>) {
-    let cmd = if info.command.is_empty() { "check" } else { info.command };
     let sites_word = if info.total_sites == 1 { "unsafe site" } else { "unsafe sites" };
 
     let mut run_once = AString::new_in(alloc);
-    run_once.push_str("blaze ");
-    run_once.push_str(cmd);
-    run_once.push_str(" --allow-unsafe-script=");
-    run_once.push_str(info.package);
+    write_unsafe_blocked_run_once(&mut run_once, info.command, info.package);
 
     let mut toml_entry = AString::new_in(alloc);
     write_toml_allowlist_entry(&mut toml_entry, info.package, info.target);
@@ -1151,7 +1207,6 @@ pub fn unsafe_blocked(out: &mut AString<'_>, info: &UnsafeBlocked<'_>, caps: Cap
 
 /// Compact, escape-free `View::Agent` representation of [`UnsafeBlocked`].
 pub fn unsafe_blocked_agent(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
-    let cmd = if info.command.is_empty() { "check" } else { info.command };
     let sites_word = if info.total_sites == 1 { "site" } else { "sites" };
     let mut pen = Pen::new(out, Caps::LINES);
     pen.out.str("error[unsafe-blocked]  ").str(info.target.label()).str(" `");
@@ -1192,8 +1247,8 @@ pub fn unsafe_blocked_agent(out: &mut AString<'_>, info: &UnsafeBlocked<'_>) {
         pen.end();
     }
 
-    pen.out.str("  fix: blaze ").str(cmd).str(" --allow-unsafe-script=");
-    pen.safe(Style::PLAIN, info.package);
+    pen.out.str("  fix: ");
+    write_unsafe_blocked_run_once_pen(&mut pen, info.command, info.package);
     pen.out.str("  |  [workspace.metadata.blaze.unsafe-scripts] ");
     write_toml_allowlist_entry_plain(&mut pen, info.package, info.target);
     pen.end();

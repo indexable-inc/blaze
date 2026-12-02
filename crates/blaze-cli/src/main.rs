@@ -527,6 +527,10 @@ pub(crate) struct Flags<'a> {
     view: Option<View>,
     /// `--fix <selector>...`: the arguments that are its selectors, `start..end` of the list.
     fix: Option<(usize, usize)>,
+    /// Canonical subcommand parsed from argv (`"check"`, `"build"`, `"run"`, `"test"`, ...).
+    pub(crate) subcommand: &'a str,
+    /// All `-p <pkg>` values in CLI order (for reconstructing invoked commands in fix hints).
+    pub(crate) packages: std::vec::Vec<&'a str>,
     /// `-p <package>` and `--bin <name>`: which program `blaze run` or `blaze build` picks (run_package.rs).
     select: run_package::Select<'a>,
     /// `--lib`: check and run only library unit tests (`blaze test`).
@@ -591,6 +595,8 @@ impl<'a> Flags<'a> {
             program: std::vec::Vec::new(),
             workers: None,
             status_every: None,
+            subcommand: "check",
+            packages: std::vec::Vec::new(),
             select: run_package::Select::NONE,
             test_lib: false,
             test_targets: std::vec::Vec::new(),
@@ -611,6 +617,125 @@ impl<'a> Flags<'a> {
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
         }
     }
+
+    /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments
+    /// (without a leading `"blaze "`) for actionable one-off remedy hints such as
+    /// `error[unsafe-blocked]`.
+    pub(crate) fn rerun_command_in<'f>(&self, frame: &'f Frame) -> &'f str {
+        let sub = if self.subcommand.is_empty() { "check" } else { self.subcommand };
+        let has_extra = self.dir.is_some()
+            || self.manifest_path.is_some()
+            || !self.packages.is_empty()
+            || self.select.package.is_some()
+            || self.test_lib
+            || !self.test_targets.is_empty()
+            || !self.test_bins.is_empty()
+            || self.select.bin.is_some()
+            || self.output.is_some()
+            || self.target.is_some()
+            || self.jit
+            || self.aot_experimental
+            || self.opt_all
+            || self.compile_all
+            || !self.allow_unsafe_scripts.is_empty()
+            || !self.program.is_empty();
+        if !has_extra {
+            return work::held_str(sub, frame);
+        }
+        let mut out = blaze_own::String::new_in(frame);
+        out.push_str(sub);
+        if let Some(dir) = self.dir {
+            push_shell_arg(&mut out, dir);
+        }
+        if let Some(manifest) = self.manifest_path {
+            out.push_str(" --manifest-path");
+            push_shell_arg(&mut out, manifest);
+        }
+        if !self.packages.is_empty() {
+            for &pkg in &self.packages {
+                out.push_str(" -p");
+                push_shell_arg(&mut out, pkg);
+            }
+        } else if let Some(pkg) = self.select.package {
+            out.push_str(" -p");
+            push_shell_arg(&mut out, pkg);
+        }
+        if self.test_lib {
+            out.push_str(" --lib");
+        }
+        for &target in &self.test_targets {
+            out.push_str(" --test");
+            push_shell_arg(&mut out, target);
+        }
+        if !self.test_bins.is_empty() {
+            for &bin in &self.test_bins {
+                out.push_str(" --bin");
+                push_shell_arg(&mut out, bin);
+            }
+        } else if let Some(bin) = self.select.bin {
+            out.push_str(" --bin");
+            push_shell_arg(&mut out, bin);
+        }
+        if let Some(output) = self.output {
+            out.push_str(" -o");
+            push_shell_arg(&mut out, output);
+        }
+        if let Some(target) = self.target {
+            out.push_str(" --target");
+            push_shell_arg(&mut out, target);
+        }
+        if self.jit {
+            out.push_str(" --jit");
+        }
+        if self.aot_experimental {
+            out.push_str(" --aot-experimental");
+        }
+        if self.opt_all {
+            out.push_str(" --opt-all");
+        }
+        if self.compile_all {
+            out.push_str(" --compile-all");
+        }
+        for &spec in &self.allow_unsafe_scripts {
+            out.push_str(" --allow-unsafe-script=");
+            push_shell_word(&mut out, spec);
+        }
+        if !self.program.is_empty() {
+            out.push_str(" --");
+            for &arg in &self.program {
+                push_shell_arg(&mut out, arg);
+            }
+        }
+        work::held_str(out.as_str(), frame)
+    }
+}
+
+fn needs_shell_quote(word: &str) -> bool {
+    word.is_empty()
+        || !word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'+' | b',')
+        })
+}
+
+fn push_shell_word(out: &mut blaze_own::String<&Frame>, word: &str) {
+    if !needs_shell_quote(word) {
+        out.push_str(word);
+        return;
+    }
+    out.push('\'');
+    for ch in word.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+}
+
+fn push_shell_arg(out: &mut blaze_own::String<&Frame>, word: &str) {
+    out.push(' ');
+    push_shell_word(out, word);
 }
 
 pub(crate) fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
@@ -698,6 +823,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         Err(error) => return Err(parse_error_to_cli(error)),
     };
     let mut flags = Flags::empty();
+    flags.subcommand = parsed.active_command().name;
     let positionals = parsed.pre_passthrough_positionals();
     if positionals.len() > 1 {
         return Err(CliError::Usage("one checkout directory at most"));
@@ -711,6 +837,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     for name in parsed.opt_all("package", frame).map_err(|_| CliError::Text { what: "cannot allocate package list" })? {
         package(name);
+        flags.packages.push(name);
         flags.select.package = Some(name);
     }
     if parsed.flag("lib") {
@@ -3343,5 +3470,197 @@ mod tests {
         assert!(stderr_out.contains("error: unknown command `tun`"), "{stderr_out:?}");
         assert!(stderr_out.contains("fix: Did you mean `blaze run -- seize`"), "{stderr_out:?}");
         assert!(!stderr_out.contains("bstd::cli:"), "{stderr_out:?}");
+    }
+
+    #[test]
+    fn flags_rerun_command_preserves_subcommand_flags_and_passthrough() {
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let parse_rerun = |argv: &[&str]| -> std::string::String {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = argv.iter().map(|&s| s.into()).collect();
+            let args = Io::simulated(world).need_args().expect("args");
+            let parsed = match flags_in(&args, &frame) {
+                Ok(p) => p,
+                Err(e) => panic!("parse flags failed: {e}"),
+            };
+            std::string::String::from(parsed.rerun_command_in(&frame))
+        };
+
+        assert_eq!(parse_rerun(&["blaze", "check"]), "check");
+        assert_eq!(parse_rerun(&["blaze", "build"]), "build");
+        assert_eq!(parse_rerun(&["blaze", "run"]), "run");
+        assert_eq!(parse_rerun(&["blaze", "test"]), "test");
+        assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
+        assert_eq!(
+            parse_rerun(&["blaze", "test", "-p", "grep", "-p", "ignore", "--", "my_test"]),
+            "test -p grep -p ignore -- my_test"
+        );
+        assert_eq!(
+            parse_rerun(&["blaze", "run", "-p", "rg", "--bin", "rg", "--", "hello world"]),
+            "run -p rg --bin rg -- 'hello world'"
+        );
+        assert_eq!(
+            parse_rerun(&["blaze", "test", "--allow-unsafe-script=cc"]),
+            "test --allow-unsafe-script=cc"
+        );
+    }
+
+    #[test]
+    fn unsafe_blocked_fixbox_command_and_no_cratescope_cascade_across_commands() {
+        struct TempDirGuard {
+            dir: std::path::PathBuf,
+            prev_cwd: std::path::PathBuf,
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.prev_cwd);
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let prev_cwd = std::env::current_dir().expect("current_dir");
+        let scratch = std::env::temp_dir().join(std::format!(
+            "blaze-unsafe-blocked-fixbox-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _guard = TempDirGuard { dir: scratch.clone(), prev_cwd };
+        let ws_dir = scratch.join("ws");
+        let home_dir = scratch.join("home");
+        std::fs::create_dir_all(ws_dir.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(home_dir.join(blaze_paths::home::ROOT)).expect("mkdir home");
+        std::env::set_current_dir(&ws_dir).expect("chdir ws_dir");
+
+        let (tc_id, shelf_files) = blaze_world::fixture::shelf(
+            graph::TRIPLE,
+            blaze_world::fixture::STD,
+            SHELF_CFG,
+            blaze_own::testing::heap().alloc(),
+        );
+        for (rel, bytes) in shelf_files {
+            let dst = home_dir.join(toolchain::SHELF).join(&rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir shelf parent");
+            }
+            std::fs::write(&dst, &bytes).expect("write shelf file");
+        }
+
+        std::fs::write(
+            ws_dir.join("Cargo.toml"),
+            "[package]\nname = \"serde_derive\"\nversion = \"1.0.229\"\nedition = \"2024\"\n",
+        )
+        .expect("Cargo.toml");
+        std::fs::write(
+            ws_dir.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"serde_derive\"\nversion = \"1.0.229\"\n",
+        )
+        .expect("Cargo.lock");
+        std::fs::write(
+            ws_dir.join("build.rs"),
+            "fn main() {\n    let x = 0u8;\n    let _ = unsafe { *(&x as *const u8) };\n}\n",
+        )
+        .expect("build.rs");
+        std::fs::write(
+            ws_dir.join("src/lib.rs"),
+            "#[test]\nfn smoke() {}\n",
+        )
+        .expect("src/lib.rs");
+        std::fs::write(
+            ws_dir.join("src/main.rs"),
+            "fn main() {}\n",
+        )
+        .expect("src/main.rs");
+
+        let home_str = home_dir.to_str().expect("utf8 home");
+        let run_cmd = |kind: &str, argv: &[&str]| -> (Status, std::string::String, std::string::String) {
+            let io = Io::native(bstd::io::NativeWorld {
+                root: &ws_dir,
+                threads: 1,
+                env: bstd::env::Vars::given(std::vec![
+                    (std::string::String::from("HOME"), std::string::String::from(home_str)),
+                    (std::string::String::from("NO_COLOR"), std::string::String::from("1")),
+                ]),
+                args: bstd::args::ArgList::given(argv.iter().map(|&s| std::string::String::from(s)).collect()),
+                host_name: std::sync::Arc::from(""),
+                seed: Some(7),
+                above: 0,
+                limits: Limits::USUAL,
+            })
+            .expect("native io");
+            let cx = io.cx(core::time::Duration::from_secs(120), TASK_FRAME).expect("cx");
+            let fs = io.need_fs().expect("fs");
+            let args = io.need_args().expect("args");
+            let env = io.env();
+            let net = io.net();
+            let host = io.need_host().expect("host");
+            let clock = io.need_clock().expect("clock");
+            let mut rng = io.need_rng().expect("rng");
+            let out_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+            let err_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+            // TTY on stdout exercises the rounded `╭─ fix ─` FixBox for `check` and `test`;
+            // non-TTY on stderr keeps `watched_run` / `watched_build` off the background TUI
+            // ticker thread while still exercising `Form::Lines` `fix (Run once): ...` on `run`/`build`.
+            let cap_out = Out::with_sink_in(
+                bstd::out::Stream::Out,
+                bstd::term::Tty::Terminal(Some(bstd::term::Size { cols: 120, rows: 40 })),
+                RpcCaptureSink { buf: std::sync::Arc::clone(&out_buf) },
+                blaze_own::testing::heap().shared(),
+            );
+            let cap_err = Out::with_sink_in(
+                bstd::out::Stream::Err,
+                bstd::term::Tty::NotTerminal,
+                RpcCaptureSink { buf: std::sync::Arc::clone(&err_buf) },
+                blaze_own::testing::heap().shared(),
+            );
+            let mut phases = crate::tests::engine_check_tests::boxed(|| Phases::new(clock.clone()));
+            let res = engine_check::with_test_toolchain(tc_id, || match kind {
+                "check" => check_command::run(
+                    &cx, &args, &fs, env.as_ref(), net.as_ref(), &host, &clock, &mut rng, &cap_out, &cap_err, &mut phases, blaze_own::testing::heap(),
+                ),
+                "test" => engine_start::command(
+                    &cx, &args, &fs, env.as_ref(), net.as_ref(), &host, &clock, &mut rng, &cap_out, &cap_err, &mut phases, blaze_own::testing::heap(), Command::Test,
+                ),
+                "run" => engine_start::command(
+                    &cx, &args, &fs, env.as_ref(), net.as_ref(), &host, &clock, &mut rng, &cap_out, &cap_err, &mut phases, blaze_own::testing::heap(), Command::Run,
+                ),
+                "build" => build::command(
+                    &cx, &args, &fs, env.as_ref(), net.as_ref(), &host, &clock, &mut rng, &cap_out, &cap_err, &mut phases, blaze_own::testing::heap(),
+                ),
+                other => panic!("unexpected command kind {other}"),
+            });
+            let status = match res {
+                Ok(status) => status,
+                Err(e) => panic!("argv={argv:?} must return Ok(Status::FAILED) cleanly, not Err({e})"),
+            };
+            let stdout = std::string::String::from_utf8(out_buf.lock().expect("out").clone()).expect("utf8 out");
+            let stderr = std::string::String::from_utf8(err_buf.lock().expect("err").clone()).expect("utf8 err");
+            (status, stdout, stderr)
+        };
+
+        // Order intentionally runs `check` BEFORE `test` as well, proving cached presentation views
+        // do not replay `"blaze check"` into `"blaze test"`.
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("check", &["blaze", "check", "--workers", "1"], "blaze check --allow-unsafe-script=serde_derive"),
+            ("test", &["blaze", "test", "--workers", "1"], "blaze test --allow-unsafe-script=serde_derive"),
+            ("run", &["blaze", "run", "--workers", "1"], "blaze run --allow-unsafe-script=serde_derive"),
+            ("run", &["blaze", "run", "--workers", "1", "--", "seize"], "blaze run --allow-unsafe-script=serde_derive -- seize"),
+            ("build", &["blaze", "build", "--workers", "1"], "blaze build --allow-unsafe-script=serde_derive"),
+        ];
+
+        for &(kind, argv, expected_fix) in cases {
+            let (status, out_text, err_text) = run_cmd(kind, argv);
+            let combined = std::format!("STDOUT:\n{out_text}\nSTDERR:\n{err_text}");
+            assert_eq!(status, Status::FAILED, "argv={argv:?} must exit with Status::FAILED:\n{combined}");
+            assert!(combined.contains("error[unsafe-blocked]"), "argv={argv:?} must render unsafe-blocked:\n{combined}");
+            assert!(combined.contains("1 failure"), "argv={argv:?} must report 1 failure:\n{combined}");
+            assert!(
+                combined.contains(expected_fix),
+                "argv={argv:?} must show `{expected_fix}` in FixBox:\n{combined}"
+            );
+            assert!(
+                !combined.contains("the answer holds no") && !combined.contains("`CrateScope` row"),
+                "argv={argv:?} must never cascade into RunNamesError::NotAnswered:\n{combined}"
+            );
+        }
     }
 }

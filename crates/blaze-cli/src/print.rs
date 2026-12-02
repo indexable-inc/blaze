@@ -93,6 +93,10 @@ pub struct Shown<'f> {
     /// counts them beside the items not checked for their own causes (main.rs `close`), so it
     /// never reads better than the truth.
     pub behind: crate::not_checked::Behind,
+    /// Invoked subcommand and relevant user flags/passthrough args (without leading `"blaze "`),
+    /// e.g. `"test"`, `"run -- seize"`, `"build -p app"`. Threaded into one-off remedy hints such
+    /// as `error[unsafe-blocked]` and hashed into [`Shown::presentation`].
+    pub command: &'f str,
 }
 
 impl<'f> Shown<'f> {
@@ -119,6 +123,7 @@ impl<'f> Shown<'f> {
             each: false,
             verbose: false,
             behind: crate::not_checked::Behind::default(),
+            command: "check",
         }
     }
 
@@ -139,7 +144,7 @@ impl<'f> Shown<'f> {
     }
 
     pub(crate) fn presentation(&self, tools: &blaze_engine::Tools) -> blaze_ids::ContentId {
-        let mut h = blaze_ids::Hasher::new("blaze-cli rendered presentation 1");
+        let mut h = blaze_ids::Hasher::new("blaze-cli rendered presentation 2");
         for tool in &tools.0 {
             h.update(&tool.0.0);
         }
@@ -148,7 +153,8 @@ impl<'f> Shown<'f> {
         if self.view == View::Person && caps.form == Form::Frames && caps.hyperlinks {
             h.part(self.root.as_bytes());
         }
-        h.part(self.lints.name().as_bytes())
+        h.part(self.command.as_bytes())
+            .part(self.lints.name().as_bytes())
             .update(&[self.view as u8, self.each as u8, self.verbose as u8, self.quiet as u8, caps.form as u8,
                 caps.colour as u8, caps.curly as u8, caps.underline_colour as u8,
                 caps.hyperlinks as u8, caps.unicode as u8, caps.background as u8])
@@ -1043,11 +1049,13 @@ pub(crate) fn unsafe_blocked(
     }
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
+    let command = shown.command;
     out.block(
         cx,
         || {
-            let mut h = blaze_ids::Hasher::new("blaze-cli rendered unsafe-blocked 2");
+            let mut h = blaze_ids::Hasher::new("blaze-cli rendered unsafe-blocked 3");
             h.part(encoded_key.as_bytes());
+            h.part(command.as_bytes());
             h.update(&[u8::from(lead_gap)]);
             match impact {
                 Some(imp) => {
@@ -1107,7 +1115,7 @@ pub(crate) fn unsafe_blocked(
                 crates: crates.as_slice(),
                 sites: sites.as_slice(),
                 impact,
-                command: "check",
+                command,
             };
             let mut drawn = AString::new_in(alloc);
             match shown.view {

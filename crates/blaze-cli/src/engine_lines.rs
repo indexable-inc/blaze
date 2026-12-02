@@ -1760,6 +1760,15 @@ pub(crate) fn reason_names_any_crate(reason: &str, crates: &[&str]) -> bool {
 }
 
 /// Collects the crate names blocked by any `Class::UnsafeBlocked` entries in `blocks` so
+#[derive(Clone, Copy)]
+struct IgnoreMalformedWait;
+impl bstd::error::Why for IgnoreMalformedWait {
+    fn id(self) -> &'static str {
+        "ignore-malformed-wait: skip malformed wait entry while collecting unsafe-blocked crate names"
+    }
+}
+
+/// Collects the crate names blocked by any `Class::UnsafeBlocked` entries in `blocks` so
 /// `engine_head_notes::print_grouped_excluding` folds redundant head-failure notes too.
 pub(crate) fn unsafe_blocked_crate_names<'b, 'f>(
     blocks: impl Iterator<Item = (Name, &'b [u8])>,
@@ -1796,13 +1805,16 @@ pub(crate) fn unsafe_blocked_crate_names<'b, 'f>(
                     }
                 }
                 Entry::Note { class: Class::Waited, words } => {
-                    if let Ok((on, label)) = crate::not_checked::waited::read(words) {
-                        waits.push(crate::not_checked::waited::Wait {
-                            name,
-                            on,
-                            label: work::held_str(label, frame),
-                            file: None,
-                        });
+                    match crate::not_checked::waited::read(words) {
+                        Ok((on, label)) => {
+                            waits.push(crate::not_checked::waited::Wait {
+                                name,
+                                on,
+                                label: work::held_str(label, frame),
+                                file: None,
+                            });
+                        }
+                        Err(why) => bstd::error::ignored(why, IgnoreMalformedWait),
                     }
                 }
                 _ => {}
@@ -3679,7 +3691,10 @@ mod section_tests {
         // 1. Default Person/Frames view: inline snippet + 1-line blocked footer, ZERO 2-body / wait spam.
         let mut shown = print::Shown::new(Caps { width: 100, ..Caps::FRAMES }, View::Person, "/ws", frame);
         let out_at = io.script(|h| h.out.len()).unwrap();
-        let tally = print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out).unwrap();
+        let tally = match print_all(&cx, &root, lines.blocks(), &mut shown, alloc, frame, &out) {
+            Ok(t) => t,
+            Err(e) => panic!("print_all failed: {e}"),
+        };
         let bytes = io.script(|h| h.out[out_at..].to_vec()).unwrap();
         let text = core::str::from_utf8(&bytes).unwrap();
         assert_eq!(tally.unsafe_blocked, 1);
@@ -3709,28 +3724,60 @@ mod section_tests {
             toml_snippet.push_str(clean);
             toml_snippet.push('\n');
         }
-        let doc = blaze_toml::Document::parse_in(&toml_snippet, blaze_toml::Limits::CARGO, fa)
-            .expect("rendered fix_box TOML must parse cleanly");
-        let parsed_allowlist = blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(&doc, fa)
-            .expect("rendered fix_box TOML must satisfy UnsafeScriptAllowlist::read");
-        assert!(
-            parsed_allowlist.policy_digest_for(
-                "serde_derive",
-                "1.0.229",
-                blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro
-            ),
-            "rendered TOML snippet must authorize serde_derive proc-macro:\n{toml_snippet}"
-        );
+        blaze_toml::Document::with_parsed(&toml_snippet, blaze_toml::Limits::CARGO, fa, |doc| {
+            let parsed_allowlist = blaze_manifest::unsafe_scripts::UnsafeScriptAllowlist::read(doc, fa)
+                .expect("rendered fix_box TOML must satisfy UnsafeScriptAllowlist::read");
+            assert!(
+                parsed_allowlist.policy_digest_for(
+                    "serde_derive",
+                    "1.0.229",
+                    blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro
+                ),
+                "rendered TOML snippet must authorize serde_derive proc-macro:\n{toml_snippet}"
+            );
+        })
+        .expect("rendered fix_box TOML must parse cleanly");
 
         // 2. `--each` expands everything without folding.
         let mut shown_each = print::Shown::new(Caps { width: 100, ..Caps::FRAMES }, View::Person, "/ws", frame);
         shown_each.each = true;
         let out_at2 = io.script(|h| h.out.len()).unwrap();
-        let tally_each = print_all(&cx, &root, lines.blocks(), &mut shown_each, alloc, frame, &out).unwrap();
+        let tally_each = match print_all(&cx, &root, lines.blocks(), &mut shown_each, alloc, frame, &out) {
+            Ok(t) => t,
+            Err(e) => panic!("print_all --each failed: {e}"),
+        };
         let bytes2 = io.script(|h| h.out[out_at2..].to_vec()).unwrap();
         let text2 = core::str::from_utf8(&bytes2).unwrap();
         assert!(!tally_each.all_unchecked_behind_unsafe_blocked(shown_each.behind.items, shown_each.each));
         assert!(text2.contains("task(s) not run"), "--each must show wait groups:\n{text2}");
         assert!(text2.contains("test_a") && text2.contains("test_b"), "--each must list each body:\n{text2}");
+
+        // 3. Invoked subcommand (test / run / build / check / passthrough) is threaded into
+        //    `FixBox` and hashed into `Shown::presentation` so cached views never mix commands.
+        let tools = blaze_engine::Tools([blaze_drive::Tool(ContentId::of("test", b"tool")); blaze_drive::key::KINDS]);
+        let mut pres_check = None;
+        for (cmd, expected) in [
+            ("check", "blaze check --allow-unsafe-script=serde_derive"),
+            ("test", "blaze test --allow-unsafe-script=serde_derive"),
+            ("run", "blaze run --allow-unsafe-script=serde_derive"),
+            ("build", "blaze build --allow-unsafe-script=serde_derive"),
+            ("run -- seize", "blaze run --allow-unsafe-script=serde_derive -- seize"),
+        ] {
+            let mut s = print::Shown::new(Caps { width: 120, ..Caps::FRAMES }, View::Person, "/ws", frame);
+            s.command = cmd;
+            let pres = s.presentation(&tools);
+            if cmd == "check" {
+                pres_check = Some(pres);
+            } else {
+                assert_ne!(Some(pres), pres_check, "Shown::presentation must distinguish `{cmd}` from `check`");
+            }
+            let at = io.script(|h| h.out.len()).unwrap();
+            if let Err(e) = print_all(&cx, &root, lines.blocks(), &mut s, alloc, frame, &out) {
+                panic!("print_all cmd={cmd:?} failed: {e}");
+            }
+            let rendered = io.script(|h| h.out[at..].to_vec()).unwrap();
+            let rendered = core::str::from_utf8(&rendered).unwrap();
+            assert!(rendered.contains(expected), "cmd={cmd:?}: expected `{expected}` in:\n{rendered}");
+        }
     }
 }

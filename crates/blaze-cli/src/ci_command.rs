@@ -1024,9 +1024,10 @@ pub(crate) fn run(
                 }
             }
 
-            // Phase 2: tests (unless --no-test or check failed before UnitGraph).
+            // Phase 2: tests (unless --no-test, check had task failures, or check failed before UnitGraph).
             if !ci_args.no_test
                 && let Some(standing) = ci.standing
+                && crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false).is_none()
             {
                 if github_mode {
                     out.line(cx, "::group::blaze test")?;

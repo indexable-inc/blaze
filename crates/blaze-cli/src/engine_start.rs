@@ -372,6 +372,14 @@ pub(crate) fn command(
         let bg_live = if line.live { Some(bg) } else { None };
         check_for_start(cx, Some(args), fs, env, net, host, rng, words, err, phases, heap, &flags, command == Command::Run, start_scope, bg_live, |standing, phases, rng| {
             let (root, frame) = (standing.checkout, standing.frame);
+            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false) {
+                watch.see(blaze_screen::Step::Says);
+                if let Err(why) = write_start_profile(cx, root, phases, frame) {
+                    let said_as = if command == Command::Run { "run" } else { "test" };
+                    return Err(first_of(cx, err, said_as, why, Ok::<_, CliError>(status)));
+                }
+                return Ok(status);
+            }
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
@@ -2658,6 +2666,29 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(bin, whole);
         assert_ne!(bin, a);
+    }
+
+    #[test]
+    fn check_blocks_start_stops_all_commands_on_task_failures_without_breaking_d151() {
+        let code = |errors: u32, failures: u32, status: super::Status, stop_on_errors: bool| -> Option<u8> {
+            crate::engine_check::check_blocks_start(errors, failures, status, stop_on_errors).map(|s| s.0)
+        };
+
+        // `error[unsafe-blocked]` or failed `MacroModule` / `CrateScope`: 1 failure, 0 errors.
+        // Every downstream runner (`test`, `run`, `build`, `ci`) must exit cleanly with status 1
+        // before querying missing `CrateScope` rows.
+        assert_eq!(code(0, 1, super::Status::FAILED, false), Some(super::Status::FAILED.0));
+        assert_eq!(code(0, 1, super::Status::FAILED, true), Some(super::Status::FAILED.0));
+        assert_eq!(code(0, 1, super::Status::OK, false), Some(super::Status::FAILED.0));
+
+        // Body-level compile errors with zero task failures: `build` stops (`stop_on_errors = true`),
+        // while `test` / `run` proceed to D151's per-call gate (`stop_on_errors = false`).
+        assert_eq!(code(2, 0, super::Status::FAILED, true), Some(super::Status::FAILED.0));
+        assert_eq!(code(2, 0, super::Status::FAILED, false), None);
+
+        // Clean check: all commands proceed.
+        assert_eq!(code(0, 0, super::Status::OK, false), None);
+        assert_eq!(code(0, 0, super::Status::OK, true), None);
     }
 
     #[test]

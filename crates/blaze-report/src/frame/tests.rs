@@ -911,3 +911,59 @@ fn unsafe_blocked_renders_frames_lines_agent_and_json() {
     assert!(j.ends_with("}\n"), "\n{j}");
     assert!(!j.contains('╭') && !j.contains('\x1b'), "\n{j}");
 }
+
+#[test]
+fn unsafe_blocked_run_once_matches_invoked_subcommand_and_passthrough_args() {
+    use super::{UnsafeBlocked, UnsafeBlockedTarget, unsafe_blocked, unsafe_blocked_agent};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let cases = [
+        ("test", "blaze test --allow-unsafe-script=serde_derive"),
+        ("run", "blaze run --allow-unsafe-script=serde_derive"),
+        ("build", "blaze build --allow-unsafe-script=serde_derive"),
+        ("check", "blaze check --allow-unsafe-script=serde_derive"),
+        ("", "blaze check --allow-unsafe-script=serde_derive"),
+        ("run -- seize", "blaze run --allow-unsafe-script=serde_derive -- seize"),
+        ("test -p grep -- my_test", "blaze test -p grep --allow-unsafe-script=serde_derive -- my_test"),
+        ("check 'a -- b' -- extra", "blaze check 'a -- b' --allow-unsafe-script=serde_derive -- extra"),
+    ];
+
+    for (command, expected) in cases {
+        let info = UnsafeBlocked {
+            target: UnsafeBlockedTarget::ProcMacro,
+            package: "serde_derive",
+            version: "1.0.229",
+            total_sites: 55,
+            ffi_sites: 0,
+            crates: &[],
+            sites: &[],
+            impact: None,
+            command,
+        };
+
+        let mut rich = AString::new_in(alloc);
+        unsafe_blocked(&mut rich, &info, Caps { width: 120, ..Caps::RICH }, alloc);
+        let rich_plain = strip(rich.as_str());
+        assert!(
+            rich_plain.contains(expected),
+            "command={command:?}: expected `{expected}` in Caps::RICH:\n{rich_plain}"
+        );
+
+        let mut lines = AString::new_in(alloc);
+        unsafe_blocked(&mut lines, &info, Caps::LINES, alloc);
+        assert!(
+            lines.as_str().contains(expected),
+            "command={command:?}: expected `{expected}` in Caps::LINES:\n{}",
+            lines.as_str()
+        );
+
+        let mut agent = AString::new_in(alloc);
+        unsafe_blocked_agent(&mut agent, &info);
+        let expected_agent = std::format!("  fix: {expected}  |");
+        assert!(
+            agent.as_str().contains(&expected_agent),
+            "command={command:?}: expected `{expected_agent}` in View::Agent:\n{}",
+            agent.as_str()
+        );
+    }
+}
