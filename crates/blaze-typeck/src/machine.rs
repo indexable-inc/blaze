@@ -2274,6 +2274,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Record(s, l) => Record(s, self.normalized_list(l, done, items)?),
             Union(l) => Union(self.normalized_list(l, done, items)?),
             Ref(m, t) => Ref(m, self.normalized_child(t, done)),
+            OutRef(t) => OutRef(self.normalized_child(t, done)),
             Ptr(m, t) => Ptr(m, self.normalized_child(t, done)),
             Array(e, n) => Array(self.normalized_child(e, done), self.normalized_child(n, done)),
             Slice(t) => Slice(self.normalized_child(t, done)),

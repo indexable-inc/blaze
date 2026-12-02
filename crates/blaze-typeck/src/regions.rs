@@ -215,7 +215,7 @@ fn kids<'a>(tys: PTys<'a>, t: PTy, node: PNode) -> Result<Kids<'a>, RegionError>
         | PNode::Alias { args: l, .. }
         | PNode::Dynamic(l)
         | PNode::ExTrait(_, l) => Kids::Many(list(l)?),
-        PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => Kids::One(c),
+        PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => Kids::One(c),
         PNode::ExProj { args, term, .. } => Kids::ManyThen(list(args)?, term),
         PNode::Infer | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => {
             return Err(RegionError::BodyType { node: t });

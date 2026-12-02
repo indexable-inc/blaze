@@ -167,7 +167,7 @@ pub(super) fn admits(tys: &PortableTys<'_>, t: PTy, alloc: Alloc<'_>) -> Result<
             }
             PNode::Array(elem, _) => todo.push((elem, false)),
             PNode::Ref(Mutbl::Not, inner) => todo.push((inner, true)),
-            PNode::Ref(Mutbl::Mut, _) => return Err(NotConstParamTy::MutRef),
+            PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) => return Err(NotConstParamTy::MutRef),
             PNode::Str if behind_ref => {}
             PNode::Slice(elem) if behind_ref => todo.push((elem, false)),
             PNode::Str | PNode::Slice(_) => return Err(NotConstParamTy::Unsized),

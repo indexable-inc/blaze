@@ -1652,7 +1652,8 @@ fn named_in_bounds((v, scope, alloc): (&View<'_>, &Scope, Mem), bounds: lf::List
                 }
             }
             Work::Ty(t, in_fn) => match read(v.ty(t), "a type")? {
-                lf::TypeRef::Ref { lifetime, inner, .. } => {
+                lf::TypeRef::Ref { lifetime, inner, .. }
+                | lf::TypeRef::OutRef { lifetime, inner } => {
                     match lifetime {
                         Some(n) => note(n, &bound_here, out)?,
                         // An elided lifetime of a fn pointer's input or output is the fn
@@ -1805,7 +1806,8 @@ mod tests {
             todo.push(t);
             while let Some(t) = todo.pop() {
                 match v.ty(t).unwrap() {
-                    lf::TypeRef::Ref { lifetime, inner, .. } => {
+                    lf::TypeRef::Ref { lifetime, inner, .. }
+                | lf::TypeRef::OutRef { lifetime, inner } => {
                         out.push(match lifetime {
                             Some(n) => named_slot(v, n),
                             None => Slot::Elided(type_site(v, t)?),

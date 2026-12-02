@@ -59,6 +59,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 | Expr::TupleField { base: c, .. }
                 | Expr::Unary { operand: c, .. }
                 | Expr::Ref { operand: c, .. }
+                | Expr::OutRef { operand: c }
                 | Expr::RawRef { operand: c, .. }
                 | Expr::Cast { operand: c, .. }
                 | Expr::Repeat { elem: c, .. }

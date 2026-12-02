@@ -559,6 +559,10 @@ fn hash_clause_ty<'a>(
                 h.tag(u8::from(m == tc::Mutbl::Mut));
                 stack.push(inner);
             }
+            Ok(tc::PNode::OutRef(inner)) => {
+                h.tag(40);
+                stack.push(inner);
+            }
             Ok(tc::PNode::Slice(inner)) => {
                 h.tag(10);
                 stack.push(inner);

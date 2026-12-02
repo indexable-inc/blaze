@@ -615,6 +615,10 @@ fn put_node(p: &mut Put, n: PNode, record_defaults_tag: u64) {
             p.u8(32);
             p.list(l);
         }
+        PNode::OutRef(t) => {
+            p.u8(34);
+            p.ty(t);
+        }
     }
 }
 
@@ -712,6 +716,7 @@ fn get_node(g: &mut Get<'_>, b: Bounds) -> Result<(PNode, u64), E> {
         30 => PNode::Foreign(g.key()?),
         31 => PNode::Record(RecordSchema(g.u64()?), b.list(g)?),
         32 => PNode::Union(b.list(g)?),
+        34 => PNode::OutRef(b.ty(g, me)?),
         _ => return Err(g.bad(tag)),
     }, 0))
 }
@@ -941,6 +946,7 @@ fn put_shape(p: &mut Put, s: Shape) {
             p.u8(0);
             p.u32(n);
         }
+        Shape::OutRef => p.u8(25),
     }
     p.to(start + SHAPE);
 }
@@ -979,6 +985,7 @@ fn get_shape(g: &mut Get<'_>) -> Result<Shape, E> {
         22 => Shape::AnyFloat,
         23 => Shape::Record(g.u64()?, g.u32()?),
         24 => Shape::Union(g.u32()?),
+        25 => Shape::OutRef,
         _ => return Err(g.bad(tag)),
     };
     g.to(start + SHAPE);

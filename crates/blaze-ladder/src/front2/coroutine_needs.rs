@@ -179,7 +179,7 @@ fn collect_coroutines<'a>(
             // An extern type: no fields, and never held by value (it has no size).
             | PNode::Foreign(_)
             | PNode::ConstValue { .. } => {}
-            PNode::Ref(_, inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) => {
+            PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) => {
                 if through_ptrs {
                     todo.push((inner, Walk::Syntactic));
                     // For a direct pointer/reference to a non-generic ADT holding a TAIT

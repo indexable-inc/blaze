@@ -275,6 +275,7 @@ const T_FOREIGN: u8 = 26;
 const T_RECORD: u8 = 27;
 const T_UNION: u8 = 28;
 const T_RECORD_DEFAULTS: u8 = 29;
+const T_OUT_REF: u8 = 30;
 
 /// Where to read an opaque's bounds even when an unrelated head first exposes its type.
 /// A trait method's checker key is `owner`; its bounds are in its trait's `Members` cell.
@@ -2320,7 +2321,7 @@ impl Out<'_, '_, '_, '_> {
             | PNode::ConstParam(_)
             | PNode::ExAuto(_)
             | PNode::Foreign(_) => {}
-            PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => self.kids.push(t),
+            PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => self.kids.push(t),
             PNode::Array(e, len) => {
                 self.kids.push(e);
                 self.kids.push(len);
@@ -2441,6 +2442,10 @@ impl Out<'_, '_, '_, '_> {
             PNode::Ref(m, t) => {
                 self.t8(T_REF);
                 self.t8(mutbl_tag(m));
+                self.tchild(t)?;
+            }
+            PNode::OutRef(t) => {
+                self.t8(T_OUT_REF);
                 self.tchild(t)?;
             }
             PNode::Ptr(m, t) => {
@@ -3108,7 +3113,7 @@ impl<'r> In<'r, '_, '_, '_> {
         }
         let n = match tag {
             T_BOOL | T_CHAR | T_INT | T_UINT | T_FLOAT | T_STR | T_NEVER | T_ERROR | T_PARAM | T_CONST_PARAM => self.node_scalar(tag)?,
-            T_TUPLE | T_REF | T_PTR | T_ARRAY | T_SLICE | T_PAT | T_ADT | T_FNDEF | T_FNPTR => self.node_compound(tag)?,
+            T_TUPLE | T_REF | T_OUT_REF | T_PTR | T_ARRAY | T_SLICE | T_PAT | T_ADT | T_FNDEF | T_FNPTR => self.node_compound(tag)?,
             T_ALIAS | T_OPAQUE | T_CONST_VALUE | T_EX_TRAIT | T_EX_PROJ | T_EX_AUTO | T_FOREIGN => self.node_item(tag)?,
             T_RECORD | T_UNION => self.node_structural(tag)?,
             byte => return Err(E::Byte { what: "a term's tag", byte }),
@@ -3175,6 +3180,7 @@ impl<'r> In<'r, '_, '_, '_> {
                 let m = mutbl_of(self.u8("a reference's mutability")?)?;
                 PNode::Ref(m, self.ty(W)?)
             }
+            T_OUT_REF => PNode::OutRef(self.ty(W)?),
             T_PTR => {
                 let m = mutbl_of(self.u8("a pointer's mutability")?)?;
                 PNode::Ptr(m, self.ty(W)?)

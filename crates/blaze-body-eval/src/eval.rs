@@ -284,7 +284,7 @@ fn ground_own(cx: &mut GroundCx<'_, '_, '_>, ty: PTy, depth: u32) -> Result<PTy,
                         let a = cx.args.get(idx).copied().ok_or(malformed("a parameter past the frame's arguments"))?;
                         vals.push(a);
                     }
-                    PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
+                    PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => {
                         work.push(Step::Finish { node, list_len: 0 });
                         work.push(Step::Visit(t, d));
                     }
@@ -345,6 +345,7 @@ fn ground_own(cx: &mut GroundCx<'_, '_, '_>, ty: PTy, depth: u32) -> Result<PTy,
                     PNode::Record(s, _) => PNode::Record(s, pop_list(&mut vals, cx.g)?),
                     PNode::Union(_) => PNode::Union(pop_list(&mut vals, cx.g)?),
                     PNode::Ref(m, _) => PNode::Ref(m, vals.pop().ok_or(malformed("grounding stack underflow"))?),
+                    PNode::OutRef(_) => PNode::OutRef(vals.pop().ok_or(malformed("grounding stack underflow"))?),
                     PNode::Ptr(m, _) => PNode::Ptr(m, vals.pop().ok_or(malformed("grounding stack underflow"))?),
                     PNode::Array(_, _) => {
                         let n = vals.pop().ok_or(malformed("grounding stack underflow"))?;

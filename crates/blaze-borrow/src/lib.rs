@@ -254,7 +254,7 @@ impl Head {
             N::Tuple(_) => Head::Tuple,
             N::Record(..) => Head::Record,
             N::Union(_) => Head::Union,
-            N::Ref(..) => Head::Ref,
+            N::Ref(..) | N::OutRef(_) => Head::Ref,
             N::Ptr(..) => Head::Ptr,
             N::Array(..) => Head::Array,
             N::Slice(_) => Head::Slice,

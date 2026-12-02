@@ -2605,7 +2605,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     cc.tasks.push(C::Eval(rhs, Mode::Value));
                 }
             }
-            Expr::Ref { operand, .. } => {
+            Expr::Ref { operand, .. } | Expr::OutRef { operand } => {
                 cc.tasks.push(C::Ref(e));
                 cc.tasks.push(C::Eval(operand, Mode::Place));
             }

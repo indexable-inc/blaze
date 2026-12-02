@@ -949,6 +949,7 @@ fn classify_leaf_pnode(
                 Mutbl::Mut => PointerKind::MutRef,
             },
         })),
+        PNode::OutRef(_) => Ok(Some(RecordFieldKind::Pointer { kind: PointerKind::MutRef })),
         PNode::Ptr(mutbl, _) => Ok(Some(RecordFieldKind::Pointer {
             kind: match mutbl {
                 Mutbl::Not => PointerKind::ConstPtr,

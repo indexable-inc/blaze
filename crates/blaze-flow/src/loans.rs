@@ -1510,7 +1510,7 @@ pub fn local_borrow_state<A: Allocator + Copy>(
         }
         let loan = Loan(i as u32);
         let loan_state = match row.kind {
-            BorrowKind::Mut => LocalBorrowState::MutablyBorrowed,
+            BorrowKind::Mut | BorrowKind::Out => LocalBorrowState::MutablyBorrowed,
             BorrowKind::TwoPhase if facts.is_active(flow, s, loan) => LocalBorrowState::MutablyBorrowed,
             BorrowKind::Shared | BorrowKind::TwoPhase => LocalBorrowState::SharedBorrowed,
             BorrowKind::Shallow => continue,

@@ -657,7 +657,7 @@ fn walk_pty<'a, 't, W: World>(
                             break;
                         }
                     }
-                    PNode::Ref(_, inner) | PNode::Ptr(_, inner) => {
+                    PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) => {
                         work.push(WalkStep::Visit {
                             types,
                             ty: inner,

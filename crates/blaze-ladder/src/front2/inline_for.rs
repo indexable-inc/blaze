@@ -371,6 +371,7 @@ pub fn copy_ty_into(
             }
             PNode::Union(a) => PNode::Union(l(a, &mapped, into)?),
             PNode::Ref(mu, a) => PNode::Ref(mu, m(a, &mapped)?),
+            PNode::OutRef(a) => PNode::OutRef(m(a, &mapped)?),
             PNode::Ptr(mu, a) => PNode::Ptr(mu, m(a, &mapped)?),
             PNode::Array(a, len) => PNode::Array(m(a, &mapped)?, m(len, &mapped)?),
             PNode::Slice(a) => PNode::Slice(m(a, &mapped)?),
@@ -3539,6 +3540,7 @@ fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) 
                 h.update(&l.len.to_le_bytes());
             }
             PNode::Ref(m, _) => { h.update(&[11, u8::from(matches!(m, Mutbl::Mut))]); }
+            PNode::OutRef(_) => { h.update(&[28]); }
             PNode::Ptr(m, _) => { h.update(&[12, u8::from(matches!(m, Mutbl::Mut))]); }
             PNode::Array(_, _) => { h.update(&[13]); }
             PNode::Slice(_) => { h.update(&[14]); }

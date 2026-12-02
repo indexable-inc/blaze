@@ -528,6 +528,7 @@ pub fn copy_ground(from: PTys<'_>, args: &[PTy], into: &mut PortableTys<'_>, scr
             PNode::Record(s, l) => PNode::Record(s, map_list(l, &mut list, &mapped, into)?),
             PNode::Union(l) => PNode::Union(map_list(l, &mut list, &mapped, into)?),
             PNode::Ref(mu, t) => PNode::Ref(mu, m(t, &mapped)?),
+            PNode::OutRef(t) => PNode::OutRef(m(t, &mapped)?),
             PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t, &mapped)?),
             PNode::Array(t, n) => PNode::Array(m(t, &mapped)?, m(n, &mapped)?),
             PNode::Slice(t) => PNode::Slice(m(t, &mapped)?),

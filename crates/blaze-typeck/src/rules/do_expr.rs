@@ -915,6 +915,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::ExProj { .. }
                 | TyView::ExAuto(_) => {}
                 TyView::Ref(..)
+                | TyView::OutRef(..)
                 | TyView::Ptr(..)
                 | TyView::Str
                 | TyView::Param(_)

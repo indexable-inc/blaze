@@ -1263,7 +1263,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 if row.size == 0 && !row.placed { Repr::None } else { Repr::Agg(l) }
             }
             // A wide pointer (lib.rs, "Wide pointers") when its pointee is unsized, by `ls`.
-            PNode::Ref(..) | PNode::Ptr(..) => {
+            PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                 if self.is_agg(g)? {
                     Repr::Agg(self.layout(g)?)
                 } else {
@@ -1360,7 +1360,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     _ => return Err(TyErr::Malformed("a closure's environment that is not a tuple")),
                 }
             }
-            PNode::Ref(..) | PNode::Ptr(..) => {
+            PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                 let id = self.ls_of(g)?;
                 self.ls.get(id).pair.is_some()
             }
@@ -1535,7 +1535,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     }
                 }
                 // A wide pointer: its address and its length (lib.rs, "Wide pointers").
-                PNode::Ref(..) | PNode::Ptr(..) => {
+                PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                     let byte = self.ground.intern(PNode::Uint(UintTy::U8)).map_err(|_| TyErr::Malformed("the ground table is full"))?;
                     let ptr = self.ground.intern(PNode::Ptr(Mutbl::Not, byte)).map_err(|_| TyErr::Malformed("the ground table is full"))?;
                     let len = self.ground.intern(PNode::Uint(UintTy::Usize)).map_err(|_| TyErr::Malformed("the ground table is full"))?;
@@ -3601,6 +3601,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 | Expr::TupleField { base: c, .. }
                 | Expr::Unary { operand: c, .. }
                 | Expr::Ref { operand: c, .. }
+                | Expr::OutRef { operand: c }
                 | Expr::Cast { operand: c, .. }
                 | Expr::Repeat { elem: c, .. } => kids.push((c, false)),
                 Expr::Binary { op, lhs, rhs } => {
@@ -7396,6 +7397,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 if mutbl == Mutbl::Mut {
                     self.refuse_mut_through_overloaded_index(operand)?;
                 }
+                self.work.push(Task::Ref);
+                self.work.push(Task::Place(operand));
+            }
+            Expr::OutRef { operand } => {
+                self.refuse_mut_through_overloaded_index(operand)?;
                 self.work.push(Task::Ref);
                 self.work.push(Task::Place(operand));
             }

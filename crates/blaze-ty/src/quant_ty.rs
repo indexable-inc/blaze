@@ -618,7 +618,7 @@ impl NumericTy {
         match self {
             Self::SubByteInt(sb) => sb.storage_bytes(),
             Self::SmallFloat(sf) => sf.storage_bytes(),
-            other => u32::from(other.bit_width(ptr_bits)) / 8,
+            other => (other.bit_width(ptr_bits) as u32) / 8,
         }
     }
 
@@ -708,7 +708,7 @@ pub const fn classify_cast(src: NumericTy, dst: NumericTy, ptr_bits: u8) -> Cast
                 // `2^(sb-1) - 1` needs `sb - 1 <= p`.
                 let sig_bits = df.frac_bits + 1;
                 let needed_sig = if s_signed { sb.saturating_sub(1) } else { sb };
-                let needed_exp = i32::from(sb.saturating_sub(1));
+                let needed_exp = sb.saturating_sub(1) as i32;
                 if needed_sig <= sig_bits && needed_exp <= df.max_exp {
                     CastKind::LosslessWiden
                 } else {

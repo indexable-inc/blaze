@@ -388,7 +388,7 @@ fn decompose_type_outlives<F: blaze_typeck::regions::Arity, A: Allocator>(
                     stack.push((c, child_emit));
                 }
             }
-            PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+            PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
                 stack.push((c, child_emit));
             }
             PNode::ExProj { args, term, .. } => {
