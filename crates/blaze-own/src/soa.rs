@@ -635,11 +635,6 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
     }
 
     #[inline(always)]
-    fn starts(base: NonNull<u8>, cap: usize) -> Cols {
-        starts_in::<C>(base, cap)
-    }
-
-    #[inline(always)]
     fn cols(&self) -> Cols {
         starts_in::<C>(self.base, self.cap)
     }

@@ -48,22 +48,25 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 Each concept has strictly ONE canonical name, one type, one constant/path, one rule, and one place
 it is computed: **zero aliases** — never keep or add aliases, synonyms, or backwards-compat flag/API
 names for anything (CLI flags, commands, config keys, env vars, types, or methods; `whole-ports`).
-Two names for one concept, two types for one thing (a `BuiltFor` in two crates), repeated raw
-path/layout/wire strings (e.g. `".blaze/..."` scattered across crates and tests), two copies of a
-rule (what a key covers), or two paths for one job are all bugs. Prefer creating small,
-zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared primitives, paths, and wire
-constants over duplicating them across crates or tests: a leaf crate sits at the bottom of the graph
-so bare crates, tests, and scripts share one nominal source of truth with zero extra dependencies or
-cycles, making layout/protocol changes a 1-file edit instead of an 800-line grep. Before writing a
-helper, constant, or path (hex, hashing, paths/layout, encoder, matcher, codec, table), find its
-home in `tools/homes.txt`; a new home adds its row. Code that replaces other code adds its
-`tools/switches.txt` row in the same change; the change deleting the old path removes it. On
-duplicated logic or scattered literals, spawn a subagent to extract one shared leaf crate, sweep
-callers, ban the copies with a gate check or `replacement` (`edit-rust-by-syntax`) and land it;
-never merely file an issue. Gate checks: `homes-check`, `switches-check`, `orphans-check` (a library
-crate nothing depends on is listed with a reason in `tools/ratchets/orphans.txt`) and `dups check`
-(`tools/ratchets/dups.txt`). CLIs use `bstd::cli`, never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is
-the one source for `blaze` and `blaze-shell` completions.
+**Closed-vocabulary DRY:** every closed vocabulary — wire/magic tags, CLI flags, env vars, paths,
+JSON/CBOR/schema keys — and every shared formatting, parsing, or escaping helper MUST live in ONE
+canonical enum or `const` table (`bstd::reflect::Enum` / `#[comptime]`) or shared helper, never
+repeated raw string literals or copy-pasted helpers across modules. Two names for one concept, two
+types for one thing (a `BuiltFor` in two crates), repeated raw literals/helpers across crates or
+tests, two copies of a rule (what a key covers), or two paths for one job are all bugs. Prefer
+creating small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared primitives,
+paths, and wire constants over duplicating them across crates or tests: a leaf crate sits at the
+bottom of the graph so bare crates, tests, and scripts share one nominal source of truth with zero
+extra dependencies or cycles, making layout/protocol changes a 1-file edit instead of an 800-line
+grep. Before writing a helper, constant, or path (hex, hashing, paths/layout, encoder, matcher,
+codec, table), find its home in `tools/homes.txt`; a new home adds its row. Code that replaces other
+code adds its `tools/switches.txt` row in the same change; the change deleting the old path removes
+it. On duplicated logic or scattered literals, spawn a subagent to extract one shared leaf crate,
+sweep callers, ban the copies with a gate check or `replacement` (`edit-rust-by-syntax`) and land
+it; never merely file an issue. Gate checks: `homes-check`, `switches-check`, `orphans-check` (a
+library crate nothing depends on is listed with a reason in `tools/ratchets/orphans.txt`) and `dups
+check` (`tools/ratchets/dups.txt`). CLIs use `bstd::cli`, never `clap`; `blaze-cli-spec`
+(`BLAZE_APP`) is the one source for `blaze` and `blaze-shell` completions.
 
 ## scripts-take-typed-input (rule 42)
 
@@ -88,38 +91,32 @@ CLI-only logic or flags that bypass the schema.
 
 ## guard-the-cause (rule 54)
 
-Bad code, manual boilerplate, or an urge to reshape code that shouldn't need to change is a symptom.
-**Never distort codebase structure to appease a slow tool, compiler limitation, or surface symptom**
-(e.g. splitting crates solely to work around `rustc`'s crate-grained rebuilds, or rewriting clean
-code to dodge a compiler/harness bug): whenever anything fails to work as expected, feels slow,
-demands a large refactor, generates extra/repetitive code, or isn't clean and beautiful — STOP and
-examine the root cause deeply via 5-Whys before proposing or writing a workaround. Find at least 3
-similar cases across the codebase or system, extract the shared root cause, name the problem class,
-and fix the entire category at its true source (tool, profile, compiler, primitive, or harness) —
-then proactively sweep all remaining instances and merge the fix in (never stop at patching one
-instance or at a write-up). Ask why it was written that way and why nothing caught it: a missing
-language primitive, a missing `bstd`/stdlib abstraction, a missing type/invariant, a missing lint, a
-harness that was broken or bypassed, a rule that did not say, a skill that told nobody how, an
-interface that made the wrong thing the easy thing, or a measurement nobody ran. Prefer building
-proper language primitives, stdlib abstractions, and sharp agent/analysis/perf tools (with zero
-backward-compat baggage) so future agents spend effort on novel problems, never repetitive
-boilerplate. Remove the cause in the same change or the next: a language/stdlib primitive
-(`own-the-language`), a blaze lint with a fix that finds every other instance
-(`type-then-lint-then-rule`), a check that joins the gate, a rule or skill instruction that says
-what to do instead, or a change to the interface so the mistake cannot be expressed. The fix is not
-done until the guard exists and has been run over the whole tree. Do it proactively: you do not wait
-to be asked, and you say in your report what the cause was and what now guards it. A guard that only
-describes the one instance you found is not one; state the general rule it enforces. Do it for small
-things as much as large: a command that needed a flag you forgot, a test that passed while running
-nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
-whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
-easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
-the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
-zero checks reports success` is a property). Then name the class (every instance that property
-allows, not the one you met), and choose the strongest prevention you can build, in the order
-`type-then-lint-then-rule` gives. Then solve it: build the prevention in the same change or the
-next, run it over the whole tree, and land it; do not stop at the write-up. The size of the right
-fix is not a reason to prefer the wrong one: if it is large, say so
+Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code that
+shouldn't need to change — is a symptom. **Never distort codebase structure to appease a slow tool,
+compiler limitation, or surface symptom** (e.g. splitting crates solely to work around `rustc`'s
+crate-grained rebuilds, or rewriting clean code to dodge a compiler/harness bug): whenever anything
+fails to work as expected, feels slow, demands a large refactor, duplicates code/literals, or drifts
+from the architecture — STOP, diagnose **why** it was written that way via 5-Whys, find at least 3
+similar cases across the codebase or system, name the problem class, pick the highest-leverage fix
+along the ladder (**language/`#[comptime]` or `bstd` primitive -> closed/proof type -> compiler lint
+/ ambient ratchet -> instruction/skill**; `type-then-lint-then-rule`, `own-the-language`), sweep
+every remaining instance of the class, and land it agentically (PR + smoke + admin-merge) instead of
+working around it or stopping at a write-up. Ask why it was written that way and why nothing caught
+it: a missing language/`#[comptime]` primitive, a missing `bstd` abstraction, a missing closed/proof
+type, a missing compiler lint or ambient ratchet, a harness that was broken or bypassed, a rule that
+did not say, a skill that told nobody how, an interface that made the wrong thing the easy thing, or
+a measurement nobody ran. The fix is not done until the guard exists, has been run over the whole
+tree, and has landed. Do it proactively: you do not wait to be asked, and you say in your report
+what the cause was and what now guards it. A guard that only describes the one instance you found is
+not one; state the general rule it enforces. Do it for small things as much as large: a command that
+needed a flag you forgot, a test that passed while running nothing, a number that had to be
+retracted, a file that two lanes both edited. The method is five whys, written down: why did it
+happen; why was that possible; why did nothing catch it; why was the easy path the wrong one; why
+does the system have that shape. Stop when the answer is a property of the design rather than an
+event (`the test filter matched nothing` is an event; `a run that executes zero checks reports
+success` is a property). Then name the class (every instance that property allows, not the one you
+met), choose the highest rung on the ladder, build it, sweep the tree, and land it. The size of the
+right fix is not a reason to prefer the wrong one: if it is large, say so
 (`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
 `agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
 `dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
@@ -141,59 +138,61 @@ Merged into rule 54, `guard-the-cause` (`changing-code` skill).
 **LLM era = infinite engineering time — ALWAYS build the true SOTA end-state, even if
 unconventional** — never reject rewriting dependencies, frontends, or whole layers cleanly in
 `#![no_std]` `bstd` Rust because of effort, and never ship band-aid or incremental workarounds when
-the end-design is cleaner. You own and may modify **ANY layer we vertically control** (language,
-type system, `bstd`, MIR/LIR, ABI, JIT/SOTA, runtime, builder, CLI/REPL/MCP; `own-the-language`),
-and you **dogfood in apps/PoCs and graduate every proven general primitive straight into `bstd`**
-(`one-concept-one-home`). Whenever measurement, profiling, or architectural analysis shows an
-objective improvement with no contested tradeoff, **immediately implement the full SOTA design,
-verify with proof/DST/oracles/smoke, and admin-merge via PR without waiting to ask.** Whenever
-comparing or ranking options or work items, ALWAYS show two unitless proportional bars for each item
-— **Effort** and **Impact** (e.g. `Effort [███░░░░░░░] · Impact [█████████░]`), never Effort alone.
-Go straight to the ideal end-state in one parallel sweep (`agents-are-a-cost`, `fan-out-write-only`)
-and test everything all at once at the end — never step through piecemeal intermediate versions or
-per-wave check/profile loops. Build only what you are proud of, on the first iteration too: the
-first version of a design is already the one you would defend, never a placeholder. When something
-is behind the state of the art, do not improve it a notch at a time. (1) Aim at the floor from the
-start; missing it is allowed, aiming lower is not. The floor is what an oracle that already knows
-exactly which results changed would do: redo those and the direct readers of each changed value (a
-reader must rerun to learn whether its own value changed), plus unavoidable I/O (a process start, a
-socket round trip, the bytes of the result). The bar is bookkeeping of at most max(10% of that work,
-a few milliseconds). Before building, write the floor for each operation the design serves (no-op,
-comment edit, body edit, interface edit under many dependents, restart, idle memory, peak memory,
-bytes on disk) and the design's cost beside it as a formula in the things that grow (entries, reads,
-files, dependents); reject a cost that grows with what is reachable where the floor grows with what
-changed; count constants too (a check that costs microseconds where a mark costs nanoseconds is off
-by a hundred); where two measures trade, pick the point and say which pays; say plainly what no
-design reaches (direct readers rerun; every instantiation of an edited generic is recompiled; a
-restart on Linux stats every file). After building, every edit-loop measurement reports results
-changed, direct readers rerun, everything else touched, and the ratio of the last to the first two;
-a ratio over 1.1 is a defect with an owner. The compiler's own throughput (type checking, codegen)
-has no theoretical floor and is compared with the best existing tools instead. (2) Work out the best
-known design (read the competitor's code, the literature, the profile) and build that ideal end
-state directly in one sweep: split it into disjoint write-only lanes running in parallel
-(`agents-are-a-cost`), wire all pieces together, and then build, verify, and measure everything all
-at once. Never build intermediate stopgap waves. Delete what the end state replaces in the same
-piece of work: a new mechanism beside the old ones (a fourth validity check, a third store for one
-thing, a second way a crate is loaded), or an open `tools/switches.txt` row (old path beside new)
-kept longer than the build of the new one, fails this rule. (3) Stop on the second fix. A sequence
-of correct local fixes can stay inside a wrong design for weeks. Count fixes by mechanism and by
-symptom, not by cause: the second fix in one week to one mechanism (the memory gate, admission, a
-validity check, a loader) or for one symptom (a no-op that walks, memory that grows, a restart that
-recomputes, a cache that misses) stops all work on it, yours and every lane's, before that second
-fix lands. The stop ends only with an outside verdict: someone outside the work (a fresh agent given
-the code and the best competing system's source but not your reasoning, or a person) says whether
-the mechanism should exist at all; one that should not is deleted with what made it needed, not
-fixed. Other signs to stop on: a fast path that is an exception to a slower default and must survive
-a list of conditions; a list of special cases that keeps growing; a second mechanism added to cover
-the first one's gap; a fix whose explanation was a guess. The speed of the next fix is never a
-reason to keep the design. (4) Prove the result where it counts, judged by end-to-end measurements
-on a quiet machine before and after: the real target projects build and pass their own tests under
-blaze (tempoxyz/tempo and paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants
-are tested and simulated (`testing` skill), parsers of hostile bytes are fuzzed, and the
-head-to-head against the best competitor on the same machine is won on every row
-(`incremental-first` says which rows come first). A change is not finished at "the micro-benchmark
-improved"; it is finished when the real targets work and the comparison is won, or when what still
-blocks that is written down with its evidence.
+the end-design is cleaner. Target the **latest specs, hardware features, and OS/API versions**
+(e.g., Metal 4.x / MSL 4.1 + `tensor_ops`, Vulkan 1.4, C23, LLVM 23, modern `io_uring`) rather than
+legacy 2023/2024 baselines unless an explicit compatibility floor is required. You own and may
+modify **ANY layer we vertically control** (language, type system, `bstd`, MIR/LIR, ABI, JIT/SOTA,
+runtime, builder, CLI/REPL/MCP; `own-the-language`), and you **dogfood in apps/PoCs and graduate
+every proven general primitive straight into `bstd`** (`one-concept-one-home`). Whenever
+measurement, profiling, or architectural analysis shows an objective improvement with no contested
+tradeoff, **immediately implement the full SOTA design, verify with proof/DST/oracles/smoke, and
+admin-merge via PR without waiting to ask.** Whenever comparing or ranking options or work items,
+ALWAYS show two unitless proportional bars for each item — **Effort** and **Impact** (e.g. `Effort
+[███░░░░░░░] · Impact [█████████░]`), never Effort alone. Go straight to the ideal end-state in one
+parallel sweep (`agents-are-a-cost`, `fan-out-write-only`) and test everything all at once at the
+end — never step through piecemeal intermediate versions or per-wave check/profile loops. Build only
+what you are proud of, on the first iteration too: the first version of a design is already the one
+you would defend, never a placeholder. When something is behind the state of the art, do not improve
+it a notch at a time. (1) Aim at the floor from the start; missing it is allowed, aiming lower is
+not. The floor is what an oracle that already knows exactly which results changed would do: redo
+those and the direct readers of each changed value (a reader must rerun to learn whether its own
+value changed), plus unavoidable I/O (a process start, a socket round trip, the bytes of the
+result). The bar is bookkeeping of at most max(10% of that work, a few milliseconds). Before
+building, write the floor for each operation the design serves (no-op, comment edit, body edit,
+interface edit under many dependents, restart, idle memory, peak memory, bytes on disk) and the
+design's cost beside it as a formula in the things that grow (entries, reads, files, dependents);
+reject a cost that grows with what is reachable where the floor grows with what changed; count
+constants too (a check that costs microseconds where a mark costs nanoseconds is off by a hundred);
+where two measures trade, pick the point and say which pays; say plainly what no design reaches
+(direct readers rerun; every instantiation of an edited generic is recompiled; a restart on Linux
+stats every file). After building, every edit-loop measurement reports results changed, direct
+readers rerun, everything else touched, and the ratio of the last to the first two; a ratio over 1.1
+is a defect with an owner. The compiler's own throughput (type checking, codegen) has no theoretical
+floor and is compared with the best existing tools instead. (2) Work out the best known design (read
+the competitor's code, the literature, the profile) and build that ideal end state directly in one
+sweep: split it into disjoint write-only lanes running in parallel (`agents-are-a-cost`), wire all
+pieces together, and then build, verify, and measure everything all at once. Never build
+intermediate stopgap waves. Delete what the end state replaces in the same piece of work: a new
+mechanism beside the old ones (a fourth validity check, a third store for one thing, a second way a
+crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer than the
+build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes
+can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the
+second fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or
+for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that
+misses) stops all work on it, yours and every lane's, before that second fix lands. The stop ends
+only with an outside verdict: someone outside the work (a fresh agent given the code and the best
+competing system's source but not your reasoning, or a person) says whether the mechanism should
+exist at all; one that should not is deleted with what made it needed, not fixed. Other signs to
+stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
+a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
+fix whose explanation was a guess. The speed of the next fix is never a reason to keep the design.
+(4) Prove the result where it counts, judged by end-to-end measurements on a quiet machine before
+and after: the real target projects build and pass their own tests under blaze (tempoxyz/tempo and
+paradigmxyz/reth first, `verify-on-real-projects`), blaze's own invariants are tested and simulated
+(`testing` skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best
+competitor on the same machine is won on every row (`incremental-first` says which rows come first).
+A change is not finished at "the micro-benchmark improved"; it is finished when the real targets
+work and the comparison is won, or when what still blocks that is written down with its evidence.
 
 See [docs/v2/plan.md#how-the-work-is-run](../../../docs/v2/plan.md#how-the-work-is-run).
 
@@ -256,34 +255,40 @@ are rebuilt on the new item layer (docs/v2/plan/design/bottom.md).
 
 ## type-then-lint-then-rule (rule 73)
 
-When a mistake can happen again (yours, a lane's, one in the tree), build the strongest prevention
-you can, in this order. (1) A type or a signature that cannot express the mistake: an allocator
-parameter with no default, a position type that is item-relative, a lock that cannot be made without
-a name, a key type built only from all its inputs, one home for the concept, a tool whose only mode
-is the right one. Embrace the newtype: when a number, a string or a `bool` means something (an id,
-an index into one table, a byte offset, a line, a length, a count, a tick, a size in bytes, a
-percentage, a name of one kind), wrap it, even for one use, and when in doubt, wrap; it costs
-nothing at run time. A key, a digest or an id is its own type per kind (a digest per record kind, a
-dense id per table), never raw bytes, a `u64` or a `usize`; a length, an offset or a count has
-checked arithmetic; item-relative and absolute positions are two types (`item-relative-positions`);
-a state is an enum or a typestate, not a flag beside the data; a unit (bytes, pages, nanoseconds) is
-in the type. A value that must be handed over or consumed (a lease, a reservation, a write to commit
-or abort) is linear (`#[blaze::linear]`): dropping it is an error. What was checked is a proof type
-only its checker can make (`verify-once`). At function and capability boundaries, a bare `bool` flag
-is a two-variant enum or a `#[blaze::args]` options struct (`options-struct`), adjacent parameters
-of one primitive type are avoided (`blaze::bool_param`, `blaze::swappable_parameters`,
-`blaze::primitive_meaning`), a result is a named struct, never an anonymous tuple like `(Option<T>,
-bool)` or `Option<(A, B, C)>` (`blaze::anon_tuple_return`), and capabilities narrow monotonically
-(`Dir<ReadOnly, Flat>`, `Leaf`, `Budget`). Where the language cannot state the type, extend the
-language (`own-the-language`). (2) Where no type can hold it, make it loud: the wrong thing fails at
-once, naming itself. (3) A lint with a MachineApplicable fix, or a `.clippy.toml` ban with a
-`replacement` (`edit-rust-by-syntax`), deny by default and run over the whole tree in the same
-change; or a gate check or a simulation invariant where a lint cannot see the mistake. (4) Only
-last, a line in scripts/src/bin/rules.rs, a skill or a how-to: a rule relies on its reader, so it is
-the weakest guard. Design every API so the obvious call is the correct one: the safe form is the
-short one, and the risky form is longer and named for its risk. Before adding a lint, list the lints
-that already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one
-that covers it, or say in the change why none does.
+When you see suboptimal, WET, drifted, or error-prone code (yours, a lane's, or existing in the
+tree), diagnose **why** it was written that way and apply the highest-leverage fix along this strict
+ladder, then sweep the whole class and land it agentically (PR + smoke + admin-merge). (1)
+**Language/`#[comptime]` or `bstd` primitive -> closed/proof type** so the wrong or duplicated code
+cannot even be written: a missing zero-stored-allocator `bstd` container (`UnmanagedSoa`,
+`UnmanagedBuckets`, `UnmanagedLists`, `UnmanagedBitCol`), `#[comptime]` reflection
+(`bstd::reflect::Enum`), an allocator parameter with no default, a position type that is
+item-relative, a lock that cannot be made without a name, a key type built only from all its inputs,
+one home for a closed vocabulary, a tool whose only mode is the right one. Embrace the newtype: when
+a number, a string or a `bool` means something (an id, an index into one table, a byte offset, a
+line, a length, a count, a tick, a size in bytes, a percentage, a name of one kind), wrap it, even
+for one use, and when in doubt, wrap; it costs nothing at run time. A key, a digest or an id is its
+own type per kind (a digest per record kind, a dense id per table), never raw bytes, a `u64` or a
+`usize`; a length, an offset or a count has checked arithmetic; item-relative and absolute positions
+are two types (`item-relative-positions`); a state is an enum or a typestate, not a flag beside the
+data; a unit (bytes, pages, nanoseconds) is in the type. A value that must be handed over or
+consumed (a lease, a reservation, a write to commit or abort) is linear (`#[blaze::linear]`):
+dropping it is an error. What was checked is a proof type only its checker can make (`verify-once`).
+At function and capability boundaries, a bare `bool` flag is a two-variant enum or a
+`#[blaze::args]` options struct (`options-struct`), adjacent parameters of one primitive type are
+avoided (`blaze::bool_param`, `blaze::swappable_parameters`, `blaze::primitive_meaning`), a result
+is a named struct, never an anonymous tuple like `(Option<T>, bool)` or `Option<(A, B, C)>`
+(`blaze::anon_tuple_return`), and capabilities narrow monotonically (`Dir<ReadOnly, Flat>`, `Leaf`,
+`Budget`). Where the language cannot state the type, extend the language (`own-the-language`). (2)
+Where no type can hold it, make it loud: the wrong thing fails at once, naming itself. (3)
+**Compiler lint or ambient ratchet** — a `blaze-lint` with a MachineApplicable fix, a `.clippy.toml`
+ban with a `replacement` (`edit-rust-by-syntax`), an `ambient` ratchet
+(`scripts/src/bin/ambient.rs`), a gate check, or a simulation invariant — deny by default and sweep
+the whole tree in the same change. (4) **Instruction/skill/rule last:** only last, a line in
+`scripts/src/bin/rules.rs`, a skill, or a how-to, because prose relies on its reader and is the
+weakest guard. Design every API so the obvious call is the correct one: the safe form is the short
+one, and the risky form is longer and named for its risk. Before adding a lint, list the lints that
+already cover the same mistake (`.clippy.toml`'s bans, clippy's own lints) and extend the one that
+covers it, or say in the change why none does.
 
 ## correct-by-construction (rule 76)
 
@@ -388,15 +393,22 @@ than repeating `impl From<T> for E` blocks by hand.
 
 ## soa-for-parallel-vecs (rule 95)
 
-Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
-indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
-parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
-power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
-columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
-`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
-`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
-append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
-(`narrow-collection-views`).
+Never pass or store bundles of three or more equal-length parallel
+`Vec`/`UnmanagedVec`/`FrameVec`/`AVec` columns indexed by the same entity/node/block/row id, nor `K`
+separate same-type vectors for fixed-`K` partitions, nor `Vec<Vec<T>>`, nor parallel
+`Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate `(ptr, len, cap)` headers,
+multiply allocator traffic and power-of-two doubling waste, and repeat bounds checks on every column
+access. Reach for the zero-stored-allocator data-oriented primitives in `bstd::brand` (heap/linear
+with `DropWith`) and `bstd::arena` (bump/frame): (1) **`bstd::brand::UnmanagedSoa` /
+`bstd::arena::FrameSoa`** (+ `soa! { unmanaged ... }` / `soa! { frame ... }` + `BrandedIdx<'len>` /
+`with_soa_branded` / `with_soa_cols!`) — 16 B header, 1 alignment-sorted slab, single length proof;
+(2) **`UnmanagedBuckets` / `FrameBuckets`** (`BucketCounts` / `BucketBuilder`) — 1 contiguous
+backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3) **`UnmanagedLists` /
+`FrameLists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`UnmanagedBitCol` / `FrameBitCol` /
+`UnmanagedSmallTagCol` / `FrameSmallTagCol`** (wired into `BrandedBitCol`),
+**`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous enum tables. Keep
+separate vectors only for genuinely different-length append logs, and wrap those in narrow
+push-only/drain-only views (`narrow-collection-views`).
 
 ## refactor-friction-by-construction (rule 96)
 

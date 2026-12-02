@@ -530,7 +530,7 @@ fn batteries_are_exposed_and_work_in_a_frame() {
 fn bstd_brand_arena_and_soa_unmanaged_primitives_round_trip() {
     use core::fmt::Write as _;
     use crate::arena::{
-        FrameBitCol, FrameBuckets, FrameLists, FrameSmallTagCol, FrameSoa,
+        Arena, FrameBitCol, FrameBuckets, FrameLists, FrameSmallTagCol, FrameSoa,
     };
     use crate::brand::{
         BrandedAlloc, BucketBuilder, BucketCounts, DropWith, UnmanagedBitCol, UnmanagedBuckets,
@@ -539,8 +539,9 @@ fn bstd_brand_arena_and_soa_unmanaged_primitives_round_trip() {
     };
     use crate::soa::{with_soa_branded, with_soa_cols};
 
-    let (_io, cx) = task();
-    let arena = cx.frame().arena();
+    let inline = blaze_own::Inline::<16384>::new();
+    let erased = Erased::new(&inline);
+    let arena = Arena::of_frame(&erased);
 
     // Arena tier: FrameSoa, FrameLists, FrameBuckets, FrameBitCol, FrameSmallTagCol.
     let mut fsoa: FrameSoa<'_, (u32, u8)> = FrameSoa::new();

@@ -21,10 +21,11 @@ and execution at the hardware's floor.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); arm64 macOS/Linux, bare-metal/unikernels;
   `check`/`build`/`run`/`test`. End state: ALL crates `#![no_std]` sans-IO on `bstd` + branded
   allocs (0 `<A: Allocator>` ADTs). **Not now:** `blaze watch`, Windows, Buck/Bazel, remote runs.
-- **Autonomy (LLM era = infinite time):** NEVER reject the true SOTA end-state (rewriting deps,
-  frontends, or whole layers in `#![no_std]` `bstd` Rust) over effort; graduate proven PoC
-  primitives into `bstd`. Build cleanly, verify with DST/oracles/smoke, and admin-merge uncontested
-  wins immediately. Show `Effort`/`Impact` bars.
+- **Autonomy (LLM era = infinite time):** NEVER reject the true SOTA end-state over effort; graduate
+  proven PoC primitives into `bstd`. On suboptimal, WET, or drifted code, diagnose **why** it was
+  written that way, fix at the highest rung (**language/`#[comptime]` or `bstd` primitive ->
+  closed/proof type -> compiler lint/ratchet -> skill/rule**), sweep the class, verify
+  (DST/oracle/smoke), and admin-merge unprompted. Show `Effort`/`Impact` bars.
 - **Responses:** Lead with the answer; stay concise and precise, pairing prose with true-to-scale
   HTML time bars via `generative_ui` (`<agent-embed src="file:///..."></agent-embed>`, inline CSS +
   `var(--*)`, no CDN / `path` / `height`).
@@ -41,7 +42,7 @@ and execution at the hardware's floor.
 
 ## Core Rules
 
-The 28 rules below apply to every task. All 84 rules, in full, are in the skill each heading names
+The 29 rules below apply to every task. All 84 rules, in full, are in the skill each heading names
 (`.agents/skills/<skill>/SKILL.md`), plus `.agents/skills/releasing/SKILL.md` for release
 versioning. Rule numbers are stable ids: they run to 97, and each of the 13 merged numbers points at
 the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and run `write`.
@@ -49,6 +50,7 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Use bstd::arena/brand (Frame*/Unmanaged* + BrandedAlloc/DropWith); no <A: Allocator> ADTs/std/leak.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
+- **95. soa-for-parallel-vecs**: Pack parallel cols/buckets/ragged rows: UnmanagedSoa/FrameSoa+BrandedIdx, Buckets, Lists, BitCol.
 
 ### Correctness (skill `compiler-correctness`)
 - **1. no-rustc**: blaze never runs rustc, rustdoc or a cargo that runs them; each place that still does is a bug.
@@ -75,8 +77,8 @@ the rule that absorbed it. To change a rule, edit `scripts/src/bin/rules.rs` and
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs/modules in one atomic port; zero aliases, synonyms, or compat flags/names.
-- **30. one-concept-one-home**: DRY: one canonical name & home per concept/flag/API/path (`tools/homes.txt`); zero aliases.
-- **62. sota-first**: LLM era = infinite time: build true SOTA end-state in one sweep; never skip for effort; 2-fix stop.
+- **30. one-concept-one-home**: DRY: one home/enum/const table per concept, vocab (wire/flag/env/key), & helper; zero aliases.
+- **62. sota-first**: LLM era = infinite time: build true SOTA on latest specs/APIs in one sweep; no lag; 2-fix stop.
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **89. flag-jank-or-monumentous-in-all-caps**: IF FORCED INTO A WORKAROUND OR MULTI-DAY TASK, SAY SO IN ALL CAPS, THEN KEEP THE LONG-TERM DESIGN.
 

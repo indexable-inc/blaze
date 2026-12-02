@@ -89,15 +89,22 @@ pays for itself on iteration two and compounds across every agent that touches t
 
 ## soa-for-parallel-vecs (rule 95)
 
-Never pass or store bundles of three or more equal-length parallel `Vec`/`AVec`/`SVec` columns
-indexed by the same entity/node/block/row id (nor parallel `AVec<bool>` flag columns). Separate
-parallel vectors duplicate `(ptr, len, cap, alloc)` headers, multiply allocator traffic and
-power-of-two doubling waste, and repeat bounds checks on every column access. Pack equal-length
-columns into one `blaze_own::Soa` (one allocation, one length proof via `BrandedIdx<'id>` /
-`BrandedCol`, hot/cold columns cache-separated), and collapse parallel `bool` arrays into packed
-`u8`/`u16` bitflag columns or a bitset. Keep separate vectors only for genuinely different-length
-append logs or variable-length CSR streams, and wrap those in narrow push-only/drain-only views
-(`narrow-collection-views`).
+Never pass or store bundles of three or more equal-length parallel
+`Vec`/`UnmanagedVec`/`FrameVec`/`AVec` columns indexed by the same entity/node/block/row id, nor `K`
+separate same-type vectors for fixed-`K` partitions, nor `Vec<Vec<T>>`, nor parallel
+`Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate `(ptr, len, cap)` headers,
+multiply allocator traffic and power-of-two doubling waste, and repeat bounds checks on every column
+access. Reach for the zero-stored-allocator data-oriented primitives in `bstd::brand` (heap/linear
+with `DropWith`) and `bstd::arena` (bump/frame): (1) **`bstd::brand::UnmanagedSoa` /
+`bstd::arena::FrameSoa`** (+ `soa! { unmanaged ... }` / `soa! { frame ... }` + `BrandedIdx<'len>` /
+`with_soa_branded` / `with_soa_cols!`) — 16 B header, 1 alignment-sorted slab, single length proof;
+(2) **`UnmanagedBuckets` / `FrameBuckets`** (`BucketCounts` / `BucketBuilder`) — 1 contiguous
+backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3) **`UnmanagedLists` /
+`FrameLists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`UnmanagedBitCol` / `FrameBitCol` /
+`UnmanagedSmallTagCol` / `FrameSmallTagCol`** (wired into `BrandedBitCol`),
+**`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous enum tables. Keep
+separate vectors only for genuinely different-length append logs, and wrap those in narrow
+push-only/drain-only views (`narrow-collection-views`).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
