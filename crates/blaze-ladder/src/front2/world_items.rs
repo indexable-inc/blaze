@@ -1273,13 +1273,14 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
-            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`, `#![blaze::sans_io]`, and `#[blaze::coarse_key]` marks.
+            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`, `#![blaze::sans_io]`, `#[blaze::coarse_key]`, and `#[blaze::immovable]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
             let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
             let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
             let sans_io = if a.sans_io { TypeAttrs::SANS_IO } else { 0 };
             let coarse_key = if a.coarse_key { TypeAttrs::COARSE_KEY } else { 0 };
-            let base = args | capability | handle | sans_io | coarse_key;
+            let immovable = if a.immovable { TypeAttrs::IMMOVABLE } else { 0 };
+            let base = args | capability | handle | sans_io | coarse_key | immovable;
             // `repr(packed)` in any form (`packed(N)`, `C, packed`): the layout's own fact
             // (`ReprAttrs::packed`), answered for the capture analysis (TypeAttrs::PACKED).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };
@@ -1298,6 +1299,12 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             let mut attrs = super::fn_attrs::fn_type_attrs(f);
             if self.names.in_sans_io_scope(f.lib, f.module) {
                 attrs = TypeAttrs(attrs.0 | TypeAttrs::SANS_IO);
+            }
+            if matches!(
+                super::item_shown::ItemShown::of(self.names, &*self.keys, item).path(),
+                Some("core::mem::swap" | "core::mem::replace" | "core::mem::take")
+            ) {
+                attrs = TypeAttrs(attrs.0 | TypeAttrs::MOVES_POINTED_MUT);
             }
             return Ok(attrs);
         }

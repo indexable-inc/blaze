@@ -74,11 +74,12 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
 /// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
 /// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
-/// 2026-11-27), `max_state_bytes` and `syscalls` (sans-IO machine state budget and syscall
-/// policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key boundary and
-/// effect checking, 2026-11-29). A stage that starts to check one, or the verdict that removes
-/// one, changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 66] = {
+/// 2026-11-27), `immovable` (immovable self-referential types, 2026-12-02), `max_state_bytes` and
+/// `syscalls` (sans-IO machine state budget and syscall policy, 2026-11-28), and `coarse_key`,
+/// `item_query`, and `pure` (item-grained key boundary and effect checking, 2026-11-29). A stage
+/// that starts to check one, or the verdict that removes one, changes its `state` here and nowhere
+/// else.
+pub const KNOWN: [KnownAttr; 67] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -136,6 +137,10 @@ pub const KNOWN: [KnownAttr; 66] = {
         // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
         // `host-target-fact` reads it (rules.rs FILE_MARKS).
         known("host_glue", Effects),
+        // `#[blaze::immovable]` on ADTs: address-stable immovable value that may be constructed
+        // in place (`let x = ...` or via `&out T`) and borrowed (`&T`/`&mut T`), never moved
+        // after initialization (`blaze-typeck` rules/immovable.rs, `AdtFlags::IMMOVABLE`).
+        KnownAttr { name: "immovable", state: State::Checked(Ownership), planned: Ownership },
         known("invariant", Proofs),
         // Item-grained query function (`#[blaze::item_query]` on fns): checked by
         // `coarse-key-in-item-query` (`blaze-typeck` rules/capability.rs, `TypeAttrs::ITEM_QUERY`)

@@ -275,6 +275,8 @@ impl AdtFlags {
     pub const AUTO_COPY_PUB: u16 = 1 << 9;
     /// Fieldless enum: every variant is a unit variant (`CtorKind::Unit`).
     pub const UNIT_ENUM: u16 = 1 << 10;
+    /// `#[blaze::immovable]`: address-stable immovable ADT (never `Copy`, never moved after init).
+    pub const IMMOVABLE: u16 = 1 << 11;
 
     pub const fn has(self, bits: u16) -> bool {
         self.0 & bits != 0
