@@ -397,6 +397,162 @@ impl ModuleSingleflight {
     }
 }
 
+/// Wave-wide bounded concurrency & worker-budget gate on [`NativeWaveCache`] (Rule 18):
+///
+/// - Tracks per-[`NativeCodePartition`] warmup state (`warmed` / `warming`) so at most **1 leader**
+///   compiles `std` per partition (zero duplicate `std` compiles inside a partition).
+/// - Tracks a single wave-wide `active_workers` token budget across ALL partitions so concurrent
+///   `BuildScript(VerifiedSafe)`, `BuildScript(Allowlisted)`, and `ProcMacro` compiles NEVER
+///   oversubscribe the machine's `total_workers` cores.
+struct CompileGateInner {
+    active_workers: usize,
+    warmed: [bool; NativeCodePartition::COUNT],
+    warming: [bool; NativeCodePartition::COUNT],
+    waiters: OwnVec<OwnArc<blaze_core::wait::Parker, SharedAlloc<'static>>, SharedAlloc<'static>>,
+}
+
+struct CompileGate {
+    state: BlazeLock<CompileGateInner>,
+    shared: SharedAlloc<'static>,
+}
+
+struct CompileGateGuard<'a> {
+    gate: &'a CompileGate,
+    partition: NativeCodePartition,
+    worker_budget: usize,
+    is_warmup_leader: bool,
+    mark_warmed: bool,
+}
+
+impl CompileGateGuard<'_> {
+    #[inline]
+    fn worker_budget(&self) -> usize {
+        self.worker_budget
+    }
+
+    #[inline]
+    fn mark_warmed(&mut self) {
+        self.mark_warmed = true;
+    }
+}
+
+impl Drop for CompileGateGuard<'_> {
+    fn drop(&mut self) {
+        let to_wake = {
+            let mut inner = self.gate.state.lock();
+            inner.active_workers = inner.active_workers.saturating_sub(self.worker_budget);
+            let idx = self.partition.index();
+            if self.is_warmup_leader {
+                inner.warming[idx] = false;
+            }
+            if self.mark_warmed {
+                inner.warmed[idx] = true;
+            }
+            let mut out = OwnVec::with_capacity_in(inner.waiters.len(), self.gate.shared);
+            while let Some(w) = inner.waiters.pop() {
+                out.push(w);
+            }
+            out
+        };
+        for waiter in to_wake {
+            waiter.unpark();
+        }
+    }
+}
+
+impl CompileGate {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            state: BlazeLock::new(
+                "native_compile.wave.compile_gate",
+                CompileGateInner {
+                    active_workers: 0,
+                    warmed: [false; NativeCodePartition::COUNT],
+                    warming: [false; NativeCodePartition::COUNT],
+                    waiters: OwnVec::new_in(shared),
+                },
+            ),
+            shared,
+        }
+    }
+
+    fn steady_worker_budget(total_workers: usize) -> usize {
+        let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
+        let steady_max = (total / 6).clamp(1, 4);
+        (total / steady_max).clamp(1, crate::code_pool::MAX_WORKERS)
+    }
+
+    fn acquire<'a>(
+        &'a self,
+        cx: &bstd::cx::Cx,
+        clock: &bstd::clock::Clock,
+        partition: NativeCodePartition,
+        total_workers: usize,
+        shared: SharedAlloc<'static>,
+    ) -> Result<CompileGateGuard<'a>, SelfCompileError> {
+        let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
+        let steady_budget = Self::steady_worker_budget(total);
+        let idx = partition.index();
+        let wait_clock = ModuleWaitClock(clock);
+        let cap = blaze_core::wait::Deadline::after(
+            blaze_core::wait::Clock::now(&wait_clock),
+            MODULE_SINGLEFLIGHT_WAIT,
+        );
+        let deadline = match cx.deadline().finite() {
+            Some(cx_dl) if cx_dl.get() < cap.get() => cx_dl,
+            _ => cap,
+        };
+        let mut parker: Option<OwnArc<blaze_core::wait::Parker, SharedAlloc<'static>>> = None;
+        loop {
+            {
+                let mut inner = self.state.lock();
+                if !inner.warmed[idx] {
+                    if !inner.warming[idx] && inner.active_workers == 0 {
+                        inner.warming[idx] = true;
+                        inner.active_workers = total;
+                        return Ok(CompileGateGuard {
+                            gate: self,
+                            partition,
+                            worker_budget: total,
+                            is_warmup_leader: true,
+                            mark_warmed: false,
+                        });
+                    }
+                } else if inner.active_workers + steady_budget <= total || inner.active_workers == 0 {
+                    let budget = steady_budget.min(total.saturating_sub(inner.active_workers)).max(1);
+                    inner.active_workers += budget;
+                    return Ok(CompileGateGuard {
+                        gate: self,
+                        partition,
+                        worker_budget: budget,
+                        is_warmup_leader: false,
+                        mark_warmed: false,
+                    });
+                }
+                let p = parker
+                    .get_or_insert_with(|| OwnArc::new_in(blaze_core::wait::Parker::new(), shared));
+                inner.waiters.push(OwnArc::clone(p));
+            }
+            let _span = cx.span("native compile: wait compile gate");
+            let p = parker.as_ref().expect("parker initialized before park");
+            match p.park("native compile: wait compile gate", Some(deadline), &wait_clock) {
+                Ok(blaze_core::wait::Waited::Ready(())) => continue,
+                Ok(blaze_core::wait::Waited::Deadline) => {
+                    return Err(SelfCompileError::Failed(std::format!(
+                        "timed out after {}s waiting for native compile concurrency gate",
+                        MODULE_SINGLEFLIGHT_WAIT.as_secs()
+                    )));
+                }
+                Err(error) => {
+                    return Err(SelfCompileError::Failed(std::format!(
+                        "native compile gate park failed: {error}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
 /// Active-wave shared front-end handle held via `Weak` ONLY while at least one
 /// `native_module_compile` call in the same command wave is running (Rule 51, Rule 70): when the
 /// last concurrent build-script / proc-macro compile finishes, strong count hits 0 and 100% of
@@ -410,6 +566,9 @@ pub(crate) struct NativeWaveCache {
     /// build scripts and proc macros sharing the same [`NativeCodePartition`] in this active
     /// command wave (Rule 21, Rule 51).
     shared_code: [SharedNativeCodeCache; NativeCodePartition::COUNT],
+    /// Wave-wide concurrency & worker-budget gate so warmup leaders compile `std` once at full
+    /// width and subsequent compiles never oversubscribe the machine across partitions.
+    compile_gate: CompileGate,
     /// Wave-scoped bounded singleflight for unified host sysroot resolution/mapping (replaces
     /// global `SYSROOT_INIT_LOCK`, Rule 18 & Rule 30).
     sysroot: crate::native_sysroot::HostSysrootSingleflight,
@@ -426,6 +585,7 @@ pub(crate) struct NativeWaveCache {
 const _: fn() = || {
     fn assert_sync<T: Sync>() {}
     assert_sync::<SharedNativeCodeCache>();
+    assert_sync::<CompileGate>();
     assert_sync::<ModuleSingleflight>();
     assert_sync::<NativeWaveCache>();
 };
@@ -435,6 +595,7 @@ impl NativeWaveCache {
         Self {
             shared_front: core::array::from_fn(|_| Arc::new_in(SharedLazyFront::new_in(shared), shared)),
             shared_code: core::array::from_fn(|_| SharedNativeCodeCache::new_in(shared)),
+            compile_gate: CompileGate::new_in(shared),
             sysroot: crate::native_sysroot::HostSysrootSingleflight::new_in(shared),
             _sysroot_lease: crate::native_sysroot::acquire_command_lease(),
             singleflight: ModuleSingleflight::new_in(shared),
@@ -450,6 +611,11 @@ impl NativeWaveCache {
     #[inline]
     fn shared_code_for(&self, partition: NativeCodePartition) -> &SharedNativeCodeCache {
         &self.shared_code[partition.index()]
+    }
+
+    #[inline]
+    fn compile_gate(&self) -> &CompileGate {
+        &self.compile_gate
     }
 
     #[inline]
@@ -2876,6 +3042,27 @@ fn compile_unit_to_native(
         }
     }
 
+    // Fast-fail static zero-`unsafe` preflight BEFORE compiling dep proc-macros, opening or
+    // resolving the host sysroot, running dep build scripts, or running `resolve_kept`
+    // (Rules 16, 73, 74): refuses un-allowlisted unsafe closures in ~5-15 ms with identical
+    // `SafetyRefusal` diagnostics; when preflight passes (or the unit is allowlisted), step 4b
+    // in `compile_unit_in` still runs the authoritative check over `kept_files` before codegen.
+    preflight_verify_closure_safety(
+        cx,
+        store,
+        graph,
+        lock,
+        checkout,
+        members,
+        dep_probes.unsafe_scripts,
+        root_unit,
+        unit_order.as_slice(),
+        mode,
+        heap,
+        &resolve_frame,
+        resolve_erased.bump(),
+    )?;
+
     // Ensure any dependency proc-macro crates are compiled and loaded into a per-compile `ProcMacros` runner.
     let mut dep_pm_records: AVec<
         '_,
@@ -3017,6 +3204,492 @@ fn unit_closure_needs_bstd(graph: &UnitGraph<'_>, unit_order: &[UnitId]) -> bool
                 || u.deps.iter().any(|d| d.name.as_str() == "bstd")
         })
     })
+}
+
+/// Hard cap on source files walked per unit during fast-fail safety preflight (Rule 18).
+const MOST_PREFLIGHT_FILES: usize = 2048;
+
+enum PreflightSource<'a> {
+    Checkout(PathBuf),
+    Pack { view: PackView<'a>, dir: &'a str },
+}
+
+impl<'a> PreflightSource<'a> {
+    fn read_file<'b>(&self, rel: &str, frame: &'b Frame, bump: Bump<'b>) -> Option<&'b str>
+    where
+        'a: 'b,
+    {
+        if !is_safe_checkout_rel(rel) {
+            return None;
+        }
+        match self {
+            PreflightSource::Checkout(pkg_dir) => {
+                let bytes = std::fs::read(pkg_dir.join(rel)).ok()?;
+                let s = core::str::from_utf8(&bytes).ok()?;
+                Some(bump.alloc_str(s))
+            }
+            PreflightSource::Pack { view, dir } => {
+                let full_rel = if dir.is_empty() {
+                    rel.to_owned()
+                } else {
+                    std::format!("{dir}/{rel}")
+                };
+                let entry = view.find_entry(&full_rel)?;
+                let bytes: &'b [u8] = match entry.read_in(frame).ok()? {
+                    FileBytes::Borrowed(b) => b,
+                    FileBytes::Owned(b) => bump.alloc_slice_copy(b.as_slice()),
+                };
+                core::str::from_utf8(bytes).ok()
+            }
+        }
+    }
+}
+
+fn normalize_pkg_rel<'a>(base_dir: &str, rel: &str, bump: Bump<'a>) -> Option<&'a str> {
+    let mut segs: std::vec::Vec<&str> = std::vec::Vec::new();
+    for seg in base_dir.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            part => segs.push(part),
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    let mut joined = std::string::String::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            joined.push('/');
+        }
+        joined.push_str(seg);
+    }
+    Some(bump.alloc_str(&joined))
+}
+
+fn strip_outer_attr_inner(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let rest = s.strip_prefix("#[")?.strip_suffix(']')?;
+    Some(rest.trim())
+}
+
+fn parse_quoted_str(raw: &str) -> Option<std::string::String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        let mut out = std::string::String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    if let Some(rest) = s.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let after = rest.get(hashes..)?;
+        let inner = after.strip_prefix('"')?;
+        let mut suffix = std::string::String::with_capacity(1 + hashes);
+        suffix.push('"');
+        for _ in 0..hashes {
+            suffix.push('#');
+        }
+        let body = inner.strip_suffix(suffix.as_str())?;
+        return Some(body.to_owned());
+    }
+    None
+}
+
+fn split_top_level_commas(input: &str) -> std::vec::Vec<&str> {
+    let mut parts = std::vec::Vec::new();
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let piece = input[start..i].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Tri-state `#[cfg(...)]` evaluator over known host target atoms and unit features:
+/// - `Some(true)`: definitely active on this host target and feature set.
+/// - `Some(false)`: definitely inactive.
+/// - `None`: depends on an unknown / build-script-defined cfg (skipped conservatively in preflight
+///   so preflight never produces false positives; post-`resolve_kept` step 4b verifies it).
+fn eval_preflight_cfg_expr(expr: &str, features: &[&str]) -> Option<bool> {
+    let expr = expr.trim();
+    if let Some(inner) = expr.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        let mut saw_unknown = false;
+        for part in split_top_level_commas(inner) {
+            match eval_preflight_cfg_expr(part, features) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => saw_unknown = true,
+            }
+        }
+        return if saw_unknown { None } else { Some(true) };
+    }
+    if let Some(inner) = expr.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+        let mut saw_unknown = false;
+        for part in split_top_level_commas(inner) {
+            match eval_preflight_cfg_expr(part, features) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => saw_unknown = true,
+            }
+        }
+        return if saw_unknown { None } else { Some(false) };
+    }
+    if let Some(inner) = expr.strip_prefix("not(").and_then(|s| s.strip_suffix(')')) {
+        return eval_preflight_cfg_expr(inner, features).map(|b| !b);
+    }
+    if let Some((lhs, rhs)) = expr.split_once('=') {
+        let key = lhs.trim();
+        let val = parse_quoted_str(rhs)?;
+        let v = val.as_str();
+        return match key {
+            "feature" => Some(features.contains(&v)),
+            "target_os" => Some(v == std::env::consts::OS),
+            "target_arch" => Some(v == std::env::consts::ARCH),
+            "target_family" => Some(v == std::env::consts::FAMILY),
+            "target_endian" => Some(v == if cfg!(target_endian = "little") { "little" } else { "big" }),
+            "target_pointer_width" => Some(v == if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
+            "target_vendor" => Some(v == if cfg!(target_vendor = "apple") { "apple" } else { "unknown" }),
+            "target_env" => Some(
+                v == if cfg!(target_env = "gnu") {
+                    "gnu"
+                } else if cfg!(target_env = "musl") {
+                    "musl"
+                } else {
+                    ""
+                },
+            ),
+            _ => None,
+        };
+    }
+    match expr {
+        "unix" => Some(cfg!(unix)),
+        "windows" => Some(cfg!(windows)),
+        "debug_assertions" => Some(true),
+        "test" => Some(false),
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn preflight_item_cfg_active(
+    outline: &blaze_file_items::Outline<'_>,
+    item: &blaze_surface::Item,
+    text: &str,
+    features: &[&str],
+) -> bool {
+    for attr in outline.attrs(item) {
+        if attr.kind == blaze_surface::AttrKind::Doc || attr.inner {
+            continue;
+        }
+        let Some(body) = strip_outer_attr_inner(item.text(text, attr.range)) else {
+            continue;
+        };
+        if let Some(inner) = body.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')'))
+            && eval_preflight_cfg_expr(inner, features) != Some(true)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn preflight_mod_path_attr(
+    outline: &blaze_file_items::Outline<'_>,
+    item: &blaze_surface::Item,
+    text: &str,
+) -> Option<std::string::String> {
+    for attr in outline.attrs(item) {
+        if attr.kind == blaze_surface::AttrKind::Doc || attr.inner {
+            continue;
+        }
+        let Some(body) = strip_outer_attr_inner(item.text(text, attr.range)) else {
+            continue;
+        };
+        if let Some((lhs, rhs)) = body.split_once('=')
+            && lhs.trim() == "path"
+        {
+            return parse_quoted_str(rhs);
+        }
+    }
+    None
+}
+
+fn preflight_collect_unit_files<'a>(
+    source: &PreflightSource<'a>,
+    root_rel: &str,
+    edition: Edition,
+    features: &[&str],
+    frame: &'a Frame,
+    bump: Bump<'a>,
+    alloc: Alloc<'a>,
+) -> &'a [blaze_build_script::safety::ClosureFile<'a>] {
+    let norm_root = root_rel.trim_start_matches("./");
+    let Some(root_norm) = normalize_pkg_rel("", norm_root, bump) else {
+        return &[];
+    };
+    let mut visited: std::collections::BTreeSet<&'a str> = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(&'a str, bool)> = std::collections::VecDeque::new();
+    let mut out: OwnVec<blaze_build_script::safety::ClosureFile<'a>, Bump<'a>> = OwnVec::new_in(bump);
+    visited.insert(root_norm);
+    queue.push_back((root_norm, true));
+
+    while let Some((file_rel, is_root)) = queue.pop_front() {
+        if out.len() >= MOST_PREFLIGHT_FILES {
+            break;
+        }
+        let Some(text) = source.read_file(file_rel, frame, bump) else {
+            continue;
+        };
+        out.push(blaze_build_script::safety::ClosureFile { path: file_rel, source: text });
+
+        let outline = blaze_file_items::outline_auto_extensions(
+            text,
+            edition,
+            blaze_file_items::Bodies::Skipped,
+            alloc,
+        );
+        let file_dir = file_rel.rsplit_once('/').map_or("", |(d, _)| d);
+        let file_name = file_rel.rsplit_once('/').map_or(file_rel, |(_, f)| f);
+        let base_mod_dir: std::string::String = if is_root || file_name == "mod.rs" {
+            file_dir.to_owned()
+        } else {
+            let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
+            if file_dir.is_empty() {
+                stem.to_owned()
+            } else {
+                std::format!("{file_dir}/{stem}")
+            }
+        };
+
+        let mut mod_stack: std::vec::Vec<(Option<blaze_surface::ItemIndex>, std::string::String)> =
+            std::vec![(None, base_mod_dir)];
+        while let Some((parent, cur_dir)) = mod_stack.pop() {
+            for (idx, item) in outline.children(parent) {
+                let blaze_surface::ItemDetail::Mod { inline, .. } = item.detail else {
+                    continue;
+                };
+                if !preflight_item_cfg_active(&outline, item, text, features) {
+                    continue;
+                }
+                let Some(name_range) = item.name else {
+                    continue;
+                };
+                let raw_name = item.text(text, name_range);
+                let mod_name = raw_name.strip_prefix("r#").unwrap_or(raw_name);
+                if inline {
+                    let next_dir = if let Some(explicit) = preflight_mod_path_attr(&outline, item, text) {
+                        if cur_dir.is_empty() {
+                            explicit
+                        } else {
+                            std::format!("{cur_dir}/{explicit}")
+                        }
+                    } else if cur_dir.is_empty() {
+                        mod_name.to_owned()
+                    } else {
+                        std::format!("{cur_dir}/{mod_name}")
+                    };
+                    mod_stack.push((Some(idx), next_dir));
+                    continue;
+                }
+                let mut candidates: std::vec::Vec<&'a str> = std::vec::Vec::new();
+                if let Some(explicit) = preflight_mod_path_attr(&outline, item, text) {
+                    // Explicit `#[path = "..."]` resolves relative to the declaring file's directory
+                    // for top-level `mod`s, or the enclosing inline `mod`'s directory.
+                    let rel_base = if parent.is_none() { file_dir } else { cur_dir.as_str() };
+                    if let Some(cand) = normalize_pkg_rel(rel_base, &explicit, bump) {
+                        candidates.push(cand);
+                    }
+                } else {
+                    if let Some(cand) = normalize_pkg_rel(&cur_dir, &std::format!("{mod_name}.rs"), bump) {
+                        candidates.push(cand);
+                    }
+                    if let Some(cand) = normalize_pkg_rel(&cur_dir, &std::format!("{mod_name}/mod.rs"), bump) {
+                        candidates.push(cand);
+                    }
+                }
+                for cand in candidates {
+                    if !visited.contains(cand) && source.read_file(cand, frame, bump).is_some() {
+                        visited.insert(cand);
+                        queue.push_back((cand, false));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    out.sort_unstable_by_key(|f| f.path);
+    out.into_bump_slice()
+}
+
+/// Fast-fail closure safety preflight run BEFORE dep proc-macros, host sysroot loading/resolution,
+/// dep build scripts, or `resolve_kept`: scans active `.rs` files in the untrusted closure in
+/// ~5-15 ms so un-allowlisted unsafe closures fail immediately with PR #2943's rich `SafetyRefusal`
+/// instead of burning seconds on sysroot/resolve work.
+#[expect(clippy::too_many_arguments, reason = "fast-fail safety preflight over graph, lock, checkout, members, policy, and unit order")]
+fn preflight_verify_closure_safety<'a>(
+    cx: &bstd::cx::Cx,
+    store: &Path,
+    graph: &'a UnitGraph<'a>,
+    lock: &'a Lock<'a>,
+    checkout: &'a blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+    unsafe_scripts: UnsafeScriptCompilePolicy<'_>,
+    root_unit: UnitId,
+    unit_order: &[UnitId],
+    mode: CompileMode,
+    heap: &'static blaze_own::Heap,
+    frame: &'a Frame,
+    bump: Bump<'a>,
+) -> Result<(), SelfCompileError> {
+    let _span = cx.span("native compile: preflight_verify_closure_safety");
+    let (safety_kind, target_kind) = match mode {
+        CompileMode::BuildScript => (
+            blaze_manifest::unsafe_scripts::UnsafeScriptKind::BuildScript,
+            blaze_build_script::safety::TargetKind::BuildScript,
+        ),
+        CompileMode::ProcMacro => (
+            blaze_manifest::unsafe_scripts::UnsafeScriptKind::ProcMacro,
+            blaze_build_script::safety::TargetKind::ProcMacro,
+        ),
+    };
+    let root_package = graph.units.get(root_unit.index()).map(|u| u.package);
+    let (script_package, script_version) = graph
+        .units
+        .get(root_unit.index())
+        .map_or(("<unknown>", "0.0.0"), |u| (u.name.as_str(), u.version.as_str()));
+    // If the root script/proc-macro package is already explicitly allowlisted, preflight can
+    // never refuse — skip directly to compilation (step 4b still runs to mint the sealed proof).
+    if unsafe_scripts.allows_unit(script_package, script_version, safety_kind) {
+        return Ok(());
+    }
+
+    let alloc = bump.alloc();
+    let needs_packs = unit_order.iter().any(|&uid| {
+        graph.units.get(uid.index()).is_some_and(|u| {
+            !members.iter().any(|(id, _, _)| *id == u.package)
+        })
+    });
+    let mut store_sources = if needs_packs {
+        let pack_dir = PackDir { folder: store.join("sources"), frame };
+        Some(
+            StoreSources::new(lock, pack_dir, PackView::open_source_put, alloc)
+                .map_err(|e| std::format!("opening fetched sources store for safety preflight: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut closure_crates: OwnVec<blaze_build_script::safety::ClosureCrate<'_>, Bump<'_>> =
+        OwnVec::with_capacity_in(unit_order.len(), bump);
+    for &uid in unit_order {
+        let Some(u) = graph.units.get(uid.index()) else {
+            continue;
+        };
+        // Exact same `build.rs`-only filter as step 4b: never audit a runtime `Lib` unit of the
+        // root package (e.g., `pcre2-sys`'s `src/lib.rs` / `src/bindings.rs`).
+        if mode == CompileMode::BuildScript
+            && uid != root_unit
+            && root_package == Some(u.package)
+            && u.kind != UnitKind::BuildScript
+        {
+            continue;
+        }
+        let source = if let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == u.package) {
+            let pkg_dir = if dir.is_empty() {
+                checkout.path().to_path_buf()
+            } else {
+                checkout.path().join(dir)
+            };
+            PreflightSource::Checkout(pkg_dir)
+        } else if let Some(sources) = store_sources.as_mut() {
+            let Ok((view, dir)) = sources.files(u.package) else {
+                continue;
+            };
+            let dir_s: &'a str = bump.alloc_str(dir.as_str());
+            PreflightSource::Pack { view, dir: dir_s }
+        } else {
+            continue;
+        };
+        let mut feats: OwnVec<&str, Bump<'_>> = OwnVec::with_capacity_in(u.features.len(), bump);
+        for f in u.features.iter() {
+            feats.push(f.as_str());
+        }
+        let files = preflight_collect_unit_files(
+            &source,
+            u.root.as_str(),
+            syntax_edition(u.edition),
+            feats.as_slice(),
+            frame,
+            bump,
+            alloc,
+        );
+        closure_crates.push(blaze_build_script::safety::ClosureCrate {
+            package: u.name.as_str(),
+            version: u.version.as_str(),
+            crate_name: u.crate_name.as_str(),
+            files,
+        });
+    }
+
+    let allowlist_grants = unsafe_scripts.to_safety_grants(safety_kind, alloc);
+    let safety_input = blaze_build_script::safety::ClosureSafetyInput {
+        target_kind,
+        script_package,
+        script_version,
+        crates: closure_crates.as_slice(),
+        untrusted_count: closure_crates.len(),
+        allowlist: allowlist_grants.as_slice(),
+    };
+    let _ = blaze_build_script::safety::verify_closure_safety(&safety_input, heap.alloc())
+        .map_err(SelfCompileError::UnsafeNotAllowlisted)?;
+    Ok(())
 }
 
 fn compute_native_unit_keys<'a>(
@@ -5099,7 +5772,12 @@ fn emit_native_from_records<'a, 'p>(
     };
 
     let mut next_row = 0usize;
-    {
+    let effective_worker_budget = {
+        let mut gate_guard = match wave {
+            Some(w) => Some(w.compile_gate().acquire(cx, clock, partition, worker_budget, shared_alloc)?),
+            None => None,
+        };
+        let walk_workers = gate_guard.as_ref().map_or(worker_budget, CompileGateGuard::worker_budget);
         let _walk_span = cx.span("native compile: closure walk");
         let walk_runner = LocalCodePoolRunner;
         walk_runner.run_native_walk(
@@ -5107,14 +5785,19 @@ fn emit_native_from_records<'a, 'p>(
             clock,
             &factory,
             shared_front,
-            worker_budget,
+            walk_workers,
             module_name,
             slot,
             &mut next_row,
             &mut host,
             heap,
         )?;
-    }
+        if let Some(g) = gate_guard.as_mut() {
+            g.mark_warmed();
+        }
+        walk_workers
+    };
+    let worker_budget = effective_worker_budget;
 
     let results = host.results;
     drop(coord_maker);
@@ -5889,5 +6572,78 @@ mod tests {
 
         let allowlisted = PublishedSafety::AllowlistedUnsafe;
         assert_eq!(allowlisted.format_marker(), "allowlisted-unsafe\n");
+    }
+
+    #[test]
+    fn preflight_cfg_eval_handles_features_host_and_unknown_conservatively() {
+        use super::eval_preflight_cfg_expr;
+
+        let feats = ["default", "derive"];
+        assert_eq!(eval_preflight_cfg_expr(r#"feature = "derive""#, &feats), Some(true));
+        assert_eq!(eval_preflight_cfg_expr(r#"feature = "alloc""#, &feats), Some(false));
+        assert_eq!(eval_preflight_cfg_expr(r#"not(feature = "alloc")"#, &feats), Some(true));
+        assert_eq!(
+            eval_preflight_cfg_expr(r#"all(feature = "derive", not(test))"#, &feats),
+            Some(true)
+        );
+        assert_eq!(
+            eval_preflight_cfg_expr(r#"any(feature = "alloc", feature = "derive")"#, &feats),
+            Some(true)
+        );
+        // Unknown build-script cfgs evaluate to `None` (neither true nor false) so preflight
+        // skips conditionally-included modules conservatively instead of risking false positives.
+        assert_eq!(eval_preflight_cfg_expr("has_atomic_u64", &feats), None);
+        assert_eq!(
+            eval_preflight_cfg_expr(r#"all(feature = "derive", has_atomic_u64)"#, &feats),
+            None
+        );
+        assert_eq!(
+            eval_preflight_cfg_expr(r#"all(feature = "alloc", has_atomic_u64)"#, &feats),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn compile_gate_serializes_warmup_leader_then_fans_out_without_oversubscription() {
+        use super::CompileGate;
+
+        assert_eq!(CompileGate::steady_worker_budget(18), 6);
+        assert_eq!(CompileGate::steady_worker_budget(8), 8);
+        assert_eq!(CompileGate::steady_worker_budget(24), 6);
+        assert_eq!(CompileGate::steady_worker_budget(1), 1);
+
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let gate = std::sync::Arc::new(CompileGate::new_in(shared));
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(7, bstd::io::Limits::USUAL));
+        let clock = io.clock().expect("simulated clock");
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+        let safe_bs = NativeCodePartition { mode: CompileMode::BuildScript, is_verified_safe: true };
+
+        let mut leader = gate.acquire(&cx, &clock, safe_bs, 18, shared).expect("leader acquires");
+        assert_eq!(leader.worker_budget(), 18);
+
+        let entered = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let gate_bg = std::sync::Arc::clone(&gate);
+        let entered_bg = std::sync::Arc::clone(&entered);
+        let worker = std::thread::spawn(move || {
+            let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(8, bstd::io::Limits::USUAL));
+            let clock = io.clock().expect("simulated clock");
+            let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+            let g = gate_bg.acquire(&cx, &clock, safe_bs, 18, shared).expect("follower acquires");
+            entered_bg.store(true, core::sync::atomic::Ordering::Release);
+            g.worker_budget()
+        });
+
+        std::thread::sleep(core::time::Duration::from_millis(20));
+        assert!(
+            !entered.load(core::sync::atomic::Ordering::Acquire),
+            "follower must wait until warmup leader completes"
+        );
+        leader.mark_warmed();
+        drop(leader);
+
+        let follower_budget = worker.join().expect("follower joins");
+        assert_eq!(follower_budget, 6);
     }
 }
