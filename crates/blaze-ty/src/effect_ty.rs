@@ -76,8 +76,13 @@ impl EffectSet {
     pub const HOST_ALL: EffectSet = EffectSet(0b0011_1111);
     /// Host-only effects forbidden inside `device` execution (`alloc | block | suspend`).
     pub const DEVICE_FORBIDDEN: EffectSet = EffectSet(Self::ALLOC.0 | Self::BLOCK.0 | Self::SUSPEND.0);
-    /// All 8 effect bits (`0xff`).
-    pub const ALL: EffectSet = EffectSet(0xff);
+    /// All 8 effect bits (`0xff`), spanning both host effects ([`Self::HOST_ALL`]) and GPU device
+    /// effects (`DEVICE | CONVERGENT`).
+    ///
+    /// Strictly for bitmask-domain invariants and property tests covering every bit of the packed
+    /// `u8`. Host semantics must always use [`Self::HOST_ALL`] so `DEVICE | CONVERGENT` is never
+    /// silently injected into host code.
+    pub const ALL_HOST_AND_DEVICE: EffectSet = EffectSet(0xff);
     /// What `pure` allows (on a fn item, in a `Fn*` bound, a fn pointer or a `dyn Fn` type):
     /// `panic`, `alloc` and `diverge`, never `state` or `block` (the owner's word, 2026-11-27,
     /// D227). A pure call's result is a function of its arguments, so a memo may keep it: it
@@ -104,7 +109,7 @@ impl EffectSet {
     /// Constructs an [`EffectSet`] from its 8 bits.
     #[inline]
     pub const fn from_bits(bits: u8) -> EffectSet {
-        EffectSet(bits & Self::ALL.0)
+        EffectSet(bits & Self::ALL_HOST_AND_DEVICE.0)
     }
 
     /// Raw 8-bit mask (`0..=255`).
@@ -283,7 +288,7 @@ impl EffectRow {
             (Self::Poly { base: a, var: va }, Self::Poly { base: b, var: vb }) => {
                 va.0 == vb.0 && a.is_subset_of(b)
             }
-            (Self::Poly { .. }, Self::Concrete(b)) => b.bits() == EffectSet::ALL.bits(),
+            (Self::Poly { .. }, Self::Concrete(b)) => b.bits() == EffectSet::ALL_HOST_AND_DEVICE.bits(),
         }
     }
 
@@ -800,7 +805,10 @@ mod tests {
             EffectSet::PURE_BOUND.union(EffectSet::STATE).union(EffectSet::BLOCK).union(EffectSet::SUSPEND),
             EffectSet::HOST_ALL
         );
-        assert_eq!(EffectSet::HOST_ALL.union(EffectSet::DEVICE).union(EffectSet::CONVERGENT), EffectSet::ALL);
+        assert_eq!(
+            EffectSet::HOST_ALL.union(EffectSet::DEVICE).union(EffectSet::CONVERGENT),
+            EffectSet::ALL_HOST_AND_DEVICE
+        );
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::SUSPEND));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::DEVICE));
         assert!(!EffectSet::PURE_BOUND.contains(EffectSet::CONVERGENT));
@@ -832,9 +840,9 @@ mod tests {
             EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::STATE }
         );
         // The bound variables above the effect bits are untouched.
-        let h = FnHeader::new(0, false, false, 7).with_effects(EffectSet::ALL);
+        let h = FnHeader::new(0, false, false, 7).with_effects(EffectSet::ALL_HOST_AND_DEVICE);
         assert_eq!(h.bound_vars(), 7);
-        assert_eq!(h.declared_effects(), Some(EffectSet::ALL));
+        assert_eq!(h.declared_effects(), Some(EffectSet::ALL_HOST_AND_DEVICE));
     }
 
     #[test]

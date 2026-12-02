@@ -466,7 +466,7 @@ mod tests {
             );
         }
         // Invalid trusted encodings (trusted bit overlaps allowed bound, or unknown tag) are refused.
-        assert_eq!(ItemRow::from_bytes([4, EffectSet::ALL.bits(), EffectSet::PANIC.bits()]), None);
+        assert_eq!(ItemRow::from_bytes([4, EffectSet::HOST_ALL.bits(), EffectSet::PANIC.bits()]), None);
         assert_eq!(ItemRow::from_bytes([5, 0, 0]), None);
     }
 }

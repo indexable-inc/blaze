@@ -232,7 +232,7 @@ const _: () = assert!(EFFECTS_FIELD & (ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD
 const _: () = assert!(ABI_FIELD & (UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
 const _: () = assert!((UNSAFE_FIELD | VARIADIC_FIELD) & BOUND_VARS_FIELD == 0);
 const _: () = assert!(ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | EFFECTS_FIELD | BOUND_VARS_FIELD == u32::MAX);
-const _: () = assert!(EFFECTS_MASK == Cast::<u8, u32>::widen(crate::effect_ty::EffectSet::ALL.bits()));
+const _: () = assert!(EFFECTS_MASK == Cast::<u8, u32>::widen(crate::effect_ty::EffectSet::ALL_HOST_AND_DEVICE.bits()));
 
 impl FnHeader {
     /// The safe, non-variadic Rust ABI with no bound variables.
@@ -1279,7 +1279,7 @@ mod fn_header_tests {
         let base = FnHeader::new(0xA5, true, true, 0x1EEF);
         for bits in 0u8..=255 {
             let row = EffectSet::from_bits(bits);
-            let h = base.with_effects(EffectSet::ALL).with_effects(row);
+            let h = base.with_effects(EffectSet::ALL_HOST_AND_DEVICE).with_effects(row);
             assert_eq!(h.declared_effects(), Some(row), "row {bits:#010b}");
             assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x1EEF));
         }
