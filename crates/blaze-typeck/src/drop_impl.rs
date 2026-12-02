@@ -44,3 +44,34 @@ pub fn adt_drop_impl<W: World>(world: &W, drop_trait: ItemKey, adt: ItemKey, all
     }
     Ok(found)
 }
+
+/// Returns all positive impl keys of `drop_with_trait` (`#[blaze::drop_with]`) matching `shape`,
+/// ensuring every impl's header and predicates are loaded (returning `Err(ResolveError::Missing)`
+/// if any bucket, header, or predicate set is not yet made so the driver can fulfill it).
+pub fn drop_with_impls<'a, W: World>(
+    world: &W,
+    drop_with_trait: ItemKey,
+    shape: Shape,
+    alloc: Alloc<'a>,
+) -> Result<blaze_own::Vec<ItemKey, Alloc<'a>>, ResolveError> {
+    let mut reads = Reads::new_in(world, alloc);
+    let impls = reads.impls_of(drop_with_trait, shape)?;
+    if let Some(q) = reads.first_hole() {
+        return Err(ResolveError::Missing(q));
+    }
+    let mut out = blaze_own::Vec::with_capacity_in(impls.len(), alloc);
+    for &imp in impls {
+        let Some(h) = reads.impl_header(imp)? else {
+            return Err(ResolveError::Missing(Question::ImplHeader(imp)));
+        };
+        if h.trait_ != Some(drop_with_trait) || h.polarity != ImplPolarity::Positive {
+            continue;
+        }
+        let _ = reads.predicates(imp)?;
+        if let Some(q) = reads.first_hole() {
+            return Err(ResolveError::Missing(q));
+        }
+        out.push(imp);
+    }
+    Ok(out)
+}

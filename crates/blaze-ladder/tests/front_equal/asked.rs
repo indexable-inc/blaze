@@ -252,6 +252,28 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        self.inner.drop_with_trait()
+    }
+
+    fn adt_is_linear(&self, adt: ItemKey) -> bool {
+        self.inner.adt_is_linear(adt)
+    }
+
+    fn drop_with_types(&self) -> PTys<'_> {
+        self.inner.drop_with_types()
+    }
+
+    fn drop_with_impls<'a>(
+        &self,
+        i: usize,
+        drop_with_trait: ItemKey,
+        shape: blaze_typeck::Shape,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_own::Vec<blaze_ladder::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        self.inner.drop_with_impls(i, drop_with_trait, shape, alloc)
+    }
+
     fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal> {
         let r = self.inner.lang_item(item);
         self.note(format_args!("lang_item {item:?}"), |o| write!(o, "{r:?}"));

@@ -4587,7 +4587,10 @@ impl<'n> Store<'n> {
         if let Some(&v) = self.auto_copy_pub.get(&item) {
             return v;
         }
-        let eligible = self.adts.get(&item).is_some_and(|a| a.kind == tc::AdtKind::Struct)
+        let eligible = self
+            .adts
+            .get(&item)
+            .is_some_and(|a| a.kind == tc::AdtKind::Struct && !a.linear.linear() && !a.linear.must_handle())
             && keys.library_in(names, item).is_some_and(|lib| {
                 let Some(krate) = names.crate_of(lib) else { return false };
                 if !matches!(names.std_is(krate), Some(blaze_unit_graph::StdIs::Bstd(_))) {
@@ -5932,6 +5935,9 @@ impl<'n> Store<'n> {
             if path == "rustc_coinductive" {
                 flags |= tc::TraitFlags::COINDUCTIVE;
             }
+            if is_blaze_attr(path, "drop_with") {
+                flags |= tc::TraitFlags::DROP_WITH;
+            }
         }
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::new_in(alloc);
@@ -6880,7 +6886,8 @@ impl<'n> Store<'n> {
         self.register_record_defaults(names, keys, key, ck, owner, &env, marks, v)?;
         let (lifetimes, field_region_at, field_region_list) = super::borrows::freeze_field_regions(names, keys, self, ck, v, kind, &fields, self.tys.alloc())?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
-        let auto_copy = is_auto_copy_pub_view(names, key, module, kind, v)?;
+        // Linear and must-handle types are never `Copy` (linear.md rule 9): exclude from `AUTO_COPY_PUB`.
+        let auto_copy = !linear.linear() && !linear.must_handle() && is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
         self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, linear, marks: coherence, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);

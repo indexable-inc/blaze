@@ -34,7 +34,7 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_body::body::{ExprId, Mutbl, NONE, PTy, Role};
+use blaze_body::body::{ExprId, ItemKey, Mutbl, NONE, PNode, PTy, Role};
 use blaze_body::{
     AsmOpInput, AsmPiece, AsmPieceInput, BadRow, Block, BlockKind, Body, BodyBuilder, BorrowKind,
     BuildError, Callee, CalleeId, Const, ConstDecl, ConstKind, Local, LocalDecl, LocalKind,
@@ -42,7 +42,10 @@ use blaze_body::{
     Verified,
 };
 
-use crate::facts::{DropFacts, DropState, DropWithPlan, Field, NeedsDrop, Part, PartState};
+use crate::facts::{
+    DropFacts, DropState, DropWithCallee, DropWithContextPass, DropWithCtxTy, DropWithPlan, Field,
+    NeedsDrop, Part, PartState,
+};
 
 /// Why a body could not be elaborated, naming the row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,18 +99,23 @@ pub fn elaborate_planted<F: DropFacts, A: Allocator + Copy>(
     alloc: A,
     plant: Plant,
 ) -> Result<Body<A>, ElabError> {
+    let b = match facts.type_table() {
+        Some(tys) => BodyBuilder::new_with_types_and_overlay_in(tys, &body.body(), alloc),
+        None => BodyBuilder::new_in(alloc),
+    };
     let mut e = Elab {
         v: body,
         facts,
         plant,
         alloc,
-        b: BodyBuilder::new_in(alloc),
+        b,
         flags: Vec::new_in(alloc),
         chains: Vec::new_in(alloc),
         plans: Vec::with_capacity_in(body.stmts() as usize, alloc),
         steps: Vec::new_in(alloc),
         arms: Vec::new_in(alloc),
         drop_withs: Vec::new_in(alloc),
+        drop_with_callees: Vec::new_in(alloc),
         ctx_ref_temps: Vec::new_in(alloc),
         ret_temps: Vec::new_in(alloc),
         pending: Vec::new_in(alloc),
@@ -156,14 +164,25 @@ struct VariantArm {
     end: u32,
 }
 
+/// How the context operand is synthesized for a `DropWith<C>` call.
+#[derive(Clone, Copy)]
+enum DropWithArg {
+    Borrow {
+        ctx_place: Place,
+        borrow_mut: bool,
+        ctx_ref_local: Local,
+        ctx_ref_place: Place,
+    },
+    Copy {
+        ctx_place: Place,
+    },
+}
+
 /// Pre-planned contextual teardown (`DropWith<C>`) details for one `Drop` row.
 #[derive(Clone, Copy)]
 struct DropWithSpec {
     callee: CalleeId,
-    ctx_place: Place,
-    borrow_mut: bool,
-    ctx_ref_local: Local,
-    ctx_ref_place: Place,
+    arg: DropWithArg,
     ret_place: Place,
 }
 
@@ -226,6 +245,8 @@ struct Elab<'v, 'f, F: DropFacts, A: Allocator + Copy> {
     steps: Vec<Step, A>,
     arms: Vec<VariantArm, A>,
     drop_withs: Vec<DropWithSpec, A>,
+    /// Deduplicated synthesized `DropWith::drop_with` callees `(key, self_ty, ctx_ty, id)`.
+    drop_with_callees: Vec<(ItemKey, PTy, PTy, CalleeId), A>,
     /// Reusable borrow temporaries for `DropWith<C>` context references, keyed by `context_ref_ty`.
     ctx_ref_temps: Vec<(PTy, Local, Place), A>,
     /// Reusable unit return temporaries for `DropWith<C>` calls, keyed by `unit_ty`.
@@ -267,7 +288,9 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
     /// Every table but the statements, in the order the input's rows are: each id the same.
     fn copy_tables(&mut self) -> Result<(), ElabError> {
         let v = self.v;
-        self.b.copy_overlay(&v.body());
+        if self.facts.type_table().is_none() {
+            self.b.copy_overlay(&v.body());
+        }
         let mut next_local = 0u32;
         for i in 0..v.places() {
             let row = v.place(Place(i));
@@ -392,12 +415,20 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
             self.plans.push(plan);
         }
         if !self.flags.is_empty() {
-            let ty = self.facts.bool_ty();
+            let ty = self.resolve_bool_ty()?;
             let off = self.b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 0 }, ty });
             let on = self.b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 1 }, ty });
             self.konst = Some((off, on));
         }
         Ok(())
+    }
+
+    fn resolve_bool_ty(&mut self) -> Result<PTy, ElabError> {
+        let given = self.facts.bool_ty();
+        if given.0 != NONE {
+            return Ok(given);
+        }
+        self.b.intern_ty(PNode::Bool).map_err(ElabError::Build)
     }
 
     fn plan_drop(&mut self, stmt: Stmt, place: Place) -> Result<Plan, ElabError> {
@@ -428,8 +459,7 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
             DropWithPlan::Elaborate {
                 callee,
                 context_local,
-                borrow_mut,
-                context_ref_ty,
+                pass,
                 unit_ty,
             } => {
                 let flag = match self.facts.at(stmt) {
@@ -440,19 +470,72 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
                         return Err(ElabError::BadPart { stmt });
                     }
                 };
-                let ctx_place = self.b.local_place(context_local);
-                let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(context_ref_ty);
-                let ret_place = self.ret_temp(unit_ty);
+                let (callee_id, resolved_ctx_ty) = match callee {
+                    DropWithCallee::Interned(id) => (id, None),
+                    DropWithCallee::Method { key, self_ty, ctx_ty } => {
+                        let resolved = match ctx_ty {
+                            DropWithCtxTy::Direct(t) => t,
+                            DropWithCtxTy::SharedRef(base) => self
+                                .b
+                                .intern_ty(PNode::Ref(Mutbl::Not, base))
+                                .map_err(ElabError::Build)?,
+                            DropWithCtxTy::MutRef(base) => self
+                                .b
+                                .intern_ty(PNode::Ref(Mutbl::Mut, base))
+                                .map_err(ElabError::Build)?,
+                        };
+                        let id = if let Some(&(_, _, _, existing)) = self
+                            .drop_with_callees
+                            .iter()
+                            .find(|&&(k, s, c, _)| k == key && s == self_ty && c == resolved)
+                        {
+                            existing
+                        } else {
+                            let args = self
+                                .b
+                                .intern_list(&[self_ty, resolved])
+                                .map_err(ElabError::Build)?;
+                            let id = self.b.callee(Callee::Method { key, args });
+                            self.drop_with_callees.push((key, self_ty, resolved, id));
+                            id
+                        };
+                        (id, Some(resolved))
+                    }
+                };
+                let arg = match pass {
+                    DropWithContextPass::Borrow { borrow_mut, context_ref_ty } => {
+                        let Some(ref_ty) = context_ref_ty.or(resolved_ctx_ty) else {
+                            return Err(ElabError::BadPart { stmt });
+                        };
+                        let ctx_place = self.b.local_place(context_local);
+                        let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(ref_ty);
+                        DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place }
+                    }
+                    DropWithContextPass::Reborrow { borrow_mut, context_ref_ty } => {
+                        let Some(ref_ty) = context_ref_ty.or(resolved_ctx_ty) else {
+                            return Err(ElabError::BadPart { stmt });
+                        };
+                        let base_place = self.b.local_place(context_local);
+                        let ctx_place = self.b.project(base_place, Proj::Deref);
+                        let (ctx_ref_local, ctx_ref_place) = self.ctx_ref_temp(ref_ty);
+                        DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place }
+                    }
+                    DropWithContextPass::CopyLocal => {
+                        let ctx_place = self.b.local_place(context_local);
+                        DropWithArg::Copy { ctx_place }
+                    }
+                };
+                let ret_ty = match unit_ty {
+                    Some(t) => t,
+                    None => {
+                        let empty = self.b.intern_list(&[]).map_err(ElabError::Build)?;
+                        self.b.intern_ty(PNode::Tuple(empty)).map_err(ElabError::Build)?
+                    }
+                };
+                let ret_place = self.ret_temp(ret_ty);
                 let spec = u32::try_from(self.drop_withs.len())
                     .map_err(|_| ElabError::BadPart { stmt })?;
-                self.drop_withs.push(DropWithSpec {
-                    callee,
-                    ctx_place,
-                    borrow_mut,
-                    ctx_ref_local,
-                    ctx_ref_place,
-                    ret_place,
-                });
+                self.drop_withs.push(DropWithSpec { callee: callee_id, arg, ret_place });
                 return Ok(Plan::DropWith { spec, flag });
             }
         }
@@ -581,7 +664,8 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
             }
         }
         let end = self.chains.len() as u32;
-        let decl = LocalDecl { ty: self.facts.bool_ty(), kind: LocalKind::DropFlag(of), mutbl: Mutbl::Mut };
+        let bool_ty = self.resolve_bool_ty()?;
+        let decl = LocalDecl { ty: bool_ty, kind: LocalKind::DropFlag(of), mutbl: Mutbl::Mut };
         let local = self.b.new_local(decl);
         let flag = self.b.local_place(local);
         self.flags.push(Flag { place, of, flag, chain: Ops { start, end } });
@@ -1008,11 +1092,18 @@ impl<F: DropFacts, A: Allocator + Copy> Elab<'_, '_, F, A> {
         let Some(spec) = usize::try_from(spec_idx).ok().and_then(|i| self.drop_withs.get(i)).copied() else {
             return;
         };
-        let origin = self.b.origin(false);
-        self.b.mentions(spec.ctx_ref_local, origin);
-        let borrow_kind = if spec.borrow_mut { BorrowKind::Mut } else { BorrowKind::Shared };
-        self.b.borrow(spec.ctx_ref_place, borrow_kind, spec.ctx_place, origin, span);
-        let args = self.b.operands(&[Operand::Move(place), Operand::Move(spec.ctx_ref_place)]);
+        let args = match spec.arg {
+            DropWithArg::Borrow { ctx_place, borrow_mut, ctx_ref_local, ctx_ref_place } => {
+                let origin = self.b.origin(false);
+                self.b.mentions(ctx_ref_local, origin);
+                let borrow_kind = if borrow_mut { BorrowKind::Mut } else { BorrowKind::Shared };
+                self.b.borrow(ctx_ref_place, borrow_kind, ctx_place, origin, span);
+                self.b.operands(&[Operand::Move(place), Operand::Move(ctx_ref_place)])
+            }
+            DropWithArg::Copy { ctx_place } => {
+                self.b.operands(&[Operand::Move(place), Operand::Copy(ctx_place)])
+            }
+        };
         let call_unwind = match kind {
             BlockKind::Cleanup => Unwind::Terminate,
             BlockKind::Normal => unwind,
