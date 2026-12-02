@@ -654,6 +654,16 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// `IndexMut::index_mut` (rules/mut_places.rs), in body order. Filled after the walk, so
     /// no probe sees it; written back as `Checked::index_mut`.
     pub index_mut: Vec<ExprId, Alloc<'a>>,
+    /// Resolved implicit `using` arguments at call/method sites `(call, ordinal, binding, pass, target_ty)`.
+    /// Written back sorted as `Checked::call_using_args`.
+    pub call_using_args: Vec<(ExprId, u32, PatId, crate::columns::UsingPassMode, Ty), Alloc<'a>>,
+    /// Call/method sites whose callee declared trailing `using` parameters: `(call, callee, using_tys)`.
+    /// Resolved in `rules/using_regions.rs` after `select_all()`.
+    pub pending_using_calls: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
+    /// Local binding -> owning region/allocator binding `(value_pat, region_pat)` from explicit
+    /// `T in r` annotations and unique-region inference. Written back sorted as
+    /// `Checked::local_region_owners`.
+    pub local_region_owners: Vec<(PatId, PatId), Alloc<'a>>,
     /// The typed lints' findings (rules/args_inline.rs), filed after the end sequence: written
     /// back as `Checked::findings`.
     pub typed_findings: Vec<crate::rules::args_inline::TypedFinding, Alloc<'a>>,
@@ -837,6 +847,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             fru_fields: Vec::new_in(alloc),
             default_fields: Vec::new_in(alloc),
             index_mut: Vec::new_in(alloc),
+            call_using_args: Vec::new_in(alloc),
+            pending_using_calls: Vec::new_in(alloc),
+            local_region_owners: Vec::new_in(alloc),
             typed_findings: Vec::new_in(alloc),
             union_fields: Vec::new_in(alloc),
             union_pats: Vec::new_in(alloc),

@@ -2287,7 +2287,7 @@ impl FrontEnd for Front2Program<'_> {
         if let Some(c) = self.store.ctors.get(&key) {
             let header = tc::FnPtrHeader::RUST;
             let (inputs, output, types) = (&c.inputs[..], c.output, self.tys.view());
-            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], inputs, output, types };
+            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], inputs, output, types, using_params: &[], explicit_empty_using: false, return_region: None, param_regions: &[] };
         }
         let f = &self.store.fns[&key];
         FnSig {
@@ -2301,6 +2301,10 @@ impl FrontEnd for Front2Program<'_> {
             inputs: &f.inputs,
             output: self.store.fn_output(key).unwrap_or(f.output),
             types: self.tys.view(),
+            using_params: &f.using_params,
+            explicit_empty_using: f.explicit_empty_using,
+            return_region: f.return_region,
+            param_regions: &f.param_regions,
         }
     }
 

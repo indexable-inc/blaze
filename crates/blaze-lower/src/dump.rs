@@ -627,6 +627,7 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
         },
         TypeRef::Record(fields) => node(p, work, "record_type", &[W::Rows(fields)]),
         TypeRef::Union(members) => node(p, work, "union_type", &[W::Types(members)]),
+        TypeRef::InRegion { ty, region } => node(p, work, "in_region", &[W::Ty(ty), W::Name(region)]),
         TypeRef::Error => p.atom("(error)"),
     }
 }

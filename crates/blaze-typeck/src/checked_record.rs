@@ -34,7 +34,10 @@
 
 use blaze_own::{Alloc, Soa, Vec};
 
-use crate::columns::{AdjustKind, CaptureKind, Checked, CoroutineWitness, SigFrom, SupertraitOrigin, UnionPat};
+use crate::columns::{
+    AdjustKind, CaptureKind, Checked, CoroutineWitness, ResolvedUsingArg, SigFrom, SupertraitOrigin,
+    UnionPat, UsingPassMode,
+};
 use crate::error::CheckError;
 use crate::ids::{ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, RecordSchema, ScopeId, UintTy};
 use crate::portable::{PNode, PTy, PortableTys};
@@ -62,7 +65,9 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// provenance (`Col::Closures`, row width 65).
 /// 09: `Col::BoundsElided` (`Checked::bounds_elided`: statically proven in-bounds index expressions
 /// lowered via `StmtKind::Assume` → `Op::Assume`).
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd09";
+/// 10: `Col::CallUsingArgs` (resolved implicit `using` capability arguments) and
+/// `Col::LocalRegionOwners` (`T in r` / unique-region owning binding map).
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd10";
 
 /// The record's columns, in the order the header and the body lay them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,10 +104,12 @@ pub enum Col {
     TyRecordNames,
     UnionPats,
     BoundsElided,
+    CallUsingArgs,
+    LocalRegionOwners,
 }
 
 /// Every column, in layout order.
-pub const COLS: [Col; 32] = [
+pub const COLS: [Col; 34] = [
     Col::TyNodes,
     Col::TyLists,
     Col::TyListRows,
@@ -135,6 +142,8 @@ pub const COLS: [Col; 32] = [
     Col::TyRecordNames,
     Col::UnionPats,
     Col::BoundsElided,
+    Col::CallUsingArgs,
+    Col::LocalRegionOwners,
 ];
 
 /// A type node: a tag and at most 36 payload bytes (`ExProj`).
@@ -175,6 +184,8 @@ impl Col {
             Col::TyRecordSchemas => 8 + 8,
             Col::TyRecordNames => 8,
             Col::UnionPats => 4 + 1 + 4,
+            Col::CallUsingArgs => 4 + 4 + 4 + 1 + 4,
+            Col::LocalRegionOwners => 4 + 4,
         }
     }
 
@@ -213,6 +224,8 @@ impl Col {
             Col::TyRecordNames => "types.record_names",
             Col::UnionPats => "union_pats",
             Col::BoundsElided => "bounds_elided",
+            Col::CallUsingArgs => "call_using_args",
+            Col::LocalRegionOwners => "local_region_owners",
         }
     }
 
@@ -1205,6 +1218,8 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         view.record_names_len(),
         c.union_pats.len(),
         c.bounds_elided.len(),
+        c.call_using_args.len(),
+        c.local_region_owners.len(),
     ];
     let mut size = CHECKED_RECORD_MAGIC.len() + 4 + 4 * COLS.len();
     for col in COLS {
@@ -1411,6 +1426,24 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
         }
     })?;
     w.column(Col::BoundsElided, c.bounds_elided.iter(), |p, &e| p.u32(e.0))?;
+    w.column(Col::CallUsingArgs, c.call_using_args.iter(), |p, a| {
+        p.u32(a.call.0);
+        p.u32(a.ordinal);
+        p.u32(a.binding.0);
+        let tag = match a.pass {
+            UsingPassMode::CopyLocal => 0,
+            UsingPassMode::Borrow { mutbl: Mutbl::Not } => 1,
+            UsingPassMode::Borrow { mutbl: Mutbl::Mut } => 2,
+            UsingPassMode::Reborrow { mutbl: Mutbl::Not } => 3,
+            UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => 4,
+        };
+        p.u8(tag);
+        p.ty(a.target_ty);
+    })?;
+    w.column(Col::LocalRegionOwners, c.local_region_owners.iter(), |p, &(pat, owner)| {
+        p.u32(pat.0);
+        p.u32(owner.0);
+    })?;
     Ok(out)
 }
 
@@ -1827,6 +1860,31 @@ impl<'r> CheckedRecord<'r> {
         })?;
         let index_mut = exprs(Col::IndexMut)?;
         let bounds_elided = exprs(Col::BoundsElided)?;
+        let mut call_using_args = Vec::with_capacity_in(self.rows(Col::CallUsingArgs) as usize, alloc);
+        let mut cu_row = 0u32;
+        self.each(Col::CallUsingArgs, |g| {
+            let call = ExprId(g.u32()?);
+            let ordinal = g.u32()?;
+            let binding = PatId(g.u32()?);
+            let tag = g.u8()?;
+            let pass = match tag {
+                0 => UsingPassMode::CopyLocal,
+                1 => UsingPassMode::Borrow { mutbl: Mutbl::Not },
+                2 => UsingPassMode::Borrow { mutbl: Mutbl::Mut },
+                3 => UsingPassMode::Reborrow { mutbl: Mutbl::Not },
+                4 => UsingPassMode::Reborrow { mutbl: Mutbl::Mut },
+                t => return Err(E::Tag { column: Col::CallUsingArgs.name(), row: cu_row, tag: t }),
+            };
+            let target_ty = b.ty(g, u32::MAX)?;
+            call_using_args.push(ResolvedUsingArg { call, ordinal, binding, pass, target_ty });
+            cu_row = cu_row.saturating_add(1);
+            Ok(())
+        })?;
+        let mut local_region_owners = Vec::with_capacity_in(self.rows(Col::LocalRegionOwners) as usize, alloc);
+        self.each(Col::LocalRegionOwners, |g| {
+            local_region_owners.push((PatId(g.u32()?), PatId(g.u32()?)));
+            Ok(())
+        })?;
         let needs_questions = questions(Col::NeedQuestions)?;
         let needs_missing = questions(Col::NeedMissing)?;
         let first = questions(Col::NeedFirst)?;
@@ -1865,6 +1923,8 @@ impl<'r> CheckedRecord<'r> {
             default_fields,
             index_mut,
             bounds_elided,
+            call_using_args,
+            local_region_owners,
             findings: Vec::new_in(alloc),
             undecided: Vec::new_in(alloc),
             inferred_output: None,

@@ -1619,6 +1619,15 @@ pub struct FnHead<'n> {
     pub legacy_const_generics: blaze_own::Vec<u32, Alloc<'static>>,
     pub inputs: blaze_own::Vec<PTy, Alloc<'static>>,
     pub output: PTy,
+    /// Trailing `using` capability parameters (`fn f(..) using a: T, ...`), each naming its
+    /// index in `inputs`.
+    pub using_params: blaze_own::Vec<tc::UsingParam, Alloc<'static>>,
+    /// True when the signature wrote an explicit empty `using {}` clause.
+    pub explicit_empty_using: bool,
+    /// Optional lexical region annotation on the return type (`-> T in r`).
+    pub return_region: Option<Name>,
+    /// Optional lexical region annotations on parameter types (`(param_index, region_name)`).
+    pub param_regions: blaze_own::Vec<(u32, Name), Alloc<'static>>,
     pub has_body: bool,
     /// The names its body's types are read with, as its signature was: the module, every
     /// generic parameter in scope (the container's first, then its own), `Self` and the
@@ -4250,6 +4259,10 @@ impl<'n> Store<'n> {
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
+                using_params: blaze_own::Vec::new_in(alloc),
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: blaze_own::Vec::new_in(alloc),
                 has_body: true,
                 module,
                 params: exact_in(env.params, alloc),
@@ -4421,6 +4434,10 @@ impl<'n> Store<'n> {
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
+                using_params: blaze_own::Vec::new_in(alloc),
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: blaze_own::Vec::new_in(alloc),
                 has_body: true,
                 module,
                 params: exact_in(&own_params, alloc),
@@ -6566,7 +6583,8 @@ impl<'n> Store<'n> {
                             consumes_params: 0,
                             effect_type_params: blaze_own::Vec::new_in(head_alloc),
                             lib: key, text: m.text, text_prefix: None, text_inline: false, container: Some(ck), parent: own + 1, own: 0, declared: 0, self_param: false,
-                            header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
+                            header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output,
+                            using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_region: None, param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
                             module, params: exact_in(&ps, head_alloc), consts: exact_in(&cs, head_alloc), bounds: exact_in(&bounds, head_alloc), self_: env.self_, self_assoc: blaze_own::Vec::new_in(head_alloc),
                         };
                         self.fns.insert(mk, row);
@@ -6831,6 +6849,10 @@ impl<'n> Store<'n> {
                 legacy_const_generics: blaze_own::Vec::new_in(head_alloc),
                 inputs: blaze_own::Vec::new_in(head_alloc),
                 output,
+                using_params: blaze_own::Vec::new_in(head_alloc),
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: blaze_own::Vec::new_in(head_alloc),
                 has_body: true,
                 module,
                 params: exact_in(&ps, head_alloc),
@@ -7421,7 +7443,8 @@ impl<'n> Store<'n> {
                 consumes_params: 0,
                 effect_type_params: blaze_own::Vec::new_in(head_alloc),
                 lib: key, text, text_prefix: None, text_inline: false, container: Some(ck), parent: generics, own: 0, declared: 0, self_param: false,
-                header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
+                header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output,
+                using_params: blaze_own::Vec::new_in(head_alloc), explicit_empty_using: false, return_region: None, param_regions: blaze_own::Vec::new_in(head_alloc), has_body,
                 module: env.module, params: exact_in(env.params, head_alloc), consts: exact_in(env.consts, head_alloc), bounds: exact_in(bounds, head_alloc), self_: env.self_, self_assoc: exact_in(env.self_assoc, head_alloc),
             };
             self.fns.insert(mk, row);
@@ -7727,6 +7750,10 @@ impl<'n> Store<'n> {
                     legacy_const_generics: blaze_own::Vec::new_in(head_alloc),
                     inputs: blaze_own::Vec::new_in(head_alloc),
                     output: ty,
+                    using_params: blaze_own::Vec::new_in(head_alloc),
+                    explicit_empty_using: false,
+                    return_region: None,
+                    param_regions: blaze_own::Vec::new_in(head_alloc),
                     has_body: true,
                     module: env.module,
                     params: blaze_own::Vec::new_in(head_alloc),
@@ -7904,6 +7931,9 @@ impl<'n> Store<'n> {
             SelfTy::None => None,
         };
         let mut inputs = blaze_own::Vec::new_in(alloc);
+        let mut using_params: blaze_own::Vec<tc::UsingParam, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut param_regions: blaze_own::Vec<(u32, Name), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let explicit_empty_using = flags & sig::EXPLICIT_EMPTY_USING != 0;
         let mut self_param = false;
         let mut consumes_params = 0u64;
         // The signature's written types that name nothing (E0412): each the error type here.
@@ -7945,7 +7975,7 @@ impl<'n> Store<'n> {
             let r = v.site(v.row_range(list.start + k as u32)?)?;
             sink.set_part(SigPart::Input(inputs.len() as u32));
             if says_misses {
-                if prm.self_kind == lf::SelfKind::No && prm.pat.is_none() {
+                if prm.self_kind == lf::SelfKind::No && !prm.is_using && prm.pat.is_none() {
                     return Err(Why::Unsupported("a parameter of a function with a body has no pattern", r));
                 }
             } else if let Some(pat_id) = prm.pat {
@@ -7987,6 +8017,24 @@ impl<'n> Store<'n> {
                         consumes_params |= 1u64 << input_ix;
                         break;
                     }
+                }
+            }
+            if prm.is_using {
+                let name = match prm.using_name {
+                    Some(nm) => Name(v.name(nm)?),
+                    None => Name(0),
+                };
+                using_params.push(tc::UsingParam {
+                    name,
+                    mutbl: if prm.using_mut { tc::Mutbl::Mut } else { tc::Mutbl::Not },
+                    param_index: input_ix as u32,
+                });
+            }
+            if let Some(tid) = prm.ty {
+                let mut regs = [Name(0); 4];
+                let n = blaze_lower::typeck::collect_type_regions(v, tid, &mut regs)?;
+                if n > 0 {
+                    param_regions.push((input_ix as u32, regs[0]));
                 }
             }
             inputs.push(ty);
@@ -8113,6 +8161,14 @@ impl<'n> Store<'n> {
                 sink.push(&[], 0);
                 intern(&mut self.tys, PNode::Tuple(List::EMPTY))?
             }
+        };
+        let return_region = match ret {
+            Some(t) => {
+                let mut regs = [Name(0); 4];
+                let n = blaze_lower::typeck::collect_type_regions(&rv, t, &mut regs)?;
+                (n > 0).then_some(regs[0])
+            }
+            None => None,
         };
         // Filed with the bounds' misses once the predicates are made (below); none is kept for
         // a head refused between here and there.
@@ -8450,6 +8506,10 @@ impl<'n> Store<'n> {
                 legacy_const_generics,
                 inputs,
                 output,
+                using_params,
+                explicit_empty_using,
+                return_region,
+                param_regions,
                 has_body,
                 module,
                 params: ps,

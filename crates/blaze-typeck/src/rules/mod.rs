@@ -68,6 +68,7 @@ pub mod unsafe_contracts;
 pub(crate) mod unsafety;
 pub mod suggest;
 pub mod uniformity;
+pub(crate) mod using_regions;
 pub mod view_types;
 pub(crate) mod writeback;
 

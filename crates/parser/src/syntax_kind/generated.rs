@@ -380,6 +380,18 @@ pub enum SyntaxKind {
     DEFER_EXPR,
     // Contextual `defer` keyword before `{` (`defer { ... }`), after the others too.
     DEFER_KW,
+    // `using` capability clause on functions (`fn f() -> R using alloc: Alloc` or `using {}`),
+    // `with` scoped capability block (`with alloc = &a { ... }`), lexical `region tmp = ...;`,
+    // and region-qualified types (`T in r`).
+    USING_CLAUSE,
+    USING_PARAM,
+    WITH_EXPR,
+    WITH_BINDING,
+    REGION_STMT,
+    IN_REGION_TYPE,
+    USING_KW,
+    WITH_KW,
+    REGION_KW,
     #[doc(hidden)]
     __LAST,
 }
@@ -504,6 +516,12 @@ impl SyntaxKind {
             | LAZY_BODY
             | DO_EXPR
             | DEFER_EXPR
+            | USING_CLAUSE
+            | USING_PARAM
+            | WITH_EXPR
+            | WITH_BINDING
+            | REGION_STMT
+            | IN_REGION_TYPE
             | OR_PAT
             | PARAM
             | PARAM_LIST
@@ -736,6 +754,9 @@ impl SyntaxKind {
             UNIQ_KW => Some("uniq"),
             INLINE_KW => Some("inline"),
             DEFER_KW => Some("defer"),
+            USING_KW => Some("using"),
+            WITH_KW => Some("with"),
+            REGION_KW => Some("region"),
             YEET_KW => Some("yeet"),
             ASYNC_KW => Some("async"),
             AWAIT_KW => Some("await"),
@@ -857,6 +878,9 @@ impl SyntaxKind {
             UNIQ_KW => true,
             INLINE_KW => true,
             DEFER_KW => true,
+            USING_KW => true,
+            WITH_KW => true,
+            REGION_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -966,6 +990,9 @@ impl SyntaxKind {
             UNIQ_KW => true,
             INLINE_KW => true,
             DEFER_KW => true,
+            USING_KW => true,
+            WITH_KW => true,
+            REGION_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -1236,6 +1263,9 @@ macro_rules ! T_ {
     [uniq] => { $ crate :: SyntaxKind :: UNIQ_KW };
     [inline] => { $ crate :: SyntaxKind :: INLINE_KW };
     [defer] => { $ crate :: SyntaxKind :: DEFER_KW };
+    [using] => { $ crate :: SyntaxKind :: USING_KW };
+    [with] => { $ crate :: SyntaxKind :: WITH_KW };
+    [region] => { $ crate :: SyntaxKind :: REGION_KW };
     [yeet] => { $ crate :: SyntaxKind :: YEET_KW };
     [async] => { $ crate :: SyntaxKind :: ASYNC_KW };
     [await] => { $ crate :: SyntaxKind :: AWAIT_KW };

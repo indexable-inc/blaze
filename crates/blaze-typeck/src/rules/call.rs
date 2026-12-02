@@ -213,6 +213,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             Some((inputs, output)) => {
                                 self.callees.push((e, k, fargs));
                                 self.check_convergent_callee(e, k)?;
+                                // Strip trailing `using` capability parameters from explicit call
+                                // inputs; they are resolved lexically in `check_using_and_regions`.
+                                let using_len =
+                                    self.reads.fn_sig(k)?.map_or(0, |s| s.using_params.len());
+                                let inputs = if using_len > 0 {
+                                    let all = self.list(inputs);
+                                    let explicit_end = all.len().saturating_sub(using_len);
+                                    let using_tys = self.mk_list(&all[explicit_end..])?;
+                                    self.record_pending_using_call(e, k, using_tys);
+                                    self.mk_list(&all[..explicit_end])?
+                                } else {
+                                    inputs
+                                };
                                 // A C-variadic `k`: one fresh input per argument past the
                                 // declared ones (rules/c_variadic.rs).
                                 let inputs = self.c_variadic_inputs(k, inputs, arg_ids.len())?;

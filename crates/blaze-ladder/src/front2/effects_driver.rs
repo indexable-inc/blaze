@@ -1985,6 +1985,11 @@ bb1:
             requires: &[],
             ensures: &[],
             ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 
@@ -2033,6 +2038,8 @@ bb1:
             undecided: Vec::new_in(alloc),
             inferred_output: None,
             suspends: false,
+            call_using_args: Vec::new_in(alloc),
+            local_region_owners: Vec::new_in(alloc),
         }
     }
 

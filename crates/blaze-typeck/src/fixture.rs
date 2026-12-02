@@ -798,6 +798,10 @@ impl Fx {
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
+        using_params: &[],
+        explicit_empty_using: false,
+        return_region: None,
+        param_regions: &[],
         inputs: &f.inputs,
         output: f.output,
         types: self.t.view(), })
@@ -1006,6 +1010,10 @@ impl World for Fx {
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
+        using_params: &[],
+        explicit_empty_using: false,
+        return_region: None,
+        param_regions: &[],
         inputs: &f.inputs,
         output: f.output,
         types: self.t.view(), }))
@@ -1746,6 +1754,11 @@ impl Bb {
             requires: &[],
             ensures: &[],
             ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 

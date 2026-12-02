@@ -86,6 +86,9 @@ pub(super) fn atom_expr<S: Sink>(
     if !r.forbid_structs && p.at_contextual_kw(T![defer]) && p.nth(1) == T!['{'] {
         return Some((defer_expr(p), BlockLike::Block));
     }
+    if !r.forbid_structs && at_with_expr(p) {
+        return Some((with_expr(p), BlockLike::Block));
+    }
     if paths::is_path_start(p) {
         return Some(path_expr(p, r));
     }
@@ -803,6 +806,57 @@ fn defer_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     p.bump_remap(T![defer]);
     block_expr(p);
     m.complete(p, DEFER_EXPR)
+}
+
+fn at_with_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.at_contextual_kw(T![with]) {
+        return false;
+    }
+    let bare_plain = p.nth_at(1, IDENT) && p.nth_at(2, T![=]) && !p.nth_at(2, T![==]);
+    let bare_mut = p.nth_at(1, T![mut])
+        && p.nth_at(2, IDENT)
+        && p.nth_at(3, T![=])
+        && !p.nth_at(3, T![==]);
+    let paren_plain = p.nth_at(1, T!['('])
+        && p.nth_at(2, IDENT)
+        && p.nth_at(3, T![=])
+        && !p.nth_at(3, T![==]);
+    let paren_mut = p.nth_at(1, T!['('])
+        && p.nth_at(2, T![mut])
+        && p.nth_at(3, IDENT)
+        && p.nth_at(4, T![=])
+        && !p.nth_at(4, T![==]);
+    bare_plain || bare_mut || paren_plain || paren_mut
+}
+
+/// Scoped capability binding block:
+/// - `with alloc = &my_arena, fs = &my_fs { ... }`
+/// - `with(alloc = &my_arena, mut clock = &mut clk) { ... }`
+fn with_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(at_with_expr(p));
+    let m = p.start();
+    p.bump_remap(T![with]);
+    let paren = p.eat(T!['(']);
+    while !p.at(EOF) && !(paren && p.at(T![')'])) && !(!paren && p.at(T!['{'])) {
+        let bm = p.start();
+        p.eat(T![mut]);
+        name(p);
+        p.expect(T![=]);
+        if paren {
+            expr(p);
+        } else {
+            expr_no_struct(p);
+        }
+        bm.complete(p, WITH_BINDING);
+        if !p.eat(T![,]) {
+            break;
+        }
+    }
+    if paren {
+        p.expect(T![')']);
+    }
+    block_expr(p);
+    m.complete(p, WITH_EXPR)
 }
 
 // test for_expr

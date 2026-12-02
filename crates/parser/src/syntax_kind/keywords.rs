@@ -125,6 +125,10 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("inline", INLINE_KW, None),
     // Lexical cleanup block (`defer { ... }`): contextual keyword only immediately before `{`.
     ("defer", DEFER_KW, None),
+    // `using` capability clause, `with` scoped capability block, and `region` lexical scope.
+    ("using", USING_KW, None),
+    ("with", WITH_KW, None),
+    ("region", REGION_KW, None),
 ];
 
 const fn names<const N: usize, T: Copy, U: Copy>(
@@ -633,6 +637,9 @@ mod tests {
             "uniq" => UNIQ_KW,
             "inline" => INLINE_KW,
             "defer" => DEFER_KW,
+            "using" => USING_KW,
+            "with" => WITH_KW,
+            "region" => REGION_KW,
             "yeet" => YEET_KW,
             _ => return None,
         };

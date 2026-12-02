@@ -923,7 +923,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 }
                 lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) => work.push(QuietWork::Ty(inner)),
                 lf::TypeRef::Array { elem, .. } => work.push(QuietWork::Ty(elem)),
-                lf::TypeRef::Pat { base, .. } => work.push(QuietWork::Ty(base)),
+                lf::TypeRef::Pat { base, .. } | lf::TypeRef::InRegion { ty: base, .. } => work.push(QuietWork::Ty(base)),
                 lf::TypeRef::Tuple(l) | lf::TypeRef::Union(l) => {
                     for &i in v.ids(l)? {
                         work.push(QuietWork::Ty(lf::TypeId(i)));
@@ -1246,6 +1246,9 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 }
                 (lf::TypeRef::Pat { base, .. }, PNode::Pat(pi, _)) => {
                     work.push(Pair { syn: Syn::Ty(base), ty: pi, base: p.base, ctx: Ctx::Other });
+                }
+                (lf::TypeRef::InRegion { ty: inner, .. }, _) => {
+                    work.push(Pair { syn: Syn::Ty(inner), ty: p.ty, base: p.base, ctx: p.ctx });
                 }
                 (lf::TypeRef::Tuple(l), PNode::Tuple(pl)) | (lf::TypeRef::Union(l), PNode::Union(pl)) => {
                     let ids = v.ids(l)?;

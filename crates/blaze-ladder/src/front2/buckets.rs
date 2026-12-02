@@ -440,7 +440,14 @@ enum Written {
     NoCheckerType,
 }
 
-fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, t: lf::TypeId) -> Option<Written> {
+fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, mut t: lf::TypeId) -> Option<Written> {
+    for _ in 0..16 {
+        if let Ok(lf::TypeRef::InRegion { ty: inner, .. }) = v.ty(t) {
+            t = inner;
+        } else {
+            break;
+        }
+    }
     let shape = match v.ty(t).ok()? {
         lf::TypeRef::Ref { mutbl, .. } => Some(Shape::Ref(mutbl)),
         lf::TypeRef::OutRef { .. } => Some(Shape::OutRef),

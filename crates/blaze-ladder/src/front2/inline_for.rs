@@ -3093,6 +3093,10 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             legacy_const_generics: OwnVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
             inputs: OwnVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
             output: orig_head.output,
+            using_params: OwnVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
+            explicit_empty_using: orig_head.explicit_empty_using,
+            return_region: orig_head.return_region,
+            param_regions: OwnVec::with_capacity_in(orig_head.param_regions.len(), head_alloc),
             has_body: true,
             module: orig_head.module,
             params: OwnVec::with_capacity_in(orig_head.params.len() + synth_fields.len(), head_alloc),
@@ -3104,6 +3108,8 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
         head.effect_type_params.extend_from_slice(&orig_head.effect_type_params);
         head.legacy_const_generics.extend_from_slice(&orig_head.legacy_const_generics);
         head.inputs.extend_from_slice(&orig_head.inputs);
+        head.using_params.extend_from_slice(&orig_head.using_params);
+        head.param_regions.extend_from_slice(&orig_head.param_regions);
         head.params.extend_from_slice(&orig_head.params);
         head.consts.extend_from_slice(&orig_head.consts);
         head.bounds.extend_from_slice(&orig_head.bounds);
@@ -3666,6 +3672,10 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         legacy_const_generics: OwnVec::new_in(alloc),
         inputs: OwnVec::with_capacity_in(raw_inputs.len(), alloc),
         output: raw_output,
+        using_params: OwnVec::new_in(alloc),
+        explicit_empty_using: false,
+        return_region: None,
+        param_regions: OwnVec::new_in(alloc),
         has_body: true,
         module,
         params: OwnVec::new_in(alloc),

@@ -685,6 +685,10 @@ pub enum TypeRef {
     /// A structural type set / error union (`#![blaze::error_unions]`): `A | B | C`.
     /// Each element of the list is a member [`TypeId`].
     Union(List),
+    /// A region-qualified type (`T in r`, e.g. `Vec<u32> in tmp`, `Ast in out`).
+    /// Carries zero runtime overhead: layout/ABI equals `ty`, while `region` tags the
+    /// lexical region or capability binding owning the value.
+    InRegion { ty: TypeId, region: NameIdx },
     /// What the lowering cannot make (counted in `unhandled`).
     Error,
 }
@@ -733,6 +737,7 @@ impl TypeRef {
             TypeRef::Record(l) => Node { a: l.start, b: l.len, ..n.with(15) },
             TypeRef::Union(l) => Node { a: l.start, b: l.len, ..n.with(16) },
             TypeRef::OutRef { lifetime, inner } => Node { a: inner.0, b: opt(lifetime.map(|l| l.0)), ..n.with(17) },
+            TypeRef::InRegion { ty, region } => Node { a: ty.0, b: region.0, ..n.with(18) },
         }
     }
 
@@ -769,6 +774,7 @@ impl TypeRef {
             15 => TypeRef::Record(list(n.a, n.b)),
             16 => TypeRef::Union(list(n.a, n.b)),
             17 => TypeRef::OutRef { lifetime: unopt(n.b).map(NameIdx), inner: TypeId(n.a) },
+            18 => TypeRef::InRegion { ty: TypeId(n.a), region: NameIdx(n.b) },
             _ => return Err(bad("types", n.tag)),
         })
     }
@@ -1050,18 +1056,23 @@ impl Expr {
             2 => E::Local { pat: PatId(n.a), path: PathIdx(n.b) },
             3 => E::Path(PathIdx(n.a)),
             4 => E::Paren(ExprId(n.a)),
-            5 => E::Block {
-                stmts: list(n.a, n.b),
-                tail: opt_expr(n.c),
-                scope: ScopeId(n.d),
-                kind: match n.flags {
-                    0 => BlockKind::Plain,
-                    1 => BlockKind::Unsafe,
-                    2 => BlockKind::Const,
-                    3 => BlockKind::Try,
-                    _ => return Err(err),
-                },
-            },
+            5 => {
+                if n.flags & !0x1ff != 0 {
+                    return Err(err);
+                }
+                E::Block {
+                    stmts: list(n.a, n.b),
+                    tail: opt_expr(n.c),
+                    scope: ScopeId(n.d),
+                    kind: match n.flags & 0xff {
+                        0 => BlockKind::Plain,
+                        1 => BlockKind::Unsafe,
+                        2 => BlockKind::Const,
+                        3 => BlockKind::Try,
+                        _ => return Err(err),
+                    },
+                }
+            }
             6 => E::If { cond: ExprId(n.a), then: ExprId(n.b), else_: opt_expr(n.c) },
             7 => E::Let { pat: PatId(n.a), init: ExprId(n.b) },
             8 => E::Match {
@@ -1566,6 +1577,12 @@ pub struct Param {
     pub variadic: bool,
     /// Its attributes, rows of [`Attr`].
     pub attrs: List,
+    /// True when this parameter was declared in a `using` capability clause.
+    pub is_using: bool,
+    /// Name written on a `using` parameter (`alloc` in `using alloc: &Alloc`).
+    pub using_name: Option<NameIdx>,
+    /// Whether `mut` was written on a `using` parameter (`using mut alloc: Alloc`).
+    pub using_mut: bool,
 }
 
 impl Param {
@@ -1583,7 +1600,13 @@ impl Param {
             c: opt(self.lifetime.map(|l| l.0)),
             d: self.attrs.start,
             e: self.attrs.len,
-            ..Node::of(ROW_PARAM).with(kind | (self.variadic as u16) << 4)
+            f: opt(self.using_name.map(|n| n.0)),
+            ..Node::of(ROW_PARAM).with(
+                kind
+                    | (self.variadic as u16) << 4
+                    | (self.is_using as u16) << 5
+                    | (self.using_mut as u16) << 6,
+            )
         }
     }
 
@@ -1603,6 +1626,9 @@ impl Param {
             lifetime: unopt(n.c).map(NameIdx),
             variadic: n.flags & (1 << 4) != 0,
             attrs: list(n.d, n.e),
+            is_using: n.flags & (1 << 5) != 0,
+            using_name: unopt(n.f).map(NameIdx),
+            using_mut: n.flags & (1 << 6) != 0,
         })
     }
 }

@@ -255,6 +255,14 @@ impl BodyBuf {
             loop_marks: &[],
             for_indices_loops: &[],
             mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 }
@@ -579,6 +587,10 @@ impl TestWorld {
             inputs: &f.inputs,
             output: f.output,
             types: self.types.view(),
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: &[],
         })
     }
 

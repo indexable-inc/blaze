@@ -244,6 +244,17 @@ pub enum DiagCode {
     /// Definite-initialization violation on an `&out T` or `&out [T]` parameter
     /// (`rules/out_init.rs`): uninit read, uninit exit/branch, or uninit escape.
     OutRefInit,
+    /// Callee requires a `using` capability that is missing (or lacks `&mut`) in the active
+    /// lexical scope (or forbidden by `using {}`); `expected` names the required capability type.
+    MissingCapability,
+    /// Multiple active lexical bindings in the innermost matching scope frame satisfy the
+    /// required `using` capability ambiguously; `expected` names the ambiguous capability type.
+    AmbiguousCapability,
+    /// A value tagged with a local lexical `region` escapes its defining scope (return, block
+    /// tail, outer store, or escaping closure).
+    RegionEscape,
+    /// A `T in r` annotation names a region `r` that is not in scope.
+    UnknownRegion,
 }
 
 impl DiagCode {
@@ -339,7 +350,11 @@ impl DiagCode {
             | DiagCode::BecomeSignature
             | DiagCode::BecomeAbi
             | DiagCode::DivergentConvergentCall
-            | DiagCode::OutRefInit => "E0000",
+            | DiagCode::OutRefInit
+            | DiagCode::MissingCapability
+            | DiagCode::AmbiguousCapability
+            | DiagCode::RegionEscape
+            | DiagCode::UnknownRegion => "E0000",
             DiagCode::UniformityNarrowing => "E0308",
             DiagCode::SoaSplitBorrowConflict => "E0499",
         }

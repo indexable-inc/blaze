@@ -752,6 +752,11 @@ mod d119_oracle_parity {
             requires: &[],
             ensures: &[],
             ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 
@@ -811,6 +816,10 @@ mod d119_oracle_parity {
             inputs,
             output,
             types,
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: &[],
         }
     }
 

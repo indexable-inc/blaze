@@ -511,9 +511,9 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     // test function_ret_type
     // fn foo() {}
     // fn bar() -> () {}
-    // With no return type, a clause's keyword (`fn f(x: u32) requires x < 10 {}`) is the
-    // clause, not a return type missing its `->`.
-    if !verify::fn_ret_type(p) && !verify::at_clause_kw(p, 0) {
+    // With no return type, a clause's keyword (`fn f(x: u32) requires x < 10 {}`,
+    // `fn f(x: u32) using alloc: Alloc {}`) is the clause, not a return type missing its `->`.
+    if !verify::fn_ret_type(p) && !verify::at_clause_kw(p, 0) && !at_using_clause(p) {
         // test_err function_ret_type_missing_arrow
         // fn foo() usize {}
         // fn bar() super::Foo {}
@@ -528,9 +528,15 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         p.err_and_bump("expected a curly brace");
     }
 
+    // `using alloc: Alloc, ...` or `using {}` capability clause (before or after `where`).
+    let had_using = opt_using_clause(p);
+
     // test function_where_clause
     // fn foo<T>() where T: Copy {}
     generic_params::opt_where_clause(p);
+    if !had_using {
+        opt_using_clause(p);
+    }
     // blaze_verify: `requires`, `recommends`, `ensures`, `decreases` (grammar/verify.rs).
     verify::fn_clauses(p);
 
@@ -545,6 +551,43 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         }
     }
     m.complete(p, FN);
+}
+
+fn at_using_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at_contextual_kw(T![using])
+}
+
+/// Optional `using` capability clause on a function signature:
+/// - `using alloc: Alloc, mut clock: &mut Clock`
+/// - `using {}` (explicitly empty / pure / sans-IO capability set)
+fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    if !at_using_clause(p) {
+        return false;
+    }
+    let m = p.start();
+    p.bump_remap(T![using]);
+    p.in_full(|p| {
+        if p.at(T!['{']) && p.nth_at(1, T!['}']) {
+            p.bump(T!['{']);
+            p.bump(T!['}']);
+        } else {
+            while !matches!(p.current(), EOF | T!['{'] | T![;] | T![where])
+                && !verify::at_clause_kw(p, 0)
+            {
+                let pm = p.start();
+                p.eat(T![mut]);
+                name(p);
+                p.expect(T![:]);
+                types::type_no_bounds(p);
+                pm.complete(p, USING_PARAM);
+                if !p.eat(T![,]) {
+                    break;
+                }
+            }
+        }
+    });
+    m.complete(p, USING_CLAUSE);
+    true
 }
 
 fn macro_call<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {

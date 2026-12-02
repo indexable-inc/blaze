@@ -30,7 +30,7 @@ use blaze_own::Vec;
 use blaze_typeck::{
     AdjustKind, Arm, AsmArch as TcAsmArch, AsmKind as TcAsmKind, AsmPiece as TcAsmPiece,
     AsmReg as TcAsmReg, BinOp, Def, Expr, ExprId, FieldInit, FieldPat, IntTy, ItemKey, List, Lit,
-    Mutbl, PNode, PTy, PatId, Stmt, StmtId, UintTy, UnOp,
+    Mutbl, PNode, PTy, PatId, Stmt, StmtId, UintTy, UnOp, UsingPassMode,
 };
 
 use crate::scope::Pending;
@@ -1110,7 +1110,8 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                     let _ = self.operand(callee)?;
                 }
                 let c = self.item_callee(k, l, e)?;
-                let ops = self.operands_of(ids)?;
+                let mut ops = self.operands_of(ids)?;
+                self.append_using_operands(e, &mut ops)?;
                 self.emit_call(c, &ops, dest, e, act)
             }
             PNode::FnPtr(..) => {
@@ -1215,7 +1216,59 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
         for &a in ids {
             ops.push(self.operand(a)?);
         }
+        self.append_using_operands(e, &mut ops)?;
         self.emit_call(c, &ops, dest, e, act)
+    }
+
+    /// Appends any implicit `using` capability arguments resolved by the type checker for call `e`
+    /// onto `ops` in trailing ABI order.
+    fn append_using_operands(&mut self, e: ExprId, ops: &mut Vec<Operand, A>) -> Result<(), LowerError> {
+        let span = self.span(e);
+        let at = At::Expr(e);
+        for arg in self.ck.call_using_args_of(e) {
+            let place = self.bound(arg.binding, e)?;
+            let Some(&binding_ty) = self.ck.local_ty.get(arg.binding.ix()) else {
+                return self.refuse(Construct::Malformed, e);
+            };
+            match arg.pass {
+                UsingPassMode::CopyLocal => {
+                    let op = if self.is_copy(binding_ty, at)? {
+                        Operand::Copy(place)
+                    } else {
+                        Operand::Move(place)
+                    };
+                    ops.push(op);
+                }
+                UsingPassMode::Borrow { mutbl } => {
+                    let t = self.temp(e, arg.target_ty, Role::Borrow)?;
+                    let kind = match mutbl {
+                        Mutbl::Not => BorrowKind::Shared,
+                        Mutbl::Mut => BorrowKind::Mut,
+                    };
+                    let o = self.b.origin(false);
+                    self.b.borrow(t, kind, place, o, span);
+                    ops.push(match mutbl {
+                        Mutbl::Not => Operand::Copy(t),
+                        Mutbl::Mut => Operand::Move(t),
+                    });
+                }
+                UsingPassMode::Reborrow { mutbl } => {
+                    let dp = self.deref(place, binding_ty, at)?;
+                    let t = self.temp(e, arg.target_ty, Role::Borrow)?;
+                    let kind = match mutbl {
+                        Mutbl::Not => BorrowKind::Shared,
+                        Mutbl::Mut => BorrowKind::Mut,
+                    };
+                    let o = self.b.origin(false);
+                    self.b.borrow(t, kind, dp, o, span);
+                    ops.push(match mutbl {
+                        Mutbl::Not => Operand::Copy(t),
+                        Mutbl::Mut => Operand::Move(t),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The call row: the two-phase loans made since `act` activated first; its unwind edge the
@@ -1987,6 +2040,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                         for &a in ids {
                             ops.push(self.materialize_tail_operand(a)?);
                         }
+                        self.append_using_operands(call_e, &mut ops)?;
                         self.finish_tail_call(c, &ops, arg_mark, act, span)
                     }
                     PNode::FnPtr(_, header) if header.abi != blaze_typeck::Abi::RustCall => {
@@ -2016,6 +2070,7 @@ impl<'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'b, 'v, 'c, F, A> {
                 for &a in ids {
                     ops.push(self.materialize_tail_operand(a)?);
                 }
+                self.append_using_operands(call_e, &mut ops)?;
                 self.finish_tail_call(c, &ops, arg_mark, act, span)
             }
             _ => self.refuse(Construct::Become(BecomeShape::NotACall), e),

@@ -472,7 +472,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         let types = self.types();
         if let Some(c) = self.store.ctors.get(&key) {
             let header = tc::FnPtrHeader::RUST;
-            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], inputs: &c.inputs[..], output: c.output, types };
+            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], inputs: &c.inputs[..], output: c.output, types, using_params: &[], explicit_empty_using: false, return_region: None, param_regions: &[] };
         }
         let f = &self.store.fns[&key];
         FnSig {
@@ -486,6 +486,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             inputs: &f.inputs,
             output: self.store.fn_output(key).unwrap_or(f.output),
             types,
+            using_params: &f.using_params,
+            explicit_empty_using: f.explicit_empty_using,
+            return_region: f.return_region,
+            param_regions: &f.param_regions,
         }
     }
 

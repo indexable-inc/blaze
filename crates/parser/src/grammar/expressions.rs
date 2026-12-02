@@ -84,6 +84,21 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
         return;
     }
 
+    if at_region_stmt(p) {
+        p.with_depth_or(
+            m,
+            |p, m| {
+                region_stmt(p, semicolon);
+                m.complete(p, REGION_STMT);
+            },
+            |p, m| {
+                m.abandon(p);
+                depth_limit_error(p);
+            },
+        );
+        return;
+    }
+
     // test block_items
     // fn a() { fn b() {} }
     let m = match p.with_depth_or(
@@ -186,6 +201,47 @@ pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
         m.complete(p, LET_ELSE);
     }
 
+    match with_semi {
+        Semicolon::Forbidden => (),
+        Semicolon::Optional => {
+            p.eat(T![;]);
+        }
+        Semicolon::Required => {
+            p.expect(T![;]);
+        }
+    }
+}
+
+fn at_region_stmt<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.at_contextual_kw(T![region]) {
+        return false;
+    }
+    let after_name = if p.nth_at(1, T![mut]) {
+        if !p.nth_at(2, IDENT) {
+            return false;
+        }
+        3
+    } else {
+        if !p.nth_at(1, IDENT) {
+            return false;
+        }
+        2
+    };
+    (p.nth_at(after_name, T![=]) && !p.nth_at(after_name, T![==]))
+        || (p.nth_at(after_name, T![:]) && !p.nth_at(after_name, T![::]))
+}
+
+/// Lexical region statement: `region [mut] name [: Ty] = expr;`
+fn region_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
+    assert!(at_region_stmt(p));
+    p.bump_remap(T![region]);
+    patterns::pattern(p);
+    if p.at(T![:]) {
+        types::ascription(p);
+    }
+    if p.eat(T![=]) {
+        expressions::expr(p);
+    }
     match with_semi {
         Semicolon::Forbidden => (),
         Semicolon::Optional => {

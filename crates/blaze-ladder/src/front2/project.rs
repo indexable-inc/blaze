@@ -509,6 +509,11 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             requires: &[],
             ensures: &[],
             ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         };
         let asked = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
         let asked_gaps = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));

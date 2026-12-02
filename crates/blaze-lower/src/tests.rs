@@ -1767,3 +1767,49 @@ fn out_ref_and_requires_ensures_lower_end_to_end() {
     assert_eq!(inc_v.ensures().expect("ensures").len(), 1, "expected 1 ensures clause");
     assert!(inc_v.ensures_ret().is_some(), "expected named return binding `r` for ensures");
 }
+
+#[test]
+fn regions_and_using_lower_cleanly() {
+    use crate::columns::head;
+    use crate::machine::sig;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Signature with `using` parameters and `-> Ast in out`.
+    let sig_l = signature("fn parse(src: &str) -> Ast in out using out: &Arena, fs: &Fs;");
+    let sv = sig_l.view();
+    assert!(sv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&sig_l));
+    assert!(sv.diags.is_empty(), "diags:\n{}", dump_of(&sig_l));
+    assert_eq!(sv.head[head::FLAGS] & sig::EXPLICIT_EMPTY_USING, 0);
+    let params = sv.rows(sv.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 3, "1 explicit + 2 trailing using params");
+    let p0 = Param::decode(params[0]).expect("p0");
+    let p1 = Param::decode(params[1]).expect("p1");
+    let p2 = Param::decode(params[2]).expect("p2");
+    assert!(!p0.is_using);
+    assert!(p1.is_using && sv.name_text(p1.using_name.expect("out")).expect("t") == "out");
+    assert!(p2.is_using && sv.name_text(p2.using_name.expect("fs")).expect("t") == "fs");
+    let ret = TypeId(sv.head_opt(head::TY).expect("ret"));
+    assert!(matches!(sv.ty(ret), Ok(TypeRef::InRegion { .. })), "expected TypeRef::InRegion");
+
+    // 2. Signature with explicit empty `using {}`.
+    let empty_sig = signature("fn pure(x: u32) -> u32 using {};");
+    let esv = empty_sig.view();
+    assert!(esv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&empty_sig));
+    assert!(esv.diags.is_empty(), "diags:\n{}", dump_of(&empty_sig));
+    assert_ne!(esv.head[head::FLAGS] & sig::EXPLICIT_EMPTY_USING, 0);
+
+    // 3. Body with `region`, `T in r`, and `with` (bare + paren).
+    let body_l = body(
+        "fn demo(a: &Arena) -> u32 using out: &Arena { region tmp = Arena::new(); let v: Vec<u32> in tmp = make(); let r = with alloc = &tmp { let x: u32 = with(alloc = a) { 1 }; x }; r }",
+    );
+    let bv = body_l.view();
+    assert!(bv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&body_l));
+    assert!(bv.diags.is_empty(), "diags:\n{}", dump_of(&body_l));
+    assert_eq!(crate::super_let::region_stmts(&bv, alloc).len(), 1);
+    assert_eq!(crate::super_let::with_stmts(&bv, alloc).len(), 2);
+    assert_eq!(crate::super_let::with_blocks(&bv, alloc).len(), 2);
+    assert!(
+        (0..bv.types.len() as u32).any(|i| matches!(bv.ty(TypeId(i)), Ok(TypeRef::InRegion { .. }))),
+        "expected TypeRef::InRegion in body"
+    );
+}

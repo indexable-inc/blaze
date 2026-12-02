@@ -2220,11 +2220,28 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             DropWithNeedKind::ByValue => ContextNeed::ByValue(MATCH_TY),
         };
 
+        let local_pat = |loc: Local| -> Option<PatId> {
+            match self.lower.identity.get(loc.index()).copied() {
+                Some(Identity::Binding(pat)) => Some(pat),
+                Some(Identity::Arg(idx)) if idx >= 1 => {
+                    self.lower.body.params.get((idx - 1) as usize).copied()
+                }
+                _ => None,
+            }
+        };
+        let pinned_region_pat = local_pat(dropped_local)
+            .and_then(|pat| self.lower.ck.local_region_owner_of(pat));
+
         let blk = *self.flow.stmt_block.get(s.index())?;
         let mut bindings: Vec<ScopeBinding, A> = Vec::new_in(self.alloc);
         for l_idx in 1..self.flow.locals {
             let l = Local(l_idx);
             if l == dropped_local {
+                continue;
+            }
+            if let Some(req_pat) = pinned_region_pat
+                && local_pat(l) != Some(req_pat)
+            {
                 continue;
             }
             let is_arg = is_arg_local(l);

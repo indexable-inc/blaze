@@ -29,7 +29,7 @@ use blaze_flow::{Block, BorrowKind, Flow, FlowBuilder, Loan, Local, Operand, Ori
 use crate::identity::{Identity, Role};
 use blaze_typeck::{
     AdjustKind, BinOp, BodyView, Checked, Def, Edition, Expr, ExprId, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, Pat,
-    PatId, Range, Stmt as TStmt, StmtId, UnOp,
+    PatId, Range, Stmt as TStmt, StmtId, UnOp, UsingPassMode,
 };
 
 pub mod sig;
@@ -8906,6 +8906,51 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         self.relate(p, arg_tp, v.ty, e)?;
                     }
                     *v = Val { at: At::Place(arg_tp), ty: v.ty };
+                }
+            }
+            let using_args_slice = self.ck.call_using_args_of(e);
+            if !using_args_slice.is_empty() {
+                for &arg in using_args_slice {
+                    let (pl, lt) = self.binding_place(arg.binding, e)?;
+                    match arg.pass {
+                        UsingPassMode::CopyLocal => {
+                            sc.vs.push(Val { at: At::Place(pl), ty: lt });
+                        }
+                        UsingPassMode::Borrow { mutbl } => {
+                            let target_d = TyD::of(arg.target_ty);
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Borrow));
+                            let kind = match mutbl {
+                                Mutbl::Not => BorrowKind::Shared,
+                                Mutbl::Mut => BorrowKind::Mut,
+                            };
+                            self.borrow(pl, lt, kind, tmp, e)?;
+                            sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
+                        }
+                        UsingPassMode::Reborrow { mutbl } => {
+                            let inner_ty = match self.node(arg.target_ty, e)? {
+                                PNode::Ref(_, inner) => TyD::of(inner),
+                                _ => return self.refuse(Form::Malformed, e),
+                            };
+                            let dp = self.deref(
+                                Val { at: At::Place(pl), ty: lt },
+                                inner_ty,
+                                mutbl == Mutbl::Mut,
+                                None,
+                                false,
+                                e,
+                            )?;
+                            let target_d = TyD::of(arg.target_ty);
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Borrow));
+                            let kind = match mutbl {
+                                Mutbl::Not => BorrowKind::Shared,
+                                Mutbl::Mut => BorrowKind::Mut,
+                            };
+                            self.borrow(dp, inner_ty, kind, tmp, e)?;
+                            sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
+                        }
+                    }
                 }
             }
             for v in sc.vs.iter().copied() {

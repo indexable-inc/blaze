@@ -121,6 +121,12 @@ fn every_node_kind_has_a_plain_name() {
         SyntaxKind::RECORD_TYPE,
         SyntaxKind::DO_EXPR,
         SyntaxKind::DEFER_EXPR,
+        SyntaxKind::USING_CLAUSE,
+        SyntaxKind::USING_PARAM,
+        SyntaxKind::WITH_EXPR,
+        SyntaxKind::WITH_BINDING,
+        SyntaxKind::REGION_STMT,
+        SyntaxKind::IN_REGION_TYPE,
     ];
     let nodes = (SyntaxKind::ABI as u16..=SyntaxKind::YIELD_EXPR as u16).map(SyntaxKind::from).chain(late);
     let missing: Vec<SyntaxKind> = nodes.filter(|&k| syntax_name(k).is_none()).collect();

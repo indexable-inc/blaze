@@ -71,6 +71,8 @@ fn differs(a: &Checked<'_>, b: &Checked<'_>) -> Option<&'static str> {
                 && a.default_fields.column::<2>() == b.default_fields.column::<2>(),
         ),
         ("index_mut", a.index_mut == b.index_mut),
+        ("call_using_args", a.call_using_args == b.call_using_args),
+        ("local_region_owners", a.local_region_owners == b.local_region_owners),
         ("needs", a.needs == b.needs),
     ];
     same.iter().find(|(_, s)| !s).map(|(n, _)| *n)

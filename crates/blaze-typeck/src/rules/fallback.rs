@@ -71,6 +71,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Each `.await`'s callee: the `IntoFuture` impl the body's solver selects
         // (rules/await_impl.rs); before `select_all`, which reports an ambiguous operand.
         self.await_impls()?;
-        self.select_all()
+        self.select_all()?;
+        self.check_using_and_regions()
     }
 }

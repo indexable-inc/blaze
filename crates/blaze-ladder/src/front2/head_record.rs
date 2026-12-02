@@ -224,7 +224,7 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// `#[blaze::item_query]` and `#[blaze::pure]`; `AdtRow` carries `coarse_key` (`#[blaze::coarse_key]`)
 /// after `sans_io`; `TraitHead` and `MemberFrame` carry `linear_type_params` and `effect_type_params`.
 /// 52: `TraitFlags::DROP_WITH` (bit 8) records `#[blaze::drop_with]` on trait heads.
-pub const VERSION: u32 = 52;
+pub const VERSION: u32 = 53;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1364,6 +1364,22 @@ fn encode_into_scratch<'b>(
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
+            }
+            o.count(head.using_params.len(), "a fn's `using` capability parameters")?;
+            for up in &head.using_params {
+                o.name(up.name);
+                o.byte(mutbl_tag(up.mutbl));
+                o.u32(up.param_index);
+            }
+            o.flag(head.explicit_empty_using);
+            o.opt(head.return_region, |o, r| {
+                o.name(r);
+                Ok(())
+            })?;
+            o.count(head.param_regions.len(), "a fn's parameter region annotations")?;
+            for &(idx, reg) in &head.param_regions {
+                o.u32(idx);
+                o.name(reg);
             }
             o.lib(head.module);
             o.scope(&head.params, &head.consts, &head.bounds, head.self_)?;
@@ -3627,6 +3643,19 @@ impl<'r> In<'r, '_, '_, '_> {
             Ok((idx, row))
         })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
+        let using_params = self.own("a fn's `using` capability parameters", |r| {
+            let name = r.name("a `using` parameter's name")?;
+            let mutbl = mutbl_of(r.u8("a `using` parameter's mutability")?)?;
+            let param_index = r.u32("a `using` parameter's index")?;
+            Ok(tc::UsingParam { name, mutbl, param_index })
+        })?;
+        let explicit_empty_using = self.flag("a fn's explicit empty `using {}` flag")?;
+        let return_region = self.opt("a fn's return region annotation", |r| r.name("a return region name"))?;
+        let param_regions = self.own("a fn's parameter region annotations", |r| {
+            let idx = r.u32("a parameter region's index")?;
+            let reg = r.name("a parameter region's name")?;
+            Ok((idx, reg))
+        })?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
         let self_assoc = self.named_tys_own("a fn's `Self` associated types")?;
@@ -3653,6 +3682,10 @@ impl<'r> In<'r, '_, '_, '_> {
                 legacy_const_generics,
                 inputs,
                 output,
+                using_params,
+                explicit_empty_using,
+                return_region,
+                param_regions,
                 has_body,
                 module,
                 params,
@@ -4126,6 +4159,10 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters");
             need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds");
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
+            need!(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters");
+            need!(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag");
+            need!(h1.return_region == h2.return_region, "a fn's return region annotation");
+            need!(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
             need!(h1.consts[..] == h2.consts[..], "a fn's const parameters");
@@ -6407,6 +6444,10 @@ mod region_tests {
             legacy_const_generics: Vec::new_in(a()),
             inputs: Vec::new_in(a()),
             output: t.s,
+            using_params: Vec::new_in(a()),
+            explicit_empty_using: false,
+            return_region: None,
+            param_regions: Vec::new_in(a()),
             has_body: true,
             module: lib_key,
             params: Vec::new_in(a()),

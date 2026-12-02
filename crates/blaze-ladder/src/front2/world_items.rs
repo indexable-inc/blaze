@@ -695,6 +695,10 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 inputs: &f.inputs,
                 output: self.store.fn_output(item).unwrap_or(f.output),
                 types: self.types(),
+                using_params: &f.using_params,
+                explicit_empty_using: f.explicit_empty_using,
+                return_region: f.return_region,
+                param_regions: &f.param_regions,
             }));
         }
         if let Some(c) = self.store.ctors.get(&item) {
@@ -709,6 +713,10 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 inputs: &c.inputs,
                 output: c.output,
                 types: self.types(),
+                using_params: &[],
+                explicit_empty_using: false,
+                return_region: None,
+                param_regions: &[],
             }));
         }
         if let Some(why) = self.store.fn_gaps.get(&item) {
