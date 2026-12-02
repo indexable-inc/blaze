@@ -5413,6 +5413,14 @@ impl<'a> Needs<'a> {
         }
     }
 
+    /// O(1) lookup of the currently published [`RecordId`] for `symbol`, if published.
+    pub(crate) fn published_record(&self, symbol: &[u8; 32]) -> Option<RecordId> {
+        match self.met.get(symbol).copied() {
+            Some(Met::Published { record, .. }) => Some(record),
+            _ => None,
+        }
+    }
+
     /// Resolves `need` (`Needed::Symbol` or `Needed::Slot`) to its [`Symbol`], refusing an
     /// undeclared slot by name.
     pub(crate) fn decode_symbol(&self, need: Needed) -> Result<Symbol, ParentError> {

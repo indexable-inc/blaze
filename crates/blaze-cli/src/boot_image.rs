@@ -2243,23 +2243,27 @@ pub(crate) fn materialize_file_replace(
 }
 
 /// Checks if `key`'s `.bzbi` image is available (in CAS and/or materialized on disk), restoring
-/// the `.bzbi` file from CAS if needed. Returns `Ok(Some((ptr_key, rec_key, bytes)))` on hit.
+/// the `.bzbi` file from CAS if needed. Validates structural integrity once (Rule 74 `verify-once`)
+/// and returns `Ok(Some((ptr_key, rec_key, view)))` on hit so callers reuse the proof-carrying view.
 pub(crate) fn find_and_materialize<'m, D: Driver>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
     lent: &'m Lent<D, StoreAlloc>,
     key: ImageKey,
-) -> Result<Option<(CasKey, CasKey, &'m [u8])>, BootImageError> {
+) -> Result<Option<(CasKey, CasKey, ImageView<'m>)>, BootImageError> {
     let Some((ptr, rec, bytes)) = load_cas(lent, key)? else {
         return Ok(None);
     };
-    // Structural check before trusting cached image for fast boot.
-    if let Err(why) = ImageView::read(bytes) {
-        bstd::error::ignored(why, Ignore::InvalidCachedImage);
-        return Ok(None);
-    }
+    // Structural check once before trusting cached image for fast boot (Rule 74).
+    let view = match ImageView::read(bytes) {
+        Ok(view) => view,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::InvalidCachedImage);
+            return Ok(None);
+        }
+    };
     materialize_file(cx, records_dir, key, bytes)?;
-    Ok(Some((ptr, rec, bytes)))
+    Ok(Some((ptr, rec, view)))
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
