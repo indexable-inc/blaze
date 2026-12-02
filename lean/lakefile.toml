@@ -2,7 +2,7 @@
 # written against, the checked-in models the golden tests hold to the translator's output, and
 # the proofs that live beside each crate's `src/`. No dependency: core Lean only.
 name = "blaze"
-defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir"]
+defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64"]
 
 # The library (`Blaze.Result`, `Blaze.Scalar`, `Blaze.Slice`, `Blaze.Std`), the semantics of MIR
 # (`Blaze.Mir.*`: syntax, values, `step`, `run`, the proved passes) and their tests.
@@ -59,6 +59,11 @@ globs = ["BlazeSafety.+"]
 [[lean_lib]]
 name = "BlazeLir"
 globs = ["BlazeLir.+"]
+
+# Bare-metal Armv8-A (AArch64) backend formal verification (decoder, encoders, Sota refinement, safety, zero-TCB binary verifier).
+[[lean_lib]]
+name = "BlazeAarch64"
+globs = ["BlazeAarch64.*"]
 
 # The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/lean_differential.py.
 [[lean_exe]]

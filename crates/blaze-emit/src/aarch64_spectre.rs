@@ -10,8 +10,8 @@
 //!   - [`csel_csdb`] (`csel xD, xN, xM, cond` followed by [`CSDB`] `0xD503_229F`) for branchless
 //!     Spectre v1 index/pointer clamping.
 //! - [`SpectrePolicy::Strict`]:
-//!   - Everything in `Slh`, plus [`MSR_SSBS_0`] (`0xD500_40BF`, `msr ssbs, #0`) on tenant entry
-//!     and [`MSR_SSBS_1`] (`0xD500_41BF`, `msr ssbs, #1`) on tenant exit (Spectre v4 hardware
+//!   - Everything in `Slh`, plus [`MSR_SSBS_0`] (`0xD503_403F`, `msr ssbs, #0`) on tenant entry
+//!     and [`MSR_SSBS_1`] (`0xD503_413F`, `msr ssbs, #1`) on tenant exit (Spectre v4 hardware
 //!     Speculative Store Bypass mitigation).
 
 use core::alloc::Allocator;
@@ -46,14 +46,17 @@ pub const BTI_J: u32 = 0xD503_249F;
 pub const BTI_JC: u32 = 0xD503_24DF;
 
 /// ARM64 `MSR SSBS, #0` — Disable Speculative Store Bypass (FEAT_SSBS, Spectre v4 mitigation on
-/// tenant entry, ARM ARM C6.2.212: `op1=0b011, CRm=0b0000, op2=0b001`? PSTATE.SSBS immediate:
-/// `1101_0101_0000_0000_0100_0000_1011_1111` = `0xD500_40BF`).
-pub const MSR_SSBS_0: u32 = 0xD500_40BF;
-
-/// ARM64 `MSR SSBS, #1` — Re-enable Speculative Store Bypass Safe on tenant exit.
+/// tenant entry, ARM ARM C6.2.212: `op1=0b011, CRm=0b0000, op2=0b001`).
 ///
-/// Encoding: `1101_0101_0000_0000_0100_0001_1011_1111` = `0xD500_41BF`.
-pub const MSR_SSBS_1: u32 = 0xD500_41BF;
+/// Encoding: `1101_0101_0000_0011_0100_0000_0011_1111` = `0xD503_403F`.
+/// (Note: `0xD500_40BF` is privileged `MSR SPSel, #0`, not `MSR SSBS`.)
+pub const MSR_SSBS_0: u32 = 0xD503_403F;
+
+/// ARM64 `MSR SSBS, #1` — Re-enable Speculative Store Bypass Safe on tenant exit
+/// (`op1=0b011, CRm=0b0001, op2=0b001`).
+///
+/// Encoding: `1101_0101_0000_0011_0100_0001_0011_1111` = `0xD503_413F`.
+pub const MSR_SSBS_1: u32 = 0xD503_413F;
 
 /// Encodes a 64-bit ARM64 `CSEL Xd, Xn, Xm, cond` instruction (`sf=1`, ARM ARM C6.2.68).
 ///
@@ -193,9 +196,12 @@ mod tests {
         // SB (Speculation Barrier): 0xD503_30FF.
         assert_eq!(SB, 0xD503_30FF);
 
-        // MSR SSBS, #0 / #1 (PSTATE.SSBS immediate):
-        assert_eq!(MSR_SSBS_0, 0xD500_40BF);
-        assert_eq!(MSR_SSBS_1, 0xD500_41BF);
+        // MSR SSBS, #0 / #1 (PSTATE.SSBS immediate, op1=3, op2=1):
+        assert_eq!(MSR_SSBS_0, 0xD503_403F);
+        assert_eq!(MSR_SSBS_1, 0xD503_413F);
+        // Regression guard: 0xD500_40BF / 0xD500_41BF are privileged `MSR SPSel, #0/#1`, not SSBS.
+        assert!(MSR_SSBS_0 != 0xD500_40BF, "0xD500_40BF is privileged MSR SPSel, #0");
+        assert!(MSR_SSBS_1 != 0xD500_41BF, "0xD500_41BF is privileged MSR SPSel, #1");
 
         // CSEL x0, x1, xzr, lo (cond = 3): `0x9A9F_3020`.
         assert_eq!(encode_csel_x(0, 1, 31, 3), 0x9A9F_3020);
