@@ -2169,6 +2169,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-verify"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-world"
 version = "0.0.0"
 dependencies = [

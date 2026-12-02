@@ -518,6 +518,7 @@ blaze-unicode = { path = "crates/blaze-unicode" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" }
 blaze-units = { path = "crates/blaze-units" }
 blaze-url = { path = "crates/blaze-url" }
+blaze-verify = { path = "crates/blaze-verify" }
 blaze-world = { path = "crates/blaze-world" }
 blaze-ws-query = { path = "crates/blaze-ws-query" }
 blaze-zstd = { path = "crates/blaze-zstd" }
