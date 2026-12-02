@@ -2697,9 +2697,12 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_> {
         }
         let mut codes_guard = FlushCodes { codes: HomeCodeStore::new(self.lent), suite_cache: self.suite_cache };
         let codes = &mut codes_guard.codes;
-        // Its place in the relay, told its end however the run ends (D194).
+        // Its place in the relay, opened for this run and told its end however the run ends (D194).
         let child = Child(self.child_base + usize::try_from(row).unwrap_or(0));
-        let _asking = self.codes.map(|code| code.asker(child));
+        let _asking = match self.codes {
+            Some(code) => Some(code.asker(child).map_err(multi_suite_one_error)?),
+            None => None,
+        };
         let code_mode = if self.codes.is_some() { Codes::Pooled } else { Codes::Serial };
         let mut needs = Needs::new(alloc);
         let mut child_sent = ChildSent::new(alloc);
