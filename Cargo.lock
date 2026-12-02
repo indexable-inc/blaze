@@ -1791,6 +1791,7 @@ name = "blaze-screen"
 version = "0.0.0"
 dependencies = [
  "blaze-report",
+ "blaze-sim",
  "blaze-unicode",
 ]
 

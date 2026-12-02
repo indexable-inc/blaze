@@ -380,8 +380,8 @@ pub(crate) fn command(
                     None => run_package::pick(cx, root, select, frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
                 },
                 Command::Test => match standing.test_packages {
-                    Some(packages) => run_tests(cx, standing, packages, select.bin, &launch, clock, rng, phases, watch),
-                    None => run_package::test_packages(cx, root, select, frame).and_then(|packages| run_tests(cx, standing, &packages, select.bin, &launch, clock, rng, phases, watch)),
+                    Some(packages) => run_tests(cx, standing, packages, select.bin, &launch, clock, rng, phases, watch, flags.verbose),
+                    None => run_package::test_packages(cx, root, select, frame).and_then(|packages| run_tests(cx, standing, &packages, select.bin, &launch, clock, rng, phases, watch, flags.verbose)),
                 },
                 Command::Check => Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
             };
@@ -2217,6 +2217,7 @@ fn save_test_inventory_cache<D: blaze_core::Driver>(
 /// the body ids, then each suite under the lazy parent (test_drive.rs `run_suites`). A test
 /// that calls a body whose check does not run (D151) is NOT RUN naming that body; the others run.
 #[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
+#[expect(clippy::too_many_arguments, reason = "the test runner's edge: each argument one specific capability or record")]
 pub(crate) fn run_tests(
     cx: &Cx,
     standing: Standing<'_, '_>,
@@ -2227,8 +2228,9 @@ pub(crate) fn run_tests(
     rng: &mut bstd::rng::Rng,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
+    verbose: bool,
 ) -> Result<Status, CliError> {
-    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch)?;
+    let status = run_tests_status(cx, standing, packages, bin, launch, clock, rng, phases, watch, verbose)?;
     Ok(if status.passed() { Status::OK } else { Status::FAILED })
 }
 
@@ -2245,6 +2247,7 @@ pub(crate) fn run_tests_status(
     rng: &mut bstd::rng::Rng,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
+    verbose: bool,
 ) -> Result<crate::test_loop::Status, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let erased = blaze_own::Erased::new(frame);
@@ -2307,7 +2310,10 @@ pub(crate) fn run_tests_status(
     plan.width = plan.width.min(workers.max(1));
     let width = out.size().map_or(80, |size| size.cols.clamp(4, 120));
     let style = match args.format {
-        blaze_run::report::Format::Text => blaze_run::report::Style::text(width, out.is_terminal()),
+        blaze_run::report::Format::Text => blaze_run::report::Style {
+            verbose,
+            ..blaze_run::report::Style::text(width, out.is_terminal())
+        },
         blaze_run::report::Format::Json => blaze_run::report::Style::json(),
     };
     let suites = u32::try_from(inventory.suites.len()).map_err(|_| CliError::Text { what: "more than u32::MAX test units in this request" })?;
@@ -2590,6 +2596,7 @@ pub(crate) fn run_tests_status(
                 let ran = dirty
                     .with_grants_wire(test_grants_wire.as_deref())
                     .with_backing_heads(backing_heads)
+                    .with_nocapture(args.nocapture)
                     .run(
                         cx, launch.fs, launch.env, launch.host, clock, rng, launch.out, launch.err,
                         runnable.as_slice(), bin_suites.as_slice(), &ids, typed, certificate, config, launch.args, lent, root, procs, heap, watch, frame,
